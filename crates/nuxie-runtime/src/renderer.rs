@@ -1,9 +1,7 @@
 use std::rc::Rc;
 
-use crate::mechanical_port::source::{
-    layout::{Alignment, Fit},
-    math::{aabb::Aabb, mat2d::Mat2D, path_types::PathVerb, raw_path::RawPath},
-};
+use crate::layout::{Alignment, Fit};
+use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, path_types::PathVerb, raw_path::RawPath};
 
 pub use nuxie_render_api::{
     BlendMode, ColorInt, FillRule, ImageFilter, ImageSampler, ImageWrap, RenderBufferFlags,
@@ -141,4 +139,4 @@ pub fn compute_alignment(
     translation * Mat2D::from_scale(scale_x, scale_y) * Mat2D::from_translate(x, y)
 }
 
-pub use super::text::text_engine::is_white_space;
+pub use nux_kernels::text::text_engine::is_white_space;

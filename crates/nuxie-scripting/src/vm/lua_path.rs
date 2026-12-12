@@ -10,7 +10,7 @@ use nuxie_render_api::{Factory as RenderFactory, FillRule, RawPath as RenderRawP
 use nuxie_runtime::ScriptNode;
 #[cfg(feature = "legacy-runtime")]
 use nuxie_runtime::mechanical_port::source::artboard::Artboard;
-use nuxie_runtime::mechanical_port::source::{
+use nuxie_runtime::source::{
     math::{
         contour_measure::{ContourMeasure, ContourMeasureIter, RefCntContourMeasureIter},
         mat2d::Mat2D,

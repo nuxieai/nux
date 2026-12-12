@@ -18,7 +18,7 @@ pub mod artboard_list_map_rule;
 pub mod artboard_referencer;
 #[cfg(feature = "legacy-runtime")]
 pub mod assets;
-pub mod r#async;
+pub use crate::async_work as r#async;
 #[cfg(feature = "legacy-runtime")]
 pub mod audio;
 #[cfg(feature = "legacy-runtime")]
@@ -169,7 +169,7 @@ pub mod listener_group;
 pub mod listener_phase;
 #[cfg(feature = "legacy-runtime")]
 pub mod listener_type;
-pub mod logging_scripting_context;
+pub use crate::logging_scripting_context;
 #[cfg(feature = "legacy-runtime")]
 pub mod lua;
 #[cfg(feature = "legacy-runtime")]
@@ -209,7 +209,7 @@ pub mod random_mode;
 pub mod refcnt;
 #[cfg(feature = "legacy-runtime")]
 pub mod relative_local_asset_loader;
-pub mod renderer;
+pub use crate::renderer;
 #[cfg(feature = "legacy-runtime")]
 pub mod renderer_utils;
 #[cfg(feature = "legacy-runtime")]
@@ -238,7 +238,7 @@ pub mod script_input_viewmodel_property;
 pub mod scripted;
 #[cfg(feature = "scriptnet")]
 pub mod scriptnet;
-pub mod scroll_event;
+pub use crate::scroll_event;
 #[cfg(feature = "legacy-runtime")]
 pub mod selection_style;
 #[cfg(feature = "legacy-runtime")]

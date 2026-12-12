@@ -18,7 +18,7 @@ use nuxie_runtime::{
     ScriptAnimation, ScriptAnimationTime, ScriptArtboard, ScriptMethod, ScriptNode,
 };
 
-use nuxie_runtime::mechanical_port::source::math::raw_path::RawPath;
+use nuxie_runtime::source::math::raw_path::RawPath;
 
 use super::lua_mat2d::ScriptedMat2D;
 use super::lua_paint::ScriptedPaintData;

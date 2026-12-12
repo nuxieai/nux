@@ -4,10 +4,18 @@
 //! The imported file and its artboards retain that factory; drawing takes only
 //! a [`Renderer`]. The complete upstream-shaped API is available in [`source`].
 
+pub mod async_work;
+pub mod blend_mode;
+pub mod color;
 #[cfg(feature = "legacy-runtime")]
 #[doc(hidden)]
 pub mod css_layout;
 pub mod engine_clock;
+pub mod focus_keys;
+pub mod layout;
+pub mod logging_scripting_context;
+pub mod renderer;
+pub mod scroll_event;
 /// Monotonic engine time in microseconds, also used for scripting deadlines.
 pub use engine_clock::now_micros as engine_now_micros;
 /// Sets the monotonic clock for the whole engine, including text input,
@@ -18,7 +26,11 @@ pub use engine_clock::now_micros as engine_now_micros;
     not(feature = "js-host-seed")
 ))]
 pub use engine_clock::set_clock as set_engine_clock;
+#[cfg(feature = "legacy-runtime")]
 pub mod mechanical_port;
+#[cfg(not(feature = "legacy-runtime"))]
+#[path = "source_slim.rs"]
+pub mod source;
 /// Shared test-only scene builders, for this package's tests and the
 /// renderer's. The non-default `test-support` feature keeps them out of
 /// every shipping build.
@@ -175,6 +187,9 @@ pub use scripting::*;
 #[cfg(feature = "legacy-runtime")]
 pub use text::*;
 
+pub use async_work::work_pool::*;
+pub use async_work::work_task::*;
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source;
 #[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::advance_flags::AdvanceFlags;
@@ -186,8 +201,6 @@ pub use mechanical_port::source::animation::state_machine_instance::{
 pub use mechanical_port::source::artboard::{
     Artboard, RuntimeArtboardInstanceHandle, RuntimeArtboardInstanceWeakHandle,
 };
-pub use mechanical_port::source::r#async::work_pool::*;
-pub use mechanical_port::source::r#async::work_task::*;
 #[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::component_dirt::ComponentDirt;
 #[cfg(feature = "legacy-runtime")]

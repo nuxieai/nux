@@ -3587,7 +3587,8 @@ pub fn color_lerp(from: ColorInt, to: ColorInt, mix: f32) -> ColorInt {
     (lerp_ch(24) << 24) | (lerp_ch(16) << 16) | (lerp_ch(8) << 8) | lerp_ch(0)
 }
 
-fn solve_cubic_bezier_t(x1: f32, x2: f32, x: f32) -> f32 {
+/// Solve for the cubic Bezier parameter `t` in `[0, 1]` where `B_x(t) = x`.
+pub fn solve_cubic_bezier_t(x1: f32, x2: f32, x: f32) -> f32 {
     let ax = 3.0 * x1 - 3.0 * x2 + 1.0;
     let bx = 3.0 * x2 - 6.0 * x1;
     let cx = 3.0 * x1;

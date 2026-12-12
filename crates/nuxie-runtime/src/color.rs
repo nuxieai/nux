@@ -1,4 +1,4 @@
-use crate::mechanical_port::source::math::FloatContract;
+use nux_kernels::math::FloatContract;
 
 pub type ColorInt = u32;
 pub fn color_argb(a: i32, r: i32, g: i32, b: i32) -> ColorInt {

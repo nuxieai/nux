@@ -2,8 +2,8 @@
 pub mod angular_gradient;
 #[cfg(feature = "legacy-runtime")]
 pub mod artboard_paint_source;
-pub mod blend_mode;
-pub mod color;
+pub use crate::blend_mode;
+pub use crate::color;
 #[cfg(feature = "legacy-runtime")]
 pub mod dash;
 #[cfg(feature = "legacy-runtime")]
