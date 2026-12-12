@@ -1,6 +1,4 @@
-use crate::mechanical_port::source::r#async::work_task::{
-    DynWorkTask, WorkStatus, WorkStatusHandle,
-};
+use super::work_task::{DynWorkTask, WorkStatus, WorkStatusHandle};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -531,7 +529,8 @@ pub fn get_global_work_pool_if_exists() -> Option<&'static Arc<WorkPool>> {
 /// Deliver at most `max_callbacks` outcomes; upstream's default budget is 32.
 pub fn rive_poll_async_work(max_callbacks: u32) -> u32 {
     #[cfg(feature = "scriptnet")]
-    let mut processed = super::super::scriptnet::net::poll(max_callbacks.wrapping_add(1) / 2);
+    let mut processed =
+        crate::mechanical_port::source::scriptnet::net::poll(max_callbacks.wrapping_add(1) / 2);
     #[cfg(not(feature = "scriptnet"))]
     let mut processed = 0;
     if let Some(pool) = get_global_work_pool_if_exists() {
@@ -573,7 +572,7 @@ pub fn vm_async_work_idle() -> bool {
         return false;
     }
     #[cfg(feature = "scriptnet")]
-    if super::super::scriptnet::net::has_outstanding_requests() {
+    if crate::mechanical_port::source::scriptnet::net::has_outstanding_requests() {
         return false;
     }
     true
@@ -586,7 +585,7 @@ pub fn rive_has_pending_async_work() -> bool {
         }
     }
     #[cfg(feature = "scriptnet")]
-    return super::super::scriptnet::net::has_pending_work();
+    return crate::mechanical_port::source::scriptnet::net::has_pending_work();
     #[cfg(not(feature = "scriptnet"))]
     false
 }
