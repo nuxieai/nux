@@ -3661,7 +3661,7 @@ pub fn cubic_bezier_value(x1: f32, y1: f32, x2: f32, y2: f32, from: f32, to: f32
     ((a * t + b) * t + c) * t + from
 }
 
-/// Elastic easing matching Rive's `ElasticInterpolator` (`0=In, 1=Out, 2=InOut`).
+/// Elastic easing matching Rive's `ElasticEase` / `ElasticInterpolator` (`0=In, 1=Out, 2=InOut`).
 pub fn elastic_ease(easing: u8, amplitude: f32, period: f32, factor: f32) -> f32 {
     if factor <= 0.0 {
         return 0.0;
@@ -3669,29 +3669,49 @@ pub fn elastic_ease(easing: u8, amplitude: f32, period: f32, factor: f32) -> f32
     if factor >= 1.0 {
         return 1.0;
     }
-    let p = if period <= 0.0 { 0.5 } else { period };
-    let a = amplitude.max(1.0);
-    let s = (p / std::f32::consts::TAU) * (1.0 / a).asin();
+    let p = if period == 0.0 { 0.5 } else { period };
+    let phase_shift = if amplitude < 1.0 {
+        p / 4.0
+    } else {
+        (p / std::f32::consts::TAU) * (1.0 / amplitude).asin()
+    };
+    let actual_amplitude = |time: f32| -> f32 {
+        if amplitude < 1.0 {
+            let threshold = phase_shift.abs();
+            let absolute_time = time.abs();
+            if absolute_time < threshold {
+                let ratio = absolute_time / threshold;
+                return amplitude * ratio + (1.0 - ratio);
+            }
+        }
+        amplitude
+    };
     match easing {
         0 => {
-            -(a * 2.0f32.powf(10.0 * (factor - 1.0))
-                * ((factor - 1.0 - s) * std::f32::consts::TAU / p).sin())
+            let time = factor - 1.0;
+            let a = actual_amplitude(time);
+            -(a * 2.0f32.powf(10.0 * time)
+                * ((-time - phase_shift) * std::f32::consts::TAU / p).sin())
         }
         2 => {
-            let t = factor * 2.0;
-            if t < 1.0 {
+            let time = factor * 2.0 - 1.0;
+            let a = actual_amplitude(time);
+            if time < 0.0 {
                 -0.5 * a
-                    * 2.0f32.powf(10.0 * (t - 1.0))
-                    * ((t - 1.0 - s) * std::f32::consts::TAU / p).sin()
+                    * 2.0f32.powf(10.0 * time)
+                    * ((-time - phase_shift) * std::f32::consts::TAU / p).sin()
             } else {
-                0.5 * a
-                    * 2.0f32.powf(-10.0 * (t - 1.0))
-                    * ((t - 1.0 - s) * std::f32::consts::TAU / p).sin()
+                0.5 * (a
+                    * 2.0f32.powf(-10.0 * time)
+                    * ((time - phase_shift) * std::f32::consts::TAU / p).sin())
                     + 1.0
             }
         }
         _ => {
-            a * 2.0f32.powf(-10.0 * factor) * ((factor - s) * std::f32::consts::TAU / p).sin() + 1.0
+            let a = actual_amplitude(factor);
+            a * 2.0f32.powf(-10.0 * factor)
+                * ((factor - phase_shift) * std::f32::consts::TAU / p).sin()
+                + 1.0
         }
     }
 }
@@ -3797,5 +3817,33 @@ pub fn spring_evaluate(
         } else {
             factor
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elastic_ease_matches_rive_sign_and_sub_unit_amplitude() {
+        // Rive ElasticEase::ease_in(100, 0.3) just after factor=0 starts negative (~ -0.084).
+        let just_after = elastic_ease(0, 100.0, 0.3, 0.001 / 60.0);
+        assert!(
+            just_after < -0.05 && just_after > -0.15,
+            "expected negative initial elastic-in ring matching Rive ElasticEase, got {just_after}"
+        );
+        // Elastic-in-out first half mirrors elastic-in sign at factor=0.001.
+        let in_out_start = elastic_ease(2, 100.0, 0.3, 0.0005 / 60.0);
+        assert!(
+            in_out_start < -0.02,
+            "expected negative elastic-in-out first half, got {in_out_start}"
+        );
+        // Sub-unit amplitude smoothly blends near 0 without clamping to 1.0.
+        let sub_out = elastic_ease(1, 0.5, 0.4, 0.2);
+        let unit_out = elastic_ease(1, 1.0, 0.4, 0.2);
+        assert!(
+            (sub_out - unit_out).abs() > 1e-3,
+            "sub-unit amplitude must differ from unit amplitude ({sub_out} vs {unit_out})"
+        );
     }
 }
