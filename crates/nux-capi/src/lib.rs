@@ -86,19 +86,8 @@ pub use render_callbacks::{
     NUX_RENDER_CALLBACKS_V3_MIN_SIZE, NuxImageSampler, NuxRawPathView, NuxRenderCallbacks,
 };
 
-#[cfg(any(
-    feature = "scripting",
-    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-    feature = "android-vulkan"
-))]
-use nuxie::Factory;
 use nuxie::runtime::input::focusable::{Key, KeyModifiers};
 use nuxie::{FileImportLimits, PersistentFactory};
-#[cfg(feature = "scripting")]
-use nuxie::{
-    HostCommand, HostCommandImportConfig, HostCommandLimits, HostValue, ScriptExecutionCapability,
-    ScriptExecutionLimits,
-};
 use render_callbacks::{CallbackFactory, CallbackRenderer};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -256,6 +245,7 @@ pub struct NuxFile {
         all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
         feature = "android-vulkan"
     ))]
+    #[allow(dead_code)]
     asset_hooks: Option<Arc<asset_hooks::AssetCatalog>>,
 }
 
@@ -375,6 +365,7 @@ struct ArtboardOccurrence {
         all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
         feature = "android-vulkan"
     ))]
+    #[allow(dead_code)]
     asset_hooks: Option<Arc<asset_hooks::AssetCatalog>>,
     renderer_domain: RendererDomainBinding,
     /// Monotonic occurrence-local revision of the observable runtime snapshot.
@@ -401,15 +392,6 @@ impl ArtboardOccurrence {
     /// Report the artboard-to-surface scale that the renderer applies, so this
     /// occurrence's scripts can size offscreen canvases through
     /// `context:pixelRatio()`. Without a fit transform one artboard unit is one
-    /// surface pixel.
-    #[cfg(any(
-        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-        feature = "android-vulkan"
-    ))]
-    fn report_script_pixel_ratio(&self, transform: Option<&nuxie::render_api::Mat2D>) {
-        let _ = transform;
-    }
-
     fn invalidate_render(&self) -> Result<u64, NuxStatus> {
         let revision = self.next_render_revision()?;
         self.render_revision.set(revision);
@@ -1007,17 +989,30 @@ fn with_utf8_view<R>(view: NuxStringView, body: impl FnOnce(&str) -> R) -> Resul
     Ok(body(value))
 }
 
-unsafe fn borrowed_byte_slice<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], NuxStatus> {
+pub(crate) unsafe fn borrowed_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+) -> Result<&'a [T], NuxStatus> {
     if len == 0 {
         return Ok(&[]);
     }
     if ptr.is_null() {
         return Err(NuxStatus::NullArgument);
     }
-    if len > isize::MAX as usize {
+    let Some(byte_len) = len.checked_mul(std::mem::size_of::<T>()) else {
+        return Err(NuxStatus::InvalidArgument);
+    };
+    if byte_len > isize::MAX as usize || !ptr.is_aligned() {
         return Err(NuxStatus::InvalidArgument);
     }
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+pub(crate) unsafe fn borrowed_byte_slice<'a>(
+    ptr: *const u8,
+    len: usize,
+) -> Result<&'a [u8], NuxStatus> {
+    unsafe { borrowed_slice(ptr, len) }
 }
 
 /// Immutable identity embedded into the shipped runtime binary.
@@ -1678,7 +1673,7 @@ impl Default for NuxPlayerEventView {
 
 use nuxie::page_player::{
     OwnedPlayerEvent, OwnedPlayerEventProperty, OwnedPlayerEventPropertyValue, PressKind,
-    PressReport, SwipeDirection, SwipeReport,
+    SwipeDirection, SwipeReport,
 };
 
 #[derive(Debug)]
@@ -2135,7 +2130,7 @@ fn import_callback_file(
             asset_hooks: None,
         });
     }
-    { unreachable!() }
+    unreachable!()
 }
 
 fn empty_surface_metadata() -> FileMetadataCatalog {
@@ -2307,7 +2302,7 @@ pub unsafe extern "C" fn nux_file_register_font(
                 }
                 return Ok(());
             }
-            { Err(NuxStatus::InvalidArgument) }
+            Err(NuxStatus::InvalidArgument)
         }) {
             Ok(Ok(())) => NuxStatus::Ok,
             Ok(Err(status)) | Err(status) => status,
@@ -2372,7 +2367,7 @@ pub unsafe extern "C" fn nux_file_register_image(
                 }
                 return Ok(());
             }
-            { Err(NuxStatus::InvalidArgument) }
+            Err(NuxStatus::InvalidArgument)
         }) {
             Ok(Ok(())) => NuxStatus::Ok,
             Ok(Err(status)) | Err(status) => status,
@@ -2441,7 +2436,7 @@ pub unsafe extern "C" fn nux_file_register_video(
                         }
                         return Ok(());
                     }
-                    { Err(NuxStatus::InvalidArgument) }
+                    Err(NuxStatus::InvalidArgument)
                 })
             })
         }) {
@@ -2506,7 +2501,7 @@ pub unsafe extern "C" fn nux_file_register_script(
                     }
                     return Ok(());
                 }
-                { Err(NuxStatus::InvalidArgument) }
+                Err(NuxStatus::InvalidArgument)
             }
         }) {
             Ok(Ok(())) => NuxStatus::Ok,
@@ -2562,7 +2557,7 @@ pub(crate) unsafe fn register_shader_with_authority_unguarded(
             }
             return Ok(());
         }
-        { Err(NuxStatus::InvalidArgument) }
+        Err(NuxStatus::InvalidArgument)
     }) {
         Ok(Ok(())) => NuxStatus::Ok,
         Ok(Err(status)) | Err(status) => status,
@@ -2672,7 +2667,7 @@ pub unsafe extern "C" fn nux_file_commit_artboard_instance(
                 NuxStatus::InvalidArgument
             };
         }
-        { NuxStatus::InvalidArgument }
+        NuxStatus::InvalidArgument
     })
 }
 
@@ -2690,14 +2685,9 @@ pub unsafe extern "C" fn nux_file_import(
         unsafe {
             *out_file = ptr::null_mut();
         }
-        if bytes.is_null() && len != 0 {
-            return NuxStatus::NullArgument;
-        }
-
-        let bytes = if len == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(bytes, len) }
+        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
         };
         let callbacks = match unsafe { read_render_callbacks(callbacks) } {
             Ok(callbacks) => callbacks,
@@ -2775,14 +2765,17 @@ unsafe fn import_callback_result(
         }
         return NuxStatus::NullArgument;
     }
-    if bytes.is_null() && len != 0 {
-        publish_result(out_result, NuxStatus::NullArgument, "bytes is null");
-        return NuxStatus::NullArgument;
-    }
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(bytes, len) }
+    let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+        Ok(bytes) => bytes,
+        Err(status) => {
+            let msg = if status == NuxStatus::NullArgument {
+                "bytes is null"
+            } else {
+                "bytes length exceeds isize::MAX"
+            };
+            publish_result(out_result, status, msg);
+            return status;
+        }
     };
     let callbacks = match unsafe { read_render_callbacks(callbacks) } {
         Ok(callbacks) => callbacks,
@@ -3007,10 +3000,18 @@ pub unsafe extern "C" fn nux_file_import_trusted_with_host_commands(
             *out_file = ptr::null_mut();
             *out_result = ptr::null_mut();
         }
-        if bytes.is_null() && len != 0 {
-            publish_result(out_result, NuxStatus::NullArgument, "bytes is null");
-            return NuxStatus::NullArgument;
-        }
+        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+            Ok(bytes) => bytes,
+            Err(status) => {
+                let msg = if status == NuxStatus::NullArgument {
+                    "bytes is null"
+                } else {
+                    "bytes length exceeds isize::MAX"
+                };
+                publish_result(out_result, status, msg);
+                return status;
+            }
+        };
         let prepared = match unsafe { prepare_optional_host_command_import(config) } {
             Ok(Some(prepared)) => prepared,
             Ok(None) => unreachable!("the compatibility entry requires a config"),
@@ -3018,11 +3019,6 @@ pub unsafe extern "C" fn nux_file_import_trusted_with_host_commands(
                 publish_result(out_result, status, message);
                 return status;
             }
-        };
-        let bytes = if len == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(bytes, len) }
         };
         let callbacks = match unsafe { read_render_callbacks(callbacks) } {
             Ok(callbacks) => callbacks,
@@ -3368,7 +3364,7 @@ pub unsafe extern "C" fn nux_artboard_instance_new(
             }
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -3463,7 +3459,7 @@ pub unsafe extern "C" fn nux_artboard_instance_advance(
             }
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -3500,7 +3496,7 @@ pub unsafe extern "C" fn nux_artboard_instance_draw(
             engine.draw_with_renderer(&mut renderer);
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -3546,7 +3542,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_new(
             }
             return NuxStatus::Ok;
         }
-        { NuxStatus::NotFound }
+        NuxStatus::NotFound
     })
 }
 
@@ -3578,7 +3574,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_new_named(
                     .position(|m| m.name == name)
                     .ok_or(NuxStatus::NotFound);
             }
-            { Err(NuxStatus::NotFound) }
+            Err(NuxStatus::NotFound)
         }) {
             Ok(Ok(index)) => index,
             Ok(Err(status)) => return status,
@@ -3633,7 +3629,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_new_default(
             }
             return NuxStatus::Ok;
         }
-        { NuxStatus::NotFound }
+        NuxStatus::NotFound
     })
 }
 
@@ -3716,7 +3712,7 @@ pub unsafe extern "C" fn nux_player_new_default(
             drop(engine);
             return publish_engine_player(instance, kind, motion_id, index, &name, out_player);
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -3746,7 +3742,7 @@ pub unsafe extern "C" fn nux_player_new_static(
                 out_player,
             );
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -3795,7 +3791,7 @@ pub unsafe extern "C" fn nux_player_new_state_machine_named(
                     out_player,
                 );
             }
-            { NuxStatus::NotFound }
+            NuxStatus::NotFound
         }) {
             Ok(status) => status,
             Err(status) => status,
@@ -3848,7 +3844,7 @@ pub unsafe extern "C" fn nux_player_new_linear_animation_named(
                     out_player,
                 );
             }
-            { NuxStatus::NotFound }
+            NuxStatus::NotFound
         }) {
             Ok(status) => status,
             Err(status) => status,
@@ -3875,7 +3871,7 @@ pub unsafe extern "C" fn nux_player_info(
         let kind = if let Some(engine_kind) = player.engine_kind {
             engine_kind
         } else {
-            { NuxPlayerKind::StaticArtboard }
+            NuxPlayerKind::StaticArtboard
         };
         // These are deliberately retained by the player for future playback
         // operations and occurrence-lineage validation.
@@ -4099,83 +4095,6 @@ fn validate_focus_inputs(
     Ok(prepared)
 }
 
-#[cfg(feature = "scripting")]
-fn flatten_host_value(value: HostValue, values: &mut Vec<OwnedHostValue>) -> usize {
-    let index = values.len();
-    let (kind, bool_value, number_value, string_value, children) = match value {
-        HostValue::Null => (NuxHostValueKind::Null, false, 0.0, None, Vec::new()),
-        HostValue::Bool(value) => (NuxHostValueKind::Bool, value, 0.0, None, Vec::new()),
-        HostValue::Number(value) => (NuxHostValueKind::Number, false, value, None, Vec::new()),
-        HostValue::String(value) => (
-            NuxHostValueKind::String,
-            false,
-            0.0,
-            Some(value.into_bytes().into_boxed_slice()),
-            Vec::new(),
-        ),
-        HostValue::List(children) => {
-            values.push(OwnedHostValue {
-                kind: NuxHostValueKind::List,
-                bool_value: false,
-                number_value: 0.0,
-                string_value: None,
-                children: Vec::new(),
-            });
-            let children = children
-                .into_iter()
-                .map(|value| OwnedHostValueChild {
-                    key: None,
-                    value_index: flatten_host_value(value, values),
-                })
-                .collect();
-            values[index].children = children;
-            return index;
-        }
-        HostValue::Object(children) => {
-            values.push(OwnedHostValue {
-                kind: NuxHostValueKind::Object,
-                bool_value: false,
-                number_value: 0.0,
-                string_value: None,
-                children: Vec::new(),
-            });
-            let children = children
-                .into_iter()
-                .map(|(key, value)| OwnedHostValueChild {
-                    key: Some(key.into_bytes().into_boxed_slice()),
-                    value_index: flatten_host_value(value, values),
-                })
-                .collect();
-            values[index].children = children;
-            return index;
-        }
-    };
-    values.push(OwnedHostValue {
-        kind,
-        bool_value,
-        number_value,
-        string_value,
-        children,
-    });
-    index
-}
-
-#[cfg(feature = "scripting")]
-fn flatten_host_commands(
-    commands: Vec<HostCommand>,
-) -> (Vec<OwnedHostCommand>, Vec<OwnedHostValue>) {
-    let mut owned_commands = Vec::with_capacity(commands.len());
-    let mut values = Vec::new();
-    for command in commands {
-        let root_value_index = flatten_host_value(command.payload, &mut values);
-        owned_commands.push(OwnedHostCommand {
-            name: command.name.into_bytes().into_boxed_slice(),
-            root_value_index,
-        });
-    }
-    (owned_commands, values)
-}
-
 // Status-only live moves use the same result firewall and transaction body.
 // They do not advance playback or consume the next frame's input/events.
 fn player_live_move_body(player: *mut NuxPlayer, request: live_moves::Request) -> NuxStatus {
@@ -4250,20 +4169,23 @@ fn player_operation_body(
             "nonempty player step array is null",
         );
     }
-    let inputs = if step.input_count == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(step.inputs, step.input_count) }
+    let inputs = match unsafe { borrowed_slice(step.inputs, step.input_count) } {
+        Ok(inputs) => inputs,
+        Err(status) => {
+            return publish_player_step_failure(out_result, status, "invalid inputs slice");
+        }
     };
-    let pointers = if step.pointer_count == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(step.pointers, step.pointer_count) }
+    let pointers = match unsafe { borrowed_slice(step.pointers, step.pointer_count) } {
+        Ok(pointers) => pointers,
+        Err(status) => {
+            return publish_player_step_failure(out_result, status, "invalid pointers slice");
+        }
     };
-    let focus_inputs = if step.focus_input_count == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(step.focus_inputs, step.focus_input_count) }
+    let focus_inputs = match unsafe { borrowed_slice(step.focus_inputs, step.focus_input_count) } {
+        Ok(focus_inputs) => focus_inputs,
+        Err(status) => {
+            return publish_player_step_failure(out_result, status, "invalid focus_inputs slice");
+        }
     };
     let prepared_focus_inputs = match validate_focus_inputs(focus_inputs) {
         Ok(inputs) => inputs,
@@ -4695,7 +4617,7 @@ pub unsafe extern "C" fn nux_player_trust_pointer_times(player: *mut NuxPlayer) 
                 _ => NuxStatus::NotFound,
             };
         }
-        { NuxStatus::NotFound }
+        NuxStatus::NotFound
     })
 }
 
@@ -4725,7 +4647,7 @@ pub unsafe extern "C" fn nux_player_set_reduce_motion(player: *mut NuxPlayer, on
             engine.player.set_reduce_motion(on);
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -4754,7 +4676,7 @@ pub unsafe extern "C" fn nux_player_set_drag_start_distance(
             engine.player.set_drag_start_distance(distance_points);
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -5549,7 +5471,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_advance(
             }
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -5656,7 +5578,7 @@ fn state_machine_pointer_event(
         }
         return NuxStatus::Ok;
     }
-    { NuxStatus::RuntimeError }
+    NuxStatus::RuntimeError
 }
 
 /// Instantiate the artboard's authored default view-model occurrence (mirrors
@@ -5810,7 +5732,7 @@ pub unsafe extern "C" fn nux_artboard_instance_bind_view_model(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        { NuxStatus::NotFound }
+        NuxStatus::NotFound
     })
 }
 
@@ -6106,5 +6028,98 @@ mod firewall_tests {
             unsafe { nux_player_step_result_free(result) },
             NuxStatus::Ok
         );
+    }
+
+    #[test]
+    fn ffi_slice_helpers_reject_oversized_and_unaligned_lengths_without_ub() {
+        let non_null_byte = 1u8;
+        let ptr_u8: *const u8 = &non_null_byte;
+        let huge_bytes = (isize::MAX as usize) + 1;
+
+        assert_eq!(
+            unsafe { borrowed_byte_slice(ptr_u8, huge_bytes) },
+            Err(NuxStatus::InvalidArgument)
+        );
+        assert_eq!(
+            with_utf8_view(
+                NuxStringView {
+                    data: ptr_u8.cast(),
+                    len: huge_bytes,
+                },
+                |_| ()
+            ),
+            Err(NuxStatus::InvalidArgument)
+        );
+
+        let aligned_u32 = 42u32;
+        let overflow_u32_count = (isize::MAX as usize / std::mem::size_of::<u32>()) + 1;
+        assert_eq!(
+            unsafe { borrowed_slice(&aligned_u32 as *const u32, overflow_u32_count) },
+            Err(NuxStatus::InvalidArgument)
+        );
+        let unaligned_u32 = (ptr_u8 as usize | 1) as *const u32;
+        assert_eq!(
+            unsafe { borrowed_slice(unaligned_u32, 1) },
+            Err(NuxStatus::InvalidArgument)
+        );
+
+        let mut out_file = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_import(
+                    ptr_u8,
+                    huge_bytes,
+                    &NuxRenderCallbacks::default(),
+                    &mut out_file,
+                )
+            },
+            NuxStatus::InvalidArgument
+        );
+        assert!(out_file.is_null());
+
+        let mut out_result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_import_with_result(
+                    ptr_u8,
+                    huge_bytes,
+                    &NuxRenderCallbacks::default(),
+                    &mut out_file,
+                    &mut out_result,
+                )
+            },
+            NuxStatus::InvalidArgument
+        );
+        assert!(out_file.is_null());
+        assert!(!out_result.is_null());
+        assert_eq!(unsafe { nux_capi_result_free(out_result) }, NuxStatus::Ok);
+    }
+
+    #[test]
+    fn register_image_rejects_zero_dimension_decoded_image_without_overwriting_valid() {
+        let mut file = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty(390.0, 844.0, &NuxRenderCallbacks::default(), &mut file,) },
+            NuxStatus::Ok
+        );
+
+        let name = NuxStringView {
+            data: b"hero".as_ptr().cast(),
+            len: 4,
+        };
+        // Register valid placeholder first (32x16).
+        assert_eq!(
+            unsafe { nux_file_register_image(file, name, ptr::null(), 0, 32.0, 16.0) },
+            NuxStatus::Ok
+        );
+        // On a no-callback factory, decode_image returns a 0x0 image; invalid bytes must fail.
+        let garbage = b"not-an-image";
+        assert_eq!(
+            unsafe {
+                nux_file_register_image(file, name, garbage.as_ptr(), garbage.len(), 0.0, 0.0)
+            },
+            NuxStatus::ImportError
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
     }
 }

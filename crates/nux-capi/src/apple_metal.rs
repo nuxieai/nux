@@ -1844,7 +1844,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 .ok_or_else(|| ApiFailure::new(NuxStatus::NullArgument, "player is null"))?;
             let _occurrence_call = enter_occurrence(&player.artboard)
                 .map_err(|status| ApiFailure::new(status, "player occurrence is unavailable"))?;
-            let mut state = renderer_ref
+            let state = renderer_ref
                 .state
                 .try_borrow_mut()
                 .map_err(|_| ApiFailure::new(NuxStatus::ReentrantCall, "renderer is active"))?;

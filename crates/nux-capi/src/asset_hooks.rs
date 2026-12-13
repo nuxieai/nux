@@ -212,6 +212,7 @@ impl<F> AssetFactory<F> {
         );
     }
 
+    #[allow(dead_code)]
     pub(crate) fn replace_inner(&mut self, inner: F) {
         self.inner = inner;
     }
@@ -540,7 +541,7 @@ unsafe fn read_asset_hooks(hooks: *const NuxAssetHooks) -> Result<NuxAssetHooks,
 }
 
 #[derive(Debug)]
-enum AssetImportError {
+pub(crate) enum AssetImportError {
     InvalidHooks,
     DecodeCallbackFailed,
     Decode(DecodedImageError),
@@ -593,11 +594,12 @@ fn validate_asset_hook_policy(hooks: NuxAssetHooks) -> Result<NuxAssetHooks, Ass
     Ok(hooks)
 }
 
-struct ExternalAssetBytes {
-    kind: NuxAssetKind,
-    authored_id: u32,
-    name: String,
-    bytes: Vec<u8>,
+pub(crate) struct ExternalAssetBytes {
+    pub(crate) kind: NuxAssetKind,
+    #[allow(dead_code)]
+    pub(crate) authored_id: u32,
+    pub(crate) name: String,
+    pub(crate) bytes: Vec<u8>,
 }
 
 pub(crate) struct PreparedAssets {
@@ -898,10 +900,17 @@ where
                 return status;
             }
         };
-        let bytes = if len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(bytes, len) }
+        let bytes = match unsafe { super::borrowed_byte_slice(bytes, len) } {
+            Ok(bytes) => bytes,
+            Err(status) => {
+                let msg = if status == NuxStatus::NullArgument {
+                    "bytes is null"
+                } else {
+                    "bytes length exceeds isize::MAX"
+                };
+                publish_result(out_result, status, msg);
+                return status;
+            }
         };
         if let Err(error) = limits.preflight(bytes) {
             publish_result(out_result, NuxStatus::ImportError, error.to_string());

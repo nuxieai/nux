@@ -323,6 +323,6 @@ pub unsafe extern "C" fn nux_player_text_run_geometry(
             }
             .map_or_else(|status| status, |()| NuxStatus::Ok);
         }
-        { NuxStatus::NotFound }
+        NuxStatus::NotFound
     })
 }

@@ -1,5 +1,5 @@
 pub use super::simd_gvec_polyfill::GVec;
-use core::ops::{Add, BitAnd, BitOr, Div, Mul, Sub};
+use core::ops::{Add, BitAnd, BitOr, Mul};
 
 // Rust 1.94.1 does not expose ARM32 neon/fp-armv8 target_feature cfgs,
 // even when those codegen features are enabled. No ARM32 target is shipped

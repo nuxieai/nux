@@ -54,7 +54,10 @@ pub unsafe extern "C" fn nux_video_allocate_decoders(
         if count == 0 {
             return NuxStatus::Ok;
         }
-        let input = unsafe { std::slice::from_raw_parts(requests, count) };
+        let input = match unsafe { super::borrowed_slice(requests, count) } {
+            Ok(input) => input,
+            Err(status) => return status,
+        };
         let mut ids = std::collections::BTreeSet::new();
         let mut decoded = Vec::with_capacity(count);
         for request in input {

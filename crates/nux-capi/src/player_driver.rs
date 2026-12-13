@@ -370,7 +370,7 @@ pub unsafe extern "C" fn nux_player_driver_set(
             engine.player.set_driver(Some(Box::new(engine_driver)));
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -393,7 +393,7 @@ pub unsafe extern "C" fn nux_player_driver_clear(player: *mut NuxPlayer) -> NuxS
             engine.player.set_driver(None);
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -424,10 +424,7 @@ unsafe fn byte_slice<'a>(data: *const u8, len: usize) -> Result<&'a [u8], NuxSta
     if len == 0 {
         return Ok(&[]);
     }
-    if data.is_null() {
-        return Err(NuxStatus::NullArgument);
-    }
-    Ok(unsafe { std::slice::from_raw_parts(data, len) })
+    unsafe { super::borrowed_byte_slice(data, len) }
 }
 
 /// Why a host's scene object names no object.
@@ -514,10 +511,8 @@ unsafe fn read_scene_target(
             Err(Target(SceneWriteError::PathNotFound))
         };
     }
-    if value.path.is_null() {
-        return Err(Unreadable(NuxStatus::NullArgument));
-    }
-    let path = unsafe { std::slice::from_raw_parts(value.path, value.path_len) }
+    let path = unsafe { super::borrowed_slice(value.path, value.path_len) }
+        .map_err(Unreadable)?
         .iter()
         .map(|segment| RuntimeGeometryHitPathSegment {
             artboard_global_id: segment.artboard_global_id,
@@ -527,10 +522,8 @@ unsafe fn read_scene_target(
     if value.row_key_count == 0 {
         return named(path, Vec::new());
     }
-    if value.row_keys.is_null() {
-        return Err(Unreadable(NuxStatus::NullArgument));
-    }
-    let rows = unsafe { std::slice::from_raw_parts(value.row_keys, value.row_key_count) }
+    let rows = unsafe { super::borrowed_slice(value.row_keys, value.row_key_count) }
+        .map_err(Unreadable)?
         .iter()
         .map(|row| {
             Ok(RuntimeListRowKey {

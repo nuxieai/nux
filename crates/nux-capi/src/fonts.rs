@@ -82,11 +82,7 @@ unsafe fn decode_face(source: *const NuxFontSource) -> Result<(FontRef, usize), 
     if face.coord_count != 0 && face.coords.is_null() {
         return Err(NuxStatus::NullArgument);
     }
-    let coords = if face.coord_count == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(face.coords, face.coord_count) }
-    };
+    let coords = unsafe { super::borrowed_slice(face.coords, face.coord_count) }?;
     let mut native_coords = Vec::with_capacity(coords.len());
     for coord in coords {
         if !coord.value.is_finite() || native_coords.iter().any(|c: &Coord| c.axis == coord.axis) {
@@ -99,10 +95,7 @@ unsafe fn decode_face(source: *const NuxFontSource) -> Result<(FontRef, usize), 
     }
     let (native, size) = match (face.bytes.len != 0, face.immutable_path.len != 0) {
         (true, false) => {
-            if face.bytes.data.is_null() {
-                return Err(NuxStatus::NullArgument);
-            }
-            let bytes = unsafe { slice::from_raw_parts(face.bytes.data, face.bytes.len) };
+            let bytes = unsafe { super::borrowed_byte_slice(face.bytes.data, face.bytes.len) }?;
             (HbFont::decode_face(bytes, face.face_index), bytes.len())
         }
         (false, true) => {
@@ -311,10 +304,9 @@ unsafe extern "C" fn append_outline(context: *mut c_void, verb: u8, points: *con
         builder.valid = false;
         return;
     }
-    let points = if count == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(points, count) }
+    let Ok(points) = (unsafe { super::borrowed_slice(points, count) }) else {
+        builder.valid = false;
+        return;
     };
     if points.iter().any(|point| !point.is_finite()) {
         builder.valid = false;
@@ -385,7 +377,9 @@ unsafe extern "C" fn append_picture(context: *mut c_void, picture: *const NuxFon
     {
         return;
     }
-    let png = unsafe { slice::from_raw_parts(value.png, value.png_len) };
+    let Ok(png) = (unsafe { super::borrowed_byte_slice(value.png, value.png_len) }) else {
+        return;
+    };
     // Check the encoded dimensions too, so a small reported size cannot bypass
     // the bitmap bound. Full PNG decoding remains the renderer's responsibility.
     if png.len() < 33

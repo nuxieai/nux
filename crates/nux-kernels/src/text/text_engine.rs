@@ -533,7 +533,7 @@ pub trait Font: Any + Send + Sync {
         runs: &[TextRun],
         text_direction_flag: i32,
     ) -> Vec<Paragraph> {
-        #[cfg(any(test, feature = "testing"))]
+        #[cfg(test)]
         SHAPE_COUNT.with(|count| count.set(count.get().wrapping_add(1)));
         debug_assert!({
             let count: usize = runs
@@ -754,11 +754,11 @@ pub fn fallback_fonts_changed() {
 }
 pub type FallbackState = (u32, u64);
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 thread_local! {
     static SHAPE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 pub fn shape_count() -> u64 {
     SHAPE_COUNT.with(std::cell::Cell::get)
 }

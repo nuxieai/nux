@@ -126,7 +126,7 @@ pub(crate) fn with_video_target<R>(
         }
         return body(VideoTarget::Engine(engine_cell, vid), &player.artboard);
     }
-    { Err(NuxStatus::NotFound) }
+    Err(NuxStatus::NotFound)
 }
 
 pub(crate) fn status(result: Result<(), NuxStatus>) -> NuxStatus {
@@ -419,7 +419,7 @@ pub unsafe extern "C" fn nux_player_video_step(
                     }
                     return occurrence.commit_runtime_change(changed);
                 }
-                { unreachable!() }
+                unreachable!()
             },
         ))
     })
@@ -513,7 +513,8 @@ pub(crate) unsafe fn present_frame_target(
         frame.generation,
         frame.presentation_seconds,
         || {
-            let pixels = unsafe { std::slice::from_raw_parts(frame.pixels.data, frame.pixels.len) };
+            let pixels =
+                unsafe { super::borrowed_byte_slice(frame.pixels.data, frame.pixels.len) }?;
             upload(frame.width, frame.height, frame.row_bytes, pixels).map(Rc::from)
         },
     )
@@ -911,11 +912,7 @@ pub unsafe extern "C" fn nux_player_video_set_captions(
                     return Err(NuxStatus::NullArgument);
                 }
                 let language = with_utf8_view(language, str::to_owned)?;
-                let input = if count == 0 {
-                    &[]
-                } else {
-                    unsafe { slice::from_raw_parts(cues, count) }
-                };
+                let input = unsafe { super::borrowed_slice(cues, count) }?;
                 let mut total = 0usize;
                 let mut owned = Vec::with_capacity(count);
                 for cue in input {

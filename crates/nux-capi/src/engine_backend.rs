@@ -186,6 +186,9 @@ impl EngineFileBackend {
             .borrow_mut()
             .decode_image(bytes)
             .map_err(|_| NuxStatus::ImportError)?;
+        if decoded.width() == 0 || decoded.height() == 0 {
+            return Err(NuxStatus::ImportError);
+        }
         Ok(self
             .engine
             .borrow_mut()
@@ -647,10 +650,7 @@ pub(crate) fn run_engine_step(
         if step.input_count > super::NUX_PLAYER_STEP_MAX_INPUTS {
             return Err(NuxStatus::LimitExceeded);
         }
-        if step.inputs.is_null() {
-            return Err(NuxStatus::NullArgument);
-        }
-        let slice = unsafe { std::slice::from_raw_parts(step.inputs, step.input_count) };
+        let slice = unsafe { super::borrowed_slice(step.inputs, step.input_count)? };
         let mut total_name_bytes = 0usize;
         for item in slice {
             if item.name.len > super::NUX_PLAYER_STEP_MAX_INPUT_NAME_BYTES {
@@ -697,10 +697,7 @@ pub(crate) fn run_engine_step(
         if step.pointer_count > super::NUX_PLAYER_STEP_MAX_POINTERS {
             return Err(NuxStatus::LimitExceeded);
         }
-        if step.pointers.is_null() {
-            return Err(NuxStatus::NullArgument);
-        }
-        let slice = unsafe { std::slice::from_raw_parts(step.pointers, step.pointer_count) };
+        let slice = unsafe { super::borrowed_slice(step.pointers, step.pointer_count)? };
         let mut last_ts: Option<f32> = None;
         for ev in slice {
             if !ev.x.is_finite() || !ev.y.is_finite() {
@@ -754,11 +751,7 @@ pub(crate) fn run_engine_step(
         if step.focus_input_count > super::NUX_PLAYER_STEP_MAX_FOCUS_INPUTS {
             return Err(NuxStatus::LimitExceeded);
         }
-        if step.focus_inputs.is_null() {
-            return Err(NuxStatus::NullArgument);
-        }
-        let slice =
-            unsafe { std::slice::from_raw_parts(step.focus_inputs, step.focus_input_count) };
+        let slice = unsafe { super::borrowed_slice(step.focus_inputs, step.focus_input_count)? };
         let mut total_text_bytes = 0usize;
         for fi in slice {
             match fi.kind {

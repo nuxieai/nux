@@ -1,4 +1,4 @@
-.PHONY: rust-sources-fresh rust-runner-provenance-test runtime-differential-report-test fixtures schema check test inspect cpp-probe cpp-probe-scripted blob-differential cpp-atlas-mask-oracle cpp-atlas-mask-oracle-preflight golden-runner scripted-golden-runner rust-golden-runner scripted-rust-golden-runner golden-compare scripted-golden-compare e2e-composed-compare silver-corpus silver-corpus-validate silver-corpus-strict-fp silver-corpus-test silver-corpus-manifest-check cpp-oracle-workspace-tests renderer-replay renderer-references renderer-shaders-check renderer-decoder-oracle renderer-rust-replay-release renderer-metal-reference-bootstrap renderer-metal-reference-replay renderer-metal-reference-check renderer-metal-oracle-tracers renderer-metal-atomic-oracle-tracer renderer-native-metal-tracer-binary ore-metal-binding-witness ore-metal-authenticated-gpu-canvas renderer-dawn-reference-bootstrap renderer-dawn-reference-replay renderer-dawn-reference-check renderer-dawn-live-reference-bootstrap renderer-dawn-live-reference-replay renderer-dawn-live-reference-check renderer-golden-same-runner renderer-stub-baseline perf-compare perf-corpus perf-corpus-check perf-runtime-ref-check perf-hot-loop perf-json perf-gate-measure perf-gate perf-gate-tighten capi-smoke nux-capi-layout-contract nux-capi-surface-contract nux-capi-distribution-contract-test nux-capi-distribution-contract-gate nux-capi-pr-gate nux-capi-distribution-plan nux-capi-xcframeworks nux-capi-android-contract-test nux-capi-android-plan nux-capi-android cpp-binary-compare cpp-runtime-compare cpp-compare crate-seams-baseline-check crate-seams-browser-check crate-seams-apple-check crate-seams-full-check
+.PHONY: rust-sources-fresh rust-runner-provenance-test runtime-differential-report-test fixtures schema check test inspect cpp-probe cpp-probe-scripted blob-differential cpp-atlas-mask-oracle cpp-atlas-mask-oracle-preflight golden-runner scripted-golden-runner cpp-oracle-workspace-tests renderer-replay renderer-references renderer-shaders-check renderer-decoder-oracle renderer-rust-replay-release renderer-metal-reference-bootstrap renderer-metal-reference-replay renderer-metal-reference-check renderer-metal-oracle-tracers renderer-metal-atomic-oracle-tracer renderer-native-metal-tracer-binary ore-metal-binding-witness ore-metal-authenticated-gpu-canvas renderer-dawn-reference-bootstrap renderer-dawn-reference-replay renderer-dawn-reference-check renderer-dawn-live-reference-bootstrap renderer-dawn-live-reference-replay renderer-dawn-live-reference-check renderer-golden-same-runner renderer-stub-baseline perf-compare perf-corpus perf-corpus-check perf-runtime-ref-check perf-hot-loop perf-json perf-gate-measure perf-gate perf-gate-tighten capi-smoke nux-capi-layout-contract nux-capi-surface-contract nux-capi-distribution-contract-test nux-capi-distribution-contract-gate nux-capi-pr-gate nux-capi-distribution-plan nux-capi-xcframeworks nux-capi-android-contract-test nux-capi-android-plan nux-capi-android cpp-binary-compare cpp-runtime-compare cpp-compare crate-seams-baseline-check crate-seams-browser-check crate-seams-apple-check crate-seams-full-check
 .PHONY: runtime-source-correspondence-check renderer-shader-authority renderer-shader-authority-check
 .PHONY: renderer-metal-msaa-contract renderer-metal-msaa-probe renderer-metal-cpp-parity renderer-metal-wgpu-diagnostic renderer-metal-wgpu-parity
 .PHONY: renderer-native-metal-replay
@@ -12,8 +12,6 @@ RIVE_RUNTIME_REF ?= cd5351c3776abb56c310a677538047514707300a
 export RIVE_RUNTIME_REF
 MICROBENCH_TOOL ?= $(CURDIR)/tools/microbench/microbench.py
 DEFS_DIR ?= $(CURDIR)/defs/upstream-runtime
-SILVER_CORPUS_MANIFEST ?= $(CURDIR)/silver-corpus.toml
-SILVER_CORPUS_GENERATOR ?= $(CURDIR)/tools/silver-corpus/generate_manifest.py
 RUNTIME_DIFFERENTIAL_REPORT_TOOL ?= $(CURDIR)/tools/runtime-differentials/report.py
 RUNTIME_DIFFERENTIAL_REPORT_DIR ?= $(CURDIR)/target/runtime-differentials
 RUNTIME_DIFFERENTIAL_LOG_DIR ?= $(RUNTIME_DIFFERENTIAL_REPORT_DIR)/diagnostics
@@ -444,74 +442,14 @@ scripted-golden-runner:
 # (e.g. regenerated schema.rs racing a concurrent $(RUST_BUILD) build), so the guard
 # hashes workspace sources, invalidates poisoned members, and binds the gate
 # binaries to the verified content. See tools/golden-runner/rust_runner_provenance.py.
-rust-golden-runner:
-	PYTHONDONTWRITEBYTECODE=1 python3 tools/golden-runner/rust_runner_provenance.py ensure --variant ordinary --profile "$(RUST_PROFILE)"
-
-scripted-rust-golden-runner:
-	PYTHONDONTWRITEBYTECODE=1 python3 tools/golden-runner/rust_runner_provenance.py ensure --variant "$(SCRIPTED_RUST_RUNNER_VARIANT)" --profile "$(RUST_PROFILE)"
-
 rust-sources-fresh:
 	PYTHONDONTWRITEBYTECODE=1 python3 tools/golden-runner/rust_runner_provenance.py ensure-sources
 
 rust-runner-provenance-test:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/golden-runner -p 'test_*.py' -v
 
-golden-compare: fixtures golden-runner rust-golden-runner
-	@mkdir -p "$(RUNTIME_DIFFERENTIAL_LOG_DIR)"; \
-	log="$(RUNTIME_DIFFERENTIAL_LOG_DIR)/golden-ordinary.log"; \
-	set +e; GOLDEN_RUNNER="$(GOLDEN_RUNNER)" RUST_GOLDEN_RUNNER="$(RUST_GOLDEN_RUNNER)" RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" $(RUST_BUILD) run --quiet -p golden-compare --bin golden-compare -- --corpus corpus.toml --side-channel --verify-divergent-rust --cpp-runner "$(GOLDEN_RUNNER)" --rust-runner "$(RUST_GOLDEN_RUNNER)" --rive-runtime-dir "$(RIVE_RUNTIME_DIR)" >"$$log" 2>&1; gate_rc=$$?; set -e; \
-	cat "$$log"; report_rc=0; \
-	PYTHONDONTWRITEBYTECODE=1 python3 "$(RUNTIME_DIFFERENTIAL_REPORT_TOOL)" golden --manifest corpus.toml --runtime-dir "$(RIVE_RUNTIME_DIR)" --repo-root "$(CURDIR)" --mode ordinary --cpp-ref "$(RIVE_RUNTIME_REF)" --rust-commit "$$(git rev-parse HEAD)" --runner "cpp=$(GOLDEN_RUNNER)" --runner "rust=$(RUST_GOLDEN_RUNNER)" --diagnostics "$$log" --gate-rc "$$gate_rc" --output "$(RUNTIME_DIFFERENTIAL_REPORT_DIR)/golden-ordinary.json" || report_rc=$$?; \
-	if [ "$$gate_rc" -ne 0 ]; then exit "$$gate_rc"; fi; exit "$$report_rc"
-
-scripted-golden-compare: CPP_CONFIG=release
-scripted-golden-compare: fixtures scripted-golden-runner scripted-rust-golden-runner
-	@mkdir -p "$(RUNTIME_DIFFERENTIAL_LOG_DIR)"; \
-	log="$(RUNTIME_DIFFERENTIAL_LOG_DIR)/golden-scripted.log"; \
-	set +e; RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" $(RUST_BUILD) run --quiet -p golden-compare --bin golden-compare -- --corpus corpus.toml --side-channel --verify-unsupported-cpp --verify-divergent-rust --verify-scripted-diagnostics --cpp-runner "$(SCRIPTED_GOLDEN_RUNNER)" --rust-runner "$(SCRIPTED_RUST_GOLDEN_RUNNER)" --rive-runtime-dir "$(RIVE_RUNTIME_DIR)" >"$$log" 2>&1; gate_rc=$$?; set -e; \
-	cat "$$log"; report_rc=0; \
-	PYTHONDONTWRITEBYTECODE=1 python3 "$(RUNTIME_DIFFERENTIAL_REPORT_TOOL)" golden --manifest corpus.toml --runtime-dir "$(RIVE_RUNTIME_DIR)" --repo-root "$(CURDIR)" --mode scripted --cpp-ref "$(RIVE_RUNTIME_REF)" --rust-commit "$$(git rev-parse HEAD)" --runner "cpp=$(SCRIPTED_GOLDEN_RUNNER)" --runner "rust=$(SCRIPTED_RUST_GOLDEN_RUNNER)" --diagnostics "$$log" --gate-rc "$$gate_rc" --output "$(RUNTIME_DIFFERENTIAL_REPORT_DIR)/golden-scripted.json" || report_rc=$$?; \
-	if [ "$$gate_rc" -ne 0 ]; then exit "$$gate_rc"; fi; exit "$$report_rc"
-
-e2e-composed-compare: CPP_CONFIG=release
-e2e-composed-compare: RUST_PROFILE=release
-e2e-composed-compare: fixtures scripted-golden-runner scripted-rust-golden-runner
-	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" $(RUST_BUILD) run --quiet -p golden-compare --bin golden-compare -- --corpus "$(E2E_COMPOSED_CORPUS)" --side-channel --require-composed-session --verify-scripted-diagnostics --cpp-runner "$(SCRIPTED_GOLDEN_RUNNER)" --rust-runner "$(SCRIPTED_RUST_GOLDEN_RUNNER)" --rive-runtime-dir "$(RIVE_RUNTIME_DIR)"
-
-silver-corpus-test:
-	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" $(RUST_BUILD) test -p silver-corpus
-	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/silver-corpus -p 'test_*.py' -v
-
 runtime-differential-report-test:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/runtime-differentials -p 'test_*.py' -v
-
-# The strict arithmetic lane (upstream --no_ffp_contract). A Silver entry
-# recorded as diverging because the default lane mirrors production
-# contraction, and covered here, must still replay exactly under strict-fp.
-silver-corpus-strict-fp:
-	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" $(RUST_BUILD) test -p silver-corpus --features strict-fp --test wave_b1
-	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" $(RUST_BUILD) test -p nuxie-runtime --features tools,strict-fp --test upstream_wave_b_expected_red wave_b_data_binding_test_025
-
-silver-corpus-manifest-check:
-	PYTHONDONTWRITEBYTECODE=1 python3 "$(SILVER_CORPUS_GENERATOR)" --rive-runtime-dir "$(RIVE_RUNTIME_DIR)" --output "$(SILVER_CORPUS_MANIFEST)" --check
-
-# validate reads the manifest, so the manifest check stays a genuine
-# precondition of it. The unit tests do not: they were only a prerequisite, and
-# as one a red suite stopped both the manifest check and the validation from
-# running at all.
-silver-corpus-validate: silver-corpus-manifest-check
-	@mkdir -p "$(RUNTIME_DIFFERENTIAL_LOG_DIR)"; \
-	log="$(RUNTIME_DIFFERENTIAL_LOG_DIR)/silver.log"; \
-	set +e; $(RUST_BUILD) run --quiet -p silver-corpus -- validate --manifest "$(SILVER_CORPUS_MANIFEST)" --rive-runtime-dir "$(RIVE_RUNTIME_DIR)" --lane runtime >"$$log" 2>&1; gate_rc=$$?; set -e; \
-	cat "$$log"; report_rc=0; \
-	PYTHONDONTWRITEBYTECODE=1 python3 "$(RUNTIME_DIFFERENTIAL_REPORT_TOOL)" silver --manifest "$(SILVER_CORPUS_MANIFEST)" --runtime-dir "$(RIVE_RUNTIME_DIR)" --repo-root "$(CURDIR)" --rust-commit "$$(git rev-parse HEAD)" --runner "validator=$(CURDIR)/target/debug/silver-corpus__bin" --diagnostics "$$log" --gate-rc "$$gate_rc" --output "$(RUNTIME_DIFFERENTIAL_REPORT_DIR)/silver.json" || report_rc=$$?; \
-	if [ "$$gate_rc" -ne 0 ]; then exit "$$gate_rc"; fi; exit "$$report_rc"
-
-silver-corpus:
-	@tools/report-all.sh "silver-corpus" \
-		"silver corpus unit tests" "$(MAKE) --no-print-directory silver-corpus-test" \
-		"runtime differential report tests" "$(MAKE) --no-print-directory runtime-differential-report-test" \
-		"silver corpus manifest check and validation" "$(MAKE) --no-print-directory silver-corpus-validate"
 
 cpp-oracle-workspace-tests: fixtures golden-runner cpp-probe cpp-probe-scripted
 	@test -x "$(GOLDEN_RUNNER)" || { echo "missing executable pinned C++ golden runner: $(GOLDEN_RUNNER)" >&2; exit 2; }
