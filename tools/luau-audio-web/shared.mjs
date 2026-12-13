@@ -102,14 +102,15 @@ export class SharedStore {
         if (!budget || budget.closed) throw Error('shared owner has been released');
         const initial = kind === 'blob' ? bytes(request.bytes) : null;
         const capacity = integer(initial?.length ?? request.capacity ?? request.length, 'shared capacity');
-        const charge = kind === 'snapshot' ? capacity * 2 : capacity;
+        const payloadBytes = kind === 'snapshot' ? capacity * 2 : capacity;
         const count = kind === 'ring' ? 3 : 1;
-        if (capacity > MAX_BYTES || (kind === 'snapshot' && charge > MAX_BYTES) || ((kind === 'ring' || kind === 'snapshot' || kind === 'region') && capacity === 0)) throw Error('invalid shared capacity');
+        if (capacity > MAX_BYTES || (kind === 'snapshot' && payloadBytes > MAX_BYTES) || ((kind === 'ring' || kind === 'snapshot' || kind === 'region') && capacity === 0)) throw Error('invalid shared capacity');
+        // Region atomics need a complete final word, but size remains exact.
+        const storage = kind === 'region' ? Math.ceil(payloadBytes / 4) * 4 : payloadBytes;
+        const charge = HEADER + storage;
         if (charge > budget.maximum - budget.bytes) throw Error('shared memory budget exceeded');
         if (count > 65536 - budget.objects) throw Error('shared object limit exceeded');
-        // Region atomics need a complete final word, but size remains exact.
-        const storage = kind === 'region' ? Math.ceil(charge / 4) * 4 : charge;
-        const o = object({owner: request.owner, id: this.nextId++, kind, capacity, buffer: new SharedArrayBuffer(HEADER + storage)});
+        const o = object({owner: request.owner, id: this.nextId++, kind, capacity, buffer: new SharedArrayBuffer(charge)});
         o.charge = charge; o.count = count;
         if (initial) o.data.set(initial);
         Atomics.store(o.words,REFS,1); this.objects.set(key(o), o); this.rawObjects.set(o.id,o); budget.bytes += charge; budget.objects += count;

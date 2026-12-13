@@ -240,17 +240,38 @@ impl Drop for Handle {
         }
     }
 }
+const HEADER_BYTES: usize = 128;
+
+fn backing_charge(kind: &str, capacity: usize) -> Result<usize, String> {
+    let payload = if kind == "snapshot" {
+        capacity.checked_mul(2).ok_or("invalid shared capacity")?
+    } else {
+        capacity
+    };
+    let storage = if kind == "region" {
+        let rem = payload % 4;
+        if rem == 0 {
+            payload
+        } else {
+            payload
+                .checked_add(4usize.saturating_sub(rem))
+                .ok_or("invalid shared capacity")?
+        }
+    } else {
+        payload
+    };
+    HEADER_BYTES
+        .checked_add(storage)
+        .ok_or_else(|| "invalid shared capacity".into())
+}
+
 fn create(
     kind: &str,
     capacity: usize,
     budget: Arc<SharedBudget>,
     bytes: Option<&[u8]>,
 ) -> Result<Handle, String> {
-    let charge = if kind == "snapshot" {
-        capacity.checked_mul(2).ok_or("invalid shared capacity")?
-    } else {
-        capacity
-    };
+    let charge = backing_charge(kind, capacity)?;
     budget.charge_parent(charge)?;
     let owner = match budget.owner() {
         Ok(owner) => owner,

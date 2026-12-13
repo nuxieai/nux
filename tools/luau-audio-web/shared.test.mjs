@@ -163,13 +163,22 @@ test('PCM callback returns immediately when the producer holds the ring lock',()
     Atomics.store(words,1,0);
 });
 test('decode reservations share the object budget and refund exactly once',()=>{
-    const main=new SharedStore(),owner=main.call({op:'owner.create',maximumBytes:16});
+    const main=new SharedStore(),owner=main.call({op:'owner.create',maximumBytes:144});
     main.call({op:'owner.reserve',owner,bytes:12});
+    // A 5-byte blob backs a 128-byte SAB header + 5 payload bytes = 133 bytes.
     assert.throws(()=>main.call({op:'blob.create',owner,bytes:[1,2,3,4,5]}),/budget/);
     main.call({op:'owner.refund',owner,bytes:12});
     assert.throws(()=>main.call({op:'owner.refund',owner,bytes:12}),/refund/);
     const blob = main.call({op:'blob.create',owner,bytes:[1,2,3,4,5]});
-    assert.equal(main.call({op:'owner.used',owner}), 5);
+    assert.equal(main.call({op:'owner.used',owner}), 133);
     main.call({op:'shared.release',handle:blob});
+    assert.equal(main.call({op:'owner.used',owner}), 0);
+    // Regions align storage up to 4 bytes and empty blobs still charge the 128-byte header.
+    const region = main.call({op:'region.create',owner,capacity:5});
+    assert.equal(main.call({op:'owner.used',owner}), 136);
+    main.call({op:'shared.release',handle:region});
+    const empty = main.call({op:'blob.create',owner,bytes:[]});
+    assert.equal(main.call({op:'owner.used',owner}), 128);
+    main.call({op:'shared.release',handle:empty});
     assert.equal(main.call({op:'owner.used',owner}), 0);
 });

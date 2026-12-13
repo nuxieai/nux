@@ -652,7 +652,33 @@ fn judge(case: &str, header: &Header) -> Verdict {
         }
         if killed.is_some() {
             kill_tree(pid);
-            let _ = child.wait();
+            let _ = child.kill();
+            let reap_deadline = Instant::now() + Duration::from_secs(5);
+            let mut reaped = false;
+            while Instant::now() < reap_deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        reaped = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            if !reaped {
+                return Verdict {
+                    case: case.to_owned(),
+                    failure: Some((
+                        killed.unwrap_or(Kind::Timeout),
+                        format!(
+                            "killed after {:.1}s (child did not exit within 5s)",
+                            started.elapsed().as_secs_f64()
+                        ),
+                    )),
+                    outcome: String::new(),
+                    elapsed: started.elapsed(),
+                    peak_kib,
+                };
+            }
             break None;
         }
         std::thread::sleep(SAMPLE_INTERVAL);

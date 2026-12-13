@@ -722,7 +722,10 @@ impl Core {
                 stack.push(mt);
             }
             let mut cursor = 0usize;
-            while let Some((next, _, v)) = self.heap.table(t).next_from(cursor) {
+            while let Some((next, k, v)) = self.heap.table(t).next_from(cursor) {
+                if let Value::Table(child) = k {
+                    stack.push(child);
+                }
                 if let Value::Table(child) = v {
                     stack.push(child);
                 }
