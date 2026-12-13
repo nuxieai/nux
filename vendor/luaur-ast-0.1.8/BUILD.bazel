@@ -55,7 +55,7 @@ rust_library(
     compile_data = _compile_data,
     edition = "2021",
     version = "0.1.8",
-    crate_features = ["default", "std"],
+    crate_features = [],
     deps = ["//vendor/luaur-common-0.1.8:luaur-common__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luaur-ast"),
     rustc_env = dict({"CARGO_PKG_NAME": "luaur-ast"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),

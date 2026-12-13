@@ -5,14 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Scripting for the Rive Rust runtime on the safe Luau VM (nuxie-luau-vm)."
-build = "build.rs"
 
 [features]
 # `luau` is the scripting host on the safe Luau VM (`crates/nuxie-luau-vm`,
 # docs/luau-safe-vm-plan.md, Phase 3). Default-on so `cargo test --workspace`
 # and the editor ProductHost exercise the same VM. Build with
 # `--no-default-features` for the envelope-parsing target/runtime subset.
-# Host build dependencies may still precompile embedded Luau helpers.
+# Embedded Luau helpers are committed as precompiled bytecode under
+# `src/vm/embedded/` so builds without `compiler` never compile `luaur-*`.
 default = ["luau", "compiler", "js-host-seed"]
 # Explicit upstream --no_ffp_contract mode for shared native Color arithmetic.
 strict-fp = ["nuxie-runtime/strict-fp"]
@@ -75,10 +75,6 @@ luaur-compiler = "=0.1.8"
 image-webp = "0.2.4"
 sha2 = "0.10"
 runtime-test-support = { path = "../../tools/runtime-test-support" }
-
-[build-dependencies]
-luaur-common = "=0.1.8"
-luaur-compiler = "=0.1.8"
 
 # The abort-profile probe on the safe VM; run it with and without
 # -Cpanic=abort (see the example's header).

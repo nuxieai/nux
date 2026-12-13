@@ -7,7 +7,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-build = "build.rs"
+build = false
 
 [lib]
 path = "lib.rs"
@@ -47,7 +47,3 @@ path = "lib.rs"
 "image-webp" = { "version" = "0.2.4" }
 "sha2" = { "version" = "0.10" }
 "runtime-test-support" = { "path" = "../runtime-test-support" }
-
-[build-dependencies]
-"luaur-common" = { "version" = "=0.1.8", "path" = "../luaur-common", "default-features" = false, "features" = ["__bazel_dependency_default"] }
-"luaur-compiler" = { "version" = "=0.1.8", "path" = "../luaur-compiler", "default-features" = false, "features" = ["__bazel_dependency_default"] }

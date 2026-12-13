@@ -13,7 +13,6 @@ pub(crate) struct RendererBindings {
     render_context: PersistentRenderContext,
     routing: Rc<RefCell<ScriptingRouting>>,
     open_canvas_frames: Rc<RefCell<OpenCanvasFrames>>,
-    pub(super) view_model_frame_context: ScriptViewModelFrameContext,
 }
 
 #[derive(Default)]
@@ -41,12 +40,11 @@ impl Default for OpenCanvasFrames {
 }
 
 impl RendererBindings {
-    pub(crate) fn new(view_model_frame_context: ScriptViewModelFrameContext) -> Self {
+    pub(super) fn new(_view_model_frame_context: ScriptViewModelFrameContext) -> Self {
         Self {
             render_context: PersistentRenderContext::default(),
             routing: Rc::default(),
             open_canvas_frames: Rc::default(),
-            view_model_frame_context,
         }
     }
 
@@ -68,6 +66,7 @@ impl RendererBindings {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn open_canvas_frame_count(&self) -> usize {
         self.open_canvas_frames.borrow().frames.len()
     }
@@ -153,10 +152,10 @@ impl RendererBindings {
     }
     pub(crate) fn route_to_import_factory(&self, factory: &mut dyn RenderFactory) {
         self.render_context.adopt(factory);
-        if self.render_context_is_late_bound() {
-            if let Some(context) = factory.render_context() {
-                self.set_render_context(Some(context));
-            }
+        if self.render_context_is_late_bound()
+            && let Some(context) = factory.render_context()
+        {
+            self.set_render_context(Some(context));
         }
     }
 

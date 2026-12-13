@@ -72,7 +72,7 @@ pub use conversion::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti};
 
 /// Compiles Luau source as `Lua::load` does (the product flag profile).
 #[cfg(feature = "compiler")]
-pub use state::{Chunk, compile};
+pub use state::{Chunk, compile, compile_raw};
 
 /// The safe VM itself, for the code that needs what the old binding crate
 /// exposed only through raw hatches (seam rows R24 to R29: tagged plain-data

@@ -16,16 +16,15 @@ use nuxie_runtime::{HostOwnerToken, RuntimeFontAssetOwners, ScriptFont};
 use super::host_memory_budget::HostMemoryCharge;
 
 #[derive(Clone, Default)]
-struct ScriptedFontAssetOwners(Option<Arc<RuntimeFontAssetOwners>>);
+struct ScriptedFontAssetOwners {
+    _owners: Option<Arc<RuntimeFontAssetOwners>>,
+}
 
 impl ScriptedFontAssetOwners {
     fn set(lua: &Lua, owners: Arc<RuntimeFontAssetOwners>) {
-        lua.set_app_data(Self(Some(owners)));
-    }
-
-    fn for_lua(lua: &Lua) -> Option<Arc<RuntimeFontAssetOwners>> {
-        lua.app_data_ref::<Self>()
-            .and_then(|owners| owners.0.clone())
+        lua.set_app_data(Self {
+            _owners: Some(owners),
+        });
     }
 }
 
@@ -37,45 +36,10 @@ impl ScriptedFontAssetOwners {
 /// in this wrapper, a derived font, a Text's runs, a view-model property or
 /// anything the runtime binds it to.
 pub(super) struct ScriptedFont {
-    font_bytes: Arc<[u8]>,
     font: ScriptFont,
 }
 
 impl ScriptedFont {
-    fn from_asset(lua: &Lua, font: ScriptFont) -> Option<Self> {
-        let font = if let Some(native) = font
-            .asset_global_id()
-            .and_then(|id| ScriptedFontAssetOwners::for_lua(lua)?.native_font(id))
-        {
-            font.with_native_font(native)
-        } else {
-            font
-        };
-        let font_bytes = font
-            .live_font_bytes_arc()
-            .cloned()
-            .or_else(|| {
-                let asset_global_id = font.asset_global_id()?;
-                ScriptedFontAssetOwners::for_lua(lua)?.get(asset_global_id)
-            })
-            .or_else(|| font.native_font().map(|_| Arc::from([])))?;
-        let font = font.with_resolved_font_bytes(font_bytes.clone());
-        let font = if font.native_font().is_none() {
-            font.with_native_font(HbFont::decode(&font_bytes)?)
-        } else {
-            font
-        };
-        Some(Self { font_bytes, font })
-    }
-
-    pub(super) fn font_bytes(&self) -> Arc<[u8]> {
-        Arc::clone(&self.font_bytes)
-    }
-
-    pub(super) fn font(&self) -> ScriptFont {
-        self.font.clone()
-    }
-
     pub(super) fn native(&self) -> Result<FontRef> {
         self.font
             .native_font()
@@ -83,7 +47,6 @@ impl ScriptedFont {
     }
     pub(super) fn from_native(font: FontRef) -> Self {
         Self {
-            font_bytes: Arc::from([]),
             font: ScriptFont::from_native_font(font),
         }
     }
@@ -232,16 +195,6 @@ pub(super) fn register(lua: &Lua) -> Result<()> {
 
 pub(super) fn set_font_asset_owners(lua: &Lua, owners: Arc<RuntimeFontAssetOwners>) {
     ScriptedFontAssetOwners::set(lua, owners);
-}
-
-pub(super) fn create_asset_font(lua: &Lua, font: ScriptFont) -> Result<Option<AnyUserData>> {
-    ScriptedFont::from_asset(lua, font)
-        .map(|font| {
-            let userdata = lua.create_userdata(font)?;
-            prepare_font(lua, &userdata)?;
-            Ok(userdata)
-        })
-        .transpose()
 }
 
 pub(super) fn push_font(lua: &Lua, font: FontRef) -> Result<AnyUserData> {

@@ -372,13 +372,6 @@ pub(super) fn installed_registry(lua: &Lua) -> Option<Rc<ImageDecodeRegistry>> {
         .map(|owner| Rc::clone(&owner.0))
 }
 
-pub(super) fn has_pending_work(lua: &Lua) -> bool {
-    let Some(owner) = lua.app_data_ref::<ImageDecodeRegistryOwner>() else {
-        return false;
-    };
-    registry_has_pending_work(&owner.0)
-}
-
 pub(super) fn registry_has_pending_work(registry: &ImageDecodeRegistry) -> bool {
     // The wasm32-unknown-unknown lane uses the same Rust decoder and pool;
     // there are no browser-native requests outside this owner to count.
@@ -394,11 +387,6 @@ pub(super) fn poll_completed(lua: &Lua) -> Result<bool> {
     poll_completed_limit(lua, usize::MAX)
 }
 
-pub(super) fn pending_completion_sequence(lua: &Lua) -> Option<u64> {
-    let owner = lua.app_data_ref::<ImageDecodeRegistryOwner>()?;
-    registry_pending_completion_sequence(&owner.0)
-}
-
 pub(super) fn registry_pending_completion_sequence(registry: &ImageDecodeRegistry) -> Option<u64> {
     let completions = lock_unpoisoned(&registry.completions);
     completions.front().map(|completion| match completion {
@@ -406,10 +394,6 @@ pub(super) fn registry_pending_completion_sequence(registry: &ImageDecodeRegistr
             *sequence
         }
     })
-}
-
-pub(super) fn poll_next_completed(lua: &Lua) -> Result<bool> {
-    poll_completed_limit(lua, 1)
 }
 
 fn poll_completed_limit(lua: &Lua, limit: usize) -> Result<bool> {

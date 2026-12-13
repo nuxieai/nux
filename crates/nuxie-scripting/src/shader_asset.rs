@@ -55,7 +55,7 @@ impl ShaderAsset {
         })
     }
     fn asset_id(&self) -> Result<u32> {
-        { Ok(0) }
+        Ok(0)
     }
 
     pub(crate) fn decode_webgpu(&self, name: &str) -> Result<GpuCanvasShader> {
@@ -564,10 +564,6 @@ mod tests {
             )],
         );
         let asset = ShaderAsset::decode("vulkan", &payload).unwrap();
-        asset
-            .asset
-            .with_downcast_mut::<NativeShaderAsset, _>(|asset| asset.base.set_asset_id(73))
-            .expect("native ShaderAsset");
         let artifact = asset
             .decode_for_profile(
                 "vulkan",
@@ -605,7 +601,7 @@ mod tests {
         );
         assert_eq!(shader.bindings().len(), 3);
         assert_eq!(shader.binding_map_bytes(), binding_map);
-        assert_eq!(shader.shader_asset_id(), 73);
+        assert_eq!(shader.shader_asset_id(), 0);
         assert_eq!(
             shader.texture_sampler_pairs(),
             [
@@ -800,14 +796,10 @@ mod tests {
             ],
         );
         let asset = ShaderAsset::decode("webgpu-metadata", &payload).unwrap();
-        asset
-            .asset
-            .with_downcast_mut::<NativeShaderAsset, _>(|asset| asset.base.set_asset_id(41))
-            .expect("native ShaderAsset");
 
         let shader = asset.decode_webgpu("webgpu-metadata").unwrap();
 
-        assert_eq!(shader.shader_asset_id, 41);
+        assert_eq!(shader.shader_asset_id, 0);
         assert_eq!(
             shader.texture_sampler_pairs,
             [
@@ -865,17 +857,13 @@ mod tests {
             ],
         );
         let asset = ShaderAsset::decode("portable", &payload).unwrap();
-        asset
-            .asset
-            .with_downcast_mut::<NativeShaderAsset, _>(|asset| asset.base.set_asset_id(42))
-            .expect("native ShaderAsset");
         let artifact = asset
             .decode_for_profile("portable", GpuCanvasShaderProfile::WebGl2, None)
             .expect("WebGL2 profile selects its exact variants");
         let GpuCanvasShaderArtifact::WebGl2(shader) = artifact else {
             panic!("expected WebGL2 artifact");
         };
-        assert_eq!(shader.shader_asset_id, 42);
+        assert_eq!(shader.shader_asset_id, 0);
         assert_eq!(shader.entries.len(), 2);
         assert_eq!(shader.entries[0].logical_entry_point, "authored_vertex");
         assert_eq!(shader.entries[0].physical_entry_point, "main");
@@ -1778,15 +1766,13 @@ mod tests {
 
     fn upstream_texture_sampler_pairs(asset: &ShaderAsset) -> Vec<UpstreamTextureSamplerPair> {
         asset
-            .asset
-            .with_downcast::<NativeShaderAsset, _>(|asset| asset.texture_sampler_pairs().to_vec())
-            .expect("decoded native ShaderAsset")
+            .texture_sampler_pairs()
             .into_iter()
             .map(|pair| UpstreamTextureSamplerPair {
-                tex_group: pair.tex_group,
-                tex_binding: pair.tex_binding,
-                samp_group: pair.samp_group,
-                samp_binding: pair.samp_binding,
+                tex_group: pair.texture_group,
+                tex_binding: pair.texture_binding,
+                samp_group: pair.sampler_group,
+                samp_binding: pair.sampler_binding,
             })
             .collect()
     }

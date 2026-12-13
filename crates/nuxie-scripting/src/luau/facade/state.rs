@@ -1100,11 +1100,11 @@ impl Chunk {
     }
 }
 
-/// Compiles Luau source with the vendored compiler under the product flag
-/// profile and the old binding crate's default options (optimization 1, debug
-/// 1).
+/// Compiles Luau source into raw bytecode bytes (including leading `0`
+/// diagnostic blobs on syntax errors) without calling the C `luau_compile`
+/// entry point.
 #[cfg(feature = "compiler")]
-pub fn compile(source: &[u8]) -> Result<Vec<u8>> {
+pub fn compile_raw(source: &[u8]) -> Vec<u8> {
     use luaur_ast::records::parse_options::ParseOptions;
     use luaur_bytecode::records::bytecode_encoder::BytecodeEncoder;
     use luaur_compiler::functions::compile::compile_bytes;
@@ -1123,7 +1123,15 @@ pub fn compile(source: &[u8]) -> Result<Vec<u8>> {
         &ParseOptions::default(),
         &mut encoder as *mut dyn BytecodeEncoder,
     );
-    let bytes = blob.into_bytes();
+    blob.into_bytes()
+}
+
+/// Compiles Luau source with the vendored compiler under the product flag
+/// profile and the old binding crate's default options (optimization 1, debug
+/// 1).
+#[cfg(feature = "compiler")]
+pub fn compile(source: &[u8]) -> Result<Vec<u8>> {
+    let bytes = compile_raw(source);
     match bytes.split_first() {
         Some((0, message)) => {
             let message = String::from_utf8_lossy(message).into_owned();

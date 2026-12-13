@@ -105,16 +105,6 @@ impl ScriptedPath {
         self.dirty = true;
     }
 
-    pub(super) fn with_render_raw_path_mut<R>(
-        &mut self,
-        f: impl FnOnce(&mut RenderRawPath) -> R,
-    ) -> R {
-        let mut render_path = to_render_raw_path(&self.raw_path);
-        let result = f(&mut render_path);
-        self.raw_path = from_render_raw_path(&render_path);
-        result
-    }
-
     /// The first point that is not finite, written out.
     pub(super) fn non_finite_point(&self) -> Option<String> {
         super::non_finite::first_non_finite_point(
@@ -706,14 +696,9 @@ mod upstream_scripted_path_tests {
                 )
                 .unwrap();
             assert!(
-                call_path_effect_update(
-                    &table,
-                    RenderRawPath::new(),
-                    ScriptNode::snapshot(None, None),
-                    None,
-                )
-                .unwrap()
-                .is_none()
+                call_path_effect_update(&table, RenderRawPath::new(), ScriptNode::default(), None,)
+                    .unwrap()
+                    .is_none()
             );
         }
         let empty: Table = vm
@@ -725,16 +710,11 @@ mod upstream_scripted_path_tests {
             )
             .unwrap();
         assert!(
-            call_path_effect_update(
-                &empty,
-                RenderRawPath::new(),
-                ScriptNode::snapshot(None, None),
-                None,
-            )
-            .unwrap()
-            .expect("valid empty Path")
-            .verbs()
-            .is_empty()
+            call_path_effect_update(&empty, RenderRawPath::new(), ScriptNode::default(), None,)
+                .unwrap()
+                .expect("valid empty Path")
+                .verbs()
+                .is_empty()
         );
 
         let identity: Table = vm
@@ -747,7 +727,7 @@ mod upstream_scripted_path_tests {
         source.move_to(0.0, 0.0);
         source.line_to(10.0, 0.0);
         assert_eq!(
-            call_path_effect_update(&identity, source, ScriptNode::snapshot(None, None), None)
+            call_path_effect_update(&identity, source, ScriptNode::default(), None)
                 .unwrap()
                 .expect("valid input PathData")
                 .verbs()
@@ -764,42 +744,15 @@ mod upstream_scripted_path_tests {
             )
             .unwrap();
         assert!(
-            call_path_effect_update(
-                &throwing,
-                RenderRawPath::new(),
-                ScriptNode::snapshot(None, None),
-                None,
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("path update failed")
+            call_path_effect_update(&throwing, RenderRawPath::new(), ScriptNode::default(), None,)
+                .unwrap_err()
+                .to_string()
+                .contains("path update failed")
         );
     }
 
-    #[allow(unsafe_code)]
     fn compile_source(source: &str) -> Vec<u8> {
-        use luaur_compiler::functions::luau_compile::luau_compile;
-
-        luaur_common::set_all_flags(true);
-        let mut output_size = 0;
-        let output = luau_compile(
-            source.as_ptr().cast(),
-            source.len(),
-            std::ptr::null_mut(),
-            &mut output_size,
-        );
-        assert!(!output.is_null());
-        assert_ne!(output_size, 0);
-        // SAFETY: luau_compile returns a malloc allocation of output_size bytes.
-        let bytecode =
-            unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) }.to_vec();
-        unsafe extern "C" {
-            fn free(pointer: *mut std::ffi::c_void);
-        }
-        // SAFETY: output is the allocation returned by luau_compile above.
-        unsafe { free(output.cast()) };
-        assert_ne!(bytecode.first(), Some(&0));
-        bytecode
+        crate::luau::compile(source.as_bytes()).expect("compile test Luau source")
     }
 
     fn eval<R: FromLuaMulti>(source: &str) -> R {
@@ -1184,7 +1137,7 @@ mod budget_tests {
     use crate::luau::AnyUserData;
     use crate::vm::{ScriptExecutionLimits, ScriptVm};
     use nuxie_render_api::{PersistentFactory, RecordingFactory};
-    use nuxie_runtime::mechanical_port::source::math::raw_path::RawPath;
+    use nuxie_runtime::source::math::raw_path::RawPath;
 
     struct Vm {
         vm: ScriptVm,

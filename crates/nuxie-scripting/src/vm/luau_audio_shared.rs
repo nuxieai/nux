@@ -268,23 +268,23 @@ impl RingBytes {
         self.0.len()
     }
     /// The storage from `at` to the end, then from the start to `at`.
-    fn from(&self, at: usize) -> impl Iterator<Item = &u8> {
+    fn bytes_from(&self, at: usize) -> impl Iterator<Item = &u8> {
         let at = at.min(self.capacity());
         let (front, back) = self.0.split_at_checked(at).unwrap_or_default();
         back.iter().chain(front)
     }
-    fn from_mut(&mut self, at: usize) -> impl Iterator<Item = &mut u8> {
+    fn bytes_from_mut(&mut self, at: usize) -> impl Iterator<Item = &mut u8> {
         let at = at.min(self.capacity());
         let (front, back) = self.0.split_at_mut_checked(at).unwrap_or_default();
         back.iter_mut().chain(front)
     }
     fn write(&mut self, at: usize, bytes: &[u8]) {
-        for (slot, byte) in self.from_mut(at).zip(bytes) {
+        for (slot, byte) in self.bytes_from_mut(at).zip(bytes) {
             *slot = *byte;
         }
     }
     fn read(&self, at: usize, out: &mut [u8]) {
-        for (byte, slot) in out.iter_mut().zip(self.from(at)) {
+        for (byte, slot) in out.iter_mut().zip(self.bytes_from(at)) {
             *byte = *slot;
         }
     }
@@ -350,6 +350,7 @@ impl std::fmt::Debug for SharedRing {
     }
 }
 impl SharedRing {
+    #[cfg(test)]
     pub fn new(capacity: usize) -> Result<Self, String> {
         Self::with_budget(capacity, Arc::new(SharedBudget::default()))
     }
@@ -512,7 +513,7 @@ impl SharedRing {
                 continue;
             }
             encoded.clear();
-            encoded.extend(state.bytes.from(start).take(size));
+            encoded.extend(state.bytes.bytes_from(start).take(size));
             let holds = state.holds.remove(&head).unwrap_or_default();
             state.pop(payload.saturating_add(4));
             drop(state);
@@ -631,6 +632,7 @@ impl std::fmt::Debug for SharedSnapshot {
     }
 }
 impl SharedSnapshot {
+    #[cfg(test)]
     pub fn new(capacity: usize) -> Result<Self, String> {
         Self::with_budget(capacity, Arc::new(SharedBudget::default()))
     }
@@ -658,9 +660,13 @@ impl SharedSnapshot {
             charge,
         })
     }
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn seq(&self) -> u64 {
         loop {
             let Some(published) = self.state.published() else {
@@ -1285,7 +1291,7 @@ impl SharedRegion {
         !self.closed.load(Ordering::SeqCst) && self.poisoned.load(Ordering::SeqCst)
     }
     fn word(&self, offset: usize) -> Result<&AtomicU32, String> {
-        if offset % 4 != 0 || offset.checked_add(4).is_none_or(|end| end > self.size()) {
+        if !offset.is_multiple_of(4) || offset.checked_add(4).is_none_or(|end| end > self.size()) {
             return Err("invalid shared region atomic offset".into());
         }
         self.words

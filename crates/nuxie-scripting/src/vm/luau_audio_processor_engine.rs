@@ -16,9 +16,7 @@ pub(super) use browser_kernel::BrowserKernel;
 mod safe;
 use safe::SafeProcessor as Processor;
 
-pub(super) use super::luau_audio_shared::{
-    SharedBlob, SharedRegion, SharedRing, SharedSnapshot, SharedValue,
-};
+pub(super) use super::luau_audio_shared::{SharedRing, SharedSnapshot, SharedValue};
 use nuxie_runtime::source::r#async::work_pool::{vm_completions_queued, vm_completions_taken};
 use nuxie_runtime::{AudioEngine, AudioRenderer, AudioRendererNode};
 
@@ -353,10 +351,10 @@ impl Owner {
         if transitioned.is_ok() {
             self.shared.notify();
         }
-        if let Some(node) = lock(&self.node).take() {
-            if let Some(engine) = self.engine.as_ref() {
-                engine.detach_renderer(node);
-            }
+        if let Some(node) = lock(&self.node).take()
+            && let Some(engine) = self.engine.as_ref()
+        {
+            engine.detach_renderer(node);
         }
         // Wait for an in-flight host pull before dropping its VM, as native
         // detachRenderer does for a device callback.
@@ -695,26 +693,10 @@ fn submit_initialization(job: InitJob) -> Result<(), String> {
 
 #[cfg(all(test, feature = "compiler"))]
 mod tests {
+    use super::super::luau_audio_shared::{SharedBlob, SharedRegion};
     use super::*;
-    #[allow(unsafe_code)]
     fn compile(source: &str) -> Arc<[u8]> {
-        luaur_common::set_all_flags(true);
-        let mut size = 0;
-        let bytes = luaur_compiler::functions::luau_compile::luau_compile(
-            source.as_ptr().cast(),
-            source.len(),
-            std::ptr::null_mut(),
-            &mut size,
-        );
-        assert!(!bytes.is_null());
-        let result: Arc<[u8]> = unsafe { std::slice::from_raw_parts(bytes.cast(), size) }.into();
-        unsafe extern "C" {
-            fn free(pointer: *mut std::ffi::c_void);
-        }
-        unsafe {
-            free(bytes.cast());
-        }
-        result
+        crate::luau::compile_raw(source.as_bytes()).into()
     }
     fn shared() -> Arc<Shared> {
         Arc::new(Shared::new(RUNNING))

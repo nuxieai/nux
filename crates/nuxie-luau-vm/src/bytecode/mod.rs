@@ -11,6 +11,7 @@
 //! product uses emits them.
 
 pub(crate) mod load;
+pub(crate) mod validate;
 pub(crate) mod verify;
 
 use crate::value::{ProtoId, StrId, Value};

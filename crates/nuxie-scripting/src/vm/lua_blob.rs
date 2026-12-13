@@ -35,10 +35,6 @@ impl ScriptedBlob {
     pub(super) fn from_asset(asset: Arc<RuntimeBlobAsset>) -> Self {
         Self(asset)
     }
-
-    pub(super) fn asset(&self) -> Arc<RuntimeBlobAsset> {
-        Arc::clone(&self.0)
-    }
 }
 
 /// File-owned BlobAsset values visible to `Context:blob`.
@@ -100,20 +96,20 @@ pub(crate) struct ScopedAssetReference {
 
 impl ScopedAssetReference {
     pub(crate) fn new(lua: &Lua, reference: &str) -> Self {
-        if let Some(rest) = reference.strip_prefix("lib:") {
-            if let Some((label, path)) = rest.split_once('/') {
-                return Self {
-                    label: label.to_owned(),
-                    path: path.to_owned(),
-                    scope_prefix: String::new(),
-                    bare: String::new(),
-                };
-            }
+        if let Some(rest) = reference.strip_prefix("lib:")
+            && let Some((label, path)) = rest.split_once('/')
+        {
+            return Self {
+                label: label.to_owned(),
+                path: path.to_owned(),
+                scope_prefix: String::new(),
+                bare: String::new(),
+            };
         }
         let scope_prefix = super::caller_chunk_source(lua)
             .and_then(|chunkname| {
                 let slash = chunkname.find('/')?;
-                let first = &chunkname[..slash];
+                let first = chunkname.get(..slash)?;
                 first
                     .find('@')
                     .filter(|at| *at > 0)

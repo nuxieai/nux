@@ -138,7 +138,6 @@ pub(super) fn resolve_stage_entry(
 #[derive(Clone)]
 pub(super) struct Layout {
     pub resource: AnyResourceHandle,
-    pub group: u32,
 }
 impl UserData for Layout {}
 
@@ -174,7 +173,7 @@ pub(super) fn auto_layouts(
                 vertex_entry,
                 fragment_entry,
             )
-            .map(|resource| Layout { resource, group })
+            .map(|resource| Layout { resource })
         } else {
             None
         };
@@ -266,6 +265,6 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         // Release the context before allocating in the VM: a collection step there
         // can drop other GPU userdata, which must find the context free.
         drop(context);
-        lua.create_userdata(Layout { resource, group })
+        lua.create_userdata(Layout { resource })
     })
 }

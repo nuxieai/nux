@@ -46,10 +46,6 @@ impl ScriptViewModelFrameContext {
             .unwrap_or_default()
     }
 
-    pub(super) fn install(&self, lua: &Lua) {
-        lua.set_app_data(self.clone());
-    }
-
     pub(super) fn enter_owner(
         &self,
         owner: ScriptedPropertyListenerOwner,
@@ -80,6 +76,25 @@ pub(super) struct ScriptedContext {
 }
 
 impl ScriptedContext {
+    #[cfg(test)]
+    pub(super) fn new(
+        lua: &Lua,
+        model: Rc<RefCell<Option<ScriptViewModel>>>,
+        parents: Vec<Option<ScriptViewModel>>,
+        missing_requested_data: Rc<Cell<bool>>,
+        gpu_canvas: Option<GpuCanvasContextBindings>,
+    ) -> Self {
+        Self::new_with_lifetime(
+            lua,
+            model,
+            Rc::new(Cell::new(false)),
+            parents,
+            missing_requested_data,
+            gpu_canvas,
+            Rc::new(Cell::new(true)),
+        )
+    }
+
     pub(super) fn new_with_lifetime(
         _lua: &Lua,
         _model: Rc<RefCell<Option<ScriptViewModel>>>,
@@ -141,16 +156,6 @@ impl ScriptedContext {
     pub(super) fn failed_generator(&self) {
         self.alive.set(false);
     }
-
-    pub(super) fn take_mark_needs_update(&self) -> bool {
-        self.mark_needs_update_requested.replace(false)
-    }
-
-    pub(super) fn dispose(&self) {
-        self.alive.set(false);
-    }
-
-    pub(super) fn invalidate_cached_view_models(&self) {}
 
     fn require_live(&self, method: &str) -> Result<()> {
         if self.alive.get() {

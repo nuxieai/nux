@@ -35,6 +35,7 @@ pub(super) fn methods_first_index(
 
 /// `__index` that calls `numeric(self, key)` for number keys and
 /// `fallback(self, key)` for every other key.
+#[cfg(test)]
 pub(super) fn numbers_first_index(
     lua: &Lua,
     numeric: Function,
@@ -71,8 +72,8 @@ pub(super) fn function_source(lua: &Lua, function: &Function) -> String {
     info.call(function.clone()).expect("debug.info")
 }
 
-#[allow(dead_code)]
-const HOST_DISPATCH_SOURCE: &str = r#"
+#[cfg(all(test, feature = "compiler"))]
+pub(super) const HOST_DISPATCH_SOURCE: &str = r#"
 return {
     methodsFirst = function(methods, fallback)
         return function(self, key)

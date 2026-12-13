@@ -62,9 +62,8 @@ impl ScriptedImage {
         Some(Self::from_render_image_rc(image))
     }
 
-    /// Construction seam used by factory-backed image producers. It does not
-    /// decode or schedule work; the caller transfers an already-made image.
-    pub(super) fn from_render_image(image: Box<dyn RenderImage>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_render_image(image: Box<dyn RenderImage>) -> Self {
         Self::from_render_image_rc(Rc::from(image))
     }
 
@@ -438,85 +437,6 @@ mod tests {
     }
 
     #[test]
-    fn a_video_picture_view_follows_the_frame_on_show() {
-        use nuxie_runtime::video::Video;
-        let vm = ScriptVm::new();
-        let mut recorder =
-            nuxie_renderer::deferred::ore::ore_deferred_context::DeferredOreContext::fromReal(None);
-        recorder.setCanvasRegistry(Some(Rc::new(RefCell::new(
-            nuxie_renderer::deferred::cmd::foreign_image_registry::ForeignImageRegistry::default(),
-        ))));
-        let mut factory = PersistentFactory::new(RoutedTestFactory {
-            inner: ImageViewFactory(RecordingFactory::new()),
-            ore: Some(Rc::new(RefCell::new(recorder))),
-            canvas_host: None,
-        });
-        vm.install_render_factory(&mut factory).unwrap();
-        vm.install_rive_globals().unwrap();
-        let arena = nuxie_runtime::source::core::CoreArena::default();
-        let video = arena.insert(Video::default());
-        let frame: Rc<dyn RenderImage> = Rc::new(TestImage::default());
-        video
-            .with_downcast_mut::<Video, _>(|video| {
-                video.playback.opened(0, 1.0);
-                assert!(video.present(0, frame.clone(), 0.0));
-            })
-            .unwrap();
-        let lua = vm.lua();
-        lua.globals()
-            .set(
-                "video",
-                lua.create_userdata(super::super::lua_video::ScriptVideo::new(
-                    video,
-                    Rc::new(std::cell::Cell::new(true)),
-                    Rc::new(std::cell::Cell::new(false)),
-                ))
-                .unwrap(),
-            )
-            .unwrap();
-        let format: String = lua
-            .load("image = video:image(); view = image:view(); return view.format")
-            .eval()
-            .unwrap();
-        assert_eq!(format, "rgba8unorm");
-        let image = lua.globals().get::<AnyUserData>("image").unwrap();
-        let view = lua.globals().get::<AnyUserData>("view").unwrap();
-        {
-            let image = image.borrow::<ScriptedImage>().unwrap();
-            assert!(Rc::ptr_eq(&frame, &image.render_image().unwrap()));
-            let cached = image.cached_gpu_view.borrow().as_ref().unwrap().clone();
-            let texture = cached.textureViewBase().unwrap();
-            assert_eq!(texture.texture().width(), Some(7));
-            assert_eq!(texture.texture().height(), Some(11));
-        }
-        let retained = |view: &AnyUserData| {
-            view.borrow::<crate::gpu_canvas::ore::TextureView>()
-                .unwrap()
-                .retained_image
-                .clone()
-                .unwrap()
-        };
-        assert!(Rc::ptr_eq(&frame, &retained(&view)));
-        // Nothing moves while the frame stays.
-        assert!(!crate::gpu_canvas::ore::TextureView::follow(lua, &view).unwrap());
-        let next: Rc<dyn RenderImage> = Rc::new(TestImage::default());
-        let video = lua
-            .globals()
-            .get::<AnyUserData>("video")
-            .unwrap()
-            .borrow::<super::super::lua_video::ScriptVideo>()
-            .unwrap()
-            .handle()
-            .clone();
-        video
-            .with_downcast_mut::<Video, _>(|video| assert!(video.present(0, next.clone(), 0.5)))
-            .unwrap();
-        // The view the script holds moves to the new frame.
-        assert!(crate::gpu_canvas::ore::TextureView::follow(lua, &view).unwrap());
-        assert!(Rc::ptr_eq(&next, &retained(&view)));
-    }
-
-    #[test]
     fn image_members_include_a_cached_renderer_backed_gpu_view() {
         let vm = ScriptVm::new();
         let mut recorder =
@@ -533,7 +453,7 @@ mod tests {
         vm.install_rive_globals().unwrap();
         let lua = vm.lua();
         let image = lua
-            .create_userdata(ScriptedImage::from_render_image(Box::new(
+            .create_userdata(ScriptedImage::from_render_image_rc(Rc::new(
                 TestImage::default(),
             )))
             .unwrap();

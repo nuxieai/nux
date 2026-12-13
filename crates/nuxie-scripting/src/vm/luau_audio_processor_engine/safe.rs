@@ -979,7 +979,7 @@ fn pcm_reader(ctx: &mut HostedCtx<'_, AudioHost>) -> Result<usize, HostError> {
         vm.collect_step(-1);
         vm.drain_freed_natives(AudioHost::release_native);
     }
-    let (mut stack, host) = ctx.split();
+    let (_stack, host) = ctx.split();
     if !host.pcm_reader_fits(record) {
         return Err(error(format!(
             "script VM exceeded its {}-byte host memory budget",

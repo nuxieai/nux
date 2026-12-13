@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub(super) const HEADER_BYTES: usize = 16;
 pub(super) const RECORD_LAST: u32 = 1;
+#[cfg(test)]
 pub(super) const RECORD_DISCONTINUITY: u32 = 2;
 #[derive(Clone, Debug)]
 pub(super) struct PcmStreamDescriptor {
@@ -69,6 +70,7 @@ impl PcmStreamDescriptor {
     pub fn bump_generation(&self) -> Result<u32, String> {
         self.seeks.atomic_add(0, 1).map(|n| n.wrapping_add(1))
     }
+    #[cfg(test)]
     pub fn reader_count(&self) -> Result<u32, String> {
         self.seeks.atomic_load(4)
     }

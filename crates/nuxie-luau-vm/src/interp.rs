@@ -1637,17 +1637,22 @@ impl Core {
                                         Value::LightUserdata(next as u64, LU_TAG_ITERATOR)
                                     );
                                     set_reg!(ra.saturating_add(3), key);
-                                    set_reg!(ra.saturating_add(4), value);
+                                    if (aux & 0xff) >= 2 {
+                                        set_reg!(ra.saturating_add(4), value);
+                                    }
                                     pc = jump(pc, insn_d(insn));
                                 }
                                 None => pc = pc.saturating_add(1),
                             }
                         } else {
                             let call = base.saturating_add(ra).saturating_add(3);
-                            set_reg!(ra.saturating_add(5), reg!(ra.saturating_add(2)));
-                            set_reg!(ra.saturating_add(4), reg!(ra.saturating_add(1)));
-                            set_reg!(ra.saturating_add(3), reg!(ra));
+                            let func = reg!(ra);
+                            let state = reg!(ra.saturating_add(1));
+                            let control = reg!(ra.saturating_add(2));
                             self.ensure_stack(call.saturating_add(3).saturating_add(MIN_STACK))?;
+                            self.set(call.saturating_add(2), control);
+                            self.set(call.saturating_add(1), state);
+                            self.set(call, func);
                             self.exec.top = call.saturating_add(3);
                             // C++ `luaD_performcall`: counted, and yieldable.
                             let finish = Finish {

@@ -73,6 +73,9 @@ GROUPS = {
         "micro_tests__test_Failure_pcall_a_bar", "micro_tests__test_Failure_pcall_game_Foo",
         "micro_tests__test_Failure_xpcall_a_bar", "micro_tests__test_Failure_xpcall_game_Foo",
     ],
+    "audio processor block kernels": [
+        "nuxie__test_AudioBlock_shared_controls", "nuxie__test_AudioBlock_sine",
+    ],
 }
 
 
@@ -82,6 +85,7 @@ def load(path):
 
 
 nuxie, luaur = load(sys.argv[1]), load(sys.argv[2])
+common = sorted(set(nuxie) & set(luaur))
 assigned = [b for members in GROUPS.values() for b in members]
 missing = sorted(set(nuxie) - set(assigned))
 extra = sorted(set(assigned) - set(nuxie))
@@ -90,9 +94,13 @@ if missing or extra or dupes:
     sys.exit(f"grouping out of date: unassigned {missing}, unknown {extra}, twice {dupes}")
 print("| group | benches | geomean nuxie/luaur | range | share of suite log-gap |")
 print("| --- | ---: | ---: | --- | ---: |")
-total_log = sum(math.log(nuxie[b] / luaur[b]) for b in nuxie)
+total_log = sum(math.log(nuxie[b] / luaur[b]) for b in common)
 for name, members in GROUPS.items():
-    ratios = [nuxie[b] / luaur[b] for b in members]
+    paired = [b for b in members if b in luaur]
+    if not paired:
+        print(f"| {name} | {len(members)} | n/a (nuxie-only) | - | - |")
+        continue
+    ratios = [nuxie[b] / luaur[b] for b in paired]
     logs = sum(math.log(r) for r in ratios)
-    print(f"| {name} | {len(members)} | {math.exp(logs / len(ratios)):.2f}x | "
+    print(f"| {name} | {len(paired)} | {math.exp(logs / len(ratios)):.2f}x | "
           f"{min(ratios):.2f}x to {max(ratios):.2f}x | {logs / total_log * 100:.0f}% |")

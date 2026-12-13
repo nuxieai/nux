@@ -1013,26 +1013,8 @@ mod tests {
         );
         assert_eq!(f32::from_le_bytes(output[..4].try_into().unwrap()), 3.0);
     }
-    #[allow(unsafe_code)]
     fn compile(source: &str) -> Vec<u8> {
-        use luaur_compiler::functions::luau_compile::luau_compile;
-        luaur_common::set_all_flags(true);
-        let mut size = 0;
-        let bytes = luau_compile(
-            source.as_ptr().cast(),
-            source.len(),
-            std::ptr::null_mut(),
-            &mut size,
-        );
-        assert!(!bytes.is_null());
-        let result = unsafe { std::slice::from_raw_parts(bytes.cast(), size).to_vec() };
-        unsafe extern "C" {
-            fn free(pointer: *mut std::ffi::c_void);
-        }
-        unsafe {
-            free(bytes.cast());
-        }
-        result
+        crate::luau::compile_raw(source.as_bytes())
     }
     fn register(vm: &ScriptVm, name: &str, source: &str) {
         vm.register_audio_processor_module(name, &compile(source))
@@ -1656,10 +1638,10 @@ fn region_exclusive(
         let scoped = Rc::new(RefCell::new(Some(guard)));
         let view = lua.create_userdata(ScriptedRegionView(scoped.clone()))?;
         let called = callback.call::<()>(view);
-        if called.is_err() {
-            if let Some(guard) = scoped.borrow().as_ref() {
-                guard.poison();
-            }
+        if called.is_err()
+            && let Some(guard) = scoped.borrow().as_ref()
+        {
+            guard.poison();
         }
         scoped.borrow_mut().take();
         called?;

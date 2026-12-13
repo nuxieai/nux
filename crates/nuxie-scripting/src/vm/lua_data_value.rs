@@ -122,10 +122,6 @@ fn checked_integer(lua: &Lua, value: Value) -> Result<i32> {
     checked_number(lua, value).map(|value| value as i32)
 }
 
-pub(super) fn checked_string(lua: &Lua, value: Value) -> Result<Vec<u8>> {
-    Ok(string_prefix(&lua.unpack(value)?))
-}
-
 /// The string a data value keeps once `charge` is checked to have room for
 /// all of it: the copy is made only then.
 fn charged_string(lua: &Lua, charge: &mut HostMemoryCharge, value: Value) -> Result<Vec<u8>> {
@@ -247,8 +243,8 @@ fn ensure_metatable_patcher(lua: &Lua) -> Result<Function> {
     Ok(patcher)
 }
 
-#[allow(dead_code)]
-const DATA_VALUE_METATABLE_PATCHER_SOURCE: &str = r#"
+#[cfg(all(test, feature = "compiler"))]
+pub(super) const DATA_VALUE_METATABLE_PATCHER_SOURCE: &str = r#"
 local getmetatable = getmetatable
 return function(value)
     local metatable = getmetatable(value)

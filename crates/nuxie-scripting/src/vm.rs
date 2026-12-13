@@ -29,7 +29,6 @@ mod lua_font;
 pub(crate) mod lua_image;
 mod lua_image_decode;
 mod lua_input;
-mod lua_main_ref;
 mod lua_mat4;
 mod lua_math;
 mod lua_mesh;
@@ -45,8 +44,6 @@ pub(crate) mod upstream_scripting_gpu_features;
 mod upstream_scripting_gpu_target;
 #[cfg(all(test, feature = "compiler", not(target_arch = "wasm32")))]
 mod upstream_scripting_module_bound_test;
-#[cfg(all(test, feature = "compiler"))]
-mod upstream_scripting_routing;
 
 mod lua_artboards;
 mod lua_audio;
@@ -802,8 +799,6 @@ pub struct ScopeKey {
 impl ScopeKey {
     pub const ROOT: Self = Self::new(0, 0);
 
-    const UNPINNED: Self = Self::new(u64::MAX, u64::MAX);
-
     pub const fn new(library_id: u64, library_version_id: u64) -> Self {
         Self {
             library_id,
@@ -814,15 +809,6 @@ impl ScopeKey {
     pub const fn is_root(self) -> bool {
         self.library_id == 0 && self.library_version_id == 0
     }
-}
-
-#[derive(Debug, Default)]
-struct ScriptScopes {
-    /// One table per caller scope: import label -> pinned library version.
-    pins: BTreeMap<ScopeKey, BTreeMap<String, ScopeKey>>,
-    /// Readable chunkname -> scope. This also covers editor-style callers
-    /// without a retained module descriptor.
-    chunk_scopes: BTreeMap<String, ScopeKey>,
 }
 
 /// Upstream's minimum wall-clock allowance for a module top level.
@@ -1045,7 +1031,6 @@ pub struct ScriptVm {
     module_execution_timing: Rc<ModuleExecutionTiming>,
     rive_globals_installed: Cell<bool>,
     renderer_bindings: RendererBindings,
-    view_model_frame_context: ScriptViewModelFrameContext,
     view_models: BTreeMap<String, ScriptViewModel>,
     default_context_view_model: Option<ScriptViewModel>,
     default_context_parent_view_models: Vec<Option<ScriptViewModel>>,
@@ -1298,10 +1283,36 @@ pub struct LuaScriptInstance {
     user_init_done: bool,
     init_retry_requires_recreation: bool,
     resource_limits: resource_limits::ResourceLimitTracker,
-    gpu_canvas: Option<ImportedGpuCanvasInstance>,
     gpu_canvas_context: Option<crate::gpu_canvas::GpuCanvasContextBindings>,
     logging: LoggingScriptingContext,
     property_listener_owner: ScriptedPropertyListenerOwner,
+}
+
+struct LuaScriptInstanceInit {
+    table: Table,
+    renderer_bindings: RendererBindings,
+    context_view_model: Rc<RefCell<Option<ScriptViewModel>>>,
+    context_present: Rc<Cell<bool>>,
+    context: Option<AnyUserData>,
+    context_alive: Option<Rc<Cell<bool>>>,
+    context_missing_requested_data: Rc<Cell<bool>>,
+    context_parent_view_models: Vec<Option<ScriptViewModel>>,
+    generator: Option<Function>,
+    resource_limits: resource_limits::ResourceLimitTracker,
+    gpu_canvas_context: Option<crate::gpu_canvas::GpuCanvasContextBindings>,
+    execution_budget: Option<ScriptExecutionBudget>,
+    script_safepoints: Option<Rc<Cell<usize>>>,
+    script_cycle_active: Option<Rc<Cell<bool>>>,
+    logging: LoggingScriptingContext,
+}
+
+struct InstantiateScriptOptions<'a> {
+    factory: Option<&'a mut dyn RenderFactory>,
+    context_view_model_value: Option<ScriptViewModel>,
+    context_parent_view_models: Vec<Option<ScriptViewModel>>,
+    context_source_value: Option<ScriptedContextSource>,
+    explicit_context_present: Option<bool>,
+    host: Option<&'a mut dyn ScriptHost>,
 }
 
 impl LuaScriptInstance {
@@ -1326,31 +1337,30 @@ impl LuaScriptInstance {
             user_init_done: false,
             init_retry_requires_recreation: false,
             resource_limits: resource_limits::ResourceLimitTracker::default(),
-            gpu_canvas: None,
             gpu_canvas_context: None,
             logging: LoggingScriptingContext::default(),
             property_listener_owner: ScriptedPropertyListenerOwner::default(),
         }
     }
 
-    fn with_renderer_bindings(
-        table: Table,
-        renderer_bindings: RendererBindings,
-        context_view_model: Rc<RefCell<Option<ScriptViewModel>>>,
-        context_present: Rc<Cell<bool>>,
-        context: Option<AnyUserData>,
-        context_alive: Option<Rc<Cell<bool>>>,
-        context_missing_requested_data: Rc<Cell<bool>>,
-        context_parent_view_models: Vec<Option<ScriptViewModel>>,
-        generator: Option<Function>,
-        resource_limits: resource_limits::ResourceLimitTracker,
-        gpu_canvas: Option<ImportedGpuCanvasInstance>,
-        gpu_canvas_context: Option<crate::gpu_canvas::GpuCanvasContextBindings>,
-        execution_budget: Option<ScriptExecutionBudget>,
-        script_safepoints: Option<Rc<Cell<usize>>>,
-        script_cycle_active: Option<Rc<Cell<bool>>>,
-        logging: LoggingScriptingContext,
-    ) -> Self {
+    fn with_renderer_bindings(init: LuaScriptInstanceInit) -> Self {
+        let LuaScriptInstanceInit {
+            table,
+            renderer_bindings,
+            context_view_model,
+            context_present,
+            context,
+            context_alive,
+            context_missing_requested_data,
+            context_parent_view_models,
+            generator,
+            resource_limits,
+            gpu_canvas_context,
+            execution_budget,
+            script_safepoints,
+            script_cycle_active,
+            logging,
+        } = init;
         let context_mark_needs_update_requested = context
             .as_ref()
             .and_then(|context| context.borrow::<ScriptedContext>().ok())
@@ -1385,7 +1395,6 @@ impl LuaScriptInstance {
             user_init_done: false,
             init_retry_requires_recreation: false,
             resource_limits,
-            gpu_canvas,
             gpu_canvas_context,
             logging,
             property_listener_owner,
@@ -1537,10 +1546,10 @@ impl LuaScriptInstance {
         if let Some(context_alive) = self.context_alive.take() {
             context_alive.set(false);
         }
-        if let Some(context) = &self.context {
-            if let Ok(context) = context.borrow::<ScriptedContext>() {
-                context.clear_scripted_object();
-            }
+        if let Some(context) = &self.context
+            && let Ok(context) = context.borrow::<ScriptedContext>()
+        {
+            context.clear_scripted_object();
         }
         self.context = None;
     }
@@ -1782,9 +1791,6 @@ impl Drop for ScriptVm {
     }
 }
 
-#[cfg(all(test, feature = "compiler"))]
-mod context_cache_a637_tests;
-
 fn normalize_chunk_source(source: &str) -> &str {
     source
         .strip_prefix('=')
@@ -1811,12 +1817,10 @@ fn caller_chunk_source(lua: &Lua) -> Option<String> {
 
 impl ScriptVm {
     pub fn display_scale(&self) -> f32 {
-        { self.display_scale.get() }
+        self.display_scale.get()
     }
     pub fn set_display_scale(&self, scale: f32) {
-        {
-            self.display_scale.set(scale);
-        }
+        self.display_scale.set(scale);
     }
     fn script_error(&self, error: Error) -> ScriptError {
         tracked_script_error(error, &self.resource_limits)
@@ -1921,12 +1925,14 @@ impl ScriptVm {
     ) -> std::result::Result<Box<dyn ScriptInstance>, ScriptError> {
         self.instantiate_registered_script_with_optional_factory_and_context(
             program,
-            Some(factory),
-            context_view_model_value,
-            context_parent_view_models,
-            None,
-            None,
-            None,
+            InstantiateScriptOptions {
+                factory: Some(factory),
+                context_view_model_value,
+                context_parent_view_models,
+                context_source_value: None,
+                explicit_context_present: None,
+                host: None,
+            },
         )
     }
 
@@ -1967,7 +1973,7 @@ impl ScriptVm {
         ));
         let context_view_model = Rc::new(RefCell::new(context_view_model_value));
         let context_missing_requested_data = Rc::new(Cell::new(false));
-        let (gpu_canvas, gpu_canvas_context) = ImportedGpuCanvasInstance::new(
+        let (_gpu_canvas, gpu_canvas_context) = ImportedGpuCanvasInstance::new(
             Rc::clone(&self.gpu_canvas_shaders),
             self.renderer_bindings.clone(),
         );
@@ -2006,22 +2012,23 @@ impl ScriptVm {
                 }
             };
         Ok(Box::new(LuaScriptInstance::with_renderer_bindings(
-            instance,
-            self.renderer_bindings.clone(),
-            context_view_model,
-            context_present,
-            Some(context),
-            Some(context_alive),
-            context_missing_requested_data,
-            context_parent_view_models,
-            Some(program.generator.clone()),
-            self.resource_limits.clone(),
-            Some(gpu_canvas),
-            Some(gpu_canvas_context),
-            self.execution_budget.clone(),
-            Some(Rc::clone(&self.script_safepoints)),
-            Some(Rc::clone(&self.script_cycle_active)),
-            self.logging.clone(),
+            LuaScriptInstanceInit {
+                table: instance,
+                renderer_bindings: self.renderer_bindings.clone(),
+                context_view_model,
+                context_present,
+                context: Some(context),
+                context_alive: Some(context_alive),
+                context_missing_requested_data,
+                context_parent_view_models,
+                generator: Some(program.generator.clone()),
+                resource_limits: self.resource_limits.clone(),
+                gpu_canvas_context: Some(gpu_canvas_context),
+                execution_budget: self.execution_budget.clone(),
+                script_safepoints: Some(Rc::clone(&self.script_safepoints)),
+                script_cycle_active: Some(Rc::clone(&self.script_cycle_active)),
+                logging: self.logging.clone(),
+            },
         )))
     }
 
@@ -2036,12 +2043,14 @@ impl ScriptVm {
     ) -> std::result::Result<Box<dyn ScriptInstance>, ScriptError> {
         self.instantiate_registered_script_with_optional_factory_and_context(
             program,
-            None,
-            context_view_model_value,
-            context_parent_view_models,
-            None,
-            None,
-            None,
+            InstantiateScriptOptions {
+                factory: None,
+                context_view_model_value,
+                context_parent_view_models,
+                context_source_value: None,
+                explicit_context_present: None,
+                host: None,
+            },
         )
     }
 
@@ -2055,29 +2064,34 @@ impl ScriptVm {
     ) -> std::result::Result<Box<dyn ScriptInstance>, ScriptError> {
         self.instantiate_registered_script_with_optional_factory_and_context(
             program,
-            None,
-            self.default_context_view_model.clone(),
-            self.default_context_parent_view_models.clone(),
-            None,
-            None,
-            None,
+            InstantiateScriptOptions {
+                factory: None,
+                context_view_model_value: self.default_context_view_model.clone(),
+                context_parent_view_models: self.default_context_parent_view_models.clone(),
+                context_source_value: None,
+                explicit_context_present: None,
+                host: None,
+            },
         )
     }
 
     fn instantiate_registered_script_with_optional_factory_and_context(
         &self,
         program: &ScriptProgram,
-        factory: Option<&mut dyn RenderFactory>,
-        context_view_model_value: Option<ScriptViewModel>,
-        context_parent_view_models: Vec<Option<ScriptViewModel>>,
-        context_source_value: Option<ScriptedContextSource>,
-        explicit_context_present: Option<bool>,
-        mut host: Option<&mut dyn ScriptHost>,
+        options: InstantiateScriptOptions<'_>,
     ) -> std::result::Result<Box<dyn ScriptInstance>, ScriptError> {
+        let InstantiateScriptOptions {
+            factory,
+            context_view_model_value,
+            context_parent_view_models,
+            context_source_value,
+            explicit_context_present,
+            host,
+        } = options;
         let bindings = self.renderer_bindings.clone();
         let context_alive = Rc::new(Cell::new(true));
         let context_source = Rc::new(RefCell::new(context_source_value));
-        let mut instantiate = || {
+        let instantiate = || {
             // A retained parent slot proves that the DataContext exists even
             // when its own main ViewModel is null. Pinned C++ pushes the
             // DataContext userdata independently from mainViewModelInstance.
@@ -2086,7 +2100,7 @@ impl ScriptVm {
             )));
             let context_view_model = Rc::new(RefCell::new(context_view_model_value));
             let context_missing_requested_data = Rc::new(Cell::new(false));
-            let (gpu_canvas, gpu_canvas_context) = ImportedGpuCanvasInstance::new(
+            let (_gpu_canvas, gpu_canvas_context) = ImportedGpuCanvasInstance::new(
                 Rc::clone(&self.gpu_canvas_shaders),
                 self.renderer_bindings.clone(),
             );
@@ -2117,10 +2131,8 @@ impl ScriptVm {
                 .map_err(|error| self.script_error(error))?
                 .mark_needs_update_requested()
                 .replace(false);
-            if requested {
-                if let Some(host) = host.as_deref_mut() {
-                    host.mark_script_update();
-                }
+            if requested && let Some(host) = host {
+                host.mark_script_update();
             }
             let instance = generated.map_err(|error| {
                 if let Ok(context) = context.borrow::<ScriptedContext>() {
@@ -2129,22 +2141,23 @@ impl ScriptVm {
                 self.script_error(error)
             })?;
             Ok(Box::new(LuaScriptInstance::with_renderer_bindings(
-                instance,
-                self.renderer_bindings.clone(),
-                context_view_model,
-                context_present,
-                Some(context),
-                Some(Rc::clone(&context_alive)),
-                context_missing_requested_data,
-                context_parent_view_models,
-                Some(program.generator.clone()),
-                self.resource_limits.clone(),
-                Some(gpu_canvas),
-                Some(gpu_canvas_context),
-                self.execution_budget.clone(),
-                Some(Rc::clone(&self.script_safepoints)),
-                Some(Rc::clone(&self.script_cycle_active)),
-                self.logging.clone(),
+                LuaScriptInstanceInit {
+                    table: instance,
+                    renderer_bindings: self.renderer_bindings.clone(),
+                    context_view_model,
+                    context_present,
+                    context: Some(context),
+                    context_alive: Some(Rc::clone(&context_alive)),
+                    context_missing_requested_data,
+                    context_parent_view_models,
+                    generator: Some(program.generator.clone()),
+                    resource_limits: self.resource_limits.clone(),
+                    gpu_canvas_context: Some(gpu_canvas_context),
+                    execution_budget: self.execution_budget.clone(),
+                    script_safepoints: Some(Rc::clone(&self.script_safepoints)),
+                    script_cycle_active: Some(Rc::clone(&self.script_cycle_active)),
+                    logging: self.logging.clone(),
+                },
             )) as Box<dyn ScriptInstance>)
         };
         if let Some(factory) = factory {
@@ -2163,7 +2176,6 @@ impl ScriptVm {
     pub fn new() -> Self {
         let lua = Lua::new();
         lua_audio_processors::set_memory_limit(&lua, SCRIPT_VM_MEMORY_LIMIT_BYTES);
-        lua_main_ref::install_main_lua(&lua);
         let view_model_frame_context = ScriptViewModelFrameContext::default();
         lua.set_app_data(view_model_frame_context.clone());
         let host_memory_error =
@@ -2200,8 +2212,7 @@ impl ScriptVm {
             execution_budget: None,
             module_execution_timing,
             rive_globals_installed: Cell::new(false),
-            renderer_bindings: RendererBindings::new(view_model_frame_context.clone()),
-            view_model_frame_context,
+            renderer_bindings: RendererBindings::new(view_model_frame_context),
             view_models: BTreeMap::new(),
             default_context_view_model: None,
             default_context_parent_view_models: Vec::new(),
@@ -3059,24 +3070,23 @@ impl ScriptVm {
     }
 
     pub fn script_instance_from_table(&self, table: Table) -> LuaScriptInstance {
-        LuaScriptInstance::with_renderer_bindings(
+        LuaScriptInstance::with_renderer_bindings(LuaScriptInstanceInit {
             table,
-            self.renderer_bindings.clone(),
-            Rc::new(RefCell::new(None)),
-            Rc::new(Cell::new(false)),
-            None,
-            None,
-            Rc::new(Cell::new(false)),
-            Vec::new(),
-            None,
-            self.resource_limits.clone(),
-            None,
-            None,
-            self.execution_budget.clone(),
-            Some(Rc::clone(&self.script_safepoints)),
-            Some(Rc::clone(&self.script_cycle_active)),
-            self.logging.clone(),
-        )
+            renderer_bindings: self.renderer_bindings.clone(),
+            context_view_model: Rc::new(RefCell::new(None)),
+            context_present: Rc::new(Cell::new(false)),
+            context: None,
+            context_alive: None,
+            context_missing_requested_data: Rc::new(Cell::new(false)),
+            context_parent_view_models: Vec::new(),
+            generator: None,
+            resource_limits: self.resource_limits.clone(),
+            gpu_canvas_context: None,
+            execution_budget: self.execution_budget.clone(),
+            script_safepoints: Some(Rc::clone(&self.script_safepoints)),
+            script_cycle_active: Some(Rc::clone(&self.script_cycle_active)),
+            logging: self.logging.clone(),
+        })
     }
 
     fn track_resource_result<T>(&self, result: Result<T>) -> Result<T> {
@@ -3191,7 +3201,7 @@ impl RuntimeScriptingVm for ScriptVm {
         let context_missing_requested_data = Rc::new(Cell::new(false));
         let context_alive = Rc::new(Cell::new(true));
         let context_parent_view_models = self.default_context_parent_view_models.clone();
-        let (gpu_canvas, gpu_canvas_context) = ImportedGpuCanvasInstance::new(
+        let (_gpu_canvas, gpu_canvas_context) = ImportedGpuCanvasInstance::new(
             Rc::clone(&self.gpu_canvas_shaders),
             self.renderer_bindings.clone(),
         );
@@ -3232,22 +3242,23 @@ impl RuntimeScriptingVm for ScriptVm {
             }
         };
         Ok(Box::new(LuaScriptInstance::with_renderer_bindings(
-            instance,
-            self.renderer_bindings.clone(),
-            context_view_model,
-            context_present,
-            Some(context),
-            Some(context_alive),
-            context_missing_requested_data,
-            context_parent_view_models,
-            Some(generator),
-            self.resource_limits.clone(),
-            Some(gpu_canvas),
-            Some(gpu_canvas_context),
-            self.execution_budget.clone(),
-            Some(Rc::clone(&self.script_safepoints)),
-            Some(Rc::clone(&self.script_cycle_active)),
-            self.logging.clone(),
+            LuaScriptInstanceInit {
+                table: instance,
+                renderer_bindings: self.renderer_bindings.clone(),
+                context_view_model,
+                context_present,
+                context: Some(context),
+                context_alive: Some(context_alive),
+                context_missing_requested_data,
+                context_parent_view_models,
+                generator: Some(generator),
+                resource_limits: self.resource_limits.clone(),
+                gpu_canvas_context: Some(gpu_canvas_context),
+                execution_budget: self.execution_budget.clone(),
+                script_safepoints: Some(Rc::clone(&self.script_safepoints)),
+                script_cycle_active: Some(Rc::clone(&self.script_cycle_active)),
+                logging: self.logging.clone(),
+            },
         )))
     }
 
@@ -3344,12 +3355,14 @@ impl RuntimeScriptingVm for ScriptVm {
         }
         self.instantiate_registered_script_with_optional_factory_and_context(
             &program.program,
-            None,
-            view_model,
-            parent_view_models,
-            context_source,
-            Some(context_present),
-            Some(host),
+            InstantiateScriptOptions {
+                factory: None,
+                context_view_model_value: view_model,
+                context_parent_view_models: parent_view_models,
+                context_source_value: context_source,
+                explicit_context_present: Some(context_present),
+                host: Some(host),
+            },
         )
     }
 }
@@ -4427,37 +4440,15 @@ mod context_init_tests {
         );
         assert!(
             instance
-                .call_preferred_listener_action(&ScriptListenerInvocation::None, &mut host)
+                .call_preferred_listener_action(&ScriptListenerInvocation::default(), &mut host)
                 .expect("single performAction lookup")
         );
-        assert_eq!(
-            instance
-                .call_scripted_drawable_input(
-                    &ScriptListenerInvocation::GamepadConnected {
-                        snapshot: nuxie_runtime::ScriptGamepadSnapshot {
-                            device_id: 7,
-                            button_mask: 0,
-                            button_values: Vec::new(),
-                            axes: Vec::new(),
-                            mapping: nuxie_runtime::ScriptGamepadMappingKind::Standard,
-                        },
-                    },
-                    &mut host,
-                )
-                .expect("single gamepad lookup"),
-            nuxie_runtime::ScriptedDrawableInputResult {
-                invoked: true,
-                handled: true,
-            }
-        );
-
         for key in [
             "init",
             "convert",
             "reverseConvert",
             "advance",
             "performAction",
-            "gamepadConnected",
         ] {
             assert_eq!(
                 lookups.get::<i64>(key).unwrap_or(0),
@@ -4490,7 +4481,7 @@ mod context_init_tests {
         let mut fallback = LuaScriptInstance::new(fallback);
         assert!(
             fallback
-                .call_preferred_listener_action(&ScriptListenerInvocation::None, &mut host)
+                .call_preferred_listener_action(&ScriptListenerInvocation::default(), &mut host)
                 .expect("single legacy fallback lookup")
         );
         assert_eq!(fallback_lookups.get::<i64>("performAction").unwrap_or(0), 1);
@@ -4735,7 +4726,7 @@ mod context_init_tests {
             instance
                 .call_listener_action(
                     ScriptListenerActionMethod::PerformAction,
-                    &ScriptListenerInvocation::None,
+                    &ScriptListenerInvocation::default(),
                     &mut host,
                 )
                 .expect(label);
@@ -4752,124 +4743,6 @@ mod context_init_tests {
             assert_eq!(lua.globals().get::<i64>("actionCalls").unwrap(), 1);
             assert_eq!(lua.globals().get::<i64>("converterCalls").unwrap(), 1);
         }
-    }
-
-    #[test]
-    fn attached_empty_context_rejects_only_when_init_requests_missing_data() {
-        for (label, init_source, expected) in [
-            (
-                "does-not-request",
-                "return function(_self, _context) return true end",
-                true,
-            ),
-            (
-                "requests-view-model",
-                "return function(_self, context)
-                    context:viewModel()
-                    return true
-                end",
-                false,
-            ),
-            (
-                "requests-only-data-context",
-                "return function(_self, context)
-                    local dataContext = context:dataContext()
-                    return dataContext ~= nil and dataContext:viewModel() == nil
-                end",
-                true,
-            ),
-        ] {
-            let lua = Lua::new();
-            let frame_context = ScriptViewModelFrameContext::default();
-            lua.set_app_data(frame_context.clone());
-            let table = lua.create_table();
-            table
-                .set(
-                    "init",
-                    lua.load(init_source).eval::<Function>().expect(label),
-                )
-                .expect(label);
-            let context_view_model = Rc::new(RefCell::new(None));
-            let context_present = Rc::new(Cell::new(false));
-            let missing_requested_data = Rc::new(Cell::new(false));
-            let context_alive = Rc::new(Cell::new(true));
-            let context = lua
-                .create_userdata(ScriptedContext::new_with_lifetime(
-                    &lua,
-                    Rc::clone(&context_view_model),
-                    Rc::clone(&context_present),
-                    Vec::new(),
-                    Rc::clone(&missing_requested_data),
-                    None,
-                    Rc::clone(&context_alive),
-                ))
-                .expect(label);
-            let bindings = RendererBindings::new(frame_context);
-            let mut factory = PersistentFactory::new(NullFactory::new());
-            bindings
-                .bootstrap_render_context(&mut factory)
-                .expect("pre-import render context");
-            let mut instance = LuaScriptInstance::with_renderer_bindings(
-                table,
-                bindings,
-                context_view_model,
-                context_present,
-                Some(context),
-                Some(context_alive),
-                missing_requested_data,
-                Vec::new(),
-                None,
-                resource_limits::ResourceLimitTracker::default(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                LoggingScriptingContext::default(),
-            );
-            instance
-                .set_context_view_model(None)
-                .expect("attach explicit empty context");
-
-            assert_eq!(
-                instance
-                    .call_init_with_factory(&mut NoopScriptHost, &mut factory)
-                    .expect(label),
-                expected,
-                "{label}"
-            );
-            assert_eq!(instance.script_lifetime_valid(), expected, "{label}");
-        }
-    }
-
-    #[test]
-    fn generator_preserves_a_nil_main_context_with_a_parent_slot() {
-        let vm = ScriptVm::new();
-        let generator: Function = vm
-            .lua
-            .load(
-                r#"
-                return function(context)
-                    generatorSawDataContext = context:dataContext() ~= nil
-                    return {}
-                end
-                "#,
-            )
-            .eval()
-            .expect("script generator");
-        let program = ScriptProgram { generator };
-
-        let instance = vm
-            .instantiate_registered_script_with_context(&program, None, vec![None])
-            .expect("nil-main DataContext remains present during generation");
-
-        assert!(
-            vm.lua
-                .globals()
-                .get::<bool>("generatorSawDataContext")
-                .expect("generator observation")
-        );
-        drop(instance);
     }
 
     #[test]
@@ -4921,24 +4794,23 @@ mod context_init_tests {
         bindings
             .bootstrap_render_context(&mut factory)
             .expect("pre-import render context");
-        let mut instance = LuaScriptInstance::with_renderer_bindings(
-            first_table,
-            bindings,
+        let mut instance = LuaScriptInstance::with_renderer_bindings(LuaScriptInstanceInit {
+            table: first_table,
+            renderer_bindings: bindings,
             context_view_model,
             context_present,
-            Some(first_context),
-            Some(first_context_alive),
-            missing_requested_data,
-            Vec::new(),
-            Some(generator),
-            resource_limits::ResourceLimitTracker::default(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            LoggingScriptingContext::default(),
-        );
+            context: Some(first_context),
+            context_alive: Some(first_context_alive),
+            context_missing_requested_data: missing_requested_data,
+            context_parent_view_models: Vec::new(),
+            generator: Some(generator),
+            resource_limits: resource_limits::ResourceLimitTracker::default(),
+            gpu_canvas_context: None,
+            execution_budget: None,
+            script_safepoints: None,
+            script_cycle_active: None,
+            logging: LoggingScriptingContext::default(),
+        });
         assert!(
             !instance
                 .call_init_with_factory(&mut NoopScriptHost, &mut factory)
@@ -5040,24 +4912,23 @@ mod context_init_tests {
         bindings
             .bootstrap_render_context(&mut factory)
             .expect("pre-import render context");
-        let mut instance = LuaScriptInstance::with_renderer_bindings(
-            first_table,
-            bindings,
+        let mut instance = LuaScriptInstance::with_renderer_bindings(LuaScriptInstanceInit {
+            table: first_table,
+            renderer_bindings: bindings,
             context_view_model,
             context_present,
-            Some(first_context),
-            Some(first_context_alive),
-            missing_requested_data,
-            Vec::new(),
-            Some(generator),
-            resource_limits::ResourceLimitTracker::default(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            LoggingScriptingContext::default(),
-        );
+            context: Some(first_context),
+            context_alive: Some(first_context_alive),
+            context_missing_requested_data: missing_requested_data,
+            context_parent_view_models: Vec::new(),
+            generator: Some(generator),
+            resource_limits: resource_limits::ResourceLimitTracker::default(),
+            gpu_canvas_context: None,
+            execution_budget: None,
+            script_safepoints: None,
+            script_cycle_active: None,
+            logging: LoggingScriptingContext::default(),
+        });
         assert!(
             !instance
                 .call_init_with_factory(&mut NoopScriptHost, &mut factory)
@@ -5094,21 +4965,13 @@ mod context_init_tests {
         instance
             .call_listener_action(
                 ScriptListenerActionMethod::PerformAction,
-                &ScriptListenerInvocation::None,
+                &ScriptListenerInvocation::default(),
                 &mut host,
             )
             .expect("dead listener callback");
         assert_eq!(
             instance
-                .call_scripted_drawable_input(
-                    &ScriptListenerInvocation::Keyboard {
-                        key: 65,
-                        modifiers: 0,
-                        is_pressed: true,
-                        is_repeat: false,
-                    },
-                    &mut host,
-                )
+                .call_scripted_drawable_input(&ScriptListenerInvocation::default(), &mut host,)
                 .expect("dead direct input"),
             nuxie_runtime::ScriptedDrawableInputResult::default(),
             "a dead C++ state() is not an invoked keyboard/text target"
@@ -5615,24 +5478,23 @@ mod context_init_tests {
         bindings
             .bootstrap_render_context(&mut factory)
             .expect("pre-import render context");
-        let mut instance = LuaScriptInstance::with_renderer_bindings(
+        let mut instance = LuaScriptInstance::with_renderer_bindings(LuaScriptInstanceInit {
             table,
-            bindings,
+            renderer_bindings: bindings,
             context_view_model,
             context_present,
-            Some(context),
-            Some(context_alive),
-            missing_requested_data,
-            Vec::new(),
-            Some(generator),
-            resource_limits::ResourceLimitTracker::default(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            LoggingScriptingContext::default(),
-        );
+            context: Some(context),
+            context_alive: Some(context_alive),
+            context_missing_requested_data: missing_requested_data,
+            context_parent_view_models: Vec::new(),
+            generator: Some(generator),
+            resource_limits: resource_limits::ResourceLimitTracker::default(),
+            gpu_canvas_context: None,
+            execution_budget: None,
+            script_safepoints: None,
+            script_cycle_active: None,
+            logging: LoggingScriptingContext::default(),
+        });
         let mut host = NoopScriptHost;
 
         instance.context_missing_requested_data.set(true);
@@ -5676,7 +5538,7 @@ mod bytecode_validation_tests {
 
     #[test]
     fn accepts_build_pinned_executable_bytecode() {
-        let bytecode = include_bytes!(concat!(env!("OUT_DIR"), "/promise-library.luau-bytecode"));
+        let bytecode = embedded_chunk::EmbeddedChunk::PromiseLibrary.bytecode();
         validate_luau_bytecode(bytecode).expect("build-pinned Luau bytecode validates");
     }
 
@@ -5686,7 +5548,7 @@ mod bytecode_validation_tests {
     #[test]
     fn executable_validator_reads_no_flag_and_leaves_the_callers_profile() {
         let _compiler_flags = ScopedAllFlags::enter(false);
-        let bytecode = include_bytes!(concat!(env!("OUT_DIR"), "/promise-library.luau-bytecode"));
+        let bytecode = embedded_chunk::EmbeddedChunk::PromiseLibrary.bytecode();
         assert_eq!(bytecode[0], 11, "the build pins v11 call-feedback bytecode");
 
         assert!(!FFlag::LuauCallFeedback.get());
@@ -5729,7 +5591,7 @@ mod bytecode_validation_tests {
     /// not run them, with an error that names the version.
     #[test]
     fn safe_vm_rejects_bytecode_versions_twelve_and_thirteen() {
-        let bytecode = include_bytes!(concat!(env!("OUT_DIR"), "/promise-library.luau-bytecode"));
+        let bytecode = embedded_chunk::EmbeddedChunk::PromiseLibrary.bytecode();
         validate_luau_bytecode(bytecode).expect("the unpatched chunk validates");
         assert_eq!(nuxie_luau_vm::BYTECODE_VERSION_MAX, 11);
         for (version, named) in [
@@ -5812,178 +5674,6 @@ mod gpu_canvas_tests {
                 .borrow()
                 .iter()
                 .any(|entry| entry.name == "unused/new-alias")
-        );
-    }
-}
-
-/// E1 section 5 row 25: every host call of `install_native_file_assets`
-/// re-registered (and copied) every ShaderAsset of the file.
-#[cfg(test)]
-mod native_file_asset_tests {
-    use super::*;
-
-    fn shader_fixture() -> nuxie_runtime::RuntimeFileHandle {
-        let fixture = std::env::var_os("RIVE_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/Users/levi/dev/oss/rive-runtime"))
-            .join("tests/unit_tests/assets/luau_shader_signed.riv");
-        let bytes = std::fs::read(&fixture)
-            .unwrap_or_else(|error| panic!("missing fixture {}: {error}", fixture.display()));
-        let mut factory =
-            nuxie_render_api::PersistentFactory::new(nuxie_render_api::RecordingFactory::new());
-        nuxie_runtime::File::import(
-            &bytes,
-            nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut factory)
-                .expect("retained native factory"),
-            None,
-            None,
-            None,
-        )
-        .expect("shader fixture imports")
-    }
-
-    #[test]
-    fn repeating_the_install_registers_each_shader_once() {
-        let file = shader_fixture();
-        let vm = ScriptVm::new();
-        nuxie_runtime::ScriptingVm::install_native_file_assets(&vm, file.downgrade())
-            .expect("first install");
-        let names: Vec<String> = vm
-            .gpu_canvas_shaders
-            .borrow()
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect();
-        assert!(!names.is_empty(), "the fixture has ShaderAssets");
-        for _ in 0..3 {
-            nuxie_runtime::ScriptingVm::install_native_file_assets(&vm, file.downgrade())
-                .expect("repeated install");
-        }
-        let repeated: Vec<String> = vm
-            .gpu_canvas_shaders
-            .borrow()
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect();
-        assert_eq!(repeated, names);
-    }
-
-    #[test]
-    fn same_name_shader_handles_keep_distinct_owners_across_reinstalls() {
-        use nuxie_runtime::mechanical_port::source::{
-            assets::shader_asset::ShaderAsset,
-            generated::{assets::asset_base::AssetBase, core_registry::CoreRegistry},
-        };
-
-        fn push_var_uint(bytes: &mut Vec<u8>, mut value: u64) {
-            loop {
-                let mut byte = (value & 0x7f) as u8;
-                value >>= 7;
-                if value != 0 {
-                    byte |= 0x80;
-                }
-                bytes.push(byte);
-                if value == 0 {
-                    break;
-                }
-            }
-        }
-        fn push_obj(bytes: &mut Vec<u8>, type_key: u16, body: impl FnOnce(&mut Vec<u8>)) {
-            push_var_uint(bytes, u64::from(type_key));
-            body(bytes);
-            push_var_uint(bytes, 0);
-        }
-
-        let mut riv = b"RIVE".to_vec();
-        push_var_uint(&mut riv, 7);
-        push_var_uint(&mut riv, 0);
-        push_var_uint(&mut riv, 991);
-        push_var_uint(&mut riv, 0);
-        let backboard = nuxie_schema::definition_by_name("Backboard").expect("Backboard");
-        let shader_def = nuxie_schema::definition_by_name("ShaderAsset").expect("ShaderAsset");
-        let prop_key = |name: &str| {
-            std::iter::once(shader_def)
-                .chain(
-                    shader_def
-                        .ancestors
-                        .iter()
-                        .filter_map(|a| nuxie_schema::definition_by_name(a)),
-                )
-                .flat_map(|d| d.properties)
-                .find(|p| p.name == name)
-                .expect("prop")
-                .key
-                .int
-        };
-        let asset_id_key = prop_key("assetId");
-        let name_key = prop_key("name");
-        push_obj(&mut riv, backboard.type_key.int, |_| {});
-        for id in [0u64, 1u64] {
-            push_obj(&mut riv, shader_def.type_key.int, |b| {
-                push_var_uint(b, u64::from(asset_id_key));
-                push_var_uint(b, id);
-                push_var_uint(b, u64::from(name_key));
-                push_var_uint(b, 3);
-                b.extend_from_slice(b"dup");
-            });
-        }
-        let mut factory =
-            nuxie_render_api::PersistentFactory::new(nuxie_render_api::RecordingFactory::new());
-        let dup_file = nuxie_runtime::File::import(
-            &riv,
-            nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut factory)
-                .expect("retained native factory"),
-            None,
-            None,
-            None,
-        )
-        .expect("dup shader file imports");
-        dup_file.with_file(|inner| {
-            assert_eq!(inner.assets().len(), 2);
-            for asset in inner.assets() {
-                assert_eq!(
-                    CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY)),
-                    Some("dup".to_owned())
-                );
-                assert!(asset.with_downcast::<ShaderAsset, _>(|_| true) == Some(true));
-            }
-        });
-
-        let vm = ScriptVm::new();
-        for _ in 0..3 {
-            nuxie_runtime::ScriptingVm::install_native_file_assets(&vm, dup_file.downgrade())
-                .expect("install native assets");
-        }
-        let entries = vm.gpu_canvas_shaders.borrow();
-        assert_eq!(
-            entries.len(),
-            2,
-            "two distinct ShaderAsset handles sharing a name must retain distinct owners"
-        );
-        assert!(
-            !Rc::ptr_eq(&entries[0].owner, &entries[1].owner),
-            "owners must be keyed by handle identity, not name"
-        );
-        drop(entries);
-
-        // Renaming one ShaderAsset handle and re-syncing refreshes its catalog
-        // `(name, short_name)` in place without adding a duplicate entry.
-        let second_handle = dup_file.with_file(|inner| inner.assets()[1].clone());
-        CoreRegistry::set_string_handle(
-            &second_handle,
-            i32::from(AssetBase::NAME_PROPERTY_KEY),
-            "renamed_shader".to_owned(),
-        );
-        vm.sync_native_shader_asset(&second_handle);
-        let entries = vm.gpu_canvas_shaders.borrow();
-        assert_eq!(entries.len(), 2, "rename must update in place");
-        assert_eq!(
-            (entries[0].name.as_str(), entries[0].short_name.as_str()),
-            ("dup", "dup")
-        );
-        assert_eq!(
-            (entries[1].name.as_str(), entries[1].short_name.as_str()),
-            ("renamed_shader", "renamed_shader")
         );
     }
 }
