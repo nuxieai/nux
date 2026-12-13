@@ -253,7 +253,10 @@ fn a_panicking_host_callback_restores_the_original_vm() {
         .create_function(|_, (): ()| -> super::Result<()> { panic!("host callback boom") })
         .unwrap();
     let err = panicking.call::<()>(()).unwrap_err();
-    assert!(err.to_string().contains("host callback boom"), "{err}");
+    assert!(
+        err.to_string().contains("rust panic: host callback boom"),
+        "{err}"
+    );
     assert_eq!(lua.globals().get::<i64>("kept").unwrap(), 42);
     // The interpreter call stack and reentry counters must be clean for further chunks.
     assert_eq!(lua.load("return kept + 1").eval::<i64>().unwrap(), 43);

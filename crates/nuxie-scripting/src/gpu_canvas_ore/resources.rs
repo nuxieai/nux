@@ -184,6 +184,15 @@ impl UserData for Texture {
         methods.add_method_lent("upload", |lua, this, mut loan, table: Table| {
             let loan = &mut loan;
             let data: LuaBuffer = table.get_with(reborrow_loan(loan), "data")?;
+            // Descriptors with a metatable can mutate `data` from `__index`
+            // callbacks when reading subsequent fields; snapshot upfront only
+            // when a metatable is present, keeping plain descriptors zero-copy.
+            let pre_snapshot = if table.metatable().is_some() {
+                let copy = charge_gpu_bytes(lua, data.len() as u64)?;
+                Some((copy, data.to_vec()))
+            } else {
+                None
+            };
             let width = number(&table, loan, "width", 0.0)? as u32;
             let height = number(&table, loan, "height", 0.0)? as u32;
             let depth = number(&table, loan, "depth", 1.0)? as u32;
@@ -194,9 +203,7 @@ impl UserData for Texture {
             let layer = number(&table, loan, "layer", 0.0)? as u32;
             let bytes_per_row = number(&table, loan, "bytesPerRow", 0.0)? as u32;
             let rows_per_image = number(&table, loan, "rowsPerImage", 0.0)? as u32;
-            // A recorder keeps a copy of the uploaded bytes until its frame is reset.
-            let copy = charge_gpu_bytes(lua, data.len() as u64)?;
-            data.with_bytes(|bytes| {
+            let upload_bytes = |bytes: &[u8]| {
                 let desc = TextureDataDesc {
                     data: Some(bytes),
                     dataSize: bytes.len() as u32,
@@ -214,7 +221,19 @@ impl UserData for Texture {
                 this.resource
                     .upload(&desc)
                     .map_err(|error| Error::runtime(error.to_string()))
-            })??;
+            };
+            // A recorder keeps a copy of the uploaded bytes until its frame is reset.
+            let copy = match pre_snapshot {
+                Some((copy, bytes)) => {
+                    upload_bytes(&bytes)?;
+                    copy
+                }
+                None => {
+                    let copy = charge_gpu_bytes(lua, data.len() as u64)?;
+                    data.with_bytes(upload_bytes)??;
+                    copy
+                }
+            };
             let ctx = context(lua)?;
             let ctx = ctx
                 .try_borrow()
@@ -285,19 +304,46 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 "GPUBuffer.new: immutable=true requires 'data' (the GPU buffer is GPU-only after creation)",
             ));
         }
+        // Snapshot initial buffer bytes before reading `label` when `table`
+        // has a metatable whose `__index` callback could mutate `data`.
+        let pre_snapshot = if table.metatable().is_some() {
+            data.as_ref()
+                .map(|buf| -> Result<_> {
+                    let copy = charge_gpu_bytes(lua, buf.len() as u64)?;
+                    Ok((copy, buf.to_vec()))
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let label = string(&table, loan, "label")?;
         let charge = charge_gpu_bytes(lua, u64::from(size as u32))?;
         // A recorder keeps a copy of the initial data until its frame is reset.
-        let copy = data
-            .as_ref()
-            .map(|data| charge_gpu_bytes(lua, data.len() as u64))
-            .transpose()?;
+        let (copy, pre_bytes) = match pre_snapshot {
+            Some((copy, bytes)) => (Some(copy), Some(bytes)),
+            None => (
+                data.as_ref()
+                    .map(|data| charge_gpu_bytes(lua, data.len() as u64))
+                    .transpose()?,
+                None,
+            ),
+        };
         let mut ctx = context
             .try_borrow_mut()
             .map_err(|_| Error::runtime("GPUBuffer.new: GPU context is busy"))?;
         ctx.clearLastError();
-        let value = match &data {
-            Some(data) => data.with_bytes(|bytes| {
+        let value = match (&pre_bytes, &data) {
+            (Some(bytes), _) => {
+                let desc = BufferDesc {
+                    usage,
+                    size: size as u32,
+                    data: Some(bytes),
+                    immutable,
+                    label: label.as_deref(),
+                };
+                ctx.makeBuffer(&desc)
+            }
+            (None, Some(data)) => data.with_bytes(|bytes| {
                 let desc = BufferDesc {
                     usage,
                     size: size as u32,
@@ -307,7 +353,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 };
                 ctx.makeBuffer(&desc)
             })?,
-            None => {
+            (None, None) => {
                 let desc = BufferDesc {
                     usage,
                     size: size as u32,

@@ -740,9 +740,9 @@ cpp-compare: cpp-binary-compare cpp-runtime-compare
 # In CI, where nightly is the default toolchain, override with FUZZ_CARGO=cargo.
 FUZZ_DIR ?= fuzz
 FUZZ_CARGO ?= rustup run nightly cargo
-FUZZ_TARGETS ?= fuzz_import fuzz_runtime fuzz_pointer
+FUZZ_TARGETS ?= fuzz_luau_bytecode_run fuzz_luau_envelope_and_verify fuzz_luau_scriptvm_hostile fuzz_luau_compile
 FUZZ_SMOKE_SECONDS ?= 30
-FUZZ_TARGET ?= fuzz_runtime
+FUZZ_TARGET ?= fuzz_luau_bytecode_run
 FUZZ_SECONDS ?= 300
 FUZZ_RSS_LIMIT_MB ?= 4096
 # Per-input wall clock. A libFuzzer -timeout is what turns a hang into a
@@ -775,19 +775,19 @@ fuzz-build: fixtures
 fuzz-smoke: fuzz-build
 	@set -e; for target in $(FUZZ_TARGETS); do \
 		echo "== fuzz-smoke: $$target (timed $(FUZZ_SMOKE_SECONDS)s) =="; \
-		( cd $(FUZZ_DIR) && mkdir -p corpus/$$target && $(FUZZ_CARGO) fuzz run \
+		( cd $(FUZZ_DIR) && mkdir -p corpus/$$target seeds/$$target && $(FUZZ_CARGO) fuzz run \
 			$$target corpus/$$target seeds/$$target -- \
 			-max_total_time=$(FUZZ_SMOKE_SECONDS) -timeout=$(FUZZ_TIMEOUT) \
 			-rss_limit_mb=$(FUZZ_RSS_LIMIT_MB) ); \
 	done
 
 # Longer local campaign for a single target. Example:
-#   make fuzz FUZZ_TARGET=fuzz_runtime FUZZ_SECONDS=1800
+#   make fuzz FUZZ_TARGET=fuzz_luau_bytecode_run FUZZ_SECONDS=1800
 # Crash/timeout reproducers land in fuzz/artifacts/<target>/. To keep one as a
 # regression, minimize it (`cargo fuzz tmin`) and copy it into
 # fuzz/regressions/<target>/ (fixed) or fuzz/regressions/open/ (still failing).
 fuzz:
-	cd $(FUZZ_DIR) && mkdir -p corpus/$(FUZZ_TARGET) && $(FUZZ_CARGO) fuzz run \
+	cd $(FUZZ_DIR) && mkdir -p corpus/$(FUZZ_TARGET) seeds/$(FUZZ_TARGET) && $(FUZZ_CARGO) fuzz run \
 		$(FUZZ_TARGET) corpus/$(FUZZ_TARGET) seeds/$(FUZZ_TARGET) -- \
 		-max_total_time=$(FUZZ_SECONDS) -timeout=$(FUZZ_TIMEOUT) \
 		-rss_limit_mb=$(FUZZ_RSS_LIMIT_MB)
