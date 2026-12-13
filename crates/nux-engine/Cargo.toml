@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 nux-kernels = { path = "../nux-kernels" }
 nuxie-luau-vm = { path = "../nuxie-luau-vm" }
+nuxie-model3d = { path = "../nuxie-model3d" }
 nuxie-render-api = { path = "../nuxie-render-api" }
 nuxie-schema = { path = "../nuxie-schema" }
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }

@@ -139,6 +139,15 @@ struct StoredShader {
     asset_id: u32,
     name: String,
     bytes: Vec<u8>,
+    provenance: Option<nuxie_render_api::GpuCanvasShaderProvenance>,
+}
+
+#[derive(Clone)]
+struct StoredModel3d {
+    asset_id: u32,
+    name: String,
+    bytes: Vec<u8>,
+    revision: u64,
 }
 
 /// Shared mutable asset store owned by [`EngineFile`] and observed by live
@@ -159,6 +168,8 @@ struct EngineAssetStore {
     script_by_name: HashMap<String, usize>,
     shaders: Vec<StoredShader>,
     shader_by_name: HashMap<String, usize>,
+    models3d: Vec<StoredModel3d>,
+    model3d_by_name: HashMap<String, usize>,
     artboard_templates: Vec<ScriptArtboardTemplate>,
     artboard_template_by_name: HashMap<String, usize>,
 }
@@ -296,10 +307,16 @@ impl EngineAssetStore {
         (asset_id, true)
     }
 
-    fn register_shader(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
+    fn register_shader(
+        &mut self,
+        name: &str,
+        bytes: Vec<u8>,
+        provenance: Option<nuxie_render_api::GpuCanvasShaderProvenance>,
+    ) -> (u32, bool) {
         if let Some(&slot) = self.shader_by_name.get(name) {
             let entry = &mut self.shaders[slot];
             entry.bytes = bytes;
+            entry.provenance = provenance;
             self.revision = self.revision.saturating_add(1);
             return (entry.asset_id, false);
         }
@@ -309,9 +326,31 @@ impl EngineAssetStore {
             asset_id,
             name: name.to_owned(),
             bytes,
+            provenance,
         });
         self.shader_by_name.insert(name.to_owned(), slot);
         self.revision = self.revision.saturating_add(1);
+        (asset_id, true)
+    }
+
+    fn register_model3d(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
+        self.revision = self.revision.saturating_add(1);
+        let entry_rev = self.revision;
+        if let Some(&slot) = self.model3d_by_name.get(name) {
+            let entry = &mut self.models3d[slot];
+            entry.bytes = bytes;
+            entry.revision = entry_rev;
+            return (entry.asset_id, false);
+        }
+        let asset_id = self.alloc_id();
+        let slot = self.models3d.len();
+        self.models3d.push(StoredModel3d {
+            asset_id,
+            name: name.to_owned(),
+            bytes,
+            revision: entry_rev,
+        });
+        self.model3d_by_name.insert(name.to_owned(), slot);
         (asset_id, true)
     }
 
@@ -360,6 +399,27 @@ impl EngineAssetStore {
         }
         for sc in &self.scripts {
             scene.register_script_bytecode(sc.asset_id, sc.name.clone(), sc.bytecode.clone());
+        }
+        for sh in &self.shaders {
+            if !scene
+                .shaders
+                .asset_matches(sh.asset_id, &sh.bytes, sh.provenance.as_ref())
+            {
+                let _ = scene.register_shader_asset_with_provenance(
+                    sh.asset_id,
+                    sh.name.clone(),
+                    sh.bytes.clone(),
+                    sh.provenance.clone(),
+                );
+            }
+        }
+        for m in &self.models3d {
+            let _ = scene.register_model3d_asset_revision(
+                m.asset_id,
+                m.name.clone(),
+                &m.bytes,
+                m.revision,
+            );
         }
     }
 }
@@ -563,6 +623,10 @@ impl EngineFile {
         self.assets.borrow().shader_by_name.contains_key(name)
     }
 
+    pub fn has_model3d(&self, name: &str) -> bool {
+        self.assets.borrow().model3d_by_name.contains_key(name)
+    }
+
     /// Register or update a decoded GPU image asset with an explicit numeric `asset_id` and `name`.
     pub fn register_image_with_id(
         &mut self,
@@ -577,9 +641,24 @@ impl EngineFile {
             .register_image(Some(asset_id), name, Some(image), w, h)
     }
 
-    /// Register or update shader payload bytes by name. Returns `(asset_id, is_new)`.
+    /// Register or update shader payload bytes by name without native Metal/Vulkan
+    /// provenance (portable WebGPU/WebGL2 path). Returns `(asset_id, is_new)`.
     pub fn register_shader(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
-        self.assets.borrow_mut().register_shader(name, bytes)
+        self.assets.borrow_mut().register_shader(name, bytes, None)
+    }
+
+    /// Register or update shader payload bytes by name with optional host-issued
+    /// [`nuxie_render_api::GpuCanvasShaderProvenance`] authorizing native Metal/Vulkan
+    /// execution. Returns `(asset_id, is_new)`.
+    pub fn register_shader_with_provenance(
+        &mut self,
+        name: &str,
+        bytes: Vec<u8>,
+        provenance: Option<nuxie_render_api::GpuCanvasShaderProvenance>,
+    ) -> (u32, bool) {
+        self.assets
+            .borrow_mut()
+            .register_shader(name, bytes, provenance)
     }
 
     /// Look up registered shader payload bytes by name.
@@ -587,6 +666,20 @@ impl EngineFile {
         let store = self.assets.borrow();
         let &slot = store.shader_by_name.get(name)?;
         let entry = store.shaders.get(slot)?;
+        debug_assert_eq!(entry.name, name);
+        Some(entry.bytes.clone())
+    }
+
+    /// Register or update a binary glTF (`.glb`) 3D model asset by name. Returns `(asset_id, is_new)`.
+    pub fn register_model3d(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
+        self.assets.borrow_mut().register_model3d(name, bytes)
+    }
+
+    /// Look up registered `.glb` model payload bytes by name.
+    pub fn model3d(&self, name: &str) -> Option<Vec<u8>> {
+        let store = self.assets.borrow();
+        let &slot = store.model3d_by_name.get(name)?;
+        let entry = store.models3d.get(slot)?;
         debug_assert_eq!(entry.name, name);
         Some(entry.bytes.clone())
     }
@@ -1137,11 +1230,13 @@ impl EnginePlayer {
             match *ev {
                 EnginePointerEvent::Down { x, y, pointer_id } => {
                     let out = self.scene.pointer_down_with_id(x, y, pointer_id);
-                    pointer_hit |= out.hit.is_some() || out.slide.is_some();
+                    pointer_hit |=
+                        out.hit.is_some() || out.slide.is_some() || out.orbit_active.is_some();
                     if out.scroll_active.is_some()
                         || out.drag_active.is_some()
                         || out.pressed_node.is_some()
                         || out.slide.is_some()
+                        || out.orbit_active.is_some()
                     {
                         taken_pointer = true;
                     }
@@ -1153,10 +1248,12 @@ impl EnginePlayer {
                     pointer_id,
                 } => {
                     let out = self.scene.pointer_move_with_id(x, y, dt, pointer_id);
-                    pointer_hit |= out.hit.is_some() || out.slide.is_some();
+                    pointer_hit |=
+                        out.hit.is_some() || out.slide.is_some() || out.orbit_active.is_some();
                     if out.scroll_active.is_some()
                         || out.drag_active.is_some()
                         || out.slide.is_some()
+                        || out.orbit_active.is_some()
                     {
                         taken_pointer = true;
                     }
@@ -1169,8 +1266,13 @@ impl EnginePlayer {
                 }
                 EnginePointerEvent::Up { x, y, pointer_id } => {
                     let out = self.scene.pointer_up_with_id(x, y, pointer_id);
-                    pointer_hit |= out.hit.is_some() || out.slide.is_some();
-                    if out.clicked_node.is_some() || out.swipe.is_some() || out.slide.is_some() {
+                    pointer_hit |=
+                        out.hit.is_some() || out.slide.is_some() || out.orbit_active.is_some();
+                    if out.clicked_node.is_some()
+                        || out.swipe.is_some()
+                        || out.slide.is_some()
+                        || out.orbit_active.is_some()
+                    {
                         taken_pointer = true;
                     }
                 }

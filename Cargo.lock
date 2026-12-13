@@ -1027,6 +1027,7 @@ dependencies = [
  "luaur-compiler",
  "nux-kernels",
  "nuxie-luau-vm",
+ "nuxie-model3d",
  "nuxie-render-api",
  "nuxie-schema",
  "taffy",

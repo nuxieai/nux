@@ -435,6 +435,46 @@ impl VideoTable {
         self.assets.get(&asset_id)
     }
 
+    /// Look up the current decoded frame (or poster) for a dedicated video
+    /// playback instance `id` (for `ShaderInputVideo`).
+    pub fn render_image_for_video(&self, id: VideoId) -> Option<&dyn RenderImage> {
+        let v = self.videos.get(id.as_usize()).filter(|v| v.alive)?;
+        if let Some(frame) = v.frame_image.as_ref() {
+            return Some(frame.as_ref());
+        }
+        if v.poster_asset_id != u32::MAX
+            && let Some(poster) = self.posters.get(&v.poster_asset_id)
+        {
+            return Some(poster.as_ref());
+        }
+        None
+    }
+
+    /// Look up the current decoded frame (or poster) for a numeric video `asset_id`
+    /// (for `ShaderInputVideo`).
+    pub fn render_image_by_asset_id(&self, asset_id: u32) -> Option<&dyn RenderImage> {
+        for v in &self.videos {
+            if v.alive && v.asset_id == asset_id {
+                if let Some(frame) = v.frame_image.as_ref() {
+                    return Some(frame.as_ref());
+                }
+                if v.poster_asset_id != u32::MAX
+                    && let Some(poster) = self.posters.get(&v.poster_asset_id)
+                {
+                    return Some(poster.as_ref());
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up the current decoded frame (or poster) for a named video asset
+    /// (for `ShaderInputVideo`).
+    pub fn render_image_by_name(&self, name: &str) -> Option<&dyn RenderImage> {
+        let &asset_id = self.asset_names.get(name)?;
+        self.render_image_by_asset_id(asset_id)
+    }
+
     /// Iterate over all live `(VideoId, &VideoEntry)` slots in flat table order.
     pub fn live_videos(&self) -> impl Iterator<Item = (VideoId, &VideoEntry)> {
         self.videos

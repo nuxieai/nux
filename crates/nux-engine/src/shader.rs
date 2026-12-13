@@ -1,0 +1,1641 @@
+//! Flat DOD table (`ShaderTable`) for declarative GPU shader hooks:
+//! - `ShaderDrawable` (`63000`): standalone shader surface (`shader` tag)
+//! - `ShaderEffect` (`63001`): subtree post-processing filter (`shader-effect` tag)
+//! - `ShaderPaint` (`63002`): procedural box/shape/text paint (`shader-paint` tag)
+//! - `ShaderInput*` (`63003..=63011`): typed uniform & texture input children
+//! - `ShaderPass` (`63012`): chained multi-pass GPU shader stages
+//!
+//! Zero Luau scripting VM, zero `wgpu`, zero idle cost when `reads.uses_time == false`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use nux_kernels::math::mat2d::Mat2D;
+use nuxie_render_api::shader_asset::RstbIndex;
+use nuxie_render_api::{
+    BlendMode, ColorInt, Factory, GpuCanvasShaderProvenance, ImageSampler, Mat2D as RenderMat2D,
+    NuxFrameUniforms, RenderCanvasHandle, RenderImage, Renderer, ShaderGeometryKind,
+    ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookPassParams, ShaderHookSurfaceState,
+    ShaderHookTextureBinding, ShaderInterface, ShaderUniformValue, geometry_from_params,
+};
+
+use crate::id::{FastMap, NodeIdx, ShaderId, VideoId};
+use crate::media::MediaTable;
+use crate::nxcb::BorrowedValue;
+use crate::tree::TreeTable;
+use crate::video::VideoTable;
+
+pub const TYPE_SHADER_DRAWABLE: u16 = 63000;
+pub const TYPE_SHADER_EFFECT: u16 = 63001;
+pub const TYPE_SHADER_PAINT: u16 = 63002;
+pub const TYPE_SHADER_INPUT_FLOAT: u16 = 63003;
+pub const TYPE_SHADER_INPUT_VEC2: u16 = 63004;
+pub const TYPE_SHADER_INPUT_VEC3: u16 = 63005;
+pub const TYPE_SHADER_INPUT_VEC4: u16 = 63006;
+pub const TYPE_SHADER_INPUT_COLOR: u16 = 63007;
+pub const TYPE_SHADER_INPUT_BOOL: u16 = 63008;
+pub const TYPE_SHADER_INPUT_INT: u16 = 63009;
+pub const TYPE_SHADER_INPUT_IMAGE: u16 = 63010;
+pub const TYPE_SHADER_INPUT_VIDEO: u16 = 63011;
+pub const TYPE_SHADER_PASS: u16 = 63012;
+
+pub const PROP_COMPONENT_NAME: u16 = 4;
+
+// ShaderDrawable properties
+pub const PROP_SHADER_DRAWABLE_ASSET_ID: u16 = 63000;
+pub const PROP_SHADER_DRAWABLE_GEOMETRY_KIND: u16 = 63001;
+pub const PROP_SHADER_DRAWABLE_GRID_COLUMNS: u16 = 63002;
+pub const PROP_SHADER_DRAWABLE_GRID_ROWS: u16 = 63003;
+pub const PROP_SHADER_DRAWABLE_INSTANCE_COUNT: u16 = 63004;
+pub const PROP_SHADER_DRAWABLE_VERTEX_COUNT: u16 = 63005;
+pub const PROP_SHADER_DRAWABLE_PAUSED: u16 = 63006;
+pub const PROP_SHADER_DRAWABLE_TIME_SCALE: u16 = 63007;
+pub const PROP_SHADER_DRAWABLE_HAS_FEEDBACK: u16 = 63008;
+pub const PROP_SHADER_DRAWABLE_RESOLUTION_SCALE: u16 = 63009;
+
+// ShaderEffect properties
+pub const PROP_SHADER_EFFECT_ASSET_ID: u16 = 63010;
+pub const PROP_SHADER_EFFECT_ENABLED: u16 = 63011;
+pub const PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET: u16 = 63012;
+pub const PROP_SHADER_EFFECT_GEOMETRY_KIND: u16 = 63013;
+pub const PROP_SHADER_EFFECT_GRID_COLUMNS: u16 = 63014;
+pub const PROP_SHADER_EFFECT_GRID_ROWS: u16 = 63015;
+pub const PROP_SHADER_EFFECT_PAUSED: u16 = 63016;
+pub const PROP_SHADER_EFFECT_TIME_SCALE: u16 = 63017;
+pub const PROP_SHADER_EFFECT_RESOLUTION_SCALE: u16 = 63018;
+
+// ShaderPaint properties
+pub const PROP_SHADER_PAINT_ASSET_ID: u16 = 63020;
+pub const PROP_SHADER_PAINT_OPACITY: u16 = 63021;
+pub const PROP_SHADER_PAINT_PAUSED: u16 = 63022;
+pub const PROP_SHADER_PAINT_TIME_SCALE: u16 = 63023;
+
+// ShaderInput* properties
+pub const PROP_SHADER_INPUT_FLOAT_VALUE: u16 = 63030;
+pub const PROP_SHADER_INPUT_VEC2_X: u16 = 63031;
+pub const PROP_SHADER_INPUT_VEC2_Y: u16 = 63032;
+pub const PROP_SHADER_INPUT_VEC3_X: u16 = 63033;
+pub const PROP_SHADER_INPUT_VEC3_Y: u16 = 63034;
+pub const PROP_SHADER_INPUT_VEC3_Z: u16 = 63035;
+pub const PROP_SHADER_INPUT_VEC4_X: u16 = 63036;
+pub const PROP_SHADER_INPUT_VEC4_Y: u16 = 63037;
+pub const PROP_SHADER_INPUT_VEC4_Z: u16 = 63038;
+pub const PROP_SHADER_INPUT_VEC4_W: u16 = 63039;
+pub const PROP_SHADER_INPUT_COLOR_VALUE: u16 = 63040;
+pub const PROP_SHADER_INPUT_BOOL_VALUE: u16 = 63041;
+pub const PROP_SHADER_INPUT_INT_VALUE: u16 = 63042;
+pub const PROP_SHADER_INPUT_IMAGE_ASSET_ID: u16 = 63043;
+pub const PROP_SHADER_INPUT_VIDEO_ASSET_ID: u16 = 63044;
+
+// ShaderPass properties
+pub const PROP_SHADER_PASS_ASSET_ID: u16 = 63050;
+pub const PROP_SHADER_PASS_ORDER: u16 = 63051;
+pub const PROP_SHADER_PASS_RESOLUTION_SCALE: u16 = 63052;
+pub const PROP_SHADER_PASS_HAS_FEEDBACK: u16 = 63053;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShaderNodeRole {
+    Surface = 0,
+    Effect = 1,
+    Paint = 2,
+}
+
+/// Registered compiled RSTB v4 + `NXIF` shader asset.
+#[derive(Clone, Debug)]
+pub struct RegisteredShaderAsset {
+    pub asset_id: u32,
+    pub name: String,
+    pub artifact_bytes: Vec<u8>,
+    pub provenance: Option<GpuCanvasShaderProvenance>,
+    pub interface: ShaderInterface,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShaderAssetRef {
+    Name(String),
+    Id(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShaderInputSlotValue {
+    Float(f32),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    Vec4([f32; 4]),
+    Color(ColorInt),
+    Bool(bool),
+    Int(i32),
+    Uint(u32),
+    ImageAsset(Option<ShaderAssetRef>),
+    VideoAsset(Option<ShaderAssetRef>),
+}
+
+impl ShaderInputSlotValue {
+    pub fn to_uniform_value(&self) -> Option<ShaderUniformValue> {
+        match *self {
+            Self::Float(v) => Some(ShaderUniformValue::Float(v)),
+            Self::Vec2(v) => Some(ShaderUniformValue::Vec2(v)),
+            Self::Vec3(v) => Some(ShaderUniformValue::Vec3(v)),
+            Self::Vec4(v) => Some(ShaderUniformValue::Vec4(v)),
+            Self::Color(c) => Some(ShaderUniformValue::Color(c)),
+            Self::Bool(b) => Some(ShaderUniformValue::Bool(b)),
+            Self::Int(i) => Some(ShaderUniformValue::Int(i)),
+            Self::Uint(u) => Some(ShaderUniformValue::Uint(u)),
+            Self::ImageAsset(_) | Self::VideoAsset(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ShaderInputSlot {
+    pub alive: bool,
+    pub owner: ShaderId,
+    pub name: String,
+    pub value: ShaderInputSlotValue,
+    /// Dedicated video playback instance owned by a `ShaderInputVideo` slot.
+    pub video_id: Option<VideoId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShaderPassEntry {
+    pub alive: bool,
+    pub node: NodeIdx,
+    pub owner: ShaderId,
+    pub asset_id: Option<u32>,
+    pub asset_name: Option<String>,
+    pub pass_order: u32,
+    pub resolution_scale: f32,
+    pub has_feedback: bool,
+}
+
+pub struct ShaderEntry {
+    pub alive: bool,
+    pub node: NodeIdx,
+    pub owner_node: NodeIdx,
+    pub role: ShaderNodeRole,
+    pub name: String,
+    pub asset_id: Option<u32>,
+    pub asset_name: Option<String>,
+    pub geometry_kind: ShaderGeometryKind,
+    pub grid_columns: u32,
+    pub grid_rows: u32,
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub paused: bool,
+    pub time_scale: f32,
+    pub time: f32,
+    pub last_dt: f32,
+    pub has_feedback: bool,
+    pub resolution_scale: f32,
+    pub enabled: bool,
+    pub max_sample_offset: f32,
+    pub opacity: f32,
+    pub pointer: [f32; 2],
+    pub pointer_down: bool,
+    pub pointer_owner: Option<i32>,
+    pub scroll: [f32; 2],
+    pub dpi: f32,
+    pub dirty: bool,
+    pub draw_count: u64,
+    pub last_error: Option<String>,
+    pub(crate) surface_state: ShaderHookSurfaceState,
+    pub(crate) pass_states: HashMap<u32, ShaderHookSurfaceState>,
+    pub(crate) effect_canvas: Option<RenderCanvasHandle>,
+}
+
+const MAX_SHADER_PASSES: usize = 8;
+pub(crate) const MAX_SHADER_AGGREGATE_TARGET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Statistics returned by [`ShaderTable::advance`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShaderAdvanceStats {
+    pub ticked: usize,
+    pub needs_redraw: bool,
+}
+
+/// Flat DOD shader table owned by [`crate::EngineScene`].
+pub struct ShaderTable {
+    assets: HashMap<u32, RegisteredShaderAsset>,
+    asset_names: HashMap<String, u32>,
+    shaders: Vec<ShaderEntry>,
+    free_shaders: Vec<ShaderId>,
+    inputs: Vec<ShaderInputSlot>,
+    free_inputs: Vec<u32>,
+    passes: Vec<ShaderPassEntry>,
+    free_passes: Vec<u32>,
+    owner_to_effect: FastMap<NodeIdx, ShaderId>,
+    owner_to_paint: FastMap<NodeIdx, ShaderId>,
+    node_to_shader: FastMap<NodeIdx, ShaderId>,
+    gpu_cache: ShaderHookGpuCache,
+}
+
+impl Default for ShaderTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShaderTable {
+    pub fn new() -> Self {
+        Self {
+            assets: HashMap::new(),
+            asset_names: HashMap::new(),
+            shaders: Vec::new(),
+            free_shaders: Vec::new(),
+            inputs: Vec::new(),
+            free_inputs: Vec::new(),
+            passes: Vec::new(),
+            free_passes: Vec::new(),
+            owner_to_effect: FastMap::default(),
+            owner_to_paint: FastMap::default(),
+            node_to_shader: FastMap::default(),
+            gpu_cache: ShaderHookGpuCache::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.shaders.is_empty()
+    }
+
+    /// Registers a compiled RSTB v4 + `NXIF` shader asset by `asset_id` and `name`
+    /// without native Metal/Vulkan provenance (portable WebGPU/WebGL2 path).
+    pub fn register_shader_asset(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        artifact_bytes: Vec<u8>,
+    ) -> Result<ShaderInterface, String> {
+        self.register_shader_asset_with_provenance(asset_id, name, artifact_bytes, None)
+    }
+
+    /// Registers a compiled RSTB v4 + `NXIF` shader asset with optional host-issued
+    /// [`GpuCanvasShaderProvenance`] authorizing native Metal/Vulkan execution.
+    pub fn register_shader_asset_with_provenance(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        artifact_bytes: Vec<u8>,
+        provenance: Option<GpuCanvasShaderProvenance>,
+    ) -> Result<ShaderInterface, String> {
+        let index = RstbIndex::parse(&artifact_bytes).map_err(|e| e.to_string())?;
+        let interface = index
+            .decode_nux_interface()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "shader asset has no NXIF hook interface section".to_owned())?;
+        let name = name.into();
+        self.gpu_cache.invalidate_asset(asset_id);
+        if !name.is_empty() {
+            self.asset_names.insert(name.clone(), asset_id);
+        }
+        self.assets.insert(
+            asset_id,
+            RegisteredShaderAsset {
+                asset_id,
+                name: name.clone(),
+                artifact_bytes,
+                provenance,
+                interface: interface.clone(),
+            },
+        );
+        // Resolve any shader/pass nodes that referenced this asset by name before registration.
+        for s in &mut self.shaders {
+            if s.alive && s.asset_name.as_deref() == Some(name.as_str()) {
+                s.asset_id = Some(asset_id);
+                s.dirty = true;
+            }
+        }
+        for p in &mut self.passes {
+            if p.alive && p.asset_name.as_deref() == Some(name.as_str()) {
+                p.asset_id = Some(asset_id);
+                if let Some(owner) = self.shaders.get_mut(p.owner.as_usize()) {
+                    owner.dirty = true;
+                }
+            }
+        }
+        Ok(interface)
+    }
+
+    pub fn registered_asset(&self, asset_id: u32) -> Option<&RegisteredShaderAsset> {
+        self.assets.get(&asset_id)
+    }
+
+    pub fn asset_matches(
+        &self,
+        asset_id: u32,
+        bytes: &[u8],
+        provenance: Option<&GpuCanvasShaderProvenance>,
+    ) -> bool {
+        self.assets.get(&asset_id).is_some_and(|a| {
+            a.artifact_bytes.as_slice() == bytes && a.provenance.as_ref() == provenance
+        })
+    }
+
+    pub fn alloc_shader(
+        &mut self,
+        node: NodeIdx,
+        owner_node: NodeIdx,
+        role: ShaderNodeRole,
+    ) -> ShaderId {
+        let entry = ShaderEntry {
+            alive: true,
+            node,
+            owner_node,
+            role,
+            name: String::new(),
+            asset_id: None,
+            asset_name: None,
+            geometry_kind: ShaderGeometryKind::Quad,
+            grid_columns: 16,
+            grid_rows: 16,
+            vertex_count: 3,
+            instance_count: 1,
+            paused: false,
+            time_scale: 1.0,
+            time: 0.0,
+            last_dt: 0.0,
+            has_feedback: false,
+            resolution_scale: 1.0,
+            enabled: true,
+            max_sample_offset: 0.0,
+            opacity: 1.0,
+            pointer: [0.0, 0.0],
+            pointer_down: false,
+            pointer_owner: None,
+            scroll: [0.0, 0.0],
+            dpi: 1.0,
+            dirty: true,
+            draw_count: 0,
+            last_error: None,
+            surface_state: ShaderHookSurfaceState::default(),
+            pass_states: HashMap::new(),
+            effect_canvas: None,
+        };
+        let id = if let Some(reused) = self.free_shaders.pop() {
+            if let Some(slot) = self.shaders.get_mut(reused.as_usize()) {
+                *slot = entry;
+            }
+            reused
+        } else {
+            let id = ShaderId(self.shaders.len() as u32);
+            self.shaders.push(entry);
+            id
+        };
+        self.node_to_shader.insert(node, id);
+        match role {
+            ShaderNodeRole::Effect if owner_node.is_some() => {
+                self.owner_to_effect.insert(owner_node, id);
+            }
+            ShaderNodeRole::Paint if owner_node.is_some() => {
+                self.owner_to_paint.insert(owner_node, id);
+            }
+            _ => {}
+        }
+        id
+    }
+
+    pub fn retire_shader(&mut self, id: ShaderId) {
+        let Some(entry) = self.shaders.get_mut(id.as_usize()) else {
+            return;
+        };
+        if !entry.alive {
+            return;
+        }
+        entry.alive = false;
+        self.node_to_shader.remove(&entry.node);
+        if entry.role == ShaderNodeRole::Effect
+            && self.owner_to_effect.get(&entry.owner_node) == Some(&id)
+        {
+            self.owner_to_effect.remove(&entry.owner_node);
+        }
+        if entry.role == ShaderNodeRole::Paint
+            && self.owner_to_paint.get(&entry.owner_node) == Some(&id)
+        {
+            self.owner_to_paint.remove(&entry.owner_node);
+        }
+        entry.surface_state = ShaderHookSurfaceState::default();
+        entry.pass_states.clear();
+        entry.effect_canvas = None;
+        self.free_shaders.push(id);
+    }
+
+    pub fn shader(&self, id: ShaderId) -> Option<&ShaderEntry> {
+        self.shaders.get(id.as_usize()).filter(|e| e.alive)
+    }
+
+    pub fn shader_mut(&mut self, id: ShaderId) -> Option<&mut ShaderEntry> {
+        self.shaders.get_mut(id.as_usize()).filter(|e| e.alive)
+    }
+
+    #[inline]
+    pub fn owner_effect(&self, owner_box: NodeIdx) -> Option<ShaderId> {
+        let &id = self.owner_to_effect.get(&owner_box)?;
+        self.shader(id).map(|_| id)
+    }
+
+    #[inline]
+    pub fn owner_paint(&self, owner_node: NodeIdx) -> Option<ShaderId> {
+        let &id = self.owner_to_paint.get(&owner_node)?;
+        self.shader(id).map(|_| id)
+    }
+
+    /// Returns the active, awake, non-collapsed `ShaderPaint` for `owner_node`.
+    #[inline]
+    pub fn owner_paint_awake(&self, owner_node: NodeIdx, tree: &TreeTable) -> Option<ShaderId> {
+        let id = self.owner_paint(owner_node)?;
+        let entry = self.shader(id)?;
+        let flags = tree.flags(entry.node);
+        if flags.intersects(crate::tree::NodeFlags(
+            crate::tree::NodeFlags::ASLEEP.0 | crate::tree::NodeFlags::COLLAPSED.0,
+        )) {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Returns the total render-target bytes an effect instance will allocate
+    /// (1x layer capture + 1x output target + 1x feedback target if enabled,
+    /// plus intermediate child passes).
+    pub fn effect_total_target_bytes(&self, id: ShaderId, target_w: u32, target_h: u32) -> u64 {
+        let Some(entry) = self.shader(id) else {
+            return u64::MAX;
+        };
+        let per_target = u64::from(target_w)
+            .saturating_mul(u64::from(target_h))
+            .saturating_mul(4);
+        let pass_count = self
+            .passes
+            .iter()
+            .filter(|p| p.alive && p.owner == id)
+            .count() as u64;
+        // 1 capture canvas + 1 output (+ 1 feedback if enabled) + intermediate passes.
+        let targets = 2u64
+            .saturating_add(u64::from(entry.has_feedback))
+            .saturating_add(pass_count);
+        per_target.saturating_mul(targets)
+    }
+
+    pub fn alloc_input_slot(
+        &mut self,
+        owner: ShaderId,
+        initial: ShaderInputSlotValue,
+        video_id: Option<VideoId>,
+    ) -> u32 {
+        let slot = ShaderInputSlot {
+            alive: true,
+            owner,
+            name: String::new(),
+            value: initial,
+            video_id,
+        };
+        let slot_id = if let Some(reused) = self.free_inputs.pop() {
+            if let Some(dst) = self.inputs.get_mut(reused as usize) {
+                *dst = slot;
+            }
+            reused
+        } else {
+            let id = self.inputs.len() as u32;
+            self.inputs.push(slot);
+            id
+        };
+        if let Some(s) = self.shaders.get_mut(owner.as_usize()) {
+            s.dirty = true;
+        }
+        slot_id
+    }
+
+    pub fn input_slot(&self, slot_id: u32) -> Option<&ShaderInputSlot> {
+        self.inputs.get(slot_id as usize).filter(|s| s.alive)
+    }
+
+    pub fn input_video_id(&self, slot_id: u32) -> Option<VideoId> {
+        self.inputs
+            .get(slot_id as usize)
+            .filter(|s| s.alive)
+            .and_then(|s| s.video_id)
+    }
+
+    pub fn retire_input_slot(&mut self, slot_id: u32) -> Option<VideoId> {
+        let slot = self.inputs.get_mut(slot_id as usize)?;
+        if !slot.alive {
+            return None;
+        }
+        slot.alive = false;
+        let owner = slot.owner;
+        let vid = slot.video_id.take();
+        self.free_inputs.push(slot_id);
+        if let Some(s) = self.shaders.get_mut(owner.as_usize()) {
+            s.dirty = true;
+        }
+        vid
+    }
+
+    pub fn alloc_pass(&mut self, node: NodeIdx, owner: ShaderId) -> u32 {
+        let entry = ShaderPassEntry {
+            alive: true,
+            node,
+            owner,
+            asset_id: None,
+            asset_name: None,
+            pass_order: 0,
+            resolution_scale: 1.0,
+            has_feedback: false,
+        };
+        let pass_id = if let Some(reused) = self.free_passes.pop() {
+            if let Some(dst) = self.passes.get_mut(reused as usize) {
+                *dst = entry;
+            }
+            reused
+        } else {
+            let id = self.passes.len() as u32;
+            self.passes.push(entry);
+            id
+        };
+        if let Some(s) = self.shaders.get_mut(owner.as_usize()) {
+            s.pass_states.remove(&pass_id);
+            s.dirty = true;
+        }
+        pass_id
+    }
+
+    pub fn retire_pass(&mut self, pass_id: u32) {
+        let Some(pass) = self.passes.get_mut(pass_id as usize) else {
+            return;
+        };
+        if !pass.alive {
+            return;
+        }
+        pass.alive = false;
+        let owner = pass.owner;
+        self.free_passes.push(pass_id);
+        if let Some(s) = self.shaders.get_mut(owner.as_usize()) {
+            s.pass_states.remove(&pass_id);
+            s.dirty = true;
+        }
+    }
+
+    fn resolve_asset_ref(&self, value: BorrowedValue<'_>) -> (Option<u32>, Option<String>) {
+        match value {
+            BorrowedValue::Unsigned(v) => (if v == u32::MAX { None } else { Some(v) }, None),
+            BorrowedValue::Asset(name) => {
+                let id = self.asset_names.get(name).copied();
+                (id, Some(name.to_owned()))
+            }
+            BorrowedValue::Text(name) => {
+                let id = self.asset_names.get(name).copied();
+                (id, Some(name.to_owned()))
+            }
+            _ => (None, None),
+        }
+    }
+
+    pub fn set_shader_property(
+        &mut self,
+        id: ShaderId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let resolved_asset = if matches!(
+            property,
+            PROP_SHADER_DRAWABLE_ASSET_ID
+                | PROP_SHADER_EFFECT_ASSET_ID
+                | PROP_SHADER_PAINT_ASSET_ID
+        ) {
+            Some(self.resolve_asset_ref(value))
+        } else {
+            None
+        };
+        let Some(entry) = self.shaders.get_mut(id.as_usize()).filter(|e| e.alive) else {
+            return false;
+        };
+        match property {
+            PROP_COMPONENT_NAME => {
+                if let BorrowedValue::Text(name) = value {
+                    entry.name = name.to_owned();
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_ASSET_ID
+            | PROP_SHADER_EFFECT_ASSET_ID
+            | PROP_SHADER_PAINT_ASSET_ID => {
+                if let Some((aid, aname)) = resolved_asset {
+                    entry.asset_id = aid;
+                    entry.asset_name = aname;
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_GEOMETRY_KIND | PROP_SHADER_EFFECT_GEOMETRY_KIND => {
+                if let BorrowedValue::Unsigned(v) = value
+                    && let Some(kind) = ShaderGeometryKind::from_wire(v as u8)
+                {
+                    entry.geometry_kind = kind;
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_GRID_COLUMNS | PROP_SHADER_EFFECT_GRID_COLUMNS => {
+                if let BorrowedValue::Unsigned(v) = value {
+                    entry.grid_columns = v.clamp(1, 256);
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_GRID_ROWS | PROP_SHADER_EFFECT_GRID_ROWS => {
+                if let BorrowedValue::Unsigned(v) = value {
+                    entry.grid_rows = v.clamp(1, 256);
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_INSTANCE_COUNT => {
+                if let BorrowedValue::Unsigned(v) = value {
+                    entry.instance_count = v.clamp(1, 65_536);
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_VERTEX_COUNT => {
+                if let BorrowedValue::Unsigned(v) = value {
+                    entry.vertex_count = v.clamp(1, 65_536);
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_PAUSED | PROP_SHADER_EFFECT_PAUSED | PROP_SHADER_PAINT_PAUSED => {
+                if let Some(b) = value_as_bool(value) {
+                    entry.paused = b;
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_TIME_SCALE
+            | PROP_SHADER_EFFECT_TIME_SCALE
+            | PROP_SHADER_PAINT_TIME_SCALE => {
+                if let Some(v) = value_as_f32(value) {
+                    entry.time_scale = if v.is_finite() { v } else { 1.0 };
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_HAS_FEEDBACK => {
+                if let Some(b) = value_as_bool(value) {
+                    entry.has_feedback = b;
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_RESOLUTION_SCALE | PROP_SHADER_EFFECT_RESOLUTION_SCALE => {
+                if let Some(v) = value_as_f32(value) {
+                    entry.resolution_scale = if v.is_finite() {
+                        v.clamp(0.25, 2.0)
+                    } else {
+                        1.0
+                    };
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_EFFECT_ENABLED => {
+                if let Some(b) = value_as_bool(value) {
+                    entry.enabled = b;
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET => {
+                if let Some(v) = value_as_f32(value) {
+                    entry.max_sample_offset = if v.is_finite() { v.max(0.0) } else { 0.0 };
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_PAINT_OPACITY => {
+                if let Some(v) = value_as_f32(value) {
+                    entry.opacity = if v.is_finite() {
+                        v.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub fn set_input_property(
+        &mut self,
+        slot_id: u32,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(slot) = self.inputs.get_mut(slot_id as usize).filter(|s| s.alive) else {
+            return false;
+        };
+        let owner = slot.owner;
+        let changed = match property {
+            PROP_COMPONENT_NAME => {
+                if let BorrowedValue::Text(name) = value {
+                    slot.name = name.to_owned();
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_SHADER_INPUT_FLOAT_VALUE => {
+                if let Some(v) = value_as_f32(value) {
+                    slot.value = ShaderInputSlotValue::Float(v);
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_SHADER_INPUT_VEC2_X | PROP_SHADER_INPUT_VEC2_Y => {
+                if let Some(v) = value_as_f32(value) {
+                    let mut arr = match slot.value {
+                        ShaderInputSlotValue::Vec2(a) => a,
+                        _ => [0.0; 2],
+                    };
+                    arr[usize::from(property == PROP_SHADER_INPUT_VEC2_Y)] = v;
+                    slot.value = ShaderInputSlotValue::Vec2(arr);
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_SHADER_INPUT_VEC3_X | PROP_SHADER_INPUT_VEC3_Y | PROP_SHADER_INPUT_VEC3_Z => {
+                if let Some(v) = value_as_f32(value) {
+                    let mut arr = match slot.value {
+                        ShaderInputSlotValue::Vec3(a) => a,
+                        _ => [0.0; 3],
+                    };
+                    let idx = match property {
+                        PROP_SHADER_INPUT_VEC3_X => 0,
+                        PROP_SHADER_INPUT_VEC3_Y => 1,
+                        _ => 2,
+                    };
+                    arr[idx] = v;
+                    slot.value = ShaderInputSlotValue::Vec3(arr);
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_SHADER_INPUT_VEC4_X
+            | PROP_SHADER_INPUT_VEC4_Y
+            | PROP_SHADER_INPUT_VEC4_Z
+            | PROP_SHADER_INPUT_VEC4_W => {
+                if let Some(v) = value_as_f32(value) {
+                    let mut arr = match slot.value {
+                        ShaderInputSlotValue::Vec4(a) => a,
+                        _ => [0.0; 4],
+                    };
+                    let idx = match property {
+                        PROP_SHADER_INPUT_VEC4_X => 0,
+                        PROP_SHADER_INPUT_VEC4_Y => 1,
+                        PROP_SHADER_INPUT_VEC4_Z => 2,
+                        _ => 3,
+                    };
+                    arr[idx] = v;
+                    slot.value = ShaderInputSlotValue::Vec4(arr);
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_SHADER_INPUT_COLOR_VALUE => match value {
+                BorrowedValue::Color(c) | BorrowedValue::Unsigned(c) => {
+                    slot.value = ShaderInputSlotValue::Color(c);
+                    true
+                }
+                _ => false,
+            },
+            PROP_SHADER_INPUT_BOOL_VALUE => {
+                if let Some(b) = value_as_bool(value) {
+                    slot.value = ShaderInputSlotValue::Bool(b);
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_SHADER_INPUT_INT_VALUE => match value {
+                BorrowedValue::Unsigned(u) => {
+                    slot.value = ShaderInputSlotValue::Uint(u);
+                    true
+                }
+                BorrowedValue::Number(v) if v.is_finite() => {
+                    if v >= 0.0 && v <= u32::MAX as f32 && v > i32::MAX as f32 {
+                        slot.value = ShaderInputSlotValue::Uint(v.round() as u32);
+                    } else {
+                        slot.value = ShaderInputSlotValue::Int(v.round() as i32);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            PROP_SHADER_INPUT_IMAGE_ASSET_ID => match value {
+                BorrowedValue::Asset(name) | BorrowedValue::Text(name) => {
+                    slot.value = ShaderInputSlotValue::ImageAsset(
+                        (!name.is_empty()).then(|| ShaderAssetRef::Name(name.to_owned())),
+                    );
+                    true
+                }
+                BorrowedValue::Unsigned(v) => {
+                    slot.value = ShaderInputSlotValue::ImageAsset(
+                        (v != u32::MAX).then_some(ShaderAssetRef::Id(v)),
+                    );
+                    true
+                }
+                _ => false,
+            },
+            PROP_SHADER_INPUT_VIDEO_ASSET_ID => match value {
+                BorrowedValue::Asset(name) | BorrowedValue::Text(name) => {
+                    slot.value = ShaderInputSlotValue::VideoAsset(
+                        (!name.is_empty()).then(|| ShaderAssetRef::Name(name.to_owned())),
+                    );
+                    true
+                }
+                BorrowedValue::Unsigned(v) => {
+                    slot.value = ShaderInputSlotValue::VideoAsset(
+                        (v != u32::MAX).then_some(ShaderAssetRef::Id(v)),
+                    );
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if changed && let Some(s) = self.shaders.get_mut(owner.as_usize()) {
+            s.dirty = true;
+        }
+        changed
+    }
+
+    pub fn set_pass_property(
+        &mut self,
+        pass_id: u32,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let resolved_asset = if property == PROP_SHADER_PASS_ASSET_ID {
+            Some(self.resolve_asset_ref(value))
+        } else {
+            None
+        };
+        let Some(pass) = self.passes.get_mut(pass_id as usize).filter(|p| p.alive) else {
+            return false;
+        };
+        let owner = pass.owner;
+        let changed = match property {
+            PROP_SHADER_PASS_ASSET_ID => {
+                if let Some((aid, aname)) = resolved_asset {
+                    let asset_changed = pass.asset_id != aid;
+                    pass.asset_id = aid;
+                    pass.asset_name = aname;
+                    if asset_changed && let Some(s) = self.shaders.get_mut(owner.as_usize()) {
+                        s.pass_states.remove(&pass_id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_SHADER_PASS_ORDER => {
+                if let BorrowedValue::Unsigned(v) = value {
+                    pass.pass_order = v;
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_SHADER_PASS_RESOLUTION_SCALE => {
+                if let Some(v) = value_as_f32(value) {
+                    pass.resolution_scale = if v.is_finite() {
+                        v.clamp(0.25, 2.0)
+                    } else {
+                        1.0
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_SHADER_PASS_HAS_FEEDBACK => {
+                if let Some(b) = value_as_bool(value) {
+                    pass.has_feedback = b;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed && let Some(s) = self.shaders.get_mut(owner.as_usize()) {
+            s.dirty = true;
+        }
+        changed
+    }
+
+    /// Advances shader clocks by `dt` seconds ONLY for live, awake, unpaused
+    /// shaders whose reflected `NXIF` `reads.uses_time` flag is true (or that
+    /// own a pass with `reads.uses_time == true`). Static shaders pay zero
+    /// idle cost and never trigger redraws.
+    pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> ShaderAdvanceStats {
+        if self.shaders.is_empty() || !dt.is_finite() || dt < 0.0 {
+            return ShaderAdvanceStats::default();
+        }
+        let mut stats = ShaderAdvanceStats::default();
+        for i in 0..self.shaders.len() {
+            let (alive, node, role, enabled, paused, asset_id) = {
+                let s = &self.shaders[i];
+                (s.alive, s.node, s.role, s.enabled, s.paused, s.asset_id)
+            };
+            if !alive || paused || (role == ShaderNodeRole::Effect && !enabled) {
+                continue;
+            }
+            if !tree.node_is_awake_in_tree(node) {
+                continue;
+            }
+            let id = ShaderId(i as u32);
+            let mut uses_time = asset_id
+                .and_then(|aid| self.assets.get(&aid))
+                .is_some_and(|a| a.interface.reads.uses_time);
+            let mut uses_feedback = self.shaders[i].has_feedback
+                || asset_id
+                    .and_then(|aid| self.assets.get(&aid))
+                    .is_some_and(|a| a.interface.reads.uses_prev);
+            for p in &self.passes {
+                if p.alive && p.owner == id {
+                    if p.has_feedback {
+                        uses_feedback = true;
+                    }
+                    if let Some(a) = p.asset_id.and_then(|aid| self.assets.get(&aid)) {
+                        if a.interface.reads.uses_time {
+                            uses_time = true;
+                        }
+                        if a.interface.reads.uses_prev {
+                            uses_feedback = true;
+                        }
+                    }
+                }
+            }
+            if !uses_time && !uses_feedback {
+                continue;
+            }
+            if let Some(s) = self.shaders.get_mut(i) {
+                if uses_time {
+                    let scaled_dt = dt * s.time_scale;
+                    s.last_dt = scaled_dt;
+                    s.time += scaled_dt;
+                    stats.ticked += 1;
+                }
+                s.dirty = true;
+                stats.needs_redraw = true;
+            }
+        }
+        stats
+    }
+
+    /// Returns true if any live, awake, unpaused shader currently reads `nux.time`
+    /// or requires continuous feedback redraws (`nux_prev`).
+    pub fn has_active_time_shaders(&self, tree: &TreeTable) -> bool {
+        if self.shaders.is_empty() {
+            return false;
+        }
+        for (i, s) in self.shaders.iter().enumerate() {
+            if !s.alive || s.paused || (s.role == ShaderNodeRole::Effect && !s.enabled) {
+                continue;
+            }
+            if !tree.node_is_awake_in_tree(s.node) {
+                continue;
+            }
+            if s.has_feedback
+                || s.asset_id
+                    .and_then(|aid| self.assets.get(&aid))
+                    .is_some_and(|a| a.interface.reads.uses_time || a.interface.reads.uses_prev)
+            {
+                return true;
+            }
+            let id = ShaderId(i as u32);
+            if self.passes.iter().any(|p| {
+                p.alive
+                    && p.owner == id
+                    && (p.has_feedback
+                        || p.asset_id
+                            .and_then(|aid| self.assets.get(&aid))
+                            .is_some_and(|a| {
+                                a.interface.reads.uses_time || a.interface.reads.uses_prev
+                            }))
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Updates pointer coordinates on `node`'s shader (if it exists and reads
+    /// `nux.pointer` / `nux.pointer_down`). Returns true if it dirtied a shader.
+    pub fn notify_pointer(
+        &mut self,
+        node: NodeIdx,
+        local_x: f32,
+        local_y: f32,
+        down: bool,
+    ) -> bool {
+        let Some(&id) = self.node_to_shader.get(&node) else {
+            return false;
+        };
+        let uses_pointer = self
+            .shader(id)
+            .and_then(|s| s.asset_id)
+            .and_then(|aid| self.assets.get(&aid))
+            .is_some_and(|a| a.interface.reads.uses_pointer);
+        let Some(s) = self.shaders.get_mut(id.as_usize()) else {
+            return false;
+        };
+        s.pointer = [local_x, local_y];
+        s.pointer_down = down;
+        if uses_pointer {
+            s.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a scene pointer event `(x, y, down_override)` to every live,
+    /// awake, visible shader whose reflected interface reads `nux.pointer_*`,
+    /// converting world coordinates into each shader box's normalized `[0, 1]` UV space.
+    /// Pass `Some(true)` on pointer down, `None` on pointer move (preserving current
+    /// pressed state), and `Some(false)` on pointer up/cancel.
+    pub fn dispatch_pointer(
+        &mut self,
+        x: f32,
+        y: f32,
+        pointer_id: i32,
+        down_override: Option<bool>,
+        tree: &TreeTable,
+        layout: &crate::layout::LayoutTable,
+        transforms: &crate::transform::TransformTable,
+    ) -> bool {
+        if self.shaders.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        for (idx, s) in self.shaders.iter_mut().enumerate() {
+            if !s.alive {
+                continue;
+            }
+            let sid = ShaderId(idx as u32);
+            let uses_pointer = s
+                .asset_id
+                .and_then(|aid| self.assets.get(&aid))
+                .is_some_and(|a| a.interface.reads.uses_pointer)
+                || self.passes.iter().any(|p| {
+                    p.alive
+                        && p.owner == sid
+                        && p.asset_id
+                            .and_then(|aid| self.assets.get(&aid))
+                            .is_some_and(|a| a.interface.reads.uses_pointer)
+                });
+            if !uses_pointer {
+                continue;
+            }
+            // If another pointer currently owns a press on this shader, ignore
+            // unrelated pointers so a second finger cannot clear or overwrite it.
+            if let Some(owner_id) = s.pointer_owner
+                && owner_id != pointer_id
+            {
+                continue;
+            }
+            // Always release matching pointer ownership on up/cancel even if the
+            // shader became hidden, asleep, or singular since pointer down.
+            if down_override == Some(false) && s.pointer_owner == Some(pointer_id) {
+                s.pointer_down = false;
+                s.pointer_owner = None;
+                s.dirty = true;
+                any_changed = true;
+            }
+            let target_node = match s.role {
+                ShaderNodeRole::Surface => s.node,
+                ShaderNodeRole::Effect | ShaderNodeRole::Paint => {
+                    if s.owner_node.is_some() {
+                        s.owner_node
+                    } else {
+                        tree.parent(s.node)
+                    }
+                }
+            };
+            if !target_node.is_some() {
+                continue;
+            }
+            if !tree.node_is_awake_in_tree(target_node) || !tree.node_is_css_visible(target_node) {
+                continue;
+            }
+            let (w, h) = if tree.kind(target_node).is_layout_box() {
+                let rect = layout.solved_rect(crate::id::BoxId(tree.payload(target_node)));
+                (rect.width, rect.height)
+            } else {
+                let leaf = layout.leaf_solved_rect(target_node);
+                if leaf.width > 0.0 && leaf.height > 0.0 {
+                    (leaf.width, leaf.height)
+                } else {
+                    let ni = target_node.as_usize();
+                    let tw = transforms.width.get(ni).copied().unwrap_or(0.0);
+                    let th = transforms.height.get(ni).copied().unwrap_or(0.0);
+                    if tw > 0.0 && th > 0.0 {
+                        (tw, th)
+                    } else {
+                        let parent = tree.parent(target_node);
+                        if parent.is_some() && tree.kind(parent).is_layout_box() {
+                            let pr = layout.solved_rect(crate::id::BoxId(tree.payload(parent)));
+                            (pr.width, pr.height)
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    }
+                }
+            };
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let world = transforms.world(target_node);
+            let mut inv = Mat2D::default();
+            if !world.invert(&mut inv) {
+                continue;
+            }
+            let m = inv.values();
+            let lx = m[0] * x + m[2] * y + m[4];
+            let ly = m[1] * x + m[3] * y + m[5];
+            let inside = lx >= 0.0 && lx <= w && ly >= 0.0 && ly <= h;
+            let (next_down, next_owner) = match down_override {
+                Some(true) => {
+                    if inside {
+                        (true, Some(pointer_id))
+                    } else {
+                        (false, None)
+                    }
+                }
+                Some(false) => (false, None),
+                None => (s.pointer_down, s.pointer_owner),
+            };
+            let next_pointer = if inside || next_down {
+                [(lx / w).clamp(0.0, 1.0), (ly / h).clamp(0.0, 1.0)]
+            } else {
+                [-1.0, -1.0]
+            };
+            if (s.pointer[0] - next_pointer[0]).abs() > 1e-4
+                || (s.pointer[1] - next_pointer[1]).abs() > 1e-4
+                || s.pointer_down != next_down
+                || s.pointer_owner != next_owner
+            {
+                s.pointer = next_pointer;
+                s.pointer_down = next_down;
+                s.pointer_owner = next_owner;
+                s.dirty = true;
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+
+    /// Clears any active pointer press across all shaders (e.g. pointer cancel without ID).
+    pub fn clear_pointer_presses(&mut self) -> bool {
+        let mut any = false;
+        for s in &mut self.shaders {
+            if s.alive && (s.pointer_down || s.pointer_owner.is_some()) {
+                s.pointer_down = false;
+                s.pointer_owner = None;
+                s.pointer = [-1.0, -1.0];
+                s.dirty = true;
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Collects all live uniform inputs belonging to `id`.
+    pub fn collect_uniform_inputs(&self, id: ShaderId) -> HashMap<String, ShaderUniformValue> {
+        let mut out = HashMap::new();
+        for slot in &self.inputs {
+            if slot.alive
+                && slot.owner == id
+                && !slot.name.is_empty()
+                && let Some(uval) = slot.value.to_uniform_value()
+            {
+                out.insert(slot.name.clone(), uval);
+            }
+        }
+        out
+    }
+
+    /// Packs Group 0 [`NuxFrameUniforms`] and Group 1 `Inputs` UBO bytes for `id`.
+    pub fn pack_frame_and_inputs(
+        &self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+    ) -> Option<(NuxFrameUniforms, Vec<u8>)> {
+        let entry = self.shader(id)?;
+        let asset = entry.asset_id.and_then(|aid| self.assets.get(&aid))?;
+        let frame = NuxFrameUniforms {
+            size: [width.max(0.0), height.max(0.0)],
+            time: entry.time,
+            dt: entry.last_dt,
+            pointer: entry.pointer,
+            pointer_down: if entry.pointer_down { 1.0 } else { 0.0 },
+            dpi: entry.dpi.max(1.0),
+            scroll: entry.scroll,
+            _pad0: [0.0, 0.0],
+            safe_area: [0.0; 4],
+        };
+        let overrides = self.collect_uniform_inputs(id);
+        let inputs_ubo = asset.interface.pack_inputs_ubo(&overrides);
+        Some((frame, inputs_ubo))
+    }
+
+    /// Returns whether `ShaderEffect` `id` is alive, enabled, and bound to a valid asset.
+    pub fn is_effect_active(&self, id: ShaderId) -> bool {
+        let Some(entry) = self.shader(id) else {
+            return false;
+        };
+        entry.role == ShaderNodeRole::Effect
+            && entry.enabled
+            && entry
+                .asset_id
+                .is_some_and(|aid| self.assets.contains_key(&aid))
+    }
+
+    pub fn effect_sample_offset(&self, id: ShaderId) -> f32 {
+        self.shader(id)
+            .map_or(0.0, |e| e.max_sample_offset.max(0.0))
+    }
+
+    pub fn effect_resolution_scale(&self, id: ShaderId) -> f32 {
+        self.shader(id)
+            .map_or(1.0, |e| e.resolution_scale.clamp(0.25, 2.0))
+    }
+
+    /// Acquire or reuse the cached offscreen [`RenderCanvasHandle`] used to
+    /// capture a `ShaderEffect` subtree into `nux_layer`. Returns `None` on
+    /// headless/software backends that do not support GPU render canvases.
+    pub fn acquire_effect_canvas(
+        &mut self,
+        id: ShaderId,
+        width: u32,
+        height: u32,
+        factory: &mut dyn Factory,
+    ) -> Option<RenderCanvasHandle> {
+        let w = width.clamp(1, 4096);
+        let h = height.clamp(1, 4096);
+        let entry = self.shaders.get_mut(id.as_usize()).filter(|e| e.alive)?;
+        let reusable = entry.effect_canvas.as_ref().is_some_and(|c| {
+            let b = c.borrow();
+            b.width() == w && b.height() == h
+        });
+        if reusable {
+            return entry.effect_canvas.as_ref().map(Rc::clone);
+        }
+        let canvas = factory.make_render_canvas(w, h).ok()?;
+        let handle: RenderCanvasHandle = Rc::new(RefCell::new(canvas));
+        entry.effect_canvas = Some(Rc::clone(&handle));
+        Some(handle)
+    }
+
+    /// Draws a `ShaderDrawable` (or `ShaderEffect` pass with `layer_canvas`) into
+    /// `renderer` at `world` covering `(width, height)` in logical CSS pixels.
+    /// Returns true if a shader draw was recorded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shader(
+        &mut self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        world: Mat2D,
+        opacity: f32,
+        layer_canvas: Option<&RenderCanvasHandle>,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        if width <= 0.0 || height <= 0.0 || opacity <= 0.0 {
+            return false;
+        }
+        let Some((frame, _)) = self.pack_frame_and_inputs(id, width, height) else {
+            return false;
+        };
+        let (asset_id, geometry, resolution_scale, has_feedback, dpi, paint_opacity, role) = {
+            let Some(entry) = self.shader(id) else {
+                return false;
+            };
+            let Some(aid) = entry.asset_id else {
+                return false;
+            };
+            (
+                aid,
+                geometry_from_params(
+                    entry.geometry_kind,
+                    entry.grid_columns,
+                    entry.grid_rows,
+                    entry.vertex_count,
+                    entry.instance_count,
+                ),
+                entry.resolution_scale,
+                entry.has_feedback,
+                entry.dpi.max(1.0),
+                entry.opacity,
+                entry.role,
+            )
+        };
+
+        if role == ShaderNodeRole::Paint && paint_opacity <= 0.0 {
+            return false;
+        }
+        let Some(asset) = self.assets.get(&asset_id) else {
+            return false;
+        };
+
+        let overrides = self.collect_uniform_inputs(id);
+        let inputs_ubo = asset.interface.pack_inputs_ubo(&overrides);
+
+        let resolve_textures = |iface: &ShaderInterface| -> Vec<ShaderHookTextureBinding<'_>> {
+            let mut out = Vec::new();
+            for tex_slot in &iface.textures {
+                if tex_slot.group != 1 || !(1..=7).contains(&tex_slot.binding) {
+                    continue;
+                }
+                for input in &self.inputs {
+                    if !input.alive || input.owner != id || input.name != tex_slot.name {
+                        continue;
+                    }
+                    let found: Option<&dyn RenderImage> = match &input.value {
+                        ShaderInputSlotValue::ImageAsset(Some(ShaderAssetRef::Name(n))) => {
+                            media.render_image_by_name(n)
+                        }
+                        ShaderInputSlotValue::ImageAsset(Some(ShaderAssetRef::Id(aid))) => {
+                            media.render_image_by_asset_id(*aid)
+                        }
+                        ShaderInputSlotValue::VideoAsset(Some(ShaderAssetRef::Name(n))) => input
+                            .video_id
+                            .and_then(|vid| videos.render_image_for_video(vid))
+                            .or_else(|| videos.render_image_by_name(n)),
+                        ShaderInputSlotValue::VideoAsset(Some(ShaderAssetRef::Id(aid))) => input
+                            .video_id
+                            .and_then(|vid| videos.render_image_for_video(vid))
+                            .or_else(|| videos.render_image_by_asset_id(*aid)),
+                        _ => None,
+                    };
+                    if let Some(img) = found {
+                        out.push(ShaderHookTextureBinding {
+                            binding: tex_slot.binding,
+                            image: img,
+                        });
+                    }
+                }
+            }
+            out
+        };
+
+        let effective_geometry = if role == ShaderNodeRole::Paint {
+            ShaderHookDrawGeometry::Paint {
+                logical_width: width,
+                logical_height: height,
+            }
+        } else {
+            geometry
+        };
+
+        let pixel_w = ((width * dpi * resolution_scale).round() as u32).clamp(1, 4096);
+        let pixel_h = ((height * dpi * resolution_scale).round() as u32).clamp(1, 4096);
+
+        // Collect optional ordered child ShaderPass entries for multi-pass chaining,
+        // keyed by pass_id so reordering passes never aliases another pass's feedback state.
+        let mut child_passes: Vec<(u32, u32, u32, f32, bool)> = self
+            .passes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && p.owner == id)
+            .filter_map(|(pass_idx, p)| {
+                p.asset_id.map(|aid| {
+                    (
+                        p.pass_order,
+                        pass_idx as u32,
+                        aid,
+                        p.resolution_scale,
+                        p.has_feedback,
+                    )
+                })
+            })
+            .collect();
+        child_passes.sort_by_key(|p| (p.0, p.1));
+
+        // Execute primary pass (or chained passes) on ORE when factory exposes ORE.
+        let mut final_canvas: Option<RenderCanvasHandle> = None;
+        let mut err: Option<String> = None;
+
+        if child_passes.is_empty() {
+            let target_surfaces = if has_feedback || asset.interface.reads.uses_prev {
+                2u64
+            } else {
+                1u64
+            };
+            let target_bytes = u64::from(pixel_w)
+                .saturating_mul(u64::from(pixel_h))
+                .saturating_mul(4)
+                .saturating_mul(target_surfaces);
+            if target_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
+                err = Some(format!(
+                    "shader target allocation ({target_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
+                ));
+            } else {
+                let user_textures = resolve_textures(&asset.interface);
+                let pass_layer =
+                    if asset.interface.reads.uses_prev && !asset.interface.reads.uses_layer {
+                        None
+                    } else {
+                        layer_canvas
+                    };
+                let params = ShaderHookPassParams {
+                    asset_id,
+                    artifact_bytes: &asset.artifact_bytes,
+                    provenance: asset.provenance.clone(),
+                    interface: &asset.interface,
+                    frame,
+                    inputs_ubo: &inputs_ubo,
+                    geometry: effective_geometry,
+                    width: pixel_w,
+                    height: pixel_h,
+                    has_feedback,
+                    layer_canvas: pass_layer,
+                    user_textures: &user_textures,
+                };
+                if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
+                    match self
+                        .gpu_cache
+                        .execute_pass(factory, &mut entry.surface_state, &params)
+                    {
+                        Ok(canvas) => final_canvas = canvas,
+                        Err(e) => err = Some(e),
+                    }
+                }
+            }
+        } else if child_passes.len() > MAX_SHADER_PASSES {
+            err = Some(format!(
+                "shader pass count ({}) exceeds per-instance budget of {MAX_SHADER_PASSES}",
+                child_passes.len()
+            ));
+        } else {
+            // Enforce aggregate GPU target byte budget across all active child passes before allocating.
+            let mut aggregate_bytes = 0u64;
+            for &(_, _, pass_aid, pass_scale, pass_feedback) in &child_passes {
+                if let Some(pass_asset) = self.assets.get(&pass_aid) {
+                    let pw = ((width * dpi * pass_scale).round() as u32).clamp(1, 4096);
+                    let ph = ((height * dpi * pass_scale).round() as u32).clamp(1, 4096);
+                    let surfaces = if pass_feedback || pass_asset.interface.reads.uses_prev {
+                        2u64
+                    } else {
+                        1u64
+                    };
+                    aggregate_bytes = aggregate_bytes.saturating_add(
+                        u64::from(pw)
+                            .saturating_mul(u64::from(ph))
+                            .saturating_mul(4)
+                            .saturating_mul(surfaces),
+                    );
+                }
+            }
+            if aggregate_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
+                err = Some(format!(
+                    "multi-pass shader target allocation ({aggregate_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
+                ));
+            } else {
+                let mut prev_pass_canvas: Option<RenderCanvasHandle> = layer_canvas.cloned();
+                let mut produced_any = false;
+                let (grid_cols, grid_rows, vert_cnt, inst_cnt) =
+                    self.shader(id).map_or((16, 16, 3, 1), |e| {
+                        (
+                            e.grid_columns,
+                            e.grid_rows,
+                            e.vertex_count,
+                            e.instance_count,
+                        )
+                    });
+                for &(_, pass_id, pass_aid, pass_scale, pass_feedback) in &child_passes {
+                    let Some(pass_asset) = self.assets.get(&pass_aid) else {
+                        continue;
+                    };
+                    let pw = ((width * dpi * pass_scale).round() as u32).clamp(1, 4096);
+                    let ph = ((height * dpi * pass_scale).round() as u32).clamp(1, 4096);
+                    let pass_ubo = pass_asset.interface.pack_inputs_ubo(&overrides);
+                    let pass_textures = resolve_textures(&pass_asset.interface);
+                    let pass_layer = if pass_asset.interface.reads.uses_prev
+                        && !pass_asset.interface.reads.uses_layer
+                    {
+                        None
+                    } else {
+                        prev_pass_canvas.as_ref()
+                    };
+                    let params = ShaderHookPassParams {
+                        asset_id: pass_aid,
+                        artifact_bytes: &pass_asset.artifact_bytes,
+                        provenance: pass_asset.provenance.clone(),
+                        interface: &pass_asset.interface,
+                        frame,
+                        inputs_ubo: &pass_ubo,
+                        geometry: geometry_from_params(
+                            pass_asset.interface.geometry,
+                            grid_cols,
+                            grid_rows,
+                            vert_cnt,
+                            inst_cnt,
+                        ),
+                        width: pw,
+                        height: ph,
+                        has_feedback: pass_feedback,
+                        layer_canvas: pass_layer,
+                        user_textures: &pass_textures,
+                    };
+                    if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
+                        let pass_state = entry.pass_states.entry(pass_id).or_default();
+                        match self.gpu_cache.execute_pass(factory, pass_state, &params) {
+                            Ok(Some(canvas)) => {
+                                prev_pass_canvas = Some(canvas);
+                                produced_any = true;
+                            }
+                            Ok(None) => {
+                                prev_pass_canvas = None;
+                                produced_any = false;
+                                break;
+                            }
+                            Err(e) => {
+                                err = Some(e);
+                                prev_pass_canvas = None;
+                                produced_any = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if produced_any && err.is_none() {
+                    final_canvas = prev_pass_canvas;
+                }
+            }
+        }
+
+        let succeeded = err.is_none() && final_canvas.is_some();
+        if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
+            entry.dirty = false;
+            entry.draw_count = entry.draw_count.saturating_add(1);
+            entry.last_error = err;
+        }
+
+        if let Some(canvas) = final_canvas
+            && succeeded
+        {
+            let effective_opacity = if role == ShaderNodeRole::Paint {
+                (opacity * paint_opacity).clamp(0.0, 1.0)
+            } else {
+                opacity.clamp(0.0, 1.0)
+            };
+            let img = canvas.borrow().render_image();
+            let actual_w = img.width().max(1) as f32;
+            let actual_h = img.height().max(1) as f32;
+            let scale_x = width / actual_w;
+            let scale_y = height / actual_h;
+            let xform = world * Mat2D::from_scale(scale_x, scale_y);
+            renderer.save();
+            renderer.transform(RenderMat2D(*xform.values()));
+            renderer.draw_image(
+                Some(img.as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                effective_opacity,
+            );
+            renderer.restore();
+            return true;
+        }
+        false
+    }
+}
+
+fn value_as_f32(value: BorrowedValue<'_>) -> Option<f32> {
+    match value {
+        BorrowedValue::Number(v) => Some(v),
+        BorrowedValue::Unsigned(v) => Some(v as f32),
+        _ => None,
+    }
+}
+
+fn value_as_bool(value: BorrowedValue<'_>) -> Option<bool> {
+    match value {
+        BorrowedValue::Bool(b) => Some(b),
+        BorrowedValue::Unsigned(v) => Some(v != 0),
+        BorrowedValue::Number(v) => Some(v != 0.0),
+        _ => None,
+    }
+}

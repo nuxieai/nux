@@ -49,11 +49,12 @@ pub struct PointerOutcome {
     pub drag_active: Option<DragId>,
     pub swipe: Option<SwipeReport>,
     pub slide: Option<(NodeIdx, f32)>,
+    pub orbit_active: Option<NodeIdx>,
 }
 
 impl PointerOutcome {
     /// Returns `true` when the pointer event landed on or engaged an interactive
-    /// target (pressable, text input, scroll container, drag source, slider, or swipe)
+    /// target (pressable, text input, scroll container, drag source, slider, orbit 3D model, or swipe)
     /// rather than an inert background node.
     #[inline]
     pub fn is_interactive_hit(&self) -> bool {
@@ -64,6 +65,7 @@ impl PointerOutcome {
             || self.drag_active.is_some()
             || self.swipe.is_some()
             || self.slide.is_some()
+            || self.orbit_active.is_some()
     }
 }
 
@@ -862,6 +864,25 @@ impl InputTable {
         self.focused_node
     }
 
+    /// Cancels any latched scroll or drag gesture on `pointer_down` when an
+    /// exclusive inner interactive target (such as `<model3d orbit>`) claims the pointer.
+    pub fn cancel_latched_scroll_and_drag(&mut self, scrolls: &mut ScrollTable) {
+        if let Some(did) = self.active_drag.take()
+            && let Some(d) = scrolls.drag_mut(did)
+        {
+            d.active = false;
+            d.raw_delta = 0.0;
+            d.presented = 0.0;
+        }
+        self.active_scroll = None;
+        self.scroll_chain.clear();
+        self.scroll_drag_started = false;
+    }
+
+    pub fn has_active_slider(&self) -> bool {
+        self.active_slider.is_some()
+    }
+
     /// Move focus to the next (or previous) focusable node (`HAS_FOCUS` or `TextInput`).
     pub fn advance_focus(
         &mut self,
@@ -1008,6 +1029,7 @@ impl InputTable {
                 drag_active: None,
                 swipe: None,
                 slide: Some((slider, value)),
+                orbit_active: None,
             };
         }
 
@@ -1086,6 +1108,7 @@ impl InputTable {
             drag_active: self.active_drag,
             swipe: None,
             slide: None,
+            orbit_active: None,
         }
     }
 
@@ -1141,6 +1164,7 @@ impl InputTable {
                     drag_active: None,
                     swipe: None,
                     slide: Some((slider, value)),
+                    orbit_active: None,
                 };
             }
             self.active_slider = None;
@@ -1302,6 +1326,7 @@ impl InputTable {
             drag_active: self.active_drag,
             swipe: None,
             slide: None,
+            orbit_active: None,
         }
     }
 
@@ -1362,6 +1387,7 @@ impl InputTable {
                 drag_active: None,
                 swipe: None,
                 slide,
+                orbit_active: None,
             };
         }
 
@@ -1412,6 +1438,7 @@ impl InputTable {
             drag_active: None,
             swipe,
             slide: None,
+            orbit_active: None,
         }
     }
 
@@ -1597,17 +1624,29 @@ fn hit_test_subtree(
                 return Some(node);
             }
         }
-        NodeKind::TextInput => {
+        NodeKind::TextInput | NodeKind::Model3d | NodeKind::ShaderDrawable => {
             let local = world_to_local(transforms.world(node), point)?;
             let rect = layout.leaf_solved_rect(node);
             let (w, h) = if rect.width > 0.0 || rect.height > 0.0 {
                 (rect.width, rect.height)
             } else {
                 let ni = node.as_usize();
-                (
-                    transforms.width.get(ni).copied().unwrap_or(0.0),
-                    transforms.height.get(ni).copied().unwrap_or(0.0),
-                )
+                let tw = transforms.width.get(ni).copied().unwrap_or(0.0);
+                let th = transforms.height.get(ni).copied().unwrap_or(0.0);
+                if tw > 0.0 || th > 0.0 {
+                    (tw, th)
+                } else {
+                    let parent = tree.parent(node);
+                    if parent.is_some()
+                        && parent != NodeIdx::ROOT
+                        && tree.kind(parent) == NodeKind::Box
+                    {
+                        let pr = layout.solved_rect(BoxId(tree.payload(parent)));
+                        (pr.width, pr.height)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
             };
             if w > 0.0
                 && h > 0.0
@@ -1734,7 +1773,12 @@ fn collect_hits_subtree(
                 }
             }
         }
-        NodeKind::Image | NodeKind::Video | NodeKind::TextInput | NodeKind::ScriptedLayout => {
+        NodeKind::Image
+        | NodeKind::Video
+        | NodeKind::TextInput
+        | NodeKind::ScriptedLayout
+        | NodeKind::Model3d
+        | NodeKind::ShaderDrawable => {
             let world = transforms.world(node);
             if let Some(local) = world_to_local(world, point) {
                 let rect = layout.leaf_solved_rect(node);

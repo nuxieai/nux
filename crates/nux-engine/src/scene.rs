@@ -14,13 +14,14 @@ use nuxie_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, Stro
 use crate::draw_order::{DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
 use crate::id::{
-    BoneId, BoxId, CommandId, ConstraintId, DragId, FastMap, FastSet, ImageId, NodeId, NodeIdx,
-    ObjectRef, PaintId, PathId, ScriptId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId,
-    TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
+    BoneId, BoxId, CommandId, ConstraintId, DragId, FastMap, FastSet, ImageId, Model3dId, NodeId,
+    NodeIdx, ObjectRef, PaintId, PathId, ScriptId, ScrollId, SemanticId, ShaderId, ShapeId, SkinId,
+    StackingCtxId, TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
 };
 use crate::input::{InputTable, PointerOutcome};
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::media::MediaTable;
+use crate::model3d::{Model3dAdvanceStats, Model3dTable};
 use crate::motion::{
     InterpolatorDef, MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PropertyWrite,
     StateChangeReport, TransitionValue,
@@ -38,6 +39,12 @@ use crate::scroll::{
     TYPE_ELASTIC_SCROLL_PHYSICS,
 };
 use crate::semantics::{SemanticNodeSnapshot, SemanticsTable};
+use crate::shader::{
+    ShaderAdvanceStats, ShaderInputSlotValue, ShaderNodeRole, ShaderTable, TYPE_SHADER_INPUT_BOOL,
+    TYPE_SHADER_INPUT_COLOR, TYPE_SHADER_INPUT_IMAGE, TYPE_SHADER_INPUT_INT,
+    TYPE_SHADER_INPUT_VEC2, TYPE_SHADER_INPUT_VEC3, TYPE_SHADER_INPUT_VEC4,
+    TYPE_SHADER_INPUT_VIDEO,
+};
 use crate::shape::{
     PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL,
     TYPE_RADIAL_GRADIENT, TYPE_STROKE, VertexKind,
@@ -84,6 +91,20 @@ pub struct BatchReceipt {
     pub ended: Vec<CommandId>,
 }
 
+/// Laid-out world-space bounds and viewport visibility fraction (`0.0..=1.0`)
+/// for one named scene node (used by agent/CLI layout introspection).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementBoundsEntry {
+    pub name: String,
+    pub slot: u32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Fraction of the element's area falling inside the scene viewport (`0.0..=1.0`).
+    pub viewport_inside: f32,
+}
+
 /// Statistics returned by [`Scene::advance`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdvanceStats {
@@ -91,6 +112,8 @@ pub struct AdvanceStats {
     pub scroll: ScrollAdvanceStats,
     pub video: VideoAdvanceStats,
     pub script: ScriptAdvanceStats,
+    pub shader: ShaderAdvanceStats,
+    pub model3d: Model3dAdvanceStats,
     pub layout: LayoutSolveStats,
     pub rig: RigSolveStats,
     pub transforms_updated: usize,
@@ -626,6 +649,8 @@ pub struct Scene {
     pub media: MediaTable,
     pub videos: VideoTable,
     pub scripts: ScriptTable,
+    pub shaders: ShaderTable,
+    pub models: Model3dTable,
     pub motions: MotionTable,
     pub scrolls: ScrollTable,
     pub input: InputTable,
@@ -751,6 +776,8 @@ impl Scene {
             media: MediaTable::new(),
             videos: VideoTable::new(),
             scripts: ScriptTable::new(),
+            shaders: ShaderTable::new(),
+            models: Model3dTable::new(),
             motions: MotionTable::new(),
             scrolls: ScrollTable::new(),
             input: InputTable::new(),
@@ -1060,6 +1087,62 @@ impl Scene {
         self.scripts.register_bytecode(asset_id, name, bytecode);
     }
 
+    /// Register a compiled RSTB v4 + `NXIF` declarative shader asset for `asset_id`
+    /// without native Metal/Vulkan provenance (portable WebGPU/WebGL2 path).
+    pub fn register_shader_asset(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        artifact_bytes: Vec<u8>,
+    ) -> Result<nuxie_render_api::ShaderInterface, String> {
+        let iface = self
+            .shaders
+            .register_shader_asset(asset_id, name, artifact_bytes)?;
+        self.draw_order.mark_all_dirty();
+        Ok(iface)
+    }
+
+    /// Register a compiled RSTB v4 + `NXIF` declarative shader asset with optional
+    /// host-issued provenance authorizing native Metal/Vulkan execution.
+    pub fn register_shader_asset_with_provenance(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        artifact_bytes: Vec<u8>,
+        provenance: Option<nuxie_render_api::GpuCanvasShaderProvenance>,
+    ) -> Result<nuxie_render_api::ShaderInterface, String> {
+        let iface = self.shaders.register_shader_asset_with_provenance(
+            asset_id,
+            name,
+            artifact_bytes,
+            provenance,
+        )?;
+        self.draw_order.mark_all_dirty();
+        Ok(iface)
+    }
+
+    /// Register and parse a binary glTF (`.glb`) 3D model asset for `asset_id`.
+    pub fn register_model3d_asset(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        glb_bytes: &[u8],
+    ) -> Result<std::sync::Arc<nuxie_model3d::Model>, String> {
+        self.models.register_glb_asset(asset_id, name, glb_bytes)
+    }
+
+    /// Register and parse a `.glb` asset with a monotonic revision tag.
+    pub fn register_model3d_asset_revision(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        glb_bytes: &[u8],
+        revision: u64,
+    ) -> Result<std::sync::Arc<nuxie_model3d::Model>, String> {
+        self.models
+            .register_glb_asset_revision(asset_id, name, glb_bytes, revision)
+    }
+
     /// Evaluate a `ScriptedTransitionCondition` node's `evaluate(self) -> bool`.
     pub fn evaluate_script_condition(
         &mut self,
@@ -1153,7 +1236,8 @@ impl Scene {
                 flags.set(
                     NodeFlags::HAS_BOX_PAINT,
                     !self.layout.box_paints(BoxId::ROOT).is_empty()
-                        || self.layout.press_bg_color(BoxId::ROOT).is_some(),
+                        || self.layout.press_bg_color(BoxId::ROOT).is_some()
+                        || self.shaders.owner_paint(NodeIdx::ROOT).is_some(),
                 );
             }
         }
@@ -1390,6 +1474,105 @@ impl Scene {
                 return Some(v);
             }
         }
+        match self.tree.kind(idx) {
+            NodeKind::ShaderDrawable | NodeKind::ShaderEffect | NodeKind::ShaderPaint => {
+                if let Some(s) = self.shaders.shader(ShaderId(self.tree.payload(idx))) {
+                    let v = match property {
+                        crate::shader::PROP_SHADER_DRAWABLE_TIME_SCALE
+                        | crate::shader::PROP_SHADER_EFFECT_TIME_SCALE
+                        | crate::shader::PROP_SHADER_PAINT_TIME_SCALE => Some(s.time_scale),
+                        crate::shader::PROP_SHADER_DRAWABLE_RESOLUTION_SCALE
+                        | crate::shader::PROP_SHADER_EFFECT_RESOLUTION_SCALE => {
+                            Some(s.resolution_scale)
+                        }
+                        crate::shader::PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET => {
+                            Some(s.max_sample_offset)
+                        }
+                        crate::shader::PROP_SHADER_PAINT_OPACITY => Some(s.opacity),
+                        _ => None,
+                    };
+                    if v.is_some() {
+                        return v;
+                    }
+                }
+            }
+            NodeKind::ShaderInput => {
+                if let Some(slot) = self.shaders.input_slot(self.tree.payload(idx)) {
+                    let v = match (&slot.value, property) {
+                        (
+                            crate::shader::ShaderInputSlotValue::Float(v),
+                            crate::shader::PROP_SHADER_INPUT_FLOAT_VALUE,
+                        ) => Some(*v),
+                        (
+                            crate::shader::ShaderInputSlotValue::Vec2(v),
+                            crate::shader::PROP_SHADER_INPUT_VEC2_X,
+                        ) => Some(v[0]),
+                        (
+                            crate::shader::ShaderInputSlotValue::Vec2(v),
+                            crate::shader::PROP_SHADER_INPUT_VEC2_Y,
+                        ) => Some(v[1]),
+                        (
+                            crate::shader::ShaderInputSlotValue::Vec3(v),
+                            crate::shader::PROP_SHADER_INPUT_VEC3_X,
+                        ) => Some(v[0]),
+                        (
+                            crate::shader::ShaderInputSlotValue::Vec3(v),
+                            crate::shader::PROP_SHADER_INPUT_VEC3_Y,
+                        ) => Some(v[1]),
+                        (
+                            crate::shader::ShaderInputSlotValue::Vec3(v),
+                            crate::shader::PROP_SHADER_INPUT_VEC3_Z,
+                        ) => Some(v[2]),
+                        (
+                            crate::shader::ShaderInputSlotValue::Vec4(v),
+                            crate::shader::PROP_SHADER_INPUT_VEC4_X,
+                        ) => Some(v[0]),
+                        (
+                            crate::shader::ShaderInputSlotValue::Vec4(v),
+                            crate::shader::PROP_SHADER_INPUT_VEC4_Y,
+                        ) => Some(v[1]),
+                        (
+                            crate::shader::ShaderInputSlotValue::Vec4(v),
+                            crate::shader::PROP_SHADER_INPUT_VEC4_Z,
+                        ) => Some(v[2]),
+                        (
+                            crate::shader::ShaderInputSlotValue::Vec4(v),
+                            crate::shader::PROP_SHADER_INPUT_VEC4_W,
+                        ) => Some(v[3]),
+                        (
+                            crate::shader::ShaderInputSlotValue::Int(v),
+                            crate::shader::PROP_SHADER_INPUT_INT_VALUE,
+                        ) => Some(*v as f32),
+                        (
+                            crate::shader::ShaderInputSlotValue::Uint(v),
+                            crate::shader::PROP_SHADER_INPUT_INT_VALUE,
+                        ) => Some(*v as f32),
+                        _ => None,
+                    };
+                    if v.is_some() {
+                        return v;
+                    }
+                }
+            }
+            NodeKind::Model3d => {
+                if let Some(m) = self.models.model(Model3dId(self.tree.payload(idx))) {
+                    let v = match property {
+                        crate::model3d::PROP_MODEL3D_YAW => Some(m.yaw),
+                        crate::model3d::PROP_MODEL3D_PITCH => Some(m.pitch),
+                        crate::model3d::PROP_MODEL3D_DISTANCE => Some(m.distance),
+                        crate::model3d::PROP_MODEL3D_FOV => Some(m.fov),
+                        crate::model3d::PROP_MODEL3D_EXPOSURE => Some(m.exposure),
+                        crate::model3d::PROP_MODEL3D_AUTO_ROTATE_SPEED => Some(m.auto_rotate_speed),
+                        crate::model3d::PROP_MODEL3D_ANIMATION_TIME => Some(m.animation_time),
+                        _ => None,
+                    };
+                    if v.is_some() {
+                        return v;
+                    }
+                }
+            }
+            _ => {}
+        }
         match property {
             PROP_NODE_X | PROP_NODE_X_ALT => self.transforms.x.get(i).copied(),
             PROP_NODE_Y | PROP_NODE_Y_ALT => self.transforms.y.get(i).copied(),
@@ -1413,6 +1596,15 @@ impl Scene {
             }
             NodeKind::CssStyle if property == css_keys::PRESS_BACKGROUND_COLOR => {
                 self.layout.press_bg_color(BoxId(self.tree.payload(idx)))
+            }
+            NodeKind::ShaderInput if property == crate::shader::PROP_SHADER_INPUT_COLOR_VALUE => {
+                match self.shaders.input_slot(self.tree.payload(idx)) {
+                    Some(slot) => match slot.value {
+                        crate::shader::ShaderInputSlotValue::Color(c) => Some(c),
+                        _ => None,
+                    },
+                    None => None,
+                }
             }
             _ => None,
         }
@@ -1773,6 +1965,15 @@ impl Scene {
                 let r = self.layout.leaf_solved_rect(idx);
                 (r.width, r.height)
             }
+            NodeKind::ShaderDrawable | NodeKind::Model3d => {
+                let parent = self.tree.parent(idx);
+                if parent.is_some() && self.tree.kind(parent).is_layout_box() {
+                    let r = self.layout.solved_rect(BoxId(self.tree.payload(parent)));
+                    (r.width, r.height)
+                } else {
+                    return None;
+                }
+            }
             NodeKind::TextInput => {
                 let r = self.layout.leaf_solved_rect(idx);
                 if r.width > 0.0 || r.height > 0.0 {
@@ -1805,6 +2006,55 @@ impl Scene {
             max_y = max_y.max(c.y);
         }
         Some(Aabb::new(min_x, min_y, max_x, max_y))
+    }
+
+    /// Returns laid-out world bounds and viewport `inside` fraction (`0.0..=1.0`)
+    /// for every live, awake, visible named node in the scene.
+    pub fn element_bounds_report(&self) -> Vec<ElementBoundsEntry> {
+        let (vp_w, vp_h) = self.viewport_size();
+        let mut out = Vec::new();
+        for slot in 0..self.tree.alive.len() as u32 {
+            let idx = NodeIdx(slot);
+            if !self.tree.is_idx_alive(idx) {
+                continue;
+            }
+            if !self.tree.node_is_awake_in_tree(idx) || !self.tree.node_is_css_visible(idx) {
+                continue;
+            }
+            let Some(name) = self.node_name(idx) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let Some(aabb) = self.node_world_bounds(slot) else {
+                continue;
+            };
+            let w = (aabb.max_x - aabb.min_x).max(0.0);
+            let h = (aabb.max_y - aabb.min_y).max(0.0);
+            let area = w * h;
+            let viewport_inside = if area > 0.0 && vp_w > 0.0 && vp_h > 0.0 {
+                let ix0 = aabb.min_x.max(0.0);
+                let iy0 = aabb.min_y.max(0.0);
+                let ix1 = aabb.max_x.min(vp_w);
+                let iy1 = aabb.max_y.min(vp_h);
+                let iw = (ix1 - ix0).max(0.0);
+                let ih = (iy1 - iy0).max(0.0);
+                ((iw * ih) / area).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            out.push(ElementBoundsEntry {
+                name: name.to_owned(),
+                slot,
+                x: aabb.min_x,
+                y: aabb.min_y,
+                width: w,
+                height: h,
+                viewport_inside,
+            });
+        }
+        out
     }
 
     /// Re-solve dirty layout and transforms without advancing clocks or animations.
@@ -1908,6 +2158,108 @@ impl Scene {
                             }
                             crate::text::PROP_TEXT_PARAGRAPH_SPACING => {
                                 Some(OwnedPropertyValue::Number(t.paragraph_spacing))
+                            }
+                            _ => None,
+                        }
+                    }
+                    NodeKind::ShaderDrawable | NodeKind::ShaderEffect | NodeKind::ShaderPaint => {
+                        let s = self.shaders.shader(ShaderId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::shader::PROP_SHADER_DRAWABLE_TIME_SCALE
+                            | crate::shader::PROP_SHADER_EFFECT_TIME_SCALE
+                            | crate::shader::PROP_SHADER_PAINT_TIME_SCALE => {
+                                Some(OwnedPropertyValue::Number(s.time_scale))
+                            }
+                            crate::shader::PROP_SHADER_DRAWABLE_RESOLUTION_SCALE
+                            | crate::shader::PROP_SHADER_EFFECT_RESOLUTION_SCALE => {
+                                Some(OwnedPropertyValue::Number(s.resolution_scale))
+                            }
+                            crate::shader::PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET => {
+                                Some(OwnedPropertyValue::Number(s.max_sample_offset))
+                            }
+                            crate::shader::PROP_SHADER_PAINT_OPACITY => {
+                                Some(OwnedPropertyValue::Number(s.opacity))
+                            }
+                            _ => None,
+                        }
+                    }
+                    NodeKind::ShaderInput => {
+                        let slot = self.shaders.input_slot(self.tree.payload(idx))?;
+                        match (&slot.value, property) {
+                            (
+                                crate::shader::ShaderInputSlotValue::Float(v),
+                                crate::shader::PROP_SHADER_INPUT_FLOAT_VALUE,
+                            ) => Some(OwnedPropertyValue::Number(*v)),
+                            (
+                                crate::shader::ShaderInputSlotValue::Vec2(v),
+                                crate::shader::PROP_SHADER_INPUT_VEC2_X,
+                            ) => Some(OwnedPropertyValue::Number(v[0])),
+                            (
+                                crate::shader::ShaderInputSlotValue::Vec2(v),
+                                crate::shader::PROP_SHADER_INPUT_VEC2_Y,
+                            ) => Some(OwnedPropertyValue::Number(v[1])),
+                            (
+                                crate::shader::ShaderInputSlotValue::Vec3(v),
+                                crate::shader::PROP_SHADER_INPUT_VEC3_X,
+                            ) => Some(OwnedPropertyValue::Number(v[0])),
+                            (
+                                crate::shader::ShaderInputSlotValue::Vec3(v),
+                                crate::shader::PROP_SHADER_INPUT_VEC3_Y,
+                            ) => Some(OwnedPropertyValue::Number(v[1])),
+                            (
+                                crate::shader::ShaderInputSlotValue::Vec3(v),
+                                crate::shader::PROP_SHADER_INPUT_VEC3_Z,
+                            ) => Some(OwnedPropertyValue::Number(v[2])),
+                            (
+                                crate::shader::ShaderInputSlotValue::Vec4(v),
+                                crate::shader::PROP_SHADER_INPUT_VEC4_X,
+                            ) => Some(OwnedPropertyValue::Number(v[0])),
+                            (
+                                crate::shader::ShaderInputSlotValue::Vec4(v),
+                                crate::shader::PROP_SHADER_INPUT_VEC4_Y,
+                            ) => Some(OwnedPropertyValue::Number(v[1])),
+                            (
+                                crate::shader::ShaderInputSlotValue::Vec4(v),
+                                crate::shader::PROP_SHADER_INPUT_VEC4_Z,
+                            ) => Some(OwnedPropertyValue::Number(v[2])),
+                            (
+                                crate::shader::ShaderInputSlotValue::Vec4(v),
+                                crate::shader::PROP_SHADER_INPUT_VEC4_W,
+                            ) => Some(OwnedPropertyValue::Number(v[3])),
+                            (
+                                crate::shader::ShaderInputSlotValue::Int(v),
+                                crate::shader::PROP_SHADER_INPUT_INT_VALUE,
+                            ) => Some(OwnedPropertyValue::Number(*v as f32)),
+                            (
+                                crate::shader::ShaderInputSlotValue::Uint(v),
+                                crate::shader::PROP_SHADER_INPUT_INT_VALUE,
+                            ) => Some(OwnedPropertyValue::Number(*v as f32)),
+                            _ => None,
+                        }
+                    }
+                    NodeKind::Model3d => {
+                        let m = self.models.model(Model3dId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::model3d::PROP_MODEL3D_YAW => {
+                                Some(OwnedPropertyValue::Number(m.yaw))
+                            }
+                            crate::model3d::PROP_MODEL3D_PITCH => {
+                                Some(OwnedPropertyValue::Number(m.pitch))
+                            }
+                            crate::model3d::PROP_MODEL3D_DISTANCE => {
+                                Some(OwnedPropertyValue::Number(m.distance))
+                            }
+                            crate::model3d::PROP_MODEL3D_FOV => {
+                                Some(OwnedPropertyValue::Number(m.fov))
+                            }
+                            crate::model3d::PROP_MODEL3D_EXPOSURE => {
+                                Some(OwnedPropertyValue::Number(m.exposure))
+                            }
+                            crate::model3d::PROP_MODEL3D_AUTO_ROTATE_SPEED => {
+                                Some(OwnedPropertyValue::Number(m.auto_rotate_speed))
+                            }
+                            crate::model3d::PROP_MODEL3D_ANIMATION_TIME => {
+                                Some(OwnedPropertyValue::Number(m.animation_time))
                             }
                             _ => None,
                         }
@@ -2023,12 +2375,59 @@ impl Scene {
                             _ => None,
                         }
                     }
+                    NodeKind::ShaderDrawable | NodeKind::ShaderEffect | NodeKind::ShaderPaint => {
+                        let s = self.shaders.shader(ShaderId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::shader::PROP_SHADER_EFFECT_ENABLED => {
+                                Some(OwnedPropertyValue::Bool(s.enabled))
+                            }
+                            crate::shader::PROP_SHADER_DRAWABLE_PAUSED
+                            | crate::shader::PROP_SHADER_EFFECT_PAUSED
+                            | crate::shader::PROP_SHADER_PAINT_PAUSED => {
+                                Some(OwnedPropertyValue::Bool(s.paused))
+                            }
+                            crate::shader::PROP_SHADER_DRAWABLE_HAS_FEEDBACK => {
+                                Some(OwnedPropertyValue::Bool(s.has_feedback))
+                            }
+                            _ => None,
+                        }
+                    }
+                    NodeKind::ShaderInput => {
+                        let slot = self.shaders.input_slot(self.tree.payload(idx))?;
+                        if property == crate::shader::PROP_SHADER_INPUT_BOOL_VALUE
+                            && let crate::shader::ShaderInputSlotValue::Bool(b) = slot.value
+                        {
+                            Some(OwnedPropertyValue::Bool(b))
+                        } else {
+                            None
+                        }
+                    }
+                    NodeKind::Model3d => {
+                        let m = self.models.model(Model3dId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::model3d::PROP_MODEL3D_ORBIT_ENABLED => {
+                                Some(OwnedPropertyValue::Bool(m.orbit_enabled))
+                            }
+                            crate::model3d::PROP_MODEL3D_PAUSED => {
+                                Some(OwnedPropertyValue::Bool(m.paused))
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             }
-            DriverPropertyKind::Color => self
-                .read_property_color(idx, property)
-                .map(OwnedPropertyValue::Color),
+            DriverPropertyKind::Color => {
+                if self.tree.kind(idx) == NodeKind::ShaderInput
+                    && property == crate::shader::PROP_SHADER_INPUT_COLOR_VALUE
+                    && let Some(slot) = self.shaders.input_slot(self.tree.payload(idx))
+                    && let crate::shader::ShaderInputSlotValue::Color(c) = slot.value
+                {
+                    return Some(OwnedPropertyValue::Color(c));
+                }
+                self.read_property_color(idx, property)
+                    .map(OwnedPropertyValue::Color)
+            }
             DriverPropertyKind::Text => {
                 if property == crate::script::PROP_COMPONENT_NAME {
                     return Some(OwnedPropertyValue::Text(
@@ -2054,7 +2453,7 @@ impl Scene {
     /// Dispatch pointer down at `(x, y)` for `pointer_id`.
     pub fn pointer_down_with_id(&mut self, x: f32, y: f32, pointer_id: i32) -> PointerOutcome {
         let prev_focus = self.input.focused_node();
-        let outcome = self.input.pointer_down_with_id(
+        let mut outcome = self.input.pointer_down_with_id(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -2065,6 +2464,40 @@ impl Scene {
             y,
             pointer_id,
         );
+        if self.shaders.dispatch_pointer(
+            x,
+            y,
+            pointer_id,
+            Some(true),
+            &self.tree,
+            &self.layout,
+            &self.transforms,
+        ) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        // Arbitrate interactive `<model3d orbit>` through `InputTable`'s clipped
+        // reverse-paint-order hit test so clipped or occluded models never steal
+        // presses and an orbitable model claims the pointer exclusively from scrollers.
+        if !self.input.has_active_slider()
+            && outcome.pressed_node.is_none()
+            && let Some(hit_node) = outcome.hit
+            && self.tree.kind(hit_node) == NodeKind::Model3d
+            && let Some(orbit_node) = self.models.pointer_down_for_node(
+                hit_node,
+                x,
+                y,
+                pointer_id,
+                &self.tree,
+                &self.layout,
+                &self.transforms,
+            )
+        {
+            self.input.cancel_latched_scroll_and_drag(&mut self.scrolls);
+            outcome.scroll_active = None;
+            outcome.drag_active = None;
+            outcome.orbit_active = Some(orbit_node);
+            self.revision = self.revision.saturating_add(1);
+        }
         if outcome.focused_node != prev_focus {
             self.pending_focus_changed = true;
             self.revision = self.revision.saturating_add(1);
@@ -2099,7 +2532,17 @@ impl Scene {
         dt: f32,
         pointer_id: i32,
     ) -> PointerOutcome {
-        let outcome = self.input.pointer_move_with_id(
+        // Route captured `<model3d>` orbit pointers exclusively to orbit so
+        // they cannot interfere with another pointer's scroll/drag gesture.
+        if self.models.is_orbit_pointer(pointer_id) {
+            let mut outcome = PointerOutcome::default();
+            if let Some(orbit_node) = self.models.pointer_move(x, y, dt, pointer_id) {
+                outcome.orbit_active = Some(orbit_node);
+                self.revision = self.revision.saturating_add(1);
+            }
+            return outcome;
+        }
+        let mut outcome = self.input.pointer_move_with_id(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -2110,6 +2553,21 @@ impl Scene {
             dt,
             pointer_id,
         );
+        if self.shaders.dispatch_pointer(
+            x,
+            y,
+            pointer_id,
+            None,
+            &self.tree,
+            &self.layout,
+            &self.transforms,
+        ) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        if let Some(orbit_node) = self.models.pointer_move(x, y, dt, pointer_id) {
+            outcome.orbit_active = Some(orbit_node);
+            self.revision = self.revision.saturating_add(1);
+        }
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -2129,7 +2587,15 @@ impl Scene {
 
     /// Dispatch pointer up at `(x, y)` for `pointer_id`.
     pub fn pointer_up_with_id(&mut self, x: f32, y: f32, pointer_id: i32) -> PointerOutcome {
-        let outcome = self.input.pointer_up_with_id(
+        if self.models.is_orbit_pointer(pointer_id) {
+            let mut outcome = PointerOutcome::default();
+            if let Some(orbit_node) = self.models.pointer_up(pointer_id) {
+                outcome.orbit_active = Some(orbit_node);
+                self.revision = self.revision.saturating_add(1);
+            }
+            return outcome;
+        }
+        let mut outcome = self.input.pointer_up_with_id(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -2139,6 +2605,21 @@ impl Scene {
             y,
             pointer_id,
         );
+        if self.shaders.dispatch_pointer(
+            x,
+            y,
+            pointer_id,
+            Some(false),
+            &self.tree,
+            &self.layout,
+            &self.transforms,
+        ) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        if let Some(orbit_node) = self.models.pointer_up(pointer_id) {
+            outcome.orbit_active = Some(orbit_node);
+            self.revision = self.revision.saturating_add(1);
+        }
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -2186,11 +2667,25 @@ impl Scene {
 
     /// Cancel any active pointer gesture.
     pub fn pointer_cancel(&mut self) -> PointerOutcome {
+        self.shaders.clear_pointer_presses();
+        self.models.pointer_cancel(None);
         self.input.pointer_cancel(&mut self.scrolls)
     }
 
     /// Cancel an active pointer gesture for `pointer_id`.
     pub fn pointer_cancel_with_id(&mut self, pointer_id: i32) -> PointerOutcome {
+        if self.shaders.dispatch_pointer(
+            -1.0,
+            -1.0,
+            pointer_id,
+            Some(false),
+            &self.tree,
+            &self.layout,
+            &self.transforms,
+        ) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        self.models.pointer_cancel(Some(pointer_id));
         self.input
             .pointer_cancel_with_id(&mut self.scrolls, Some(pointer_id))
     }
@@ -3027,10 +3522,81 @@ impl Scene {
     /// Check whether `Video` `id` is visible inside `viewport` (root-artboard space).
     pub fn video_is_visible_in(&self, id: VideoId, viewport: Aabb) -> Option<bool> {
         let v = self.videos.video(id)?;
-        let node = v.node;
-        if !self.tree.is_idx_alive(node) {
+        let raw_node = v.node;
+        if !self.tree.is_idx_alive(raw_node) {
             return None;
         }
+        // A `ShaderInputVideo` metadata node has no layout box of its own:
+        // evaluate visibility against the owning shader's drawable or target node.
+        let (node, w, h) = if self.tree.kind(raw_node) == NodeKind::ShaderInput {
+            let parent = self.tree.parent(raw_node);
+            if !parent.is_some() || !self.tree.is_idx_alive(parent) {
+                return Some(false);
+            }
+            if self.tree.any_in_ancestry_has_flag(
+                raw_node,
+                NodeFlags(
+                    NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0,
+                ),
+            ) {
+                return Some(false);
+            }
+            let target = match self.tree.kind(parent) {
+                NodeKind::ShaderDrawable => parent,
+                NodeKind::ShaderEffect | NodeKind::ShaderPaint => {
+                    let sid = ShaderId(self.tree.payload(parent));
+                    let owner = self
+                        .shaders
+                        .shader(sid)
+                        .map(|s| s.owner_node)
+                        .filter(|o| o.is_some())
+                        .unwrap_or_else(|| self.tree.parent(parent));
+                    if !owner.is_some() || !self.tree.is_idx_alive(owner) {
+                        return Some(false);
+                    }
+                    owner
+                }
+                _ => return Some(false),
+            };
+            let (tw, th) = if self.tree.kind(target).is_layout_box() {
+                let r = self.layout.solved_rect(BoxId(self.tree.payload(target)));
+                (r.width, r.height)
+            } else {
+                let r = self.layout.leaf_solved_rect(target);
+                if r.width > 0.0 || r.height > 0.0 {
+                    (r.width, r.height)
+                } else {
+                    let ni = target.as_usize();
+                    let ew = self.transforms.width.get(ni).copied().unwrap_or(0.0);
+                    let eh = self.transforms.height.get(ni).copied().unwrap_or(0.0);
+                    if ew > 0.0 && eh > 0.0 {
+                        (ew, eh)
+                    } else {
+                        let gp = self.tree.parent(target);
+                        if gp.is_some() && self.tree.kind(gp).is_layout_box() {
+                            let gr = self.layout.solved_rect(BoxId(self.tree.payload(gp)));
+                            (gr.width, gr.height)
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    }
+                }
+            };
+            (target, tw, th)
+        } else {
+            let rect = self.layout.leaf_solved_rect(raw_node);
+            let w = if rect.width > 0.0 {
+                rect.width
+            } else {
+                v.solved_width
+            };
+            let h = if rect.height > 0.0 {
+                rect.height
+            } else {
+                v.solved_height
+            };
+            (raw_node, w, h)
+        };
         if self.tree.any_in_ancestry_has_flag(
             node,
             NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0),
@@ -3040,17 +3606,6 @@ impl Scene {
         if self.transforms.render_opacity(node) <= 0.0 {
             return Some(false);
         }
-        let rect = self.layout.leaf_solved_rect(node);
-        let w = if rect.width > 0.0 {
-            rect.width
-        } else {
-            v.solved_width
-        };
-        let h = if rect.height > 0.0 {
-            rect.height
-        } else {
-            v.solved_height
-        };
         if w <= 0.0 || h <= 0.0 {
             return Some(false);
         }
@@ -3693,6 +4248,8 @@ impl Scene {
             &self.media,
             &self.videos,
             &mut self.scripts,
+            &mut self.shaders,
+            &mut self.models,
             &self.input,
             &self.flights,
             renderer,
@@ -3760,6 +4317,7 @@ impl Scene {
             &self.tree,
             &self.layout,
             &self.flights,
+            &self.shaders,
             marker_nodes,
         )
     }
@@ -3781,6 +4339,8 @@ impl Scene {
             &self.media,
             &self.videos,
             &mut self.scripts,
+            &mut self.shaders,
+            &mut self.models,
             &self.input,
             &self.flights,
             renderer,
@@ -3856,6 +4416,8 @@ impl Scene {
                 .sync_and_advance(dt, &mut self.tree, &self.layout, &mut self.transforms);
         let video = self.videos.advance(dt, &self.tree);
         let script = self.scripts.advance(dt, &self.tree);
+        let shader = self.shaders.advance(dt, &self.tree);
+        let model3d = self.models.advance(dt, &self.tree);
         self.videos.flush_script_video_commands();
 
         self.motions.unbind_dead_follow_sources(&self.tree);
@@ -4036,6 +4598,8 @@ impl Scene {
             scroll,
             video,
             script,
+            shader,
+            model3d,
             layout,
             rig,
             transforms_updated,
@@ -4043,6 +4607,8 @@ impl Scene {
                 || scroll.owes_time
                 || video.owes_time
                 || script.owes_time
+                || shader.needs_redraw
+                || model3d.needs_redraw
                 || press_owes_time
                 || caret_owes_time
                 || self.flights.owes_time(),
@@ -4218,6 +4784,8 @@ impl Scene {
                                 | NodeKind::ScrollPhysics
                                 | NodeKind::ScriptedTransition
                                 | NodeKind::ScriptedInterpolator
+                                | NodeKind::ShaderEffect
+                                | NodeKind::ShaderPaint
                         )
                         && !(parent_existing == Some(NodeIdx::ROOT)
                             && matches!(
@@ -4342,7 +4910,11 @@ impl Scene {
                     let droppable_record = exit.is_none()
                         && matches!(
                             kind,
-                            NodeKind::LiveFlight | NodeKind::LiveStep | NodeKind::LiveStepUnit
+                            NodeKind::LiveFlight
+                                | NodeKind::LiveStep
+                                | NodeKind::LiveStepUnit
+                                | NodeKind::ShaderEffect
+                                | NodeKind::ShaderPaint
                         );
                     if !kind.is_layout_box() && !droppable_record {
                         return Err(err(BatchProblem::DropNotLayoutBox(element)));
@@ -4978,6 +5550,99 @@ impl Scene {
                                 self.tree.set_payload(node_id.idx, slot_id);
                             }
                         }
+                        NodeKind::ShaderDrawable
+                        | NodeKind::ShaderEffect
+                        | NodeKind::ShaderPaint => {
+                            let role = match node_kind {
+                                NodeKind::ShaderEffect => ShaderNodeRole::Effect,
+                                NodeKind::ShaderPaint => ShaderNodeRole::Paint,
+                                _ => ShaderNodeRole::Surface,
+                            };
+                            let owner_node = if role == ShaderNodeRole::Surface {
+                                NodeIdx::NONE
+                            } else {
+                                parent_idx
+                            };
+                            let sid = self.shaders.alloc_shader(node_id.idx, owner_node, role);
+                            self.tree.set_payload(node_id.idx, sid.0);
+                            if role == ShaderNodeRole::Effect {
+                                self.draw_order
+                                    .mark_dirty(self.tree.stacking_ctx(parent_idx));
+                            } else if role == ShaderNodeRole::Paint {
+                                if self.tree.kind(parent_idx) == NodeKind::Box
+                                    && let Some(flags) =
+                                        self.tree.flags.get_mut(parent_idx.as_usize())
+                                {
+                                    flags.insert(NodeFlags::HAS_BOX_PAINT);
+                                }
+                                self.draw_order
+                                    .mark_dirty(self.tree.stacking_ctx(parent_idx));
+                            }
+                        }
+                        NodeKind::ShaderInput => {
+                            let owner_shader = if matches!(
+                                self.tree.kind(parent_idx),
+                                NodeKind::ShaderDrawable
+                                    | NodeKind::ShaderEffect
+                                    | NodeKind::ShaderPaint
+                            ) {
+                                ShaderId(self.tree.payload(parent_idx))
+                            } else {
+                                ShaderId::NONE
+                            };
+                            if owner_shader.is_some() {
+                                let initial = match kind {
+                                    TYPE_SHADER_INPUT_VEC2 => ShaderInputSlotValue::Vec2([0.0; 2]),
+                                    TYPE_SHADER_INPUT_VEC3 => ShaderInputSlotValue::Vec3([0.0; 3]),
+                                    TYPE_SHADER_INPUT_VEC4 => ShaderInputSlotValue::Vec4([0.0; 4]),
+                                    TYPE_SHADER_INPUT_COLOR => {
+                                        ShaderInputSlotValue::Color(0xFFFF_FFFF)
+                                    }
+                                    TYPE_SHADER_INPUT_BOOL => ShaderInputSlotValue::Bool(false),
+                                    TYPE_SHADER_INPUT_INT => ShaderInputSlotValue::Int(0),
+                                    TYPE_SHADER_INPUT_IMAGE => {
+                                        ShaderInputSlotValue::ImageAsset(None)
+                                    }
+                                    TYPE_SHADER_INPUT_VIDEO => {
+                                        ShaderInputSlotValue::VideoAsset(None)
+                                    }
+                                    _ => ShaderInputSlotValue::Float(0.0),
+                                };
+                                let video_id = if kind == TYPE_SHADER_INPUT_VIDEO {
+                                    Some(self.videos.alloc_video(node_id.idx))
+                                } else {
+                                    None
+                                };
+                                let slot_id =
+                                    self.shaders
+                                        .alloc_input_slot(owner_shader, initial, video_id);
+                                self.tree.set_payload(node_id.idx, slot_id);
+                            } else {
+                                self.tree.set_payload(node_id.idx, u32::MAX);
+                            }
+                        }
+                        NodeKind::ShaderPass => {
+                            let owner_shader = if matches!(
+                                self.tree.kind(parent_idx),
+                                NodeKind::ShaderDrawable
+                                    | NodeKind::ShaderEffect
+                                    | NodeKind::ShaderPaint
+                            ) {
+                                ShaderId(self.tree.payload(parent_idx))
+                            } else {
+                                ShaderId::NONE
+                            };
+                            if owner_shader.is_some() {
+                                let pass_id = self.shaders.alloc_pass(node_id.idx, owner_shader);
+                                self.tree.set_payload(node_id.idx, pass_id);
+                            } else {
+                                self.tree.set_payload(node_id.idx, u32::MAX);
+                            }
+                        }
+                        NodeKind::Model3d => {
+                            let mid = self.models.alloc_model(node_id.idx);
+                            self.tree.set_payload(node_id.idx, mid.0);
+                        }
                         NodeKind::ScrollConstraint => {
                             let mut cursor = parent_idx;
                             while cursor.is_some() && !self.tree.kind(cursor).is_layout_box() {
@@ -5439,7 +6104,8 @@ impl Scene {
                                     flags.set(
                                         NodeFlags::HAS_BOX_PAINT,
                                         !self.layout.box_paints(box_id).is_empty()
-                                            || self.layout.press_bg_color(box_id).is_some(),
+                                            || self.layout.press_bg_color(box_id).is_some()
+                                            || self.shaders.owner_paint(box_node).is_some(),
                                     );
                                 }
                             }
@@ -5488,6 +6154,51 @@ impl Scene {
                     if old_video.is_some() {
                         self.videos.retire_video(old_video);
                     }
+                }
+                NodeKind::ShaderDrawable | NodeKind::ShaderEffect | NodeKind::ShaderPaint => {
+                    let was_paint = self.tree.kind(r_idx) == NodeKind::ShaderPaint;
+                    let sid = ShaderId(self.tree.payload(r_idx));
+                    let parent_idx = self
+                        .shaders
+                        .shader(sid)
+                        .map(|s| s.owner_node)
+                        .filter(|n| n.is_some())
+                        .unwrap_or_else(|| self.tree.parent(r_idx));
+                    self.shaders.retire_shader(sid);
+                    if was_paint
+                        && parent_idx != NodeIdx::NONE
+                        && self.tree.kind(parent_idx) == NodeKind::Box
+                    {
+                        let box_id = BoxId(self.tree.payload(parent_idx));
+                        if let Some(flags) = self.tree.flags.get_mut(parent_idx.as_usize()) {
+                            flags.set(
+                                NodeFlags::HAS_BOX_PAINT,
+                                !self.layout.box_paints(box_id).is_empty()
+                                    || self.layout.press_bg_color(box_id).is_some()
+                                    || self.shaders.owner_paint(parent_idx).is_some(),
+                            );
+                        }
+                        self.draw_order
+                            .mark_dirty(self.tree.stacking_ctx(parent_idx));
+                    }
+                }
+                NodeKind::ShaderInput => {
+                    let slot_id = self.tree.payload(r_idx);
+                    if slot_id != u32::MAX
+                        && let Some(vid) = self.shaders.retire_input_slot(slot_id)
+                    {
+                        self.videos.retire_video(vid);
+                    }
+                }
+                NodeKind::ShaderPass => {
+                    let pass_id = self.tree.payload(r_idx);
+                    if pass_id != u32::MAX {
+                        self.shaders.retire_pass(pass_id);
+                    }
+                }
+                NodeKind::Model3d => {
+                    self.models
+                        .retire_model(Model3dId(self.tree.payload(r_idx)));
                 }
                 NodeKind::ScrollConstraint => {
                     self.scrolls
@@ -5676,7 +6387,8 @@ impl Scene {
                             flags.set(
                                 NodeFlags::HAS_BOX_PAINT,
                                 !self.layout.box_paints(owner_box).is_empty()
-                                    || self.layout.press_bg_color(owner_box).is_some(),
+                                    || self.layout.press_bg_color(owner_box).is_some()
+                                    || self.shaders.owner_paint(owner_node).is_some(),
                             );
                         }
                         let ctx = self.tree.stacking_ctx(idx);
@@ -5978,6 +6690,50 @@ impl Scene {
                     }
                 }
                 if self.scripts.set_input_property(slot_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::ShaderDrawable | NodeKind::ShaderEffect | NodeKind::ShaderPaint => {
+                let shader_id = ShaderId(self.tree.payload(idx));
+                if self.shaders.set_shader_property(shader_id, property, value) {
+                    if self.tree.kind(idx) == NodeKind::ShaderEffect
+                        && matches!(
+                            property,
+                            crate::shader::PROP_SHADER_EFFECT_ENABLED
+                                | crate::shader::PROP_SHADER_EFFECT_ASSET_ID
+                        )
+                    {
+                        self.draw_order.mark_all_dirty();
+                    }
+                    return true;
+                }
+            }
+            NodeKind::ShaderInput => {
+                let slot_id = self.tree.payload(idx);
+                if slot_id != u32::MAX {
+                    if property == crate::shader::PROP_SHADER_INPUT_VIDEO_ASSET_ID
+                        && let Some(vid) = self.shaders.input_video_id(slot_id)
+                    {
+                        self.videos.set_video_property(
+                            vid,
+                            crate::media::PROP_IMAGE_ASSET_ID,
+                            value,
+                        );
+                    }
+                    if self.shaders.set_input_property(slot_id, property, value) {
+                        return true;
+                    }
+                }
+            }
+            NodeKind::ShaderPass => {
+                let pass_id = self.tree.payload(idx);
+                if pass_id != u32::MAX && self.shaders.set_pass_property(pass_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::Model3d => {
+                let model_id = Model3dId(self.tree.payload(idx));
+                if self.models.set_model_property(model_id, property, value) {
                     return true;
                 }
             }
@@ -11533,6 +12289,1147 @@ mod tests {
         assert!(
             !settled.owes_time,
             "zero-duration Loop animations must not keep owes_time true"
+        );
+    }
+
+    fn build_minimal_rstb_with_nxif(
+        hook_kind: u8,
+        uses_time: bool,
+        uses_pointer: bool,
+        uses_layer: bool,
+    ) -> Vec<u8> {
+        let mut nxif = Vec::new();
+        nxif.extend_from_slice(b"NXIF");
+        nxif.push(1); // version
+        nxif.push(hook_kind);
+        nxif.push(0); // Quad
+        let flags =
+            u8::from(uses_time) | (u8::from(uses_pointer) << 1) | (u8::from(uses_layer) << 2);
+        nxif.push(flags);
+        nxif.extend_from_slice(&32u32.to_le_bytes()); // ubo_size = 32
+        nxif.push(2); // 2 uniform fields
+        nxif.push(0); // 0 textures
+
+        // Field 0: intensity: f32 @ 0 (default=0.25, range=0..1)
+        nxif.extend_from_slice(&9u16.to_le_bytes());
+        nxif.extend_from_slice(b"intensity");
+        nxif.push(0); // F32
+        nxif.push(0x03); // default + range
+        nxif.extend_from_slice(&0u32.to_le_bytes());
+        nxif.extend_from_slice(&4u32.to_le_bytes());
+        for v in [0.25f32, 0.0, 0.0, 0.0] {
+            nxif.extend_from_slice(&v.to_le_bytes());
+        }
+        nxif.extend_from_slice(&0.0f32.to_le_bytes());
+        nxif.extend_from_slice(&1.0f32.to_le_bytes());
+
+        // Field 1: tint: Color @ 16 (default=[1, 1, 1, 1])
+        nxif.extend_from_slice(&4u16.to_le_bytes());
+        nxif.extend_from_slice(b"tint");
+        nxif.push(4); // Color
+        nxif.push(0x01); // default only
+        nxif.extend_from_slice(&16u32.to_le_bytes());
+        nxif.extend_from_slice(&16u32.to_le_bytes());
+        for v in [1.0f32, 1.0, 1.0, 1.0] {
+            nxif.extend_from_slice(&v.to_le_bytes());
+        }
+
+        // Unsigned envelope (0x00) + RSTB v4 header with 0 variants, 1 NXIF section (tag 129).
+        let mut out = vec![0u8];
+        out.extend_from_slice(&nuxie_render_api::shader_asset::RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&nuxie_render_api::shader_asset::RSTB_VERSION.to_le_bytes());
+        out.push(0); // variant_count
+        out.push(1); // section_count
+        out.push(nuxie_render_api::NUX_INTERFACE_SECTION);
+        out.extend_from_slice(&(nxif.len() as u16).to_le_bytes());
+        out.extend_from_slice(&nxif);
+        out
+    }
+
+    #[test]
+    fn declarative_shader_zero_idle_cost_animated_clock_ubo_packing_and_effect() {
+        use crate::shader::{
+            PROP_COMPONENT_NAME, PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_DRAWABLE_PAUSED,
+            PROP_SHADER_DRAWABLE_TIME_SCALE, PROP_SHADER_EFFECT_ASSET_ID,
+            PROP_SHADER_EFFECT_ENABLED, PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET,
+            PROP_SHADER_INPUT_COLOR_VALUE, PROP_SHADER_INPUT_FLOAT_VALUE, TYPE_SHADER_DRAWABLE,
+            TYPE_SHADER_EFFECT, TYPE_SHADER_INPUT_COLOR, TYPE_SHADER_INPUT_FLOAT,
+        };
+
+        let mut scene = Scene::with_size(320.0, 200.0);
+
+        // Register a static Surface shader (uses_time = false) and an animated Surface shader (uses_time = true),
+        // plus a static LayerEffect shader.
+        let static_rstb = build_minimal_rstb_with_nxif(0, false, false, false);
+        let anim_rstb = build_minimal_rstb_with_nxif(0, true, true, false);
+        let effect_rstb = build_minimal_rstb_with_nxif(1, false, false, true);
+
+        let iface_static = scene
+            .register_shader_asset(100, "shaders/static.wgsl", static_rstb)
+            .expect("static NXIF");
+        assert!(!iface_static.reads.uses_time);
+        let iface_anim = scene
+            .register_shader_asset(101, "shaders/aurora.wgsl", anim_rstb)
+            .expect("anim NXIF");
+        assert!(iface_anim.reads.uses_time);
+        assert!(iface_anim.reads.uses_pointer);
+        let iface_eff = scene
+            .register_shader_asset(102, "shaders/glass.wgsl", effect_rstb)
+            .expect("effect NXIF");
+        assert!(iface_eff.reads.uses_layer);
+
+        // 1. Static shader only -> advance must NOT tick or owe time!
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_ASSET_ID, 100)
+            .create(3, TYPE_SHADER_INPUT_FLOAT, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(3), PROP_COMPONENT_NAME, "intensity")
+            .set_number(ObjectRef::Id(3), PROP_SHADER_INPUT_FLOAT_VALUE, 0.75)
+            .create(4, TYPE_SHADER_INPUT_COLOR, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(4), PROP_COMPONENT_NAME, "tint")
+            .set_color(ObjectRef::Id(4), PROP_SHADER_INPUT_COLOR_VALUE, 0xFF33_6699)
+            .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(5), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, 200.0);
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("static shader");
+
+        let adv_static = scene.advance(0.016);
+        assert_eq!(adv_static.shader.ticked, 0);
+        assert!(!adv_static.shader.needs_redraw);
+        assert!(!adv_static.owes_time);
+
+        let sid_static = ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(2)).expect("shader")),
+        );
+        let (frame, ubo) = scene
+            .shaders
+            .pack_frame_and_inputs(sid_static, 320.0, 200.0)
+            .expect("pack UBO");
+        assert_eq!(frame.size, [320.0, 200.0]);
+        assert_eq!(frame.time, 0.0);
+        assert_eq!(ubo.len(), 32);
+        assert_eq!(f32::from_le_bytes(ubo[0..4].try_into().unwrap()), 0.75);
+        assert!(
+            (f32::from_le_bytes(ubo[16..20].try_into().unwrap()) - (0x33 as f32 / 255.0)).abs()
+                < 1e-6
+        );
+
+        // 2. Switch asset to animated shader (101) + attach ShaderEffect (102) to box 1.
+        let mut b2 = NxcbBuilder::new();
+        b2.set_unsigned(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_ASSET_ID, 101)
+            .set_number(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_TIME_SCALE, 2.0)
+            .create(6, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(6), PROP_SHADER_EFFECT_ASSET_ID, 102)
+            .set_number(ObjectRef::Id(6), PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET, 12.0);
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("anim + effect");
+
+        let adv_anim = scene.advance(0.25);
+        assert_eq!(adv_anim.shader.ticked, 1);
+        assert!(adv_anim.shader.needs_redraw);
+        assert!(adv_anim.owes_time);
+        assert!((scene.shaders.shader(sid_static).expect("s").time - 0.5).abs() < 1e-5);
+
+        // Draw headlessly (no ORE context): shader draw runs & increments draw_count,
+        // while `shaders_drawn` / `shader_effects_applied` only count real GPU composites.
+        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw_stats = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(draw_stats.draw.shaders_drawn, 0);
+        assert_eq!(draw_stats.draw.shader_effects_applied, 0);
+        assert_eq!(scene.shaders.shader(sid_static).expect("s").draw_count, 1);
+
+        // 3. Pausing shader stops clock ticks; disabling ShaderEffect bypasses effect draw.
+        let mut b3 = NxcbBuilder::new();
+        b3.set_bool(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_PAUSED, true)
+            .set_bool(ObjectRef::Id(6), PROP_SHADER_EFFECT_ENABLED, false);
+        scene
+            .apply_command_buffer(&b3.finish())
+            .expect("pause + disable");
+
+        let adv_paused = scene.advance(0.5);
+        assert_eq!(adv_paused.shader.ticked, 0);
+        assert!(!adv_paused.owes_time);
+        assert!((scene.shaders.shader(sid_static).expect("s").time - 0.5).abs() < 1e-5);
+
+        let draw_bypass = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(draw_bypass.draw.shaders_drawn, 0);
+        assert_eq!(draw_bypass.draw.shader_effects_applied, 0);
+        assert_eq!(scene.shaders.shader(sid_static).expect("s").draw_count, 2);
+    }
+
+    #[test]
+    fn native_model3d_glb_zero_idle_cost_auto_rotate_and_orbit_inertia() {
+        use crate::model3d::{
+            PROP_MODEL3D_ASSET_ID, PROP_MODEL3D_AUTO_ROTATE_SPEED, PROP_MODEL3D_ORBIT_ENABLED,
+            PROP_MODEL3D_PAUSED, PROP_MODEL3D_YAW, TYPE_MODEL3D,
+        };
+
+        // Build minimal valid GLB with 1 triangle.
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let mut scene = Scene::with_size(320.0, 320.0);
+        let parsed = scene
+            .register_model3d_asset(200, "models/trophy.glb", &glb)
+            .expect("valid GLB");
+        assert_eq!(parsed.meshes.len(), 1);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_MODEL3D_ASSET_ID, 200)
+            .set_number(ObjectRef::Id(2), PROP_MODEL3D_YAW, 15.0)
+            .set_bool(ObjectRef::Id(2), PROP_MODEL3D_ORBIT_ENABLED, true)
+            .create(3, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(3), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(3), css_keys::WIDTH_KIND + 1, 240.0)
+            .set_unsigned(ObjectRef::Id(3), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(3), css_keys::HEIGHT_KIND + 1, 240.0);
+        scene.apply_command_buffer(&b.finish()).expect("model3d");
+
+        // Static model pays zero idle ticks!
+        let adv_static = scene.advance(0.016);
+        assert_eq!(adv_static.model3d.ticked, 0);
+        assert!(!adv_static.owes_time);
+
+        // Draw records Model3d!
+        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(draw.draw.models_drawn, 1);
+
+        // Auto-rotate advances yaw cleanly and wakes frame loop.
+        let mut b2 = NxcbBuilder::new();
+        b2.set_number(ObjectRef::Id(2), PROP_MODEL3D_AUTO_ROTATE_SPEED, 30.0);
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("auto rotate");
+        let adv_rot = scene.advance(0.5);
+        assert_eq!(adv_rot.model3d.ticked, 1);
+        assert!(adv_rot.owes_time);
+        let mid = Model3dId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(2)).expect("model")),
+        );
+        assert!((scene.models.model(mid).expect("m").yaw - 30.0).abs() < 1e-4);
+
+        // Pausing stops auto-rotation immediately.
+        let mut b3 = NxcbBuilder::new();
+        b3.set_bool(ObjectRef::Id(2), PROP_MODEL3D_PAUSED, true);
+        scene.apply_command_buffer(&b3.finish()).expect("pause");
+        let adv_paused = scene.advance(0.5);
+        assert_eq!(adv_paused.model3d.ticked, 0);
+        assert!(!adv_paused.owes_time);
+    }
+
+    #[test]
+    fn shader_effect_captures_subtree_into_offscreen_render_canvas_and_falls_back_unshaded() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use nuxie_render_api::{
+            BlendMode, ColorInt, Factory, FillRule, ImageDecodeError, ImageSampler,
+            Mat2D as RenderMat2D, RawPath as ApiRawPath, RecordingFactory, RecordingRenderer,
+            RenderBuffer, RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
+            RenderCanvasFrame, RenderCanvasFrameMode, RenderImage, RenderPaint, RenderPath,
+            RenderShader, Renderer, ShaderHookKind, ShaderInterface,
+        };
+
+        use crate::shader::{
+            PROP_SHADER_EFFECT_ASSET_ID, PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET, TYPE_SHADER_EFFECT,
+        };
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        struct StubImage(u32, u32, nuxie_render_api::RenderImageSizeState);
+        impl StubImage {
+            fn new(w: u32, h: u32) -> Self {
+                Self(w, h, nuxie_render_api::RenderImageSizeState::default())
+            }
+        }
+        impl RenderImage for StubImage {
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn image_size_state(&self) -> &nuxie_render_api::RenderImageSizeState {
+                &self.2
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(Self::new(self.0, self.1))
+            }
+            fn image_identity(&self) -> usize {
+                self as *const Self as usize
+            }
+        }
+
+        struct MockCanvasFrame {
+            inner: RecordingRenderer,
+            finished: Rc<Cell<u32>>,
+            child_paths: Rc<Cell<u32>>,
+        }
+        impl Renderer for MockCanvasFrame {
+            fn save(&mut self) {
+                self.inner.save();
+            }
+            fn restore(&mut self) {
+                self.inner.restore();
+            }
+            fn transform(&mut self, transform: RenderMat2D) {
+                self.inner.transform(transform);
+            }
+            fn draw_path(&mut self, path: &dyn RenderPath, paint: &dyn RenderPaint) {
+                self.child_paths.set(self.child_paths.get() + 1);
+                self.inner.draw_path(path, paint);
+            }
+            fn clip_path(&mut self, path: &dyn RenderPath) {
+                self.inner.clip_path(path);
+            }
+            fn modulate_opacity(&mut self, opacity: f32) {
+                self.inner.modulate_opacity(opacity);
+            }
+            fn draw_image(
+                &mut self,
+                image: Option<&dyn RenderImage>,
+                sampler: ImageSampler,
+                blend_mode: BlendMode,
+                opacity: f32,
+            ) {
+                self.inner.draw_image(image, sampler, blend_mode, opacity);
+            }
+            fn draw_image_mesh(
+                &mut self,
+                image: Option<&dyn RenderImage>,
+                sampler: ImageSampler,
+                vertices: Option<&dyn RenderBuffer>,
+                uvs: Option<&dyn RenderBuffer>,
+                indices: Option<&dyn RenderBuffer>,
+                vertex_count: u32,
+                index_count: u32,
+                blend_mode: BlendMode,
+                opacity: f32,
+            ) {
+                self.inner.draw_image_mesh(
+                    image,
+                    sampler,
+                    vertices,
+                    uvs,
+                    indices,
+                    vertex_count,
+                    index_count,
+                    blend_mode,
+                    opacity,
+                );
+            }
+        }
+        impl RenderCanvasFrame for MockCanvasFrame {
+            fn renderer(&mut self) -> &mut dyn Renderer {
+                self
+            }
+            fn finish(self: Box<Self>) -> Result<(), RenderCanvasError> {
+                self.finished.set(self.finished.get() + 1);
+                Ok(())
+            }
+        }
+
+        struct MockCanvas {
+            w: u32,
+            h: u32,
+            finished: Rc<Cell<u32>>,
+            child_paths: Rc<Cell<u32>>,
+        }
+        impl RenderCanvas for MockCanvas {
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(StubImage::new(self.w, self.h))
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _clear_color: ColorInt,
+                _mode: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                let rec = RecordingFactory::new();
+                Ok(Box::new(MockCanvasFrame {
+                    inner: rec.make_renderer(),
+                    finished: Rc::clone(&self.finished),
+                    child_paths: Rc::clone(&self.child_paths),
+                }))
+            }
+        }
+
+        struct MockContentHost {
+            canvases_created: Rc<Cell<u32>>,
+            last_canvas_dims: Rc<Cell<(u32, u32)>>,
+            frames_finished: Rc<Cell<u32>>,
+            captured_child_paths: Rc<Cell<u32>>,
+        }
+        impl nuxie_render_api::DeferredCanvasHost for MockContentHost {
+            fn make_content_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Option<nuxie_render_api::RenderCanvasHandle> {
+                self.canvases_created.set(self.canvases_created.get() + 1);
+                self.last_canvas_dims.set((width, height));
+                Some(Rc::new(std::cell::RefCell::new(Box::new(MockCanvas {
+                    w: width,
+                    h: height,
+                    finished: Rc::clone(&self.frames_finished),
+                    child_paths: Rc::clone(&self.captured_child_paths),
+                })
+                    as Box<dyn RenderCanvas>)))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &nuxie_render_api::RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _canvas: nuxie_render_api::RenderCanvasHandle,
+                _clear_color: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                let rec = RecordingFactory::new();
+                Some(Box::new(MockCanvasFrame {
+                    inner: rec.make_renderer(),
+                    finished: Rc::clone(&self.frames_finished),
+                    child_paths: Rc::clone(&self.captured_child_paths),
+                }))
+            }
+            fn end_canvas_content(&mut self, _canvas: &nuxie_render_api::RenderCanvasHandle) {
+                self.frames_finished.set(self.frames_finished.get() + 1);
+            }
+        }
+
+        struct CanvasCapableFactory {
+            inner: RecordingFactory,
+            canvases_created: Rc<Cell<u32>>,
+            last_canvas_dims: Rc<Cell<(u32, u32)>>,
+            frames_finished: Rc<Cell<u32>>,
+            captured_child_paths: Rc<Cell<u32>>,
+        }
+        impl Factory for CanvasCapableFactory {
+            fn canvas_content_host(
+                &mut self,
+            ) -> Option<nuxie_render_api::DeferredCanvasHostHandle> {
+                Some(Rc::new(std::cell::RefCell::new(MockContentHost {
+                    canvases_created: Rc::clone(&self.canvases_created),
+                    last_canvas_dims: Rc::clone(&self.last_canvas_dims),
+                    frames_finished: Rc::clone(&self.frames_finished),
+                    captured_child_paths: Rc::clone(&self.captured_child_paths),
+                })))
+            }
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size_in_bytes: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size_in_bytes)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw_path: ApiRawPath,
+                fill_rule: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(raw_path, fill_rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                self.canvases_created.set(self.canvases_created.get() + 1);
+                self.last_canvas_dims.set((width, height));
+                Ok(Box::new(MockCanvas {
+                    w: width,
+                    h: height,
+                    finished: Rc::clone(&self.frames_finished),
+                    child_paths: Rc::clone(&self.captured_child_paths),
+                }))
+            }
+        }
+
+        let rstb = build_minimal_rstb_with_nxif(1, false, false, true);
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let iface: ShaderInterface = scene
+            .register_shader_asset(300, "shaders/blur.wgsl", rstb)
+            .expect("register layer effect");
+        assert_eq!(iface.hook_kind, ShaderHookKind::LayerEffect);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 80.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xff22_4466)
+            .create(5, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(5), PROP_SHADER_EFFECT_ASSET_ID, 300)
+            .set_number(ObjectRef::Id(5), PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET, 10.0);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let canvases_created = Rc::new(Cell::new(0));
+        let last_canvas_dims = Rc::new(Cell::new((0, 0)));
+        let frames_finished = Rc::new(Cell::new(0));
+        let captured_child_paths = Rc::new(Cell::new(0));
+        let mut factory = CanvasCapableFactory {
+            inner: RecordingFactory::new(),
+            canvases_created: Rc::clone(&canvases_created),
+            last_canvas_dims: Rc::clone(&last_canvas_dims),
+            frames_finished: Rc::clone(&frames_finished),
+            captured_child_paths: Rc::clone(&captured_child_paths),
+        };
+        struct FallbackCountRenderer {
+            inner: nuxie_render_api::RecordingRenderer,
+            image_draws: usize,
+        }
+        impl Renderer for FallbackCountRenderer {
+            fn save(&mut self) {
+                self.inner.save();
+            }
+            fn restore(&mut self) {
+                self.inner.restore();
+            }
+            fn transform(&mut self, transform: RenderMat2D) {
+                self.inner.transform(transform);
+            }
+            fn draw_path(&mut self, path: &dyn RenderPath, paint: &dyn RenderPaint) {
+                self.inner.draw_path(path, paint);
+            }
+            fn clip_path(&mut self, path: &dyn RenderPath) {
+                self.inner.clip_path(path);
+            }
+            fn modulate_opacity(&mut self, opacity: f32) {
+                self.inner.modulate_opacity(opacity);
+            }
+            fn draw_image(
+                &mut self,
+                image: Option<&dyn RenderImage>,
+                sampler: ImageSampler,
+                blend_mode: BlendMode,
+                opacity: f32,
+            ) {
+                self.image_draws += 1;
+                self.inner.draw_image(image, sampler, blend_mode, opacity);
+            }
+            fn draw_image_mesh(
+                &mut self,
+                image: Option<&dyn RenderImage>,
+                sampler: ImageSampler,
+                vertices: Option<&dyn RenderBuffer>,
+                uvs: Option<&dyn RenderBuffer>,
+                indices: Option<&dyn RenderBuffer>,
+                vertex_count: u32,
+                index_count: u32,
+                blend_mode: BlendMode,
+                opacity: f32,
+            ) {
+                self.inner.draw_image_mesh(
+                    image,
+                    sampler,
+                    vertices,
+                    uvs,
+                    indices,
+                    vertex_count,
+                    index_count,
+                    blend_mode,
+                    opacity,
+                );
+            }
+        }
+        let mut renderer = FallbackCountRenderer {
+            inner: factory.inner.make_renderer(),
+            image_draws: 0,
+        };
+
+        // First frame: allocates offscreen canvas via `canvas_content_host()` sized
+        // (100+20, 80+20) = (120, 100), captures the box fill inside `begin_canvas_content`,
+        // ends content cleanly, and when headless ORE returns no composite, draws the
+        // captured subtree unshaded via `draw_image` so UI never disappears.
+        let stats1 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(canvases_created.get(), 1);
+        assert_eq!(last_canvas_dims.get(), (120, 100));
+        assert_eq!(frames_finished.get(), 1);
+        assert_eq!(captured_child_paths.get(), 1);
+        assert_eq!(stats1.draw.shader_effects_applied, 0);
+        assert_eq!(
+            renderer.image_draws, 1,
+            "captured subtree must composite unshaded when effect produces no output"
+        );
+
+        let _stats2 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(frames_finished.get(), 2);
+        assert_eq!(captured_child_paths.get(), 2);
+        assert_eq!(renderer.image_draws, 2);
+    }
+
+    #[test]
+    fn shader_paint_attaches_to_borderless_box_and_clips_to_box_path() {
+        use crate::shader::{PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT};
+        use nuxie_render_api::{RecordingFactory, ShaderHookKind, ShaderInterface};
+
+        let rstb = build_minimal_rstb_with_nxif(2, false, false, false);
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let iface: ShaderInterface = scene
+            .register_shader_asset(400, "shaders/foil.wgsl", rstb)
+            .expect("register paint shader");
+        assert_eq!(iface.hook_kind, ShaderHookKind::Paint);
+
+        // Box with NO solid fill and NO border — only a ShaderPaint child!
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 48.0)
+            .create(3, TYPE_SHADER_PAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_SHADER_PAINT_ASSET_ID, 400);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box node");
+        let paint_idx = scene.resolve_ref(ObjectRef::Id(3)).expect("paint node");
+        let paint_sid = crate::id::ShaderId(scene.tree.payload(paint_idx));
+        assert!(scene.tree.flags(box_idx).contains(NodeFlags::HAS_BOX_PAINT));
+        let _stats1 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            scene.shaders.shader(paint_sid).expect("paint").draw_count,
+            1
+        );
+
+        // Retiring the ShaderPaint clears HAS_BOX_PAINT so the empty box stops drawing.
+        let mut b2 = NxcbBuilder::new();
+        b2.drop_element(ObjectRef::Id(3));
+        scene.apply_command_buffer(&b2.finish()).expect("destroy");
+        scene.advance(0.0);
+        assert!(!scene.tree.flags(box_idx).contains(NodeFlags::HAS_BOX_PAINT));
+        let stats2 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(stats2.draw.shaders_drawn, 0);
+        assert_eq!(stats2.draw.boxes_drawn, 0);
+    }
+
+    #[test]
+    fn shader_and_model3d_inherit_parent_transform_opacity_and_guard_invalid_inputs() {
+        use crate::model3d::TYPE_MODEL3D;
+        use crate::shader::{
+            PROP_COMPONENT_NAME, PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_INPUT_FLOAT_VALUE,
+            PROP_SHADER_INPUT_VIDEO_ASSET_ID, TYPE_SHADER_DRAWABLE, TYPE_SHADER_INPUT_FLOAT,
+            TYPE_SHADER_INPUT_VIDEO, TYPE_SHADER_PASS,
+        };
+
+        let anim_rstb = build_minimal_rstb_with_nxif(0, true, false, false);
+        let mut scene = Scene::with_size(300.0, 300.0);
+        scene
+            .register_shader_asset(500, "shaders/anim.wgsl", anim_rstb)
+            .expect("register anim");
+
+        // Box 1 at x=40, y=60, opacity=0.5 containing a ShaderDrawable (id 3),
+        // a Model3d (id 4), a valid ShaderInputFloat (id 5), a ShaderInputVideo (id 6),
+        // and an invalid ShaderInputFloat (id 7) + ShaderPass (id 8) parented to Box 1.
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_text(ObjectRef::Id(1), PROP_COMPONENT_NAME, "card")
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 40.0)
+            .set_number(ObjectRef::Id(1), PROP_NODE_Y, 60.0)
+            .set_number(ObjectRef::Id(1), PROP_OPACITY, 0.5)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 80.0)
+            .create(3, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_SHADER_DRAWABLE_ASSET_ID, 500)
+            .create(4, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None)
+            .create(5, TYPE_SHADER_INPUT_FLOAT, Some(ObjectRef::Id(3)), None)
+            .set_text(ObjectRef::Id(5), PROP_COMPONENT_NAME, "speed")
+            .set_number(ObjectRef::Id(5), PROP_SHADER_INPUT_FLOAT_VALUE, 1.5)
+            .create(6, TYPE_SHADER_INPUT_VIDEO, Some(ObjectRef::Id(3)), None)
+            .set_text(ObjectRef::Id(6), PROP_COMPONENT_NAME, "clip")
+            .set_asset(ObjectRef::Id(6), PROP_SHADER_INPUT_VIDEO_ASSET_ID, "bg.mp4")
+            // Invalid parents inside a separate box 10: must get sentinel u32::MAX
+            // and NOT clobber slot 0 on creation, property write, or retirement!
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, TYPE_SHADER_INPUT_FLOAT, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(11), PROP_SHADER_INPUT_FLOAT_VALUE, 99.0)
+            .create(12, TYPE_SHADER_PASS, Some(ObjectRef::Id(10)), None);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        let adv_awake = scene.advance(0.016);
+        assert!(adv_awake.owes_time);
+
+        let shader_node = scene.resolve_ref(ObjectRef::Id(3)).expect("shader");
+        let model_node = scene.resolve_ref(ObjectRef::Id(4)).expect("model3d");
+        let shader_world = scene.transforms.world(shader_node);
+        let model_world = scene.transforms.world(model_node);
+        assert!((shader_world.values()[4] - 40.0).abs() < 1e-3);
+        assert!((shader_world.values()[5] - 60.0).abs() < 1e-3);
+        assert!((scene.transforms.render_opacity(shader_node) - 0.5).abs() < 1e-3);
+        assert!((model_world.values()[4] - 40.0).abs() < 1e-3);
+        assert!((model_world.values()[5] - 60.0).abs() < 1e-3);
+        assert!((scene.transforms.render_opacity(model_node) - 0.5).abs() < 1e-3);
+
+        // Slot 0 of shader 3 must still be 1.5 (not overwritten by invalid input 7).
+        let sid = crate::id::ShaderId(scene.tree.payload(shader_node));
+        let inputs = scene.shaders.collect_uniform_inputs(sid);
+        assert_eq!(
+            inputs.get("speed"),
+            Some(&nuxie_render_api::ShaderUniformValue::Float(1.5))
+        );
+
+        // ShaderInputVideo allocated a dedicated live VideoTable playback entry.
+        assert_eq!(scene.videos.live_videos().count(), 1);
+
+        // Dropping box 10 retires invalid nodes 7 & 8 without touching shader 3's slot 0.
+        let mut b2 = NxcbBuilder::new();
+        b2.drop_element(ObjectRef::Id(10));
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("drop box 10");
+        assert_eq!(scene.videos.live_videos().count(), 1);
+        assert_eq!(
+            scene.shaders.collect_uniform_inputs(sid).get("speed"),
+            Some(&nuxie_render_api::ShaderUniformValue::Float(1.5))
+        );
+
+        // Putting ancestor Box 1 to sleep stops animated shader ticks and hides it from bounds report.
+        assert!(scene.shaders.has_active_time_shaders(&scene.tree));
+        assert!(
+            scene
+                .element_bounds_report()
+                .iter()
+                .any(|e| e.name == "card")
+        );
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+        scene.tree.set_sleep(box_idx, true);
+        let adv_asleep = scene.advance(0.1);
+        assert_eq!(adv_asleep.shader.ticked, 0);
+        assert!(!adv_asleep.owes_time);
+        assert!(!scene.shaders.has_active_time_shaders(&scene.tree));
+        assert!(
+            !scene
+                .element_bounds_report()
+                .iter()
+                .any(|e| e.name == "card")
+        );
+
+        // Dropping Box 1 retires its ShaderInputVideo playback entry cleanly.
+        let mut b3 = NxcbBuilder::new();
+        b3.drop_element(ObjectRef::Id(1));
+        scene
+            .apply_command_buffer(&b3.finish())
+            .expect("drop box 1");
+        assert_eq!(scene.videos.live_videos().count(), 0);
+    }
+
+    #[test]
+    fn pointer_dispatch_drives_model3d_orbit_drag_and_shader_pointer_uniforms() {
+        use crate::model3d::{PROP_MODEL3D_ASSET_ID, PROP_MODEL3D_ORBIT_ENABLED, TYPE_MODEL3D};
+        use crate::shader::{PROP_SHADER_DRAWABLE_ASSET_ID, TYPE_SHADER_DRAWABLE};
+
+        // Build a minimal valid GLB triangle.
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        // Pointer-reading Surface shader (uses_pointer = true).
+        let pointer_shader = build_minimal_rstb_with_nxif(0, false, true, false);
+
+        let mut scene = Scene::with_size(400.0, 200.0);
+        scene
+            .register_shader_asset(500, "shaders/ripple.wgsl", pointer_shader)
+            .expect("register pointer shader");
+        scene
+            .register_model3d_asset(501, "models/tri.glb", &glb)
+            .expect("register glb");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 0) // row
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            // Left 200x200 box: pointer-reactive shader
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(12, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_SHADER_DRAWABLE_ASSET_ID, 500)
+            // Right 200x200 box: orbitable Model3d
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(22, TYPE_MODEL3D, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(22), PROP_MODEL3D_ASSET_ID, 501)
+            .set_bool(ObjectRef::Id(22), PROP_MODEL3D_ORBIT_ENABLED, true);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        // 1. Pointer down + move inside the left shader box updates normalized UV & down state.
+        let shader_id = crate::id::ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(12)).unwrap()),
+        );
+        scene.pointer_down(100.0, 50.0);
+        let (frame_down, _) = scene
+            .shaders
+            .pack_frame_and_inputs(shader_id, 200.0, 200.0)
+            .unwrap();
+        assert!(
+            (frame_down.pointer[0] - 0.5).abs() < 1e-3,
+            "expected pointer[0]=0.5, got {:?} (down={})",
+            frame_down.pointer,
+            frame_down.pointer_down
+        );
+        assert!((frame_down.pointer[1] - 0.25).abs() < 1e-3);
+        assert_eq!(frame_down.pointer_down, 1.0);
+        scene.pointer_up(100.0, 50.0);
+        let (frame_up, _) = scene
+            .shaders
+            .pack_frame_and_inputs(shader_id, 200.0, 200.0)
+            .unwrap();
+        assert_eq!(frame_up.pointer_down, 0.0);
+
+        // 2. Pointer drag inside the right Model3d box engages orbit, rotates yaw, and coasts on release!
+        let model_id = crate::id::Model3dId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(22)).unwrap()),
+        );
+        let down = scene.pointer_down(300.0, 100.0);
+        assert!(down.orbit_active.is_some());
+        assert!(down.is_interactive_hit());
+        let mv = scene.pointer_move(350.0, 100.0, 0.05);
+        assert!(mv.orbit_active.is_some());
+        let yaw_after_drag = scene.models.model(model_id).unwrap().yaw;
+        assert!(
+            yaw_after_drag > 50.0,
+            "expected yaw rotation from drag, got {yaw_after_drag}"
+        );
+        scene.pointer_up(350.0, 100.0);
+        let adv = scene.advance(0.05);
+        assert!(
+            adv.model3d.needs_redraw,
+            "expected post-release orbit inertia redraw"
+        );
+        let yaw_after_coast = scene.models.model(model_id).unwrap().yaw;
+        assert!(
+            yaw_after_coast > yaw_after_drag,
+            "expected inertia coasting"
+        );
+    }
+
+    #[test]
+    fn element_bounds_report_measures_inside_clipped_and_offscreen_boxes() {
+        use crate::shader::PROP_COMPONENT_NAME;
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 0) // row
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 450.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            // Fully inside: x=0..150
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .set_text(ObjectRef::Id(10), PROP_COMPONENT_NAME, "cta")
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 150.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            // Half clipped: x=150..250 (50% inside 0..200)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .set_text(ObjectRef::Id(20), PROP_COMPONENT_NAME, "edge")
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 100.0)
+            // Fully off-screen: x=250..350 (0% inside 0..200)
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(20)),
+            )
+            .set_text(ObjectRef::Id(30), PROP_COMPONENT_NAME, "offscreen")
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 100.0);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let report = scene.element_bounds_report();
+        let find = |name: &str| report.iter().find(|e| e.name == name).expect("entry");
+        assert!((find("cta").viewport_inside - 1.0).abs() < 1e-3);
+        assert!((find("edge").viewport_inside - 0.5).abs() < 1e-3);
+        assert!((find("offscreen").viewport_inside - 0.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bypassed_shader_effect_preserves_positive_z_index_paint_order() {
+        use crate::draw_order::InterleavedDrawOp;
+        use crate::shader::{PROP_SHADER_EFFECT_ENABLED, TYPE_SHADER_EFFECT};
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            // First child box (no stacking context) with a positive-z child AND a disabled effect.
+            .create(2, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(2)), None)
+            .set_bool(ObjectRef::Id(3), PROP_SHADER_EFFECT_ENABLED, false)
+            .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(2)), None)
+            .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(5), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(5), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::Z_INDEX, 10.0)
+            // Later sibling box (in-flow).
+            .create(
+                6,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(2)),
+            );
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let z_child = scene.resolve_ref(ObjectRef::Id(4)).unwrap();
+        let sibling = scene.resolve_ref(ObjectRef::Id(6)).unwrap();
+        let ops = scene.draw_order.collect_interleaved_ops(
+            &scene.tree,
+            &scene.layout,
+            &scene.flights,
+            &scene.shaders,
+            &[],
+        );
+        let pos_z = ops
+            .iter()
+            .position(|op| matches!(op, InterleavedDrawOp::EnterContainer(n) if *n == z_child))
+            .expect("z-index child entered");
+        let pos_sib = ops
+            .iter()
+            .position(|op| matches!(op, InterleavedDrawOp::EnterContainer(n) if *n == sibling))
+            .expect("later sibling entered");
+        assert!(
+            pos_z > pos_sib,
+            "disabled ShaderEffect must not trap z-index child below later sibling ({pos_z} vs {pos_sib})"
+        );
+    }
+
+    #[test]
+    fn occluded_model3d_does_not_steal_orbit_and_zero_dt_reports_active_motion() {
+        use crate::model3d::{
+            PROP_MODEL3D_AUTO_ROTATE_SPEED, PROP_MODEL3D_ORBIT_ENABLED, PROP_MODEL3D_YAW,
+            TYPE_MODEL3D,
+        };
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(3, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None)
+            .set_bool(ObjectRef::Id(3), PROP_MODEL3D_ORBIT_ENABLED, true)
+            .set_number(ObjectRef::Id(3), PROP_MODEL3D_AUTO_ROTATE_SPEED, 30.0)
+            .set_number(ObjectRef::Id(3), PROP_MODEL3D_YAW, 42.0)
+            // Covering overlay box painted after the model.
+            .create(
+                4,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(3)),
+            )
+            .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(5), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, 200.0);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+
+        let zero_step = scene.advance(0.0);
+        assert!(
+            zero_step.owes_time,
+            "zero-dt settle must report owes_time for active auto-rotating model"
+        );
+        // Pointer down on the covering overlay must NOT start orbit on the occluded model.
+        let down = scene.pointer_down(100.0, 100.0);
+        assert!(
+            down.orbit_active.is_none(),
+            "occluded model3d must not steal pointer from covering box"
+        );
+        // read_property must return live model yaw.
+        let model_idx = scene.resolve_ref(ObjectRef::Id(3)).unwrap();
+        assert_eq!(
+            scene.read_property(model_idx.0, PROP_MODEL3D_YAW, DriverPropertyKind::Number),
+            Some(OwnedPropertyValue::Number(42.0))
         );
     }
 }

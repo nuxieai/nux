@@ -68,6 +68,12 @@ pub enum NodeKind {
     TextCssText = 55,
     TextModifierGroup = 56,
     TextModifierRange = 57,
+    ShaderDrawable = 58,
+    ShaderEffect = 59,
+    ShaderPaint = 60,
+    ShaderInput = 61,
+    ShaderPass = 62,
+    Model3d = 63,
 }
 
 impl NodeKind {
@@ -131,6 +137,12 @@ impl NodeKind {
             62001 => return Some(Self::LiveStep),
             62002 => return Some(Self::LiveStepUnit),
             62003 => return Some(Self::LiveFlight),
+            63000 => return Some(Self::ShaderDrawable),
+            63001 => return Some(Self::ShaderEffect),
+            63002 => return Some(Self::ShaderPaint),
+            63003..=63011 => return Some(Self::ShaderInput),
+            63012 => return Some(Self::ShaderPass),
+            63014 => return Some(Self::Model3d),
             _ => {}
         }
         let def = nuxie_schema::definition_by_type_key(type_key)?;
@@ -259,6 +271,8 @@ impl NodeKind {
                 | Self::ScriptedPathEffect
                 | Self::ScriptedTransition
                 | Self::ScriptedInterpolator
+                | Self::ShaderDrawable
+                | Self::Model3d
                 | Self::Other
         )
     }
@@ -653,6 +667,24 @@ impl TreeTable {
             }
             if flags.contains(NodeFlags::VISIBILITY_EXPLICIT_VISIBLE) {
                 return true;
+            }
+            cursor = self.parent(cursor);
+        }
+        true
+    }
+
+    /// Returns true if `idx` and every ancestor up to root is live and neither
+    /// `ASLEEP` nor `COLLAPSED`.
+    #[inline]
+    pub fn node_is_awake_in_tree(&self, idx: NodeIdx) -> bool {
+        let mut cursor = idx;
+        while cursor.is_some() {
+            if !self.is_idx_alive(cursor) {
+                return false;
+            }
+            let flags = self.flags(cursor);
+            if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+                return false;
             }
             cursor = self.parent(cursor);
         }
