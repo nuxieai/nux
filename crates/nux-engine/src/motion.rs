@@ -816,6 +816,8 @@ pub struct MotionTable {
     layer_accum: Vec<PropertyWrite>,
     /// Reusable scratch buffer for a single StateMachine layer's writes.
     layer_writes: Vec<PropertyWrite>,
+    /// Reusable scratch buffer for blend-state child evaluation.
+    eval_scratch: Vec<PropertyWrite>,
     /// State transitions observed since the last `drain_state_changes()` call.
     state_changes: Vec<StateChangeReport>,
     /// Motion events (`Event` / `animationcue` / `animationend` / state `entered`) reported since last drain.
@@ -856,6 +858,7 @@ impl MotionTable {
             blend_scratch: Vec::new(),
             layer_accum: Vec::new(),
             layer_writes: Vec::new(),
+            eval_scratch: Vec::new(),
             state_changes: Vec::new(),
             reported_events: Vec::new(),
             last_animation: None,
@@ -946,7 +949,9 @@ impl MotionTable {
                                             return false;
                                         }
                                         match anim.loop_mode {
-                                            LoopMode::Loop | LoopMode::PingPong => true,
+                                            LoopMode::Loop | LoopMode::PingPong => {
+                                                anim.duration_seconds() > 0.0
+                                            }
                                             LoopMode::OneShot => {
                                                 let start = anim.start_seconds();
                                                 let end = anim.end_seconds();
@@ -970,7 +975,9 @@ impl MotionTable {
                                                 return false;
                                             }
                                             match anim.loop_mode {
-                                                LoopMode::Loop | LoopMode::PingPong => true,
+                                                LoopMode::Loop | LoopMode::PingPong => {
+                                                    anim.duration_seconds() > 0.0
+                                                }
                                                 LoopMode::OneShot => {
                                                     let t = layer
                                                         .blend_times
@@ -1002,7 +1009,9 @@ impl MotionTable {
                                                 return false;
                                             }
                                             match anim.loop_mode {
-                                                LoopMode::Loop | LoopMode::PingPong => true,
+                                                LoopMode::Loop | LoopMode::PingPong => {
+                                                    anim.duration_seconds() > 0.0
+                                                }
                                                 LoopMode::OneShot => {
                                                     let t = layer
                                                         .blend_times
@@ -3469,6 +3478,7 @@ impl MotionTable {
                 layer.current_state,
                 layer.state_time,
                 is_held,
+                false,
                 &self.sm_states,
                 &self.sm_transitions,
                 &self.sm_conditions,
@@ -3764,6 +3774,7 @@ impl MotionTable {
                     &self.animations,
                     &self.interpolators,
                     targets,
+                    &mut self.eval_scratch,
                     &mut tmp_from,
                 );
                 eval_sm_state(
@@ -3774,6 +3785,7 @@ impl MotionTable {
                     &self.animations,
                     &self.interpolators,
                     targets,
+                    &mut self.eval_scratch,
                     &mut tmp_to,
                 );
                 for w in &tmp_from {
@@ -3809,6 +3821,7 @@ impl MotionTable {
                     &self.animations,
                     &self.interpolators,
                     targets,
+                    &mut self.eval_scratch,
                     &mut self.layer_writes,
                 );
             }
@@ -3822,10 +3835,11 @@ impl MotionTable {
                 let mut cur_eff_speed = prev_eff_speed;
                 for _ in 0..8 {
                     let Some(tr_idx) = pick_sm_transition(
-                        any_state,
+                        None,
                         layer.current_state,
                         cur_raw,
                         is_held,
+                        true,
                         &self.sm_states,
                         &self.sm_transitions,
                         &self.sm_conditions,
@@ -3838,29 +3852,14 @@ impl MotionTable {
                     let Some(tr) = self.sm_transitions.get(tr_idx) else {
                         break;
                     };
-                    if (tr.flags & TRANSITION_FLAG_ENABLE_EXIT_TIME) == 0 {
-                        break;
-                    }
                     let Some(dest) = tr.state_to_idx else {
                         break;
                     };
                     let prev = layer.current_state;
                     let exit_sec = prev
                         .and_then(|p| self.sm_states.get(p))
-                        .and_then(|st| match st.kind {
-                            SmStateKind::Animation(aidx) => {
-                                let anim = self.animations.get(aidx as usize)?;
-                                let dur = anim.duration_seconds();
-                                Some(
-                                    if (tr.flags & TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE) != 0 {
-                                        anim.start_seconds() + dur * (tr.exit_time as f32 / 100.0)
-                                    } else {
-                                        anim.start_seconds() + tr.exit_time as f32 / 1000.0
-                                    },
-                                )
-                            }
-                            _ => None,
-                        })
+                        .and_then(|st| state_exit_target(st, tr, &self.animations))
+                        .map(|(target, _)| target)
                         .unwrap_or(cur_raw);
                     let leftover_dt = if cur_eff_speed.abs() > 1e-6 {
                         ((cur_raw - exit_sec) / cur_eff_speed).max(0.0)
@@ -3961,6 +3960,51 @@ impl MotionTable {
                     } else if let Some(dst) = self.sm_states.get(dest)
                         && dst.kind.is_pose_state()
                     {
+                        if leftover_dt > 0.0 {
+                            match &dst.kind {
+                                SmStateKind::Blend1D { anims, .. } => {
+                                    for (i, ba) in anims.iter().enumerate() {
+                                        if let Some(anim) =
+                                            self.animations.get(ba.anim_idx as usize)
+                                            && let Some(slot) = layer.blend_times.get_mut(i)
+                                        {
+                                            let (next_t, owes) = advance_anim_time(
+                                                anim,
+                                                *slot,
+                                                anim.speed * dst.speed,
+                                                leftover_dt,
+                                            );
+                                            *slot = next_t;
+                                            if owes {
+                                                sm_owes_time = true;
+                                            }
+                                        }
+                                    }
+                                    layer.state_time += leftover_dt * dst.speed;
+                                }
+                                SmStateKind::BlendDirect { anims } => {
+                                    for (i, ba) in anims.iter().enumerate() {
+                                        if let Some(anim) =
+                                            self.animations.get(ba.anim_idx as usize)
+                                            && let Some(slot) = layer.blend_times.get_mut(i)
+                                        {
+                                            let (next_t, owes) = advance_anim_time(
+                                                anim,
+                                                *slot,
+                                                anim.speed * dst.speed,
+                                                leftover_dt,
+                                            );
+                                            *slot = next_t;
+                                            if owes {
+                                                sm_owes_time = true;
+                                            }
+                                        }
+                                    }
+                                    layer.state_time += leftover_dt * dst.speed;
+                                }
+                                _ => {}
+                            }
+                        }
                         let mut tmp_next = Vec::new();
                         eval_sm_state(
                             dst,
@@ -3970,6 +4014,7 @@ impl MotionTable {
                             &self.animations,
                             &self.interpolators,
                             targets,
+                            &mut self.eval_scratch,
                             &mut tmp_next,
                         );
                         for w in tmp_next {
@@ -4157,12 +4202,55 @@ fn eval_time_for(anim: &AnimationDef, t: f32) -> f32 {
     }
 }
 
+/// Compute `(exit_target_sec, eff_speed)` for an exit-time transition leaving `st`.
+fn state_exit_target(
+    st: &SmStateDef,
+    tr: &SmTransitionDef,
+    animations: &[AnimationDef],
+) -> Option<(f32, f32)> {
+    match &st.kind {
+        SmStateKind::Animation(aidx) => {
+            let anim = animations.get(*aidx as usize)?;
+            let dur = anim.duration_seconds();
+            let eff_speed = anim.speed * st.speed;
+            let exit_offset = if (tr.flags & TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE) != 0 {
+                dur * (tr.exit_time as f32 / 100.0)
+            } else {
+                tr.exit_time as f32 / 1000.0
+            };
+            let target = if eff_speed >= 0.0 {
+                anim.start_seconds() + exit_offset
+            } else {
+                anim.end_seconds() - exit_offset
+            };
+            Some((target, eff_speed))
+        }
+        SmStateKind::Blend1D { .. } | SmStateKind::BlendDirect { .. } => {
+            let dur = state_duration_seconds(st, animations).unwrap_or(0.0);
+            let eff_speed = st.speed;
+            let exit_offset = if (tr.flags & TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE) != 0 {
+                dur * (tr.exit_time as f32 / 100.0)
+            } else {
+                tr.exit_time as f32 / 1000.0
+            };
+            let target = if eff_speed >= 0.0 {
+                exit_offset
+            } else {
+                -exit_offset
+            };
+            Some((target, eff_speed))
+        }
+        SmStateKind::Entry | SmStateKind::Any | SmStateKind::Exit => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pick_sm_transition(
     any_state: Option<usize>,
     cur_state: Option<usize>,
     state_time: f32,
     held: bool,
+    exit_time_only: bool,
     sm_states: &[SmStateDef],
     sm_transitions: &[SmTransitionDef],
     sm_conditions: &[SmConditionDef],
@@ -4185,6 +4273,9 @@ fn pick_sm_transition(
             if tr.is_hold || (tr.flags & TRANSITION_FLAG_DISABLED) != 0 {
                 continue;
             }
+            if exit_time_only && (tr.flags & TRANSITION_FLAG_ENABLE_EXIT_TIME) == 0 {
+                continue;
+            }
             let Some(dest) = tr.state_to_idx else {
                 continue;
             };
@@ -4192,7 +4283,16 @@ fn pick_sm_transition(
                 let dst_reset = sm_states
                     .get(dest)
                     .is_some_and(|d| (d.flags & STATE_FLAG_RESET) != 0);
-                if (st.flags & STATE_FLAG_RESET) == 0 && !dst_reset {
+                // Only trigger-gated AnyState transitions may self-reset; unconditional
+                // or persistent conditions would otherwise re-enter on every step.
+                let has_trigger = tr.conditions.iter().any(|&cidx| {
+                    sm_conditions
+                        .get(cidx)
+                        .and_then(|c| c.input_idx)
+                        .and_then(|idx| inputs.get(idx))
+                        .is_some_and(|v| matches!(v, SmInputValue::Trigger(_)))
+                });
+                if ((st.flags & STATE_FLAG_RESET) == 0 && !dst_reset) || !has_trigger {
                     continue;
                 }
             }
@@ -4200,16 +4300,12 @@ fn pick_sm_transition(
                 if held {
                     continue;
                 }
-                if let SmStateKind::Animation(aidx) = st.kind
-                    && let Some(anim) = animations.get(aidx as usize)
-                {
-                    let dur = anim.duration_seconds();
-                    let exit_sec = if (tr.flags & TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE) != 0 {
-                        anim.start_seconds() + dur * (tr.exit_time as f32 / 100.0)
-                    } else {
-                        anim.start_seconds() + tr.exit_time as f32 / 1000.0
-                    };
-                    if state_time + 1e-5 < exit_sec {
+                if let Some((exit_target, eff_speed)) = state_exit_target(st, tr, animations) {
+                    if eff_speed >= 0.0 {
+                        if state_time + 1e-5 < exit_target {
+                            continue;
+                        }
+                    } else if state_time - 1e-5 > exit_target {
                         continue;
                     }
                 }
@@ -4221,9 +4317,11 @@ fn pick_sm_transition(
             });
             if all_met {
                 if is_random {
-                    let w = u64::from(tr.random_weight.max(1));
+                    let w = u64::from(tr.random_weight);
                     total_weight = total_weight.saturating_add(w);
-                    random_candidates.push((tr_idx, w));
+                    if w > 0 {
+                        random_candidates.push((tr_idx, w));
+                    }
                 } else {
                     return Some(tr_idx);
                 }
@@ -4252,6 +4350,7 @@ fn eval_sm_state(
     animations: &[AnimationDef],
     interpolators: &[InterpolatorDef],
     targets: &[Option<NodeIdx>],
+    scratch: &mut Vec<PropertyWrite>,
     out: &mut Vec<PropertyWrite>,
 ) {
     match &state.kind {
@@ -4350,15 +4449,15 @@ fn eval_sm_state(
                     .get(hi)
                     .copied()
                     .unwrap_or_else(|| state_start_time(hi_anim, state.speed));
-                let mut tmp_hi = Vec::new();
+                scratch.clear();
                 eval_animation_tracks(
                     hi_anim,
                     interpolators,
                     targets,
                     eval_time_for(hi_anim, t),
-                    &mut tmp_hi,
+                    scratch,
                 );
-                for w in tmp_hi {
+                for &w in scratch.iter() {
                     if let Some(existing) = out[base..]
                         .iter_mut()
                         .find(|e| e.target == w.target && e.property == w.property)
@@ -4374,8 +4473,10 @@ fn eval_sm_state(
             if anims.is_empty() {
                 return;
             }
+            // The first active child (weight > 0) touching `(target, property)` seeds the
+            // state buffer directly because `MotionTable` emits writes without reading
+            // resting scene property values; subsequent active children lerp over it by weight.
             let base = out.len();
-            let mut tmp = Vec::new();
             for (i, ba) in anims.iter().enumerate() {
                 let raw_weight = if ba.source == 1 {
                     ba.mix_value / 100.0
@@ -4398,15 +4499,15 @@ fn eval_sm_state(
                     .get(i)
                     .copied()
                     .unwrap_or_else(|| state_start_time(anim, state.speed));
-                tmp.clear();
+                scratch.clear();
                 eval_animation_tracks(
                     anim,
                     interpolators,
                     targets,
                     eval_time_for(anim, t),
-                    &mut tmp,
+                    scratch,
                 );
-                for &w in &tmp {
+                for &w in scratch.iter() {
                     if let Some(existing) = out[base..]
                         .iter_mut()
                         .find(|e| e.target == w.target && e.property == w.property)
@@ -4422,6 +4523,15 @@ fn eval_sm_state(
     }
 }
 
+/// Combine one layer's evaluated writes into the state machine accumulator.
+///
+/// For the first layer touching `(target, property)`:
+/// - `Override` (`blend_mode == 0`) seeds the accumulator directly (matching
+///   `BlendDirect`'s first-active-child behavior) because `MotionTable` emits
+///   writes without reading resting scene property values.
+/// - `Additive` (`blend_mode == 1`) scales numeric values by `weight` (from an
+///   implicit `0.0` baseline) and gates non-numeric values on `weight >= 0.5`,
+///   matching layered `Additive` semantics.
 fn merge_layer_writes(
     accum: &mut Vec<PropertyWrite>,
     layer_writes: &[PropertyWrite],
@@ -4453,15 +4563,24 @@ fn merge_layer_writes(
                 existing.value = lerp_motion_value(existing.value, w.value, weight);
             }
         } else if blend_mode == 1 {
-            let value = match w.value {
-                MotionValue::Number(next) => MotionValue::Number(next * weight),
-                other => other,
-            };
-            accum.push(PropertyWrite {
-                target: w.target,
-                property: w.property,
-                value,
-            });
+            match w.value {
+                MotionValue::Number(next) => {
+                    accum.push(PropertyWrite {
+                        target: w.target,
+                        property: w.property,
+                        value: MotionValue::Number(next * weight),
+                    });
+                }
+                other => {
+                    if weight >= 0.5 {
+                        accum.push(PropertyWrite {
+                            target: w.target,
+                            property: w.property,
+                            value: other,
+                        });
+                    }
+                }
+            }
         } else {
             accum.push(w);
         }
@@ -4507,9 +4626,8 @@ fn collect_animation_callbacks(
         return;
     }
     let fps = anim.fps.max(1) as f32;
-    let lo = prev_time.min(curr_time);
-    let hi = prev_time.max(curr_time);
-    if !include_start && (hi - lo) <= 1e-7 {
+    let reverse = curr_time < prev_time;
+    if !include_start && (curr_time - prev_time).abs() <= 1e-7 {
         return;
     }
     for track in &anim.tracks {
@@ -4530,10 +4648,12 @@ fn collect_animation_callbacks(
         const EPS: f32 = 1e-5;
         for &frame in &anim.kf_frames[start..end] {
             let kf_sec = frame as f32 / fps;
-            let hit = if include_start && (kf_sec - lo).abs() <= EPS {
+            let hit = if include_start && (kf_sec - prev_time).abs() <= EPS {
                 true
+            } else if reverse {
+                kf_sec >= curr_time - EPS && kf_sec < prev_time - EPS
             } else {
-                kf_sec > lo + EPS && kf_sec <= hi + EPS
+                kf_sec > prev_time + EPS && kf_sec <= curr_time + EPS
             };
             if hit {
                 out_reported.push(ev.name.clone());

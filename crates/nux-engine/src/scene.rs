@@ -10975,4 +10975,564 @@ mod tests {
         let after = scene.step(0.1);
         assert!(after.reported_events.is_empty());
     }
+
+    #[test]
+    fn negative_speed_exit_time_and_reverse_callbacks() {
+        use crate::motion::{
+            PROP_ADVANCEABLE_STATE_SPEED, PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP,
+            PROP_ANIM_STATE_ANIMATION_ID, PROP_EVENT_NAME, PROP_EVENT_TRIGGER, PROP_FIRE_EVENT_ID,
+            PROP_FIRE_EVENT_OCCURS, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_FRAME, PROP_TRANSITION_EXIT_TIME, PROP_TRANSITION_FLAGS,
+            PROP_TRANSITION_STATE_TO_ID, TYPE_ANIMATION_STATE, TYPE_ENTRY_STATE, TYPE_EVENT,
+            TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_CALLBACK, TYPE_LINEAR_ANIMATION,
+            TYPE_STATE_MACHINE, TYPE_STATE_MACHINE_FIRE_EVENT, TYPE_STATE_MACHINE_LAYER,
+            TYPE_STATE_TRANSITION,
+        };
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_EVENT, None, None)
+            .set_text(ObjectRef::Id(2), PROP_EVENT_NAME, "cue_start")
+            .create(3, TYPE_EVENT, None, None)
+            .set_text(ObjectRef::Id(3), PROP_EVENT_NAME, "cue_mid")
+            .create(4, TYPE_EVENT, None, None)
+            .set_text(ObjectRef::Id(4), PROP_EVENT_NAME, "cue_end")
+            .create(5, TYPE_EVENT, None, None)
+            .set_text(ObjectRef::Id(5), PROP_EVENT_NAME, "done")
+            // 1.0s OneShot (60 frames @ 60fps) with callbacks at frames 0, 30, 60
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 1)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(
+                ObjectRef::Id(12),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_EVENT_TRIGGER),
+            )
+            .create(13, TYPE_KEYFRAME_CALLBACK, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+            .create(14, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYED_OBJECT_ID, 2)
+            .create(15, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(14)), None)
+            .set_unsigned(
+                ObjectRef::Id(15),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_EVENT_TRIGGER),
+            )
+            .create(16, TYPE_KEYFRAME_CALLBACK, Some(ObjectRef::Id(15)), None)
+            .set_unsigned(ObjectRef::Id(16), PROP_KEYFRAME_FRAME, 30)
+            .create(17, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(17), PROP_KEYED_OBJECT_ID, 3)
+            .create(18, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(17)), None)
+            .set_unsigned(
+                ObjectRef::Id(18),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_EVENT_TRIGGER),
+            )
+            .create(19, TYPE_KEYFRAME_CALLBACK, Some(ObjectRef::Id(18)), None)
+            .set_unsigned(ObjectRef::Id(19), PROP_KEYFRAME_FRAME, 60)
+            // SM: Entry -> RevState (speed = -1.0) -> exit_time 100% -> DoneState (fires "done")
+            .create(20, TYPE_STATE_MACHINE, None, None)
+            .create(21, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(20)), None)
+            .create(22, TYPE_ENTRY_STATE, Some(ObjectRef::Id(21)), None)
+            .create(23, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(21)), None)
+            .set_id(
+                ObjectRef::Id(23),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(10),
+            )
+            .set_number(ObjectRef::Id(23), PROP_ADVANCEABLE_STATE_SPEED, -1.0)
+            .create(24, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(21)), None)
+            .create(
+                25,
+                TYPE_STATE_MACHINE_FIRE_EVENT,
+                Some(ObjectRef::Id(24)),
+                None,
+            )
+            .set_id(ObjectRef::Id(25), PROP_FIRE_EVENT_ID, ObjectRef::Id(5))
+            .set_unsigned(ObjectRef::Id(25), PROP_FIRE_EVENT_OCCURS, 0)
+            .create(26, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(22)), None)
+            .set_id(
+                ObjectRef::Id(26),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(23),
+            )
+            .create(27, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(23)), None)
+            .set_id(
+                ObjectRef::Id(27),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(24),
+            )
+            // ENABLE_EXIT_TIME (1<<2) | EXIT_TIME_IS_PERCENTAGE (1<<3)
+            .set_unsigned(
+                ObjectRef::Id(27),
+                PROP_TRANSITION_FLAGS,
+                (1 << 2) | (1 << 3),
+            )
+            .set_unsigned(ObjectRef::Id(27), PROP_TRANSITION_EXIT_TIME, 100)
+            .play(
+                100,
+                ObjectRef::Id(20),
+                &[
+                    Some(ObjectRef::Id(1)),
+                    Some(ObjectRef::Id(2)),
+                    Some(ObjectRef::Id(3)),
+                    Some(ObjectRef::Id(4)),
+                ],
+            );
+        scene.apply_command_buffer(&b.finish()).expect("rev setup");
+
+        // Enter RevState at t = 1.0: fires cue_end once, does NOT exit early!
+        let r0 = scene.step(0.0);
+        assert_eq!(r0.reported_events, vec!["cue_end".to_string()]);
+        assert!(r0.owes_time);
+
+        // Advance 0.6s (1.0 -> 0.4): fires cue_mid once, does NOT duplicate cue_end, does NOT exit!
+        let r1 = scene.step(0.6);
+        assert_eq!(r1.reported_events, vec!["cue_mid".to_string()]);
+        assert!(r1.owes_time);
+
+        // Advance 0.5s (0.4 -> 0.0): fires cue_start once AND exits to DoneState firing "done"!
+        let r2 = scene.step(0.5);
+        assert_eq!(
+            r2.reported_events,
+            vec!["cue_start".to_string(), "done".to_string()]
+        );
+    }
+
+    #[test]
+    fn any_state_reset_requires_trigger_and_step4_does_not_burn_rng() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_ANIM_STATE_ANIMATION_ID,
+            PROP_CONDITION_INPUT_ID, PROP_EVENT_NAME, PROP_FIRE_EVENT_ID, PROP_FIRE_EVENT_OCCURS,
+            PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE,
+            PROP_KEYFRAME_FRAME, PROP_LAYER_STATE_FLAGS, PROP_SM_BOOL_VALUE,
+            PROP_SM_COMPONENT_NAME, PROP_STATE_TRANSITION_RANDOM_WEIGHT,
+            PROP_TRANSITION_STATE_TO_ID, STATE_FLAG_RANDOM, STATE_FLAG_RESET, TYPE_ANIMATION_STATE,
+            TYPE_ANY_STATE, TYPE_ENTRY_STATE, TYPE_EVENT, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION, TYPE_STATE_MACHINE,
+            TYPE_STATE_MACHINE_BOOL, TYPE_STATE_MACHINE_FIRE_EVENT, TYPE_STATE_MACHINE_LAYER,
+            TYPE_STATE_MACHINE_TRIGGER, TYPE_STATE_TRANSITION, TYPE_TRANSITION_BOOL_CONDITION,
+            TYPE_TRANSITION_TRIGGER_CONDITION,
+        };
+
+        // Part A: Unconditional and persistent-bool AnyState transitions with STATE_FLAG_RESET
+        // must NOT self-reset in an infinite loop on subsequent steps.
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(5, TYPE_EVENT, None, None)
+            .set_text(ObjectRef::Id(5), PROP_EVENT_NAME, "entered_a")
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(
+                ObjectRef::Id(12),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .create(13, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(13), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .create(14, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 60)
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_DOUBLE_VALUE, 100.0)
+            .create(20, TYPE_STATE_MACHINE, None, None)
+            .create(21, TYPE_STATE_MACHINE_BOOL, Some(ObjectRef::Id(20)), None)
+            .set_text(ObjectRef::Id(21), PROP_SM_COMPONENT_NAME, "always_on")
+            .set_bool(ObjectRef::Id(21), PROP_SM_BOOL_VALUE, true)
+            .create(22, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_ENTRY_STATE, Some(ObjectRef::Id(22)), None)
+            .create(24, TYPE_ANY_STATE, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(24), PROP_LAYER_STATE_FLAGS, STATE_FLAG_RESET)
+            .create(25, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(22)), None)
+            .set_id(
+                ObjectRef::Id(25),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(10),
+            )
+            .set_unsigned(ObjectRef::Id(25), PROP_LAYER_STATE_FLAGS, STATE_FLAG_RESET)
+            .create(
+                26,
+                TYPE_STATE_MACHINE_FIRE_EVENT,
+                Some(ObjectRef::Id(25)),
+                None,
+            )
+            .set_id(ObjectRef::Id(26), PROP_FIRE_EVENT_ID, ObjectRef::Id(5))
+            .set_unsigned(ObjectRef::Id(26), PROP_FIRE_EVENT_OCCURS, 0)
+            .create(27, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(23)), None)
+            .set_id(
+                ObjectRef::Id(27),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(25),
+            )
+            // Unconditional Any -> StateA
+            .create(28, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(24)), None)
+            .set_id(
+                ObjectRef::Id(28),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(25),
+            )
+            // Persistent-bool Any -> StateA
+            .create(29, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(24)), None)
+            .set_id(
+                ObjectRef::Id(29),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(25),
+            )
+            .create(
+                30,
+                TYPE_TRANSITION_BOOL_CONDITION,
+                Some(ObjectRef::Id(29)),
+                None,
+            )
+            .set_id(
+                ObjectRef::Id(30),
+                PROP_CONDITION_INPUT_ID,
+                ObjectRef::Id(21),
+            )
+            .play(700, ObjectRef::Id(20), &[Some(ObjectRef::Id(1))]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+
+        let r0 = scene.step(0.0);
+        assert_eq!(r0.reported_events, vec!["entered_a".to_string()]);
+        let r1 = scene.step(0.5);
+        assert!(
+            r1.reported_events.is_empty(),
+            "non-trigger AnyState must not self-reset, got {:?}",
+            r1.reported_events
+        );
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+        assert!((scene.transforms.x[box_idx.as_usize()] - 50.0).abs() < 0.5);
+
+        // Part B: Triggered AnyState RANDOM sequence must be identical for dt=0.0 vs dt=0.016
+        // (proving Step 4 does not re-poll any_state or burn an extra RNG draw when dt > 0).
+        let run_seq = |step_dt: f32, weight_a: u32, weight_b: u32| -> Vec<f32> {
+            let mut s = Scene::with_size(200.0, 200.0);
+            let mut nb = NxcbBuilder::new();
+            nb.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(10, TYPE_LINEAR_ANIMATION, None, None)
+                .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+                .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 60)
+                .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+                .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+                .set_unsigned(
+                    ObjectRef::Id(12),
+                    PROP_KEYED_PROPERTY_KEY,
+                    u32::from(PROP_NODE_X),
+                )
+                .create(13, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(12)), None)
+                .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+                .set_number(ObjectRef::Id(13), PROP_KEYFRAME_DOUBLE_VALUE, 10.0)
+                .create(15, TYPE_LINEAR_ANIMATION, None, None)
+                .set_unsigned(ObjectRef::Id(15), PROP_ANIM_FPS, 60)
+                .set_unsigned(ObjectRef::Id(15), PROP_ANIM_DURATION, 60)
+                .create(16, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(15)), None)
+                .set_unsigned(ObjectRef::Id(16), PROP_KEYED_OBJECT_ID, 0)
+                .create(17, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(16)), None)
+                .set_unsigned(
+                    ObjectRef::Id(17),
+                    PROP_KEYED_PROPERTY_KEY,
+                    u32::from(PROP_NODE_X),
+                )
+                .create(18, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(17)), None)
+                .set_unsigned(ObjectRef::Id(18), PROP_KEYFRAME_FRAME, 0)
+                .set_number(ObjectRef::Id(18), PROP_KEYFRAME_DOUBLE_VALUE, 20.0)
+                .create(20, TYPE_STATE_MACHINE, None, None)
+                .create(
+                    21,
+                    TYPE_STATE_MACHINE_TRIGGER,
+                    Some(ObjectRef::Id(20)),
+                    None,
+                )
+                .set_text(ObjectRef::Id(21), PROP_SM_COMPONENT_NAME, "go")
+                .create(22, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(20)), None)
+                .create(23, TYPE_ENTRY_STATE, Some(ObjectRef::Id(22)), None)
+                .create(24, TYPE_ANY_STATE, Some(ObjectRef::Id(22)), None)
+                .set_unsigned(
+                    ObjectRef::Id(24),
+                    PROP_LAYER_STATE_FLAGS,
+                    STATE_FLAG_RANDOM | STATE_FLAG_RESET,
+                )
+                .create(25, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(22)), None)
+                .set_id(
+                    ObjectRef::Id(25),
+                    PROP_ANIM_STATE_ANIMATION_ID,
+                    ObjectRef::Id(10),
+                )
+                .create(26, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(22)), None)
+                .set_id(
+                    ObjectRef::Id(26),
+                    PROP_ANIM_STATE_ANIMATION_ID,
+                    ObjectRef::Id(15),
+                )
+                .create(27, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(23)), None)
+                .set_id(
+                    ObjectRef::Id(27),
+                    PROP_TRANSITION_STATE_TO_ID,
+                    ObjectRef::Id(25),
+                )
+                .create(28, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(24)), None)
+                .set_id(
+                    ObjectRef::Id(28),
+                    PROP_TRANSITION_STATE_TO_ID,
+                    ObjectRef::Id(25),
+                )
+                .set_unsigned(
+                    ObjectRef::Id(28),
+                    PROP_STATE_TRANSITION_RANDOM_WEIGHT,
+                    weight_a,
+                )
+                .create(
+                    29,
+                    TYPE_TRANSITION_TRIGGER_CONDITION,
+                    Some(ObjectRef::Id(28)),
+                    None,
+                )
+                .set_id(
+                    ObjectRef::Id(29),
+                    PROP_CONDITION_INPUT_ID,
+                    ObjectRef::Id(21),
+                )
+                .create(30, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(24)), None)
+                .set_id(
+                    ObjectRef::Id(30),
+                    PROP_TRANSITION_STATE_TO_ID,
+                    ObjectRef::Id(26),
+                )
+                .set_unsigned(
+                    ObjectRef::Id(30),
+                    PROP_STATE_TRANSITION_RANDOM_WEIGHT,
+                    weight_b,
+                )
+                .create(
+                    31,
+                    TYPE_TRANSITION_TRIGGER_CONDITION,
+                    Some(ObjectRef::Id(30)),
+                    None,
+                )
+                .set_id(
+                    ObjectRef::Id(31),
+                    PROP_CONDITION_INPUT_ID,
+                    ObjectRef::Id(21),
+                )
+                .play(777, ObjectRef::Id(20), &[Some(ObjectRef::Id(1))]);
+            s.apply_command_buffer(&nb.finish()).expect("rng setup");
+            s.step(0.0);
+            let bi = s.resolve_ref(ObjectRef::Id(1)).expect("b");
+            let mut out = Vec::new();
+            for _ in 0..16 {
+                let mut f = NxcbBuilder::new();
+                f.fire_trigger(777, 21);
+                s.apply_command_buffer(&f.finish()).expect("fire");
+                s.step(step_dt);
+                out.push(s.transforms.x[bi.as_usize()]);
+            }
+            out
+        };
+
+        let seq_zero_dt = run_seq(0.0, 1, 1);
+        let seq_pos_dt = run_seq(0.016, 1, 1);
+        assert_eq!(
+            seq_zero_dt, seq_pos_dt,
+            "Step 4 must not burn an extra RNG draw when dt > 0"
+        );
+
+        // Zero-weight transitions must be skipped (never selected, no panic).
+        let seq_zero_w = run_seq(0.016, 0, 0);
+        assert!(
+            seq_zero_w.iter().all(|&v| (v - 10.0).abs() < 1e-3),
+            "all-zero random weights must skip selection and stay on initial state A"
+        );
+    }
+
+    #[test]
+    fn blend_state_exit_time_standalone_additive_gate_and_zero_duration_loop() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_ANIM_STATE_ANIMATION_ID,
+            PROP_BLEND_ANIM_1D_VALUE, PROP_BLEND_ANIM_ANIMATION_ID, PROP_BLEND_STATE_1D_INPUT_ID,
+            PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_BOOL_VALUE,
+            PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME, PROP_SM_COMPONENT_NAME,
+            PROP_SM_LAYER_BLEND_MODE, PROP_SM_LAYER_MIX_VALUE, PROP_SM_NUMBER_VALUE,
+            PROP_TRANSITION_EXIT_TIME, PROP_TRANSITION_FLAGS, PROP_TRANSITION_STATE_TO_ID,
+            TYPE_ANIMATION_STATE, TYPE_BLEND_ANIMATION_1D, TYPE_BLEND_STATE_1D_INPUT,
+            TYPE_BLEND_STATE_TRANSITION, TYPE_ENTRY_STATE, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_BOOL, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION, TYPE_STATE_MACHINE,
+            TYPE_STATE_MACHINE_LAYER, TYPE_STATE_MACHINE_NUMBER, TYPE_STATE_TRANSITION,
+        };
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_bool(ObjectRef::Id(2), PROP_LAYOUT_CLIP, false)
+            .set_bool(ObjectRef::Id(3), PROP_LAYOUT_CLIP, false)
+            // Anim 10: 1.0s OneShot x=10
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 60)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(
+                ObjectRef::Id(12),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .create(13, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(13), PROP_KEYFRAME_DOUBLE_VALUE, 10.0)
+            // Anim 15: 1.0s OneShot x=999 (exit target state)
+            .create(15, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(15), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(15), PROP_ANIM_DURATION, 60)
+            .create(16, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(15)), None)
+            .set_unsigned(ObjectRef::Id(16), PROP_KEYED_OBJECT_ID, 0)
+            .create(17, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(16)), None)
+            .set_unsigned(
+                ObjectRef::Id(17),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .create(18, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(17)), None)
+            .set_unsigned(ObjectRef::Id(18), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(18), PROP_KEYFRAME_DOUBLE_VALUE, 999.0)
+            // Anim 20: zero-duration Loop setting clip=true
+            .create(20, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_DURATION, 0)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_LOOP, 1)
+            .create(21, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_KEYED_OBJECT_ID, 0)
+            .create(22, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(21)), None)
+            .set_unsigned(
+                ObjectRef::Id(22),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_LAYOUT_CLIP),
+            )
+            .create(23, TYPE_KEYFRAME_BOOL, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(23), PROP_KEYFRAME_FRAME, 0)
+            .set_bool(ObjectRef::Id(23), PROP_KEYFRAME_BOOL_VALUE, true)
+            // SM 1 (box 1): BlendState1DInput -> BlendStateTransition(exit_time=500ms) -> AnimState(999)
+            .create(30, TYPE_STATE_MACHINE, None, None)
+            .create(31, TYPE_STATE_MACHINE_NUMBER, Some(ObjectRef::Id(30)), None)
+            .set_text(ObjectRef::Id(31), PROP_SM_COMPONENT_NAME, "v")
+            .set_number(ObjectRef::Id(31), PROP_SM_NUMBER_VALUE, 0.0)
+            .create(32, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(30)), None)
+            .create(33, TYPE_ENTRY_STATE, Some(ObjectRef::Id(32)), None)
+            .create(34, TYPE_BLEND_STATE_1D_INPUT, Some(ObjectRef::Id(32)), None)
+            .set_id(
+                ObjectRef::Id(34),
+                PROP_BLEND_STATE_1D_INPUT_ID,
+                ObjectRef::Id(31),
+            )
+            .create(35, TYPE_BLEND_ANIMATION_1D, Some(ObjectRef::Id(34)), None)
+            .set_id(
+                ObjectRef::Id(35),
+                PROP_BLEND_ANIM_ANIMATION_ID,
+                ObjectRef::Id(10),
+            )
+            .set_number(ObjectRef::Id(35), PROP_BLEND_ANIM_1D_VALUE, 0.0)
+            .create(36, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(32)), None)
+            .set_id(
+                ObjectRef::Id(36),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(15),
+            )
+            .create(37, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(33)), None)
+            .set_id(
+                ObjectRef::Id(37),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(34),
+            )
+            .create(
+                38,
+                TYPE_BLEND_STATE_TRANSITION,
+                Some(ObjectRef::Id(34)),
+                None,
+            )
+            .set_id(
+                ObjectRef::Id(38),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(36),
+            )
+            .set_unsigned(ObjectRef::Id(38), PROP_TRANSITION_FLAGS, 1 << 2)
+            .set_unsigned(ObjectRef::Id(38), PROP_TRANSITION_EXIT_TIME, 500)
+            // SM 2 (box 2): standalone Additive layer with weight=0.4 (< 0.5) on zero-duration Loop bool
+            .create(40, TYPE_STATE_MACHINE, None, None)
+            .create(41, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(40)), None)
+            .set_unsigned(ObjectRef::Id(41), PROP_SM_LAYER_BLEND_MODE, 1)
+            .set_number(ObjectRef::Id(41), PROP_SM_LAYER_MIX_VALUE, 0.4)
+            .create(42, TYPE_ENTRY_STATE, Some(ObjectRef::Id(41)), None)
+            .create(43, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(41)), None)
+            .set_id(
+                ObjectRef::Id(43),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(20),
+            )
+            .create(44, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(42)), None)
+            .set_id(
+                ObjectRef::Id(44),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(43),
+            )
+            // SM 3 (box 3): standalone Additive layer with weight=0.5 (>= 0.5) on zero-duration Loop bool
+            .create(50, TYPE_STATE_MACHINE, None, None)
+            .create(51, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(50)), None)
+            .set_unsigned(ObjectRef::Id(51), PROP_SM_LAYER_BLEND_MODE, 1)
+            .set_number(ObjectRef::Id(51), PROP_SM_LAYER_MIX_VALUE, 0.5)
+            .create(52, TYPE_ENTRY_STATE, Some(ObjectRef::Id(51)), None)
+            .create(53, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(51)), None)
+            .set_id(
+                ObjectRef::Id(53),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(20),
+            )
+            .create(54, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(52)), None)
+            .set_id(
+                ObjectRef::Id(54),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(53),
+            )
+            .play(800, ObjectRef::Id(30), &[Some(ObjectRef::Id(1))])
+            .play(801, ObjectRef::Id(40), &[Some(ObjectRef::Id(2))])
+            .play(802, ObjectRef::Id(50), &[Some(ObjectRef::Id(3))]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+
+        let idx1 = scene.resolve_ref(ObjectRef::Id(1)).expect("b1");
+        let idx2 = scene.resolve_ref(ObjectRef::Id(2)).expect("b2");
+        let idx3 = scene.resolve_ref(ObjectRef::Id(3)).expect("b3");
+
+        // At t=0: BlendState1DInput must stay at x=10 (not exit at t=0!).
+        // Standalone Additive bool: weight=0.4 gated off (clip=false), weight=0.5 applied (clip=true).
+        scene.step(0.0);
+        assert!((scene.transforms.x[idx1.as_usize()] - 10.0).abs() < 1e-3);
+        assert!(!scene.tree.flags(idx2).contains(NodeFlags::CLIPS));
+        assert!(scene.tree.flags(idx3).contains(NodeFlags::CLIPS));
+
+        // At t=0.3s: still below 500ms exit time.
+        scene.step(0.3);
+        assert!((scene.transforms.x[idx1.as_usize()] - 10.0).abs() < 1e-3);
+
+        // At t=0.6s: crosses 500ms exit time -> transitions to AnimState (x=999)!
+        scene.step(0.3);
+        assert!((scene.transforms.x[idx1.as_usize()] - 999.0).abs() < 1e-3);
+
+        // After SM1 finishes its 1.0s OneShot, the two zero-duration Loop SMs must NOT owe time!
+        let settled = scene.step(1.5);
+        assert!(
+            !settled.owes_time,
+            "zero-duration Loop animations must not keep owes_time true"
+        );
+    }
 }
