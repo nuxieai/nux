@@ -629,7 +629,7 @@ pub(super) fn install_path_global(lua: &Lua) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod upstream_scripted_path_tests {
     use super::*;
     use crate::luau::FromLuaMulti;

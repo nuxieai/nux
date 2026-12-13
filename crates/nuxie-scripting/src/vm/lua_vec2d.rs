@@ -325,8 +325,27 @@ fn vec_write_to_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
     write_vector_buffer_ctx(ctx, None, "writeToBuffer")
 }
 
+fn check_f32_zero_normalized(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+) -> std::result::Result<f32, HostError> {
+    if n > ctx.top() {
+        return Err(ctx.type_error(n, "number"));
+    }
+    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
+    match val {
+        vm::Value::Number(num) => Ok((if num == 0.0 { 0.0 } else { num }) as f32),
+        vm::Value::Integer(i) => Ok(i as f32),
+        vm::Value::String(_) => ctx
+            .coerce_number(&val)?
+            .map(|num| num as f32)
+            .ok_or_else(|| ctx.type_error(n, "number")),
+        _ => Err(ctx.type_error(n, "number")),
+    }
+}
+
 fn vec_write_vec4(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let w = check_f64_arg(ctx, 4)? as f32;
+    let w = check_f32_zero_normalized(ctx, 4)?;
     write_vector_buffer_ctx(ctx, Some(w), "writeVec4")
 }
 
@@ -567,9 +586,15 @@ mod tests {
                  local neg_zero = Vector.xy('-0', 0) \
                  neg_zero:writeToBuffer(buf, 0) \
                  local neg_zero_bits = buffer.readu32(buf, 0) \
+                 a:writeVec4(buf, 0, -0) \
+                 local w_neg_zero_num = buffer.readu32(buf, 12) \
+                 a:writeVec4(buf, 0, '-0') \
+                 local w_neg_zero_str = buffer.readu32(buf, 12) \
                  return added.x == 9 and subbed.x == -3 and lerped.z == 6 \
                      and x0 == 1 and w0 == 4 and not neg_ok and not nan_ok \
-                     and neg_zero_bits == 0x80000000"
+                     and neg_zero_bits == 0x80000000 \
+                     and w_neg_zero_num == 0x00000000 \
+                     and w_neg_zero_str == 0x80000000"
             )
             .eval::<bool>()
             .unwrap()

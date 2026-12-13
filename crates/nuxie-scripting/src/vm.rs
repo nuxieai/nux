@@ -1230,6 +1230,32 @@ mod lifecycle_tests {
             lua_audio_processors::module_bytecode(vm_ctor.lua(), "batch_unsigned").is_none(),
             "rejected batch script must not be retained for audio processors"
         );
+
+        // Oversized payloads must be rejected by `max_bytecode_bytes` before
+        // hashing/verifying their signature.
+        let verifier_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let verifier_called_hook = Arc::clone(&verifier_called);
+        let vm_oversize = ScriptVm::new_with_trust_policy(BytecodeTrustPolicy::RequireVerified(
+            Arc::new(move |_, _| {
+                verifier_called_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }),
+        ));
+        let max_bytes = vm_oversize
+            .lua()
+            .with_vm(|vm| Ok(vm.limits().max_bytecode_bytes))?;
+        let mut oversized_payload = vec![0u8; 1 + crate::envelope::SIGNATURE_SIZE + max_bytes + 1];
+        oversized_payload[0] = 0x80;
+        assert!(
+            vm_oversize
+                .load_script_asset_payload("oversized", &oversized_payload)
+                .is_err(),
+            "oversized signed payload must be rejected before signature verification"
+        );
+        assert!(
+            !verifier_called.load(std::sync::atomic::Ordering::SeqCst),
+            "signature verifier must not run on payloads exceeding max_bytecode_bytes"
+        );
         Ok(())
     }
 
@@ -3154,6 +3180,13 @@ impl ScriptVm {
     pub fn load_script_asset_payload(&self, name: &str, payload: &[u8]) -> Result<Thread> {
         let envelope = SignedContent::parse(payload)
             .map_err(|e| Error::runtime(format!("ScriptAsset '{name}': {e}")))?;
+        let max_bytecode_bytes = self.lua.with_vm(|vm| Ok(vm.limits().max_bytecode_bytes))?;
+        if envelope.content.len() > max_bytecode_bytes {
+            return self.track_resource_result(Err(Error::runtime(format!(
+                "ScriptAsset '{name}': bytecode size {} exceeds limit {max_bytecode_bytes}",
+                envelope.content.len()
+            ))));
+        }
         let policy = crate::SafeRefCell::safe_borrow(&self.trust_policy)?.clone();
         if let BytecodeTrustPolicy::RequireVerified(verify) = policy {
             let Some(signature) = envelope.signature else {
