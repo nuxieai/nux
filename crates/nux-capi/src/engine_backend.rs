@@ -287,10 +287,22 @@ impl EngineFileBackend {
                 return Err(NuxStatus::ImportError);
             }
         }
-        Ok(self
-            .engine
-            .borrow_mut()
-            .register_shader(name, bytes.to_vec()))
+        let provenance = if authorize_native_shader {
+            // SAFETY: caller forwarded explicit native-shader authority from
+            // `register_shader_with_authority_unguarded`.
+            unsafe {
+                nuxie::render_api::GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(
+                    bytes,
+                )
+            }
+        } else {
+            None
+        };
+        Ok(self.engine.borrow_mut().register_shader_with_provenance(
+            name,
+            bytes.to_vec(),
+            provenance,
+        ))
     }
 
     pub(crate) fn register_empty_artboard(

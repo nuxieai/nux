@@ -11,20 +11,22 @@ use nux_kernels::css_layout::paint::{
 };
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath};
 use nuxie_render_api::{
-    BlendMode, Factory, FillRule, Mat2D as RenderMat2D, RenderPaint, RenderPaintStyle, RenderPath,
-    Renderer,
+    BlendMode, DeferredCanvasHostHandle, Factory, FillRule, ImageSampler, Mat2D as RenderMat2D,
+    RenderCanvasHandle, RenderPaint, RenderPaintStyle, RenderPath, Renderer,
 };
 
 use crate::flight::FlightTable;
 use crate::id::{
-    BoxId, FastMap, ImageId, NodeIdx, PaintId, ScriptId, ShapeId, StackingCtxId, TextId,
-    TextInputId, TextStyleId, VideoId,
+    BoxId, FastMap, ImageId, Model3dId, NodeIdx, PaintId, ScriptId, ShaderId, ShapeId,
+    StackingCtxId, TextId, TextInputId, TextStyleId, VideoId,
 };
 use crate::input::InputTable;
 use crate::layout::LayoutTable;
 use crate::media::MediaTable;
+use crate::model3d::Model3dTable;
 use crate::nxcb::BorrowedValue;
 use crate::script::ScriptTable;
+use crate::shader::ShaderTable;
 use crate::shape::{ShapeTable, color_modulate_opacity};
 use crate::text::TextTable;
 use crate::transform::TransformTable;
@@ -77,6 +79,14 @@ pub enum DrawOp {
     Video { node: NodeIdx, video_id: VideoId },
     /// Execute a Luau `ScriptedDrawable` / `ScriptedLayout` `draw(self, renderer)`.
     Scripted { node: NodeIdx, script_id: ScriptId },
+    /// Execute a declarative GPU `ShaderDrawable` hook (`shader` tag).
+    Shader { node: NodeIdx, shader_id: ShaderId },
+    /// Begin a `ShaderEffect` subtree capture around `node`.
+    PushShaderEffect { node: NodeIdx, shader_id: ShaderId },
+    /// End a `ShaderEffect` subtree capture and composite through `shader_id`.
+    PopShaderEffect { node: NodeIdx, shader_id: ShaderId },
+    /// Draw a native `<model3d>` PBR model (`Model3dId` + owning `NodeIdx`).
+    Model3d { node: NodeIdx, model_id: Model3dId },
     /// Recurse into a child stacking context.
     ChildCtx(StackingCtxId),
 }
@@ -116,6 +126,9 @@ pub struct DrawStats {
     pub images_drawn: usize,
     pub videos_drawn: usize,
     pub scripts_drawn: usize,
+    pub shaders_drawn: usize,
+    pub shader_effects_applied: usize,
+    pub models_drawn: usize,
     pub clips_pushed: usize,
 }
 
@@ -139,6 +152,21 @@ pub struct DrawOrder {
     text_input_rp: Option<Box<dyn RenderPath>>,
     shadow_spread_raw: RawPath,
     shadow_spread_rp: Option<Box<dyn RenderPath>>,
+    interleaved_effect_stack: Vec<ActiveShaderEffectCapture>,
+}
+
+struct ActiveShaderEffectCapture {
+    shader_id: ShaderId,
+    host: Option<DeferredCanvasHostHandle>,
+    canvas: Option<RenderCanvasHandle>,
+    renderer: Option<Box<dyn Renderer>>,
+    width: f32,
+    height: f32,
+    world: Mat2D,
+    /// Inherited render opacity of the effect owner (applied once at composite time).
+    opacity: f32,
+    /// Cumulative ancestor capture opacity (for removing inherited opacity from children).
+    world_opacity: f32,
 }
 
 impl DrawOrder {
@@ -170,6 +198,7 @@ impl DrawOrder {
             text_input_rp: None,
             shadow_spread_raw: RawPath::default(),
             shadow_spread_rp: None,
+            interleaved_effect_stack: Vec::new(),
         }
     }
 
@@ -362,6 +391,7 @@ impl DrawOrder {
         tree: &TreeTable,
         layout: &LayoutTable,
         flights: &FlightTable,
+        shaders: &ShaderTable,
     ) -> usize {
         if self.dirty_ctxs.is_empty() {
             return 0;
@@ -421,6 +451,7 @@ impl DrawOrder {
                 tree,
                 layout,
                 flights,
+                shaders,
                 &self.ctxs,
                 &self.owner_to_clips,
                 &self.clips,
@@ -464,6 +495,27 @@ impl DrawOrder {
                 }
             }
 
+            // Wrap the entire stacking context (including negative & positive child contexts)
+            // ONLY when the stacking context owner has active ShaderEffect children.
+            let owner_effects = collect_direct_shader_effects(tree, shaders, owner);
+            if !owner_effects.is_empty() {
+                let mut wrapped = Vec::with_capacity(items.len() + owner_effects.len() * 2);
+                for &shader_id in owner_effects.iter().rev() {
+                    wrapped.push(DrawOp::PushShaderEffect {
+                        node: owner,
+                        shader_id,
+                    });
+                }
+                wrapped.extend_from_slice(&items);
+                for &shader_id in &owner_effects {
+                    wrapped.push(DrawOp::PopShaderEffect {
+                        node: owner,
+                        shader_id,
+                    });
+                }
+                items = wrapped;
+            }
+
             if let Some(ctx) = self.ctxs.get_mut(ci) {
                 ctx.items = items;
             }
@@ -480,15 +532,25 @@ impl DrawOrder {
         tree: &TreeTable,
         layout: &LayoutTable,
         flights: &FlightTable,
+        shaders: &ShaderTable,
         marker_nodes: &[NodeIdx],
     ) -> Vec<InterleavedDrawOp> {
-        let _ = self.rebuild_dirty(tree, layout, flights);
+        let _ = self.rebuild_dirty(tree, layout, flights, shaders);
+        self.interleaved_effect_stack.clear();
         let mut out = Vec::new();
-        self.collect_interleaved_ctx(StackingCtxId::ROOT, tree, flights, marker_nodes, &mut out);
+        self.collect_interleaved_ctx(
+            StackingCtxId::ROOT,
+            tree,
+            flights,
+            shaders,
+            marker_nodes,
+            &mut out,
+        );
         out
     }
 
-    /// Execute one single [`DrawOp`] into `renderer`.
+    /// Execute one single [`DrawOp`] into `renderer`, carrying active
+    /// `ShaderEffect` capture scopes across sequential interleaved calls.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_single_op(
         &mut self,
@@ -501,16 +563,35 @@ impl DrawOrder {
         media: &MediaTable,
         videos: &VideoTable,
         scripts: &mut ScriptTable,
+        shaders: &mut ShaderTable,
+        models: &mut Model3dTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) {
         let mut stats = DrawStats::default();
+        let mut effect_stack = std::mem::take(&mut self.interleaved_effect_stack);
         self.execute_op(
-            op, tree, transforms, layout, shapes, texts, media, videos, scripts, input, flights,
-            renderer, factory, &mut stats,
+            op,
+            tree,
+            transforms,
+            layout,
+            shapes,
+            texts,
+            media,
+            videos,
+            scripts,
+            shaders,
+            models,
+            input,
+            flights,
+            renderer,
+            factory,
+            &mut effect_stack,
+            &mut stats,
         );
+        self.interleaved_effect_stack = effect_stack;
     }
 
     fn collect_interleaved_ctx(
@@ -518,6 +599,7 @@ impl DrawOrder {
         ctx_id: StackingCtxId,
         tree: &TreeTable,
         flights: &FlightTable,
+        shaders: &ShaderTable,
         marker_nodes: &[NodeIdx],
         out: &mut Vec<InterleavedDrawOp>,
     ) {
@@ -579,6 +661,7 @@ impl DrawOrder {
         self.collect_interleaved_subtree(
             tree,
             flights,
+            shaders,
             owner,
             ctx_id,
             marker_nodes,
@@ -611,6 +694,13 @@ impl DrawOrder {
                     .then(a.3.cmp(&b.3))
             });
         }
+        let owner_effects = collect_direct_shader_effects(tree, shaders, owner);
+        for &shader_id in owner_effects.iter().rev() {
+            out.push(InterleavedDrawOp::Op(DrawOp::PushShaderEffect {
+                node: owner,
+                shader_id,
+            }));
+        }
         if is_non_root_box {
             // Keep EnterContainer .. LeaveContainer wrapping negative & positive child contexts too.
             let enter = flow.first().copied();
@@ -619,25 +709,31 @@ impl DrawOrder {
                 out.push(e);
             }
             for &(_, _, cid) in &neg_ctxs {
-                self.collect_interleaved_ctx(cid, tree, flights, marker_nodes, out);
+                self.collect_interleaved_ctx(cid, tree, flights, shaders, marker_nodes, out);
             }
             if flow.len() >= 2 {
                 out.extend_from_slice(&flow[1..flow.len() - 1]);
             }
             for &(_, _, _, _, cid) in &pos_ctxs {
-                self.collect_interleaved_ctx(cid, tree, flights, marker_nodes, out);
+                self.collect_interleaved_ctx(cid, tree, flights, shaders, marker_nodes, out);
             }
             if let Some(l) = leave {
                 out.push(l);
             }
         } else {
             for &(_, _, cid) in &neg_ctxs {
-                self.collect_interleaved_ctx(cid, tree, flights, marker_nodes, out);
+                self.collect_interleaved_ctx(cid, tree, flights, shaders, marker_nodes, out);
             }
             out.extend_from_slice(&flow);
             for &(_, _, _, _, cid) in &pos_ctxs {
-                self.collect_interleaved_ctx(cid, tree, flights, marker_nodes, out);
+                self.collect_interleaved_ctx(cid, tree, flights, shaders, marker_nodes, out);
             }
+        }
+        for &shader_id in &owner_effects {
+            out.push(InterleavedDrawOp::Op(DrawOp::PopShaderEffect {
+                node: owner,
+                shader_id,
+            }));
         }
     }
 
@@ -646,6 +742,7 @@ impl DrawOrder {
         &self,
         tree: &TreeTable,
         flights: &FlightTable,
+        shaders: &ShaderTable,
         parent: NodeIdx,
         current_ctx: StackingCtxId,
         marker_nodes: &[NodeIdx],
@@ -687,6 +784,13 @@ impl DrawOrder {
                     }
                 } else {
                     let kind = tree.kind(child);
+                    let child_effects = collect_direct_shader_effects(tree, shaders, child);
+                    for &shader_id in child_effects.iter().rev() {
+                        out.push(InterleavedDrawOp::Op(DrawOp::PushShaderEffect {
+                            node: child,
+                            shader_id,
+                        }));
+                    }
                     let is_box = kind == NodeKind::Box;
                     if is_box {
                         out.push(InterleavedDrawOp::EnterContainer(child));
@@ -761,6 +865,18 @@ impl DrawOrder {
                                 script_id: ScriptId(tree.payload(child)),
                             }));
                         }
+                        NodeKind::ShaderDrawable => {
+                            out.push(InterleavedDrawOp::Op(DrawOp::Shader {
+                                node: child,
+                                shader_id: ShaderId(tree.payload(child)),
+                            }));
+                        }
+                        NodeKind::Model3d => {
+                            out.push(InterleavedDrawOp::Op(DrawOp::Model3d {
+                                node: child,
+                                model_id: Model3dId(tree.payload(child)),
+                            }));
+                        }
                         _ => {}
                     }
                     if !matches!(
@@ -802,16 +918,63 @@ impl DrawOrder {
                             | NodeKind::SemanticData
                             | NodeKind::FocusData
                     ) {
-                        self.collect_interleaved_subtree(
-                            tree,
-                            flights,
-                            child,
-                            current_ctx,
-                            marker_nodes,
-                            out,
-                            neg_ctxs,
-                            pos_ctxs,
-                        );
+                        if child_effects.is_empty() {
+                            self.collect_interleaved_subtree(
+                                tree,
+                                flights,
+                                shaders,
+                                child,
+                                current_ctx,
+                                marker_nodes,
+                                out,
+                                neg_ctxs,
+                                pos_ctxs,
+                            );
+                        } else {
+                            // Keep positioned descendants of an active effect owner inside the effect capture.
+                            let mut local_neg = Vec::new();
+                            let mut local_pos = Vec::new();
+                            let mut local_flow = Vec::new();
+                            self.collect_interleaved_subtree(
+                                tree,
+                                flights,
+                                shaders,
+                                child,
+                                current_ctx,
+                                marker_nodes,
+                                &mut local_flow,
+                                &mut local_neg,
+                                &mut local_pos,
+                            );
+                            local_neg.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                            local_pos.sort_by(|a, b| {
+                                a.0.cmp(&b.0)
+                                    .then(a.1.cmp(&b.1))
+                                    .then(a.2.total_cmp(&b.2))
+                                    .then(a.3.cmp(&b.3))
+                            });
+                            for &(_, _, cid) in &local_neg {
+                                self.collect_interleaved_ctx(
+                                    cid,
+                                    tree,
+                                    flights,
+                                    shaders,
+                                    marker_nodes,
+                                    out,
+                                );
+                            }
+                            out.extend_from_slice(&local_flow);
+                            for &(_, _, _, _, cid) in &local_pos {
+                                self.collect_interleaved_ctx(
+                                    cid,
+                                    tree,
+                                    flights,
+                                    shaders,
+                                    marker_nodes,
+                                    out,
+                                );
+                            }
+                        }
                     }
                     for _ in 0..shape_clips {
                         out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
@@ -821,6 +984,12 @@ impl DrawOrder {
                     }
                     if is_box {
                         out.push(InterleavedDrawOp::LeaveContainer(child));
+                    }
+                    for &shader_id in &child_effects {
+                        out.push(InterleavedDrawOp::Op(DrawOp::PopShaderEffect {
+                            node: child,
+                            shader_id,
+                        }));
                     }
                 }
             }
@@ -840,16 +1009,19 @@ impl DrawOrder {
         media: &MediaTable,
         videos: &VideoTable,
         scripts: &mut ScriptTable,
+        shaders: &mut ShaderTable,
+        models: &mut Model3dTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> DrawStats {
-        let ctxs_rebuilt = self.rebuild_dirty(tree, layout, flights);
+        let ctxs_rebuilt = self.rebuild_dirty(tree, layout, flights, shaders);
         let mut stats = DrawStats {
             ctxs_rebuilt,
             ..DrawStats::default()
         };
+        let mut effect_stack = Vec::new();
         self.draw_ctx(
             StackingCtxId::ROOT,
             tree,
@@ -860,10 +1032,13 @@ impl DrawOrder {
             media,
             videos,
             scripts,
+            shaders,
+            models,
             input,
             flights,
             renderer,
             factory,
+            &mut effect_stack,
             &mut stats,
         );
         // Emit lifted in-place surface flight subtrees on top at the root level,
@@ -878,14 +1053,30 @@ impl DrawOrder {
                 collect_lifted_node_ops(
                     tree,
                     layout,
+                    shaders,
                     &self.owner_to_clips,
                     &self.clips,
                     node,
                     &mut ops,
                 );
                 self.execute_ops(
-                    &ops, tree, transforms, layout, shapes, texts, media, videos, scripts, input,
-                    flights, renderer, factory, &mut stats,
+                    &ops,
+                    tree,
+                    transforms,
+                    layout,
+                    shapes,
+                    texts,
+                    media,
+                    videos,
+                    scripts,
+                    shaders,
+                    models,
+                    input,
+                    flights,
+                    renderer,
+                    factory,
+                    &mut effect_stack,
+                    &mut stats,
                 );
             }
         }
@@ -904,16 +1095,34 @@ impl DrawOrder {
         media: &MediaTable,
         videos: &VideoTable,
         scripts: &mut ScriptTable,
+        shaders: &mut ShaderTable,
+        models: &mut Model3dTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
+        effect_stack: &mut Vec<ActiveShaderEffectCapture>,
         stats: &mut DrawStats,
     ) {
         for &op in ops {
             self.execute_op(
-                op, tree, transforms, layout, shapes, texts, media, videos, scripts, input,
-                flights, renderer, factory, stats,
+                op,
+                tree,
+                transforms,
+                layout,
+                shapes,
+                texts,
+                media,
+                videos,
+                scripts,
+                shaders,
+                models,
+                input,
+                flights,
+                renderer,
+                factory,
+                effect_stack,
+                stats,
             );
         }
     }
@@ -930,10 +1139,13 @@ impl DrawOrder {
         media: &MediaTable,
         videos: &VideoTable,
         scripts: &mut ScriptTable,
+        shaders: &mut ShaderTable,
+        models: &mut Model3dTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
+        effect_stack: &mut Vec<ActiveShaderEffectCapture>,
         stats: &mut DrawStats,
     ) {
         let len = self
@@ -950,8 +1162,23 @@ impl DrawOrder {
                 break;
             };
             self.execute_op(
-                op, tree, transforms, layout, shapes, texts, media, videos, scripts, input,
-                flights, renderer, factory, stats,
+                op,
+                tree,
+                transforms,
+                layout,
+                shapes,
+                texts,
+                media,
+                videos,
+                scripts,
+                shaders,
+                models,
+                input,
+                flights,
+                renderer,
+                factory,
+                effect_stack,
+                stats,
             );
         }
     }
@@ -968,12 +1195,253 @@ impl DrawOrder {
         media: &MediaTable,
         videos: &VideoTable,
         scripts: &mut ScriptTable,
+        shaders: &mut ShaderTable,
+        models: &mut Model3dTable,
         input: &InputTable,
         flights: &FlightTable,
-        renderer: &mut dyn Renderer,
+        root_renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
+        effect_stack: &mut Vec<ActiveShaderEffectCapture>,
         stats: &mut DrawStats,
     ) {
+        match op {
+            DrawOp::PushShaderEffect { node, shader_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                if shaders.is_effect_active(shader_id) {
+                    let world_opacity = transforms.render_opacity(node);
+                    let parent_world_opacity = effect_stack
+                        .iter()
+                        .rev()
+                        .find(|c| c.canvas.is_some())
+                        .map_or(1.0, |c| c.world_opacity);
+                    let composite_opacity = if parent_world_opacity > 0.0 {
+                        (world_opacity / parent_world_opacity).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let pad = shaders.effect_sample_offset(shader_id);
+                    let res_scale = shaders.effect_resolution_scale(shader_id);
+                    let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
+                    let owner_clips = tree.kind(node) == NodeKind::Box
+                        && (flags.intersects(NodeFlags(
+                            NodeFlags::CLIPS.0
+                                | NodeFlags::HAS_SCROLL.0
+                                | NodeFlags::CLIPS_OVERFLOW.0,
+                        )) || layout.box_clips_overflow(BoxId(tree.payload(node))));
+                    let painted_bounds = compute_subtree_local_painted_bounds(
+                        tree,
+                        layout,
+                        transforms,
+                        shapes,
+                        texts,
+                        node,
+                        base_w,
+                        base_h,
+                        owner_clips,
+                    );
+                    let mut captured_host = None;
+                    let mut captured_canvas = None;
+                    let mut captured_renderer = None;
+                    let (w, h, world) = if let Some((b_min_x, b_min_y, b_max_x, b_max_y)) =
+                        painted_bounds
+                    {
+                        let min_x = b_min_x - pad;
+                        let min_y = b_min_y - pad;
+                        let max_x = b_max_x + pad;
+                        let max_y = b_max_y + pad;
+                        let w = (max_x - min_x).max(0.0);
+                        let h = (max_y - min_y).max(0.0);
+                        let world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
+                        if w > 0.0
+                            && h > 0.0
+                            && let Some(host) = factory.canvas_content_host()
+                        {
+                            let max_dim = host.borrow().max_canvas_dim().max(1);
+                            let req_w = (w * res_scale).ceil();
+                            let req_h = (h * res_scale).ceil();
+                            // Only capture when the target fits within both max_dim and the
+                            // 64 MiB combined capture + shader output budget.
+                            if req_w <= max_dim as f32 && req_h <= max_dim as f32 {
+                                let target_w = req_w.max(1.0) as u32;
+                                let target_h = req_h.max(1.0) as u32;
+                                let total_bytes = shaders
+                                    .effect_total_target_bytes(shader_id, target_w, target_h);
+                                if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES {
+                                    let made_canvas =
+                                        host.borrow_mut().make_content_canvas(target_w, target_h);
+                                    let cap_pair = made_canvas.and_then(|canvas| {
+                                        let r = host
+                                            .borrow_mut()
+                                            .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
+                                        Some((canvas, r))
+                                    });
+                                    if let Some((canvas, mut cap_renderer)) = cap_pair {
+                                        let sx = target_w as f32 / w;
+                                        let sy = target_h as f32 / h;
+                                        let inv_world = RenderMat2D(*world.values())
+                                            .invert()
+                                            .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+                                        let inv_mat = Mat2D::new(
+                                            inv_world.0[0],
+                                            inv_world.0[1],
+                                            inv_world.0[2],
+                                            inv_world.0[3],
+                                            inv_world.0[4],
+                                            inv_world.0[5],
+                                        );
+                                        let capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
+                                        cap_renderer
+                                            .transform(RenderMat2D(*capture_xform.values()));
+                                        captured_host = Some(host);
+                                        captured_canvas = Some(canvas);
+                                        captured_renderer = Some(cap_renderer);
+                                    }
+                                }
+                            }
+                        }
+                        (w, h, world)
+                    } else {
+                        (base_w, base_h, transforms.world(node))
+                    };
+                    effect_stack.push(ActiveShaderEffectCapture {
+                        shader_id,
+                        host: captured_host,
+                        canvas: captured_canvas,
+                        renderer: captured_renderer,
+                        width: w,
+                        height: h,
+                        world,
+                        opacity: composite_opacity,
+                        world_opacity,
+                    });
+                }
+                return;
+            }
+            DrawOp::PopShaderEffect { node, shader_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                if effect_stack
+                    .last()
+                    .is_some_and(|c| c.shader_id == shader_id)
+                    && let Some(mut capture) = effect_stack.pop()
+                {
+                    // Drop the scoped content renderer BEFORE ending the content bracket.
+                    drop(capture.renderer.take());
+                    if let (Some(host), Some(canvas)) =
+                        (capture.host.as_ref(), capture.canvas.as_ref())
+                    {
+                        host.borrow_mut().end_canvas_content(canvas);
+                    }
+                    // If capture itself failed, the subtree already drew directly into the active
+                    // renderer; bypass the shader rather than drawing an empty/broken effect.
+                    let Some(canvas) = capture.canvas.as_ref() else {
+                        return;
+                    };
+                    let renderer: &mut dyn Renderer = match effect_stack
+                        .iter_mut()
+                        .rev()
+                        .find_map(|c| c.renderer.as_deref_mut())
+                    {
+                        Some(r) => r,
+                        None => root_renderer,
+                    };
+                    let drew = shaders.draw_shader(
+                        shader_id,
+                        capture.width,
+                        capture.height,
+                        capture.world,
+                        capture.opacity,
+                        Some(canvas),
+                        media,
+                        videos,
+                        renderer,
+                        factory,
+                    );
+                    if drew {
+                        stats.shader_effects_applied =
+                            stats.shader_effects_applied.saturating_add(1);
+                    } else {
+                        // Graceful failure isolation: draw the captured subtree unshaded so UI stays visible.
+                        let img = capture
+                            .host
+                            .as_ref()
+                            .and_then(|h| h.borrow_mut().content_canvas_image(canvas))
+                            .unwrap_or_else(|| canvas.borrow().render_image());
+                        let iw = img.width().max(1) as f32;
+                        let ih = img.height().max(1) as f32;
+                        let sx = capture.width / iw;
+                        let sy = capture.height / ih;
+                        renderer.save();
+                        renderer.transform(RenderMat2D(
+                            *(capture.world * Mat2D::from_scale(sx, sy)).values(),
+                        ));
+                        renderer.draw_image(
+                            Some(img.as_ref()),
+                            ImageSampler::LINEAR_CLAMP,
+                            BlendMode::SrcOver,
+                            capture.opacity,
+                        );
+                        renderer.restore();
+                    }
+                }
+                return;
+            }
+            DrawOp::ChildCtx(child_ctx) => {
+                self.draw_ctx(
+                    child_ctx,
+                    tree,
+                    transforms,
+                    layout,
+                    shapes,
+                    texts,
+                    media,
+                    videos,
+                    scripts,
+                    shaders,
+                    models,
+                    input,
+                    flights,
+                    root_renderer,
+                    factory,
+                    effect_stack,
+                    stats,
+                );
+                return;
+            }
+            _ => {}
+        }
+        let capture_opacity_divisor = effect_stack
+            .iter()
+            .rev()
+            .find(|c| c.canvas.is_some())
+            .map_or(1.0, |c| c.world_opacity);
+        let node_opacity = |n: NodeIdx| -> f32 {
+            let raw = transforms.render_opacity(n);
+            if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
+                (raw / capture_opacity_divisor).clamp(0.0, 1.0)
+            } else {
+                raw
+            }
+        };
+        let renderer: &mut dyn Renderer = match effect_stack
+            .iter_mut()
+            .rev()
+            .find_map(|c| c.renderer.as_deref_mut())
+        {
+            Some(r) => r,
+            None => root_renderer,
+        };
         match op {
             DrawOp::BoxPaint { node, box_id } => {
                 let flags = tree.flags(node);
@@ -1001,7 +1469,7 @@ impl DrawOrder {
                         .copied()
                         .unwrap_or(1.0)
                 } else {
-                    transforms.render_opacity(node)
+                    node_opacity(node)
                 };
                 let flight_shadow = flight_override.and_then(|o| o.shadow);
                 let opacity = base_opacity * press_opacity;
@@ -1014,7 +1482,8 @@ impl DrawOrder {
                     None
                 };
                 let paint_count = layout.box_paints(box_id).len();
-                if paint_count == 0 && press_bg.is_none() {
+                let shader_paint_id = shaders.owner_paint_awake(node, tree);
+                if paint_count == 0 && press_bg.is_none() && shader_paint_id.is_none() {
                     return;
                 }
                 let rect = layout.solved_rect(box_id);
@@ -1065,6 +1534,7 @@ impl DrawOrder {
                             })
                     });
                 let mut drew_fallback_press_bg = false;
+                let mut drew_shader_paint = false;
                 let mut drew_any = false;
                 for pi in 0..paint_count {
                     let Some(&paint_id) = layout.box_paints(box_id).get(pi) else {
@@ -1075,6 +1545,40 @@ impl DrawOrder {
                     };
                     if !paint.visible {
                         continue;
+                    }
+                    // Draw attached ShaderPaint clipped to the box path right before box borders
+                    // so borders remain crisp on top of the procedural shader fill.
+                    if paint.has_box_border
+                        && !drew_shader_paint
+                        && let Some(sp_id) = shader_paint_id
+                        && let Some(render_path) = layout.box_render_path(box_id)
+                        && rect.width > 0.0
+                        && rect.height > 0.0
+                    {
+                        let mut inv = Mat2D::default();
+                        if world.invert(&mut inv) {
+                            renderer.save();
+                            renderer.transform(RenderMat2D(*world.values()));
+                            renderer.clip_path(render_path);
+                            renderer.transform(RenderMat2D(*inv.values()));
+                            if shaders.draw_shader(
+                                sp_id,
+                                rect.width,
+                                rect.height,
+                                world,
+                                opacity,
+                                None,
+                                media,
+                                videos,
+                                renderer,
+                                factory,
+                            ) {
+                                stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
+                                drew_any = true;
+                            }
+                            renderer.restore();
+                        }
+                        drew_shader_paint = true;
                     }
                     let is_outer_shadow =
                         paint.feather.is_some() || paint.shadow_spread.abs() > 1e-4;
@@ -1312,6 +1816,36 @@ impl DrawOrder {
                     renderer.restore();
                     drew_any = true;
                 }
+                if !drew_shader_paint
+                    && let Some(sp_id) = shader_paint_id
+                    && let Some(render_path) = layout.box_render_path(box_id)
+                    && rect.width > 0.0
+                    && rect.height > 0.0
+                {
+                    let mut inv = Mat2D::default();
+                    if world.invert(&mut inv) {
+                        renderer.save();
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.clip_path(render_path);
+                        renderer.transform(RenderMat2D(*inv.values()));
+                        if shaders.draw_shader(
+                            sp_id,
+                            rect.width,
+                            rect.height,
+                            world,
+                            opacity,
+                            None,
+                            media,
+                            videos,
+                            renderer,
+                            factory,
+                        ) {
+                            stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
+                            drew_any = true;
+                        }
+                        renderer.restore();
+                    }
+                }
                 if drew_any {
                     stats.boxes_drawn = stats.boxes_drawn.saturating_add(1);
                 }
@@ -1375,12 +1909,13 @@ impl DrawOrder {
                 {
                     return;
                 }
-                let opacity = transforms.render_opacity(node);
+                let opacity = node_opacity(node);
                 if opacity <= 0.0 {
                     return;
                 }
                 let paint_count = shapes.shape(shape_id).map_or(0, |s| s.paints.len());
-                if paint_count == 0 {
+                let shader_paint_id = shaders.owner_paint_awake(node, tree);
+                if paint_count == 0 && shader_paint_id.is_none() {
                     return;
                 }
                 let world = transforms.world(node);
@@ -1425,6 +1960,36 @@ impl DrawOrder {
                     renderer.restore();
                     drew_any = true;
                 }
+                if let Some(sp_id) = shader_paint_id {
+                    let bounds = shape.bounds;
+                    let w = (bounds.max_x - bounds.min_x).max(0.0);
+                    let h = (bounds.max_y - bounds.min_y).max(0.0);
+                    let mut inv = Mat2D::default();
+                    if w > 0.0 && h > 0.0 && world.invert(&mut inv) {
+                        let shader_world =
+                            world * Mat2D::from_translate(bounds.min_x, bounds.min_y);
+                        renderer.save();
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.clip_path(base_render_path);
+                        renderer.transform(RenderMat2D(*inv.values()));
+                        if shaders.draw_shader(
+                            sp_id,
+                            w,
+                            h,
+                            shader_world,
+                            opacity,
+                            None,
+                            media,
+                            videos,
+                            renderer,
+                            factory,
+                        ) {
+                            stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
+                            drew_any = true;
+                        }
+                        renderer.restore();
+                    }
+                }
                 if drew_any {
                     stats.shapes_drawn = stats.shapes_drawn.saturating_add(1);
                 }
@@ -1437,7 +2002,7 @@ impl DrawOrder {
                 {
                     return;
                 }
-                let opacity = transforms.render_opacity(node);
+                let opacity = node_opacity(node);
                 if opacity <= 0.0 {
                     return;
                 }
@@ -1495,7 +2060,7 @@ impl DrawOrder {
                 {
                     return;
                 }
-                let opacity = transforms.render_opacity(node);
+                let opacity = node_opacity(node);
                 if opacity <= 0.0 {
                     return;
                 }
@@ -1695,7 +2260,7 @@ impl DrawOrder {
                 {
                     return;
                 }
-                let opacity = transforms.render_opacity(node);
+                let opacity = node_opacity(node);
                 if opacity <= 0.0 {
                     return;
                 }
@@ -1720,7 +2285,7 @@ impl DrawOrder {
                 {
                     return;
                 }
-                let opacity = transforms.render_opacity(node);
+                let opacity = node_opacity(node);
                 if opacity <= 0.0 {
                     return;
                 }
@@ -1745,7 +2310,7 @@ impl DrawOrder {
                 {
                     return;
                 }
-                let opacity = transforms.render_opacity(node);
+                let opacity = node_opacity(node);
                 if opacity <= 0.0 {
                     return;
                 }
@@ -1755,11 +2320,46 @@ impl DrawOrder {
                     stats.scripts_drawn = stats.scripts_drawn.saturating_add(1);
                 }
             }
-            DrawOp::ChildCtx(child_ctx) => {
-                self.draw_ctx(
-                    child_ctx, tree, transforms, layout, shapes, texts, media, videos, scripts,
-                    input, flights, renderer, factory, stats,
-                );
+            DrawOp::Shader { node, shader_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                let opacity = node_opacity(node);
+                if opacity <= 0.0 {
+                    return;
+                }
+                let (w, h) = shader_node_dimensions(tree, layout, transforms, node);
+                let world = transforms.world(node);
+                if shaders.draw_shader(
+                    shader_id, w, h, world, opacity, None, media, videos, renderer, factory,
+                ) {
+                    stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
+                }
+            }
+            DrawOp::PushShaderEffect { .. }
+            | DrawOp::PopShaderEffect { .. }
+            | DrawOp::ChildCtx(_) => {}
+            DrawOp::Model3d { node, model_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                let opacity = node_opacity(node);
+                if opacity <= 0.0 {
+                    return;
+                }
+                let (w, h) = shader_node_dimensions(tree, layout, transforms, node);
+                let world = transforms.world(node);
+                if models.draw_model(model_id, w, h, world, opacity, renderer, factory) {
+                    stats.models_drawn = stats.models_drawn.saturating_add(1);
+                }
             }
         }
     }
@@ -1840,6 +2440,7 @@ fn collect_subtree_ops(
     tree: &TreeTable,
     layout: &LayoutTable,
     flights: &FlightTable,
+    shaders: &ShaderTable,
     ctxs: &[StackingCtx],
     owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
@@ -1871,6 +2472,13 @@ fn collect_subtree_ops(
                 }
             } else {
                 let kind = tree.kind(child);
+                let child_effects = collect_direct_shader_effects(tree, shaders, child);
+                for &shader_id in child_effects.iter().rev() {
+                    out.push(DrawOp::PushShaderEffect {
+                        node: child,
+                        shader_id,
+                    });
+                }
                 let pushed_clip = kind == NodeKind::Box
                     && flags
                         .intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0));
@@ -1928,6 +2536,18 @@ fn collect_subtree_ops(
                             script_id: ScriptId(tree.payload(child)),
                         });
                     }
+                    NodeKind::ShaderDrawable => {
+                        out.push(DrawOp::Shader {
+                            node: child,
+                            shader_id: ShaderId(tree.payload(child)),
+                        });
+                    }
+                    NodeKind::Model3d => {
+                        out.push(DrawOp::Model3d {
+                            node: child,
+                            model_id: Model3dId(tree.payload(child)),
+                        });
+                    }
                     _ => {}
                 }
                 // Skip leaf/metadata subtrees whose children don't emit independent draw ops.
@@ -1971,6 +2591,12 @@ fn collect_subtree_ops(
                         | NodeKind::FocusData
                         | NodeKind::ComponentOrigin
                         | NodeKind::ScriptInput
+                        | NodeKind::ShaderDrawable
+                        | NodeKind::ShaderEffect
+                        | NodeKind::ShaderPaint
+                        | NodeKind::ShaderInput
+                        | NodeKind::ShaderPass
+                        | NodeKind::Model3d
                         | NodeKind::PropertyTransition
                         | NodeKind::LiveStep
                         | NodeKind::LiveStepUnit
@@ -1981,25 +2607,67 @@ fn collect_subtree_ops(
                         | NodeKind::Constraint
                         | NodeKind::PathVertex
                 ) {
-                    collect_subtree_ops(
-                        tree,
-                        layout,
-                        flights,
-                        ctxs,
-                        owner_to_clips,
-                        clips,
-                        child,
-                        current_ctx,
-                        out,
-                        neg_ctxs,
-                        pos_ctxs,
-                    );
+                    if child_effects.is_empty() {
+                        collect_subtree_ops(
+                            tree,
+                            layout,
+                            flights,
+                            shaders,
+                            ctxs,
+                            owner_to_clips,
+                            clips,
+                            child,
+                            current_ctx,
+                            out,
+                            neg_ctxs,
+                            pos_ctxs,
+                        );
+                    } else {
+                        // Keep positioned descendants of an active effect owner inside the effect capture.
+                        let mut local_neg = Vec::new();
+                        let mut local_pos = Vec::new();
+                        let mut local_flow = Vec::new();
+                        collect_subtree_ops(
+                            tree,
+                            layout,
+                            flights,
+                            shaders,
+                            ctxs,
+                            owner_to_clips,
+                            clips,
+                            child,
+                            current_ctx,
+                            &mut local_flow,
+                            &mut local_neg,
+                            &mut local_pos,
+                        );
+                        local_neg.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                        local_pos.sort_by(|a, b| {
+                            a.0.cmp(&b.0)
+                                .then(a.1.cmp(&b.1))
+                                .then(a.2.total_cmp(&b.2))
+                                .then(a.3.cmp(&b.3))
+                        });
+                        for &(_, _, cid) in &local_neg {
+                            out.push(DrawOp::ChildCtx(cid));
+                        }
+                        out.extend_from_slice(&local_flow);
+                        for &(_, _, _, _, cid) in &local_pos {
+                            out.push(DrawOp::ChildCtx(cid));
+                        }
+                    }
                 }
                 for _ in 0..shape_clips {
                     out.push(DrawOp::PopClip);
                 }
                 if pushed_clip {
                     out.push(DrawOp::PopClip);
+                }
+                for &shader_id in &child_effects {
+                    out.push(DrawOp::PopShaderEffect {
+                        node: child,
+                        shader_id,
+                    });
                 }
             }
         }
@@ -2010,6 +2678,7 @@ fn collect_subtree_ops(
 fn collect_lifted_node_ops(
     tree: &TreeTable,
     layout: &LayoutTable,
+    shaders: &ShaderTable,
     owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
     node: NodeIdx,
@@ -2019,13 +2688,20 @@ fn collect_lifted_node_ops(
     if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
         return;
     }
+    let effects = collect_direct_shader_effects(tree, shaders, node);
+    for &shader_id in effects.iter().rev() {
+        out.push(DrawOp::PushShaderEffect { node, shader_id });
+    }
     let kind = tree.kind(node);
     let pushed_clip = kind == NodeKind::Box
         && (flags.contains(NodeFlags::CLIPS)
             || layout.box_clips_overflow(BoxId(tree.payload(node))));
     if kind == NodeKind::Box {
         let box_id = BoxId(tree.payload(node));
-        if !layout.box_paints(box_id).is_empty() || layout.press_bg_color(box_id).is_some() {
+        if flags.contains(NodeFlags::HAS_BOX_PAINT)
+            || !layout.box_paints(box_id).is_empty()
+            || layout.press_bg_color(box_id).is_some()
+        {
             out.push(DrawOp::BoxPaint { node, box_id });
         }
     }
@@ -2073,11 +2749,23 @@ fn collect_lifted_node_ops(
                 script_id: ScriptId(tree.payload(node)),
             });
         }
+        NodeKind::ShaderDrawable => {
+            out.push(DrawOp::Shader {
+                node,
+                shader_id: ShaderId(tree.payload(node)),
+            });
+        }
+        NodeKind::Model3d => {
+            out.push(DrawOp::Model3d {
+                node,
+                model_id: Model3dId(tree.payload(node)),
+            });
+        }
         _ => {}
     }
     let mut child = tree.first_child(node);
     while child.is_some() {
-        collect_lifted_node_ops(tree, layout, owner_to_clips, clips, child, out);
+        collect_lifted_node_ops(tree, layout, shaders, owner_to_clips, clips, child, out);
         child = tree.next_sibling(child);
     }
     for _ in 0..shape_clips {
@@ -2085,6 +2773,9 @@ fn collect_lifted_node_ops(
     }
     if pushed_clip {
         out.push(DrawOp::PopClip);
+    }
+    for &shader_id in &effects {
+        out.push(DrawOp::PopShaderEffect { node, shader_id });
     }
 }
 
@@ -2137,4 +2828,248 @@ pub(crate) fn text_input_layout_width(
         .copied()
         .unwrap_or(0.0);
     leaf_w.max(parent_w).max(fallback_w)
+}
+
+fn collect_direct_shader_effects(
+    tree: &TreeTable,
+    shaders: &ShaderTable,
+    parent: NodeIdx,
+) -> Vec<ShaderId> {
+    let mut out = Vec::new();
+    let mut c = tree.first_child(parent);
+    while c.is_some() {
+        if tree.kind(c) == NodeKind::ShaderEffect
+            && !tree.flags(c).intersects(NodeFlags::ASLEEP)
+            && !tree.flags(c).intersects(NodeFlags::COLLAPSED)
+        {
+            let sid = ShaderId(tree.payload(c));
+            if shaders.is_effect_active(sid) {
+                out.push(sid);
+            }
+        }
+        c = tree.next_sibling(c);
+    }
+    out
+}
+
+/// Computes local painted bounds of `owner`'s visible subtree in `owner`'s local coordinate space,
+/// expanding beyond `(0, 0, base_w, base_h)` for unclipped overflowing descendants.
+fn box_local_paint_bounds_with_shadows(
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    shapes: &ShapeTable,
+    node: NodeIdx,
+    cw: f32,
+    ch: f32,
+) -> (f32, f32, f32, f32) {
+    let mut min_x = 0.0f32;
+    let mut min_y = 0.0f32;
+    let mut max_x = cw.max(0.0);
+    let mut max_y = ch.max(0.0);
+    if tree.kind(node) == NodeKind::Box {
+        let box_id = BoxId(tree.payload(node));
+        for &paint_id in layout.box_paints(box_id) {
+            let Some(paint) = shapes.paint(paint_id) else {
+                continue;
+            };
+            if !paint.visible {
+                continue;
+            }
+            let spread = paint.shadow_spread.max(0.0);
+            let (blur, ox, oy) = match paint.feather {
+                Some(f) if f.enabled && !f.inner => {
+                    (f.strength.max(0.0) * 3.0, f.offset_x, f.offset_y)
+                }
+                _ if spread > 0.0 => (0.0, 0.0, 0.0),
+                _ => continue,
+            };
+            let expand = spread + blur;
+            min_x = min_x.min(ox - expand);
+            min_y = min_y.min(oy - expand);
+            max_x = max_x.max(cw.max(0.0) + ox + expand);
+            max_y = max_y.max(ch.max(0.0) + oy + expand);
+        }
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+/// Computes the union of visible painted bounds of `owner` and its unclipped
+/// descendants in `owner`'s local coordinate space, including box shadow outsets.
+/// Returns `None` if an unclipped visible `NodeKind::Shape` is encountered whose
+/// vector geometry bounds cannot be conservatively guaranteed without cropping,
+/// allowing the caller to bypass offscreen capture and preserve unshaded pixels.
+#[allow(clippy::too_many_arguments)]
+fn compute_subtree_local_painted_bounds(
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    transforms: &TransformTable,
+    shapes: &ShapeTable,
+    texts: &TextTable,
+    owner: NodeIdx,
+    base_w: f32,
+    base_h: f32,
+    owner_clips: bool,
+) -> Option<(f32, f32, f32, f32)> {
+    let mut bounds =
+        box_local_paint_bounds_with_shadows(tree, layout, shapes, owner, base_w, base_h);
+    if owner_clips {
+        return Some(bounds);
+    }
+    let mut inv_owner = Mat2D::default();
+    if !transforms.world(owner).invert(&mut inv_owner) {
+        return Some(bounds);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        tree: &TreeTable,
+        layout: &LayoutTable,
+        transforms: &TransformTable,
+        shapes: &ShapeTable,
+        texts: &TextTable,
+        inv_owner: Mat2D,
+        node: NodeIdx,
+        bounds: &mut (f32, f32, f32, f32),
+    ) -> bool {
+        let flags = tree.flags(node);
+        if flags.intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0)) {
+            return true;
+        }
+        let kind = tree.kind(node);
+        if kind == NodeKind::Shape && tree.node_is_css_visible(node) {
+            return false;
+        }
+        let (cw, ch) = match kind {
+            NodeKind::Box => {
+                let r = layout.solved_rect(BoxId(tree.payload(node)));
+                (r.width, r.height)
+            }
+            NodeKind::Text => {
+                let r = layout.leaf_solved_rect(node);
+                if r.width > 0.0 || r.height > 0.0 {
+                    (r.width, r.height)
+                } else if let Some(t) = texts.text(TextId(tree.payload(node))) {
+                    (t.width.max(0.0), t.height.max(0.0))
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            NodeKind::Image
+            | NodeKind::Video
+            | NodeKind::TextInput
+            | NodeKind::ScriptedLayout
+            | NodeKind::ShaderDrawable
+            | NodeKind::Model3d => {
+                let r = layout.leaf_solved_rect(node);
+                if r.width > 0.0 || r.height > 0.0 {
+                    (r.width, r.height)
+                } else {
+                    let ni = node.as_usize();
+                    (
+                        transforms.width.get(ni).copied().unwrap_or(0.0),
+                        transforms.height.get(ni).copied().unwrap_or(0.0),
+                    )
+                }
+            }
+            _ => (0.0, 0.0),
+        };
+        if cw > 0.0 && ch > 0.0 && tree.node_is_css_visible(node) {
+            let (lx0, ly0, lx1, ly1) =
+                box_local_paint_bounds_with_shadows(tree, layout, shapes, node, cw, ch);
+            let rel = inv_owner * transforms.world(node);
+            let m = rel.values();
+            for (lx, ly) in [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)] {
+                let px = m[0] * lx + m[2] * ly + m[4];
+                let py = m[1] * lx + m[3] * ly + m[5];
+                if px.is_finite() && py.is_finite() {
+                    bounds.0 = bounds.0.min(px);
+                    bounds.1 = bounds.1.min(py);
+                    bounds.2 = bounds.2.max(px);
+                    bounds.3 = bounds.3.max(py);
+                }
+            }
+        }
+        let clips_descendants = kind == NodeKind::Box
+            && (flags.intersects(NodeFlags(
+                NodeFlags::CLIPS.0 | NodeFlags::HAS_SCROLL.0 | NodeFlags::CLIPS_OVERFLOW.0,
+            )) || layout.box_clips_overflow(BoxId(tree.payload(node))));
+        if clips_descendants {
+            return true;
+        }
+        let mut child = tree.first_child(node);
+        while child.is_some() {
+            if !visit(
+                tree, layout, transforms, shapes, texts, inv_owner, child, bounds,
+            ) {
+                return false;
+            }
+            child = tree.next_sibling(child);
+        }
+        true
+    }
+    let mut child = tree.first_child(owner);
+    while child.is_some() {
+        if !visit(
+            tree,
+            layout,
+            transforms,
+            shapes,
+            texts,
+            inv_owner,
+            child,
+            &mut bounds,
+        ) {
+            return None;
+        }
+        child = tree.next_sibling(child);
+    }
+    Some(bounds)
+}
+
+fn shader_node_dimensions(
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    transforms: &TransformTable,
+    node: NodeIdx,
+) -> (f32, f32) {
+    if tree.kind(node) == NodeKind::Box {
+        let r = layout.solved_rect(BoxId(tree.payload(node)));
+        if r.width > 0.0 && r.height > 0.0 {
+            return (r.width, r.height);
+        }
+    }
+    let leaf = layout.leaf_solved_rect(node);
+    if leaf.width > 0.0 && leaf.height > 0.0 {
+        return (leaf.width, leaf.height);
+    }
+    let parent = tree.parent(node);
+    if parent.is_some() && parent != NodeIdx::ROOT && tree.kind(parent) == NodeKind::Box {
+        let pr = layout.solved_rect(BoxId(tree.payload(parent)));
+        if pr.width > 0.0 && pr.height > 0.0 {
+            return (pr.width, pr.height);
+        }
+        let pw = transforms
+            .width
+            .get(parent.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+        let ph = transforms
+            .height
+            .get(parent.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+        if pw > 0.0 && ph > 0.0 {
+            return (pw, ph);
+        }
+    }
+    let w = transforms
+        .width
+        .get(node.as_usize())
+        .copied()
+        .unwrap_or(0.0);
+    let h = transforms
+        .height
+        .get(node.as_usize())
+        .copied()
+        .unwrap_or(0.0);
+    (w, h)
 }

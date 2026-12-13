@@ -232,6 +232,20 @@ impl GpuCanvasShaderProvenance {
         u64::try_from(artifact.len()).is_ok_and(|size| size == self.artifact_size)
             && <[u8; 32]>::from(Sha256::digest(artifact)) == self.artifact_sha256
     }
+
+    /// Mint provenance for `artifact` bytes after an upper layer admitted trusted
+    /// exporter output.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`Self::for_verified_artifact_digest_unchecked`].
+    #[doc(hidden)]
+    pub unsafe fn for_verified_artifact_bytes_unchecked(artifact: &[u8]) -> Option<Self> {
+        let size = u64::try_from(artifact.len()).ok()?;
+        let digest: [u8; 32] = Sha256::digest(artifact).into();
+        // SAFETY: caller upholds `for_verified_artifact_digest_unchecked` invariants.
+        Some(unsafe { Self::for_verified_artifact_digest_unchecked(size, digest) })
+    }
 }
 
 impl GpuCanvasVulkanSpirVShader {

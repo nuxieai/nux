@@ -10,6 +10,7 @@ pub mod id;
 pub mod input;
 pub mod layout;
 pub mod media;
+pub mod model3d;
 pub mod motion;
 pub mod nxcb;
 pub mod player;
@@ -18,6 +19,7 @@ pub mod scene;
 pub mod script;
 pub mod scroll;
 pub mod semantics;
+pub mod shader;
 pub mod shape;
 pub mod text;
 pub mod transform;
@@ -30,13 +32,17 @@ pub use flight::{
     LiveStepUnitRecord, ResolvedSurfaceFlight, WorldRect,
 };
 pub use id::{
-    BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId,
-    PathId, ScriptId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId,
-    TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
+    BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, Model3dId, NodeId, NodeIdx, ObjectRef,
+    PaintId, PathId, ScriptId, ScrollId, SemanticId, ShaderId, ShapeId, SkinId, StackingCtxId,
+    TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
 };
 pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
 pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
 pub use media::{ImageFit, MediaTable};
+pub use model3d::{
+    Model3dAdvanceStats, Model3dEntry, Model3dEnvironmentPreset, Model3dTable, Model3dToneMapping,
+    RegisteredModel3dAsset,
+};
 pub use motion::{
     InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart, MotionTable, MotionValue,
     PropertyTransitionSpec, PropertyWrite, SmInputError, SpringTransition, StateChangeReport,
@@ -58,8 +64,8 @@ pub use rig::{
 };
 pub use scene::{
     AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, DriverPropertyKind,
-    EngineClipLayer, EngineIslandError, EngineIslandFrame, EngineLiveTextInput, EnginePressKind,
-    EngineScrollRegion, EngineTextEdit, EngineTextEditKind, EngineTextFieldError,
+    ElementBoundsEntry, EngineClipLayer, EngineIslandError, EngineIslandFrame, EngineLiveTextInput,
+    EnginePressKind, EngineScrollRegion, EngineTextEdit, EngineTextEditKind, EngineTextFieldError,
     EngineTextFieldLook, EngineTextGeometryError, EngineTextInputGeometry, EngineTextInputRect,
     EngineTextInputState, EngineTextRunGeometry, EngineVisibleVideo, FrameDrawStats,
     OwnedPropertyValue, PressReport, Scene, StepReport, default_property_value,
@@ -74,6 +80,10 @@ pub use scroll::{
     ScrollEntry, ScrollPhysicsKind, ScrollTable, SwipeDirection, SwipeReport, held_displacement,
 };
 pub use semantics::{SemanticEntry, SemanticNodeSnapshot, SemanticsTable};
+pub use shader::{
+    RegisteredShaderAsset, ShaderAdvanceStats, ShaderEntry, ShaderInputSlot, ShaderInputSlotValue,
+    ShaderNodeRole, ShaderPassEntry, ShaderTable,
+};
 pub use shape::{
     DashSpec, FeatherSpec, GradientSpec, PaintKind, PaintOwner, PathKind, ShapeRebuildStats,
     ShapeTable, TrimSpec, VertexKind,

@@ -98,6 +98,17 @@ impl MediaTable {
         self.images.is_empty()
     }
 
+    /// Look up a decoded [`RenderImage`] registered under `name` (for `ShaderInputImage`).
+    pub fn render_image_by_name(&self, name: &str) -> Option<&dyn RenderImage> {
+        let &id = self.asset_names.get(name)?;
+        self.assets.get(&id).map(|rc| rc.as_ref())
+    }
+
+    /// Look up a decoded [`RenderImage`] registered under numeric `asset_id` (for `ShaderInputImage`).
+    pub fn render_image_by_asset_id(&self, asset_id: u32) -> Option<&dyn RenderImage> {
+        self.assets.get(&asset_id).map(|rc| rc.as_ref())
+    }
+
     /// Register a decoded GPU `RenderImage` under `asset_id`.
     pub fn register_image(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) {
         self.assets.insert(asset_id, image);

@@ -1498,3 +1498,14 @@ impl Default for NxcbBuilder {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_digest_is_nonzero() {
+        assert_ne!(SCHEMA_DIGEST, 0);
+        println!("SCHEMA_DIGEST={SCHEMA_DIGEST:#018x}");
+    }
+}

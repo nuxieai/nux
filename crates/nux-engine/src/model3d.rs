@@ -1,0 +1,996 @@
+//! Flat DOD table (`Model3dTable`) for native `<model3d>` drawables (`63014`)
+//! backed by `nuxie-model3d` (pure-Rust GLB parser, pose evaluator, and orbit physics).
+//!
+//! Zero idle cost when static (`autoRotateSpeed == 0`, no active orbit inertia,
+//! and no playing `animationClip`).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use nux_kernels::math::mat2d::Mat2D;
+use nuxie_model3d::bake::{
+    BakedScene, MAX_BAKED_INDICES, MAX_BAKED_VERTICES, MODEL3D_UBO_BYTE_SIZE,
+    bake_primitive_with_skin, orbit_camera_view_proj, pack_model_globals_ubo, skin_matrices,
+    try_bake_model,
+};
+use nuxie_model3d::{
+    Filter as GlFilter, Model, PBR_SHADER_RSTB, Wrap as GlWrap, math as model_math, pose,
+};
+use nuxie_render_api::{
+    BlendMode, Factory, ImageSampler, Mat2D as RenderMat2D, Model3dAddressMode, Model3dFilterMode,
+    Model3dGpuCache, Model3dMeshPrimitiveData, Model3dPassDraw, Model3dPassParams,
+    Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData, Renderer,
+};
+
+use crate::id::{FastMap, Model3dId, NodeIdx};
+use crate::nxcb::BorrowedValue;
+use crate::tree::TreeTable;
+
+pub const TYPE_MODEL3D_ASSET: u16 = 63013;
+pub const TYPE_MODEL3D: u16 = 63014;
+
+pub const PROP_COMPONENT_NAME: u16 = 4;
+pub const PROP_MODEL3D_ASSET_ID: u16 = 63060;
+pub const PROP_MODEL3D_YAW: u16 = 63061;
+pub const PROP_MODEL3D_PITCH: u16 = 63062;
+pub const PROP_MODEL3D_DISTANCE: u16 = 63063;
+pub const PROP_MODEL3D_FOV: u16 = 63064;
+pub const PROP_MODEL3D_ORBIT_ENABLED: u16 = 63065;
+pub const PROP_MODEL3D_AUTO_ROTATE_SPEED: u16 = 63066;
+pub const PROP_MODEL3D_ENVIRONMENT_PRESET: u16 = 63067;
+pub const PROP_MODEL3D_EXPOSURE: u16 = 63068;
+pub const PROP_MODEL3D_TONE_MAPPING: u16 = 63069;
+pub const PROP_MODEL3D_ANIMATION_CLIP: u16 = 63070;
+pub const PROP_MODEL3D_ANIMATION_TIME: u16 = 63071;
+pub const PROP_MODEL3D_PAUSED: u16 = 63072;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Model3dEnvironmentPreset {
+    Studio = 0,
+    Warm = 1,
+    Cool = 2,
+    Dark = 3,
+}
+
+impl Model3dEnvironmentPreset {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Warm,
+            2 => Self::Cool,
+            3 => Self::Dark,
+            _ => Self::Studio,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Model3dToneMapping {
+    AgX = 0,
+    Aces = 1,
+    Linear = 2,
+}
+
+impl Model3dToneMapping {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Aces,
+            2 => Self::Linear,
+            _ => Self::AgX,
+        }
+    }
+}
+
+/// Pre-baked vertex/index byte buffers for one primitive of a registered GLB asset.
+#[derive(Clone)]
+pub struct BakedPrimitiveBytes {
+    pub vertex_bytes: Vec<u8>,
+    pub index_bytes: Vec<u8>,
+    pub index_count: u32,
+}
+
+/// Registered parsed GLB model asset shared across all referencing `Model3d` nodes.
+#[derive(Clone)]
+pub struct RegisteredModel3dAsset {
+    pub asset_id: u32,
+    pub name: String,
+    pub revision: u64,
+    pub model: Arc<Model>,
+    pub baked: Arc<BakedScene>,
+    pub baked_bytes: Arc<Vec<BakedPrimitiveBytes>>,
+}
+
+pub struct Model3dEntry {
+    pub alive: bool,
+    pub node: NodeIdx,
+    pub name: String,
+    pub asset_id: Option<u32>,
+    pub asset_name: Option<String>,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub fov: f32,
+    pub orbit_enabled: bool,
+    pub auto_rotate_speed: f32,
+    pub environment_preset: Model3dEnvironmentPreset,
+    pub exposure: f32,
+    pub tone_mapping: Model3dToneMapping,
+    pub animation_clip: String,
+    pub animation_time: f32,
+    pub paused: bool,
+    /// Interactive orbit velocity (deg/s) for post-drag inertia decay.
+    pub orbit_vel_yaw: f32,
+    pub orbit_vel_pitch: f32,
+    pub dragging: bool,
+    pub dirty: bool,
+    pub draw_count: u64,
+    pub last_error: Option<String>,
+    pub surface: Model3dSurfaceState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Model3dAdvanceStats {
+    pub ticked: usize,
+    pub needs_redraw: bool,
+}
+
+pub struct Model3dTable {
+    assets: HashMap<u32, RegisteredModel3dAsset>,
+    asset_names: HashMap<String, u32>,
+    models: Vec<Model3dEntry>,
+    free_models: Vec<Model3dId>,
+    node_to_model: FastMap<NodeIdx, Model3dId>,
+    gpu: Model3dGpuCache,
+    /// Captured interactive orbit gesture: `(model_node, pointer_id, last_x, last_y, viewport_height)`.
+    active_orbit: Option<(NodeIdx, i32, f32, f32, f32)>,
+}
+
+impl Default for Model3dTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Model3dTable {
+    pub fn new() -> Self {
+        Self {
+            assets: HashMap::new(),
+            asset_names: HashMap::new(),
+            models: Vec::new(),
+            free_models: Vec::new(),
+            node_to_model: FastMap::default(),
+            gpu: Model3dGpuCache::new(),
+            active_orbit: None,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+
+    /// Registers and parses a `.glb` (or self-contained `.gltf`) asset by `asset_id` and `name`.
+    pub fn register_glb_asset(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        glb_bytes: &[u8],
+    ) -> Result<Arc<Model>, String> {
+        self.register_glb_asset_revision(asset_id, name, glb_bytes, 0)
+    }
+
+    /// Registers and parses a `.glb` asset with a monotonic `revision` tag so
+    /// repeated scene syncs skip unchanged assets.
+    pub fn register_glb_asset_revision(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        glb_bytes: &[u8],
+        revision: u64,
+    ) -> Result<Arc<Model>, String> {
+        if revision != 0
+            && let Some(existing) = self.assets.get(&asset_id)
+            && existing.revision == revision
+        {
+            return Ok(Arc::clone(&existing.model));
+        }
+        let model = Arc::new(nuxie_model3d::read(glb_bytes).map_err(|e| e.to_string())?);
+        let baked = Arc::new(try_bake_model(&model).map_err(|e| e.to_string())?);
+        let baked_bytes = Arc::new(
+            baked
+                .meshes
+                .iter()
+                .map(|m| BakedPrimitiveBytes {
+                    vertex_bytes: m.vertex_bytes(),
+                    index_bytes: m.index_bytes(),
+                    index_count: m.indices.len() as u32,
+                })
+                .collect(),
+        );
+        let name = name.into();
+        if !name.is_empty() {
+            self.asset_names.insert(name.clone(), asset_id);
+        }
+        self.gpu.invalidate_asset(asset_id);
+        self.assets.insert(
+            asset_id,
+            RegisteredModel3dAsset {
+                asset_id,
+                name: name.clone(),
+                revision,
+                model: Arc::clone(&model),
+                baked,
+                baked_bytes,
+            },
+        );
+        for m in &mut self.models {
+            if m.alive && m.asset_name.as_deref() == Some(name.as_str()) {
+                m.asset_id = Some(asset_id);
+                m.dirty = true;
+            }
+        }
+        Ok(model)
+    }
+
+    pub fn registered_asset(&self, asset_id: u32) -> Option<&RegisteredModel3dAsset> {
+        self.assets.get(&asset_id)
+    }
+
+    pub fn alloc_model(&mut self, node: NodeIdx) -> Model3dId {
+        let entry = Model3dEntry {
+            alive: true,
+            node,
+            name: String::new(),
+            asset_id: None,
+            asset_name: None,
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 2.5,
+            fov: 35.0,
+            orbit_enabled: false,
+            auto_rotate_speed: 0.0,
+            environment_preset: Model3dEnvironmentPreset::Studio,
+            exposure: 1.0,
+            tone_mapping: Model3dToneMapping::AgX,
+            animation_clip: String::new(),
+            animation_time: 0.0,
+            paused: false,
+            orbit_vel_yaw: 0.0,
+            orbit_vel_pitch: 0.0,
+            dragging: false,
+            dirty: true,
+            draw_count: 0,
+            last_error: None,
+            surface: Model3dSurfaceState::default(),
+        };
+        let id = if let Some(reused) = self.free_models.pop() {
+            if let Some(slot) = self.models.get_mut(reused.as_usize()) {
+                *slot = entry;
+            }
+            reused
+        } else {
+            let id = Model3dId(self.models.len() as u32);
+            self.models.push(entry);
+            id
+        };
+        self.node_to_model.insert(node, id);
+        id
+    }
+
+    pub fn retire_model(&mut self, id: Model3dId) {
+        let Some(m) = self.models.get_mut(id.as_usize()) else {
+            return;
+        };
+        if !m.alive {
+            return;
+        }
+        m.alive = false;
+        m.surface = Model3dSurfaceState::default();
+        if self.active_orbit.is_some_and(|(n, ..)| n == m.node) {
+            self.active_orbit = None;
+        }
+        self.node_to_model.remove(&m.node);
+        self.free_models.push(id);
+    }
+
+    pub fn model(&self, id: Model3dId) -> Option<&Model3dEntry> {
+        self.models.get(id.as_usize()).filter(|m| m.alive)
+    }
+
+    pub fn model_mut(&mut self, id: Model3dId) -> Option<&mut Model3dEntry> {
+        self.models.get_mut(id.as_usize()).filter(|m| m.alive)
+    }
+
+    pub fn set_model_property(
+        &mut self,
+        id: Model3dId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let resolved_asset = if property == PROP_MODEL3D_ASSET_ID {
+            Some(match value {
+                BorrowedValue::Unsigned(v) => (if v == u32::MAX { None } else { Some(v) }, None),
+                BorrowedValue::Asset(name) | BorrowedValue::Text(name) => {
+                    (self.asset_names.get(name).copied(), Some(name.to_owned()))
+                }
+                _ => (None, None),
+            })
+        } else {
+            None
+        };
+        let Some(m) = self.models.get_mut(id.as_usize()).filter(|m| m.alive) else {
+            return false;
+        };
+        let num = |v: BorrowedValue<'_>| match v {
+            BorrowedValue::Number(f) if f.is_finite() => Some(f),
+            BorrowedValue::Unsigned(u) => Some(u as f32),
+            _ => None,
+        };
+        match property {
+            PROP_COMPONENT_NAME => {
+                if let BorrowedValue::Text(name) = value {
+                    m.name = name.to_owned();
+                    return true;
+                }
+            }
+            PROP_MODEL3D_ASSET_ID => {
+                if let Some((aid, aname)) = resolved_asset {
+                    m.asset_id = aid;
+                    m.asset_name = aname;
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_YAW => {
+                if let Some(v) = num(value) {
+                    m.yaw = v;
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_PITCH => {
+                if let Some(v) = num(value) {
+                    m.pitch = v.clamp(-85.0, 85.0);
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_DISTANCE => {
+                if let Some(v) = num(value) {
+                    m.distance = v.clamp(0.25, 100.0);
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_FOV => {
+                if let Some(v) = num(value) {
+                    m.fov = v.clamp(10.0, 120.0);
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_ORBIT_ENABLED => {
+                if let BorrowedValue::Bool(b) = value {
+                    m.orbit_enabled = b;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_AUTO_ROTATE_SPEED => {
+                if let Some(v) = num(value) {
+                    m.auto_rotate_speed = v;
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_ENVIRONMENT_PRESET => {
+                if let BorrowedValue::Unsigned(v) = value {
+                    m.environment_preset = Model3dEnvironmentPreset::from_u32(v);
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_EXPOSURE => {
+                if let Some(v) = num(value) {
+                    m.exposure = v.clamp(0.0, 16.0);
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_TONE_MAPPING => {
+                if let BorrowedValue::Unsigned(v) = value {
+                    m.tone_mapping = Model3dToneMapping::from_u32(v);
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_ANIMATION_CLIP => {
+                if let BorrowedValue::Text(clip) = value {
+                    m.animation_clip = clip.to_owned();
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_ANIMATION_TIME => {
+                if let Some(v) = num(value) {
+                    m.animation_time = v.max(0.0);
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_PAUSED => {
+                if let BorrowedValue::Bool(b) = value {
+                    m.paused = b;
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Applies an interactive pointer orbit drag delta in pixels on `node`
+    /// (when `orbit_enabled == true`), returning true if it changed orientation.
+    pub fn apply_orbit_drag(
+        &mut self,
+        node: NodeIdx,
+        dx_px: f32,
+        dy_px: f32,
+        viewport_height: f32,
+        dt: f32,
+    ) -> bool {
+        let Some(&id) = self.node_to_model.get(&node) else {
+            return false;
+        };
+        let Some(m) = self.models.get_mut(id.as_usize()).filter(|m| m.alive) else {
+            return false;
+        };
+        if !m.orbit_enabled || viewport_height <= 0.0 {
+            return false;
+        }
+        // Full drag across viewport height = 360 deg turn (matching nuxie-model3d::orbit).
+        let deg_per_px = 360.0 / viewport_height;
+        let dyaw = dx_px * deg_per_px;
+        let dpitch = dy_px * deg_per_px;
+        m.yaw = (m.yaw + dyaw).rem_euclid(360.0);
+        m.pitch = (m.pitch + dpitch).clamp(-85.0, 85.0);
+        m.dragging = true;
+        if dt > 1e-4 {
+            m.orbit_vel_yaw = (dyaw / dt).clamp(-1800.0, 1800.0);
+            m.orbit_vel_pitch = (dpitch / dt).clamp(-1800.0, 1800.0);
+        }
+        m.dirty = true;
+        true
+    }
+
+    pub fn end_orbit_drag(&mut self, node: NodeIdx) {
+        if let Some(&id) = self.node_to_model.get(&node)
+            && let Some(m) = self.models.get_mut(id.as_usize()).filter(|m| m.alive)
+        {
+            m.dragging = false;
+        }
+    }
+
+    /// Returns true if `node` is a live, awake, visible `<model3d>` with orbit enabled.
+    pub fn can_orbit_node(&self, node: NodeIdx, tree: &TreeTable) -> bool {
+        if self.active_orbit.is_some() {
+            return false;
+        }
+        let Some(&id) = self.node_to_model.get(&node) else {
+            return false;
+        };
+        let Some(m) = self
+            .models
+            .get(id.as_usize())
+            .filter(|m| m.alive && m.orbit_enabled)
+        else {
+            return false;
+        };
+        tree.node_is_awake_in_tree(m.node) && tree.node_is_css_visible(m.node)
+    }
+
+    /// Captures pointer-down on the specific hit-tested `<model3d>` `node`
+    /// (arbitrated through `InputTable::hit_test` so clipped or covered models
+    /// never steal presses).
+    pub fn pointer_down_for_node(
+        &mut self,
+        node: NodeIdx,
+        x: f32,
+        y: f32,
+        pointer_id: i32,
+        tree: &TreeTable,
+        layout: &crate::layout::LayoutTable,
+        transforms: &crate::transform::TransformTable,
+    ) -> Option<NodeIdx> {
+        if !self.can_orbit_node(node, tree) {
+            return None;
+        }
+        let leaf = layout.leaf_solved_rect(node);
+        let height = if leaf.height > 0.0 {
+            leaf.height
+        } else {
+            let th = transforms
+                .height
+                .get(node.as_usize())
+                .copied()
+                .unwrap_or(0.0);
+            if th > 0.0 {
+                th
+            } else {
+                let parent = tree.parent(node);
+                if parent.is_some() && tree.kind(parent).is_layout_box() {
+                    layout
+                        .solved_rect(crate::id::BoxId(tree.payload(parent)))
+                        .height
+                } else {
+                    0.0
+                }
+            }
+        };
+        if height <= 0.0 {
+            return None;
+        }
+        if let Some(&id) = self.node_to_model.get(&node)
+            && let Some(m) = self.models.get_mut(id.as_usize())
+        {
+            m.dragging = true;
+            m.orbit_vel_yaw = 0.0;
+            m.orbit_vel_pitch = 0.0;
+        }
+        self.active_orbit = Some((node, pointer_id, x, y, height));
+        Some(node)
+    }
+
+    /// Captures pointer-down on the topmost live, awake, visible `<model3d>`
+    /// whose `orbit_enabled == true` and whose parent layout box contains `(x, y)`.
+    pub fn pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        pointer_id: i32,
+        tree: &TreeTable,
+        layout: &crate::layout::LayoutTable,
+        transforms: &crate::transform::TransformTable,
+    ) -> Option<NodeIdx> {
+        if self.models.is_empty() || self.active_orbit.is_some() {
+            return None;
+        }
+        let mut hit: Option<(NodeIdx, f32)> = None;
+        for m in self.models.iter().rev() {
+            if !m.alive || !m.orbit_enabled {
+                continue;
+            }
+            let box_node = tree.parent(m.node);
+            if !box_node.is_some() || !tree.kind(box_node).is_layout_box() {
+                continue;
+            }
+            if !tree.node_is_awake_in_tree(box_node) || !tree.node_is_css_visible(box_node) {
+                continue;
+            }
+            let rect = layout.solved_rect(crate::id::BoxId(tree.payload(box_node)));
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            let world = transforms.world(box_node);
+            let mut inv = Mat2D::default();
+            if !world.invert(&mut inv) {
+                continue;
+            }
+            let mv = inv.values();
+            let lx = mv[0] * x + mv[2] * y + mv[4];
+            let ly = mv[1] * x + mv[3] * y + mv[5];
+            if lx >= 0.0 && lx <= rect.width && ly >= 0.0 && ly <= rect.height {
+                hit = Some((m.node, rect.height));
+                break;
+            }
+        }
+        let (node, height) = hit?;
+        if let Some(&id) = self.node_to_model.get(&node)
+            && let Some(m) = self.models.get_mut(id.as_usize())
+        {
+            m.dragging = true;
+            m.orbit_vel_yaw = 0.0;
+            m.orbit_vel_pitch = 0.0;
+        }
+        self.active_orbit = Some((node, pointer_id, x, y, height));
+        Some(node)
+    }
+
+    /// Returns `true` if `pointer_id` is currently captured by an interactive orbit drag.
+    pub fn is_orbit_pointer(&self, pointer_id: i32) -> bool {
+        self.active_orbit
+            .is_some_and(|(_, cap_id, ..)| cap_id == pointer_id)
+    }
+
+    /// Updates an active interactive `<model3d>` orbit drag on pointer move.
+    pub fn pointer_move(&mut self, x: f32, y: f32, dt: f32, pointer_id: i32) -> Option<NodeIdx> {
+        let (node, cap_id, last_x, last_y, height) = self.active_orbit?;
+        if cap_id != pointer_id {
+            return None;
+        }
+        let dx = x - last_x;
+        let dy = y - last_y;
+        self.active_orbit = Some((node, cap_id, x, y, height));
+        self.apply_orbit_drag(node, dx, dy, height, dt);
+        Some(node)
+    }
+
+    /// Releases an active `<model3d>` orbit drag (preserving velocity for coasting inertia).
+    pub fn pointer_up(&mut self, pointer_id: i32) -> Option<NodeIdx> {
+        let (node, cap_id, ..) = self.active_orbit?;
+        if cap_id != pointer_id {
+            return None;
+        }
+        self.active_orbit = None;
+        self.end_orbit_drag(node);
+        Some(node)
+    }
+
+    /// Cancels any active `<model3d>` orbit drag without coasting inertia.
+    pub fn pointer_cancel(&mut self, pointer_id: Option<i32>) {
+        let Some((node, cap_id, ..)) = self.active_orbit else {
+            return;
+        };
+        if pointer_id.is_some_and(|id| id != cap_id) {
+            return;
+        }
+        self.active_orbit = None;
+        if let Some(&id) = self.node_to_model.get(&node)
+            && let Some(m) = self.models.get_mut(id.as_usize()).filter(|m| m.alive)
+        {
+            m.dragging = false;
+            m.orbit_vel_yaw = 0.0;
+            m.orbit_vel_pitch = 0.0;
+        }
+    }
+
+    /// Returns true if any live, awake, unpaused model has active motion
+    /// (auto-rotation, post-release orbit inertia, or a matching glTF clip).
+    pub fn has_active_motion(&self, tree: &TreeTable) -> bool {
+        self.models.iter().any(|m| {
+            if !m.alive || m.paused || !tree.node_is_awake_in_tree(m.node) {
+                return false;
+            }
+            let auto_rot = m.auto_rotate_speed.abs() > 1e-4 && !m.dragging;
+            let coast =
+                !m.dragging && (m.orbit_vel_yaw.abs() > 1.0 || m.orbit_vel_pitch.abs() > 1.0);
+            let clip = !m.animation_clip.is_empty()
+                && m.asset_id
+                    .and_then(|aid| self.assets.get(&aid))
+                    .is_some_and(|asset| {
+                        asset.model.animations.iter().any(|a| {
+                            a.name.as_deref() == Some(m.animation_clip.as_str()) && a.duration > 0.0
+                        })
+                    });
+            auto_rot || coast || clip
+        })
+    }
+
+    /// Advances auto-rotation, orbit inertia decay, and glTF animation clips ONLY
+    /// for live, awake, unpaused models with active motion. Static models cost 0.
+    /// When `dt == 0.0`, reports active motion (`needs_redraw`) without mutating pose.
+    pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> Model3dAdvanceStats {
+        if self.models.is_empty() || !dt.is_finite() || dt < 0.0 {
+            return Model3dAdvanceStats::default();
+        }
+        if dt == 0.0 {
+            let has_motion = self.has_active_motion(tree);
+            return Model3dAdvanceStats {
+                ticked: usize::from(has_motion),
+                needs_redraw: has_motion,
+            };
+        }
+        let mut stats = Model3dAdvanceStats::default();
+        for m in &mut self.models {
+            if !m.alive || m.paused {
+                continue;
+            }
+            if !tree.node_is_awake_in_tree(m.node) {
+                continue;
+            }
+            let mut moved = false;
+            if m.auto_rotate_speed.abs() > 1e-4 && !m.dragging {
+                m.yaw = (m.yaw + m.auto_rotate_speed * dt).rem_euclid(360.0);
+                moved = true;
+            }
+            if !m.dragging && (m.orbit_vel_yaw.abs() > 1.0 || m.orbit_vel_pitch.abs() > 1.0) {
+                m.yaw = (m.yaw + m.orbit_vel_yaw * dt).rem_euclid(360.0);
+                m.pitch = (m.pitch + m.orbit_vel_pitch * dt).clamp(-85.0, 85.0);
+                let decay = (-4.5 * dt).exp();
+                m.orbit_vel_yaw *= decay;
+                m.orbit_vel_pitch *= decay;
+                if m.orbit_vel_yaw.abs() <= 1.0 {
+                    m.orbit_vel_yaw = 0.0;
+                }
+                if m.orbit_vel_pitch.abs() <= 1.0 {
+                    m.orbit_vel_pitch = 0.0;
+                }
+                moved = true;
+            }
+            if !m.animation_clip.is_empty()
+                && let Some(asset) = m.asset_id.and_then(|aid| self.assets.get(&aid))
+                && let Some(anim) = asset
+                    .model
+                    .animations
+                    .iter()
+                    .find(|a| a.name.as_deref() == Some(m.animation_clip.as_str()))
+            {
+                let dur = anim.duration;
+                if dur > 0.0 {
+                    m.animation_time = (m.animation_time + dt) % dur;
+                    moved = true;
+                }
+            }
+            if moved {
+                m.dirty = true;
+                stats.ticked += 1;
+                stats.needs_redraw = true;
+            }
+        }
+        stats
+    }
+
+    /// Evaluates and draws a `Model3d` node at `(width, height)` with `world` transform.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_model(
+        &mut self,
+        id: Model3dId,
+        width: f32,
+        height: f32,
+        world: Mat2D,
+        opacity: f32,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        if width <= 0.0 || height <= 0.0 || opacity <= 0.0 {
+            return false;
+        }
+        let Some(entry) = self.models.get(id.as_usize()).filter(|m| m.alive) else {
+            return false;
+        };
+        let Some(aid) = entry.asset_id else {
+            return false;
+        };
+        let Some(asset) = self.assets.get(&aid) else {
+            return false;
+        };
+
+        let pixel_w = (width.round() as u32).clamp(1, 4096);
+        let pixel_h = (height.round() as u32).clamp(1, 4096);
+        let aspect = (width / height).max(0.01);
+        let (view_proj, eye) =
+            orbit_camera_view_proj(entry.yaw, entry.pitch, entry.distance, entry.fov, aspect);
+        let norm_mat = asset.baked.normalization_matrix();
+
+        // Evaluate animated node world matrices if an active animation clip matches.
+        let animated_worlds = if !entry.animation_clip.is_empty() {
+            asset
+                .model
+                .animations
+                .iter()
+                .position(|a| a.name.as_deref() == Some(entry.animation_clip.as_str()))
+                .map(|anim_idx| {
+                    let locals =
+                        pose::animated_locals(&asset.model, anim_idx, entry.animation_time);
+                    asset.model.world_matrices(&locals)
+                })
+        } else {
+            None
+        };
+
+        let env_preset = entry.environment_preset as u8;
+        let tone_map = entry.tone_mapping as u8;
+        let exposure = entry.exposure;
+
+        // If an animation clip is playing, evaluate animated skinning matrices
+        // and deform any skinned draw vertices dynamically.
+        let animated_skins: Vec<Vec<model_math::Matrix>> = if let Some(ref worlds) = animated_worlds
+        {
+            (0..asset.model.skins.len())
+                .map(|s| skin_matrices(&asset.model, s, worlds))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut ubo_storage: Vec<[u8; MODEL3D_UBO_BYTE_SIZE]> =
+            Vec::with_capacity(asset.baked.draws.len());
+        struct DrawMeta {
+            mesh_index: usize,
+            alpha_blend: bool,
+            double_sided: bool,
+            mirrored: bool,
+            sort_depth: f32,
+            base_color_texture: Option<usize>,
+            metallic_roughness_texture: Option<usize>,
+            emissive_texture: Option<usize>,
+        }
+        let mut draw_meta: Vec<DrawMeta> = Vec::with_capacity(asset.baked.draws.len());
+        let mut dynamic_vertex_storage: Vec<Option<Vec<u8>>> =
+            Vec::with_capacity(asset.baked.draws.len());
+
+        for draw in &asset.baked.draws {
+            let (raw_world, mirrored, dyn_verts) = if let Some(skin_idx) = draw.skin {
+                let dyn_bytes = if let Some(mats) = animated_skins.get(skin_idx)
+                    && let Some(baked_mesh) = asset.baked.meshes.get(draw.mesh_index)
+                    && let Some(mesh) = asset.model.meshes.get(baked_mesh.mesh)
+                    && let Some(prim) = mesh.primitives.get(baked_mesh.primitive)
+                    && let Ok((verts, _, _)) = bake_primitive_with_skin(
+                        prim,
+                        Some(mats),
+                        MAX_BAKED_VERTICES,
+                        MAX_BAKED_INDICES,
+                    ) {
+                    let mut bytes = Vec::with_capacity(
+                        verts.len() * nuxie_model3d::bake::PbrVertex::STRIDE_BYTES,
+                    );
+                    for v in &verts {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    Some(bytes)
+                } else {
+                    None
+                };
+                (model_math::IDENTITY, draw.mirrored, dyn_bytes)
+            } else {
+                let w = animated_worlds
+                    .as_ref()
+                    .and_then(|worlds| worlds.get(draw.node).copied())
+                    .unwrap_or(draw.world);
+                let mir = if animated_worlds.is_some() {
+                    model_math::determinant3(&w) < 0.0
+                } else {
+                    draw.mirrored
+                };
+                (w, mir, None)
+            };
+
+            let model_mat = model_math::multiply(&norm_mat, &raw_world);
+            let local_center = asset
+                .baked
+                .meshes
+                .get(draw.mesh_index)
+                .map_or([0.0, 0.0, 0.0], |m| m.local_center);
+            let world_center = model_math::transform_point(&model_mat, local_center);
+            let dx = world_center[0] - eye[0];
+            let dy = world_center[1] - eye[1];
+            let dz = world_center[2] - eye[2];
+            let sort_depth = dx * dx + dy * dy + dz * dz;
+
+            ubo_storage.push(pack_model_globals_ubo(
+                &view_proj,
+                &model_mat,
+                eye,
+                exposure,
+                draw.base_color,
+                draw.emissive,
+                draw.metallic,
+                draw.roughness,
+                draw.alpha_mode,
+                draw.alpha_cutoff,
+                tone_map,
+                env_preset,
+                draw.base_uv_xform,
+                draw.mr_uv_xform,
+                draw.emissive_uv_xform,
+                draw.uv_rotations,
+            ));
+            draw_meta.push(DrawMeta {
+                mesh_index: draw.mesh_index,
+                alpha_blend: draw.alpha_blend,
+                double_sided: draw.double_sided,
+                mirrored,
+                sort_depth,
+                base_color_texture: draw.base_color_texture,
+                metallic_roughness_texture: draw.metallic_roughness_texture,
+                emissive_texture: draw.emissive_texture,
+            });
+            dynamic_vertex_storage.push(dyn_verts);
+        }
+
+        let prim_views: Vec<Model3dMeshPrimitiveData<'_>> = asset
+            .baked_bytes
+            .iter()
+            .map(|b| Model3dMeshPrimitiveData {
+                vertex_bytes: &b.vertex_bytes,
+                index_bytes: &b.index_bytes,
+                index_count: b.index_count,
+            })
+            .collect();
+
+        let map_wrap = |w: GlWrap| match w {
+            GlWrap::Repeat => Model3dAddressMode::Repeat,
+            GlWrap::MirroredRepeat => Model3dAddressMode::MirroredRepeat,
+            GlWrap::ClampToEdge => Model3dAddressMode::ClampToEdge,
+        };
+        let map_filter = |f: GlFilter| match f {
+            GlFilter::Nearest => Model3dFilterMode::Nearest,
+            GlFilter::Linear => Model3dFilterMode::Linear,
+        };
+        let texture_views: Vec<Model3dTextureData<'_>> = asset
+            .model
+            .textures
+            .iter()
+            .map(|tex| {
+                let image_bytes = asset
+                    .model
+                    .images
+                    .get(tex.image)
+                    .map(|img| img.bytes.as_slice())
+                    .unwrap_or(&[]);
+                Model3dTextureData {
+                    image_bytes,
+                    sampler: Model3dSamplerSpec {
+                        wrap_u: map_wrap(tex.sampler.wrap_s),
+                        wrap_v: map_wrap(tex.sampler.wrap_t),
+                        min_filter: map_filter(tex.sampler.min_filter),
+                        mag_filter: map_filter(tex.sampler.mag_filter),
+                    },
+                }
+            })
+            .collect();
+
+        let draws: Vec<Model3dPassDraw<'_>> = draw_meta
+            .iter()
+            .enumerate()
+            .map(|(idx, meta)| Model3dPassDraw {
+                primitive_index: meta.mesh_index,
+                ubo_bytes: &ubo_storage[idx],
+                alpha_blend: meta.alpha_blend,
+                double_sided: meta.double_sided,
+                mirrored: meta.mirrored,
+                sort_depth: meta.sort_depth,
+                dynamic_vertex_bytes: dynamic_vertex_storage[idx].as_deref(),
+                base_color_texture: meta.base_color_texture,
+                metallic_roughness_texture: meta.metallic_roughness_texture,
+                emissive_texture: meta.emissive_texture,
+            })
+            .collect();
+
+        let pass_params = Model3dPassParams {
+            asset_id: aid,
+            pbr_shader_rstb: PBR_SHADER_RSTB,
+            primitives: &prim_views,
+            textures: &texture_views,
+            draws: &draws,
+            width: pixel_w,
+            height: pixel_h,
+        };
+
+        let (rendered_canvas, err) = if let Some(entry_mut) = self.models.get_mut(id.as_usize()) {
+            match self
+                .gpu
+                .execute_pass(factory, &mut entry_mut.surface, &pass_params)
+            {
+                Ok(canvas) => (canvas, None),
+                Err(e) => (None, Some(e)),
+            }
+        } else {
+            return false;
+        };
+
+        if let Some(entry_mut) = self.models.get_mut(id.as_usize()) {
+            entry_mut.dirty = false;
+            entry_mut.draw_count = entry_mut.draw_count.saturating_add(1);
+            entry_mut.last_error = err;
+        }
+
+        if let Some(canvas) = rendered_canvas {
+            let scale_x = width / pixel_w as f32;
+            let scale_y = height / pixel_h as f32;
+            let xform = world * Mat2D::from_scale(scale_x, scale_y);
+            renderer.save();
+            renderer.transform(RenderMat2D(*xform.values()));
+            let img = canvas.borrow().render_image();
+            renderer.draw_image(
+                Some(img.as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                opacity.clamp(0.0, 1.0),
+            );
+            renderer.restore();
+        }
+        true
+    }
+}
