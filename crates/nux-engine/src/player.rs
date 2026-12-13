@@ -333,10 +333,47 @@ impl EngineAssetStore {
         (asset_id, true)
     }
 
-    fn register_model3d(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
+    fn register_model3d(
+        &mut self,
+        explicit_id: Option<u32>,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> (u32, bool) {
         self.revision = self.revision.saturating_add(1);
         let entry_rev = self.revision;
-        if let Some(&slot) = self.model3d_by_name.get(name) {
+        if let Some(id) = explicit_id {
+            if let Some(slot) = self.models3d.iter().position(|e| e.asset_id == id) {
+                let prev_name = std::mem::replace(&mut self.models3d[slot].name, name.to_owned());
+                if !prev_name.is_empty()
+                    && prev_name != name
+                    && self.model3d_by_name.get(&prev_name) == Some(&slot)
+                {
+                    self.model3d_by_name.remove(&prev_name);
+                }
+                let entry = &mut self.models3d[slot];
+                entry.bytes = bytes;
+                entry.revision = entry_rev;
+                if !name.is_empty() {
+                    self.model3d_by_name.insert(name.to_owned(), slot);
+                }
+                return (entry.asset_id, false);
+            }
+            self.note_external_id(id);
+            let slot = self.models3d.len();
+            self.models3d.push(StoredModel3d {
+                asset_id: id,
+                name: name.to_owned(),
+                bytes,
+                revision: entry_rev,
+            });
+            if !name.is_empty() {
+                self.model3d_by_name.insert(name.to_owned(), slot);
+            }
+            return (id, true);
+        }
+        if !name.is_empty()
+            && let Some(&slot) = self.model3d_by_name.get(name)
+        {
             let entry = &mut self.models3d[slot];
             entry.bytes = bytes;
             entry.revision = entry_rev;
@@ -350,7 +387,9 @@ impl EngineAssetStore {
             bytes,
             revision: entry_rev,
         });
-        self.model3d_by_name.insert(name.to_owned(), slot);
+        if !name.is_empty() {
+            self.model3d_by_name.insert(name.to_owned(), slot);
+        }
         (asset_id, true)
     }
 
@@ -672,7 +711,20 @@ impl EngineFile {
 
     /// Register or update a binary glTF (`.glb`) 3D model asset by name. Returns `(asset_id, is_new)`.
     pub fn register_model3d(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
-        self.assets.borrow_mut().register_model3d(name, bytes)
+        self.assets.borrow_mut().register_model3d(None, name, bytes)
+    }
+
+    /// Register or update a binary glTF (`.glb`) 3D model asset with an explicit
+    /// numeric `asset_id` and `name`. Returns `(asset_id, is_new)`.
+    pub fn register_model3d_with_id(
+        &mut self,
+        asset_id: u32,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> (u32, bool) {
+        self.assets
+            .borrow_mut()
+            .register_model3d(Some(asset_id), name, bytes)
     }
 
     /// Look up registered `.glb` model payload bytes by name.
@@ -821,6 +873,12 @@ pub enum EnginePointerEvent {
     Up {
         x: f32,
         y: f32,
+        pointer_id: i32,
+    },
+    UpWithIdle {
+        x: f32,
+        y: f32,
+        idle_dt: f32,
         pointer_id: i32,
     },
     Cancel {
@@ -1266,6 +1324,25 @@ impl EnginePlayer {
                 }
                 EnginePointerEvent::Up { x, y, pointer_id } => {
                     let out = self.scene.pointer_up_with_id(x, y, pointer_id);
+                    pointer_hit |=
+                        out.hit.is_some() || out.slide.is_some() || out.orbit_active.is_some();
+                    if out.clicked_node.is_some()
+                        || out.swipe.is_some()
+                        || out.slide.is_some()
+                        || out.orbit_active.is_some()
+                    {
+                        taken_pointer = true;
+                    }
+                }
+                EnginePointerEvent::UpWithIdle {
+                    x,
+                    y,
+                    idle_dt,
+                    pointer_id,
+                } => {
+                    let out = self
+                        .scene
+                        .pointer_up_with_id_and_idle(x, y, pointer_id, idle_dt);
                     pointer_hit |=
                         out.hit.is_some() || out.slide.is_some() || out.orbit_active.is_some();
                     if out.clicked_node.is_some()

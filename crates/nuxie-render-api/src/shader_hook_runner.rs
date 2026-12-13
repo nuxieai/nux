@@ -26,9 +26,9 @@ use nuxie_ore_metal::types::{
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::nxif::{NuxFrameUniforms, ShaderGeometryKind, ShaderHookKind, ShaderInterface};
 use crate::shader_asset::{
-    RstbIndex, WEBGL2_BINDING_MAP_TARGET, WEBGL2_FRAGMENT_FIXUP_TARGET, WEBGL2_SOURCE_TARGET,
-    WEBGL2_VERTEX_FIXUP_TARGET, WGSL_BINDING_MAP_TARGET, WGSL_SOURCE_TARGET, decode_binding_map,
-    decode_per_entry_glsl, decode_whole_module_wgsl,
+    RSTB_MAGIC, RstbIndex, WEBGL2_BINDING_MAP_TARGET, WEBGL2_FRAGMENT_FIXUP_TARGET,
+    WEBGL2_SOURCE_TARGET, WEBGL2_VERTEX_FIXUP_TARGET, WGSL_BINDING_MAP_TARGET, WGSL_SOURCE_TARGET,
+    decode_binding_map, decode_per_entry_glsl, decode_whole_module_wgsl,
 };
 use crate::{
     Factory, GpuCanvasAppleMetalShader, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
@@ -918,9 +918,18 @@ pub(crate) fn decode_hook_artifact(
     provenance: Option<GpuCanvasShaderProvenance>,
     profile: GpuCanvasShaderProfile,
 ) -> Result<GpuCanvasShaderArtifact, String> {
+    let portable_enveloped: std::borrow::Cow<'_, [u8]> =
+        if artifact_bytes.starts_with(&RSTB_MAGIC.to_le_bytes()) {
+            let mut framed = Vec::with_capacity(artifact_bytes.len() + 1);
+            framed.push(0);
+            framed.extend_from_slice(artifact_bytes);
+            std::borrow::Cow::Owned(framed)
+        } else {
+            std::borrow::Cow::Borrowed(artifact_bytes)
+        };
     match profile {
         GpuCanvasShaderProfile::WebGpu => {
-            let index = RstbIndex::parse(artifact_bytes).map_err(|e| e.to_string())?;
+            let index = RstbIndex::parse(&portable_enveloped).map_err(|e| e.to_string())?;
             let source = index
                 .variant(WGSL_SOURCE_TARGET)
                 .ok_or_else(|| "shader hook missing WGSL source variant".to_owned())?;
@@ -937,7 +946,7 @@ pub(crate) fn decode_hook_artifact(
             .map_err(|e| e.to_string())
         }
         GpuCanvasShaderProfile::WebGl2 => {
-            let index = RstbIndex::parse(artifact_bytes).map_err(|e| e.to_string())?;
+            let index = RstbIndex::parse(&portable_enveloped).map_err(|e| e.to_string())?;
             let source = index
                 .variant(WEBGL2_SOURCE_TARGET)
                 .ok_or_else(|| "shader hook missing WebGL2 source variant".to_owned())?;

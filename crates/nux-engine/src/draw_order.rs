@@ -6,6 +6,8 @@
 //! ordering, `ClippingShape`, `BoxShadow` spread, `Feather` offsets, and
 //! `TrimPath`/`DashPath` per-paint effect paths.
 
+use std::collections::HashSet;
+
 use nux_kernels::css_layout::paint::{
     BorderStyle, add_overflow_clip, border_marks, box_border, inner_radii,
 };
@@ -167,6 +169,61 @@ struct ActiveShaderEffectCapture {
     opacity: f32,
     /// Cumulative ancestor capture opacity (for removing inherited opacity from children).
     world_opacity: f32,
+    /// Tracks whether `end_canvas_content` has already been called so `Drop` can
+    /// unwind abandoned captures safely without double-ending.
+    finished: bool,
+}
+
+impl ActiveShaderEffectCapture {
+    fn finish_content(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        // Drop the scoped content renderer BEFORE ending the content bracket.
+        drop(self.renderer.take());
+        if let (Some(host), Some(canvas)) = (self.host.as_ref(), self.canvas.as_ref()) {
+            host.borrow_mut().end_canvas_content(canvas);
+        }
+    }
+}
+
+impl Drop for ActiveShaderEffectCapture {
+    fn drop(&mut self) {
+        self.finish_content();
+    }
+}
+
+fn unwind_effect_stack(stack: &mut Vec<ActiveShaderEffectCapture>) {
+    while let Some(mut capture) = stack.pop() {
+        capture.finish_content();
+    }
+}
+
+fn build_marker_ancestors(tree: &TreeTable, marker_nodes: &[NodeIdx]) -> HashSet<NodeIdx> {
+    let mut ancestors = HashSet::new();
+    for &marker in marker_nodes {
+        let mut cursor = marker;
+        while cursor.is_some() && ancestors.insert(cursor) {
+            cursor = tree.parent(cursor);
+        }
+    }
+    ancestors
+}
+
+/// Returns `(clips_x, clips_y)` for `node`. `ClippingShape` / `ScrollConstraint`
+/// clip both axes; CSS `overflow-x` / `overflow-y` clip their respective axis
+/// independently so one-axis clips clamp descendant bounds on the clipped axis
+/// without clipping the visible axis during `ShaderEffect` capture estimation.
+fn box_clip_axes(tree: &TreeTable, layout: &LayoutTable, node: NodeIdx) -> (bool, bool) {
+    if tree.kind(node) != NodeKind::Box {
+        return (false, false);
+    }
+    let flags = tree.flags(node);
+    if flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::HAS_SCROLL.0)) {
+        return (true, true);
+    }
+    layout.box_overflow_axes(BoxId(tree.payload(node)))
 }
 
 impl DrawOrder {
@@ -527,6 +584,13 @@ impl DrawOrder {
 
     /// Collect a flattened CSS paint-order stream with explicit container brackets
     /// (`EnterContainer`/`LeaveContainer`) and `Marker` entries for `marker_nodes`.
+    /// Collect a flattened CSS paint-order op stream with container brackets and
+    /// explicit `Marker` entries for interleaved host rendering.
+    ///
+    /// Any `ShaderEffect` whose subtree contains a `marker_nodes` entry is
+    /// omitted from capture bracketing so interleaved native islands and
+    /// recording callbacks draw in exact z-order without offscreen hijacking.
+    /// Any unclosed capture from an abandoned prior pass is unwound in LIFO order.
     pub fn collect_interleaved_ops(
         &mut self,
         tree: &TreeTable,
@@ -536,7 +600,8 @@ impl DrawOrder {
         marker_nodes: &[NodeIdx],
     ) -> Vec<InterleavedDrawOp> {
         let _ = self.rebuild_dirty(tree, layout, flights, shaders);
-        self.interleaved_effect_stack.clear();
+        unwind_effect_stack(&mut self.interleaved_effect_stack);
+        let marker_ancestors = build_marker_ancestors(tree, marker_nodes);
         let mut out = Vec::new();
         self.collect_interleaved_ctx(
             StackingCtxId::ROOT,
@@ -544,6 +609,7 @@ impl DrawOrder {
             flights,
             shaders,
             marker_nodes,
+            &marker_ancestors,
             &mut out,
         );
         out
@@ -551,6 +617,11 @@ impl DrawOrder {
 
     /// Execute one single [`DrawOp`] into `renderer`, carrying active
     /// `ShaderEffect` capture scopes across sequential interleaved calls.
+    ///
+    /// When `factory.ore()` is `None` (non-direct recording or callback
+    /// renderers without an ORE GPU device), `PushShaderEffect` cleanly bypasses
+    /// offscreen capture so all subtree draw callbacks fire directly into
+    /// `renderer` without corruption or hijacking.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_single_op(
         &mut self,
@@ -590,10 +661,12 @@ impl DrawOrder {
             factory,
             &mut effect_stack,
             &mut stats,
+            true,
         );
         self.interleaved_effect_stack = effect_stack;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_interleaved_ctx(
         &self,
         ctx_id: StackingCtxId,
@@ -601,6 +674,7 @@ impl DrawOrder {
         flights: &FlightTable,
         shaders: &ShaderTable,
         marker_nodes: &[NodeIdx],
+        marker_ancestors: &HashSet<NodeIdx>,
         out: &mut Vec<InterleavedDrawOp>,
     ) {
         let Some(owner) = self
@@ -665,6 +739,7 @@ impl DrawOrder {
             owner,
             ctx_id,
             marker_nodes,
+            marker_ancestors,
             &mut flow,
             &mut neg_ctxs,
             &mut pos_ctxs,
@@ -694,7 +769,11 @@ impl DrawOrder {
                     .then(a.3.cmp(&b.3))
             });
         }
-        let owner_effects = collect_direct_shader_effects(tree, shaders, owner);
+        let owner_effects = if marker_ancestors.contains(&owner) {
+            Vec::new()
+        } else {
+            collect_direct_shader_effects(tree, shaders, owner)
+        };
         for &shader_id in owner_effects.iter().rev() {
             out.push(InterleavedDrawOp::Op(DrawOp::PushShaderEffect {
                 node: owner,
@@ -709,24 +788,56 @@ impl DrawOrder {
                 out.push(e);
             }
             for &(_, _, cid) in &neg_ctxs {
-                self.collect_interleaved_ctx(cid, tree, flights, shaders, marker_nodes, out);
+                self.collect_interleaved_ctx(
+                    cid,
+                    tree,
+                    flights,
+                    shaders,
+                    marker_nodes,
+                    marker_ancestors,
+                    out,
+                );
             }
             if flow.len() >= 2 {
                 out.extend_from_slice(&flow[1..flow.len() - 1]);
             }
             for &(_, _, _, _, cid) in &pos_ctxs {
-                self.collect_interleaved_ctx(cid, tree, flights, shaders, marker_nodes, out);
+                self.collect_interleaved_ctx(
+                    cid,
+                    tree,
+                    flights,
+                    shaders,
+                    marker_nodes,
+                    marker_ancestors,
+                    out,
+                );
             }
             if let Some(l) = leave {
                 out.push(l);
             }
         } else {
             for &(_, _, cid) in &neg_ctxs {
-                self.collect_interleaved_ctx(cid, tree, flights, shaders, marker_nodes, out);
+                self.collect_interleaved_ctx(
+                    cid,
+                    tree,
+                    flights,
+                    shaders,
+                    marker_nodes,
+                    marker_ancestors,
+                    out,
+                );
             }
             out.extend_from_slice(&flow);
             for &(_, _, _, _, cid) in &pos_ctxs {
-                self.collect_interleaved_ctx(cid, tree, flights, shaders, marker_nodes, out);
+                self.collect_interleaved_ctx(
+                    cid,
+                    tree,
+                    flights,
+                    shaders,
+                    marker_nodes,
+                    marker_ancestors,
+                    out,
+                );
             }
         }
         for &shader_id in &owner_effects {
@@ -746,6 +857,7 @@ impl DrawOrder {
         parent: NodeIdx,
         current_ctx: StackingCtxId,
         marker_nodes: &[NodeIdx],
+        marker_ancestors: &HashSet<NodeIdx>,
         out: &mut Vec<InterleavedDrawOp>,
         neg_ctxs: &mut Vec<(i32, usize, StackingCtxId)>,
         pos_ctxs: &mut Vec<(bool, i32, f32, usize, StackingCtxId)>,
@@ -784,7 +896,11 @@ impl DrawOrder {
                     }
                 } else {
                     let kind = tree.kind(child);
-                    let child_effects = collect_direct_shader_effects(tree, shaders, child);
+                    let child_effects = if marker_ancestors.contains(&child) {
+                        Vec::new()
+                    } else {
+                        collect_direct_shader_effects(tree, shaders, child)
+                    };
                     for &shader_id in child_effects.iter().rev() {
                         out.push(InterleavedDrawOp::Op(DrawOp::PushShaderEffect {
                             node: child,
@@ -926,6 +1042,7 @@ impl DrawOrder {
                                 child,
                                 current_ctx,
                                 marker_nodes,
+                                marker_ancestors,
                                 out,
                                 neg_ctxs,
                                 pos_ctxs,
@@ -942,6 +1059,7 @@ impl DrawOrder {
                                 child,
                                 current_ctx,
                                 marker_nodes,
+                                marker_ancestors,
                                 &mut local_flow,
                                 &mut local_neg,
                                 &mut local_pos,
@@ -960,6 +1078,7 @@ impl DrawOrder {
                                     flights,
                                     shaders,
                                     marker_nodes,
+                                    marker_ancestors,
                                     out,
                                 );
                             }
@@ -971,6 +1090,7 @@ impl DrawOrder {
                                     flights,
                                     shaders,
                                     marker_nodes,
+                                    marker_ancestors,
                                     out,
                                 );
                             }
@@ -1080,6 +1200,7 @@ impl DrawOrder {
                 );
             }
         }
+        unwind_effect_stack(&mut effect_stack);
         stats
     }
 
@@ -1123,6 +1244,7 @@ impl DrawOrder {
                 factory,
                 effect_stack,
                 stats,
+                false,
             );
         }
     }
@@ -1179,6 +1301,7 @@ impl DrawOrder {
                 factory,
                 effect_stack,
                 stats,
+                false,
             );
         }
     }
@@ -1203,6 +1326,7 @@ impl DrawOrder {
         factory: &mut dyn Factory,
         effect_stack: &mut Vec<ActiveShaderEffectCapture>,
         stats: &mut DrawStats,
+        interleaved: bool,
     ) {
         match op {
             DrawOp::PushShaderEffect { node, shader_id } => {
@@ -1228,12 +1352,7 @@ impl DrawOrder {
                     let pad = shaders.effect_sample_offset(shader_id);
                     let res_scale = shaders.effect_resolution_scale(shader_id);
                     let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
-                    let owner_clips = tree.kind(node) == NodeKind::Box
-                        && (flags.intersects(NodeFlags(
-                            NodeFlags::CLIPS.0
-                                | NodeFlags::HAS_SCROLL.0
-                                | NodeFlags::CLIPS_OVERFLOW.0,
-                        )) || layout.box_clips_overflow(BoxId(tree.payload(node))));
+                    let owner_clip_axes = box_clip_axes(tree, layout, node);
                     let painted_bounds = compute_subtree_local_painted_bounds(
                         tree,
                         layout,
@@ -1243,11 +1362,15 @@ impl DrawOrder {
                         node,
                         base_w,
                         base_h,
-                        owner_clips,
+                        owner_clip_axes,
                     );
                     let mut captured_host = None;
                     let mut captured_canvas = None;
                     let mut captured_renderer = None;
+                    // In interleaved single-op mode without an ORE device, bypass offscreen
+                    // capture so non-direct recording/callback renderers receive all subtree
+                    // draw callbacks directly rather than being hijacked into an unshaded canvas.
+                    let allow_capture = !interleaved || factory.ore().is_some();
                     let (w, h, world) = if let Some((b_min_x, b_min_y, b_max_x, b_max_y)) =
                         painted_bounds
                     {
@@ -1258,7 +1381,8 @@ impl DrawOrder {
                         let w = (max_x - min_x).max(0.0);
                         let h = (max_y - min_y).max(0.0);
                         let world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
-                        if w > 0.0
+                        if allow_capture
+                            && w > 0.0
                             && h > 0.0
                             && let Some(host) = factory.canvas_content_host()
                         {
@@ -1266,12 +1390,12 @@ impl DrawOrder {
                             let req_w = (w * res_scale).ceil();
                             let req_h = (h * res_scale).ceil();
                             // Only capture when the target fits within both max_dim and the
-                            // 64 MiB combined capture + shader output budget.
+                            // unified 64 MiB capture + per-pass shader target budget.
                             if req_w <= max_dim as f32 && req_h <= max_dim as f32 {
                                 let target_w = req_w.max(1.0) as u32;
                                 let target_h = req_h.max(1.0) as u32;
                                 let total_bytes = shaders
-                                    .effect_total_target_bytes(shader_id, target_w, target_h);
+                                    .effect_total_target_bytes(shader_id, w, h, target_w, target_h);
                                 if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES {
                                     let made_canvas =
                                         host.borrow_mut().make_content_canvas(target_w, target_h);
@@ -1319,6 +1443,7 @@ impl DrawOrder {
                         world,
                         opacity: composite_opacity,
                         world_opacity,
+                        finished: false,
                     });
                 }
                 return;
@@ -1336,13 +1461,7 @@ impl DrawOrder {
                     .is_some_and(|c| c.shader_id == shader_id)
                     && let Some(mut capture) = effect_stack.pop()
                 {
-                    // Drop the scoped content renderer BEFORE ending the content bracket.
-                    drop(capture.renderer.take());
-                    if let (Some(host), Some(canvas)) =
-                        (capture.host.as_ref(), capture.canvas.as_ref())
-                    {
-                        host.borrow_mut().end_canvas_content(canvas);
-                    }
+                    capture.finish_content();
                     // If capture itself failed, the subtree already drew directly into the active
                     // renderer; bypass the shader rather than drawing an empty/broken effect.
                     let Some(canvas) = capture.canvas.as_ref() else {
@@ -2908,17 +3027,30 @@ fn compute_subtree_local_painted_bounds(
     owner: NodeIdx,
     base_w: f32,
     base_h: f32,
-    owner_clips: bool,
+    owner_clip_axes: (bool, bool),
 ) -> Option<(f32, f32, f32, f32)> {
     let mut bounds =
         box_local_paint_bounds_with_shadows(tree, layout, shapes, owner, base_w, base_h);
-    if owner_clips {
+    let (owner_clip_x, owner_clip_y) = owner_clip_axes;
+    if owner_clip_x && owner_clip_y {
         return Some(bounds);
     }
     let mut inv_owner = Mat2D::default();
     if !transforms.world(owner).invert(&mut inv_owner) {
         return Some(bounds);
     }
+    let initial_clip_x = owner_clip_x.then_some((0.0, base_w.max(0.0)));
+    let initial_clip_y = owner_clip_y.then_some((0.0, base_h.max(0.0)));
+
+    #[inline]
+    fn intersect_interval(a: Option<(f32, f32)>, b: (f32, f32)) -> Option<(f32, f32)> {
+        let (b0, b1) = if b.0 <= b.1 { b } else { (b.1, b.0) };
+        match a {
+            Some((a0, a1)) => Some((a0.max(b0), a1.min(b1))),
+            None => Some((b0, b1)),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn visit(
         tree: &TreeTable,
@@ -2928,6 +3060,8 @@ fn compute_subtree_local_painted_bounds(
         texts: &TextTable,
         inv_owner: Mat2D,
         node: NodeIdx,
+        clip_x: Option<(f32, f32)>,
+        clip_y: Option<(f32, f32)>,
         bounds: &mut (f32, f32, f32, f32),
     ) -> bool {
         let flags = tree.flags(node);
@@ -2972,33 +3106,78 @@ fn compute_subtree_local_painted_bounds(
             }
             _ => (0.0, 0.0),
         };
+        let rel = inv_owner * transforms.world(node);
+        let m = rel.values();
         if cw > 0.0 && ch > 0.0 && tree.node_is_css_visible(node) {
             let (lx0, ly0, lx1, ly1) =
                 box_local_paint_bounds_with_shadows(tree, layout, shapes, node, cw, ch);
-            let rel = inv_owner * transforms.world(node);
-            let m = rel.values();
+            let mut nmin_x = f32::INFINITY;
+            let mut nmin_y = f32::INFINITY;
+            let mut nmax_x = f32::NEG_INFINITY;
+            let mut nmax_y = f32::NEG_INFINITY;
             for (lx, ly) in [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)] {
                 let px = m[0] * lx + m[2] * ly + m[4];
                 let py = m[1] * lx + m[3] * ly + m[5];
                 if px.is_finite() && py.is_finite() {
-                    bounds.0 = bounds.0.min(px);
-                    bounds.1 = bounds.1.min(py);
-                    bounds.2 = bounds.2.max(px);
-                    bounds.3 = bounds.3.max(py);
+                    nmin_x = nmin_x.min(px);
+                    nmin_y = nmin_y.min(py);
+                    nmax_x = nmax_x.max(px);
+                    nmax_y = nmax_y.max(py);
+                }
+            }
+            if nmin_x <= nmax_x && nmin_y <= nmax_y {
+                let (cx0, cx1) = match clip_x {
+                    Some((lo, hi)) => (nmin_x.max(lo), nmax_x.min(hi)),
+                    None => (nmin_x, nmax_x),
+                };
+                let (cy0, cy1) = match clip_y {
+                    Some((lo, hi)) => (nmin_y.max(lo), nmax_y.min(hi)),
+                    None => (nmin_y, nmax_y),
+                };
+                if cx0 < cx1 && cy0 < cy1 {
+                    bounds.0 = bounds.0.min(cx0);
+                    bounds.1 = bounds.1.min(cy0);
+                    bounds.2 = bounds.2.max(cx1);
+                    bounds.3 = bounds.3.max(cy1);
                 }
             }
         }
-        let clips_descendants = kind == NodeKind::Box
-            && (flags.intersects(NodeFlags(
-                NodeFlags::CLIPS.0 | NodeFlags::HAS_SCROLL.0 | NodeFlags::CLIPS_OVERFLOW.0,
-            )) || layout.box_clips_overflow(BoxId(tree.payload(node))));
-        if clips_descendants {
+        let (dcx, dcy) = box_clip_axes(tree, layout, node);
+        if dcx && dcy {
             return true;
+        }
+        let mut next_clip_x = clip_x;
+        let mut next_clip_y = clip_y;
+        if (dcx || dcy) && m[1].abs() <= 1e-5 && m[2].abs() <= 1e-5 {
+            let bx0 = m[4];
+            let bx1 = m[0] * cw.max(0.0) + m[4];
+            let by0 = m[5];
+            let by1 = m[3] * ch.max(0.0) + m[5];
+            if dcx && bx0.is_finite() && bx1.is_finite() {
+                next_clip_x = intersect_interval(next_clip_x, (bx0, bx1));
+            }
+            if dcy && by0.is_finite() && by1.is_finite() {
+                next_clip_y = intersect_interval(next_clip_y, (by0, by1));
+            }
+            if next_clip_x.is_some_and(|(lo, hi)| lo >= hi)
+                || next_clip_y.is_some_and(|(lo, hi)| lo >= hi)
+            {
+                return true;
+            }
         }
         let mut child = tree.first_child(node);
         while child.is_some() {
             if !visit(
-                tree, layout, transforms, shapes, texts, inv_owner, child, bounds,
+                tree,
+                layout,
+                transforms,
+                shapes,
+                texts,
+                inv_owner,
+                child,
+                next_clip_x,
+                next_clip_y,
+                bounds,
             ) {
                 return false;
             }
@@ -3016,6 +3195,8 @@ fn compute_subtree_local_painted_bounds(
             texts,
             inv_owner,
             child,
+            initial_clip_x,
+            initial_clip_y,
             &mut bounds,
         ) {
             return None;

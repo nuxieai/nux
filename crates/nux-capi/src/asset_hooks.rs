@@ -412,6 +412,7 @@ pub type NuxAssetKind = u32;
 pub const NUX_ASSET_KIND_IMAGE: NuxAssetKind = 1;
 pub const NUX_ASSET_KIND_FONT: NuxAssetKind = 2;
 pub const NUX_ASSET_KIND_AUDIO: NuxAssetKind = 3;
+pub const NUX_ASSET_KIND_MODEL3D: NuxAssetKind = 4;
 pub const NUX_ASSET_ID_NONE: u32 = u32::MAX;
 
 #[repr(C)]
@@ -577,6 +578,7 @@ fn asset_kind(type_name: &str) -> Option<NuxAssetKind> {
         "ImageAsset" => Some(NUX_ASSET_KIND_IMAGE),
         "FontAsset" => Some(NUX_ASSET_KIND_FONT),
         "AudioAsset" => Some(NUX_ASSET_KIND_AUDIO),
+        "Model3dAsset" => Some(NUX_ASSET_KIND_MODEL3D),
         _ => None,
     }
 }
@@ -596,8 +598,8 @@ fn validate_asset_hook_policy(hooks: NuxAssetHooks) -> Result<NuxAssetHooks, Ass
 
 pub(crate) struct ExternalAssetBytes {
     pub(crate) kind: NuxAssetKind,
-    #[allow(dead_code)]
-    pub(crate) authored_id: u32,
+    pub(crate) ordinal: usize,
+    pub(crate) authored_id: Option<u32>,
     pub(crate) name: String,
     pub(crate) bytes: Vec<u8>,
 }
@@ -697,7 +699,8 @@ pub(crate) fn prepare_assets(
         if is_external {
             external_assets.push(ExternalAssetBytes {
                 kind,
-                authored_id: asset_id.ok_or(AssetImportError::InvalidExternalAsset)?,
+                ordinal: entry.ordinal,
+                authored_id: asset_id,
                 name,
                 bytes: asset_bytes,
             });
@@ -972,6 +975,20 @@ where
                         NUX_ASSET_KIND_IMAGE => engine_file
                             .register_image(&ext.name, &ext.bytes, 0.0, 0.0)
                             .map(|_| ()),
+                        NUX_ASSET_KIND_MODEL3D => {
+                            if let Some(asset_id) = ext
+                                .authored_id
+                                .or_else(|| converted.asset_id_for_ordinal(ext.ordinal))
+                            {
+                                engine_file
+                                    .register_model3d_with_id(asset_id, &ext.name, &ext.bytes)
+                                    .map(|_| ())
+                            } else {
+                                engine_file
+                                    .register_model3d(&ext.name, &ext.bytes)
+                                    .map(|_| ())
+                            }
+                        }
                         _ => Ok(()),
                     };
                     if let Err(status) = res {
@@ -2351,6 +2368,147 @@ mod tests {
             assert_eq!(probe.ownership.retains.load(Ordering::Relaxed), 4);
             assert_eq!(probe.ownership.releases.load(Ordering::Relaxed), 4);
         }
+    }
+
+    #[test]
+    fn model3d_external_asset_import_inspects_and_registers_glb_bytes() {
+        let mut glb_bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            glb_bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let glb_json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            glb_bin.len()
+        );
+        let mut glb_json = glb_json_str.into_bytes();
+        while glb_json.len() % 4 != 0 {
+            glb_json.push(b' ');
+        }
+        let glb_total = 12 + 8 + glb_json.len() + 8 + glb_bin.len();
+        let mut glb = Vec::with_capacity(glb_total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(glb_total as u32).to_le_bytes());
+        glb.extend_from_slice(&(glb_json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&glb_json);
+        glb.extend_from_slice(&(glb_bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&glb_bin);
+
+        // Build a minimal `.riv` with an external `Model3dAsset` (type key 63013, assetId=7).
+        let model3d_riv = external_asset_file("Model3dAsset", 7);
+
+        // 1. Inspect metadata catalog: recognized as MODEL3D, "glb", external bytes provider.
+        let model3d_meta = super::super::FileMetadataCatalog::assets_from_bytes(&model3d_riv)
+            .expect("Model3dAsset catalog metadata");
+        assert_eq!(model3d_meta.len(), 1);
+        assert_eq!(
+            model3d_meta[0].kind,
+            super::super::NUX_FILE_ASSET_KIND_MODEL3D
+        );
+        assert_eq!(model3d_meta[0].file_extension.as_ref(), b"glb");
+        assert_eq!(
+            model3d_meta[0].required_provider_flags,
+            super::super::NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES
+        );
+
+        // 2. Import via `nux_file_import_with_assets` using `lookup_external_asset`.
+        let mut probe = LookupProbe {
+            ownership: OwnershipProbe::default(),
+            bytes: glb.clone(),
+            expected_kind: NUX_ASSET_KIND_MODEL3D,
+            calls: 0,
+            nested_status: NuxStatus::Ok,
+        };
+        let hooks = NuxAssetHooks {
+            context: std::ptr::from_mut(&mut probe).cast(),
+            lookup_external_asset: Some(lookup_fixture_asset),
+            ..NuxAssetHooks::default()
+        };
+        let mut file = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_import_with_assets(
+                    model3d_riv.as_ptr(),
+                    model3d_riv.len(),
+                    &hooks,
+                    &mut file,
+                    &mut result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        assert_eq!(probe.calls, 1);
+        assert_eq!(probe.ownership.retains.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.ownership.releases.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            unsafe { super::super::nux_capi_result_free(result) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { super::super::nux_file_free(file) }, NuxStatus::Ok);
+
+        // 3. External `Model3dAsset` WITHOUT an authored `assetId` property must still
+        // import cleanly and bind using the converter's ordinal fallback key.
+        let mut unnumbered_riv = b"RIVE".to_vec();
+        push_var_uint(&mut unnumbered_riv, 7);
+        push_var_uint(&mut unnumbered_riv, 0);
+        push_var_uint(&mut unnumbered_riv, 1_824);
+        push_var_uint(&mut unnumbered_riv, 0);
+        push_object(&mut unnumbered_riv, "Backboard", |_| {});
+        push_object(&mut unnumbered_riv, "Model3dAsset", |_| {});
+        push_object(&mut unnumbered_riv, "Artboard", |_| {});
+        push_object(&mut unnumbered_riv, "LayoutComponent", |b| {
+            push_var_uint(b, u64::from(property_key("LayoutComponent", "parentId")));
+            push_var_uint(b, 0);
+        });
+        push_object(&mut unnumbered_riv, "Model3d", |b| {
+            push_var_uint(b, u64::from(property_key("Model3d", "parentId")));
+            push_var_uint(b, 1);
+            push_var_uint(b, u64::from(property_key("Model3d", "modelAssetId")));
+            push_var_uint(b, 0);
+        });
+        let mut probe_unnumbered = LookupProbe {
+            ownership: OwnershipProbe::default(),
+            bytes: glb,
+            expected_kind: NUX_ASSET_KIND_MODEL3D,
+            calls: 0,
+            nested_status: NuxStatus::Ok,
+        };
+        let hooks_unnumbered = NuxAssetHooks {
+            context: std::ptr::from_mut(&mut probe_unnumbered).cast(),
+            lookup_external_asset: Some(lookup_fixture_asset),
+            ..NuxAssetHooks::default()
+        };
+        let mut file2 = ptr::null_mut();
+        let mut result2 = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_import_with_assets(
+                    unnumbered_riv.as_ptr(),
+                    unnumbered_riv.len(),
+                    &hooks_unnumbered,
+                    &mut file2,
+                    &mut result2,
+                )
+            },
+            NuxStatus::Ok
+        );
+        assert_eq!(probe_unnumbered.calls, 1);
+        assert_eq!(
+            probe_unnumbered.ownership.retains.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            probe_unnumbered.ownership.releases.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            unsafe { super::super::nux_capi_result_free(result2) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { super::super::nux_file_free(file2) }, NuxStatus::Ok);
     }
 }
 

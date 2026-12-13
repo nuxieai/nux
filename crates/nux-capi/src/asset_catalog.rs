@@ -19,6 +19,7 @@ pub enum NuxFileAssetKind {
     Script = 4,
     Shader = 5,
     Video = 6,
+    Model3d = 7,
 }
 
 pub const NUX_FILE_ASSET_KIND_IMAGE: u32 = NuxFileAssetKind::Image as u32;
@@ -28,6 +29,7 @@ pub const NUX_FILE_ASSET_KIND_BLOB: u32 = NuxFileAssetKind::Blob as u32;
 pub const NUX_FILE_ASSET_KIND_SCRIPT: u32 = NuxFileAssetKind::Script as u32;
 pub const NUX_FILE_ASSET_KIND_VIDEO: u32 = NuxFileAssetKind::Video as u32;
 pub const NUX_FILE_ASSET_KIND_SHADER: u32 = NuxFileAssetKind::Shader as u32;
+pub const NUX_FILE_ASSET_KIND_MODEL3D: u32 = NuxFileAssetKind::Model3d as u32;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -168,7 +170,7 @@ pub(crate) unsafe fn copy_expected_descriptors(
             ));
         }
         if descriptor.ordinal != copied.len()
-            || descriptor.kind > NUX_FILE_ASSET_KIND_VIDEO
+            || descriptor.kind > NUX_FILE_ASSET_KIND_MODEL3D
             || descriptor.has_authored_id > 1
             || descriptor.is_embedded > 1
             || descriptor.has_contents_record > 1

@@ -34,6 +34,8 @@
 
 
 
+
+
 #define NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES (1 << 0)
 
 #define NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE (1 << 1)
@@ -648,6 +650,7 @@ enum NuxFileAssetKind
   NUX_FILE_ASSET_KIND_SCRIPT = 4,
   NUX_FILE_ASSET_KIND_SHADER = 5,
   NUX_FILE_ASSET_KIND_VIDEO = 6,
+  NUX_FILE_ASSET_KIND_MODEL3D = 7,
 };
 #ifndef __cplusplus
 typedef uint32_t NuxFileAssetKind;
@@ -2975,6 +2978,10 @@ typedef struct NuxViewModelSnapshotValueView {
 #define NUX_ASSET_KIND_IMAGE 1
 #endif
 
+#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
+#define NUX_ASSET_KIND_MODEL3D 4
+#endif
+
 #if (defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__)))
 #define NUX_METAL_DRAWABLE_STATE_AVAILABLE 0
 #endif
@@ -3481,6 +3488,16 @@ NuxStatus nux_file_register_image(struct NuxFile *file,
                                   size_t len,
                                   float width,
                                   float height);
+
+/**
+ * Register or update a binary glTF (`.glb`) 3D model asset by name directly on
+ * `file`. Validates the `.glb` payload before updating `file`; returns
+ * `NuxStatus::ImportError` when `bytes` is not a valid binary glTF asset.
+ */
+NuxStatus nux_file_register_model3d(struct NuxFile *file,
+                                    struct NuxStringView name,
+                                    const uint8_t *bytes,
+                                    size_t len);
 
 /**
  * Register or update caller-authenticated enveloped Luau script bytecode by

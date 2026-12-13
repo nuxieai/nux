@@ -305,6 +305,38 @@ impl EngineFileBackend {
         ))
     }
 
+    pub(crate) fn register_model3d(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), NuxStatus> {
+        if name.is_empty() || bytes.is_empty() {
+            return Err(NuxStatus::InvalidArgument);
+        }
+        nuxie::engine::Model3dTable::validate_glb(bytes).map_err(|_| NuxStatus::ImportError)?;
+        Ok(self
+            .engine
+            .borrow_mut()
+            .register_model3d(name, bytes.to_vec()))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn register_model3d_with_id(
+        &self,
+        asset_id: u32,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), NuxStatus> {
+        if bytes.is_empty() {
+            return Err(NuxStatus::InvalidArgument);
+        }
+        nuxie::engine::Model3dTable::validate_glb(bytes).map_err(|_| NuxStatus::ImportError)?;
+        Ok(self
+            .engine
+            .borrow_mut()
+            .register_model3d_with_id(asset_id, name, bytes.to_vec()))
+    }
+
     pub(crate) fn register_empty_artboard(
         &self,
         name: &str,
@@ -357,6 +389,7 @@ impl EngineFileBackend {
             factory: Rc::clone(&self.factory),
             semantics_enabled: false,
             semantic_version: 1,
+            last_pointer_timestamps: std::collections::HashMap::new(),
         })
     }
 }
@@ -367,6 +400,7 @@ pub(crate) struct EngineOccurrence {
     pub(crate) factory: Rc<RefCell<Box<dyn Factory>>>,
     pub(crate) semantics_enabled: bool,
     pub(crate) semantic_version: u64,
+    pub(crate) last_pointer_timestamps: std::collections::HashMap<i32, f32>,
 }
 
 impl EngineOccurrence {
@@ -705,28 +739,23 @@ pub(crate) fn run_engine_step(
 
     let mut pointer_events = Vec::new();
     let mut pointer_ids = Vec::new();
+    let mut next_pointer_timestamps: Option<std::collections::HashMap<i32, f32>> = None;
     if step.pointer_count > 0 {
         if step.pointer_count > super::NUX_PLAYER_STEP_MAX_POINTERS {
             return Err(NuxStatus::LimitExceeded);
         }
         let slice = unsafe { super::borrowed_slice(step.pointers, step.pointer_count)? };
-        let mut last_ts: Option<f32> = None;
+        let mut ts_map = occ.last_pointer_timestamps.clone();
         for ev in slice {
             if !ev.x.is_finite() || !ev.y.is_finite() {
                 return Err(NuxStatus::InvalidArgument);
             }
-            let dt = match last_ts {
-                Some(prev) if ev.timestamp_seconds.is_finite() => {
-                    (ev.timestamp_seconds - prev).max(0.0)
-                }
-                _ => 0.0,
-            };
-            if ev.timestamp_seconds.is_finite() {
-                last_ts = Some(ev.timestamp_seconds);
-            }
             pointer_ids.push(ev.pointer_id);
             match ev.kind {
                 NUX_PLAYER_POINTER_KIND_DOWN => {
+                    if ev.timestamp_seconds.is_finite() {
+                        ts_map.insert(ev.pointer_id, ev.timestamp_seconds);
+                    }
                     pointer_events.push(EnginePointerEvent::Down {
                         x: ev.x,
                         y: ev.y,
@@ -734,6 +763,18 @@ pub(crate) fn run_engine_step(
                     });
                 }
                 NUX_PLAYER_POINTER_KIND_MOVE => {
+                    let prev_ts = ts_map.get(&ev.pointer_id).copied();
+                    let dt = match prev_ts {
+                        Some(prev)
+                            if ev.timestamp_seconds.is_finite() && ev.timestamp_seconds > prev =>
+                        {
+                            ev.timestamp_seconds - prev
+                        }
+                        _ => 0.0,
+                    };
+                    if prev_ts.is_some() && ev.timestamp_seconds.is_finite() {
+                        ts_map.insert(ev.pointer_id, ev.timestamp_seconds);
+                    }
                     pointer_events.push(EnginePointerEvent::Move {
                         x: ev.x,
                         y: ev.y,
@@ -742,13 +783,24 @@ pub(crate) fn run_engine_step(
                     });
                 }
                 NUX_PLAYER_POINTER_KIND_UP => {
-                    pointer_events.push(EnginePointerEvent::Up {
+                    let prev_ts = ts_map.remove(&ev.pointer_id);
+                    let release_idle_dt = match prev_ts {
+                        Some(prev)
+                            if ev.timestamp_seconds.is_finite() && ev.timestamp_seconds > prev =>
+                        {
+                            ev.timestamp_seconds - prev
+                        }
+                        _ => 0.0,
+                    };
+                    pointer_events.push(EnginePointerEvent::UpWithIdle {
                         x: ev.x,
                         y: ev.y,
+                        idle_dt: release_idle_dt,
                         pointer_id: ev.pointer_id,
                     });
                 }
                 NUX_PLAYER_POINTER_KIND_EXIT => {
+                    ts_map.remove(&ev.pointer_id);
                     pointer_events.push(EnginePointerEvent::Cancel {
                         pointer_id: ev.pointer_id,
                     });
@@ -756,6 +808,7 @@ pub(crate) fn run_engine_step(
                 _ => return Err(NuxStatus::InvalidArgument),
             }
         }
+        next_pointer_timestamps = Some(ts_map);
     }
 
     let mut focus_inputs = Vec::new();
@@ -910,6 +963,10 @@ pub(crate) fn run_engine_step(
 
     if step.focus_input_count > 0 && player_kind != super::NuxPlayerKind::StateMachine {
         return Err(NuxStatus::NotFound);
+    }
+
+    if let Some(ts_map) = next_pointer_timestamps {
+        occ.last_pointer_timestamps = ts_map;
     }
 
     let rev_before = occ.player.scene.revision();
