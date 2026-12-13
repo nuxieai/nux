@@ -1561,6 +1561,40 @@ pub(crate) fn find_input_box_text_input(tree: &TreeTable, node: NodeIdx) -> Opti
     None
 }
 
+/// Stacking sort key `(tier, z_index, above_rank)` matching `draw_order.rs`
+/// paint order (`0` = negative z-index stacking context, `1` = normal in-flow,
+/// `2` = non-negative z-index / opacity stacking context, `3` = `fadeOutside == 3`).
+/// Returns `None` for normal in-flow children so the common case stays zero-alloc.
+#[inline]
+fn child_stacking_key(
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    child: NodeIdx,
+) -> Option<(u8, i32, f32)> {
+    if tree.kind(child) != NodeKind::Box {
+        return None;
+    }
+    let box_id = BoxId(tree.payload(child));
+    let z_opt = layout.z_index(box_id);
+    let fade_outside = layout.fade_outside(box_id);
+    let is_ctx = tree.flags(child).contains(NodeFlags::IS_STACKING_CTX)
+        || z_opt.is_some()
+        || fade_outside == 3;
+    if !is_ctx {
+        return None;
+    }
+    let z_index = z_opt.unwrap_or(0);
+    let above_rank = layout.above_rank(box_id);
+    let tier = if fade_outside == 3 {
+        3
+    } else if z_index < 0 {
+        0
+    } else {
+        2
+    };
+    Some((tier, z_index, above_rank))
+}
+
 fn hit_test_subtree(
     tree: &TreeTable,
     transforms: &TransformTable,
@@ -1593,13 +1627,53 @@ fn hit_test_subtree(
         }
     }
 
-    // Visit children in reverse sibling (front-to-back paint) order.
-    let mut child = tree.last_child(node);
-    while child.is_some() {
-        if let Some(hit) = hit_test_subtree(tree, transforms, layout, texts, child, point) {
-            return Some(hit);
+    // Visit children in front-to-back paint order (matching draw_order.rs).
+    // Zero-allocation fast path when there is at most one child or no sibling
+    // establishes a stacking context with custom z-index/ordering.
+    let mut needs_stacking_sort = false;
+    let mut child_count = 0usize;
+    let mut scan = tree.last_child(node);
+    while scan.is_some() {
+        child_count += 1;
+        if child_stacking_key(tree, layout, scan).is_some() {
+            needs_stacking_sort = true;
+            if child_count >= 2 {
+                break;
+            }
         }
-        child = tree.prev_sibling(child);
+        scan = tree.prev_sibling(scan);
+    }
+
+    if !needs_stacking_sort || child_count <= 1 {
+        let mut child = tree.last_child(node);
+        while child.is_some() {
+            if let Some(hit) = hit_test_subtree(tree, transforms, layout, texts, child, point) {
+                return Some(hit);
+            }
+            child = tree.prev_sibling(child);
+        }
+    } else {
+        let mut ordered: Vec<(u8, i32, f32, usize, NodeIdx)> = Vec::new();
+        let mut rev_idx = 0usize;
+        let mut child = tree.last_child(node);
+        while child.is_some() {
+            let (tier, z_index, above_rank) =
+                child_stacking_key(tree, layout, child).unwrap_or((1, 0, 0.0));
+            ordered.push((tier, z_index, above_rank, rev_idx, child));
+            rev_idx += 1;
+            child = tree.prev_sibling(child);
+        }
+        ordered.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        for &(_, _, _, _, child) in &ordered {
+            if let Some(hit) = hit_test_subtree(tree, transforms, layout, texts, child, point) {
+                return Some(hit);
+            }
+        }
     }
 
     // Self hit test for pressable text runs, boxes, and text inputs.

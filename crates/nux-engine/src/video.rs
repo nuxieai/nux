@@ -556,6 +556,7 @@ impl VideoTable {
             v.muted = true;
             v.paused = false;
             v.playback_or_seek_started = true;
+            v.state = VideoPlaybackState::Ready;
         }
     }
 
@@ -1054,7 +1055,9 @@ impl VideoTable {
                 || v.ended
                 || matches!(
                     v.state,
-                    VideoPlaybackState::Failed | VideoPlaybackState::Disposed
+                    VideoPlaybackState::Opening
+                        | VideoPlaybackState::Failed
+                        | VideoPlaybackState::Disposed
                 )
             {
                 continue;
@@ -1177,11 +1180,15 @@ impl VideoTable {
                 }
             }
             7 => {
-                if v.reentry == 1 {
-                    v.position = v.loop_start;
+                let was_playing = v.wants_play();
+                // Per defs/nuxie/video.json and video/properties.rs: reentry == 0 is Restart.
+                if v.reentry == 0 {
+                    v.position = if v.looping { v.loop_start } else { 0.0 };
                     v.ended = false;
+                    v.paused = v.autoplay == 0;
                     v.playback_or_seek_started = true;
                     v.seek_generation = v.seek_generation.saturating_add(1);
+                    v.set_state(VideoPlaybackState::Seeking);
                     v.pending_actions.push(VideoDecoderAction::Seek {
                         seconds: v.position,
                         generation: v.seek_generation,
@@ -1189,6 +1196,8 @@ impl VideoTable {
                 }
                 if v.wants_play() {
                     v.pending_actions.push(VideoDecoderAction::Play);
+                } else if was_playing {
+                    v.pending_actions.push(VideoDecoderAction::Pause);
                 }
             }
             8 => {
@@ -1253,6 +1262,16 @@ impl VideoTable {
                     }
                     if v.state == VideoPlaybackState::Opening {
                         v.set_state(VideoPlaybackState::Ready);
+                    }
+                    if v.position > 0.0 {
+                        if v.duration > 0.0 {
+                            v.position = v.position.min(v.duration);
+                        }
+                        v.playback_or_seek_started = true;
+                        actions.push(VideoDecoderAction::Seek {
+                            seconds: v.position,
+                            generation: v.seek_generation,
+                        });
                     }
                     if v.wants_play() {
                         v.playback_or_seek_started = true;
@@ -1332,9 +1351,13 @@ impl VideoTable {
         }
         let image = make_image()?;
         let was_first = !v.has_first_frame;
+        let was_seeking = v.state == VideoPlaybackState::Seeking;
         v.frame_image = Some(image);
         v.frame_pts = pts;
         v.has_first_frame = true;
+        if !v.paused || was_seeking || pts > 0.0 {
+            v.playback_or_seek_started = true;
+        }
         if was_first {
             v.push_event(EngineVideoEvent::FirstFrame);
         }
@@ -1346,6 +1369,8 @@ impl VideoTable {
         ) {
             let next = if v.wants_play() {
                 VideoPlaybackState::Playing
+            } else if was_seeking {
+                VideoPlaybackState::Paused
             } else {
                 VideoPlaybackState::Ready
             };
@@ -1631,11 +1656,258 @@ mod tests {
         assert_eq!(cleared.state, VideoPlaybackState::Opening);
 
         assert!(table.set_video_property(vid, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("clip_b")));
+        let opening_stats = table.advance(0.5, &tree);
+        assert_eq!(opening_stats.playing_videos, 0);
+        assert!(!opening_stats.owes_time);
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Opening);
+
+        let cur_gen = table.video(vid).unwrap().seek_generation;
+        let _ = table
+            .step_host_observation(vid, 1, cur_gen, 8.0)
+            .expect("ready observation");
         let rebound_stats = table.advance(0.5, &tree);
         assert_eq!(rebound_stats.playing_videos, 1);
         assert!(rebound_stats.owes_time);
         assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Playing);
         assert!((table.video(vid).unwrap().position - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn paused_video_with_explicit_poster_holds_poster_until_play_or_seek_frame() {
+        use nuxie_render_api::RenderImageSizeState;
+        use std::any::Any;
+
+        struct StubFrame {
+            size: RenderImageSizeState,
+            w: u32,
+            h: u32,
+        }
+        impl StubFrame {
+            fn new(w: u32, h: u32) -> Rc<dyn RenderImage> {
+                Rc::new(Self {
+                    size: RenderImageSizeState::default(),
+                    w,
+                    h,
+                })
+            }
+        }
+        impl RenderImage for StubFrame {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Self::new(self.w, self.h)
+            }
+            fn image_identity(&self) -> usize {
+                (self.w as usize) << 16 | (self.h as usize)
+            }
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+        }
+
+        let poster_img = StubFrame::new(16, 16);
+        let frame0_img = StubFrame::new(32, 32);
+        let seek_img = StubFrame::new(48, 48);
+
+        let mut table = VideoTable::new();
+        table.register_named_asset(
+            "clip.mp4",
+            VideoAssetEntry {
+                asset_id: 1,
+                source_key: "clip.mp4".into(),
+                content_type: "video/mp4".into(),
+                duration: 5.0,
+                width: 64.0,
+                height: 32.0,
+                encoded_bytes: None,
+            },
+        );
+        table.register_poster(9, Rc::clone(&poster_img));
+
+        let vid = table.alloc_video(NodeIdx::ROOT);
+        assert!(table.set_video_property(
+            vid,
+            PROP_IMAGE_ASSET_ID,
+            BorrowedValue::Asset("clip.mp4")
+        ));
+        assert!(table.set_video_property(
+            vid,
+            PROP_VIDEO_POSTER_ASSET_ID,
+            BorrowedValue::Unsigned(9),
+        ));
+        assert!(table.video(vid).unwrap().paused);
+        assert!(table.video(vid).unwrap().holds_explicit_poster());
+        assert_eq!(table.active_texture(vid).unwrap().width(), 16);
+
+        // Decoder ready + initial paused frame at pts 0 keeps explicit poster held.
+        let gen0 = table.video(vid).unwrap().seek_generation;
+        table.step_host_observation(vid, 1, gen0, 5.0).unwrap();
+        assert!(
+            table
+                .present_host_frame(vid, gen0, 0.0, || Ok(Rc::clone(&frame0_img)))
+                .unwrap()
+                .unwrap()
+        );
+        assert!(table.video(vid).unwrap().holds_explicit_poster());
+        assert_eq!(table.active_texture(vid).unwrap().width(), 16);
+
+        // Delivering a decoded seek frame (pts > 0) clears holds_explicit_poster and shows frame.
+        assert!(
+            table
+                .present_host_frame(vid, gen0, 1.25, || Ok(Rc::clone(&seek_img)))
+                .unwrap()
+                .unwrap()
+        );
+        assert!(table.video(vid).unwrap().playback_or_seek_started);
+        assert!(!table.video(vid).unwrap().holds_explicit_poster());
+        assert_eq!(table.active_texture(vid).unwrap().width(), 48);
+    }
+
+    #[test]
+    fn reentry_command_respects_zero_restart_polarity_and_autoplay_pause_state() {
+        let mut table = VideoTable::new();
+        table.register_named_asset(
+            "clip.mp4",
+            VideoAssetEntry {
+                asset_id: 1,
+                source_key: "clip.mp4".into(),
+                content_type: "video/mp4".into(),
+                duration: 5.0,
+                width: 64.0,
+                height: 32.0,
+                encoded_bytes: None,
+            },
+        );
+        // Default reentry == 0 (Restart), autoplay == 1.
+        let vid = table.alloc_video(NodeIdx::ROOT);
+        table.set_video_property(vid, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("clip.mp4"));
+        table.set_video_property(vid, PROP_VIDEO_AUTOPLAY, BorrowedValue::Unsigned(1));
+        table.step_host_observation(vid, 1, 0, 5.0).unwrap();
+        table.video_mut(vid).unwrap().position = 2.5;
+        let _ = table.drain_decoder_actions(vid);
+
+        table.enqueue_host_command(vid, 7, 0.0, 0).unwrap();
+        let v = table.video(vid).unwrap();
+        assert_eq!(v.state, VideoPlaybackState::Seeking);
+        assert_eq!(v.seek_generation, 1);
+        assert_eq!(v.position, 0.0);
+        assert!(!v.paused);
+        let actions = table.drain_decoder_actions(vid);
+        assert_eq!(
+            actions,
+            vec![
+                VideoDecoderAction::Seek {
+                    seconds: 0.0,
+                    generation: 1
+                },
+                VideoDecoderAction::Play,
+            ]
+        );
+
+        // reentry == 0 with autoplay == 0 transitions to Seeking and sets paused = true.
+        let vid_paused = table.alloc_video(NodeIdx::ROOT);
+        table.set_video_property(
+            vid_paused,
+            PROP_IMAGE_ASSET_ID,
+            BorrowedValue::Asset("clip.mp4"),
+        );
+        table.set_video_property(vid_paused, PROP_VIDEO_PAUSED, BorrowedValue::Bool(false));
+        table.video_mut(vid_paused).unwrap().position = 1.5;
+        let _ = table.drain_decoder_actions(vid_paused);
+
+        table.enqueue_host_command(vid_paused, 7, 0.0, 0).unwrap();
+        let vp = table.video(vid_paused).unwrap();
+        assert_eq!(vp.state, VideoPlaybackState::Seeking);
+        assert!(vp.paused);
+        assert_eq!(vp.seek_generation, 1);
+        assert_eq!(vp.position, 0.0);
+        let actions_p = table.drain_decoder_actions(vid_paused);
+        assert_eq!(
+            actions_p,
+            vec![
+                VideoDecoderAction::Seek {
+                    seconds: 0.0,
+                    generation: 1
+                },
+                VideoDecoderAction::Pause,
+            ]
+        );
+
+        // reentry == 1 (Continue) does NOT seek or increment generation.
+        let vid_cont = table.alloc_video(NodeIdx::ROOT);
+        table.set_video_property(
+            vid_cont,
+            PROP_IMAGE_ASSET_ID,
+            BorrowedValue::Asset("clip.mp4"),
+        );
+        table.set_video_property(vid_cont, PROP_VIDEO_REENTRY, BorrowedValue::Unsigned(1));
+        table.set_video_property(vid_cont, PROP_VIDEO_AUTOPLAY, BorrowedValue::Unsigned(1));
+        table.step_host_observation(vid_cont, 1, 0, 5.0).unwrap();
+        table.video_mut(vid_cont).unwrap().position = 2.0;
+        let _ = table.drain_decoder_actions(vid_cont);
+
+        table.enqueue_host_command(vid_cont, 7, 0.0, 0).unwrap();
+        let vc = table.video(vid_cont).unwrap();
+        assert_eq!(vc.seek_generation, 0);
+        assert_eq!(vc.position, 2.0);
+        assert_eq!(vc.state, VideoPlaybackState::Ready);
+        assert_eq!(
+            table.drain_decoder_actions(vid_cont),
+            vec![VideoDecoderAction::Play]
+        );
+    }
+
+    #[test]
+    fn opening_video_does_not_promote_to_playing_or_spin_owes_time_before_ready() {
+        let mut table = VideoTable::new();
+        table.register_named_asset(
+            "missing.mp4",
+            VideoAssetEntry {
+                asset_id: 1,
+                source_key: "missing.mp4".into(),
+                content_type: "video/mp4".into(),
+                duration: 0.0,
+                width: 64.0,
+                height: 32.0,
+                encoded_bytes: None,
+            },
+        );
+        let tree = TreeTable::new(0);
+        let vid = table.alloc_video(NodeIdx::ROOT);
+        table.set_video_property(
+            vid,
+            PROP_IMAGE_ASSET_ID,
+            BorrowedValue::Asset("missing.mp4"),
+        );
+        table.set_video_property(vid, PROP_VIDEO_AUTOPLAY, BorrowedValue::Unsigned(1));
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Opening);
+
+        // While Opening (e.g., byte fetch failed / pending), advance stays idle.
+        let stats = table.advance(1.0 / 60.0, &tree);
+        assert_eq!(stats.playing_videos, 0);
+        assert!(!stats.owes_time);
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Opening);
+        assert_eq!(table.video(vid).unwrap().position, 0.0);
+
+        // Once retried bytes succeed and Ready is observed, advance promotes and plays.
+        let (actions, _, _) = table
+            .step_host_observation(vid, 1, 0, 5.0)
+            .unwrap()
+            .unwrap();
+        assert!(actions.contains(&VideoDecoderAction::Play));
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Ready);
+        let stats_ready = table.advance(0.25, &tree);
+        assert_eq!(stats_ready.playing_videos, 1);
+        assert!(stats_ready.owes_time);
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Playing);
+        assert!((table.video(vid).unwrap().position - 0.25).abs() < 1e-6);
     }
 
     #[test]
