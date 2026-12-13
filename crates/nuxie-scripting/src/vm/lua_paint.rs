@@ -9,7 +9,7 @@ use nuxie_render_api::{
 };
 use nuxie_runtime::ScriptPaint as RuntimeScriptPaint;
 
-use super::lua_mat2d::ScriptedMat2D;
+use super::lua_mat2d::{ScriptedMat2D, create_mat2d_userdata};
 use super::lua_renderer_library::RendererBindings;
 use super::non_finite::{non_finite_matrix, report_non_finite};
 use super::renderer::ScriptedGradient;
@@ -61,7 +61,7 @@ impl UserData for ScriptedPaintData {
         fields.add_field_method_get("feather", |_, this| Ok(this.0.feather));
         fields.add_field_method_get("color", |_, this| Ok(this.0.color));
         fields.add_field_method_get("gradientTransform", |lua, _| {
-            lua.create_userdata(ScriptedMat2D(Mat2D::IDENTITY))
+            create_mat2d_userdata(lua, Mat2D::IDENTITY)
         });
     }
 }
@@ -326,7 +326,7 @@ impl UserData for ScriptedPaint {
             this.set_gradient_value(value)
         });
         fields.add_field_method_get("gradientTransform", |lua, this| {
-            lua.create_userdata(ScriptedMat2D(this.gradient_transform))
+            create_mat2d_userdata(lua, this.gradient_transform)
         });
         fields.add_field_method_set("gradientTransform", |lua, this, value: Value| {
             this.set_gradient_transform_value(lua, value)

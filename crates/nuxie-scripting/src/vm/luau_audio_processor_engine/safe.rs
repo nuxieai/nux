@@ -513,19 +513,11 @@ impl AudioRenderer for SafeProcessor {
                 self.shared().fail(FORMAT_TEXT.into());
                 break;
             };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.process_block(block, count, frame)
-            }));
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+            match self.process_block(block, count, frame) {
+                Ok(()) => {}
+                Err(error) => {
                     block.fill(0.0);
                     self.shared().fail(error);
-                    break;
-                }
-                Err(_) => {
-                    block.fill(0.0);
-                    self.shared().fail("audio processor panicked".into());
                     break;
                 }
             }

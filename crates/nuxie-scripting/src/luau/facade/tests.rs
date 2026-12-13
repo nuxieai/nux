@@ -122,19 +122,19 @@ fn handle_equality_is_per_vm_identity_and_string_content() {
     assert_ne!(x, a.create_string("y"));
 }
 
-/// A scope that unwinds still revokes its callbacks: one that escaped before the
-/// panic is `CallbackDestructed` afterwards, as in the old binding crate.
+/// A scope that returns an error still revokes its callbacks: one that escaped
+/// before the failure is `CallbackDestructed` afterwards.
 #[test]
-fn scoped_callbacks_are_revoked_when_the_scope_unwinds() {
+fn scoped_callbacks_are_revoked_when_the_scope_returns_err() {
     let lua = Lua::new();
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        lua.scope(|scope| -> super::Result<()> {
-            let callback = scope.create_function(|_, ()| Ok(()))?;
-            lua.globals().set("escaped", callback)?;
-            panic!("the scope body fails after publishing a callback");
-        })
-    }));
-    assert!(unwound.is_err());
+    let failed = lua.scope(|scope| -> super::Result<()> {
+        let callback = scope.create_function(|_, ()| Ok(()))?;
+        lua.globals().set("escaped", callback)?;
+        Err(Error::runtime(
+            "the scope body fails after publishing a callback",
+        ))
+    });
+    assert!(failed.is_err());
 
     let escaped: Function = lua.globals().get("escaped").unwrap();
     let error = escaped.call::<()>(()).unwrap_err();
@@ -221,25 +221,26 @@ fn a_handle_outliving_its_vm_reports_it() {
     );
 }
 
-/// A VM operation that unwinds puts the VM back, outside a callback and
-/// inside one (where the trampoline catches the panic).
+/// A VM operation that returns an error puts the VM back, outside a callback
+/// and inside one.
 #[test]
-fn a_panicking_vm_operation_puts_the_vm_back() {
+fn a_failing_vm_operation_puts_the_vm_back() {
     let lua = Lua::new();
     lua.globals().set("kept", 99).unwrap();
 
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        lua.with_vm(|_| -> super::Result<()> { panic!("an operation fails mid-way") })
-    }));
-    assert!(unwound.is_err());
+    let failed =
+        lua.with_vm(|_| -> super::Result<()> { Err(Error::runtime("an operation fails mid-way")) });
+    assert!(failed.is_err());
     assert_eq!(lua.globals().get::<i64>("kept").unwrap(), 99);
 
-    let panicking = lua
+    let failing = lua
         .create_function(|lua, ()| {
-            lua.with_vm(|_| -> super::Result<()> { panic!("a callback's operation fails") })
+            lua.with_vm(|_| -> super::Result<()> {
+                Err(Error::runtime("a callback's operation fails"))
+            })
         })
         .unwrap();
-    assert!(panicking.call::<()>(()).is_err());
+    assert!(failing.call::<()>(()).is_err());
     assert_eq!(lua.globals().get::<i64>("kept").unwrap(), 99);
 }
 

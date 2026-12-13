@@ -1,87 +1,163 @@
-//! Rive's global Color helpers, mirroring `math/lua_color.cpp`.
+//! Rive's global Color helpers, mirroring `math/lua_color.cpp`, installed
+//! directly on `nuxie_luau_vm`'s `HostCtx` without going through the facade
+//! callback trampoline.
 
-use crate::luau::{Error, Lua, MultiValue, Result, Value};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{Error, Lua, Result, Value};
 use nuxie_render_api::ColorInt;
 use nuxie_runtime::source::shapes::paint::color::color_lerp;
 
+type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
+
 pub(super) fn install_color_global(lua: &Lua) -> Result<()> {
-    let table = lua.create_table();
+    lua.with_vm(|vm| install(vm).map_err(Error::from))
+}
 
-    for (name, shift) in [("red", 16), ("green", 8), ("blue", 0), ("alpha", 24)] {
-        table.set(
-            name,
-            lua.create_function(move |lua, args: MultiValue| {
-                let color = required_unsigned(lua, args.front(), "color")?;
-                let replacement = optional_unsigned(lua, args.get(1))?;
-                Ok(match replacement {
-                    Some(component) => replace_color_component(color, shift, component),
-                    None => color_component(color, shift),
-                })
-            })?,
-        )?;
+fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    let table = vm.create_table()?;
+    for (name, function) in [
+        ("red", color_red as HostFn),
+        ("green", color_green),
+        ("blue", color_blue),
+        ("alpha", color_alpha),
+        ("opacity", color_opacity),
+        ("lerp", color_lerp_fn),
+        ("rgb", color_rgb),
+        ("rgba", color_rgba),
+        ("toFloat", color_to_float),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        table.set(vm, name, f)?;
     }
+    table.set_readonly(vm, true)?;
+    let globals = vm.globals()?;
+    globals.set(vm, "Color", table)
+}
 
-    table.set(
-        "opacity",
-        lua.create_function(|lua, args: MultiValue| {
-            let color = required_unsigned(lua, args.front(), "color")?;
-            Ok(match optional_number(lua, args.get(1))? {
-                Some(opacity) => {
-                    Value::Integer(
-                        replace_color_component(color, 24, opacity_to_alpha(opacity)) as i64,
-                    )
-                }
-                None => Value::Number((color_component(color, 24) as f32 / 255.0) as f64),
-            })
-        })?,
-    )?;
+fn ctx_required_unsigned(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+    name: &str,
+) -> std::result::Result<u32, HostError> {
+    if n > ctx.top() {
+        return Err(HostError::new(format!("expected numeric {name}")));
+    }
+    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
+    ctx.coerce_number(&val)?
+        .map(|v| (v as i64) as u32)
+        .ok_or_else(|| HostError::new(format!("expected numeric {name}")))
+}
 
-    table.set(
-        "lerp",
-        lua.create_function(|lua, args: MultiValue| {
-            let from = required_unsigned(lua, args.front(), "from color")?;
-            let to = required_unsigned(lua, args.get(1), "to color")?;
-            let mix = required_number(lua, args.get(2), "mix")?;
-            Ok(color_lerp(from, to, mix) as f64)
-        })?,
-    )?;
+fn ctx_optional_unsigned(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+) -> std::result::Result<Option<u32>, HostError> {
+    if n > ctx.top() {
+        return Ok(None);
+    }
+    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
+    Ok(ctx.coerce_number(&val)?.map(|v| (v as i64) as u32))
+}
 
-    table.set(
-        "rgb",
-        lua.create_function(|lua, args: MultiValue| {
-            let red = required_unsigned(lua, args.front(), "red")?;
-            let green = required_unsigned(lua, args.get(1), "green")?;
-            let blue = required_unsigned(lua, args.get(2), "blue")?;
-            Ok(rgba(red, green, blue, 255))
-        })?,
-    )?;
-    table.set(
-        "rgba",
-        lua.create_function(|lua, args: MultiValue| {
-            let red = required_unsigned(lua, args.front(), "red")?;
-            let green = required_unsigned(lua, args.get(1), "green")?;
-            let blue = required_unsigned(lua, args.get(2), "blue")?;
-            let alpha = required_unsigned(lua, args.get(3), "alpha")?;
-            Ok(rgba(red, green, blue, alpha))
-        })?,
-    )?;
+fn ctx_required_number(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+    name: &str,
+) -> std::result::Result<f32, HostError> {
+    if n > ctx.top() {
+        return Err(HostError::new(format!("expected numeric {name}")));
+    }
+    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
+    ctx.coerce_number(&val)?
+        .map(|v| v as f32)
+        .ok_or_else(|| HostError::new(format!("expected numeric {name}")))
+}
 
-    table.set(
-        "toFloat",
-        lua.create_function(|lua, args: MultiValue| {
-            let color = required_unsigned(lua, args.front(), "color")?;
-            let components = lua.create_table();
-            components.set(1, color_component(color, 16) as f64 / 255.0)?;
-            components.set(2, color_component(color, 8) as f64 / 255.0)?;
-            components.set(3, color_component(color, 0) as f64 / 255.0)?;
-            components.set(4, color_component(color, 24) as f64 / 255.0)?;
-            Ok(components)
-        })?,
-    )?;
+fn ctx_optional_number(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+) -> std::result::Result<Option<f32>, HostError> {
+    if n > ctx.top() {
+        return Ok(None);
+    }
+    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
+    Ok(ctx.coerce_number(&val)?.map(|v| v as f32))
+}
 
-    table.set_readonly(true);
-    lua.globals().set("Color", table)?;
-    Ok(())
+fn color_channel(ctx: &mut HostCtx<'_>, shift: u32) -> std::result::Result<usize, HostError> {
+    let color = ctx_required_unsigned(ctx, 1, "color")?;
+    let out = match ctx_optional_unsigned(ctx, 2)? {
+        Some(component) => replace_color_component(color, shift, component),
+        None => color_component(color, shift),
+    };
+    ctx.push(f64::from(out))?;
+    Ok(1)
+}
+
+fn color_red(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    color_channel(ctx, 16)
+}
+
+fn color_green(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    color_channel(ctx, 8)
+}
+
+fn color_blue(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    color_channel(ctx, 0)
+}
+
+fn color_alpha(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    color_channel(ctx, 24)
+}
+
+fn color_opacity(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let color = ctx_required_unsigned(ctx, 1, "color")?;
+    let out = match ctx_optional_number(ctx, 2)? {
+        Some(opacity) => f64::from(replace_color_component(
+            color,
+            24,
+            opacity_to_alpha(opacity),
+        )),
+        None => (color_component(color, 24) as f32 / 255.0) as f64,
+    };
+    ctx.push(out)?;
+    Ok(1)
+}
+
+fn color_lerp_fn(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let from = ctx_required_unsigned(ctx, 1, "from color")?;
+    let to = ctx_required_unsigned(ctx, 2, "to color")?;
+    let mix = ctx_required_number(ctx, 3, "mix")?;
+    ctx.push(f64::from(color_lerp(from, to, mix)))?;
+    Ok(1)
+}
+
+fn color_rgb(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let red = ctx_required_unsigned(ctx, 1, "red")?;
+    let green = ctx_required_unsigned(ctx, 2, "green")?;
+    let blue = ctx_required_unsigned(ctx, 3, "blue")?;
+    ctx.push(f64::from(rgba(red, green, blue, 255)))?;
+    Ok(1)
+}
+
+fn color_rgba(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let red = ctx_required_unsigned(ctx, 1, "red")?;
+    let green = ctx_required_unsigned(ctx, 2, "green")?;
+    let blue = ctx_required_unsigned(ctx, 3, "blue")?;
+    let alpha = ctx_required_unsigned(ctx, 4, "alpha")?;
+    ctx.push(f64::from(rgba(red, green, blue, alpha)))?;
+    Ok(1)
+}
+
+fn color_to_float(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let color = ctx_required_unsigned(ctx, 1, "color")?;
+    let components = ctx.create_table_with_capacity(4, 0)?;
+    components.raw_set(ctx, 1i64, color_component(color, 16) as f64 / 255.0)?;
+    components.raw_set(ctx, 2i64, color_component(color, 8) as f64 / 255.0)?;
+    components.raw_set(ctx, 3i64, color_component(color, 0) as f64 / 255.0)?;
+    components.raw_set(ctx, 4i64, color_component(color, 24) as f64 / 255.0)?;
+    ctx.push(components)?;
+    Ok(1)
 }
 
 fn rgba(red: u32, green: u32, blue: u32, alpha: u32) -> ColorInt {
@@ -95,37 +171,6 @@ pub(super) fn required_unsigned(lua: &Lua, value: Option<&Value>, name: &str) ->
     lua.coerce_number(value)?
         .map(|value| (value as i64) as u32)
         .ok_or_else(|| Error::runtime(format!("expected numeric {name}")))
-}
-
-fn optional_unsigned(lua: &Lua, value: Option<&Value>) -> Result<Option<u32>> {
-    value
-        .cloned()
-        .map(|value| {
-            lua.coerce_number(value)
-                .map(|value| value.map(|value| (value as i64) as u32))
-        })
-        .transpose()
-        .map(Option::flatten)
-}
-
-fn required_number(lua: &Lua, value: Option<&Value>, name: &str) -> Result<f32> {
-    let value = value
-        .cloned()
-        .ok_or_else(|| Error::runtime(format!("expected numeric {name}")))?;
-    lua.coerce_number(value)?
-        .map(|value| value as f32)
-        .ok_or_else(|| Error::runtime(format!("expected numeric {name}")))
-}
-
-fn optional_number(lua: &Lua, value: Option<&Value>) -> Result<Option<f32>> {
-    value
-        .cloned()
-        .map(|value| {
-            lua.coerce_number(value)
-                .map(|value| value.map(|value| value as f32))
-        })
-        .transpose()
-        .map(Option::flatten)
 }
 
 fn color_component(color: ColorInt, shift: u32) -> u32 {
