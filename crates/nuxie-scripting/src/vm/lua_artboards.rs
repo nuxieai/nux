@@ -13,7 +13,7 @@ use nuxie_runtime::{
 
 use nuxie_runtime::source::math::raw_path::RawPath;
 
-use super::lua_mat2d::ScriptedMat2D;
+use super::lua_mat2d::{ScriptedMat2D, create_mat2d_userdata};
 use super::lua_paint::ScriptedPaintData;
 use super::lua_path::{ScriptedPath, create_scripted_path};
 use super::lua_renderer::ScriptedRenderer;
@@ -395,7 +395,7 @@ impl UserData for ScriptedNode {
             Ok(())
         });
         fields.add_field_method_get("worldTransform", |lua, this| {
-            lua.create_userdata(ScriptedMat2D(this.node.world_transform()))
+            create_mat2d_userdata(lua, this.node.world_transform())
         });
         fields.add_field_method_set("worldTransform", |_, this, value: AnyUserData| {
             this.node

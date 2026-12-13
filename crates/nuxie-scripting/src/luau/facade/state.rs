@@ -4,7 +4,6 @@
 use std::any::{Any, TypeId};
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::{Rc, Weak};
 
 use super::conversion::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti};
@@ -491,6 +490,15 @@ impl Lua {
         super::userdata::create_userdata(self, data)
     }
 
+    pub fn create_tagged_userdata<T: 'static>(&self, data: T, tag: u8) -> Result<AnyUserData> {
+        self.0.with_vm(|vm| {
+            let raw = vm
+                .create_userdata_tagged(data, tag)
+                .map_err(Error::from_vm)?;
+            Ok(AnyUserData::wrap(self, vm, raw))
+        })
+    }
+
     pub fn create_thread(&self, func: Function) -> Result<Thread> {
         let raw = func.raw()?;
         self.0
@@ -945,8 +953,8 @@ fn short_src(source: &str) -> String {
 }
 
 /// The host-function body every facade callback runs in (the old binding crate's
-/// `trampoline`): read the arguments, lend the VM, run the callback with panics
-/// caught, push the results or raise the error.
+/// `trampoline`): read the arguments, lend the VM, run the callback, push the
+/// results or raise the error.
 fn trampoline(
     weak: &Weak<Shared>,
     callback: &Rc<BoxedCallback>,
@@ -959,30 +967,13 @@ fn trampoline(
     let raw: vm::MultiValue = ctx.args()?;
     let args = value::many_from_vm(&lua, ctx, raw).map_err(Error::into_host)?;
     let (vm, loan) = ctx.vm_and_loan();
-    let outcome = lend(&lua.0, vm, || {
-        catch_unwind(AssertUnwindSafe(|| callback(&lua, loan, args)))
-    })
-    .map_err(Error::into_host)?;
+    let outcome = lend(&lua.0, vm, || callback(&lua, loan, args)).map_err(Error::into_host)?;
     match outcome {
-        Ok(Ok(results)) => {
+        Ok(results) => {
             let raw = value::many_to_vm(ctx, results.iter()).map_err(Error::into_host)?;
             ctx.push_results(raw)
         }
-        Ok(Err(error)) => Err(error.raise(ctx)),
-        Err(payload) => Err(vm::HostError::raw(format!(
-            "rust panic: {}",
-            panic_message(payload.as_ref())
-        ))),
-    }
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic".to_string()
+        Err(error) => Err(error.raise(ctx)),
     }
 }
 

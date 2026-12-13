@@ -1,101 +1,358 @@
 // Translated from:
 // /Users/levi/dev/oss/rive-runtime/src/lua/math/lua_mat2d.cpp
-use crate::luau::{
-    AnyUserData, Error, Lua, MultiValue, Result, UserData, UserDataFields, UserDataMethods, Value,
-    Vector as LuaVector,
-};
+// Installed directly on `nuxie_luau_vm`'s tagged plain userdata + direct-field
+// `GETTABLEKS` getters + `HostCtx` functions (modeled on `lua_mat4_safe.rs`).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, Result, Value};
 use nuxie_render_api::Mat2D;
+
+const MAT2D_USERDATA_TAG: u8 = 14 + 61;
+
+type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
+
+struct Mat2DTagInstalled;
 
 #[derive(Clone, Copy)]
 pub(super) struct ScriptedMat2D(pub(super) Mat2D);
 
-/// One of a `Mat2D`'s six values, in storage order.
-#[derive(Clone, Copy)]
-enum Element {
-    Xx,
-    Xy,
-    Yx,
-    Yy,
-    Tx,
-    Ty,
+/// Create a tagged `Mat2D` userdata (with shared tag metatable and direct
+/// `xx`/`xy`/`yx`/`yy`/`tx`/`ty` fields) from facade-hosted bindings.
+pub(super) fn create_mat2d_userdata(lua: &Lua, matrix: Mat2D) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_mat2d_tag(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(ScriptedMat2D(matrix), MAT2D_USERDATA_TAG)
 }
 
-impl Element {
-    /// Field name and element, in storage order (Lua index 1 to 6).
-    const ALL: [(&'static str, Element); 6] = [
-        ("xx", Element::Xx),
-        ("xy", Element::Xy),
-        ("yx", Element::Yx),
-        ("yy", Element::Yy),
-        ("tx", Element::Tx),
-        ("ty", Element::Ty),
-    ];
-
-    fn slot(self, values: &mut [f32; 6]) -> &mut f32 {
-        let [xx, xy, yx, yy, tx, ty] = values;
-        match self {
-            Element::Xx => xx,
-            Element::Xy => xy,
-            Element::Yx => yx,
-            Element::Yy => yy,
-            Element::Tx => tx,
-            Element::Ty => ty,
-        }
+fn ensure_mat2d_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<Mat2DTagInstalled>().is_some() {
+        return Ok(());
     }
+    let metatable = vm.create_table()?;
+    for (name, function) in [
+        ("__index", mat2d_index as HostFn),
+        ("__newindex", mat2d_newindex),
+        ("__mul", mat2d_mul),
+        ("__eq", mat2d_eq),
+        ("__namecall", mat2d_namecall),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        metatable.set(vm, name, f)?;
+    }
+    metatable.set_readonly(vm, true)?;
+    vm.set_tag_metatable(MAT2D_USERDATA_TAG, Some(&metatable))?;
+    vm.register_direct_fields::<ScriptedMat2D>(
+        MAT2D_USERDATA_TAG,
+        &[
+            ("xx", |m| f64::from(m.0.0[0])),
+            ("xy", |m| f64::from(m.0.0[1])),
+            ("yx", |m| f64::from(m.0.0[2])),
+            ("yy", |m| f64::from(m.0.0[3])),
+            ("tx", |m| f64::from(m.0.0[4])),
+            ("ty", |m| f64::from(m.0.0[5])),
+        ],
+    )?;
+    vm.set_app_data(Mat2DTagInstalled);
+    Ok(())
+}
 
-    fn get(self, matrix: Mat2D) -> f32 {
-        let mut values = matrix.0;
-        *self.slot(&mut values)
+pub(super) fn install_mat2d_global(lua: &Lua) -> Result<()> {
+    lua.with_vm(|vm| install(vm).map_err(Error::from))
+}
+
+fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    ensure_mat2d_tag(vm)?;
+    let table = vm.create_table()?;
+    for (name, function) in [
+        ("identity", mat2d_identity as HostFn),
+        ("values", mat2d_values),
+        ("invert", mat2d_static_invert),
+        ("withTranslation", mat2d_with_translation),
+        ("withScale", mat2d_with_scale),
+        ("withScaleAndTranslation", mat2d_with_scale_and_translation),
+        ("withRotation", mat2d_with_rotation),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        table.set(vm, name, f)?;
+    }
+    table.set_readonly(vm, true)?;
+    let globals = vm.globals()?;
+    globals.set(vm, "Mat2D", table)
+}
+
+fn push_mat2d(ctx: &mut HostCtx<'_>, matrix: Mat2D) -> std::result::Result<(), HostError> {
+    let ud = ctx.create_userdata_tagged(ScriptedMat2D(matrix), MAT2D_USERDATA_TAG)?;
+    ctx.push(ud)
+}
+
+fn check_mat2d(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+) -> std::result::Result<Rc<RefCell<ScriptedMat2D>>, HostError> {
+    match ctx.to_userdata_tagged::<ScriptedMat2D>(n, MAT2D_USERDATA_TAG) {
+        Some(cell) => Ok(cell),
+        None => Err(ctx.type_error(n, "Mat2D")),
     }
 }
 
-impl UserData for ScriptedMat2D {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        for (name, element) in Element::ALL {
-            fields.add_field_method_get(name, move |_, this| Ok(element.get(this.0)));
-            fields.add_field_method_set(name, move |_, this, value: f32| {
-                *element.slot(&mut this.0.0) = value;
-                Ok(())
-            });
-        }
-        for (lua_index, (_, element)) in (1i64..).zip(Element::ALL) {
-            fields.add_field_index_method_get(lua_index, move |_, this| Ok(element.get(this.0)));
-            fields.add_field_index_method_set(lua_index, move |_, this, value: f32| {
-                *element.slot(&mut this.0.0) = value;
-                Ok(())
-            });
-        }
-    }
+fn mat2d_at(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<Mat2D, HostError> {
+    let cell = check_mat2d(ctx, n)?;
+    let matrix = cell
+        .try_borrow()
+        .map_err(|_| HostError::new("Mat2D is in use"))?
+        .0;
+    Ok(matrix)
+}
 
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("invert", |lua, this, ()| {
-            this.0
-                .invert()
-                .map(|matrix| lua.create_userdata(ScriptedMat2D(matrix)))
-                .transpose()
-        });
-        methods.add_method("isIdentity", |_, this, ()| Ok(this.0 == Mat2D::IDENTITY));
-        methods.add_meta_method("__mul", |lua, this, rhs: Value| {
-            Ok(match rhs {
-                Value::Vector(vector) => {
-                    let point = this
-                        .0
-                        .transform_point(nuxie_render_api::Vec2D::new(vector.x(), vector.y()));
-                    Value::Vector(LuaVector::new(point.x, point.y, 0.0))
-                }
-                Value::UserData(rhs) => {
-                    let rhs = rhs.borrow::<ScriptedMat2D>()?;
-                    Value::UserData(
-                        lua.create_userdata(ScriptedMat2D(multiply_mat2d(this.0, rhs.0)))?,
-                    )
-                }
-                _ => return Err(Error::runtime("Mat2D can multiply a Vector or Mat2D")),
-            })
-        });
-        methods.add_meta_method("__eq", |_, this, rhs: AnyUserData| {
-            Ok(this.0 == rhs.borrow::<ScriptedMat2D>()?.0)
-        });
+fn field_index_bytes(name: &[u8]) -> Option<usize> {
+    match name {
+        b"xx" => Some(0),
+        b"xy" => Some(1),
+        b"yx" => Some(2),
+        b"yy" => Some(3),
+        b"tx" => Some(4),
+        b"ty" => Some(5),
+        _ => None,
     }
+}
+
+fn field_index_value(ctx: &mut HostCtx<'_>, value: &vm::Value) -> Option<usize> {
+    match value {
+        vm::Value::String(s) => field_index_bytes(&s.as_bytes(ctx).ok()?),
+        vm::Value::Number(n) => {
+            let i = *n as i32;
+            if f64::from(i) == *n && (1..=6).contains(&i) {
+                usize::try_from(i.wrapping_sub(1)).ok()
+            } else {
+                None
+            }
+        }
+        vm::Value::Integer(i) if (1..=6).contains(i) => usize::try_from(i.wrapping_sub(1)).ok(),
+        _ => None,
+    }
+}
+
+fn mat2d_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let matrix = mat2d_at(ctx, 1)?;
+    let key = ctx.value(2)?;
+    if let Some(index) = field_index_value(ctx, &key)
+        && let Some(&val) = matrix.0.get(index)
+    {
+        ctx.push(f64::from(val))?;
+        return Ok(1);
+    }
+    if let vm::Value::String(s) = &key {
+        let bytes = s.as_bytes(ctx)?;
+        match bytes.as_slice() {
+            b"invert" => {
+                let f = ctx.create_host_function("invert", mat2d_method_invert)?;
+                ctx.push(f)?;
+                return Ok(1);
+            }
+            b"isIdentity" => {
+                let f = ctx.create_host_function("isIdentity", mat2d_method_is_identity)?;
+                ctx.push(f)?;
+                return Ok(1);
+            }
+            _ => {}
+        }
+    }
+    ctx.push(vm::Value::Nil)?;
+    Ok(1)
+}
+
+fn mat2d_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_mat2d(ctx, 1)?;
+    let key = ctx.value(2)?;
+    let value = ctx.check_number(3)? as f32;
+    let Some(index) = field_index_value(ctx, &key) else {
+        return Err(HostError::new("invalid index for Mat2D"));
+    };
+    let mut guard = cell
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Mat2D is in use"))?;
+    if let Some(slot) = guard.0.0.get_mut(index) {
+        *slot = value;
+    }
+    Ok(0)
+}
+
+fn mat2d_method_invert(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let matrix = mat2d_at(ctx, 1)?;
+    match matrix.invert() {
+        Some(inv) => push_mat2d(ctx, inv)?,
+        None => ctx.push(vm::Value::Nil)?,
+    }
+    Ok(1)
+}
+
+fn mat2d_method_is_identity(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let matrix = mat2d_at(ctx, 1)?;
+    ctx.push(matrix == Mat2D::IDENTITY)?;
+    Ok(1)
+}
+
+fn mat2d_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing Mat2D method name"))?;
+    match method.as_slice() {
+        b"invert" => mat2d_method_invert(ctx),
+        b"isIdentity" => mat2d_method_is_identity(ctx),
+        _ => {
+            let name = String::from_utf8_lossy(&method);
+            Err(HostError::new(format!(
+                "'{name}' is not a valid method of Mat2D"
+            )))
+        }
+    }
+}
+
+fn mat2d_mul(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let lhs = mat2d_at(ctx, 1)?;
+    let rhs = ctx.value(2)?;
+    if let vm::Value::Vector(v) = rhs {
+        let point = lhs.transform_point(nuxie_render_api::Vec2D::new(v[0], v[1]));
+        ctx.push([point.x, point.y, 0.0f32])?;
+        return Ok(1);
+    }
+    if let Some(rhs_cell) = ctx.to_userdata_tagged::<ScriptedMat2D>(2, MAT2D_USERDATA_TAG) {
+        let rhs_mat = rhs_cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Mat2D is in use"))?
+            .0;
+        push_mat2d(ctx, multiply_mat2d(lhs, rhs_mat))?;
+        return Ok(1);
+    }
+    Err(HostError::new("Mat2D can multiply a Vector or Mat2D"))
+}
+
+fn mat2d_eq(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let lhs = mat2d_at(ctx, 1)?;
+    let rhs = mat2d_at(ctx, 2)?;
+    ctx.push(lhs == rhs)?;
+    Ok(1)
+}
+
+fn mat2d_identity(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    push_mat2d(ctx, Mat2D::IDENTITY)?;
+    Ok(1)
+}
+
+fn mat2d_values(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let xx = ctx.check_number(1)? as f32;
+    let xy = ctx.check_number(2)? as f32;
+    let yx = ctx.check_number(3)? as f32;
+    let yy = ctx.check_number(4)? as f32;
+    let tx = ctx.check_number(5)? as f32;
+    let ty = ctx.check_number(6)? as f32;
+    push_mat2d(ctx, Mat2D([xx, xy, yx, yy, tx, ty]))?;
+    Ok(1)
+}
+
+fn mat2d_static_invert(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let output = check_mat2d(ctx, 1)?;
+    let input = mat2d_at(ctx, 2)?;
+    let Some(inverse) = input.invert() else {
+        ctx.push(false)?;
+        return Ok(1);
+    };
+    output
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Mat2D is in use"))?
+        .0 = inverse;
+    ctx.push(true)?;
+    Ok(1)
+}
+
+fn ctx_number_arg(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+    name: &str,
+) -> std::result::Result<f32, HostError> {
+    if n > ctx.top() {
+        return Err(HostError::new(format!("expected numeric {name}")));
+    }
+    match ctx.value(isize::try_from(n).unwrap_or(isize::MAX))? {
+        vm::Value::Number(v) => Ok(v as f32),
+        vm::Value::Integer(v) => Ok(v as f32),
+        _ => Err(HostError::new(format!("expected numeric {name}"))),
+    }
+}
+
+fn mat2d_with_translation(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let (x, y) = if ctx.top() >= 1 {
+        match ctx.value(1)? {
+            vm::Value::Vector(v) => (v[0], v[1]),
+            vm::Value::Number(x) => (x as f32, ctx_number_arg(ctx, 2, "y")?),
+            vm::Value::Integer(x) => (x as f32, ctx_number_arg(ctx, 2, "y")?),
+            _ => return Err(HostError::new("expected Vector or x/y numbers")),
+        }
+    } else {
+        return Err(HostError::new("expected Vector or x/y numbers"));
+    };
+    push_mat2d(ctx, Mat2D([1.0, 0.0, 0.0, 1.0, x, y]))?;
+    Ok(1)
+}
+
+fn mat2d_with_scale(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let (x, y) = if ctx.top() >= 1 {
+        match ctx.value(1)? {
+            vm::Value::Vector(v) => (v[0], v[1]),
+            vm::Value::Number(x) => {
+                let sx = x as f32;
+                let sy = ctx_number_arg(ctx, 2, "scaleY").unwrap_or(sx);
+                (sx, sy)
+            }
+            vm::Value::Integer(x) => {
+                let sx = x as f32;
+                let sy = ctx_number_arg(ctx, 2, "scaleY").unwrap_or(sx);
+                (sx, sy)
+            }
+            _ => return Err(HostError::new("expected Vector or scale numbers")),
+        }
+    } else {
+        return Err(HostError::new("expected Vector or scale numbers"));
+    };
+    push_mat2d(ctx, Mat2D([x, 0.0, 0.0, y, 0.0, 0.0]))?;
+    Ok(1)
+}
+
+fn mat2d_with_scale_and_translation(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<usize, HostError> {
+    let (sx, sy, tx, ty) = if ctx.top() >= 2 {
+        match (ctx.value(1)?, ctx.value(2)?) {
+            (vm::Value::Vector(scale), vm::Value::Vector(translation)) => {
+                (scale[0], scale[1], translation[0], translation[1])
+            }
+            _ => (
+                ctx_number_arg(ctx, 1, "scaleX")?,
+                ctx_number_arg(ctx, 2, "scaleY")?,
+                ctx_number_arg(ctx, 3, "translationX")?,
+                ctx_number_arg(ctx, 4, "translationY")?,
+            ),
+        }
+    } else {
+        (
+            ctx_number_arg(ctx, 1, "scaleX")?,
+            ctx_number_arg(ctx, 2, "scaleY")?,
+            ctx_number_arg(ctx, 3, "translationX")?,
+            ctx_number_arg(ctx, 4, "translationY")?,
+        )
+    };
+    push_mat2d(ctx, Mat2D([sx, 0.0, 0.0, sy, tx, ty]))?;
+    Ok(1)
+}
+
+fn mat2d_with_rotation(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let radians = ctx.check_number(1)? as f32;
+    let c = radians.cos();
+    let s = radians.sin();
+    push_mat2d(ctx, Mat2D([c, s, -s, c, 0.0, 0.0]))?;
+    Ok(1)
 }
 
 fn multiply_mat2d(lhs: Mat2D, rhs: Mat2D) -> Mat2D {
@@ -109,103 +366,6 @@ fn multiply_mat2d(lhs: Mat2D, rhs: Mat2D) -> Mat2D {
         a0.mul_add(b4, a2 * b5) + a4,
         a1.mul_add(b4, a3 * b5) + a5,
     ])
-}
-
-pub(super) fn install_mat2d_global(lua: &Lua) -> Result<()> {
-    let table = lua.create_table();
-    table.set(
-        "identity",
-        lua.create_function(|lua, ()| lua.create_userdata(ScriptedMat2D(Mat2D::IDENTITY)))?,
-    )?;
-    table.set(
-        "values",
-        lua.create_function(
-            |lua, (xx, xy, yx, yy, tx, ty): (f32, f32, f32, f32, f32, f32)| {
-                lua.create_userdata(ScriptedMat2D(Mat2D([xx, xy, yx, yy, tx, ty])))
-            },
-        )?,
-    )?;
-    table.set(
-        "invert",
-        lua.create_function(|_, (output, input): (AnyUserData, AnyUserData)| {
-            let input = input.borrow::<ScriptedMat2D>()?.0;
-            let Some(inverse) = input.invert() else {
-                return Ok(false);
-            };
-            output.borrow_mut::<ScriptedMat2D>()?.0 = inverse;
-            Ok(true)
-        })?,
-    )?;
-    table.set(
-        "withTranslation",
-        lua.create_function(|lua, args: MultiValue| {
-            let (x, y) = vec_or_numbers(&args)?;
-            lua.create_userdata(ScriptedMat2D(Mat2D([1.0, 0.0, 0.0, 1.0, x, y])))
-        })?,
-    )?;
-    table.set(
-        "withScale",
-        lua.create_function(|lua, args: MultiValue| {
-            let (x, y) = vec_or_numbers_or_uniform(&args)?;
-            lua.create_userdata(ScriptedMat2D(Mat2D([x, 0.0, 0.0, y, 0.0, 0.0])))
-        })?,
-    )?;
-    table.set(
-        "withScaleAndTranslation",
-        lua.create_function(|lua, args: MultiValue| {
-            let (sx, sy, tx, ty) = scale_translation_args(&args)?;
-            lua.create_userdata(ScriptedMat2D(Mat2D([sx, 0.0, 0.0, sy, tx, ty])))
-        })?,
-    )?;
-    table.set(
-        "withRotation",
-        lua.create_function(|lua, radians: f32| {
-            let c = radians.cos();
-            let s = radians.sin();
-            lua.create_userdata(ScriptedMat2D(Mat2D([c, s, -s, c, 0.0, 0.0])))
-        })?,
-    )?;
-    table.set_readonly(true);
-    lua.globals().set("Mat2D", table)?;
-    Ok(())
-}
-
-fn vec_or_numbers(args: &MultiValue) -> Result<(f32, f32)> {
-    match args.front() {
-        Some(Value::Vector(value)) => Ok((value.x(), value.y())),
-        Some(Value::Integer(x)) => Ok((*x as f32, number_arg(args.get(1), "y")?)),
-        Some(Value::Number(x)) => Ok((*x as f32, number_arg(args.get(1), "y")?)),
-        _ => Err(Error::runtime("expected Vector or x/y numbers")),
-    }
-}
-
-fn vec_or_numbers_or_uniform(args: &MultiValue) -> Result<(f32, f32)> {
-    match args.front() {
-        Some(Value::Vector(value)) => Ok((value.x(), value.y())),
-        Some(Value::Integer(x)) => Ok((
-            *x as f32,
-            number_arg(args.get(1), "scaleY").unwrap_or(*x as f32),
-        )),
-        Some(Value::Number(x)) => Ok((
-            *x as f32,
-            number_arg(args.get(1), "scaleY").unwrap_or(*x as f32),
-        )),
-        _ => Err(Error::runtime("expected Vector or scale numbers")),
-    }
-}
-
-fn scale_translation_args(args: &MultiValue) -> Result<(f32, f32, f32, f32)> {
-    match (args.front(), args.get(1)) {
-        (Some(Value::Vector(scale)), Some(Value::Vector(translation))) => {
-            Ok((scale.x(), scale.y(), translation.x(), translation.y()))
-        }
-        _ => Ok((
-            number_arg(args.front(), "scaleX")?,
-            number_arg(args.get(1), "scaleY")?,
-            number_arg(args.get(2), "translationX")?,
-            number_arg(args.get(3), "translationY")?,
-        )),
-    }
 }
 
 pub(super) fn number_arg(value: Option<&Value>, name: &str) -> Result<f32> {

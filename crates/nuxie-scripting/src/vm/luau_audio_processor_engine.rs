@@ -468,21 +468,19 @@ impl ProcessorHandle {
             if shared.cancelled.load(Ordering::Acquire) {
                 return;
             }
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Processor::new(
-                    shared.clone(),
-                    name,
-                    modules,
-                    input,
-                    format.sample_rate,
-                    format.channels,
-                    format.max_frames,
-                    hard_blocks,
-                    memory_limit,
-                )
-            }));
+            let result = Processor::new(
+                shared.clone(),
+                name,
+                modules,
+                input,
+                format.sample_rate,
+                format.channels,
+                format.max_frames,
+                hard_blocks,
+                memory_limit,
+            );
             match result {
-                Ok(Ok(vm)) => {
+                Ok(vm) => {
                     if let Some(owner) = weak.upgrade() {
                         let mut node = lock(&owner.node);
                         if shared.state.load(Ordering::Acquire) == STARTING {
@@ -501,8 +499,7 @@ impl ProcessorHandle {
                         }
                     }
                 }
-                Ok(Err(error)) => shared.fail(error),
-                Err(_) => shared.fail("audio processor initialization panicked".into()),
+                Err(error) => shared.fail(error),
             }
         }))?;
         Ok(Self(owner))

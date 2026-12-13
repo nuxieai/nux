@@ -1,8 +1,9 @@
-//! Rive's Luau `Vector` helpers, mirroring `math/lua_vec2d.cpp`.
+//! Rive's Luau `Vector` helpers, mirroring `math/lua_vec2d.cpp`, installed
+//! directly on `nuxie_luau_vm`'s `HostCtx` without going through the facade
+//! callback trampoline.
 
-use crate::luau::{
-    Buffer as LuaBuffer, Error, Function, Lua, Result, Table, Value, Vector as LuaVector,
-};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{Error, Function, Lua, Result, Table, Value, Vector as LuaVector};
 
 use super::embedded_chunk::EmbeddedChunk;
 
@@ -21,194 +22,342 @@ const VECTOR_INSTANCE_METHODS: [&str; 9] = [
     "writeVec4",
 ];
 
+type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
+
 // Coarsely translated from nuxie-runtime/src/lua/math/lua_vec2d.cpp. The C++
 // API is a static-method table; __call retains the constructor shape exposed
 // by the initial Rust scripting seam.
 pub(super) fn install_vector_global(lua: &Lua) -> Result<()> {
-    let vector = lua.create_table();
-    vector.set(
-        "distance",
-        lua.create_function(|_, (lhs, rhs): (LuaVector, LuaVector)| {
-            let delta = LuaVector::new(rhs.x() - lhs.x(), rhs.y() - lhs.y(), rhs.z() - lhs.z());
-            Ok(vector_dot3(delta, delta).sqrt())
-        })?,
-    )?;
-    vector.set(
-        "distanceSquared",
-        lua.create_function(|_, (lhs, rhs): (LuaVector, LuaVector)| {
-            let delta = LuaVector::new(rhs.x() - lhs.x(), rhs.y() - lhs.y(), rhs.z() - lhs.z());
-            Ok(vector_dot3(delta, delta))
-        })?,
-    )?;
-    vector.set(
-        "dot",
-        lua.create_function(|_, (lhs, rhs): (LuaVector, LuaVector)| Ok(vector_dot3(lhs, rhs)))?,
-    )?;
-    vector.set(
-        "cross",
-        lua.create_function(|_, (lhs, rhs): (LuaVector, LuaVector)| {
-            Ok(lhs.x().mul_add(rhs.y(), -(lhs.y() * rhs.x())))
-        })?,
-    )?;
-    vector.set(
-        "cross3",
-        lua.create_function(|_, (a, b): (LuaVector, LuaVector)| {
-            Ok(LuaVector::new(
-                a.y().mul_add(b.z(), -(a.z() * b.y())),
-                a.z().mul_add(b.x(), -(a.x() * b.z())),
-                a.x().mul_add(b.y(), -(a.y() * b.x())),
-            ))
-        })?,
-    )?;
-    vector.set(
-        "scaleAndAdd",
-        lua.create_function(|_, (a, b, scale): (LuaVector, LuaVector, f32)| {
-            Ok(LuaVector::new(
-                b.x().mul_add(scale, a.x()),
-                b.y().mul_add(scale, a.y()),
-                b.z().mul_add(scale, a.z()),
-            ))
-        })?,
-    )?;
-    vector.set(
-        "scaleAndSub",
-        lua.create_function(|_, (a, b, scale): (LuaVector, LuaVector, f32)| {
-            Ok(LuaVector::new(
-                b.x().mul_add(-scale, a.x()),
-                b.y().mul_add(-scale, a.y()),
-                b.z().mul_add(-scale, a.z()),
-            ))
-        })?,
-    )?;
-    vector.set(
-        "lerp",
-        lua.create_function(|_, (lhs, rhs, factor): (LuaVector, LuaVector, f32)| {
-            Ok(LuaVector::new(
-                vector_lerp_component(lhs.x(), rhs.x(), factor),
-                vector_lerp_component(lhs.y(), rhs.y(), factor),
-                vector_lerp_component(lhs.z(), rhs.z(), factor),
-            ))
-        })?,
-    )?;
-    vector.set(
-        "xy",
-        lua.create_function(|_, (x, y): (Option<f32>, Option<f32>)| {
-            Ok(LuaVector::new(x.unwrap_or(0.0), y.unwrap_or(0.0), 0.0))
-        })?,
-    )?;
-    vector.set(
-        "xyz",
-        lua.create_function(|_, (x, y, z): (Option<f32>, Option<f32>, Option<f32>)| {
-            Ok(LuaVector::new(
-                x.unwrap_or(0.0),
-                y.unwrap_or(0.0),
-                z.unwrap_or(0.0),
-            ))
-        })?,
-    )?;
-    vector.set(
-        "origin",
-        lua.create_function(|_, ()| Ok(LuaVector::zero()))?,
-    )?;
-    vector.set(
-        "length",
-        lua.create_function(|_, value: LuaVector| Ok(vector_dot3(value, value).sqrt()))?,
-    )?;
-    vector.set(
-        "lengthSquared",
-        lua.create_function(|_, value: LuaVector| Ok(vector_dot3(value, value)))?,
-    )?;
-    vector.set(
-        "normalized",
-        lua.create_function(|_, value: LuaVector| {
-            let length_squared = vector_dot3(value, value);
-            let scale = if length_squared > 0.0 {
-                1.0 / length_squared.sqrt()
-            } else {
-                1.0
-            };
-            Ok(LuaVector::new(
-                value.x() * scale,
-                value.y() * scale,
-                value.z() * scale,
-            ))
-        })?,
-    )?;
-    vector.set(
-        "writeToBuffer",
-        lua.create_function(|_, (value, buffer, offset): (LuaVector, LuaBuffer, i64)| {
-            write_vector_buffer(value, &buffer, offset, None, "writeToBuffer")
-        })?,
-    )?;
-    vector.set(
-        "writeVec4",
-        lua.create_function(
-            |_, (value, buffer, offset, w): (LuaVector, LuaBuffer, i64, f32)| {
-                write_vector_buffer(value, &buffer, offset, Some(w), "writeVec4")
-            },
-        )?,
-    )?;
+    const VECTOR_MT_TMP_KEY: &str = "nuxie.vector.mt.tmp";
+    const VECTOR_FB_TMP_KEY: &str = "nuxie.vector.fb.tmp";
 
-    let metatable = lua.create_table();
-    metatable.set(
-        "__call",
-        lua.create_function(
-            |_, (_table, x, y, z): (Table, Option<f32>, Option<f32>, Option<f32>)| {
-                Ok(LuaVector::new(
-                    x.unwrap_or(0.0),
-                    y.unwrap_or(0.0),
-                    z.unwrap_or(0.0),
-                ))
-            },
-        )?,
-    )?;
-    install_vm_constructors(lua, &vector, &metatable)?;
-    vector.set_metatable(Some(metatable))?;
-
-    // Rive replaces Luau's built-in vector metatable so instance syntax
-    // (`value:length()`) reaches the same bindings as `Vector.length(value)`.
-    // An __index callback also preserves axis and numeric component access.
-    // Lua owns its method table; a Rust closure retaining a Table would keep
-    // the entire VM alive through its own vector metatable.
-    lua.set_named_registry_value(VECTOR_METHODS_KEY, &vector)?;
-    let value_metatable = lua.create_table();
-    let fallback = lua.create_function(|lua, (value, key): (LuaVector, Value)| {
-        if let Some(component) = vector_component(value, &key)? {
-            return Ok(Value::Number(component as f64));
-        }
-
-        if let Value::String(name) = &key {
-            let name = name.to_str()?;
-            if VECTOR_INSTANCE_METHODS.contains(&name.as_str()) {
-                let methods: Table = lua.named_registry_value(VECTOR_METHODS_KEY)?;
-                let method: Value = methods.get(name.as_str())?;
-                if !matches!(method, Value::Nil) {
-                    return Ok(method);
-                }
+    lua.with_vm(|vm| {
+        let mut install = || -> std::result::Result<(), vm::Error> {
+            let vector = vm.create_table()?;
+            for (name, function) in [
+                ("distance", vec_distance as HostFn),
+                ("distanceSquared", vec_distance_squared),
+                ("dot", vec_dot),
+                ("cross", vec_cross),
+                ("cross3", vec_cross3),
+                ("scaleAndAdd", vec_scale_and_add),
+                ("scaleAndSub", vec_scale_and_sub),
+                ("lerp", vec_lerp),
+                ("xy", vec_xy),
+                ("xyz", vec_xyz),
+                ("origin", vec_origin),
+                ("length", vec_length),
+                ("lengthSquared", vec_length_squared),
+                ("normalized", vec_normalized),
+                ("writeToBuffer", vec_write_to_buffer),
+                ("writeVec4", vec_write_vec4),
+            ] {
+                let f = vm.create_host_function(name, function)?;
+                vector.set(vm, name, f)?;
             }
-        }
 
-        Err(Error::runtime(format!(
-            "'{}' is not a valid index of Vector",
-            vector_index_name(&key)
-        )))
+            let metatable = vm.create_table()?;
+            let call = vm.create_host_function("__call", vec_call)?;
+            metatable.set(vm, "__call", call)?;
+
+            let fallback = vm.create_host_function("__index", vec_index_fallback)?;
+
+            // Register in VM registry for `vec_index_fallback` lookup and to bridge
+            // cleanly to `install_vm_constructors` / `methods_first_index`.
+            vm.set_named_registry_value(VECTOR_METHODS_KEY, &vector)?;
+            vm.set_named_registry_value(VECTOR_MT_TMP_KEY, &metatable)?;
+            vm.set_named_registry_value(VECTOR_FB_TMP_KEY, &fallback)?;
+            Ok(())
+        };
+        install().map_err(Error::from)
     })?;
-    // Instance methods resolve in the VM. No method name is also a component
-    // key, so trying methods first answers every key as the fallback would.
+
+    let vector_tbl: Table = lua.named_registry_value(VECTOR_METHODS_KEY)?;
+    let metatable_tbl: Table = lua.named_registry_value(VECTOR_MT_TMP_KEY)?;
+    let fallback_fn: Function = lua.named_registry_value(VECTOR_FB_TMP_KEY)?;
+    let _ = lua.unset_named_registry_value(VECTOR_MT_TMP_KEY);
+    let _ = lua.unset_named_registry_value(VECTOR_FB_TMP_KEY);
+
+    install_vm_constructors(lua, &vector_tbl, &metatable_tbl)?;
+    vector_tbl.set_metatable(Some(metatable_tbl))?;
+
+    let value_metatable = lua.create_table();
     let instance_methods = lua.create_table();
     for name in VECTOR_INSTANCE_METHODS {
-        instance_methods.raw_set(name, vector.get::<Value>(name)?)?;
+        instance_methods.raw_set(name, vector_tbl.get::<Value>(name)?)?;
     }
     instance_methods.set_readonly(true);
     value_metatable.set(
         "__index",
-        super::host_dispatch::methods_first_index(lua, &instance_methods, fallback)?,
+        super::host_dispatch::methods_first_index(lua, &instance_methods, fallback_fn)?,
     )?;
     value_metatable.set_readonly(true);
     lua.set_type_metatable::<LuaVector>(Some(value_metatable))?;
 
-    vector.set_readonly(true);
-    lua.globals().set("Vector", vector)
+    vector_tbl.set_readonly(true);
+    lua.globals().set("Vector", vector_tbl)
+}
+
+#[inline]
+fn dot3(lhs: [f32; 3], rhs: [f32; 3]) -> f32 {
+    let xy = lhs[0].mul_add(rhs[0], lhs[1] * rhs[1]);
+    lhs[2].mul_add(rhs[2], xy)
+}
+
+#[inline]
+fn vector_lerp_component(a: f32, b: f32, factor: f32) -> f32 {
+    if factor == 1.0 {
+        b
+    } else {
+        (b - a).mul_add(factor, a)
+    }
+}
+
+fn opt_f32_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f32, HostError> {
+    if n > ctx.top() {
+        return Ok(0.0);
+    }
+    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
+    if matches!(val, vm::Value::Nil) {
+        return Ok(0.0);
+    }
+    let Some(num) = ctx.coerce_number(&val)? else {
+        return Err(HostError::raw(format!(
+            "error converting Lua {} to f32",
+            val.type_name()
+        )));
+    };
+    let num = if num == 0.0 { 0.0 } else { num };
+    Ok(num as f32)
+}
+
+fn vec_distance(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let lhs = ctx.check_vector(1)?;
+    let rhs = ctx.check_vector(2)?;
+    let delta = [rhs[0] - lhs[0], rhs[1] - lhs[1], rhs[2] - lhs[2]];
+    ctx.push(f64::from(dot3(delta, delta).sqrt()))?;
+    Ok(1)
+}
+
+fn vec_distance_squared(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let lhs = ctx.check_vector(1)?;
+    let rhs = ctx.check_vector(2)?;
+    let delta = [rhs[0] - lhs[0], rhs[1] - lhs[1], rhs[2] - lhs[2]];
+    ctx.push(f64::from(dot3(delta, delta)))?;
+    Ok(1)
+}
+
+fn vec_dot(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let lhs = ctx.check_vector(1)?;
+    let rhs = ctx.check_vector(2)?;
+    ctx.push(f64::from(dot3(lhs, rhs)))?;
+    Ok(1)
+}
+
+fn vec_cross(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let lhs = ctx.check_vector(1)?;
+    let rhs = ctx.check_vector(2)?;
+    ctx.push(f64::from(lhs[0].mul_add(rhs[1], -(lhs[1] * rhs[0]))))?;
+    Ok(1)
+}
+
+fn vec_cross3(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let a = ctx.check_vector(1)?;
+    let b = ctx.check_vector(2)?;
+    ctx.push([
+        a[1].mul_add(b[2], -(a[2] * b[1])),
+        a[2].mul_add(b[0], -(a[0] * b[2])),
+        a[0].mul_add(b[1], -(a[1] * b[0])),
+    ])?;
+    Ok(1)
+}
+
+fn vec_scale_and_add(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let a = ctx.check_vector(1)?;
+    let b = ctx.check_vector(2)?;
+    let scale = ctx.check_number(3)? as f32;
+    ctx.push([
+        b[0].mul_add(scale, a[0]),
+        b[1].mul_add(scale, a[1]),
+        b[2].mul_add(scale, a[2]),
+    ])?;
+    Ok(1)
+}
+
+fn vec_scale_and_sub(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let a = ctx.check_vector(1)?;
+    let b = ctx.check_vector(2)?;
+    let scale = ctx.check_number(3)? as f32;
+    ctx.push([
+        b[0].mul_add(-scale, a[0]),
+        b[1].mul_add(-scale, a[1]),
+        b[2].mul_add(-scale, a[2]),
+    ])?;
+    Ok(1)
+}
+
+fn vec_lerp(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let lhs = ctx.check_vector(1)?;
+    let rhs = ctx.check_vector(2)?;
+    let factor = ctx.check_number(3)? as f32;
+    ctx.push([
+        vector_lerp_component(lhs[0], rhs[0], factor),
+        vector_lerp_component(lhs[1], rhs[1], factor),
+        vector_lerp_component(lhs[2], rhs[2], factor),
+    ])?;
+    Ok(1)
+}
+
+fn vec_xy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let x = opt_f32_arg(ctx, 1)?;
+    let y = opt_f32_arg(ctx, 2)?;
+    ctx.push([x, y, 0.0f32])?;
+    Ok(1)
+}
+
+fn vec_xyz(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let x = opt_f32_arg(ctx, 1)?;
+    let y = opt_f32_arg(ctx, 2)?;
+    let z = opt_f32_arg(ctx, 3)?;
+    ctx.push([x, y, z])?;
+    Ok(1)
+}
+
+fn vec_origin(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ctx.push([0.0f32, 0.0, 0.0])?;
+    Ok(1)
+}
+
+fn vec_length(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let v = ctx.check_vector(1)?;
+    ctx.push(f64::from(dot3(v, v).sqrt()))?;
+    Ok(1)
+}
+
+fn vec_length_squared(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let v = ctx.check_vector(1)?;
+    ctx.push(f64::from(dot3(v, v)))?;
+    Ok(1)
+}
+
+fn vec_normalized(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let v = ctx.check_vector(1)?;
+    let length_squared = dot3(v, v);
+    let scale = if length_squared > 0.0 {
+        1.0 / length_squared.sqrt()
+    } else {
+        1.0
+    };
+    ctx.push([v[0] * scale, v[1] * scale, v[2] * scale])?;
+    Ok(1)
+}
+
+fn write_vector_buffer_ctx(
+    ctx: &mut HostCtx<'_>,
+    w: Option<f32>,
+    method: &'static str,
+) -> std::result::Result<usize, HostError> {
+    let value = ctx.check_vector(1)?;
+    let buffer = ctx.check_buffer(2)?;
+    let offset_num = ctx.check_number(3)?;
+    let err = || HostError::new(format!("Vector:{method} offset out of range"));
+    if !offset_num.is_finite() || offset_num < 0.0 {
+        return Err(err());
+    }
+    let offset = offset_num as usize;
+    let xb = value[0].to_ne_bytes();
+    let yb = value[1].to_ne_bytes();
+    let zb = value[2].to_ne_bytes();
+    let (stack, byte_len) = if let Some(w) = w {
+        let wb = w.to_ne_bytes();
+        (
+            [
+                xb[0], xb[1], xb[2], xb[3], yb[0], yb[1], yb[2], yb[3], zb[0], zb[1], zb[2], zb[3],
+                wb[0], wb[1], wb[2], wb[3],
+            ],
+            16usize,
+        )
+    } else {
+        (
+            [
+                xb[0], xb[1], xb[2], xb[3], yb[0], yb[1], yb[2], yb[3], zb[0], zb[1], zb[2], zb[3],
+                0, 0, 0, 0,
+            ],
+            12usize,
+        )
+    };
+    let buf_len = buffer.len(ctx)?;
+    if buf_len < byte_len || offset > buf_len.saturating_sub(byte_len) {
+        return Err(err());
+    }
+    let bytes = stack.get(..byte_len).unwrap_or_default();
+    buffer.write_bytes(ctx, offset, bytes)?;
+    Ok(0)
+}
+
+fn vec_write_to_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    write_vector_buffer_ctx(ctx, None, "writeToBuffer")
+}
+
+fn vec_write_vec4(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let w = ctx.check_number(4)? as f32;
+    write_vector_buffer_ctx(ctx, Some(w), "writeVec4")
+}
+
+fn vec_call(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let x = opt_f32_arg(ctx, 2)?;
+    let y = opt_f32_arg(ctx, 3)?;
+    let z = opt_f32_arg(ctx, 4)?;
+    ctx.push([x, y, z])?;
+    Ok(1)
+}
+
+fn vec_index_fallback(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let value = ctx.check_vector(1)?;
+    let key = ctx.value(2)?;
+    let component = match &key {
+        vm::Value::String(s) => match s.as_bytes(ctx)?.as_slice() {
+            b"x" | b"1" => Some(value[0]),
+            b"y" | b"2" => Some(value[1]),
+            b"z" | b"3" => Some(value[2]),
+            _ => None,
+        },
+        vm::Value::Integer(1) => Some(value[0]),
+        vm::Value::Integer(2) => Some(value[1]),
+        vm::Value::Integer(3) => Some(value[2]),
+        vm::Value::Number(n) if *n == 1.0 => Some(value[0]),
+        vm::Value::Number(n) if *n == 2.0 => Some(value[1]),
+        vm::Value::Number(n) if *n == 3.0 => Some(value[2]),
+        _ => None,
+    };
+    if let Some(c) = component {
+        ctx.push(f64::from(c))?;
+        return Ok(1);
+    }
+    if let vm::Value::String(s) = &key {
+        let bytes = s.as_bytes(ctx)?;
+        if let Ok(name) = std::str::from_utf8(&bytes)
+            && VECTOR_INSTANCE_METHODS.contains(&name)
+        {
+            let methods: vm::Table = ctx.named_registry_value(VECTOR_METHODS_KEY)?;
+            let method: vm::Value = methods.get(ctx, name)?;
+            if !matches!(method, vm::Value::Nil) {
+                ctx.push(method)?;
+                return Ok(1);
+            }
+        }
+    }
+    let name = match &key {
+        vm::Value::String(s) => s
+            .as_bytes(ctx)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_else(|| "<non-utf8 string>".to_owned()),
+        other => format!("{other:?}"),
+    };
+    Err(HostError::new(format!(
+        "'{name}' is not a valid index of Vector"
+    )))
 }
 
 /// Replace `Vector.xy`, `Vector.xyz`, `Vector.origin` and `Vector(...)` with
@@ -278,81 +427,6 @@ return function(xy, xyz, call)
     return fastXy, fastXyz, origin, fastCall
 end
 "#;
-
-#[inline]
-fn vector_dot3(lhs: LuaVector, rhs: LuaVector) -> f32 {
-    let xy = lhs.x().mul_add(rhs.x(), lhs.y() * rhs.y());
-    lhs.z().mul_add(rhs.z(), xy)
-}
-
-#[inline]
-fn vector_lerp_component(a: f32, b: f32, factor: f32) -> f32 {
-    if factor == 1.0 {
-        b
-    } else {
-        (b - a).mul_add(factor, a)
-    }
-}
-
-fn write_vector_buffer(
-    value: LuaVector,
-    buffer: &LuaBuffer,
-    offset: i64,
-    w: Option<f32>,
-    method: &'static str,
-) -> Result<()> {
-    // The components as upstream copies them: native order, `w` last if given.
-    let bytes: Vec<u8> = [value.x(), value.y(), value.z()]
-        .into_iter()
-        .chain(w)
-        .flat_map(f32::to_ne_bytes)
-        .collect();
-    let byte_len = bytes.len();
-    let error = || Error::runtime(format!("Vector:{method} offset out of range"));
-    let offset = usize::try_from(offset).map_err(|_| error())?;
-    if offset > buffer.len().saturating_sub(byte_len) || buffer.len() < byte_len {
-        return Err(error());
-    }
-    buffer.write_bytes(offset, &bytes);
-    Ok(())
-}
-
-fn vector_component(value: LuaVector, key: &Value) -> Result<Option<f32>> {
-    enum Component {
-        X,
-        Y,
-        Z,
-    }
-    let component = match key {
-        Value::String(name) => match name.to_str()?.as_str() {
-            "x" | "1" => Some(Component::X),
-            "y" | "2" => Some(Component::Y),
-            "z" | "3" => Some(Component::Z),
-            _ => None,
-        },
-        Value::Integer(1) => Some(Component::X),
-        Value::Integer(2) => Some(Component::Y),
-        Value::Integer(3) => Some(Component::Z),
-        Value::Number(number) if *number == 1.0 => Some(Component::X),
-        Value::Number(number) if *number == 2.0 => Some(Component::Y),
-        Value::Number(number) if *number == 3.0 => Some(Component::Z),
-        _ => None,
-    };
-    Ok(component.map(|component| match component {
-        Component::X => value.x(),
-        Component::Y => value.y(),
-        Component::Z => value.z(),
-    }))
-}
-
-fn vector_index_name(key: &Value) -> String {
-    match key {
-        Value::String(value) => value
-            .to_str()
-            .unwrap_or_else(|_| "<non-utf8 string>".to_owned()),
-        other => format!("{other:?}"),
-    }
-}
 
 #[cfg(all(test, feature = "compiler"))]
 mod tests {
