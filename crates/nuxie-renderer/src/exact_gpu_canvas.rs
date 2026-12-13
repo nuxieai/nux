@@ -59,8 +59,12 @@ struct PipelineCacheKey {
 
 struct CachedPipelineEntry {
     key: PipelineCacheKey,
-    _vertex_shader: Arc<dyn RenderGpuCanvasShader>,
-    _fragment_shader: Option<Arc<dyn RenderGpuCanvasShader>>,
+    // Weak shader handles avoid an ownership cycle through
+    // `ExactGpuCanvasShaderOccurrence::execution_anchor` (which strongly holds
+    // the containing renderer backend) while still keeping the `ArcInner`
+    // allocation alive against pointer-reuse ABA until pruned.
+    vertex_shader: Weak<dyn RenderGpuCanvasShader>,
+    fragment_shader: Option<Weak<dyn RenderGpuCanvasShader>>,
     pipeline: AnyResourceHandle,
     layouts: Vec<Option<AnyResourceHandle>>,
 }
@@ -574,6 +578,14 @@ fn build_pipeline(
         .map(|fragment| shader_occurrence(fragment, profile, execution_anchor, "fragment"))
         .transpose()?;
 
+    cached_pipelines.retain(|entry| {
+        entry.vertex_shader.strong_count() > 0
+            && entry
+                .fragment_shader
+                .as_ref()
+                .is_none_or(|fragment| fragment.strong_count() > 0)
+    });
+
     let cache_key = PipelineCacheKey {
         vertex_ptr: Arc::as_ptr(&shaders.vertex) as *const () as usize,
         fragment_ptr: shaders
@@ -587,10 +599,20 @@ fn build_pipeline(
         index_format: plan.index_buffer.as_ref().map(|b| b.format.clone()),
     };
 
-    if let Some(pos) = cached_pipelines
-        .iter()
-        .position(|entry| entry.key == cache_key)
-    {
+    if let Some(pos) = cached_pipelines.iter().position(|entry| {
+        entry.key == cache_key
+            && entry
+                .vertex_shader
+                .upgrade()
+                .is_some_and(|v| Arc::ptr_eq(&v, &shaders.vertex))
+            && match (&entry.fragment_shader, &shaders.fragment) {
+                (Some(cached_frag), Some(frag)) => {
+                    cached_frag.upgrade().is_some_and(|f| Arc::ptr_eq(&f, frag))
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }) {
         let entry = if pos + 1 == cached_pipelines.len() {
             cached_pipelines.last().expect("checked")
         } else {
@@ -731,8 +753,8 @@ fn build_pipeline(
     }
     cached_pipelines.push(CachedPipelineEntry {
         key: cache_key,
-        _vertex_shader: Arc::clone(&shaders.vertex),
-        _fragment_shader: shaders.fragment.as_ref().map(Arc::clone),
+        vertex_shader: Arc::downgrade(&shaders.vertex),
+        fragment_shader: shaders.fragment.as_ref().map(Arc::downgrade),
         pipeline: pipeline.clone(),
         layouts: layouts.clone(),
     });
