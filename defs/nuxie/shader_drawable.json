@@ -1,0 +1,98 @@
+{
+  "name": "ShaderDrawable",
+  "key": {
+    "int": 63000,
+    "string": "shaderdrawable"
+  },
+  "extends": "drawable.json",
+  "description": "Declarative GPU shader surface backed by a compiled WGSL ShaderAsset (NXIF hook kind Surface). Zero Luau scripting.",
+  "properties": {
+    "shaderAssetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 63000
+      },
+      "description": "Index of the file's ShaderAsset containing the compiled RSTB v4 + NXIF shader."
+    },
+    "geometryKind": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63001
+      },
+      "description": "Geometry source: 0 = Quad (fullscreen triangle), 1 = Grid (subdivided UV grid), 2 = Custom (instanced vertex shader)."
+    },
+    "gridColumns": {
+      "type": "uint",
+      "initialValue": "16",
+      "key": {
+        "int": 63002
+      },
+      "description": "Subdivision column count when geometryKind == 1 (Grid)."
+    },
+    "gridRows": {
+      "type": "uint",
+      "initialValue": "16",
+      "key": {
+        "int": 63003
+      },
+      "description": "Subdivision row count when geometryKind == 1 (Grid)."
+    },
+    "instanceCount": {
+      "type": "uint",
+      "initialValue": "1",
+      "key": {
+        "int": 63004
+      },
+      "description": "Instance count when geometryKind == 2 (Custom)."
+    },
+    "vertexCount": {
+      "type": "uint",
+      "initialValue": "3",
+      "key": {
+        "int": 63005
+      },
+      "description": "Vertex count per instance when geometryKind == 2 (Custom)."
+    },
+    "paused": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63006
+      },
+      "description": "Pauses the shader's local nux.time clock when true.",
+      "bindable": true,
+      "animates": true
+    },
+    "timeScale": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63007
+      },
+      "description": "Multiplier applied to dt when advancing nux.time.",
+      "bindable": true,
+      "animates": true
+    },
+    "hasFeedback": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63008
+      },
+      "description": "Allocates ping-pong previous-frame render target bound as nux_prev when true."
+    },
+    "resolutionScale": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63009
+      },
+      "description": "Resolution scale factor for the shader's backing render target (clamped 0.25..2.0).",
+      "bindable": true
+    }
+  }
+}

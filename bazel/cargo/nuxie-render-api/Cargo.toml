@@ -28,3 +28,6 @@ path = "lib.rs"
 "nuxie-binary" = { "path" = "../nuxie-binary" }
 "nuxie-ore-metal" = { "path" = "../nuxie-ore-metal", "default-features" = false }
 "sha2" = { "version" = "0.10" }
+
+[dev-dependencies]
+"nuxie-model3d" = { "path" = "../nuxie-model3d" }

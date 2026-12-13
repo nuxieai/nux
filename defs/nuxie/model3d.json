@@ -1,0 +1,137 @@
+{
+  "name": "Model3d",
+  "key": {
+    "int": 63014,
+    "string": "model3d"
+  },
+  "extends": "drawable.json",
+  "description": "Native PBR 3D model drawable backed by a binary glTF (.glb) Model3dAsset with declarative orbit camera, studio lighting, and spring-animatable pose.",
+  "properties": {
+    "modelAssetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 63060
+      },
+      "description": "Index of the file's Model3dAsset containing the .glb bytes."
+    },
+    "yaw": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63061
+      },
+      "description": "Camera orbit yaw in degrees.",
+      "bindable": true,
+      "animates": true
+    },
+    "pitch": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63062
+      },
+      "description": "Camera orbit pitch in degrees.",
+      "bindable": true,
+      "animates": true
+    },
+    "distance": {
+      "type": "double",
+      "initialValue": "2.5",
+      "key": {
+        "int": 63063
+      },
+      "description": "Camera orbit distance relative to the normalized model radius.",
+      "bindable": true,
+      "animates": true
+    },
+    "fov": {
+      "type": "double",
+      "initialValue": "35",
+      "key": {
+        "int": 63064
+      },
+      "description": "Vertical field of view in degrees.",
+      "bindable": true,
+      "animates": true
+    },
+    "orbitEnabled": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63065
+      },
+      "description": "Enables pointer drag-to-orbit on the model bounds when true.",
+      "bindable": true
+    },
+    "autoRotateSpeed": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63066
+      },
+      "description": "Automatic yaw rotation speed in degrees per second (0 = static, zero idle ticks).",
+      "bindable": true,
+      "animates": true
+    },
+    "environmentPreset": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63067
+      },
+      "description": "Studio environment lighting preset: 0 = Studio, 1 = Warm, 2 = Cool, 3 = Dark.",
+      "bindable": true
+    },
+    "exposure": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63068
+      },
+      "description": "HDR exposure multiplier.",
+      "bindable": true,
+      "animates": true
+    },
+    "toneMapping": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63069
+      },
+      "description": "Tone mapping operator: 0 = AgX, 1 = ACES, 2 = Linear.",
+      "bindable": true
+    },
+    "animationClip": {
+      "type": "String",
+      "initialValue": "''",
+      "key": {
+        "int": 63070
+      },
+      "description": "Optional glTF animation clip name (empty = static pose).",
+      "bindable": true
+    },
+    "animationTime": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63071
+      },
+      "description": "Playback cursor in seconds for animationClip.",
+      "bindable": true,
+      "animates": true
+    },
+    "paused": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63072
+      },
+      "description": "Pauses auto-rotation and animation playback when true.",
+      "bindable": true,
+      "animates": true
+    }
+  }
+}

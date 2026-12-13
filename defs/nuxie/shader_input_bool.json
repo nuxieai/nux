@@ -1,0 +1,19 @@
+{
+  "name": "ShaderInputBool",
+  "key": {
+    "int": 63008,
+    "string": "shaderinputbool"
+  },
+  "extends": "custom_property.json",
+  "properties": {
+    "value": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63041
+      },
+      "bindable": true,
+      "animates": true
+    }
+  }
+}

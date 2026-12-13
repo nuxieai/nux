@@ -1,0 +1,42 @@
+{
+  "name": "ShaderPass",
+  "key": {
+    "int": 63012,
+    "string": "shaderpass"
+  },
+  "extends": "component.json",
+  "description": "One chained GPU pass inside a multi-pass ShaderDrawable or ShaderEffect pipeline.",
+  "properties": {
+    "shaderAssetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 63050
+      }
+    },
+    "passOrder": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63051
+      }
+    },
+    "resolutionScale": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63052
+      },
+      "bindable": true
+    },
+    "hasFeedback": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63053
+      }
+    }
+  }
+}

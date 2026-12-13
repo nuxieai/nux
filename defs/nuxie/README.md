@@ -37,9 +37,26 @@ resolved explicitly.
 - LiveFlight: type 62003; properties 62031–62047.
 - BoxPaint: type 61004; properties 61097–61098 and 61101–61102.
 - TextStyleCssText: type 61005; properties 61104–61105.
+- ShaderDrawable: type 63000; properties 63000–63009.
+- ShaderEffect: type 63001; properties 63010–63018.
+- ShaderPaint: type 63002; properties 63020–63023.
+- ShaderInputFloat: type 63003; property 63030.
+- ShaderInputVec2: type 63004; properties 63031–63032.
+- ShaderInputVec3: type 63005; properties 63033–63035.
+- ShaderInputVec4: type 63006; properties 63036–63039.
+- ShaderInputColor: type 63007; property 63040.
+- ShaderInputBool: type 63008; property 63041.
+- ShaderInputInt: type 63009; property 63042.
+- ShaderInputImage: type 63010; property 63043.
+- ShaderInputVideo: type 63011; property 63044.
+- ShaderPass: type 63012; properties 63050–63053.
+- Model3dAsset: type 63013; properties 63055–63056.
+- Model3d: type 63014; properties 63060–63072.
 
 Types 61000–61099 and properties 61000–61999 are reserved for CSS layout,
-box paint and CSS text (docs/CSS_LAYOUT.md); other definitions allocate outside that block.
+box paint and CSS text (docs/CSS_LAYOUT.md); types 63000–63199 and properties
+63000–63199 are reserved for declarative GPU shaders and native 3D models;
+other definitions allocate outside those blocks.
 
 The JSON files are authoritative for allocations and defaults. Generate the
 schema with `cargo run -p nuxie-codegen -- --defs <upstream>/dev/defs --out crates/nuxie-schema/src/generated/schema.rs`.

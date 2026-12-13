@@ -1,0 +1,19 @@
+{
+  "name": "ShaderInputColor",
+  "key": {
+    "int": 63007,
+    "string": "shaderinputcolor"
+  },
+  "extends": "custom_property.json",
+  "properties": {
+    "colorValue": {
+      "type": "Color",
+      "initialValue": "0xFFFFFFFF",
+      "key": {
+        "int": 63040
+      },
+      "bindable": true,
+      "animates": true
+    }
+  }
+}

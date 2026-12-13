@@ -1137,6 +1137,14 @@ name = "nuxie-luau-vm"
 version = "0.1.0"
 
 [[package]]
+name = "nuxie-model3d"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nuxie-ore-metal"
 version = "0.1.0"
 dependencies = [
@@ -1171,6 +1179,7 @@ dependencies = [
  "harfrust",
  "nuxie-audio",
  "nuxie-binary",
+ "nuxie-model3d",
  "nuxie-ore-metal",
  "sha2",
 ]

@@ -1,0 +1,37 @@
+{
+  "name": "ShaderInputVec3",
+  "key": {
+    "int": 63005,
+    "string": "shaderinputvec3"
+  },
+  "extends": "custom_property.json",
+  "properties": {
+    "x": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63033
+      },
+      "bindable": true,
+      "animates": true
+    },
+    "y": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63034
+      },
+      "bindable": true,
+      "animates": true
+    },
+    "z": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63035
+      },
+      "bindable": true,
+      "animates": true
+    }
+  }
+}

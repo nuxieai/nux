@@ -1,0 +1,25 @@
+{
+  "name": "Model3dAsset",
+  "key": {
+    "int": 63013,
+    "string": "model3dasset"
+  },
+  "extends": "assets/file_asset.json",
+  "description": "Binary glTF (.glb) 3D model asset loaded via ordinary FileAssetContents records.",
+  "properties": {
+    "sourceKey": {
+      "type": "String",
+      "key": {
+        "int": 63055
+      },
+      "initialValue": "''"
+    },
+    "contentType": {
+      "type": "String",
+      "key": {
+        "int": 63056
+      },
+      "initialValue": "'model/gltf-binary'"
+    }
+  }
+}

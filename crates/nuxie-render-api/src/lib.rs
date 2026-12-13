@@ -32,21 +32,38 @@ pub mod line_break_dict_thai;
 pub mod line_break_dictionary;
 #[cfg(feature = "text-dict-compressed")]
 pub mod line_break_dictionary_builder;
+pub mod model3d_runner;
+pub mod nxif;
 pub mod paint_outset;
 mod routing;
 pub mod serialize_ops;
 pub mod serialized_replay;
 mod serializing;
 pub mod shader_asset;
+pub mod shader_hook_runner;
 pub use aabb::{AABBi16, AABBu16, Aabb, AabbInteger, AabbScalarBounds, IntegerAabb, TypedAabb};
+pub use model3d_runner::{
+    MODEL3D_UBO_BYTE_SIZE, Model3dAddressMode, Model3dFilterMode, Model3dGpuCache,
+    Model3dMeshPrimitiveData, Model3dPassDraw, Model3dPassParams, Model3dSamplerSpec,
+    Model3dSurfaceState, Model3dTextureData,
+};
 pub use nuxie_audio::{AudioDecodeError, AudioSource};
 pub use nuxie_ore_metal::context::FrameDescriptor as OreFrameDescriptor;
+pub use nxif::{
+    NUX_INTERFACE_SECTION, NuxFrameUniforms, ShaderGeometryKind, ShaderHookKind, ShaderInterface,
+    ShaderReadFlags, ShaderUniformValue, TextureSlot, UniformField, UniformFieldKind,
+    decode_shader_interface,
+};
 pub use routing::{
     DeferredCanvasHost, DeferredCanvasHostHandle, OreContextHandle, RenderCanvasHandle,
     canvas_texture_info, canvas_texture_owner,
 };
 pub use serializing::{SerializingFactory, SerializingRenderer};
 pub use shader_asset::ShaderAssetError;
+pub use shader_hook_runner::{
+    ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookPassParams, ShaderHookSurfaceState,
+    ShaderHookTextureBinding, geometry_from_params,
+};
 
 // C++ owns this counter on Artboard, but its SerializingFactory also advances
 // it from the renderer utility layer. The Rust crate split keeps the shared

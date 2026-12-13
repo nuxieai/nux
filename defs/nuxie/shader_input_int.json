@@ -1,0 +1,19 @@
+{
+  "name": "ShaderInputInt",
+  "key": {
+    "int": 63009,
+    "string": "shaderinputint"
+  },
+  "extends": "custom_property.json",
+  "properties": {
+    "value": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63042
+      },
+      "bindable": true,
+      "animates": true
+    }
+  }
+}
