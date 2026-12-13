@@ -244,6 +244,60 @@ fn a_failing_vm_operation_puts_the_vm_back() {
     assert_eq!(lua.globals().get::<i64>("kept").unwrap(), 99);
 }
 
+#[cfg(panic = "unwind")]
+#[test]
+fn a_panicking_host_callback_restores_the_original_vm() {
+    let lua = Lua::new();
+    lua.globals().set("kept", 42_i64).unwrap();
+    let panicking = lua
+        .create_function(|_, (): ()| -> super::Result<()> { panic!("host callback boom") })
+        .unwrap();
+    let err = panicking.call::<()>(()).unwrap_err();
+    assert!(err.to_string().contains("host callback boom"), "{err}");
+    assert_eq!(lua.globals().get::<i64>("kept").unwrap(), 42);
+    // The interpreter call stack and reentry counters must be clean for further chunks.
+    assert_eq!(lua.load("return kept + 1").eval::<i64>().unwrap(), 43);
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn cached_gettableks_and_namecall_respect_max_meta_chain() {
+    use super::{compile, vm};
+
+    let limits = vm::Limits {
+        max_meta_chain: 1,
+        ..vm::Limits::default()
+    };
+    let mut raw = vm::Vm::lending(limits).unwrap();
+    let gettableks_bc = compile(
+        b"local proto = { x = 7 }
+          local t = setmetatable({}, { __index = proto })
+          return t.x",
+    )
+    .unwrap();
+    let gettableks_fn = raw.load(b"gettableks", &gettableks_bc).unwrap();
+    let err = gettableks_fn
+        .call::<(), vm::Value>(&mut raw, ())
+        .unwrap_err();
+    assert!(
+        err.message().contains("chain too long"),
+        "expected __index chain-limit error on GETTABLEKS with max_meta_chain=1, got: {err}"
+    );
+
+    let namecall_bc = compile(
+        b"local proto = { ping = function(self) return 1 end }
+          local t = setmetatable({}, { __index = proto })
+          return t:ping()",
+    )
+    .unwrap();
+    let namecall_fn = raw.load(b"namecall", &namecall_bc).unwrap();
+    let err = namecall_fn.call::<(), vm::Value>(&mut raw, ()).unwrap_err();
+    assert!(
+        err.message().contains("chain too long"),
+        "expected __index chain-limit error on NAMECALL with max_meta_chain=1, got: {err}"
+    );
+}
+
 /// A module is told to have raised an error object by the value it died
 /// with: a string that reads like the facade's rendering stays the string.
 #[test]

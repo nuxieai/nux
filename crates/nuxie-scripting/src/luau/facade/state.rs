@@ -126,9 +126,62 @@ impl Drop for Taken<'_> {
     }
 }
 
+/// Restores the lent VM to the callback frame and returns the spare to the
+/// pool on both normal completion and stack unwinding.
+struct LendGuard<'a> {
+    shared: &'a Shared,
+    vm: &'a mut vm::Vm,
+    restored: bool,
+}
+
+impl LendGuard<'_> {
+    fn finish(mut self) -> Result<()> {
+        self.restored = true;
+        let returned = match self.shared.slot.try_borrow_mut() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        match returned {
+            Some(mut real) => {
+                std::mem::swap(self.vm, &mut real);
+                let _ = self
+                    .shared
+                    .spares
+                    .try_borrow_mut()
+                    .map(|mut s| s.push(real));
+                Ok(())
+            }
+            None => Err(Error::RuntimeError(
+                "the Lua VM was not returned by a host callback".to_owned(),
+            )),
+        }
+    }
+}
+
+impl Drop for LendGuard<'_> {
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        let returned = match self.shared.slot.try_borrow_mut() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        if let Some(mut real) = returned {
+            std::mem::swap(self.vm, &mut real);
+            let _ = self
+                .shared
+                .spares
+                .try_borrow_mut()
+                .map(|mut s| s.push(real));
+        }
+    }
+}
+
 /// Runs `f` with the VM that `vm` (a host callback's `&mut HostCtx`) points
 /// at parked in the slot, so every handle operation `f` makes reaches it.
-/// The callback frame keeps a spare VM in its place until `f` returns.
+/// The callback frame keeps a spare VM in its place until `f` returns or
+/// unwinds.
 pub(crate) fn lend<R>(shared: &Shared, vm: &mut vm::Vm, f: impl FnOnce() -> R) -> Result<R> {
     let mut parked = shared.spare()?;
     std::mem::swap(vm, &mut parked);
@@ -144,21 +197,14 @@ pub(crate) fn lend<R>(shared: &Shared, vm: &mut vm::Vm, f: impl FnOnce() -> R) -
             "the Lua VM is in use by another operation".to_owned(),
         ));
     }
-    let result = f();
-    let returned = match shared.slot.try_borrow_mut() {
-        Ok(mut slot) => slot.take(),
-        Err(_) => None,
+    let guard = LendGuard {
+        shared,
+        vm,
+        restored: false,
     };
-    match returned {
-        Some(mut real) => {
-            std::mem::swap(vm, &mut real);
-            let _ = shared.spares.try_borrow_mut().map(|mut s| s.push(real));
-            Ok(result)
-        }
-        None => Err(Error::RuntimeError(
-            "the Lua VM was not returned by a host callback".to_owned(),
-        )),
-    }
+    let result = f();
+    guard.finish()?;
+    Ok(result)
 }
 
 /// A host callback in the old binding crate's shape, plus the loan its call
@@ -312,7 +358,11 @@ impl Lua {
     /// the VM nor the bytecode validator reads one; only compiling does
     /// ([`compile`], under its own flag profile).
     pub fn new() -> Lua {
-        let vm = vm::Vm::lending(vm::Limits::default()).ok().map(Box::new);
+        let limits = vm::Limits {
+            hash_seed: nuxie_runtime::host_entropy_seed(),
+            ..vm::Limits::default()
+        };
+        let vm = vm::Vm::lending(limits).ok().map(Box::new);
         let shared = Rc::new(Shared {
             slot: RefCell::new(vm),
             spares: RefCell::new(Vec::new()),
@@ -961,12 +1011,29 @@ fn trampoline(
     ctx: &mut vm::HostCtx<'_>,
 ) -> std::result::Result<usize, vm::HostError> {
     let Some(shared) = weak.upgrade() else {
-        return Err(vm::HostError::raw("luaur-rt: missing callback upvalue"));
+        return Err(vm::HostError::raw("nuxie-luau: missing callback upvalue"));
     };
     let lua = Lua::borrowed(shared);
     let raw: vm::MultiValue = ctx.args()?;
     let args = value::many_from_vm(&lua, ctx, raw).map_err(Error::into_host)?;
     let (vm, loan) = ctx.vm_and_loan();
+    #[cfg(panic = "unwind")]
+    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lend(&lua.0, vm, || callback(&lua, loan, args))
+    })) {
+        Ok(result) => result.map_err(Error::into_host)?,
+        Err(payload) => {
+            let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "host callback panicked".to_owned()
+            };
+            return Err(vm::HostError::raw(message));
+        }
+    };
+    #[cfg(not(panic = "unwind"))]
     let outcome = lend(&lua.0, vm, || callback(&lua, loan, args)).map_err(Error::into_host)?;
     match outcome {
         Ok(results) => {

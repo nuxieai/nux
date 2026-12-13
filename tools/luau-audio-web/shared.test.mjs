@@ -168,5 +168,8 @@ test('decode reservations share the object budget and refund exactly once',()=>{
     assert.throws(()=>main.call({op:'blob.create',owner,bytes:[1,2,3,4,5]}),/budget/);
     main.call({op:'owner.refund',owner,bytes:12});
     assert.throws(()=>main.call({op:'owner.refund',owner,bytes:12}),/refund/);
-    main.call({op:'blob.create',owner,bytes:[1,2,3,4,5]});
+    const blob = main.call({op:'blob.create',owner,bytes:[1,2,3,4,5]});
+    assert.equal(main.call({op:'owner.used',owner}), 5);
+    main.call({op:'shared.release',handle:blob});
+    assert.equal(main.call({op:'owner.used',owner}), 0);
 });

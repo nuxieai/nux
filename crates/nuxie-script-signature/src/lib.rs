@@ -5,6 +5,14 @@
 //! (`hydro_x25519` + `hydro_sign_verify_core`) identically across every native
 //! and WebAssembly target with `#![forbid(unsafe_code)]`, zero C/FFI
 //! dependencies, and zero host/RNG imports.
+//!
+//! Translated from:
+//! - libhydrogen (`impl/gimli-core.h`, `impl/hash.h`, `impl/sign.h`):
+//!   Copyright (c) 2017-2024 Frank Denis, ISC License.
+//! - Curve25519 ladder (`impl/x25519.h`), based on Michael Hamburg's STROBE
+//!   reference implementation:
+//!   Copyright (c) 2015-2016 Cryptography Research, Inc., MIT License.
+//! See `THIRD_PARTY_NOTICES.md` for full license terms.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(

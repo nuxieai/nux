@@ -12,6 +12,8 @@ pub mod logging_scripting_context;
 pub mod renderer;
 pub mod scroll_event;
 
+/// Per-VM host entropy seed (`Some` on browser Wasm builds with `js-host-seed`).
+pub use engine_clock::host_entropy_seed;
 /// Monotonic engine time in microseconds, also used for scripting deadlines.
 pub use engine_clock::now_micros as engine_now_micros;
 

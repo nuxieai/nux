@@ -1109,3 +1109,26 @@ fn a_loan_ends_with_its_call() -> TestResult {
     probe.call::<_, ()>(&mut vm, ())?;
     check(seen.get() == 1, "only the lent call saw the loan")
 }
+
+#[test]
+fn sandbox_traverses_already_readonly_tables_and_metatables() -> TestResult {
+    let mut vm = Vm::new()?;
+    let globals = vm.globals()?;
+    let nested = vm.create_table()?;
+    let nested_meta = vm.create_table()?;
+    nested.set_metatable(&mut vm, Some(&nested_meta))?;
+    nested.set_readonly(&mut vm, true)?;
+    globals.set(&mut vm, "FrozenWrapper", &nested)?;
+    globals.set_readonly(&mut vm, true)?;
+
+    vm.sandbox()?;
+    check(
+        nested_meta.is_readonly(&vm)?,
+        "metatable of already-readonly table must be frozen by sandbox()",
+    )?;
+    let math: Table = globals.get(&mut vm, "math")?;
+    check(
+        math.is_readonly(&vm)?,
+        "nested library table under pre-frozen globals must be frozen by sandbox()",
+    )
+}
