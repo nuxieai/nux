@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use nux_kernels::math::mat2d::Mat2D;
-use nuxie_render_api::shader_asset::RstbIndex;
+use nuxie_render_api::shader_asset::{RSTB_MAGIC, RstbIndex};
 use nuxie_render_api::{
     BlendMode, ColorInt, Factory, GpuCanvasShaderProvenance, ImageSampler, Mat2D as RenderMat2D,
     NuxFrameUniforms, RenderCanvasHandle, RenderImage, Renderer, ShaderGeometryKind,
@@ -277,9 +277,17 @@ impl ShaderTable {
         &mut self,
         asset_id: u32,
         name: impl Into<String>,
-        artifact_bytes: Vec<u8>,
+        mut artifact_bytes: Vec<u8>,
         provenance: Option<GpuCanvasShaderProvenance>,
     ) -> Result<ShaderInterface, String> {
+        // `RstbIndex::parse` expects the 1-byte signed-content envelope (`0x00` for
+        // unsigned, `flags | 0x80` + 64-byte signature for signed). When a portable
+        // caller supplies raw un-enveloped RSTB (`"BTSR"...`) without provenance,
+        // normalize it to an unsigned envelope while leaving enveloped bytes intact
+        // so Metal/Vulkan provenance digests remain exact.
+        if provenance.is_none() && artifact_bytes.starts_with(&RSTB_MAGIC.to_le_bytes()) {
+            artifact_bytes.insert(0, 0);
+        }
         let index = RstbIndex::parse(&artifact_bytes).map_err(|e| e.to_string())?;
         let interface = index
             .decode_nux_interface()
@@ -300,18 +308,31 @@ impl ShaderTable {
                 interface: interface.clone(),
             },
         );
-        // Resolve any shader/pass nodes that referenced this asset by name before registration.
+        // Re-resolve any shader or pass nodes referencing this asset by id or name.
         for s in &mut self.shaders {
-            if s.alive && s.asset_name.as_deref() == Some(name.as_str()) {
+            if !s.alive {
+                continue;
+            }
+            let matches_id = s.asset_id == Some(asset_id);
+            let matches_name = !name.is_empty() && s.asset_name.as_deref() == Some(name.as_str());
+            if matches_id || matches_name {
                 s.asset_id = Some(asset_id);
                 s.dirty = true;
+                s.last_error = None;
             }
         }
-        for p in &mut self.passes {
-            if p.alive && p.asset_name.as_deref() == Some(name.as_str()) {
+        for (pass_idx, p) in self.passes.iter_mut().enumerate() {
+            if !p.alive {
+                continue;
+            }
+            let matches_id = p.asset_id == Some(asset_id);
+            let matches_name = !name.is_empty() && p.asset_name.as_deref() == Some(name.as_str());
+            if matches_id || matches_name {
                 p.asset_id = Some(asset_id);
                 if let Some(owner) = self.shaders.get_mut(p.owner.as_usize()) {
+                    owner.pass_states.remove(&(pass_idx as u32));
                     owner.dirty = true;
+                    owner.last_error = None;
                 }
             }
         }
@@ -329,7 +350,16 @@ impl ShaderTable {
         provenance: Option<&GpuCanvasShaderProvenance>,
     ) -> bool {
         self.assets.get(&asset_id).is_some_and(|a| {
-            a.artifact_bytes.as_slice() == bytes && a.provenance.as_ref() == provenance
+            if a.provenance.as_ref() != provenance {
+                return false;
+            }
+            if a.artifact_bytes.as_slice() == bytes {
+                return true;
+            }
+            provenance.is_none()
+                && bytes.starts_with(&RSTB_MAGIC.to_le_bytes())
+                && a.artifact_bytes.first() == Some(&0)
+                && &a.artifact_bytes[1..] == bytes
         })
     }
 
@@ -455,26 +485,110 @@ impl ShaderTable {
         Some(id)
     }
 
+    /// Unified render-target memory preflight for a shader instance across its
+    /// optional `ShaderEffect` layer capture canvas (`capture_dims`) and either its
+    /// primary pass or all active child `ShaderPass` targets (including feedback
+    /// ping-pong surfaces and per-pass `resolution_scale` / `dpi`).
+    ///
+    /// Returns `None` if `id` is not alive or exceeds `MAX_SHADER_PASSES`.
+    pub fn estimate_total_target_bytes(
+        &self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        capture_dims: Option<(u32, u32)>,
+    ) -> Option<u64> {
+        let entry = self.shader(id)?;
+        let dpi = entry.dpi.max(1.0);
+        let mut total_bytes = capture_dims.map_or(0u64, |(cw, ch)| {
+            u64::from(cw)
+                .saturating_mul(u64::from(ch))
+                .saturating_mul(4)
+        });
+
+        let mut active_pass_count = 0usize;
+        let mut pass_bytes = 0u64;
+        for p in &self.passes {
+            if !p.alive || p.owner != id {
+                continue;
+            }
+            let Some(pass_aid) = p.asset_id else {
+                continue;
+            };
+            active_pass_count += 1;
+            if active_pass_count > MAX_SHADER_PASSES {
+                return None;
+            }
+            let Some(pass_asset) = self.assets.get(&pass_aid) else {
+                continue;
+            };
+            let pw = ((width * dpi * p.resolution_scale).round() as u32).clamp(1, 4096);
+            let ph = ((height * dpi * p.resolution_scale).round() as u32).clamp(1, 4096);
+            let uses_prev = pass_asset.interface.reads.uses_prev;
+            let surfaces = if p.has_feedback || uses_prev {
+                2u64
+            } else {
+                1u64
+            };
+            pass_bytes = pass_bytes.saturating_add(
+                u64::from(pw)
+                    .saturating_mul(u64::from(ph))
+                    .saturating_mul(4)
+                    .saturating_mul(surfaces),
+            );
+        }
+
+        if active_pass_count == 0 {
+            let pw = ((width * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
+            let ph = ((height * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
+            let uses_prev = entry
+                .asset_id
+                .and_then(|aid| self.assets.get(&aid))
+                .is_some_and(|a| a.interface.reads.uses_prev);
+            let surfaces = if entry.has_feedback || uses_prev {
+                2u64
+            } else {
+                1u64
+            };
+            total_bytes = total_bytes.saturating_add(
+                u64::from(pw)
+                    .saturating_mul(u64::from(ph))
+                    .saturating_mul(4)
+                    .saturating_mul(surfaces),
+            );
+        } else {
+            total_bytes = total_bytes.saturating_add(pass_bytes);
+        }
+
+        Some(total_bytes)
+    }
+
     /// Returns the total render-target bytes an effect instance will allocate
-    /// (1x layer capture + 1x output target + 1x feedback target if enabled,
-    /// plus intermediate child passes).
-    pub fn effect_total_target_bytes(&self, id: ShaderId, target_w: u32, target_h: u32) -> u64 {
-        let Some(entry) = self.shader(id) else {
-            return u64::MAX;
-        };
-        let per_target = u64::from(target_w)
-            .saturating_mul(u64::from(target_h))
-            .saturating_mul(4);
-        let pass_count = self
-            .passes
-            .iter()
-            .filter(|p| p.alive && p.owner == id)
-            .count() as u64;
-        // 1 capture canvas + 1 output (+ 1 feedback if enabled) + intermediate passes.
-        let targets = 2u64
-            .saturating_add(u64::from(entry.has_feedback))
-            .saturating_add(pass_count);
-        per_target.saturating_mul(targets)
+    /// (capture canvas + output/feedback/pass targets) using the unified preflight.
+    pub fn effect_total_target_bytes(
+        &self,
+        id: ShaderId,
+        logical_w: f32,
+        logical_h: f32,
+        target_w: u32,
+        target_h: u32,
+    ) -> u64 {
+        self.estimate_total_target_bytes(id, logical_w, logical_h, Some((target_w, target_h)))
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Marks the owning shader of input slot `slot_id` dirty (e.g. when a new
+    /// decoded frame is uploaded to a `ShaderInputVideo` slot).
+    pub fn mark_input_owner_dirty(&mut self, slot_id: u32) {
+        if let Some(owner) = self
+            .inputs
+            .get(slot_id as usize)
+            .filter(|s| s.alive)
+            .map(|s| s.owner)
+            && let Some(shader) = self.shaders.get_mut(owner.as_usize())
+        {
+            shader.dirty = true;
+        }
     }
 
     pub fn alloc_input_slot(
@@ -945,7 +1059,17 @@ impl ShaderTable {
     /// shaders whose reflected `NXIF` `reads.uses_time` flag is true (or that
     /// own a pass with `reads.uses_time == true`). Static shaders pay zero
     /// idle cost and never trigger redraws.
-    pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> ShaderAdvanceStats {
+    ///
+    /// When `reduce_motion` is `true`, continuous `nux.time` advancement is
+    /// frozen and `uses_time`-only shaders do not report `needs_redraw`.
+    /// When `dt == 0.0` (e.g. intra-frame settle steps), `last_dt` is preserved
+    /// so `nux.dt` still reflects the presentation frame delta.
+    pub fn advance(
+        &mut self,
+        dt: f32,
+        reduce_motion: bool,
+        tree: &TreeTable,
+    ) -> ShaderAdvanceStats {
         if self.shaders.is_empty() || !dt.is_finite() || dt < 0.0 {
             return ShaderAdvanceStats::default();
         }
@@ -984,11 +1108,19 @@ impl ShaderTable {
                     }
                 }
             }
-            if !uses_time && !uses_feedback {
+            let active_time = uses_time && !reduce_motion;
+            if !active_time && !uses_feedback {
+                if uses_time
+                    && reduce_motion
+                    && dt > 0.0
+                    && let Some(s) = self.shaders.get_mut(i)
+                {
+                    s.last_dt = 0.0;
+                }
                 continue;
             }
             if let Some(s) = self.shaders.get_mut(i) {
-                if uses_time {
+                if active_time && dt > 0.0 {
                     let scaled_dt = dt * s.time_scale;
                     s.last_dt = scaled_dt;
                     s.time += scaled_dt;
@@ -1437,22 +1569,25 @@ impl ShaderTable {
         // Execute primary pass (or chained passes) on ORE when factory exposes ORE.
         let mut final_canvas: Option<RenderCanvasHandle> = None;
         let mut err: Option<String> = None;
+        let capture_dims = layer_canvas.map(|c| {
+            let b = c.borrow();
+            (b.width(), b.height())
+        });
 
-        if child_passes.is_empty() {
-            let target_surfaces = if has_feedback || asset.interface.reads.uses_prev {
-                2u64
-            } else {
-                1u64
-            };
-            let target_bytes = u64::from(pixel_w)
-                .saturating_mul(u64::from(pixel_h))
-                .saturating_mul(4)
-                .saturating_mul(target_surfaces);
-            if target_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
+        if child_passes.len() > MAX_SHADER_PASSES {
+            err = Some(format!(
+                "shader pass count ({}) exceeds per-instance budget of {MAX_SHADER_PASSES}",
+                child_passes.len()
+            ));
+        } else {
+            let total_target_bytes = self
+                .estimate_total_target_bytes(id, width, height, capture_dims)
+                .unwrap_or(u64::MAX);
+            if total_target_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
                 err = Some(format!(
-                    "shader target allocation ({target_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
+                    "shader target allocation ({total_target_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
                 ));
-            } else {
+            } else if child_passes.is_empty() {
                 let user_textures = resolve_textures(&asset.interface);
                 let pass_layer =
                     if asset.interface.reads.uses_prev && !asset.interface.reads.uses_layer {
@@ -1483,36 +1618,6 @@ impl ShaderTable {
                         Err(e) => err = Some(e),
                     }
                 }
-            }
-        } else if child_passes.len() > MAX_SHADER_PASSES {
-            err = Some(format!(
-                "shader pass count ({}) exceeds per-instance budget of {MAX_SHADER_PASSES}",
-                child_passes.len()
-            ));
-        } else {
-            // Enforce aggregate GPU target byte budget across all active child passes before allocating.
-            let mut aggregate_bytes = 0u64;
-            for &(_, _, pass_aid, pass_scale, pass_feedback) in &child_passes {
-                if let Some(pass_asset) = self.assets.get(&pass_aid) {
-                    let pw = ((width * dpi * pass_scale).round() as u32).clamp(1, 4096);
-                    let ph = ((height * dpi * pass_scale).round() as u32).clamp(1, 4096);
-                    let surfaces = if pass_feedback || pass_asset.interface.reads.uses_prev {
-                        2u64
-                    } else {
-                        1u64
-                    };
-                    aggregate_bytes = aggregate_bytes.saturating_add(
-                        u64::from(pw)
-                            .saturating_mul(u64::from(ph))
-                            .saturating_mul(4)
-                            .saturating_mul(surfaces),
-                    );
-                }
-            }
-            if aggregate_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
-                err = Some(format!(
-                    "multi-pass shader target allocation ({aggregate_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
-                ));
             } else {
                 let mut prev_pass_canvas: Option<RenderCanvasHandle> = layer_canvas.cloned();
                 let mut produced_any = false;

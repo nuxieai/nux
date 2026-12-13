@@ -541,7 +541,7 @@ pub(crate) fn present_image_target(
                 let mut engine = engine_cell
                     .try_borrow_mut()
                     .map_err(|_| NuxStatus::ReentrantCall)?;
-                match engine.player.scene.videos.present_host_frame(
+                let changed = match engine.player.scene.videos.present_host_frame(
                     vid,
                     generation,
                     presentation_seconds,
@@ -556,7 +556,16 @@ pub(crate) fn present_image_target(
                     Ok(Some(changed)) => changed,
                     Ok(None) => return Err(NuxStatus::NotFound),
                     Err(()) => return Err(err_status.unwrap_or(NuxStatus::InvalidArgument)),
+                };
+                if changed
+                    && let Some(node) = engine.player.scene.videos.video(vid).map(|v| v.node)
+                    && engine.player.scene.tree.kind(node)
+                        == nuxie::engine::tree::NodeKind::ShaderInput
+                {
+                    let slot_id = engine.player.scene.tree.payload(node);
+                    engine.player.scene.shaders.mark_input_owner_dirty(slot_id);
                 }
+                changed
             };
             occurrence.commit_runtime_change(changed)
         }

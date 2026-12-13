@@ -122,6 +122,14 @@ pub struct Model3dEntry {
     /// Interactive orbit velocity (deg/s) for post-drag inertia decay.
     pub orbit_vel_yaw: f32,
     pub orbit_vel_pitch: f32,
+    /// Accumulated drag delta from `pointer_move` calls where `dt == 0.0`,
+    /// resolved into angular velocity on the next `advance(dt)` or `pointer_up`.
+    pub pending_drag_dyaw: f32,
+    pub pending_drag_dpitch: f32,
+    /// Elapsed idle time since the last drag sample while `dragging == true`.
+    pub drag_idle_time: f32,
+    /// Whether a drag move arrived before this step's `advance(dt)`.
+    pub drag_moved_this_step: bool,
     pub dragging: bool,
     pub dirty: bool,
     pub draw_count: u64,
@@ -170,6 +178,13 @@ impl Model3dTable {
         self.models.is_empty()
     }
 
+    /// Validates that `glb_bytes` parses and bakes cleanly as a binary glTF asset.
+    pub fn validate_glb(glb_bytes: &[u8]) -> Result<(), String> {
+        let model = nuxie_model3d::read(glb_bytes).map_err(|e| e.to_string())?;
+        let _ = try_bake_model(&model).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Registers and parses a `.glb` (or self-contained `.gltf`) asset by `asset_id` and `name`.
     pub fn register_glb_asset(
         &mut self,
@@ -189,10 +204,24 @@ impl Model3dTable {
         glb_bytes: &[u8],
         revision: u64,
     ) -> Result<Arc<Model>, String> {
+        let name = name.into();
         if revision != 0
             && let Some(existing) = self.assets.get(&asset_id)
             && existing.revision == revision
         {
+            if !name.is_empty() {
+                self.asset_names.insert(name.clone(), asset_id);
+                for m in &mut self.models {
+                    if m.alive
+                        && m.asset_id.is_none()
+                        && m.asset_name.as_deref() == Some(name.as_str())
+                    {
+                        m.asset_id = Some(asset_id);
+                        m.dirty = true;
+                        m.last_error = None;
+                    }
+                }
+            }
             return Ok(Arc::clone(&existing.model));
         }
         let model = Arc::new(nuxie_model3d::read(glb_bytes).map_err(|e| e.to_string())?);
@@ -208,7 +237,6 @@ impl Model3dTable {
                 })
                 .collect(),
         );
-        let name = name.into();
         if !name.is_empty() {
             self.asset_names.insert(name.clone(), asset_id);
         }
@@ -225,9 +253,15 @@ impl Model3dTable {
             },
         );
         for m in &mut self.models {
-            if m.alive && m.asset_name.as_deref() == Some(name.as_str()) {
+            if !m.alive {
+                continue;
+            }
+            let matches_id = m.asset_id == Some(asset_id);
+            let matches_name = !name.is_empty() && m.asset_name.as_deref() == Some(name.as_str());
+            if matches_id || matches_name {
                 m.asset_id = Some(asset_id);
                 m.dirty = true;
+                m.last_error = None;
             }
         }
         Ok(model)
@@ -258,6 +292,10 @@ impl Model3dTable {
             paused: false,
             orbit_vel_yaw: 0.0,
             orbit_vel_pitch: 0.0,
+            pending_drag_dyaw: 0.0,
+            pending_drag_dpitch: 0.0,
+            drag_idle_time: 0.0,
+            drag_moved_this_step: false,
             dragging: false,
             dirty: true,
             draw_count: 0,
@@ -459,16 +497,60 @@ impl Model3dTable {
         if dt > 1e-4 {
             m.orbit_vel_yaw = (dyaw / dt).clamp(-1800.0, 1800.0);
             m.orbit_vel_pitch = (dpitch / dt).clamp(-1800.0, 1800.0);
+            m.pending_drag_dyaw = 0.0;
+            m.pending_drag_dpitch = 0.0;
+            m.drag_idle_time = 0.0;
+            m.drag_moved_this_step = true;
+        } else if dyaw.abs() > 1e-6 || dpitch.abs() > 1e-6 {
+            // Preserve drag delta across separate C API `step(dt)` calls where a
+            // single `pointer_move` arrives with `dt == 0.0`.
+            m.pending_drag_dyaw += dyaw;
+            m.pending_drag_dpitch += dpitch;
+            m.drag_idle_time = 0.0;
+            m.drag_moved_this_step = true;
         }
         m.dirty = true;
         true
     }
 
+    /// Maximum idle time between the last drag move and pointer release before
+    /// orbit fling velocity is discarded (150ms recency window).
+    pub const ORBIT_DRAG_RECENCY_WINDOW_SEC: f32 = 0.15;
+
     pub fn end_orbit_drag(&mut self, node: NodeIdx) {
+        self.end_orbit_drag_with_idle(node, 0.0);
+    }
+
+    pub fn end_orbit_drag_with_idle(&mut self, node: NodeIdx, release_idle_dt: f32) {
         if let Some(&id) = self.node_to_model.get(&node)
             && let Some(m) = self.models.get_mut(id.as_usize()).filter(|m| m.alive)
         {
+            let extra_idle = if release_idle_dt.is_finite() && release_idle_dt > 0.0 {
+                release_idle_dt
+            } else {
+                0.0
+            };
+            let effective_idle = m.drag_idle_time.max(extra_idle);
+            if effective_idle > Self::ORBIT_DRAG_RECENCY_WINDOW_SEC {
+                m.orbit_vel_yaw = 0.0;
+                m.orbit_vel_pitch = 0.0;
+                m.pending_drag_dyaw = 0.0;
+                m.pending_drag_dpitch = 0.0;
+            } else if m.pending_drag_dyaw.abs() > 1e-6 || m.pending_drag_dpitch.abs() > 1e-6 {
+                const FALLBACK_STEP_DT: f32 = 1.0 / 60.0;
+                m.orbit_vel_yaw = (m.pending_drag_dyaw / FALLBACK_STEP_DT).clamp(-1800.0, 1800.0);
+                m.orbit_vel_pitch =
+                    (m.pending_drag_dpitch / FALLBACK_STEP_DT).clamp(-1800.0, 1800.0);
+                m.pending_drag_dyaw = 0.0;
+                m.pending_drag_dpitch = 0.0;
+            } else if extra_idle > m.drag_idle_time {
+                let decay = (-6.0 * (extra_idle - m.drag_idle_time)).exp();
+                m.orbit_vel_yaw *= decay;
+                m.orbit_vel_pitch *= decay;
+            }
             m.dragging = false;
+            m.drag_idle_time = 0.0;
+            m.drag_moved_this_step = false;
         }
     }
 
@@ -537,6 +619,10 @@ impl Model3dTable {
             m.dragging = true;
             m.orbit_vel_yaw = 0.0;
             m.orbit_vel_pitch = 0.0;
+            m.pending_drag_dyaw = 0.0;
+            m.pending_drag_dpitch = 0.0;
+            m.drag_idle_time = 0.0;
+            m.drag_moved_this_step = false;
         }
         self.active_orbit = Some((node, pointer_id, x, y, height));
         Some(node)
@@ -592,6 +678,10 @@ impl Model3dTable {
             m.dragging = true;
             m.orbit_vel_yaw = 0.0;
             m.orbit_vel_pitch = 0.0;
+            m.pending_drag_dyaw = 0.0;
+            m.pending_drag_dpitch = 0.0;
+            m.drag_idle_time = 0.0;
+            m.drag_moved_this_step = false;
         }
         self.active_orbit = Some((node, pointer_id, x, y, height));
         Some(node)
@@ -618,12 +708,22 @@ impl Model3dTable {
 
     /// Releases an active `<model3d>` orbit drag (preserving velocity for coasting inertia).
     pub fn pointer_up(&mut self, pointer_id: i32) -> Option<NodeIdx> {
+        self.pointer_up_with_idle(pointer_id, 0.0)
+    }
+
+    /// Releases an active `<model3d>` orbit drag, accounting for `release_idle_dt`
+    /// elapsed since the pointer's last move timestamp.
+    pub fn pointer_up_with_idle(
+        &mut self,
+        pointer_id: i32,
+        release_idle_dt: f32,
+    ) -> Option<NodeIdx> {
         let (node, cap_id, ..) = self.active_orbit?;
         if cap_id != pointer_id {
             return None;
         }
         self.active_orbit = None;
-        self.end_orbit_drag(node);
+        self.end_orbit_drag_with_idle(node, release_idle_dt);
         Some(node)
     }
 
@@ -642,6 +742,10 @@ impl Model3dTable {
             m.dragging = false;
             m.orbit_vel_yaw = 0.0;
             m.orbit_vel_pitch = 0.0;
+            m.pending_drag_dyaw = 0.0;
+            m.pending_drag_dpitch = 0.0;
+            m.drag_idle_time = 0.0;
+            m.drag_moved_this_step = false;
         }
     }
 
@@ -688,6 +792,31 @@ impl Model3dTable {
             }
             if !tree.node_is_awake_in_tree(m.node) {
                 continue;
+            }
+            if m.dragging {
+                if m.pending_drag_dyaw.abs() > 1e-6 || m.pending_drag_dpitch.abs() > 1e-6 {
+                    m.orbit_vel_yaw = (m.pending_drag_dyaw / dt).clamp(-1800.0, 1800.0);
+                    m.orbit_vel_pitch = (m.pending_drag_dpitch / dt).clamp(-1800.0, 1800.0);
+                    m.pending_drag_dyaw = 0.0;
+                    m.pending_drag_dpitch = 0.0;
+                    m.drag_idle_time = 0.0;
+                    m.drag_moved_this_step = false;
+                } else if m.drag_moved_this_step {
+                    // Velocity was updated by a pointer_move in this same step; preserve it
+                    // intact for a pointer_up arriving on the next step.
+                    m.drag_moved_this_step = false;
+                } else if m.orbit_vel_yaw != 0.0 || m.orbit_vel_pitch != 0.0 {
+                    // Short recency decay window while finger pauses before pointer_up.
+                    m.drag_idle_time += dt;
+                    if m.drag_idle_time > Self::ORBIT_DRAG_RECENCY_WINDOW_SEC {
+                        m.orbit_vel_yaw = 0.0;
+                        m.orbit_vel_pitch = 0.0;
+                    } else {
+                        let decay = (-6.0 * dt).exp();
+                        m.orbit_vel_yaw *= decay;
+                        m.orbit_vel_pitch *= decay;
+                    }
+                }
             }
             let mut moved = false;
             if m.auto_rotate_speed.abs() > 1e-4 && !m.dragging {
@@ -990,7 +1119,8 @@ impl Model3dTable {
                 opacity.clamp(0.0, 1.0),
             );
             renderer.restore();
+            return true;
         }
-        true
+        false
     }
 }

@@ -179,6 +179,7 @@ pub struct VideoEntry {
     pub alive: bool,
     pub node: NodeIdx,
     pub asset_id: u32,
+    pub asset_name: Option<String>,
     pub poster_asset_id: u32,
     pub origin_x: f32,
     pub origin_y: f32,
@@ -232,6 +233,7 @@ impl VideoEntry {
             alive: true,
             node,
             asset_id: u32::MAX,
+            asset_name: None,
             poster_asset_id: u32::MAX,
             origin_x: 0.5,
             origin_y: 0.5,
@@ -426,9 +428,41 @@ impl VideoTable {
     }
 
     pub fn register_named_asset(&mut self, name: impl Into<String>, entry: VideoAssetEntry) {
+        let name = name.into();
         let id = entry.asset_id;
-        self.asset_names.insert(name.into(), id);
+        let dur = entry.duration;
+        let source_key = entry.source_key.clone();
+        if !name.is_empty() {
+            self.asset_names.insert(name.clone(), id);
+        }
+        if !source_key.is_empty() && source_key != name {
+            self.asset_names.insert(source_key.clone(), id);
+        }
         self.register_asset(entry);
+        if !name.is_empty() || !source_key.is_empty() {
+            for v in &mut self.videos {
+                if !v.alive || v.asset_id != u32::MAX {
+                    continue;
+                }
+                let matches_name =
+                    !name.is_empty() && v.asset_name.as_deref() == Some(name.as_str());
+                let matches_source =
+                    !source_key.is_empty() && v.asset_name.as_deref() == Some(source_key.as_str());
+                if matches_name || matches_source {
+                    v.asset_id = id;
+                    if v.duration <= 0.0 && dur > 0.0 {
+                        v.duration = dur;
+                        v.push_media_event(
+                            VIDEO_MEDIA_EVENT_DURATIONCHANGE,
+                            EngineVideoMediaEvent::DurationChange(v.duration),
+                        );
+                    }
+                    if v.wants_play() {
+                        v.pending_actions.push(VideoDecoderAction::Play);
+                    }
+                }
+            }
+        }
     }
 
     pub fn asset(&self, asset_id: u32) -> Option<&VideoAssetEntry> {
@@ -509,6 +543,19 @@ impl VideoTable {
             let id = VideoId(self.videos.len() as u32);
             self.videos.push(entry);
             id
+        }
+    }
+
+    /// Configures a dedicated [`VideoEntry`] backing a `ShaderInputVideo` slot
+    /// for silent auto-playing loop playback so shader-only videos tick and
+    /// upload frames while their owning shader element is visible.
+    pub fn configure_shader_input_video(&mut self, id: VideoId) {
+        if let Some(v) = self.video_mut(id) {
+            v.autoplay = 1;
+            v.looping = true;
+            v.muted = true;
+            v.paused = false;
+            v.playback_or_seek_started = true;
         }
     }
 
@@ -726,20 +773,28 @@ impl VideoTable {
     ) -> bool {
         let resolved_asset = match (property, value) {
             (PROP_IMAGE_ASSET_ID, BorrowedValue::Unsigned(aid)) => {
-                Some((aid, self.assets.get(&aid).map(|a| a.duration)))
+                Some((aid, None, self.assets.get(&aid).map(|a| a.duration)))
             }
-            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("")) => Some((u32::MAX, None)),
-            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => self
-                .asset_names
-                .get(name)
-                .copied()
-                .and_then(|aid| self.assets.get(&aid).map(|a| (aid, Some(a.duration))))
-                .or_else(|| {
-                    self.assets
-                        .values()
-                        .find(|a| a.source_key == name)
-                        .map(|a| (a.asset_id, Some(a.duration)))
-                }),
+            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("") | BorrowedValue::Text("")) => {
+                Some((u32::MAX, None, None))
+            }
+            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset(name) | BorrowedValue::Text(name)) => {
+                let found = self
+                    .asset_names
+                    .get(name)
+                    .copied()
+                    .and_then(|aid| self.assets.get(&aid).map(|a| (aid, Some(a.duration))))
+                    .or_else(|| {
+                        self.assets
+                            .values()
+                            .find(|a| a.source_key == name)
+                            .map(|a| (a.asset_id, Some(a.duration)))
+                    });
+                match found {
+                    Some((aid, dur)) => Some((aid, Some(name.to_owned()), dur)),
+                    None => Some((u32::MAX, Some(name.to_owned()), None)),
+                }
+            }
             _ => None,
         };
         let resolved_poster = match (property, value) {
@@ -753,10 +808,11 @@ impl VideoTable {
         let Some(v) = self.video_mut(id) else {
             return false;
         };
-        if let Some((aid, asset_dur)) = resolved_asset {
-            let changed = v.asset_id != aid;
+        if let Some((aid, aname, asset_dur)) = resolved_asset {
+            let changed = v.asset_id != aid || v.asset_name != aname;
             let had_source = v.asset_id != u32::MAX;
             v.asset_id = aid;
+            v.asset_name = aname;
             if changed {
                 if had_source {
                     v.position = 0.0;
@@ -776,6 +832,9 @@ impl VideoTable {
                         VIDEO_MEDIA_EVENT_DURATIONCHANGE,
                         EngineVideoMediaEvent::DurationChange(v.duration),
                     );
+                }
+                if !had_source && v.wants_play() {
+                    v.pending_actions.push(VideoDecoderAction::Play);
                 }
             } else if let Some(dur) = asset_dur
                 && dur > 0.0

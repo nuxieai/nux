@@ -28,10 +28,10 @@ impl RuntimeObject {
     }
 
     pub fn file_asset_extension(&self) -> Option<&'static str> {
-        if self.type_name == "VideoAsset" {
-            Some("mp4")
-        } else {
-            cpp_file_asset_extension(self.type_name)
+        match self.type_name {
+            "VideoAsset" => Some("mp4"),
+            "Model3dAsset" => Some("glb"),
+            _ => cpp_file_asset_extension(self.type_name),
         }
     }
 

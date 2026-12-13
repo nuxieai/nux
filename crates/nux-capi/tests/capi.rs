@@ -893,3 +893,435 @@ fn c_api_view_model_absent_reports_not_found() {
         nux_file_free(file);
     }
 }
+
+fn minimal_glb_bytes() -> Vec<u8> {
+    let mut bin = Vec::new();
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+        bin.len()
+    );
+    let mut json = json_str.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+fn minimal_animated_shader_rstb() -> Vec<u8> {
+    let mut nxif = Vec::new();
+    nxif.extend_from_slice(b"NXIF");
+    nxif.push(1); // version
+    nxif.push(0); // Surface
+    nxif.push(0); // Quad
+    nxif.push(1); // uses_time = true
+    nxif.extend_from_slice(&0u32.to_le_bytes()); // ubo_size = 0
+    nxif.push(0); // input_count = 0 (u8)
+    nxif.push(0); // texture_count = 0 (u8)
+
+    let mut out = vec![0u8];
+    out.extend_from_slice(&0x5253_5442u32.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.push(0); // variant_count
+    out.push(1); // section_count
+    out.push(129); // NUX_INTERFACE_SECTION
+    out.extend_from_slice(&(nxif.len() as u16).to_le_bytes());
+    out.extend_from_slice(&nxif);
+    out
+}
+
+#[test]
+fn c_api_register_model3d_artboard_advance_changed_and_cross_step_orbit() {
+    use nux_capi::{
+        NUX_FILE_ASSET_KIND_MODEL3D, NUX_PLAYER_POINTER_KIND_DOWN, NUX_PLAYER_POINTER_KIND_MOVE,
+        NUX_PLAYER_POINTER_KIND_UP, NUX_SCENE_COMMAND_OBJECT_LOADED, NuxPlayer, NuxPlayerDriver,
+        NuxPlayerDriverRound, NuxPlayerPointerEvent, NuxPlayerSchedulingInfo, NuxPlayerStep,
+        NuxPlayerStepResult, NuxSceneCommandOutcome, NuxSceneObject, NuxSceneWriter,
+        nux_file_new_empty, nux_file_register_model3d, nux_file_register_shader,
+        nux_player_driver_set, nux_player_free, nux_player_new_default,
+        nux_player_set_reduce_motion, nux_player_step, nux_player_step_result_free,
+        nux_player_step_result_scheduling, nux_scene_writer_apply_commands,
+    };
+
+    let callbacks = NuxRenderCallbacks::default();
+    let mut file: *mut NuxFile = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_file_new_empty(200.0, 200.0, &callbacks, &mut file) },
+        NuxStatus::Ok
+    );
+
+    let name = "models/trophy.glb";
+    let name_view = NuxStringView {
+        data: name.as_ptr().cast(),
+        len: name.len(),
+    };
+    let empty_name = NuxStringView {
+        data: std::ptr::null(),
+        len: 0,
+    };
+    let glb = minimal_glb_bytes();
+
+    // Validation errors: empty name, empty bytes, invalid GLB bytes.
+    assert_eq!(
+        unsafe { nux_file_register_model3d(file, empty_name, glb.as_ptr(), glb.len()) },
+        NuxStatus::InvalidArgument
+    );
+    assert_eq!(
+        unsafe { nux_file_register_model3d(file, name_view, b"not-a-glb".as_ptr(), 9) },
+        NuxStatus::ImportError
+    );
+
+    // Valid GLB registers cleanly and shows up in file asset catalog with kind MODEL3D & ext "glb".
+    assert_eq!(
+        unsafe { nux_file_register_model3d(file, name_view, glb.as_ptr(), glb.len()) },
+        NuxStatus::Ok
+    );
+    let mut asset_count = 0usize;
+    assert_eq!(
+        unsafe { nux_file_asset_count(file, &mut asset_count) },
+        NuxStatus::Ok
+    );
+    assert_eq!(asset_count, 1);
+    let mut desc = NuxFileAssetDescriptorView::default();
+    assert_eq!(
+        unsafe { nux_file_asset_descriptor(file, 0, &mut desc) },
+        NuxStatus::Ok
+    );
+    assert_eq!(desc.kind, NUX_FILE_ASSET_KIND_MODEL3D);
+    assert_eq!(string_view_to_owned(desc.name), name);
+    assert_eq!(string_view_to_owned(desc.file_extension), "glb");
+
+    // Register an animated shader as well.
+    let shader_name = "shaders/clock.wgsl";
+    let shader_view = NuxStringView {
+        data: shader_name.as_ptr().cast(),
+        len: shader_name.len(),
+    };
+    let rstb = minimal_animated_shader_rstb();
+    assert_eq!(
+        unsafe { nux_file_register_shader(file, shader_view, rstb.as_ptr(), rstb.len()) },
+        NuxStatus::Ok
+    );
+
+    // Build a scene with an orbitable Model3d + an animated ShaderDrawable via player driver.
+    let mut b = nuxie::engine::NxcbBuilder::new();
+    b.create(1, 409, Some(nuxie::engine::ObjectRef::Loaded(0)), None)
+        .create(2, 61000, Some(nuxie::engine::ObjectRef::Id(1)), None) // LayoutCssStyle
+        .set_unsigned(nuxie::engine::ObjectRef::Id(2), 61000, 1) // DISPLAY = flex
+        .set_unsigned(nuxie::engine::ObjectRef::Id(2), 61021, 1) // WIDTH_KIND = px
+        .set_number(nuxie::engine::ObjectRef::Id(2), 61022, 200.0)
+        .set_unsigned(nuxie::engine::ObjectRef::Id(2), 61024, 1) // HEIGHT_KIND = px
+        .set_number(nuxie::engine::ObjectRef::Id(2), 61025, 200.0)
+        .create(3, 63014, Some(nuxie::engine::ObjectRef::Id(1)), None) // Model3d
+        .set_asset(nuxie::engine::ObjectRef::Id(3), 63060, name)
+        .set_bool(nuxie::engine::ObjectRef::Id(3), 63065, true) // orbitEnabled
+        .create(4, 63000, Some(nuxie::engine::ObjectRef::Id(1)), None) // ShaderDrawable
+        .set_asset(nuxie::engine::ObjectRef::Id(4), 63000, shader_name);
+    let nxcb = b.finish();
+
+    struct OneShotDriver {
+        bytes: Vec<u8>,
+        applied: bool,
+    }
+    unsafe extern "C" fn drive_once(
+        ctx: *mut std::ffi::c_void,
+        _round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *ctx.cast::<OneShotDriver>() };
+        if state.applied {
+            return NuxStatus::Ok;
+        }
+        state.applied = true;
+        let target = NuxSceneObject {
+            struct_size: u32::try_from(std::mem::size_of::<NuxSceneObject>()).unwrap(),
+            local_id: 0,
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+            created_id: 0,
+        };
+        let mut outcome = NuxSceneCommandOutcome {
+            struct_size: u32::try_from(std::mem::size_of::<NuxSceneCommandOutcome>()).unwrap(),
+            refusal: u32::MAX,
+            problem: 0,
+            has_command_index: false,
+            command_index: 0,
+            has_byte_offset: false,
+            byte_offset: 0,
+            reason: NuxStringView::default(),
+            revision: 0,
+            rebuilt: false,
+            created: std::ptr::null(),
+            created_count: 0,
+            dropped: std::ptr::null(),
+            dropped_count: 0,
+            moved: std::ptr::null(),
+            moved_count: 0,
+            played: std::ptr::null(),
+            played_count: 0,
+            ended: std::ptr::null(),
+            ended_count: 0,
+        };
+        unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &target,
+                state.bytes.as_ptr(),
+                state.bytes.len(),
+                &mut outcome,
+            )
+        }
+    }
+
+    let mut inst: *mut NuxArtboardInstance = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_artboard_instance_new(file, 0, &mut inst) },
+        NuxStatus::Ok
+    );
+    let mut player: *mut NuxPlayer = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_new_default(inst, &mut player) },
+        NuxStatus::Ok
+    );
+    let mut driver_state = OneShotDriver {
+        bytes: nxcb,
+        applied: false,
+    };
+    let driver = NuxPlayerDriver {
+        struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriver>()).unwrap(),
+        context: std::ptr::from_mut(&mut driver_state).cast(),
+        drive: Some(drive_once),
+        release: None,
+    };
+    assert_eq!(
+        unsafe { nux_player_driver_set(player, &driver) },
+        NuxStatus::Ok
+    );
+
+    // Step 0 applies commands and wakes animated shader (`!settled`).
+    let mut result: *mut NuxPlayerStepResult = std::ptr::null_mut();
+    let step0 = NuxPlayerStep {
+        elapsed_seconds: 0.016,
+        ..NuxPlayerStep::default()
+    };
+    assert_eq!(
+        unsafe { nux_player_step(player, &step0, &mut result) },
+        NuxStatus::Ok
+    );
+    let mut sched = NuxPlayerSchedulingInfo::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_scheduling(result, &mut sched) },
+        NuxStatus::Ok
+    );
+    assert!(!sched.settled);
+    assert_eq!(
+        unsafe { nux_player_step_result_free(result) },
+        NuxStatus::Ok
+    );
+
+    // Verify `nux_artboard_instance_advance` reports `out_changed == true` when the animated shader ticks.
+    let mut changed = false;
+    assert_eq!(
+        unsafe { nux_artboard_instance_advance(inst, 0.016, &mut changed) },
+        NuxStatus::Ok
+    );
+    assert!(
+        changed,
+        "nux_artboard_instance_advance must report out_changed=true when shaders advance"
+    );
+
+    // Enable reduced motion: shader stops owing time (`settled == true`) and `out_changed == false`.
+    assert_eq!(
+        unsafe { nux_player_set_reduce_motion(player, 1) },
+        NuxStatus::Ok
+    );
+    let mut result_rm: *mut NuxPlayerStepResult = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(player, &step0, &mut result_rm) },
+        NuxStatus::Ok
+    );
+    assert_eq!(
+        unsafe { nux_player_step_result_scheduling(result_rm, &mut sched) },
+        NuxStatus::Ok
+    );
+    assert!(
+        sched.settled,
+        "reduced_motion must silence uses_time-only shader scheduling"
+    );
+    assert_eq!(
+        unsafe { nux_player_step_result_free(result_rm) },
+        NuxStatus::Ok
+    );
+    let mut changed_rm = true;
+    assert_eq!(
+        unsafe { nux_artboard_instance_advance(inst, 0.016, &mut changed_rm) },
+        NuxStatus::Ok
+    );
+    assert!(
+        !changed_rm,
+        "reduced_motion must freeze uses_time-only shader so out_changed is false"
+    );
+
+    // Cross-step orbit drag across separate nux_player_step calls:
+    // Down (step 1) -> Move (step 2) -> Up (step 3) -> coasting `!settled`!
+    let ev_down = NuxPlayerPointerEvent {
+        kind: NUX_PLAYER_POINTER_KIND_DOWN,
+        x: 100.0,
+        y: 100.0,
+        pointer_id: 1,
+        timestamp_seconds: 1.0,
+    };
+    let step_down = NuxPlayerStep {
+        elapsed_seconds: 0.016,
+        pointers: &ev_down,
+        pointer_count: 1,
+        ..NuxPlayerStep::default()
+    };
+    let mut res_down = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(player, &step_down, &mut res_down) },
+        NuxStatus::Ok
+    );
+    assert_eq!(
+        unsafe { nux_player_step_result_free(res_down) },
+        NuxStatus::Ok
+    );
+
+    let ev_move = NuxPlayerPointerEvent {
+        kind: NUX_PLAYER_POINTER_KIND_MOVE,
+        x: 160.0,
+        y: 100.0,
+        pointer_id: 1,
+        timestamp_seconds: 1.016,
+    };
+    let step_move = NuxPlayerStep {
+        elapsed_seconds: 0.016,
+        pointers: &ev_move,
+        pointer_count: 1,
+        ..NuxPlayerStep::default()
+    };
+    let mut res_move = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(player, &step_move, &mut res_move) },
+        NuxStatus::Ok
+    );
+    assert_eq!(
+        unsafe { nux_player_step_result_free(res_move) },
+        NuxStatus::Ok
+    );
+
+    let ev_up = NuxPlayerPointerEvent {
+        kind: NUX_PLAYER_POINTER_KIND_UP,
+        x: 160.0,
+        y: 100.0,
+        pointer_id: 1,
+        timestamp_seconds: 1.032,
+    };
+    let step_up = NuxPlayerStep {
+        elapsed_seconds: 0.016,
+        pointers: &ev_up,
+        pointer_count: 1,
+        ..NuxPlayerStep::default()
+    };
+    let mut res_up = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(player, &step_up, &mut res_up) },
+        NuxStatus::Ok
+    );
+    assert_eq!(
+        unsafe { nux_player_step_result_scheduling(res_up, &mut sched) },
+        NuxStatus::Ok
+    );
+    assert!(
+        !sched.settled,
+        "cross-step orbit drag must preserve angular velocity and coast on release"
+    );
+    assert_eq!(
+        unsafe { nux_player_step_result_free(res_up) },
+        NuxStatus::Ok
+    );
+
+    // And `nux_artboard_instance_advance` reports `out_changed == true` while model3d coasts!
+    let mut changed_orbit = false;
+    assert_eq!(
+        unsafe { nux_artboard_instance_advance(inst, 0.016, &mut changed_orbit) },
+        NuxStatus::Ok
+    );
+    assert!(
+        changed_orbit,
+        "nux_artboard_instance_advance must report out_changed=true while model3d coasts"
+    );
+
+    // Aging on `Up` timestamp: Down(t=2.0) -> Move(t=2.016) -> Up(t=2.500) with no
+    // intermediate idle step (release_idle_dt = 0.484s > 0.15s) must discard fling velocity!
+    let ev_down2 = NuxPlayerPointerEvent {
+        kind: NUX_PLAYER_POINTER_KIND_DOWN,
+        x: 100.0,
+        y: 100.0,
+        pointer_id: 2,
+        timestamp_seconds: 2.0,
+    };
+    let ev_move2 = NuxPlayerPointerEvent {
+        kind: NUX_PLAYER_POINTER_KIND_MOVE,
+        x: 160.0,
+        y: 100.0,
+        pointer_id: 2,
+        timestamp_seconds: 2.016,
+    };
+    let ev_up2 = NuxPlayerPointerEvent {
+        kind: NUX_PLAYER_POINTER_KIND_UP,
+        x: 160.0,
+        y: 100.0,
+        pointer_id: 2,
+        timestamp_seconds: 2.500,
+    };
+    for ev in [ev_down2, ev_move2, ev_up2] {
+        let step_ev = NuxPlayerStep {
+            elapsed_seconds: 0.0,
+            pointers: &ev,
+            pointer_count: 1,
+            ..NuxPlayerStep::default()
+        };
+        let mut res_ev = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_step(player, &step_ev, &mut res_ev) },
+            NuxStatus::Ok
+        );
+        if ev.kind == NUX_PLAYER_POINTER_KIND_UP {
+            assert_eq!(
+                unsafe { nux_player_step_result_scheduling(res_ev, &mut sched) },
+                NuxStatus::Ok
+            );
+            assert!(
+                sched.settled,
+                "stale Up timestamp (>150ms after last Move) must discard fling velocity"
+            );
+        }
+        assert_eq!(
+            unsafe { nux_player_step_result_free(res_ev) },
+            NuxStatus::Ok
+        );
+    }
+
+    unsafe {
+        nux_player_free(player);
+        nux_artboard_instance_free(inst);
+        nux_file_free(file);
+    }
+}

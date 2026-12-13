@@ -38,6 +38,7 @@ nux_file_new_empty
 nux_file_register_empty_artboard
 nux_file_register_font
 nux_file_register_image
+nux_file_register_model3d
 nux_file_register_script
 nux_file_register_shader
 nux_file_register_video

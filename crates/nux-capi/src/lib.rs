@@ -288,6 +288,7 @@ impl FileMetadataCatalog {
                     "ScriptAsset" => NUX_FILE_ASSET_KIND_SCRIPT,
                     "ShaderAsset" => NUX_FILE_ASSET_KIND_SHADER,
                     "VideoAsset" => NUX_FILE_ASSET_KIND_VIDEO,
+                    "Model3dAsset" => NUX_FILE_ASSET_KIND_MODEL3D,
                     _ => return Err("native catalog contains an unknown FileAsset kind"),
                 };
                 let authored_id = entry
@@ -306,7 +307,11 @@ impl FileMetadataCatalog {
                                 0
                             }
                     }
-                    NUX_FILE_ASSET_KIND_FONT | NUX_FILE_ASSET_KIND_AUDIO if external => {
+                    NUX_FILE_ASSET_KIND_FONT
+                    | NUX_FILE_ASSET_KIND_AUDIO
+                    | NUX_FILE_ASSET_KIND_MODEL3D
+                        if external =>
+                    {
                         NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES
                     }
                     _ => 0,
@@ -2580,6 +2585,54 @@ pub unsafe extern "C" fn nux_file_register_shader(
     })
 }
 
+/// Register or update a binary glTF (`.glb`) 3D model asset by name directly on
+/// `file`. Validates the `.glb` payload before updating `file`; returns
+/// `NuxStatus::ImportError` when `bytes` is not a valid binary glTF asset.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_register_model3d(
+    file: *mut NuxFile,
+    name: NuxStringView,
+    bytes: *const u8,
+    len: usize,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _file_call = enter_status_handle!(file, HandleKind::File);
+        let Some(file) = (unsafe { file.as_mut() }) else {
+            return NuxStatus::NullArgument;
+        };
+        if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
+            return status;
+        }
+        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
+        match with_utf8_view(name, |name| {
+            if let Some(engine) = file.engine.as_ref() {
+                let (index, is_new) = engine.register_model3d(name, bytes)?;
+                if is_new {
+                    let ordinal = file.metadata.assets.len();
+                    file.metadata.assets.push(FileAssetMetadata {
+                        ordinal,
+                        kind: NUX_FILE_ASSET_KIND_MODEL3D,
+                        authored_id: Some(index),
+                        name: name.as_bytes().to_vec().into_boxed_slice(),
+                        file_extension: b"glb".to_vec().into_boxed_slice(),
+                        is_embedded: true,
+                        has_contents_record: true,
+                        required_provider_flags: 0,
+                    });
+                }
+                return Ok(());
+            }
+            Err(NuxStatus::InvalidArgument)
+        }) {
+            Ok(Ok(())) => NuxStatus::Ok,
+            Ok(Err(status)) | Err(status) => status,
+        }
+    })
+}
+
 /// Register or update an empty CSS-mode artboard by name directly on `file`.
 /// Newly registered artboards start with a `LayoutCssStyle`,
 /// `LayoutComponentStyle`, and default empty `"main"` state machine. When
@@ -3444,11 +3497,16 @@ pub unsafe extern "C" fn nux_artboard_instance_advance(
                 return NuxStatus::ReentrantCall;
             };
             let rev_before = engine.player.scene.revision();
+            engine.player.sync_assets();
             let stats = engine.player.scene.advance(elapsed_seconds);
             let changed = engine.player.scene.revision() != rev_before
                 || stats.transforms_updated > 0
                 || stats.layout.rects_changed > 0
-                || stats.motion.writes_emitted > 0;
+                || stats.motion.writes_emitted > 0
+                || stats.shader.ticked > 0
+                || stats.shader.needs_redraw
+                || stats.model3d.ticked > 0
+                || stats.model3d.needs_redraw;
             drop(engine);
             let status = instance.occurrence.commit_runtime_change_or_poison(changed);
             if status != NuxStatus::Ok {
@@ -5476,8 +5534,11 @@ pub unsafe extern "C" fn nux_state_machine_instance_advance(
             let Ok(mut engine) = engine_cell.try_borrow_mut() else {
                 return NuxStatus::ReentrantCall;
             };
+            let rev_before = engine.player.scene.revision();
+            engine.player.sync_assets();
             let stats = engine.player.scene.advance(elapsed_seconds);
-            let changed = stats.transforms_updated > 0
+            let changed = engine.player.scene.revision() != rev_before
+                || stats.transforms_updated > 0
                 || stats.layout.rects_changed > 0
                 || stats.motion.writes_emitted > 0
                 || stats.owes_time;
