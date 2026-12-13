@@ -14,11 +14,12 @@ use std::rc::Rc;
 use nux_kernels::math::mat2d::Mat2D;
 use nuxie_render_api::shader_asset::{RSTB_MAGIC, RstbIndex};
 use nuxie_render_api::{
-    BlendMode, ColorInt, Factory, GpuCanvasShaderProvenance, ImageSampler, Mat2D as RenderMat2D,
-    NuxFrameUniforms, PaintGlyphMeta, PaintVertex, RenderCanvasHandle, RenderImage, Renderer,
-    ShaderGeometryKind, ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookKind,
-    ShaderHookPassParams, ShaderHookSurfaceState, ShaderHookTextureBinding, ShaderInterface,
-    ShaderUniformValue, geometry_from_params,
+    BlendMode, ColorInt, Factory, GpuCanvasShaderProvenance, ImageSampler,
+    MAX_SHADER_AGGREGATE_TARGET_BYTES as RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES,
+    Mat2D as RenderMat2D, NuxFrameUniforms, PaintGlyphMeta, PaintVertex, RenderCanvasHandle,
+    RenderImage, Renderer, ShaderGeometryKind, ShaderHookDrawGeometry, ShaderHookGpuCache,
+    ShaderHookKind, ShaderHookPassParams, ShaderHookSurfaceState, ShaderHookTextureBinding,
+    ShaderInterface, ShaderUniformValue, estimate_multipass_target_bytes, geometry_from_params,
 };
 
 use crate::id::{FastMap, NodeIdx, ShaderId, VideoId};
@@ -54,6 +55,7 @@ pub const PROP_SHADER_DRAWABLE_PAUSED: u16 = 63006;
 pub const PROP_SHADER_DRAWABLE_TIME_SCALE: u16 = 63007;
 pub const PROP_SHADER_DRAWABLE_HAS_FEEDBACK: u16 = 63008;
 pub const PROP_SHADER_DRAWABLE_RESOLUTION_SCALE: u16 = 63009;
+pub const PROP_SHADER_DRAWABLE_DEPTH: u16 = 63019;
 
 // ShaderEffect properties
 pub const PROP_SHADER_EFFECT_ASSET_ID: u16 = 63010;
@@ -189,6 +191,7 @@ pub struct ShaderEntry {
     pub time: f32,
     pub last_dt: f32,
     pub has_feedback: bool,
+    pub depth: bool,
     pub resolution_scale: f32,
     pub enabled: bool,
     pub max_sample_offset: f32,
@@ -208,7 +211,7 @@ pub struct ShaderEntry {
 }
 
 const MAX_SHADER_PASSES: usize = 8;
-pub(crate) const MAX_SHADER_AGGREGATE_TARGET_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_SHADER_AGGREGATE_TARGET_BYTES: u64 = RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES;
 
 /// Statistics returned by [`ShaderTable::advance`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -389,6 +392,7 @@ impl ShaderTable {
             time: 0.0,
             last_dt: 0.0,
             has_feedback: false,
+            depth: false,
             resolution_scale: 1.0,
             enabled: true,
             max_sample_offset: 0.0,
@@ -510,56 +514,72 @@ impl ShaderTable {
                 .saturating_mul(4)
         });
 
-        let mut active_pass_count = 0usize;
+        let mut active_passes: Vec<(u32, usize, u32, f32, bool)> = self
+            .passes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && p.owner == id)
+            .filter_map(|(idx, p)| {
+                p.asset_id
+                    .map(|aid| (p.pass_order, idx, aid, p.resolution_scale, p.has_feedback))
+            })
+            .collect();
+        if active_passes.len() > MAX_SHADER_PASSES {
+            return None;
+        }
+        active_passes.sort_by_key(|p| (p.0, p.1));
+
         let mut pass_bytes = 0u64;
-        for p in &self.passes {
-            if !p.alive || p.owner != id {
-                continue;
-            }
-            let Some(pass_aid) = p.asset_id else {
-                continue;
-            };
-            active_pass_count += 1;
-            if active_pass_count > MAX_SHADER_PASSES {
-                return None;
-            }
+        for (pass_pos, &(_, _, pass_aid, pass_scale, pass_feedback)) in
+            active_passes.iter().enumerate()
+        {
             let Some(pass_asset) = self.assets.get(&pass_aid) else {
                 continue;
             };
-            let pw = ((width * dpi * p.resolution_scale).round() as u32).clamp(1, 4096);
-            let ph = ((height * dpi * p.resolution_scale).round() as u32).clamp(1, 4096);
-            let uses_prev = pass_asset.interface.reads.uses_prev;
-            let surfaces = if p.has_feedback || uses_prev {
-                2u64
-            } else {
-                1u64
-            };
-            pass_bytes = pass_bytes.saturating_add(
-                u64::from(pw)
-                    .saturating_mul(u64::from(ph))
-                    .saturating_mul(4)
-                    .saturating_mul(surfaces),
-            );
+            let pw = ((width * dpi * pass_scale).round() as u32).clamp(1, 4096);
+            let ph = ((height * dpi * pass_scale).round() as u32).clamp(1, 4096);
+            let child_depth = entry.role == ShaderNodeRole::Surface && entry.depth && pass_pos == 0;
+            let child_bytes = estimate_multipass_target_bytes(
+                pw,
+                ph,
+                &pass_asset.interface,
+                pass_feedback,
+                child_depth,
+            )
+            .ok()?;
+            pass_bytes = pass_bytes.saturating_add(child_bytes);
         }
 
-        if active_pass_count == 0 {
+        if active_passes.is_empty() {
             let pw = ((width * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
             let ph = ((height * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
-            let uses_prev = entry
-                .asset_id
-                .and_then(|aid| self.assets.get(&aid))
-                .is_some_and(|a| a.interface.reads.uses_prev);
-            let surfaces = if entry.has_feedback || uses_prev {
-                2u64
-            } else {
-                1u64
-            };
-            total_bytes = total_bytes.saturating_add(
-                u64::from(pw)
-                    .saturating_mul(u64::from(ph))
-                    .saturating_mul(4)
-                    .saturating_mul(surfaces),
-            );
+            let use_depth = entry.role == ShaderNodeRole::Surface && entry.depth;
+            let primary_bytes =
+                if let Some(asset) = entry.asset_id.and_then(|aid| self.assets.get(&aid)) {
+                    estimate_multipass_target_bytes(
+                        pw,
+                        ph,
+                        &asset.interface,
+                        entry.has_feedback,
+                        use_depth,
+                    )
+                    .ok()?
+                } else {
+                    let surfaces = if entry.has_feedback { 2u64 } else { 1u64 };
+                    let color_bytes = u64::from(pw)
+                        .saturating_mul(u64::from(ph))
+                        .saturating_mul(4)
+                        .saturating_mul(surfaces);
+                    let depth_bytes = if use_depth {
+                        u64::from(pw)
+                            .saturating_mul(u64::from(ph))
+                            .saturating_mul(4)
+                    } else {
+                        0
+                    };
+                    color_bytes.saturating_add(depth_bytes)
+                };
+            total_bytes = total_bytes.saturating_add(primary_bytes);
         } else {
             total_bytes = total_bytes.saturating_add(pass_bytes);
         }
@@ -801,6 +821,13 @@ impl ShaderTable {
             PROP_SHADER_DRAWABLE_HAS_FEEDBACK => {
                 if let Some(b) = value_as_bool(value) {
                     entry.has_feedback = b;
+                    entry.dirty = true;
+                    return true;
+                }
+            }
+            PROP_SHADER_DRAWABLE_DEPTH => {
+                if let Some(b) = value_as_bool(value) {
+                    entry.depth = b;
                     entry.dirty = true;
                     return true;
                 }
@@ -1096,7 +1123,7 @@ impl ShaderTable {
             let mut uses_feedback = self.shaders[i].has_feedback
                 || asset_id
                     .and_then(|aid| self.assets.get(&aid))
-                    .is_some_and(|a| a.interface.reads.uses_prev);
+                    .is_some_and(|a| a.interface.effective_uses_prev());
             for p in &self.passes {
                 if p.alive && p.owner == id {
                     if p.has_feedback {
@@ -1106,7 +1133,7 @@ impl ShaderTable {
                         if a.interface.reads.uses_time {
                             uses_time = true;
                         }
-                        if a.interface.reads.uses_prev {
+                        if a.interface.effective_uses_prev() {
                             uses_feedback = true;
                         }
                     }
@@ -1140,6 +1167,12 @@ impl ShaderTable {
     /// Returns true if any live, awake, unpaused shader currently reads `nux.time`
     /// or requires continuous feedback redraws (`nux_prev`).
     pub fn has_active_time_shaders(&self, tree: &TreeTable) -> bool {
+        self.has_active_redraw_shaders(false, tree)
+    }
+
+    /// Returns true if any live, awake, unpaused shader currently requires
+    /// continuous redraws under the given `reduce_motion` setting.
+    pub fn has_active_redraw_shaders(&self, reduce_motion: bool, tree: &TreeTable) -> bool {
         if self.shaders.is_empty() {
             return false;
         }
@@ -1153,7 +1186,10 @@ impl ShaderTable {
             if s.has_feedback
                 || s.asset_id
                     .and_then(|aid| self.assets.get(&aid))
-                    .is_some_and(|a| a.interface.reads.uses_time || a.interface.reads.uses_prev)
+                    .is_some_and(|a| {
+                        (!reduce_motion && a.interface.reads.uses_time)
+                            || a.interface.effective_uses_prev()
+                    })
             {
                 return true;
             }
@@ -1165,13 +1201,54 @@ impl ShaderTable {
                         || p.asset_id
                             .and_then(|aid| self.assets.get(&aid))
                             .is_some_and(|a| {
-                                a.interface.reads.uses_time || a.interface.reads.uses_prev
+                                (!reduce_motion && a.interface.reads.uses_time)
+                                    || a.interface.effective_uses_prev()
                             }))
             }) {
                 return true;
             }
         }
         false
+    }
+
+    /// Releases cached GPU render targets (front, feedback `prev`, multi-pass
+    /// intermediates, depth buffer, child `ShaderPass` states, glyph states,
+    /// and `ShaderEffect` layer capture canvas) for one shader instance.
+    pub fn release_targets(&mut self, id: ShaderId) {
+        if let Some(entry) = self.shaders.get_mut(id.as_usize()).filter(|e| e.alive) {
+            entry.surface_state.release_targets();
+            entry.pass_states.clear();
+            entry.glyph_states.clear();
+            entry.effect_canvas = None;
+            entry.dirty = true;
+        }
+    }
+
+    /// Releases cached GPU render targets for every live shader currently asleep
+    /// in `tree` (called when `Sleep` puts a box or shader subtree to sleep).
+    pub fn release_asleep_targets(&mut self, tree: &TreeTable) -> usize {
+        if self.shaders.is_empty() {
+            return 0;
+        }
+        let mut released = 0usize;
+        for entry in &mut self.shaders {
+            if !entry.alive || tree.node_is_awake_in_tree(entry.node) {
+                continue;
+            }
+            let had_targets = entry.surface_state.has_retained_targets()
+                || !entry.pass_states.is_empty()
+                || !entry.glyph_states.is_empty()
+                || entry.effect_canvas.is_some();
+            if had_targets {
+                entry.surface_state.release_targets();
+                entry.pass_states.clear();
+                entry.glyph_states.clear();
+                entry.effect_canvas = None;
+                entry.dirty = true;
+                released = released.saturating_add(1);
+            }
+        }
+        released
     }
 
     /// Updates pointer coordinates on `node`'s shader (if it exists and reads
@@ -1485,7 +1562,7 @@ impl ShaderTable {
         let entry = self.shader(id)?;
         let dpi = entry.dpi.max(1.0);
 
-        let mut active_passes: Vec<(f32, bool)> = Vec::new();
+        let mut active_passes: Vec<(u32, f32, bool)> = Vec::new();
         for p in &self.passes {
             if !p.alive || p.owner != id {
                 continue;
@@ -1496,19 +1573,10 @@ impl ShaderTable {
             if active_passes.len() >= MAX_SHADER_PASSES {
                 return None;
             }
-            let uses_prev = self
-                .assets
-                .get(&pass_aid)
-                .is_some_and(|a| a.interface.reads.uses_prev);
-            active_passes.push((p.resolution_scale, p.has_feedback || uses_prev));
+            active_passes.push((pass_aid, p.resolution_scale, p.has_feedback));
         }
 
-        let primary_uses_prev = entry.has_feedback
-            || entry
-                .asset_id
-                .and_then(|aid| self.assets.get(&aid))
-                .is_some_and(|a| a.interface.reads.uses_prev);
-        let primary_surfaces: u64 = if primary_uses_prev { 2 } else { 1 };
+        let primary_asset = entry.asset_id.and_then(|aid| self.assets.get(&aid));
 
         let mut total_bytes = 0u64;
         for &[_, _, gw, gh] in glyph_boxes {
@@ -1518,23 +1586,39 @@ impl ShaderTable {
             if active_passes.is_empty() {
                 let pw = ((gw * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
                 let ph = ((gh * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
-                total_bytes = total_bytes.saturating_add(
+                let glyph_bytes = if let Some(asset) = primary_asset {
+                    estimate_multipass_target_bytes(
+                        pw,
+                        ph,
+                        &asset.interface,
+                        entry.has_feedback,
+                        false,
+                    )
+                    .ok()?
+                } else {
+                    let surfaces = if entry.has_feedback { 2u64 } else { 1u64 };
                     u64::from(pw)
                         .saturating_mul(u64::from(ph))
                         .saturating_mul(4)
-                        .saturating_mul(primary_surfaces),
-                );
+                        .saturating_mul(surfaces)
+                };
+                total_bytes = total_bytes.saturating_add(glyph_bytes);
             } else {
-                for &(pass_scale, pass_feedback) in &active_passes {
+                for &(pass_aid, pass_scale, pass_feedback) in &active_passes {
+                    let Some(pass_asset) = self.assets.get(&pass_aid) else {
+                        continue;
+                    };
                     let pw = ((gw * dpi * pass_scale).round() as u32).clamp(1, 4096);
                     let ph = ((gh * dpi * pass_scale).round() as u32).clamp(1, 4096);
-                    let surfaces = if pass_feedback { 2u64 } else { 1u64 };
-                    total_bytes = total_bytes.saturating_add(
-                        u64::from(pw)
-                            .saturating_mul(u64::from(ph))
-                            .saturating_mul(4)
-                            .saturating_mul(surfaces),
-                    );
+                    let glyph_pass_bytes = estimate_multipass_target_bytes(
+                        pw,
+                        ph,
+                        &pass_asset.interface,
+                        pass_feedback,
+                        false,
+                    )
+                    .ok()?;
+                    total_bytes = total_bytes.saturating_add(glyph_pass_bytes);
                 }
             }
         }
@@ -1718,15 +1802,14 @@ impl ShaderTable {
 
         let pixel_w = ((gw * dpi * resolution_scale).round() as u32).clamp(1, 4096);
         let pixel_h = ((gh * dpi * resolution_scale).round() as u32).clamp(1, 4096);
-        let surfaces: u64 = if has_feedback || asset.interface.reads.uses_prev {
-            2
-        } else {
-            1
-        };
-        let target_bytes = u64::from(pixel_w)
-            .saturating_mul(u64::from(pixel_h))
-            .saturating_mul(4)
-            .saturating_mul(surfaces);
+        let target_bytes = estimate_multipass_target_bytes(
+            pixel_w,
+            pixel_h,
+            &asset.interface,
+            has_feedback,
+            false,
+        )
+        .unwrap_or(u64::MAX);
 
         let mut final_canvas: Option<RenderCanvasHandle> = None;
         let mut err: Option<String> = None;
@@ -1751,6 +1834,7 @@ impl ShaderTable {
                 width: pixel_w,
                 height: pixel_h,
                 has_feedback,
+                depth: false,
                 layer_canvas: None,
                 user_textures: &user_textures,
             };
@@ -1827,7 +1911,16 @@ impl ShaderTable {
         let Some((frame, _)) = self.pack_frame_and_inputs(id, width, height) else {
             return false;
         };
-        let (asset_id, geometry, resolution_scale, has_feedback, dpi, paint_opacity, role) = {
+        let (
+            asset_id,
+            geometry,
+            resolution_scale,
+            has_feedback,
+            depth_enabled,
+            dpi,
+            paint_opacity,
+            role,
+        ) = {
             let Some(entry) = self.shader(id) else {
                 return false;
             };
@@ -1845,6 +1938,7 @@ impl ShaderTable {
                 ),
                 entry.resolution_scale,
                 entry.has_feedback,
+                entry.depth,
                 entry.dpi.max(1.0),
                 entry.opacity,
                 entry.role,
@@ -1956,12 +2050,13 @@ impl ShaderTable {
                 ));
             } else if child_passes.is_empty() {
                 let user_textures = resolve_textures(&asset.interface);
-                let pass_layer =
-                    if asset.interface.reads.uses_prev && !asset.interface.reads.uses_layer {
-                        None
-                    } else {
-                        layer_canvas
-                    };
+                let pass_layer = if asset.interface.effective_uses_prev()
+                    && !asset.interface.effective_uses_layer()
+                {
+                    None
+                } else {
+                    layer_canvas
+                };
                 let params = ShaderHookPassParams {
                     asset_id,
                     artifact_bytes: &asset.artifact_bytes,
@@ -1974,6 +2069,7 @@ impl ShaderTable {
                     width: pixel_w,
                     height: pixel_h,
                     has_feedback,
+                    depth: role == ShaderNodeRole::Surface && depth_enabled,
                     layer_canvas: pass_layer,
                     user_textures: &user_textures,
                 };
@@ -2029,13 +2125,15 @@ impl ShaderTable {
                         let ph = ((height * dpi * pass_scale).round() as u32).clamp(1, 4096);
                         let pass_ubo = pass_asset.interface.pack_inputs_ubo(&overrides);
                         let pass_textures = resolve_textures(&pass_asset.interface);
-                        let pass_layer = if pass_asset.interface.reads.uses_prev
-                            && !pass_asset.interface.reads.uses_layer
+                        let pass_layer = if pass_asset.interface.effective_uses_prev()
+                            && !pass_asset.interface.effective_uses_layer()
                         {
                             None
                         } else {
                             prev_pass_canvas.as_ref()
                         };
+                        let child_depth =
+                            role == ShaderNodeRole::Surface && depth_enabled && pass_pos == 0;
                         let params = ShaderHookPassParams {
                             asset_id: pass_aid,
                             artifact_bytes: &pass_asset.artifact_bytes,
@@ -2062,6 +2160,7 @@ impl ShaderTable {
                             width: pw,
                             height: ph,
                             has_feedback: pass_feedback,
+                            depth: child_depth,
                             layer_canvas: pass_layer,
                             user_textures: &pass_textures,
                         };

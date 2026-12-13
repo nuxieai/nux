@@ -365,6 +365,12 @@ impl Model3dTable {
             BorrowedValue::Unsigned(u) => Some(u as f32),
             _ => None,
         };
+        let as_bool = |v: BorrowedValue<'_>| match v {
+            BorrowedValue::Bool(b) => Some(b),
+            BorrowedValue::Unsigned(u) => Some(u != 0),
+            BorrowedValue::Number(f) if f.is_finite() => Some(f != 0.0),
+            _ => None,
+        };
         match property {
             PROP_COMPONENT_NAME => {
                 if let BorrowedValue::Text(name) = value {
@@ -409,7 +415,7 @@ impl Model3dTable {
                 }
             }
             PROP_MODEL3D_ORBIT_ENABLED => {
-                if let BorrowedValue::Bool(b) = value {
+                if let Some(b) = as_bool(value) {
                     m.orbit_enabled = b;
                     return true;
                 }
@@ -457,7 +463,7 @@ impl Model3dTable {
                 }
             }
             PROP_MODEL3D_PAUSED => {
-                if let BorrowedValue::Bool(b) = value {
+                if let Some(b) = as_bool(value) {
                     m.paused = b;
                     m.dirty = true;
                     return true;

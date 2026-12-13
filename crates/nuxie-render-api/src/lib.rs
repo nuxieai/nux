@@ -50,9 +50,11 @@ pub use model3d_runner::{
 pub use nuxie_audio::{AudioDecodeError, AudioSource};
 pub use nuxie_ore_metal::context::FrameDescriptor as OreFrameDescriptor;
 pub use nxif::{
-    NUX_INTERFACE_SECTION, NuxFrameUniforms, ShaderGeometryKind, ShaderHookKind, ShaderInterface,
-    ShaderReadFlags, ShaderUniformValue, TextureSlot, UniformField, UniformFieldKind,
-    decode_shader_interface,
+    MAX_NXIF_PASS_READS, MAX_NXIF_PASSES, MultiPassPlan, NUX_INTERFACE_SECTION,
+    NUX_PASS_INPUT_LAYER, NUX_PASS_INPUT_PREV, NuxFrameUniforms, ShaderGeometryKind,
+    ShaderHookKind, ShaderInterface, ShaderPassSpec, ShaderReadFlags, ShaderUniformValue,
+    TextureSlot, UniformField, UniformFieldKind, decode_shader_interface, encode_shader_interface,
+    plan_multipass_dag,
 };
 pub use routing::{
     DeferredCanvasHost, DeferredCanvasHostHandle, OreContextHandle, RenderCanvasHandle,
@@ -61,9 +63,11 @@ pub use routing::{
 pub use serializing::{SerializingFactory, SerializingRenderer};
 pub use shader_asset::ShaderAssetError;
 pub use shader_hook_runner::{
-    PAINT_META_BYTE_SIZE, PAINT_VERTEX_STRIDE, PaintGlyphMeta, PaintVertex, ShaderHookDrawGeometry,
-    ShaderHookGpuCache, ShaderHookPassParams, ShaderHookSurfaceState, ShaderHookTextureBinding,
-    build_paint_quad_vertices, compute_glyph_uv, geometry_from_params, pack_paint_meta_ubo,
+    MAX_SHADER_AGGREGATE_TARGET_BYTES, PAINT_META_BYTE_SIZE, PAINT_VERTEX_STRIDE, PaintGlyphMeta,
+    PaintVertex, ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookPassParams,
+    ShaderHookSurfaceState, ShaderHookTextureBinding, build_paint_quad_vertices, compute_glyph_uv,
+    estimate_multipass_target_bytes, geometry_from_params, hook_pipeline_depth_stencil,
+    hook_render_pass_depth_attachment, multipass_target_dimensions, pack_paint_meta_ubo,
 };
 
 // C++ owns this counter on Artboard, but its SerializingFactory also advances
