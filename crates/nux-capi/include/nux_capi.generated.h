@@ -3493,7 +3493,7 @@ NuxStatus nux_file_register_image(struct NuxFile *file,
  * This function performs no package/signature authentication; choosing this
  * explicit registration path is the caller's trust assertion for `bytes`.
  * Returns `NuxStatus::ImportError` when `nux-capi` was built without the
- * `scripting` feature or when bytecode registration fails.
+ * `scripting` or `scripting-luau` feature or when bytecode registration fails.
  */
 NuxStatus nux_file_register_script(struct NuxFile *file,
                                    struct NuxStringView name,

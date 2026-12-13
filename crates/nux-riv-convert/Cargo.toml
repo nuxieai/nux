@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Offline/import-time .riv to NXCB command-tree converter for nux-engine."
 
 [dependencies]
-nux-engine = { path = "../nux-engine" }
+nux-engine = { path = "../nux-engine", default-features = false }
 nux-kernels = { path = "../nux-kernels" }
 nuxie-binary = { path = "../nuxie-binary" }
 nuxie-schema = { path = "../nuxie-schema" }

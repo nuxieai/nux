@@ -5,9 +5,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["scripting-luau"]
+# Optional built-in Luau VM (`nuxie-luau-vm`) for Tier 2 scripted nodes.
+# Omit via `--no-default-features` for slim Tier 1 builds (declarative shaders
+# and `Model3d` without linking `nuxie-luau-vm`).
+scripting-luau = ["dep:nuxie-luau-vm"]
+
 [dependencies]
 nux-kernels = { path = "../nux-kernels" }
-nuxie-luau-vm = { path = "../nuxie-luau-vm" }
+nuxie-luau-vm = { path = "../nuxie-luau-vm", optional = true }
 nuxie-model3d = { path = "../nuxie-model3d" }
 nuxie-render-api = { path = "../nuxie-render-api" }
 nuxie-schema = { path = "../nuxie-schema" }

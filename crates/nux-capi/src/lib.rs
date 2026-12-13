@@ -2456,7 +2456,7 @@ pub unsafe extern "C" fn nux_file_register_video(
 /// This function performs no package/signature authentication; choosing this
 /// explicit registration path is the caller's trust assertion for `bytes`.
 /// Returns `NuxStatus::ImportError` when `nux-capi` was built without the
-/// `scripting` feature or when bytecode registration fails.
+/// `scripting` or `scripting-luau` feature or when bytecode registration fails.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_file_register_script(
     file: *mut NuxFile,
@@ -2477,12 +2477,12 @@ pub unsafe extern "C" fn nux_file_register_script(
             Err(status) => return status,
         };
         match with_utf8_view(name, |name| {
-            #[cfg(not(feature = "scripting"))]
+            #[cfg(not(any(feature = "scripting", feature = "scripting-luau")))]
             {
                 let _ = (file, name, bytes);
                 Err(NuxStatus::ImportError)
             }
-            #[cfg(feature = "scripting")]
+            #[cfg(any(feature = "scripting", feature = "scripting-luau"))]
             {
                 if let Some(engine) = file.engine.as_ref() {
                     let (index, is_new) = engine.register_script(name, bytes)?;

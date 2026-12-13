@@ -9525,6 +9525,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "scripting-luau")]
     fn compile_luau_for_test(source: &str) -> Vec<u8> {
         use luaur_ast::records::parse_options::ParseOptions;
         use luaur_bytecode::records::bytecode_encoder::BytecodeEncoder;
@@ -9547,6 +9548,7 @@ mod tests {
         .into_bytes()
     }
 
+    #[cfg(feature = "scripting-luau")]
     #[test]
     fn parity4_luau_scripted_drawable_layout_interpolator_and_condition() {
         use crate::script::{
@@ -9710,6 +9712,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "scripting-luau")]
     #[test]
     fn parity4_luau_interrupt_budget_halts_infinite_loop() {
         use crate::script::{PROP_SCRIPTED_DRAWABLE_ASSET_ID, ScriptError, TYPE_SCRIPTED_DRAWABLE};
@@ -13431,5 +13434,147 @@ mod tests {
             scene.read_property(model_idx.0, PROP_MODEL3D_YAW, DriverPropertyKind::Number),
             Some(OwnedPropertyValue::Number(42.0))
         );
+    }
+
+    #[test]
+    fn tier1_declarative_shader_and_model3d_scene_runs_without_luau() {
+        use crate::model3d::{
+            PROP_MODEL3D_ASSET_ID, PROP_MODEL3D_AUTO_ROTATE_SPEED, PROP_MODEL3D_YAW, TYPE_MODEL3D,
+        };
+        use crate::shader::{
+            PROP_COMPONENT_NAME, PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_EFFECT_ASSET_ID,
+            PROP_SHADER_INPUT_FLOAT_VALUE, PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_DRAWABLE,
+            TYPE_SHADER_EFFECT, TYPE_SHADER_INPUT_FLOAT, TYPE_SHADER_PAINT,
+        };
+
+        // Build minimal valid GLB with one triangle.
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let mut scene = Scene::with_size(320.0, 240.0);
+        let anim_rstb = build_minimal_rstb_with_nxif(0, true, false, false);
+        let effect_rstb = build_minimal_rstb_with_nxif(1, false, false, true);
+        let paint_rstb = build_minimal_rstb_with_nxif(2, false, false, false);
+        scene
+            .register_shader_asset(10, "shaders/surface.wgsl", anim_rstb)
+            .expect("surface shader");
+        scene
+            .register_shader_asset(11, "shaders/effect.wgsl", effect_rstb)
+            .expect("effect shader");
+        scene
+            .register_shader_asset(12, "shaders/paint.wgsl", paint_rstb)
+            .expect("paint shader");
+        let parsed = scene
+            .register_model3d_asset(20, "models/badge.glb", &glb)
+            .expect("valid GLB");
+        assert_eq!(parsed.meshes.len(), 1);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 240.0)
+            .create(3, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_SHADER_DRAWABLE_ASSET_ID, 10)
+            .create(4, TYPE_SHADER_INPUT_FLOAT, Some(ObjectRef::Id(3)), None)
+            .set_text(ObjectRef::Id(4), PROP_COMPONENT_NAME, "intensity")
+            .set_number(ObjectRef::Id(4), PROP_SHADER_INPUT_FLOAT_VALUE, 0.5)
+            .create(5, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(5), PROP_SHADER_EFFECT_ASSET_ID, 11)
+            .create(6, TYPE_SHADER_PAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(6), PROP_SHADER_PAINT_ASSET_ID, 12)
+            .create(7, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(7), PROP_MODEL3D_ASSET_ID, 20)
+            .set_number(ObjectRef::Id(7), PROP_MODEL3D_YAW, 10.0)
+            .set_number(ObjectRef::Id(7), PROP_MODEL3D_AUTO_ROTATE_SPEED, 40.0);
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("apply Tier 1 shader + model3d batch");
+
+        let adv = scene.advance(0.25);
+        assert_eq!(adv.shader.ticked, 1);
+        assert_eq!(adv.model3d.ticked, 1);
+        assert!(adv.owes_time);
+
+        let sid = ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(3)).expect("shader")),
+        );
+        let (frame, ubo) = scene
+            .shaders
+            .pack_frame_and_inputs(sid, 320.0, 240.0)
+            .expect("pack UBO");
+        assert!((frame.time - 0.25).abs() < 1e-5);
+        assert_eq!(f32::from_le_bytes(ubo[0..4].try_into().unwrap()), 0.5);
+
+        let mid = Model3dId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(7)).expect("model")),
+        );
+        assert!((scene.models.model(mid).expect("model").yaw - 20.0).abs() < 1e-4);
+
+        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(draw.draw.models_drawn, 1);
+        assert_eq!(scene.shaders.shader(sid).expect("shader").draw_count, 1);
+
+        // When built without `scripting-luau`, attempting to validate or instantiate
+        // a Luau script without an external backend cleanly reports Unsupported.
+        #[cfg(not(feature = "scripting-luau"))]
+        {
+            use crate::script::{
+                PROP_SCRIPTED_DRAWABLE_ASSET_ID, ScriptError, ScriptTable, TYPE_SCRIPTED_DRAWABLE,
+            };
+
+            assert!(!ScriptTable::validate_bytecode(&[0, 6, 0]));
+            scene.register_script_bytecode(99, "disabled.luau", vec![0, 6, 0]);
+            let mut sb = NxcbBuilder::new();
+            sb.create(49, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(50, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(49)), None)
+                .set_unsigned(ObjectRef::Id(50), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 99);
+            scene
+                .apply_command_buffer(&sb.finish())
+                .expect("script node creation still succeeds");
+            assert!(!scene.scripts.has_initialized_script());
+            let script_id = ScriptId(
+                scene
+                    .tree
+                    .payload(scene.resolve_ref(ObjectRef::Id(50)).expect("script")),
+            );
+            assert_eq!(
+                scene
+                    .scripts
+                    .script(script_id)
+                    .and_then(|s| s.last_error.clone()),
+                Some(ScriptError::Unsupported)
+            );
+        }
     }
 }
