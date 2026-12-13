@@ -166,6 +166,15 @@ fn mat2d_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     Ok(1)
 }
 
+fn parse_lua_string_f64(
+    ctx: &mut HostCtx<'_>,
+    s: &vm::LuaString,
+) -> std::result::Result<Option<f64>, HostError> {
+    let bytes = s.as_bytes(ctx)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.trim().parse::<f64>().ok())
+}
+
 fn check_f64_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f64, HostError> {
     if n > ctx.top() {
         return Err(ctx.type_error(n, "number"));
@@ -174,9 +183,9 @@ fn check_f64_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f64, Ho
     match val {
         vm::Value::Number(v) => Ok(v),
         vm::Value::Integer(v) => Ok(v as f64),
-        vm::Value::String(_) => ctx
-            .coerce_number(&val)?
-            .ok_or_else(|| ctx.type_error(n, "number")),
+        vm::Value::String(ref s) => {
+            parse_lua_string_f64(ctx, s)?.ok_or_else(|| ctx.type_error(n, "number"))
+        }
         _ => Err(ctx.type_error(n, "number")),
     }
 }
@@ -672,7 +681,8 @@ mod upstream_tests {
                 "local m = Mat2D.values(i1, i0, i0, i1, i5, i0) \
                  m.ty = i5 \
                  local r = Mat2D.withRotation(i0) \
-                 return m.xx == 1 and m.tx == 5 and m.ty == 5 and r:isIdentity()"
+                 local s = Mat2D.values('\u{00A0}2\u{00A0}', 0, 0, 1, 0, 0) \
+                 return m.xx == 1 and m.tx == 5 and m.ty == 5 and r:isIdentity() and s.xx == 2"
             )
             .eval::<bool>()
             .unwrap()

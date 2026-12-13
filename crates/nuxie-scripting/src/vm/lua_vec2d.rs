@@ -113,6 +113,15 @@ fn vector_lerp_component(a: f32, b: f32, factor: f32) -> f32 {
     }
 }
 
+fn parse_lua_string_f64(
+    ctx: &mut HostCtx<'_>,
+    s: &vm::LuaString,
+) -> std::result::Result<Option<f64>, HostError> {
+    let bytes = s.as_bytes(ctx)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.trim().parse::<f64>().ok())
+}
+
 fn opt_f32_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f32, HostError> {
     if n > ctx.top() {
         return Ok(0.0);
@@ -125,8 +134,8 @@ fn opt_f32_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f32, Host
             Ok(num as f32)
         }
         vm::Value::Integer(i) => Ok(i as f32),
-        vm::Value::String(_) => {
-            let Some(num) = ctx.coerce_number(&val)? else {
+        vm::Value::String(ref s) => {
+            let Some(num) = parse_lua_string_f64(ctx, s)? else {
                 return Err(HostError::raw("error converting Lua string to f32"));
             };
             Ok(num as f32)
@@ -187,9 +196,9 @@ fn check_f64_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f64, Ho
     match val {
         vm::Value::Number(v) => Ok(v),
         vm::Value::Integer(v) => Ok(v as f64),
-        vm::Value::String(_) => ctx
-            .coerce_number(&val)?
-            .ok_or_else(|| ctx.type_error(n, "number")),
+        vm::Value::String(ref s) => {
+            parse_lua_string_f64(ctx, s)?.ok_or_else(|| ctx.type_error(n, "number"))
+        }
         _ => Err(ctx.type_error(n, "number")),
     }
 }
@@ -336,8 +345,7 @@ fn check_f32_zero_normalized(
     match val {
         vm::Value::Number(num) => Ok((if num == 0.0 { 0.0 } else { num }) as f32),
         vm::Value::Integer(i) => Ok(i as f32),
-        vm::Value::String(_) => ctx
-            .coerce_number(&val)?
+        vm::Value::String(ref s) => parse_lua_string_f64(ctx, s)?
             .map(|num| num as f32)
             .ok_or_else(|| ctx.type_error(n, "number")),
         _ => Err(ctx.type_error(n, "number")),
@@ -590,11 +598,13 @@ mod tests {
                  local w_neg_zero_num = buffer.readu32(buf, 12) \
                  a:writeVec4(buf, 0, '-0') \
                  local w_neg_zero_str = buffer.readu32(buf, 12) \
+                 local nbsp_vec = Vector.xy('\u{00A0}3\u{00A0}', '\u{00A0}4\u{00A0}') \
                  return added.x == 9 and subbed.x == -3 and lerped.z == 6 \
                      and x0 == 1 and w0 == 4 and not neg_ok and not nan_ok \
                      and neg_zero_bits == 0x80000000 \
                      and w_neg_zero_num == 0x00000000 \
-                     and w_neg_zero_str == 0x80000000"
+                     and w_neg_zero_str == 0x80000000 \
+                     and nbsp_vec.x == 3 and nbsp_vec.y == 4"
             )
             .eval::<bool>()
             .unwrap()

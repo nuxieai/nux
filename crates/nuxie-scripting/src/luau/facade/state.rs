@@ -1030,7 +1030,7 @@ fn trampoline(
             } else {
                 "host callback panicked".to_owned()
             };
-            return Err(vm::HostError::raw(message));
+            return Err(vm::HostError::raw(format!("rust panic: {message}")));
         }
     };
     #[cfg(not(panic = "unwind"))]

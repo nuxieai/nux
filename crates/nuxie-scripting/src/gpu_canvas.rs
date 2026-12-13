@@ -487,6 +487,16 @@ impl UserData for GpuTexture {
                 "GPUTexture upload",
             )?;
             let data: LuaBuffer = descriptor.get("data")?;
+            // A descriptor with a metatable can run `__index` callbacks while
+            // reading the remaining fields and mutate `data` in place; snapshot
+            // the bytes upfront in that case while keeping plain descriptors
+            // zero-copy through validation.
+            let pre_snapshot = if descriptor.metatable().is_some() {
+                let charge = ore::charge_gpu_bytes(lua, data.len() as u64)?;
+                Some((charge, data.to_vec()))
+            } else {
+                None
+            };
             let mip_level = descriptor.get::<Option<u32>>("mipLevel")?.unwrap_or(0);
             let layer = descriptor.get::<Option<u32>>("layer")?.unwrap_or(0);
             let x = descriptor.get::<Option<u32>>("x")?.unwrap_or(0);
@@ -508,7 +518,7 @@ impl UserData for GpuTexture {
                 sampleCount: this.sample_count,
                 label: None,
             };
-            let normalized = data.with_bytes(|bytes| {
+            let normalize = |bytes: &[u8]| {
                 let data_desc = nuxie_ore_metal::types::TextureDataDesc {
                     data: Some(bytes),
                     dataSize: bytes.len() as u32,
@@ -540,7 +550,15 @@ impl UserData for GpuTexture {
                         )
                     })
                     .map_err(|error| Error::runtime(error.to_string()))
-            })??;
+            };
+            let (normalized, charge, bytes) = match pre_snapshot {
+                Some((charge, bytes)) => (normalize(&bytes)?, charge, bytes),
+                None => {
+                    let normalized = data.with_bytes(normalize)??;
+                    let charge = ore::charge_gpu_bytes(lua, normalized.10 as u64)?;
+                    (normalized, charge, data.to_vec())
+                }
+            };
             let (
                 width,
                 height,
@@ -552,10 +570,8 @@ impl UserData for GpuTexture {
                 array_layer,
                 bytes_per_row,
                 rows_per_image,
-                byte_len,
+                _,
             ) = normalized;
-            let charge = ore::charge_gpu_bytes(lua, byte_len as u64)?;
-            let bytes = data.to_vec();
             let upload = GpuCanvasTextureUpload {
                 width,
                 height,
