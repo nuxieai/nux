@@ -1082,8 +1082,9 @@ impl Core {
                                             continue;
                                         }
                                         Some(mt) => {
-                                            if let Value::Table(idx_t) =
-                                                self.heap.table(mt).get_str(tm_index)
+                                            if self.limits.max_meta_chain > 1
+                                                && let Value::Table(idx_t) =
+                                                    self.heap.table(mt).get_str(tm_index)
                                             {
                                                 let mv = self
                                                     .heap
@@ -1299,6 +1300,7 @@ impl Core {
                             let table = self.heap.table(t);
                             let mut v = table.get_str_cached(key_id, ic.get(insn_pc));
                             if v.is_nil()
+                                && self.limits.max_meta_chain > 1
                                 && let Some(mt) = table.meta
                                 && let Value::Table(idx_t) = self.heap.table(mt).get_str(tm_index)
                             {

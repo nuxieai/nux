@@ -6,13 +6,11 @@ complete MIT terms reproduced below apply to its listed copyright holders.
 The ISC License and Mozilla Public License 2.0 texts are also reproduced at
 the end of this file.
 
-Third-party packages vendored in this repository live under `vendor/`, and a
-pinned copy of libhydrogen is kept in
-`crates/nuxie-script-signature/c/upstream/`. Each of those folders carries its
-upstream license file. Where the published package did not ship one, the file
-was added from the matching commit or release tag of the upstream repository.
-Nuxie's changes to a vendored package are described in the `NUXIE_PATCH.md`
-file in its folder.
+Third-party packages vendored in this repository live under `vendor/`. Each of
+those folders carries its upstream license file. Where the published package did
+not ship one, the file was added from the matching commit or release tag of the
+upstream repository. Nuxie's changes to a vendored package are described in the
+`NUXIE_PATCH.md` file in its folder.
 
 ## Rive Runtime
 
@@ -129,17 +127,19 @@ The Vulkan SDK 1.4.321 headers are vendored in
 `vendor/vk-mem-0.5.0/vendor/Vulkan-Headers`. The upstream license files,
 including the Apache License 2.0 text, are in that folder.
 
-## libhydrogen
+## libhydrogen & Curve25519 STROBE ladder
 
-Copyright (c) 2017-2024 Frank Denis
-
-License: ISC License, reproduced below.
+Copyright (c) 2017-2024 Frank Denis (ISC License, reproduced below).
+Copyright (c) 2015-2016 Cryptography Research, Inc. (MIT License, reproduced
+below; Michael Hamburg's STROBE Curve25519 reference implementation as
+incorporated in libhydrogen `impl/x25519.h`).
 
 Source: https://github.com/jedisct1/libhydrogen
 
-A pinned, unchanged copy of the libhydrogen sources used for script signature
-verification is kept in `crates/nuxie-script-signature/c/upstream`, with its
-license file.
+`crates/nuxie-script-signature/src/lib.rs` is a pure-Rust translation of
+libhydrogen's signature verifier (`impl/gimli-core/portable.h`, `impl/hash.h`,
+`impl/sign.h`, and `impl/x25519.h`). The locked `libhydrogen` crate remains a
+native dev-dependency oracle for differential verification tests.
 
 ## Symphonia
 

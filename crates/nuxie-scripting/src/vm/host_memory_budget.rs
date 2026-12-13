@@ -17,8 +17,8 @@
 //! (a decoded font is an `Arc<dyn Font>`, which the runtime may hand to
 //! another thread), so it is refunded when that value is dropped, wherever.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::luau::{Error, Lua, Result};
 
@@ -26,9 +26,13 @@ use crate::luau::{Error, Lua, Result};
 /// as the default ceiling of a File's VM (`DEFAULT_SCRIPT_VM_MEMORY_BYTES`).
 pub const DEFAULT_SCRIPT_HOST_MEMORY_BYTES: usize = super::DEFAULT_SCRIPT_VM_MEMORY_BYTES;
 
+type Reconciler = Arc<dyn Fn() + Send + Sync>;
+
 struct BudgetState {
     limit: AtomicUsize,
     used: AtomicUsize,
+    reconciling: AtomicBool,
+    reconcilers: Mutex<Vec<Reconciler>>,
 }
 
 /// The host memory one script VM's bindings may hold, in bytes.
@@ -40,7 +44,43 @@ impl HostMemoryBudget {
         Self(Arc::new(BudgetState {
             limit: AtomicUsize::new(limit),
             used: AtomicUsize::new(0),
+            reconciling: AtomicBool::new(false),
+            reconcilers: Mutex::new(Vec::new()),
         }))
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn add_reconciler(&self, hook: Reconciler) {
+        if let Ok(mut hooks) = self.0.reconcilers.lock() {
+            hooks.push(hook);
+        }
+    }
+
+    fn reconcile(&self) {
+        if self
+            .0
+            .reconciling
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset(&self.0.reconciling);
+        let hooks: Vec<Reconciler> = self
+            .0
+            .reconcilers
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for hook in hooks {
+            hook();
+        }
     }
 
     /// Installs the VM's budget with `limit`, or sets the limit of the one
@@ -73,16 +113,28 @@ impl HostMemoryBudget {
         self.0.used.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn charge(&self, bytes: usize) -> Result<()> {
-        let limit = self.limit();
+    fn try_charge_once(&self, bytes: usize, limit: usize) -> bool {
         self.0
             .used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 // `bytes <= limit - used`, so the sum is at most `limit`.
                 (bytes <= limit.saturating_sub(used)).then(|| used.saturating_add(bytes))
             })
-            .map(drop)
-            .map_err(|_| budget_exceeded(limit))
+            .is_ok()
+    }
+
+    pub(crate) fn charge(&self, bytes: usize) -> Result<()> {
+        let limit = self.limit();
+        if self.try_charge_once(bytes, limit) {
+            return Ok(());
+        }
+        self.reconcile();
+        let limit = self.limit();
+        if self.try_charge_once(bytes, limit) {
+            Ok(())
+        } else {
+            Err(budget_exceeded(limit))
+        }
     }
 
     pub(crate) fn refund(&self, bytes: usize) {
@@ -141,9 +193,13 @@ impl HostMemoryCharge {
     /// Whether raising the charge to `bytes` would fit the budget.
     pub(crate) fn fits(&self, bytes: usize) -> bool {
         let growth = bytes.saturating_sub(self.bytes);
-        self.budget
-            .as_ref()
-            .is_none_or(|budget| growth <= budget.limit().saturating_sub(budget.used()))
+        self.budget.as_ref().is_none_or(|budget| {
+            if growth <= budget.limit().saturating_sub(budget.used()) {
+                return true;
+            }
+            budget.reconcile();
+            growth <= budget.limit().saturating_sub(budget.used())
+        })
     }
 
     /// Refuses, with the budget's error, a charge of `bytes` that would not
@@ -657,5 +713,26 @@ mod binding_tests {
              return not ok, tostring(err)",
         );
         assert_eq!(vm.used(), 0);
+    }
+
+    #[test]
+    fn reconciler_frees_stale_external_bytes_before_refusing_charge() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let budget = HostMemoryBudget::new(100);
+        budget.charge(80).unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let budget_for_hook = budget.clone();
+        let released_for_hook = Arc::clone(&released);
+        budget.add_reconciler(Arc::new(move || {
+            if !released_for_hook.swap(true, Ordering::AcqRel) {
+                budget_for_hook.refund(80);
+            }
+        }));
+        // An unrelated 60-byte charge exceeds 100 - 80 = 20, triggers the
+        // reconciler, frees the released 80-byte hold, and succeeds.
+        budget.charge(60).unwrap();
+        assert_eq!(budget.used(), 60);
     }
 }

@@ -10,95 +10,196 @@ pub const MAX_SHARED_OBJECTS: usize = 65_536;
 pub const PROCESSOR_HOLDS_ERROR: &str = "a processor cannot pass shared objects through rings or snapshots; pass them in Audio.start's argument";
 include!("luau_audio_shared_codec.rs");
 
-pub struct SharedBudget {
+#[derive(Default)]
+struct OwnerState {
+    id: Option<Result<Value, String>>,
+    closed: bool,
+}
+
+struct SharedBudgetInner {
     maximum_bytes: usize,
     parent: Option<super::host_memory_budget::HostMemoryBudget>,
-    owner: Mutex<Option<Result<Value, String>>>,
+    parent_charged: Mutex<usize>,
+    owner: Mutex<OwnerState>,
+}
+
+pub struct SharedBudget {
+    inner: Arc<SharedBudgetInner>,
 }
 impl Default for SharedBudget {
     fn default() -> Self {
         Self::new(DEFAULT_SHARED_BUDGET)
     }
 }
-impl SharedBudget {
-    pub fn new(maximum_bytes: usize) -> Self {
-        Self {
-            maximum_bytes,
-            parent: None,
-            owner: Mutex::new(None),
+impl SharedBudgetInner {
+    fn current_owner_id(&self) -> Option<Value> {
+        self.owner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.id.as_ref().and_then(|res| res.as_ref().ok().cloned()))
+    }
+    /// Reconcile the parent `HostMemoryBudget` charge against the JS owner's
+    /// live backing bytes (`owner.used`), keeping worklet holds charged until
+    /// their last reference is released on the JS side.
+    fn sync_parent_usage(&self) {
+        let Some(parent) = &self.parent else {
+            return;
+        };
+        let Some(owner) = self.current_owner_id() else {
+            return;
+        };
+        let Ok(value) = request(json!({"op":"owner.used","owner":owner})) else {
+            return;
+        };
+        let Some(live_u64) = value.as_u64() else {
+            return;
+        };
+        let Ok(live_bytes) = usize::try_from(live_u64) else {
+            return;
+        };
+        let Ok(mut charged) = self.parent_charged.lock() else {
+            return;
+        };
+        if live_bytes < *charged {
+            let delta = charged.saturating_sub(live_bytes);
+            parent.refund(delta);
+            *charged = live_bytes;
+        } else if live_bytes > *charged {
+            let delta = live_bytes.saturating_sub(*charged);
+            if parent.charge(delta).is_ok() {
+                *charged = live_bytes;
+            }
         }
     }
-    pub(super) fn with_parent(
-        maximum_bytes: usize,
-        parent: super::host_memory_budget::HostMemoryBudget,
-    ) -> Self {
-        Self {
-            maximum_bytes,
-            parent: Some(parent),
-            owner: Mutex::new(None),
+    fn charge_parent(&self, bytes: usize) -> Result<(), String> {
+        let Some(parent) = &self.parent else {
+            return Ok(());
+        };
+        self.sync_parent_usage();
+        parent.charge(bytes).map_err(|error| error.to_string())?;
+        let mut charged = self
+            .parent_charged
+            .lock()
+            .map_err(|_| "shared budget lock poisoned")?;
+        *charged = charged.saturating_add(bytes);
+        Ok(())
+    }
+    fn refund_parent(&self, bytes: usize) {
+        let Some(parent) = &self.parent else {
+            return;
+        };
+        if let Ok(mut charged) = self.parent_charged.lock() {
+            let release = bytes.min(*charged);
+            *charged = charged.saturating_sub(release);
+            parent.refund(release);
         }
     }
     fn owner(&self) -> Result<Value, String> {
         let effective_max = self.parent.as_ref().map_or(self.maximum_bytes, |parent| {
             self.maximum_bytes.min(parent.limit())
         });
-        self.owner
+        let mut state = self
+            .owner
             .lock()
-            .map_err(|_| "shared budget lock poisoned")?
+            .map_err(|_| "shared budget lock poisoned")?;
+        if state.closed {
+            return Err("shared owner has been released".into());
+        }
+        state
+            .id
             .get_or_insert_with(|| {
                 request(json!({"op":"owner.create","maximumBytes":effective_max}))
             })
             .clone()
     }
-    pub fn reserve_decode(self: &Arc<Self>, bytes: usize) -> Result<DecodeReservation, String> {
-        if let Some(parent) = &self.parent {
-            parent.charge(bytes).map_err(|error| error.to_string())?;
+}
+impl SharedBudget {
+    pub fn new(maximum_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(SharedBudgetInner {
+                maximum_bytes,
+                parent: None,
+                parent_charged: Mutex::new(0),
+                owner: Mutex::new(OwnerState::default()),
+            }),
         }
+    }
+    pub(super) fn with_parent(
+        maximum_bytes: usize,
+        parent: super::host_memory_budget::HostMemoryBudget,
+    ) -> Self {
+        let inner = Arc::new(SharedBudgetInner {
+            maximum_bytes,
+            parent: Some(parent.clone()),
+            parent_charged: Mutex::new(0),
+            owner: Mutex::new(OwnerState::default()),
+        });
+        let weak = Arc::downgrade(&inner);
+        parent.add_reconciler(Arc::new(move || {
+            if let Some(budget) = weak.upgrade() {
+                budget.sync_parent_usage();
+            }
+        }));
+        Self { inner }
+    }
+    fn sync_parent_usage(&self) {
+        self.inner.sync_parent_usage();
+    }
+    fn charge_parent(&self, bytes: usize) -> Result<(), String> {
+        self.inner.charge_parent(bytes)
+    }
+    fn refund_parent(&self, bytes: usize) {
+        self.inner.refund_parent(bytes);
+    }
+    fn owner(&self) -> Result<Value, String> {
+        self.inner.owner()
+    }
+    pub fn reserve_decode(self: &Arc<Self>, bytes: usize) -> Result<DecodeReservation, String> {
+        self.charge_parent(bytes)?;
         let owner = match self.owner() {
             Ok(owner) => owner,
             Err(error) => {
-                if let Some(parent) = &self.parent {
-                    parent.refund(bytes);
-                }
+                self.refund_parent(bytes);
                 return Err(error);
             }
         };
         if let Err(error) = request(json!({"op":"owner.reserve","owner":owner,"bytes":bytes})) {
-            if let Some(parent) = &self.parent {
-                parent.refund(bytes);
-            }
+            self.refund_parent(bytes);
             return Err(error);
         }
         Ok(DecodeReservation {
             owner,
             bytes,
-            parent: self.parent.clone(),
+            budget: Arc::clone(self),
         })
     }
     pub fn close(&self) {
-        if let Ok(mut owner) = self.owner.lock() {
-            if let Some(Ok(id)) = owner.as_ref() {
+        if let Ok(mut state) = self.inner.owner.lock() {
+            if let Some(Ok(id)) = state.id.as_ref() {
                 let _ = request(json!({"op":"owner.close","owner":id}));
             }
-            *owner = Some(Err("shared owner has been released".into()));
+            state.closed = true;
         }
+        self.sync_parent_usage();
     }
 }
 pub struct DecodeReservation {
     owner: Value,
     bytes: usize,
-    parent: Option<super::host_memory_budget::HostMemoryBudget>,
+    budget: Arc<SharedBudget>,
 }
 impl Drop for DecodeReservation {
     fn drop(&mut self) {
         let _ = request(json!({"op":"owner.refund","owner":self.owner,"bytes":self.bytes}));
-        if let Some(parent) = &self.parent {
-            parent.refund(self.bytes);
-        }
+        self.budget.refund_parent(self.bytes);
     }
 }
-#[derive(Debug)]
-struct Handle(Value);
+struct Handle(Value, Option<Arc<SharedBudget>>);
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Handle").field(&self.0).finish()
+    }
+}
 impl Handle {
     fn raw(&self, op: u32, bytes: &mut [u8], offset: u32, value: u32) -> Result<usize, String> {
         let owner = self
@@ -134,6 +235,9 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         let _ = self.call("shared.release", json!({}));
+        if let Some(budget) = &self.1 {
+            budget.sync_parent_usage();
+        }
     }
 }
 fn create(
@@ -142,14 +246,33 @@ fn create(
     budget: Arc<SharedBudget>,
     bytes: Option<&[u8]>,
 ) -> Result<Handle, String> {
+    let charge = if kind == "snapshot" {
+        capacity.checked_mul(2).ok_or("invalid shared capacity")?
+    } else {
+        capacity
+    };
+    budget.charge_parent(charge)?;
+    let owner = match budget.owner() {
+        Ok(owner) => owner,
+        Err(error) => {
+            budget.refund_parent(charge);
+            return Err(error);
+        }
+    };
     let mut args = serde_json::Map::new();
     args.insert("op".into(), json!(format!("{kind}.create")));
-    args.insert("owner".into(), budget.owner()?);
+    args.insert("owner".into(), owner);
     args.insert("capacity".into(), json!(capacity));
     if let Some(bytes) = bytes {
         args.insert("bytes".into(), json!(bytes));
     }
-    Ok(Handle(request(Value::Object(args))?))
+    match request(Value::Object(args)) {
+        Ok(descriptor) => Ok(Handle(descriptor, Some(budget))),
+        Err(error) => {
+            budget.refund_parent(charge);
+            Err(error)
+        }
+    }
 }
 #[derive(Debug)]
 pub struct SharedRing(Handle);
@@ -192,7 +315,7 @@ pub(super) fn decode_wire(value: Value) -> Result<SharedValue, String> {
             .get("kind")
             .and_then(serde_json::Value::as_str)
             .ok_or("invalid shared kind")?;
-        let handle = Handle(descriptor.clone());
+        let handle = Handle(descriptor.clone(), None);
         holds.push(match kind {
             "ring" => SharedValue::Ring(Arc::new(SharedRing(handle))),
             "snapshot" => SharedValue::Snapshot(Arc::new(SharedSnapshot(handle))),

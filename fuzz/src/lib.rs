@@ -199,8 +199,8 @@ pub fn run_luau_bytecode(data: &[u8]) {
         }
     });
     let _ = vm.sandbox();
-    if let Ok(func) = vm.load("fuzz", data) {
-        let _ = func.call::<nuxie_luau_vm::MultiValue>(&mut vm, ());
+    if let Ok(func) = vm.load(b"fuzz", data) {
+        let _ = func.call::<(), nuxie_luau_vm::MultiValue>(&mut vm, ());
     }
     vm.collect();
 }
@@ -219,12 +219,10 @@ pub fn run_luau_envelope_and_verify(data: &[u8]) {
 
 /// Hostile `ScriptVm` target: full host bindings + sandbox + strict budgets.
 pub fn run_luau_scriptvm_hostile(data: &[u8]) {
-    let limits = nuxie_scripting::vm::ScriptExecutionLimits {
-        max_memory_bytes: 8 << 20,
-        max_interrupts_per_call: 20_000,
-        timeout_ms: 250,
-        ..nuxie_scripting::vm::ScriptExecutionLimits::default()
-    };
+    let limits = nuxie_scripting::vm::ScriptExecutionLimits::new()
+        .with_max_memory_bytes(8 << 20)
+        .with_max_host_memory_bytes(8 << 20)
+        .with_max_interrupts_per_callback(20_000);
     let Ok(vm) = nuxie_scripting::vm::ScriptVm::new_with_execution_limits(limits) else {
         return;
     };

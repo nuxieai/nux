@@ -129,6 +129,10 @@ export class SharedStore {
             this.owners.set(owner, { maximum: integer(r.maximumBytes ?? (512 << 20), 'shared budget'), bytes: 0, objects: 0, closed: false });
             return owner;
         }
+        if (r.op === 'owner.used') {
+            const budget = this.owners.get(r.owner);
+            return budget ? budget.bytes : 0;
+        }
         if(r.op==='owner.reserve'||r.op==='owner.refund') {
             const budget=this.owners.get(r.owner),amount=integer(r.bytes,'decode reservation');
             if(!budget)throw Error('invalid shared owner');

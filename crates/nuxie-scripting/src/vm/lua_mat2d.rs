@@ -11,6 +11,7 @@ use crate::luau::{AnyUserData, Error, Lua, Result, Value};
 use nuxie_render_api::Mat2D;
 
 const MAT2D_USERDATA_TAG: u8 = 14 + 61;
+const MAT2D_METHODS_KEY: &str = "nuxie.mat2d.methods";
 
 type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
 
@@ -30,6 +31,14 @@ fn ensure_mat2d_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     if vm.app_data::<Mat2DTagInstalled>().is_some() {
         return Ok(());
     }
+    let methods = vm.create_table()?;
+    let invert_fn = vm.create_host_function("invert", mat2d_method_invert)?;
+    let is_identity_fn = vm.create_host_function("isIdentity", mat2d_method_is_identity)?;
+    methods.set(vm, "invert", invert_fn)?;
+    methods.set(vm, "isIdentity", is_identity_fn)?;
+    methods.set_readonly(vm, true)?;
+    vm.set_named_registry_value(MAT2D_METHODS_KEY, &methods)?;
+
     let metatable = vm.create_table()?;
     for (name, function) in [
         ("__index", mat2d_index as HostFn),
@@ -145,18 +154,12 @@ fn mat2d_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     }
     if let vm::Value::String(s) = &key {
         let bytes = s.as_bytes(ctx)?;
-        match bytes.as_slice() {
-            b"invert" => {
-                let f = ctx.create_host_function("invert", mat2d_method_invert)?;
-                ctx.push(f)?;
-                return Ok(1);
-            }
-            b"isIdentity" => {
-                let f = ctx.create_host_function("isIdentity", mat2d_method_is_identity)?;
-                ctx.push(f)?;
-                return Ok(1);
-            }
-            _ => {}
+        if matches!(bytes.as_slice(), b"invert" | b"isIdentity")
+            && let Ok(vm::Value::Table(methods)) = ctx.named_registry_value(MAT2D_METHODS_KEY)
+        {
+            let value: vm::Value = methods.raw_get(ctx, key)?;
+            ctx.push(value)?;
+            return Ok(1);
         }
     }
     ctx.push(vm::Value::Nil)?;
@@ -620,5 +623,19 @@ mod upstream_tests {
                 "indexed {index}"
             );
         }
+    }
+
+    #[test]
+    fn mat2d_method_lookups_reuse_the_same_function_handle() {
+        let lua = mat2d_lua();
+        assert!(
+            lua.load(
+                "local a = Mat2D.identity(); local b = Mat2D.withScale(2); \
+                 local t = {}; t[a.invert] = 7; \
+                 return a.invert == b.invert and a.isIdentity == b.isIdentity and t[b.invert] == 7"
+            )
+            .eval::<bool>()
+            .unwrap()
+        );
     }
 }

@@ -61,6 +61,65 @@ fn platform_now_micros() -> i64 {
     (milliseconds * 1_000.0) as i64
 }
 
+/// Host entropy for per-VM hash seeds on `wasm32-unknown-unknown` builds that
+/// have access to JS globals (`js-host-seed`). Reads 128 bits from
+/// `globalThis.crypto.getRandomValues` when available, falling back to
+/// `Math.random` mixed with monotonic time so fresh Wasm instances do not share
+/// a predictable interner seed. Native targets return `None` so callers use OS
+/// `RandomState`.
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    feature = "js-host-seed"
+))]
+pub fn host_entropy_seed() -> Option<(u64, u64)> {
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let global = js_sys::global();
+    if let Ok(crypto) = js_sys::Reflect::get(&global, &JsValue::from_str("crypto"))
+        && !crypto.is_undefined()
+        && !crypto.is_null()
+        && let Ok(get_random_values) =
+            js_sys::Reflect::get(&crypto, &JsValue::from_str("getRandomValues"))
+        && let Ok(func) = get_random_values.dyn_into::<js_sys::Function>()
+    {
+        let buf = js_sys::Uint8Array::new_with_length(16);
+        if func.call1(&crypto, &buf).is_ok() {
+            let mut bytes = [0u8; 16];
+            buf.copy_to(&mut bytes);
+            let (lo, hi) = bytes.split_at(8);
+            if let (Ok(k0), Ok(k1)) = (<[u8; 8]>::try_from(lo), <[u8; 8]>::try_from(hi)) {
+                return Some((u64::from_le_bytes(k0), u64::from_le_bytes(k1)));
+            }
+        }
+    }
+
+    let mix = |mut x: u64| -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    let r0 = js_sys::Math::random().to_bits();
+    let r1 = js_sys::Math::random().to_bits();
+    let t = now_micros() as u64;
+    Some((
+        mix(r0 ^ t.rotate_left(17)),
+        mix(r1 ^ t.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+    ))
+}
+
+/// Native and import-free Wasm builds return `None` (native uses OS-seeded
+/// `RandomState`; import-free Wasm hosts can supply an explicit seed via
+/// `Limits::hash_seed`).
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    feature = "js-host-seed"
+)))]
+pub fn host_entropy_seed() -> Option<(u64, u64)> {
+    None
+}
+
 #[cfg(all(
     target_arch = "wasm32",
     target_os = "unknown",
