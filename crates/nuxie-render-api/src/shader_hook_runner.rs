@@ -39,11 +39,68 @@ use crate::{
 
 const HOOK_LABEL: &str = "nuxie.shader.hook";
 const ROW_ALIGNMENT: u32 = 256;
-const PAINT_META_BYTE_SIZE: usize = 48;
-const PAINT_VERTEX_STRIDE: u32 = 40;
+pub const PAINT_META_BYTE_SIZE: usize = 48;
+pub const PAINT_VERTEX_STRIDE: u32 = 40;
 /// Upper bound on `vertex_count * instance_count` for `Custom` geometry draws so
 /// untrusted scene values cannot trigger GPU stalls or device loss.
 pub const MAX_CUSTOM_VERTEX_INVOCATIONS: u64 = 1_000_000;
+
+/// Per-glyph metadata uploaded to `@group(0) @binding(3)` (`NuxPaintMeta`)
+/// when executing a `ShaderHookKind::Paint` pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaintGlyphMeta {
+    /// `[min_x, min_y, width, height]` in element-local (text-local) pixels.
+    pub glyph_box: [f32; 4],
+    pub glyph_index: u32,
+    pub glyph_count: u32,
+    pub line_index: u32,
+    pub index_in_line: u32,
+    pub run_index: u32,
+}
+
+impl PaintGlyphMeta {
+    /// Default full-element metadata (`glyph_index = 0`, `glyph_count = 1`).
+    pub fn full_box(logical_width: f32, logical_height: f32) -> Self {
+        Self {
+            glyph_box: [0.0, 0.0, logical_width, logical_height],
+            glyph_index: 0,
+            glyph_count: 1,
+            line_index: 0,
+            index_in_line: 0,
+            run_index: 0,
+        }
+    }
+}
+
+/// One vertex of the 5-attribute (`40`-byte) `NuxPaintVert` vertex stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaintVertex {
+    pub clip_pos: [f32; 2],
+    pub local_pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub stroke_uv: [f32; 2],
+    pub glyph_uv: [f32; 2],
+}
+
+impl PaintVertex {
+    #[inline]
+    pub fn write_le_bytes(&self, out: &mut Vec<u8>) {
+        for f in [
+            self.clip_pos[0],
+            self.clip_pos[1],
+            self.local_pos[0],
+            self.local_pos[1],
+            self.uv[0],
+            self.uv[1],
+            self.stroke_uv[0],
+            self.stroke_uv[1],
+            self.glyph_uv[0],
+            self.glyph_uv[1],
+        ] {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+}
 
 /// Checks whether a `Custom` shader draw fits within [`MAX_CUSTOM_VERTEX_INVOCATIONS`].
 pub fn validate_custom_draw_budget(
@@ -78,6 +135,11 @@ pub enum ShaderHookDrawGeometry {
     Paint {
         logical_width: f32,
         logical_height: f32,
+        /// Optional per-glyph metadata for text `shader-paint` draws.
+        /// When `Some`, the quad covers `glyph_box` in text-local space while
+        /// keeping `uv` normalized over `[0..logical_width, 0..logical_height]`
+        /// and `glyph_uv` normalized over `glyph_box` (`[0..1, 0..1]`).
+        glyph_meta: Option<PaintGlyphMeta>,
     },
 }
 
@@ -98,6 +160,9 @@ pub struct ShaderHookPassParams<'a> {
     pub frame: NuxFrameUniforms,
     pub inputs_ubo: &'a [u8],
     pub geometry: ShaderHookDrawGeometry,
+    /// Optional custom `NuxPaintVert` triangle list overriding the default
+    /// `Paint` quad (e.g. arc-length parameterized stroke ribbons with `stroke_uv`).
+    pub paint_vertices: Option<&'a [PaintVertex]>,
     pub width: u32,
     pub height: u32,
     pub has_feedback: bool,
@@ -130,6 +195,13 @@ struct CachedGridMesh {
 struct CachedPaintQuad {
     logical_width_bits: u32,
     logical_height_bits: u32,
+    has_glyph_meta: bool,
+    glyph_box_bits: [u32; 4],
+    vertex_buffer: AnyResourceHandle,
+}
+
+struct CachedPaintMesh {
+    vertex_count: u32,
     vertex_buffer: AnyResourceHandle,
 }
 
@@ -146,6 +218,7 @@ pub struct ShaderHookSurfaceState {
     inputs_ubo_size: u32,
     grid_mesh: Option<CachedGridMesh>,
     paint_quad: Option<CachedPaintQuad>,
+    paint_mesh: Option<CachedPaintMesh>,
 }
 
 impl Default for ShaderHookSurfaceState {
@@ -161,6 +234,7 @@ impl Default for ShaderHookSurfaceState {
             inputs_ubo_size: 0,
             grid_mesh: None,
             paint_quad: None,
+            paint_mesh: None,
         }
     }
 }
@@ -239,6 +313,7 @@ impl ShaderHookGpuCache {
             ShaderHookDrawGeometry::Paint {
                 logical_width: params.frame.size[0].max(1.0),
                 logical_height: params.frame.size[1].max(1.0),
+                glyph_meta: None,
             }
         } else {
             params.geometry
@@ -326,14 +401,17 @@ impl ShaderHookGpuCache {
                 let _ = buf.update(&frame_bytes, NuxFrameUniforms::BYTE_SIZE as u32, 0);
             }
 
-            // Ensure Paint metadata UBO (48 bytes) and Paint quad VB when executing Paint hooks.
+            // Ensure Paint metadata UBO (48 bytes) and Paint VB when executing Paint hooks.
+            let mut use_paint_mesh = false;
             if let ShaderHookDrawGeometry::Paint {
                 logical_width,
                 logical_height,
+                glyph_meta,
             } = effective_geometry
             {
-                let paint_meta_bytes =
-                    pack_paint_meta_ubo([0.0, 0.0, logical_width, logical_height]);
+                let resolved_meta = glyph_meta
+                    .unwrap_or_else(|| PaintGlyphMeta::full_box(logical_width, logical_height));
+                let paint_meta_bytes = pack_paint_meta_ubo(resolved_meta);
                 if state.paint_meta_ubo.is_none() {
                     ctx.clearLastError();
                     let buf = ctx
@@ -350,14 +428,30 @@ impl ShaderHookGpuCache {
                     let _ = buf.update(&paint_meta_bytes, PAINT_META_BYTE_SIZE as u32, 0);
                 }
 
-                let w_bits = logical_width.to_bits();
-                let h_bits = logical_height.to_bits();
-                let needs_rebuild = state.paint_quad.as_ref().is_none_or(|q| {
-                    q.logical_width_bits != w_bits || q.logical_height_bits != h_bits
-                });
-                if needs_rebuild {
-                    state.paint_quad =
-                        Some(build_paint_quad(&mut *ctx, logical_width, logical_height)?);
+                if let Some(custom_verts) = params.paint_vertices
+                    && !custom_verts.is_empty()
+                {
+                    state.paint_mesh = Some(build_paint_mesh(&mut *ctx, custom_verts)?);
+                    use_paint_mesh = true;
+                } else {
+                    let w_bits = logical_width.to_bits();
+                    let h_bits = logical_height.to_bits();
+                    let has_glyph_meta = glyph_meta.is_some();
+                    let gbox_bits = resolved_meta.glyph_box.map(f32::to_bits);
+                    let needs_rebuild = state.paint_quad.as_ref().is_none_or(|q| {
+                        q.logical_width_bits != w_bits
+                            || q.logical_height_bits != h_bits
+                            || q.has_glyph_meta != has_glyph_meta
+                            || q.glyph_box_bits != gbox_bits
+                    });
+                    if needs_rebuild {
+                        state.paint_quad = Some(build_paint_quad(
+                            &mut *ctx,
+                            logical_width,
+                            logical_height,
+                            glyph_meta,
+                        )?);
+                    }
                 }
             }
 
@@ -624,7 +718,12 @@ impl ShaderHookGpuCache {
                         pass.draw(vertex_count.max(1), instance_count.max(1), 0, 0);
                     }
                     ShaderHookDrawGeometry::Paint { .. } => {
-                        if let Some(ref quad) = state.paint_quad {
+                        if use_paint_mesh {
+                            if let Some(ref mesh) = state.paint_mesh {
+                                pass.setVertexBuffer(0, Some(&mesh.vertex_buffer), 0);
+                                pass.draw(mesh.vertex_count, 1, 0, 0);
+                            }
+                        } else if let Some(ref quad) = state.paint_quad {
                             pass.setVertexBuffer(0, Some(&quad.vertex_buffer), 0);
                             pass.draw(6, 1, 0, 0);
                         }
@@ -990,37 +1089,128 @@ pub(crate) fn decode_hook_artifact(
     }
 }
 
-fn pack_paint_meta_ubo(glyph_box: [f32; 4]) -> [u8; PAINT_META_BYTE_SIZE] {
+/// Packs [`PaintGlyphMeta`] into the 48-byte std140 `NuxPaintMeta` UBO layout
+/// expected by the WGSL `shader-paint` prelude:
+///
+/// - bytes `0..16`: `glyph_box: vec4<f32>` (`[min_x, min_y, width, height]`)
+/// - bytes `16..20`: `glyph_index: u32`
+/// - bytes `20..24`: `glyph_count: u32`
+/// - bytes `24..28`: `line_index: u32`
+/// - bytes `28..32`: `index_in_line: u32`
+/// - bytes `32..36`: `run_index: u32`
+/// - bytes `36..48`: `_pad0.._pad2: u32` (zero)
+pub fn pack_paint_meta_ubo(meta: PaintGlyphMeta) -> [u8; PAINT_META_BYTE_SIZE] {
     let mut out = [0u8; PAINT_META_BYTE_SIZE];
-    for (i, f) in glyph_box.iter().enumerate() {
+    for (i, f) in meta.glyph_box.iter().enumerate() {
         out[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
     }
-    // glyph_index=0, glyph_count=1, line_index=0, index_in_line=0, run_index=0
-    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[16..20].copy_from_slice(&meta.glyph_index.to_le_bytes());
+    out[20..24].copy_from_slice(&meta.glyph_count.to_le_bytes());
+    out[24..28].copy_from_slice(&meta.line_index.to_le_bytes());
+    out[28..32].copy_from_slice(&meta.index_in_line.to_le_bytes());
+    out[32..36].copy_from_slice(&meta.run_index.to_le_bytes());
     out
+}
+
+/// Computes glyph-box-normalized `[u, v]` in `[0, 1]` for `(local_x, local_y)`,
+/// safely returning `0.0` along any degenerate (`<= 0` or non-finite) axis.
+#[inline]
+pub fn compute_glyph_uv(local_x: f32, local_y: f32, glyph_box: [f32; 4]) -> [f32; 2] {
+    let [gx, gy, gw, gh] = glyph_box;
+    let gu = if gw > 0.0 && gw.is_finite() {
+        ((local_x - gx) / gw).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let gv = if gh > 0.0 && gh.is_finite() {
+        ((local_y - gy) / gh).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [gu, gv]
+}
+
+#[inline]
+fn safe_element_uv(value: f32, extent: f32) -> f32 {
+    if extent > 0.0 && extent.is_finite() {
+        value / extent
+    } else {
+        0.0
+    }
+}
+
+/// Builds the 6 vertices (2 triangles) for a `Paint` quad.
+///
+/// - When `glyph_meta` is `None`, the quad covers `[0..logical_width, 0..logical_height]`
+///   with `uv == stroke_uv == glyph_uv` spanning `(0, 0) -> (1, 1)`.
+/// - When `glyph_meta` is `Some(meta)`, the quad covers `meta.glyph_box` across
+///   NDC `[-1, 1]` while keeping `local_pos` in text-local pixels, `uv` normalized
+///   over `[0..logical_width, 0..logical_height]`, and `glyph_uv` normalized over
+///   `meta.glyph_box` (`[0..1, 0..1]`, safely `0.0` if `gw <= 0` or `gh <= 0`).
+pub fn build_paint_quad_vertices(
+    logical_width: f32,
+    logical_height: f32,
+    glyph_meta: Option<PaintGlyphMeta>,
+) -> [PaintVertex; 6] {
+    let make_vertex = |cx: f32, cy: f32, is_right: bool, is_bottom: bool| -> PaintVertex {
+        match glyph_meta {
+            Some(meta) => {
+                let [gx, gy, gw, gh] = meta.glyph_box;
+                let lx = if is_right { gx + gw } else { gx };
+                let ly = if is_bottom { gy + gh } else { gy };
+                let u = safe_element_uv(lx, logical_width);
+                let v = safe_element_uv(ly, logical_height);
+                let gu = if gw > 0.0 && gw.is_finite() {
+                    if is_right { 1.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
+                let gv = if gh > 0.0 && gh.is_finite() {
+                    if is_bottom { 1.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
+                PaintVertex {
+                    clip_pos: [cx, cy],
+                    local_pos: [lx, ly],
+                    uv: [u, v],
+                    stroke_uv: [u, v],
+                    glyph_uv: [gu, gv],
+                }
+            }
+            None => {
+                let u = if is_right { 1.0 } else { 0.0 };
+                let v = if is_bottom { 1.0 } else { 0.0 };
+                let lx = if is_right { logical_width } else { 0.0 };
+                let ly = if is_bottom { logical_height } else { 0.0 };
+                PaintVertex {
+                    clip_pos: [cx, cy],
+                    local_pos: [lx, ly],
+                    uv: [u, v],
+                    stroke_uv: [u, v],
+                    glyph_uv: [u, v],
+                }
+            }
+        }
+    };
+
+    let tl = make_vertex(-1.0, 1.0, false, false);
+    let bl = make_vertex(-1.0, -1.0, false, true);
+    let tr = make_vertex(1.0, 1.0, true, false);
+    let br = make_vertex(1.0, -1.0, true, true);
+    [tl, bl, tr, tr, bl, br]
 }
 
 fn build_paint_quad(
     ctx: &mut dyn ContextApi,
     logical_width: f32,
     logical_height: f32,
+    glyph_meta: Option<PaintGlyphMeta>,
 ) -> Result<CachedPaintQuad, String> {
-    // 2 triangles covering NDC [-1, 1] with top-left UV (0, 0) -> (1, 1) and
-    // local pixel coordinates (0, 0) -> (logical_width, logical_height).
-    // Each vertex: [clip_x, clip_y, local_x, local_y, u, v, stroke_u, stroke_v, glyph_u, glyph_v]
-    let corners = [
-        (-1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32), // top-left
-        (-1.0, -1.0, 0.0, logical_height, 0.0, 1.0),       // bottom-left
-        (1.0, 1.0, logical_width, 0.0, 1.0, 0.0),          // top-right
-        (1.0, 1.0, logical_width, 0.0, 1.0, 0.0),          // top-right
-        (-1.0, -1.0, 0.0, logical_height, 0.0, 1.0),       // bottom-left
-        (1.0, -1.0, logical_width, logical_height, 1.0, 1.0), // bottom-right
-    ];
-    let mut v_bytes = Vec::with_capacity(corners.len() * PAINT_VERTEX_STRIDE as usize);
-    for (cx, cy, lx, ly, u, v) in corners {
-        for f in [cx, cy, lx, ly, u, v, u, v, u, v] {
-            v_bytes.extend_from_slice(&f.to_le_bytes());
-        }
+    let verts = build_paint_quad_vertices(logical_width, logical_height, glyph_meta);
+    let mut v_bytes = Vec::with_capacity(verts.len() * PAINT_VERTEX_STRIDE as usize);
+    for vert in &verts {
+        vert.write_le_bytes(&mut v_bytes);
     }
     ctx.clearLastError();
     let vertex_buffer = ctx
@@ -1032,9 +1222,39 @@ fn build_paint_quad(
             label: Some("nux.paint.vb"),
         })
         .ok_or_else(|| format!("paint quad vertex buffer failed: {}", ctx.lastError()))?;
+    let resolved_box =
+        glyph_meta
+            .map(|m| m.glyph_box)
+            .unwrap_or([0.0, 0.0, logical_width, logical_height]);
     Ok(CachedPaintQuad {
         logical_width_bits: logical_width.to_bits(),
         logical_height_bits: logical_height.to_bits(),
+        has_glyph_meta: glyph_meta.is_some(),
+        glyph_box_bits: resolved_box.map(f32::to_bits),
+        vertex_buffer,
+    })
+}
+
+fn build_paint_mesh(
+    ctx: &mut dyn ContextApi,
+    verts: &[PaintVertex],
+) -> Result<CachedPaintMesh, String> {
+    let mut v_bytes = Vec::with_capacity(verts.len() * PAINT_VERTEX_STRIDE as usize);
+    for vert in verts {
+        vert.write_le_bytes(&mut v_bytes);
+    }
+    ctx.clearLastError();
+    let vertex_buffer = ctx
+        .makeBuffer(&BufferDesc {
+            usage: BufferUsage::vertex,
+            size: v_bytes.len() as u32,
+            data: Some(&v_bytes),
+            immutable: true,
+            label: Some("nux.paint.mesh.vb"),
+        })
+        .ok_or_else(|| format!("paint mesh vertex buffer failed: {}", ctx.lastError()))?;
+    Ok(CachedPaintMesh {
+        vertex_count: verts.len() as u32,
         vertex_buffer,
     })
 }
@@ -1178,5 +1398,97 @@ mod tests {
         assert!(err.contains("exceeds budget"), "got: {err}");
         let err2 = validate_custom_draw_budget(10_000, 1_000).unwrap_err();
         assert!(err2.contains("exceeds budget"), "got: {err2}");
+    }
+
+    #[test]
+    fn pack_paint_meta_ubo_matches_wgsl_std140_layout() {
+        let meta = PaintGlyphMeta {
+            glyph_box: [12.5, 24.25, 18.0, 26.5],
+            glyph_index: 7,
+            glyph_count: 19,
+            line_index: 2,
+            index_in_line: 3,
+            run_index: 1,
+        };
+        let bytes = pack_paint_meta_ubo(meta);
+        assert_eq!(bytes.len(), PAINT_META_BYTE_SIZE);
+
+        let read_f32 = |off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let read_u32 = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+
+        // NuxPaintMeta:
+        // 0..16: glyph_box: vec4<f32>
+        assert_eq!(read_f32(0), 12.5);
+        assert_eq!(read_f32(4), 24.25);
+        assert_eq!(read_f32(8), 18.0);
+        assert_eq!(read_f32(12), 26.5);
+        // 16..36: glyph_index, glyph_count, line_index, index_in_line, run_index
+        assert_eq!(read_u32(16), 7);
+        assert_eq!(read_u32(20), 19);
+        assert_eq!(read_u32(24), 2);
+        assert_eq!(read_u32(28), 3);
+        assert_eq!(read_u32(32), 1);
+        // 36..48: _pad0, _pad1, _pad2
+        assert_eq!(read_u32(36), 0);
+        assert_eq!(read_u32(40), 0);
+        assert_eq!(read_u32(44), 0);
+    }
+
+    #[test]
+    fn build_paint_quad_vertices_computes_element_uv_and_glyph_uv() {
+        // Text box 200x80, glyph at x=50..70 (w=20), y=20..60 (h=40).
+        let meta = PaintGlyphMeta {
+            glyph_box: [50.0, 20.0, 20.0, 40.0],
+            glyph_index: 3,
+            glyph_count: 10,
+            line_index: 1,
+            index_in_line: 0,
+            run_index: 1,
+        };
+        let verts = build_paint_quad_vertices(200.0, 80.0, Some(meta));
+        // TL (idx 0)
+        assert_eq!(verts[0].clip_pos, [-1.0, 1.0]);
+        assert_eq!(verts[0].local_pos, [50.0, 20.0]);
+        assert!((verts[0].uv[0] - 0.25).abs() < 1e-6);
+        assert!((verts[0].uv[1] - 0.25).abs() < 1e-6);
+        assert_eq!(verts[0].glyph_uv, [0.0, 0.0]);
+        // BL (idx 1)
+        assert_eq!(verts[1].clip_pos, [-1.0, -1.0]);
+        assert_eq!(verts[1].local_pos, [50.0, 60.0]);
+        assert!((verts[1].uv[0] - 0.25).abs() < 1e-6);
+        assert!((verts[1].uv[1] - 0.75).abs() < 1e-6);
+        assert_eq!(verts[1].glyph_uv, [0.0, 1.0]);
+        // TR (idx 2)
+        assert_eq!(verts[2].clip_pos, [1.0, 1.0]);
+        assert_eq!(verts[2].local_pos, [70.0, 20.0]);
+        assert!((verts[2].uv[0] - 0.35).abs() < 1e-6);
+        assert!((verts[2].uv[1] - 0.25).abs() < 1e-6);
+        assert_eq!(verts[2].glyph_uv, [1.0, 0.0]);
+        // BR (idx 5)
+        assert_eq!(verts[5].clip_pos, [1.0, -1.0]);
+        assert_eq!(verts[5].local_pos, [70.0, 60.0]);
+        assert!((verts[5].uv[0] - 0.35).abs() < 1e-6);
+        assert!((verts[5].uv[1] - 0.75).abs() < 1e-6);
+        assert_eq!(verts[5].glyph_uv, [1.0, 1.0]);
+
+        // Zero-width/zero-height glyph box never produces NaN/Inf.
+        let zero_meta = PaintGlyphMeta {
+            glyph_box: [10.0, 10.0, 0.0, 0.0],
+            glyph_index: 0,
+            glyph_count: 1,
+            line_index: 0,
+            index_in_line: 0,
+            run_index: 0,
+        };
+        let zero_verts = build_paint_quad_vertices(100.0, 50.0, Some(zero_meta));
+        for v in &zero_verts {
+            assert_eq!(v.glyph_uv, [0.0, 0.0]);
+            assert!(v.uv[0].is_finite() && v.uv[1].is_finite());
+        }
+        assert_eq!(compute_glyph_uv(60.0, 40.0, meta.glyph_box), [0.5, 0.5]);
+        assert_eq!(
+            compute_glyph_uv(10.0, 10.0, zero_meta.glyph_box),
+            [0.0, 0.0]
+        );
     }
 }

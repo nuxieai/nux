@@ -15,9 +15,10 @@ use nux_kernels::math::mat2d::Mat2D;
 use nuxie_render_api::shader_asset::{RSTB_MAGIC, RstbIndex};
 use nuxie_render_api::{
     BlendMode, ColorInt, Factory, GpuCanvasShaderProvenance, ImageSampler, Mat2D as RenderMat2D,
-    NuxFrameUniforms, RenderCanvasHandle, RenderImage, Renderer, ShaderGeometryKind,
-    ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookPassParams, ShaderHookSurfaceState,
-    ShaderHookTextureBinding, ShaderInterface, ShaderUniformValue, geometry_from_params,
+    NuxFrameUniforms, PaintGlyphMeta, PaintVertex, RenderCanvasHandle, RenderImage, Renderer,
+    ShaderGeometryKind, ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookKind,
+    ShaderHookPassParams, ShaderHookSurfaceState, ShaderHookTextureBinding, ShaderInterface,
+    ShaderUniformValue, geometry_from_params,
 };
 
 use crate::id::{FastMap, NodeIdx, ShaderId, VideoId};
@@ -202,6 +203,7 @@ pub struct ShaderEntry {
     pub last_error: Option<String>,
     pub(crate) surface_state: ShaderHookSurfaceState,
     pub(crate) pass_states: HashMap<u32, ShaderHookSurfaceState>,
+    pub(crate) glyph_states: Vec<ShaderHookSurfaceState>,
     pub(crate) effect_canvas: Option<RenderCanvasHandle>,
 }
 
@@ -401,6 +403,7 @@ impl ShaderTable {
             last_error: None,
             surface_state: ShaderHookSurfaceState::default(),
             pass_states: HashMap::new(),
+            glyph_states: Vec::new(),
             effect_canvas: None,
         };
         let id = if let Some(reused) = self.free_shaders.pop() {
@@ -447,6 +450,7 @@ impl ShaderTable {
         }
         entry.surface_state = ShaderHookSurfaceState::default();
         entry.pass_states.clear();
+        entry.glyph_states.clear();
         entry.effect_canvas = None;
         self.free_shaders.push(id);
     }
@@ -1438,6 +1442,113 @@ impl ShaderTable {
         Some(handle)
     }
 
+    /// Returns true if `id`'s resolved `NXIF` interface reads `NuxPaint.stroke_uv`.
+    pub fn paint_uses_stroke_uv(&self, id: ShaderId) -> bool {
+        self.shader(id)
+            .and_then(|e| e.asset_id)
+            .and_then(|aid| self.assets.get(&aid))
+            .is_some_and(|a| a.interface.reads.uses_stroke_uv)
+    }
+
+    /// Shrinks per-glyph retained GPU surface states on `id` to `glyph_count`
+    /// so text edits that reduce glyph count do not retain stale GPU targets.
+    pub fn trim_glyph_states(&mut self, id: ShaderId, glyph_count: usize) {
+        if let Some(entry) = self.shaders.get_mut(id.as_usize()).filter(|e| e.alive) {
+            entry.glyph_states.truncate(glyph_count);
+        }
+    }
+
+    /// Estimates the aggregate GPU render-target bytes across all laid-out glyphs
+    /// for a text `ShaderPaint` (including feedback ping-pong surfaces when
+    /// `has_feedback || reads.uses_prev`, and any active child `ShaderPass` targets).
+    ///
+    /// Returns `None` if `id` is not alive or exceeds `MAX_SHADER_PASSES`.
+    pub fn estimate_glyph_batch_target_bytes(
+        &self,
+        id: ShaderId,
+        glyph_boxes: &[[f32; 4]],
+    ) -> Option<u64> {
+        let entry = self.shader(id)?;
+        let dpi = entry.dpi.max(1.0);
+
+        let mut active_passes: Vec<(f32, bool)> = Vec::new();
+        for p in &self.passes {
+            if !p.alive || p.owner != id {
+                continue;
+            }
+            let Some(pass_aid) = p.asset_id else {
+                continue;
+            };
+            if active_passes.len() >= MAX_SHADER_PASSES {
+                return None;
+            }
+            let uses_prev = self
+                .assets
+                .get(&pass_aid)
+                .is_some_and(|a| a.interface.reads.uses_prev);
+            active_passes.push((p.resolution_scale, p.has_feedback || uses_prev));
+        }
+
+        let primary_uses_prev = entry.has_feedback
+            || entry
+                .asset_id
+                .and_then(|aid| self.assets.get(&aid))
+                .is_some_and(|a| a.interface.reads.uses_prev);
+        let primary_surfaces: u64 = if primary_uses_prev { 2 } else { 1 };
+
+        let mut total_bytes = 0u64;
+        for &[_, _, gw, gh] in glyph_boxes {
+            if !gw.is_finite() || !gh.is_finite() || gw <= 0.0 || gh <= 0.0 {
+                continue;
+            }
+            if active_passes.is_empty() {
+                let pw = ((gw * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
+                let ph = ((gh * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
+                total_bytes = total_bytes.saturating_add(
+                    u64::from(pw)
+                        .saturating_mul(u64::from(ph))
+                        .saturating_mul(4)
+                        .saturating_mul(primary_surfaces),
+                );
+            } else {
+                for &(pass_scale, pass_feedback) in &active_passes {
+                    let pw = ((gw * dpi * pass_scale).round() as u32).clamp(1, 4096);
+                    let ph = ((gh * dpi * pass_scale).round() as u32).clamp(1, 4096);
+                    let surfaces = if pass_feedback { 2u64 } else { 1u64 };
+                    total_bytes = total_bytes.saturating_add(
+                        u64::from(pw)
+                            .saturating_mul(u64::from(ph))
+                            .saturating_mul(4)
+                            .saturating_mul(surfaces),
+                    );
+                }
+            }
+        }
+        Some(total_bytes)
+    }
+
+    /// Preflights the aggregate GPU target memory budget across all glyphs of a
+    /// text `ShaderPaint`. When the total exceeds `MAX_SHADER_AGGREGATE_TARGET_BYTES`
+    /// (64 MiB), releases retained glyph targets, records `last_error`, and returns
+    /// `false` so the caller falls back cleanly to normal text drawing.
+    pub fn preflight_glyph_batch(&mut self, id: ShaderId, glyph_boxes: &[[f32; 4]]) -> bool {
+        let total_bytes = self
+            .estimate_glyph_batch_target_bytes(id, glyph_boxes)
+            .unwrap_or(u64::MAX);
+        if total_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
+            if let Some(entry) = self.shaders.get_mut(id.as_usize()).filter(|e| e.alive) {
+                entry.glyph_states.clear();
+                entry.dirty = false;
+                entry.draw_count = entry.draw_count.saturating_add(1);
+                entry.last_error = Some(format!(
+                    "glyph shader batch target allocation ({total_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
+                ));
+            }
+            return false;
+        }
+        true
+    }
+
     /// Draws a `ShaderDrawable` (or `ShaderEffect` pass with `layer_canvas`) into
     /// `renderer` at `world` covering `(width, height)` in logical CSS pixels.
     /// Returns true if a shader draw was recorded.
@@ -1450,6 +1561,247 @@ impl ShaderTable {
         world: Mat2D,
         opacity: f32,
         layer_canvas: Option<&RenderCanvasHandle>,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        self.draw_shader_inner(
+            id,
+            width,
+            height,
+            world,
+            opacity,
+            layer_canvas,
+            None,
+            media,
+            videos,
+            renderer,
+            factory,
+        )
+    }
+
+    /// Draws a `ShaderPaint` using a custom tessellated [`PaintVertex`] triangle
+    /// stream (e.g. a stroked shape ribbon with arc-length `stroke_uv`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shader_paint_vertices(
+        &mut self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        paint_vertices: &[PaintVertex],
+        world: Mat2D,
+        opacity: f32,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        self.draw_shader_inner(
+            id,
+            width,
+            height,
+            world,
+            opacity,
+            None,
+            Some(paint_vertices),
+            media,
+            videos,
+            renderer,
+            factory,
+        )
+    }
+
+    /// Draws one laid-out glyph of a `Text` node's `ShaderPaint` with its exact
+    /// [`PaintGlyphMeta`] (`glyph_box`, `glyph_index`, `glyph_count`, `line_index`,
+    /// `index_in_line`, `run_index`) and glyph-normalized `glyph_uv`.
+    ///
+    /// Uses a dedicated per-glyph retained [`ShaderHookSurfaceState`] (`glyph_slot`)
+    /// sized to the glyph's bounding box so multiple glyphs rendered in the same
+    /// deferred frame never alias or overwrite each other's render canvas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shader_paint_glyph(
+        &mut self,
+        id: ShaderId,
+        glyph_slot: usize,
+        text_width: f32,
+        text_height: f32,
+        glyph_meta: PaintGlyphMeta,
+        world: Mat2D,
+        opacity: f32,
+        count_draw: bool,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        let [gx, gy, gw, gh] = glyph_meta.glyph_box;
+        if text_width <= 0.0 || text_height <= 0.0 || gw <= 0.0 || gh <= 0.0 || opacity <= 0.0 {
+            return false;
+        }
+        let Some((frame, _)) = self.pack_frame_and_inputs(id, text_width, text_height) else {
+            return false;
+        };
+        let (asset_id, resolution_scale, has_feedback, dpi, paint_opacity) = {
+            let Some(entry) = self.shader(id) else {
+                return false;
+            };
+            let Some(aid) = entry.asset_id else {
+                return false;
+            };
+            (
+                aid,
+                entry.resolution_scale,
+                entry.has_feedback,
+                entry.dpi.max(1.0),
+                entry.opacity,
+            )
+        };
+        if paint_opacity <= 0.0 {
+            return false;
+        }
+        let Some(asset) = self.assets.get(&asset_id) else {
+            return false;
+        };
+
+        let overrides = self.collect_uniform_inputs(id);
+        let inputs_ubo = asset.interface.pack_inputs_ubo(&overrides);
+
+        let mut user_textures = Vec::new();
+        for tex_slot in &asset.interface.textures {
+            if tex_slot.group != 1 || !(1..=7).contains(&tex_slot.binding) {
+                continue;
+            }
+            for input in &self.inputs {
+                if !input.alive || input.owner != id || input.name != tex_slot.name {
+                    continue;
+                }
+                let found: Option<&dyn RenderImage> = match &input.value {
+                    ShaderInputSlotValue::ImageAsset(Some(ShaderAssetRef::Name(n))) => {
+                        media.render_image_by_name(n)
+                    }
+                    ShaderInputSlotValue::ImageAsset(Some(ShaderAssetRef::Id(aid))) => {
+                        media.render_image_by_asset_id(*aid)
+                    }
+                    ShaderInputSlotValue::VideoAsset(Some(ShaderAssetRef::Name(n))) => input
+                        .video_id
+                        .and_then(|vid| videos.render_image_for_video(vid))
+                        .or_else(|| videos.render_image_by_name(n)),
+                    ShaderInputSlotValue::VideoAsset(Some(ShaderAssetRef::Id(aid))) => input
+                        .video_id
+                        .and_then(|vid| videos.render_image_for_video(vid))
+                        .or_else(|| videos.render_image_by_asset_id(*aid)),
+                    _ => None,
+                };
+                if let Some(img) = found {
+                    user_textures.push(ShaderHookTextureBinding {
+                        binding: tex_slot.binding,
+                        image: img,
+                    });
+                }
+            }
+        }
+
+        let pixel_w = ((gw * dpi * resolution_scale).round() as u32).clamp(1, 4096);
+        let pixel_h = ((gh * dpi * resolution_scale).round() as u32).clamp(1, 4096);
+        let surfaces: u64 = if has_feedback || asset.interface.reads.uses_prev {
+            2
+        } else {
+            1
+        };
+        let target_bytes = u64::from(pixel_w)
+            .saturating_mul(u64::from(pixel_h))
+            .saturating_mul(4)
+            .saturating_mul(surfaces);
+
+        let mut final_canvas: Option<RenderCanvasHandle> = None;
+        let mut err: Option<String> = None;
+        if target_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
+            err = Some(format!(
+                "glyph shader target allocation ({target_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
+            ));
+        } else {
+            let params = ShaderHookPassParams {
+                asset_id,
+                artifact_bytes: &asset.artifact_bytes,
+                provenance: asset.provenance.clone(),
+                interface: &asset.interface,
+                frame,
+                inputs_ubo: &inputs_ubo,
+                geometry: ShaderHookDrawGeometry::Paint {
+                    logical_width: text_width,
+                    logical_height: text_height,
+                    glyph_meta: Some(glyph_meta),
+                },
+                paint_vertices: None,
+                width: pixel_w,
+                height: pixel_h,
+                has_feedback,
+                layer_canvas: None,
+                user_textures: &user_textures,
+            };
+            if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
+                if entry.glyph_states.len() <= glyph_slot {
+                    entry
+                        .glyph_states
+                        .resize_with(glyph_slot + 1, ShaderHookSurfaceState::default);
+                }
+                match self.gpu_cache.execute_pass(
+                    factory,
+                    &mut entry.glyph_states[glyph_slot],
+                    &params,
+                ) {
+                    Ok(canvas) => final_canvas = canvas,
+                    Err(e) => err = Some(e),
+                }
+            }
+        }
+
+        let succeeded = err.is_none() && final_canvas.is_some();
+        if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
+            entry.dirty = false;
+            if count_draw {
+                entry.draw_count = entry.draw_count.saturating_add(1);
+            }
+            if err.is_some() || count_draw {
+                entry.last_error = err;
+            }
+        }
+
+        if let Some(canvas) = final_canvas
+            && succeeded
+        {
+            let effective_opacity = (opacity * paint_opacity).clamp(0.0, 1.0);
+            let img = canvas.borrow().render_image();
+            let actual_w = img.width().max(1) as f32;
+            let actual_h = img.height().max(1) as f32;
+            let scale_x = gw / actual_w;
+            let scale_y = gh / actual_h;
+            let xform = world * Mat2D::from_translate(gx, gy) * Mat2D::from_scale(scale_x, scale_y);
+            renderer.save();
+            renderer.transform(RenderMat2D(*xform.values()));
+            renderer.draw_image(
+                Some(img.as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                effective_opacity,
+            );
+            renderer.restore();
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shader_inner(
+        &mut self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        world: Mat2D,
+        opacity: f32,
+        layer_canvas: Option<&RenderCanvasHandle>,
+        paint_vertices: Option<&[PaintVertex]>,
         media: &MediaTable,
         videos: &VideoTable,
         renderer: &mut dyn Renderer,
@@ -1537,6 +1889,7 @@ impl ShaderTable {
             ShaderHookDrawGeometry::Paint {
                 logical_width: width,
                 logical_height: height,
+                glyph_meta: None,
             }
         } else {
             geometry
@@ -1603,6 +1956,7 @@ impl ShaderTable {
                     frame,
                     inputs_ubo: &inputs_ubo,
                     geometry: effective_geometry,
+                    paint_vertices,
                     width: pixel_w,
                     height: pixel_h,
                     has_feedback,
@@ -1630,64 +1984,97 @@ impl ShaderTable {
                             e.instance_count,
                         )
                     });
-                for &(_, pass_id, pass_aid, pass_scale, pass_feedback) in &child_passes {
-                    let Some(pass_asset) = self.assets.get(&pass_aid) else {
-                        continue;
-                    };
-                    let pw = ((width * dpi * pass_scale).round() as u32).clamp(1, 4096);
-                    let ph = ((height * dpi * pass_scale).round() as u32).clamp(1, 4096);
-                    let pass_ubo = pass_asset.interface.pack_inputs_ubo(&overrides);
-                    let pass_textures = resolve_textures(&pass_asset.interface);
-                    let pass_layer = if pass_asset.interface.reads.uses_prev
-                        && !pass_asset.interface.reads.uses_layer
+                let last_resolved_idx = child_passes
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|&(_, &(_, _, pass_aid, _, _))| self.assets.contains_key(&pass_aid))
+                    .map(|(i, _)| i);
+                let ribbon_chain_unsupported = paint_vertices.is_some()
+                    && last_resolved_idx.is_some_and(|last_i| {
+                        let pass_aid = child_passes[last_i].2;
+                        self.assets
+                            .get(&pass_aid)
+                            .is_some_and(|a| a.interface.hook_kind != ShaderHookKind::Paint)
+                    });
+                if ribbon_chain_unsupported {
+                    err = Some(
+                        "chained non-paint ShaderPass is not supported on stroked ShaderPaint ribbon"
+                            .to_owned(),
+                    );
+                } else {
+                    for (pass_pos, &(_, pass_id, pass_aid, pass_scale, pass_feedback)) in
+                        child_passes.iter().enumerate()
                     {
-                        None
-                    } else {
-                        prev_pass_canvas.as_ref()
-                    };
-                    let params = ShaderHookPassParams {
-                        asset_id: pass_aid,
-                        artifact_bytes: &pass_asset.artifact_bytes,
-                        provenance: pass_asset.provenance.clone(),
-                        interface: &pass_asset.interface,
-                        frame,
-                        inputs_ubo: &pass_ubo,
-                        geometry: geometry_from_params(
-                            pass_asset.interface.geometry,
-                            grid_cols,
-                            grid_rows,
-                            vert_cnt,
-                            inst_cnt,
-                        ),
-                        width: pw,
-                        height: ph,
-                        has_feedback: pass_feedback,
-                        layer_canvas: pass_layer,
-                        user_textures: &pass_textures,
-                    };
-                    if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
-                        let pass_state = entry.pass_states.entry(pass_id).or_default();
-                        match self.gpu_cache.execute_pass(factory, pass_state, &params) {
-                            Ok(Some(canvas)) => {
-                                prev_pass_canvas = Some(canvas);
-                                produced_any = true;
-                            }
-                            Ok(None) => {
-                                prev_pass_canvas = None;
-                                produced_any = false;
-                                break;
-                            }
-                            Err(e) => {
-                                err = Some(e);
-                                prev_pass_canvas = None;
-                                produced_any = false;
-                                break;
+                        let Some(pass_asset) = self.assets.get(&pass_aid) else {
+                            continue;
+                        };
+                        let is_final_ribbon_pass =
+                            paint_vertices.is_some() && last_resolved_idx == Some(pass_pos);
+                        let pw = ((width * dpi * pass_scale).round() as u32).clamp(1, 4096);
+                        let ph = ((height * dpi * pass_scale).round() as u32).clamp(1, 4096);
+                        let pass_ubo = pass_asset.interface.pack_inputs_ubo(&overrides);
+                        let pass_textures = resolve_textures(&pass_asset.interface);
+                        let pass_layer = if pass_asset.interface.reads.uses_prev
+                            && !pass_asset.interface.reads.uses_layer
+                        {
+                            None
+                        } else {
+                            prev_pass_canvas.as_ref()
+                        };
+                        let params = ShaderHookPassParams {
+                            asset_id: pass_aid,
+                            artifact_bytes: &pass_asset.artifact_bytes,
+                            provenance: pass_asset.provenance.clone(),
+                            interface: &pass_asset.interface,
+                            frame,
+                            inputs_ubo: &pass_ubo,
+                            geometry: if is_final_ribbon_pass {
+                                effective_geometry
+                            } else {
+                                geometry_from_params(
+                                    pass_asset.interface.geometry,
+                                    grid_cols,
+                                    grid_rows,
+                                    vert_cnt,
+                                    inst_cnt,
+                                )
+                            },
+                            paint_vertices: if is_final_ribbon_pass {
+                                paint_vertices
+                            } else {
+                                None
+                            },
+                            width: pw,
+                            height: ph,
+                            has_feedback: pass_feedback,
+                            layer_canvas: pass_layer,
+                            user_textures: &pass_textures,
+                        };
+                        if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
+                            let pass_state = entry.pass_states.entry(pass_id).or_default();
+                            match self.gpu_cache.execute_pass(factory, pass_state, &params) {
+                                Ok(Some(canvas)) => {
+                                    prev_pass_canvas = Some(canvas);
+                                    produced_any = true;
+                                }
+                                Ok(None) => {
+                                    prev_pass_canvas = None;
+                                    produced_any = false;
+                                    break;
+                                }
+                                Err(e) => {
+                                    err = Some(e);
+                                    prev_pass_canvas = None;
+                                    produced_any = false;
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                if produced_any && err.is_none() {
-                    final_canvas = prev_pass_canvas;
+                    if produced_any && err.is_none() {
+                        final_canvas = prev_pass_canvas;
+                    }
                 }
             }
         }

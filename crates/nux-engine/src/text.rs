@@ -20,7 +20,7 @@ use nux_kernels::text::text_engine::{
     TextAlign, TextOrigin, TextOverflow, TextRun, TextSizing, TextWordBreak, TextWrap, Unichar,
     VerticalTextAlign,
 };
-use nuxie_render_api::{Factory, FillRule, RenderPath};
+use nuxie_render_api::{Factory, FillRule, PaintGlyphMeta, RenderPath};
 use taffy::prelude::{AvailableSpace, Size};
 
 use crate::id::{NodeIdx, PaintId, TextId, TextRunId, TextStyleId};
@@ -145,6 +145,26 @@ pub struct TextStylePath {
     pub has_glyphs: bool,
 }
 
+/// One laid-out outline glyph prepared for per-glyph `ShaderPaint` rendering.
+pub struct GlyphPaintItem {
+    /// Owning text style for per-glyph fallback painting if shader paint fails mid-batch.
+    pub style_id: TextStyleId,
+    /// Glyph outline path in text-local pixels.
+    pub raw_path: RawPath,
+    /// Per-glyph metadata uploaded to `NuxPaintMeta` (`glyph_box`, `glyph_index`,
+    /// `glyph_count`, `line_index`, `index_in_line`, `run_index`).
+    pub meta: PaintGlyphMeta,
+    /// Opacity multiplier from any active `TextModifierGroup` (`1.0` by default).
+    pub opacity_mod: f32,
+}
+
+/// Per-style underline / line-through decoration geometry in text-local pixels,
+/// preserved when `ShaderPaint` replaces glyph fills.
+pub struct TextDecorationPath {
+    pub style_id: TextStyleId,
+    pub raw_path: RawPath,
+}
+
 pub struct TextAxisEntry {
     pub alive: bool,
     pub owner_style: TextStyleId,
@@ -233,6 +253,13 @@ pub struct TextEntry {
     paths_dirty: bool,
     queued: bool,
     pub render_styles: Vec<TextStylePath>,
+    /// Codepoint ranges for authored runs `(start_cp, end_cp, run_index)`.
+    run_codepoint_ranges: Vec<(u32, u32, u32)>,
+    /// Lazily built per-glyph paint records (populated only for texts with `ShaderPaint`).
+    glyph_paint_items: Vec<GlyphPaintItem>,
+    /// Lazily built per-style decoration paths (underline/strikethrough) for `ShaderPaint` texts.
+    decoration_paths: Vec<TextDecorationPath>,
+    glyph_paint_items_dirty: bool,
     /// Codepoint ranges for pressable runs `(start_cp, end_cp, run_node)`.
     pressable_run_ranges: Vec<(u32, u32, NodeIdx)>,
     /// Local-space hit boxes for pressable `TextValueRun`s rebuilt during `rebuild_dirty`.
@@ -381,6 +408,10 @@ impl TextTable {
                 entry.paths_dirty = true;
                 entry.queued = false;
                 entry.render_styles.clear();
+                entry.run_codepoint_ranges.clear();
+                entry.glyph_paint_items.clear();
+                entry.decoration_paths.clear();
+                entry.glyph_paint_items_dirty = true;
                 entry.pressable_run_ranges.clear();
                 entry.pressable_run_bounds.clear();
             }
@@ -421,6 +452,10 @@ impl TextTable {
                 paths_dirty: true,
                 queued: false,
                 render_styles: Vec::new(),
+                run_codepoint_ranges: Vec::new(),
+                glyph_paint_items: Vec::new(),
+                decoration_paths: Vec::new(),
+                glyph_paint_items_dirty: true,
                 pressable_run_ranges: Vec::new(),
                 pressable_run_bounds: Vec::new(),
             });
@@ -610,6 +645,10 @@ impl TextTable {
             entry.paragraphs.clear();
             entry.lines.clear();
             entry.render_styles.clear();
+            entry.run_codepoint_ranges.clear();
+            entry.glyph_paint_items.clear();
+            entry.decoration_paths.clear();
+            entry.glyph_paint_items_dirty = true;
             entry.queued = false;
             self.free_texts.push(id);
         }
@@ -712,6 +751,7 @@ impl TextTable {
             entry.shape_dirty = true;
             entry.last_wrap_width = f32::NAN;
             entry.paths_dirty = true;
+            entry.glyph_paint_items_dirty = true;
             if !entry.queued {
                 entry.queued = true;
                 self.dirty_texts.push(id);
@@ -726,6 +766,7 @@ impl TextTable {
         {
             entry.last_wrap_width = f32::NAN;
             entry.paths_dirty = true;
+            entry.glyph_paint_items_dirty = true;
             if !entry.queued {
                 entry.queued = true;
                 self.dirty_texts.push(id);
@@ -746,6 +787,7 @@ impl TextTable {
             entry.layout_width = width;
             entry.layout_height = height;
             entry.paths_dirty = true;
+            entry.glyph_paint_items_dirty = true;
             if !entry.queued {
                 entry.queued = true;
                 self.dirty_texts.push(id);
@@ -1162,6 +1204,7 @@ impl TextTable {
         let mut codepoints: Vec<Unichar> = Vec::new();
         let mut text_runs: Vec<TextRun> = Vec::new();
         let mut style_order: Vec<TextStyleId> = Vec::new();
+        let mut run_codepoint_ranges: Vec<(u32, u32, u32)> = Vec::new();
         let mut pressable_ranges: Vec<(u32, u32, NodeIdx)> = Vec::new();
         let mut first_font: Option<FontRef> = None;
         let mut css_strut: Option<TextRun> = None;
@@ -1228,6 +1271,7 @@ impl TextTable {
             if count == 0 {
                 continue;
             }
+            run_codepoint_ranges.push((before as u32, codepoints.len() as u32, run_idx as u32));
             if is_pressable {
                 pressable_ranges.push((before as u32, codepoints.len() as u32, run_node));
             }
@@ -1275,10 +1319,12 @@ impl TextTable {
             entry.css_nowrap = css_nowrap;
             entry.paragraphs = paragraphs;
             entry.css_strut = css_strut;
+            entry.run_codepoint_ranges = run_codepoint_ranges;
             entry.pressable_run_ranges = pressable_ranges;
             entry.shape_dirty = false;
             entry.last_wrap_width = f32::NAN;
             entry.paths_dirty = true;
+            entry.glyph_paint_items_dirty = true;
             // Sync `render_styles` slots to `style_order` while reusing existing GPU `RenderPath`s.
             let mut old = std::mem::take(&mut entry.render_styles);
             for sid in style_order {
@@ -1695,10 +1741,389 @@ impl TextTable {
                 }
             }
             entry.paths_dirty = false;
+            entry.glyph_paint_items_dirty = true;
             stats.texts_rebuilt = stats.texts_rebuilt.saturating_add(1);
         }
         self.dirty_texts.clear();
         stats
+    }
+
+    /// Logical paint box `(width, height)` in text-local pixels used to normalize
+    /// `NuxPaint.uv` and `NuxFrame.size` when drawing a `ShaderPaint` on `id`.
+    pub fn paint_box_size(&self, id: TextId) -> (f32, f32) {
+        let Some(entry) = self.text(id) else {
+            return (0.0, 0.0);
+        };
+        let w = if entry.layout_width.is_finite() && entry.layout_width > 0.0 {
+            entry.layout_width.max(entry.bounds.width())
+        } else if entry.sizing != TextSizing::AutoWidth && entry.width > 0.0 {
+            entry.width.max(entry.bounds.width())
+        } else {
+            entry.bounds.width()
+        };
+        let h = if entry.layout_height.is_finite() && entry.layout_height > 0.0 {
+            entry.layout_height.max(entry.bounds.height())
+        } else if entry.sizing == TextSizing::Fixed && entry.height > 0.0 {
+            entry.height.max(entry.bounds.height())
+        } else {
+            entry.bounds.height()
+        };
+        (w.max(0.0), h.max(0.0))
+    }
+
+    /// Collects laid-out per-glyph outline paths and [`PaintGlyphMeta`] records
+    /// (`glyph_box`, `glyph_index`, `glyph_count`, `line_index`, `index_in_line`,
+    /// `run_index`) for `id` in visual line order.
+    pub fn collect_glyph_paint_items(&self, id: TextId) -> Vec<GlyphPaintItem> {
+        let Some(entry) = self.text(id) else {
+            return Vec::new();
+        };
+        if entry.paragraphs.is_empty() || entry.lines.is_empty() {
+            return Vec::new();
+        }
+        let wrap_width = if entry.layout_width.is_finite() {
+            entry.layout_width.max(0.0)
+        } else if entry.sizing != TextSizing::AutoWidth && entry.width > 0.0 {
+            entry.width
+        } else {
+            -1.0
+        };
+        let align_width = if wrap_width >= 0.0 {
+            wrap_width
+        } else {
+            entry.bounds.width()
+        };
+        let box_height = if entry.layout_height.is_finite() && entry.layout_height > 0.0 {
+            entry.layout_height
+        } else if entry.sizing == TextSizing::Fixed && entry.height > 0.0 {
+            entry.height
+        } else {
+            0.0
+        };
+        let y_offset = if box_height > entry.bounds.height() {
+            match entry.vertical_align {
+                VerticalTextAlign::Middle => (box_height - entry.bounds.height()) * 0.5,
+                VerticalTextAlign::Bottom => box_height - entry.bounds.height(),
+                VerticalTextAlign::Top | VerticalTextAlign::Unknown(_) => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let clip_height = matches!(
+            entry.overflow,
+            TextOverflow::Hidden | TextOverflow::Clipped | TextOverflow::Ellipsis
+        ) && box_height > 0.0;
+        let glyph_mods: Option<Vec<GlyphModifierSample>> =
+            (!entry.modifier_groups.is_empty() && !entry.codepoints.is_empty()).then(|| {
+                compute_glyph_modifiers(
+                    &entry.codepoints,
+                    &entry.modifier_groups,
+                    &self.modifier_groups,
+                    &self.modifier_ranges,
+                )
+            });
+
+        let mut items: Vec<GlyphPaintItem> = Vec::new();
+        let mut y = y_offset;
+        let mut ellipsis_run = GlyphRun::new(0);
+        let want_ellipsis = entry.overflow == TextOverflow::Ellipsis && wrap_width >= 0.0;
+        let mut line_index: u32 = 0;
+
+        'para_loop: for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
+            let Some(para_lines) = entry.lines.get(pidx) else {
+                continue;
+            };
+            for (lidx, line) in para_lines.iter().enumerate() {
+                if clip_height && lidx > 0 && y + line.bottom > box_height + 0.5 {
+                    break 'para_loop;
+                }
+                let next_clips = clip_height
+                    && para_lines
+                        .get(lidx + 1)
+                        .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
+                let is_last = next_clips
+                    || (pidx + 1 == entry.paragraphs.len() && lidx + 1 == para_lines.len());
+                let ordered = OrderedLine::new(
+                    paragraph,
+                    line,
+                    align_width,
+                    entry.align,
+                    want_ellipsis,
+                    is_last,
+                    &mut ellipsis_run,
+                    y + line.baseline,
+                );
+                let mut x = ordered.start_x();
+                let baseline_y = ordered.y();
+                let mut index_in_line: u32 = 0;
+                let mut itr = ordered.begin();
+                let end = ordered.end();
+                while itr != end {
+                    let run = itr.run();
+                    let gi = itr.glyph_index() as usize;
+                    if let Some(font) = run.font.as_ref()
+                        && gi < run.glyphs.len()
+                    {
+                        let adv = run.advances.get(gi).copied().unwrap_or(0.0);
+                        if run.glyph_render_kind(gi) == GlyphRenderKind::Outline {
+                            let glyph_id = run.glyphs[gi];
+                            let offset = run.offsets.get(gi).copied().unwrap_or_default();
+                            let glyph_path = font.glyph_path(glyph_id);
+                            if !glyph_path.empty() {
+                                let cp_opt = run.text_indices.get(gi).copied();
+                                let cp = cp_opt.unwrap_or(0) as usize;
+                                let gm = glyph_mods
+                                    .as_ref()
+                                    .and_then(|v| v.get(cp))
+                                    .copied()
+                                    .unwrap_or_default();
+                                let sx = run.size * gm.scale_x;
+                                let sy = run.size * gm.scale_y;
+                                let mat = Mat2D::new(
+                                    sx,
+                                    0.0,
+                                    0.0,
+                                    sy,
+                                    x + offset.x + gm.dx,
+                                    baseline_y + offset.y + gm.dy,
+                                );
+                                let mut raw_path = RawPath::default();
+                                raw_path.add_path(&glyph_path, Some(&mat));
+                                let b = raw_path.bounds();
+                                let gw = (b.max_x - b.min_x).max(0.0);
+                                let gh = (b.max_y - b.min_y).max(0.0);
+                                let run_index = cp_opt
+                                    .and_then(|cp_u32| {
+                                        entry
+                                            .run_codepoint_ranges
+                                            .iter()
+                                            .find(|&&(start_cp, end_cp, _)| {
+                                                cp_u32 >= start_cp && cp_u32 < end_cp
+                                            })
+                                            .map(|&(_, _, ridx)| ridx)
+                                    })
+                                    .unwrap_or(u32::from(run.style_id));
+                                let style_id = entry
+                                    .render_styles
+                                    .get(run.style_id as usize)
+                                    .map_or(TextStyleId::NONE, |rs| rs.style_id);
+                                let glyph_index = items.len() as u32;
+                                items.push(GlyphPaintItem {
+                                    style_id,
+                                    raw_path,
+                                    meta: PaintGlyphMeta {
+                                        glyph_box: [b.min_x, b.min_y, gw, gh],
+                                        glyph_index,
+                                        glyph_count: 0,
+                                        line_index,
+                                        index_in_line,
+                                        run_index,
+                                    },
+                                    opacity_mod: gm.opacity.clamp(0.0, 1.0),
+                                });
+                                index_in_line = index_in_line.saturating_add(1);
+                            }
+                        }
+                        x += adv;
+                    }
+                    itr.advance();
+                }
+                line_index = line_index.saturating_add(1);
+                if next_clips {
+                    break 'para_loop;
+                }
+            }
+            if let Some(last) = para_lines.last() {
+                y += last.bottom;
+            }
+            if pidx + 1 < entry.paragraphs.len() {
+                y += entry.paragraph_spacing;
+            }
+        }
+
+        let total = items.len() as u32;
+        for item in &mut items {
+            item.meta.glyph_count = total;
+        }
+        items
+    }
+
+    /// Collects authored underline / line-through decoration geometry grouped by
+    /// `TextStyleId` so decorations stay visible when `ShaderPaint` replaces glyph fills.
+    pub fn collect_decoration_paths(&self, id: TextId) -> Vec<TextDecorationPath> {
+        let Some(entry) = self.text(id) else {
+            return Vec::new();
+        };
+        if entry.paragraphs.is_empty() || entry.lines.is_empty() {
+            return Vec::new();
+        }
+        let style_decorations: Vec<(TextStyleId, u32)> = entry
+            .render_styles
+            .iter()
+            .map(|rs| {
+                let deco = self
+                    .styles
+                    .get(rs.style_id.as_usize())
+                    .filter(|s| s.alive)
+                    .map_or(0, |s| s.decoration_line);
+                (rs.style_id, deco)
+            })
+            .collect();
+        if !style_decorations.iter().any(|&(_, d)| d != 0) {
+            return Vec::new();
+        }
+
+        let wrap_width = if entry.layout_width.is_finite() {
+            entry.layout_width.max(0.0)
+        } else if entry.sizing != TextSizing::AutoWidth && entry.width > 0.0 {
+            entry.width
+        } else {
+            -1.0
+        };
+        let align_width = if wrap_width >= 0.0 {
+            wrap_width
+        } else {
+            entry.bounds.width()
+        };
+        let box_height = if entry.layout_height.is_finite() && entry.layout_height > 0.0 {
+            entry.layout_height
+        } else if entry.sizing == TextSizing::Fixed && entry.height > 0.0 {
+            entry.height
+        } else {
+            0.0
+        };
+        let y_offset = if box_height > entry.bounds.height() {
+            match entry.vertical_align {
+                VerticalTextAlign::Middle => (box_height - entry.bounds.height()) * 0.5,
+                VerticalTextAlign::Bottom => box_height - entry.bounds.height(),
+                VerticalTextAlign::Top | VerticalTextAlign::Unknown(_) => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let clip_height = matches!(
+            entry.overflow,
+            TextOverflow::Hidden | TextOverflow::Clipped | TextOverflow::Ellipsis
+        ) && box_height > 0.0;
+
+        let mut out: Vec<TextDecorationPath> = Vec::new();
+        let mut y = y_offset;
+        let mut ellipsis_run = GlyphRun::new(0);
+        let want_ellipsis = entry.overflow == TextOverflow::Ellipsis && wrap_width >= 0.0;
+
+        'para_loop: for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
+            let Some(para_lines) = entry.lines.get(pidx) else {
+                continue;
+            };
+            for (lidx, line) in para_lines.iter().enumerate() {
+                if clip_height && lidx > 0 && y + line.bottom > box_height + 0.5 {
+                    break 'para_loop;
+                }
+                let next_clips = clip_height
+                    && para_lines
+                        .get(lidx + 1)
+                        .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
+                let is_last = next_clips
+                    || (pidx + 1 == entry.paragraphs.len() && lidx + 1 == para_lines.len());
+                let ordered = OrderedLine::new(
+                    paragraph,
+                    line,
+                    align_width,
+                    entry.align,
+                    want_ellipsis,
+                    is_last,
+                    &mut ellipsis_run,
+                    y + line.baseline,
+                );
+                let mut x = ordered.start_x();
+                let baseline_y = ordered.y();
+                let mut itr = ordered.begin();
+                let end = ordered.end();
+                while itr != end {
+                    let run = itr.run();
+                    let gi = itr.glyph_index() as usize;
+                    if run.font.is_some() && gi < run.glyphs.len() {
+                        let adv = run.advances.get(gi).copied().unwrap_or(0.0);
+                        if adv > 0.0
+                            && let Some(&(style_id, deco)) =
+                                style_decorations.get(run.style_id as usize)
+                            && deco != 0
+                        {
+                            let slot = if let Some(pos) =
+                                out.iter().position(|d| d.style_id == style_id)
+                            {
+                                pos
+                            } else {
+                                out.push(TextDecorationPath {
+                                    style_id,
+                                    raw_path: RawPath::default(),
+                                });
+                                out.len() - 1
+                            };
+                            let raw = &mut out[slot].raw_path;
+                            let thickness = (run.size * 0.07).max(1.0);
+                            if (deco & 1) != 0 {
+                                let uy = baseline_y + thickness * 1.5;
+                                add_rect_quad(raw, x, uy, adv, thickness);
+                            }
+                            if (deco & 2) != 0 {
+                                let sy = baseline_y - run.size * 0.32;
+                                add_rect_quad(raw, x, sy, adv, thickness);
+                            }
+                        }
+                        x += adv;
+                    }
+                    itr.advance();
+                }
+                if next_clips {
+                    break 'para_loop;
+                }
+            }
+            if let Some(last) = para_lines.last() {
+                y += last.bottom;
+            }
+            if pidx + 1 < entry.paragraphs.len() {
+                y += entry.paragraph_spacing;
+            }
+        }
+        out
+    }
+
+    /// Lazily builds and caches per-glyph [`GlyphPaintItem`]s and decoration paths
+    /// for `id` so animated `ShaderPaint` text frames reuse them without re-walking
+    /// `OrderedLine`s on every frame.
+    pub fn prepare_glyph_paint_data(&mut self, id: TextId) {
+        let needs_build = self
+            .texts
+            .get(id.as_usize())
+            .is_some_and(|t| t.alive && t.glyph_paint_items_dirty);
+        if needs_build {
+            let built_glyphs = self.collect_glyph_paint_items(id);
+            let built_decos = self.collect_decoration_paths(id);
+            if let Some(entry) = self.texts.get_mut(id.as_usize())
+                && entry.alive
+            {
+                entry.glyph_paint_items = built_glyphs;
+                entry.decoration_paths = built_decos;
+                entry.glyph_paint_items_dirty = false;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn glyph_paint_items(&self, id: TextId) -> &[GlyphPaintItem] {
+        self.text(id).map_or(&[], |t| &t.glyph_paint_items)
+    }
+
+    #[inline]
+    pub fn decoration_paths(&self, id: TextId) -> &[TextDecorationPath] {
+        self.text(id).map_or(&[], |t| &t.decoration_paths)
+    }
+
+    /// Lazily builds and returns cached per-glyph [`GlyphPaintItem`]s for `id`.
+    pub fn ensure_glyph_paint_items(&mut self, id: TextId) -> &[GlyphPaintItem] {
+        self.prepare_glyph_paint_data(id);
+        self.glyph_paint_items(id)
     }
 
     /// Set `TextStyleDecoration::line` on a `TextStyle`.

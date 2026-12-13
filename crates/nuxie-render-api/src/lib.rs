@@ -61,8 +61,9 @@ pub use routing::{
 pub use serializing::{SerializingFactory, SerializingRenderer};
 pub use shader_asset::ShaderAssetError;
 pub use shader_hook_runner::{
-    ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookPassParams, ShaderHookSurfaceState,
-    ShaderHookTextureBinding, geometry_from_params,
+    PAINT_META_BYTE_SIZE, PAINT_VERTEX_STRIDE, PaintGlyphMeta, PaintVertex, ShaderHookDrawGeometry,
+    ShaderHookGpuCache, ShaderHookPassParams, ShaderHookSurfaceState, ShaderHookTextureBinding,
+    build_paint_quad_vertices, compute_glyph_uv, geometry_from_params, pack_paint_meta_ubo,
 };
 
 // C++ owns this counter on Artboard, but its SerializingFactory also advances
