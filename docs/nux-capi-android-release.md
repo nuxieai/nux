@@ -1,5 +1,7 @@
 # Nuxie Android runtime distribution
 
+The 1.3.0 release moves shipping playback onto the flat `nux-engine` runtime (retiring `mechanical_port`), adds declarative shader effects and multi-pass `@pass` DAG rendering with `ShaderDrawable` depth buffers, per-glyph and stroked-shape `ShaderPaint` metadata, `MotionTable` tracks, PBR `Model3d` playback and `Model3dAsset` C-API support, and expanded host driver, keyed list, video, and nested artboard controls. It preserves ABI v4 and existing scene handles.
+
 The 1.2.0 release plays Magic Move in place: a Screen change flies matched elements, texts, images, videos and component placements inside the live scene, read from the in-place file format the Nuxie compiler writes. Scripting runs on the new memory-safe Luau VM. It preserves ABI v4 and existing scene handles.
 
 The 1.1.0 release adds the reference-counted shared command-queue executor for native SDK operations. It preserves ABI v4 and existing scene handles. Hosts can submit owned callbacks, close admission while draining accepted work, observe termination, and wait safely from other threads. See [the executor contract](nux-capi-executor.md).
