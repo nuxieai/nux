@@ -541,14 +541,18 @@ struct Verdict {
 }
 
 /// Pid, parent pid and resident KiB of every process, from `ps`.
-fn process_table() -> Vec<(u32, u32, u64)> {
-    let Ok(output) = Command::new("ps")
+fn process_table() -> Result<Vec<(u32, u32, u64)>, String> {
+    let output = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid=,rss="])
         .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
+        .map_err(|error| format!("failed to spawn `ps`: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`ps -A -o pid=,ppid=,rss=` exited with {}",
+            output.status
+        ));
+    }
+    let rows: Vec<(u32, u32, u64)> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace().map(str::parse::<u64>);
@@ -559,12 +563,16 @@ fn process_table() -> Vec<(u32, u32, u64)> {
                 _ => None,
             }
         })
-        .collect()
+        .collect();
+    if rows.is_empty() {
+        return Err("`ps -A -o pid=,ppid=,rss=` produced no parseable rows".into());
+    }
+    Ok(rows)
 }
 
 /// The pids of `root` and all its descendants, and their summed RSS.
-fn tree(root: u32) -> (Vec<u32>, u64) {
-    let table = process_table();
+fn tree(root: u32) -> Result<(Vec<u32>, u64), String> {
+    let table = process_table()?;
     let mut pids = vec![root];
     let mut index = 0;
     while let Some(&parent) = pids.get(index) {
@@ -576,11 +584,13 @@ fn tree(root: u32) -> (Vec<u32>, u64) {
         .filter(|row| pids.contains(&row.0))
         .map(|row| row.2)
         .sum();
-    (pids, rss)
+    Ok((pids, rss))
 }
 
 fn kill_tree(root: u32) {
-    let (pids, _) = tree(root);
+    let pids = tree(root)
+        .map(|(pids, _)| pids)
+        .unwrap_or_else(|_| vec![root]);
     let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
     let _ = Command::new("kill").arg("-9").args(&pids).status();
 }
@@ -674,7 +684,26 @@ fn judge(case: &str, header: &Header) -> Verdict {
         if let Some(status) = child.try_wait().expect("wait for the case") {
             break Some(status);
         }
-        let (_, rss) = tree(pid);
+        let (_, rss) = match tree(pid) {
+            Ok(sample) => sample,
+            Err(error) => {
+                let _ = child.kill();
+                let reap_deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < reap_deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                return Verdict {
+                    case: case.to_owned(),
+                    failure: Some((Kind::Harness, format!("RSS sampler failed: {error}"))),
+                    outcome: String::new(),
+                    elapsed: started.elapsed(),
+                    peak_kib,
+                };
+            }
+        };
         peak_kib = peak_kib.max(rss);
         if rss > MEMORY_CEILING_KIB {
             killed = Some(Kind::Memory);
@@ -886,6 +915,14 @@ fn hostile_corpus() {
         "{FILTER_ENV}={} selects none of the {} cases",
         filter.as_deref().unwrap_or(""),
         all.len()
+    );
+    let self_pid = std::process::id();
+    let probe = process_table().unwrap_or_else(|error| {
+        panic!("hostile_corpus RSS sampler unavailable: {error}");
+    });
+    assert!(
+        probe.iter().any(|row| row.0 == self_pid),
+        "hostile_corpus RSS sampler unavailable: `ps` output did not include current pid {self_pid}"
     );
     println!(
         "hostile corpus: {} of {} cases, panic={}, {} at a time",
