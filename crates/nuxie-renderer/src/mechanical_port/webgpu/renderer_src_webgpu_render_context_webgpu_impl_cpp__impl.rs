@@ -1263,6 +1263,7 @@ pub(crate) fn newContext(
         m_nullTexture: std::mem::ManuallyDrop::new(WagyuTexture::default()),
         m_nullTextureView: std::mem::ManuallyDrop::new(TextureView::default()),
         m_nullStorageBuffer: std::mem::ManuallyDrop::new(Buffer::default()),
+        m_nullImageBindGroups: std::mem::ManuallyDrop::new(std::cell::RefCell::new(Vec::new())),
     };
 
     let mut limits = WGPULimits::default();
@@ -4042,28 +4043,77 @@ unsafe fn executeDrawList(
         if boundImageTextureView.Get() != imageTextureView.Get()
             || boundImageSampler != Some(batch.imageSampler)
         {
-            let mut textureEntry = WGPUBindGroupEntry::default();
-            textureEntry.binding = IMAGE_TEXTURE_IDX;
-            textureEntry.textureView = imageTextureView.Get();
-            let mut samplerEntry = WGPUBindGroupEntry::default();
-            samplerEntry.binding = WEBGPU_IMAGE_SAMPLER_IDX;
-            samplerEntry.sampler =
-                context.m_imageSamplers[batch.imageSampler.asKey() as usize].Get();
-            let entries = [textureEntry, samplerEntry];
+            let samplerKey = batch.imageSampler.asKey();
             let layout = unsafe { &*layoutPointer }.m_bindGroupLayouts[PER_DRAW_BINDINGS_SET].Get();
-            let mut descriptor = WGPUBindGroupDescriptor::default();
-            descriptor.layout = layout;
-            descriptor.entryCount = entries.len();
-            descriptor.entries = entries.as_ptr();
-            let bindings = unsafe { context.m_device.CreateBindGroup(&descriptor) };
-            unsafe {
-                drawEncoder.SetBindGroup(
-                    PER_DRAW_BINDINGS_SET as u32,
-                    bindings.Get(),
-                    0,
-                    std::ptr::null(),
-                )
+            let layoutKey = layout as usize;
+            let makeBindGroup = || {
+                let mut textureEntry = WGPUBindGroupEntry::default();
+                textureEntry.binding = IMAGE_TEXTURE_IDX;
+                textureEntry.textureView = imageTextureView.Get();
+                let mut samplerEntry = WGPUBindGroupEntry::default();
+                samplerEntry.binding = WEBGPU_IMAGE_SAMPLER_IDX;
+                samplerEntry.sampler = context.m_imageSamplers[samplerKey as usize].Get();
+                let entries = [textureEntry, samplerEntry];
+                let mut descriptor = WGPUBindGroupDescriptor::default();
+                descriptor.layout = layout;
+                descriptor.entryCount = entries.len();
+                descriptor.entries = entries.as_ptr();
+                unsafe { context.m_device.CreateBindGroup(&descriptor) }
             };
+            if let Some(texture) = batch.imageTexture {
+                let textureImpl = unsafe { &*texture.as_ptr().cast::<TextureWebGPUImpl>() };
+                let mut cached = textureImpl.m_cachedBindGroups.borrow_mut();
+                let rawGroup = if let Some((_, _, existing)) = cached
+                    .iter()
+                    .find(|(l, s, _)| *l == layoutKey && *s == samplerKey)
+                {
+                    existing.Get()
+                } else {
+                    let group = makeBindGroup();
+                    let raw = group.Get();
+                    cached.push((layoutKey, samplerKey, group));
+                    raw
+                };
+                unsafe {
+                    drawEncoder.SetBindGroup(
+                        PER_DRAW_BINDINGS_SET as u32,
+                        rawGroup,
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+            } else if imageTextureView.Get() == context.m_nullTextureView.Get() {
+                let mut cached = context.m_nullImageBindGroups.borrow_mut();
+                let rawGroup = if let Some((_, _, existing)) = cached
+                    .iter()
+                    .find(|(l, s, _)| *l == layoutKey && *s == samplerKey)
+                {
+                    existing.Get()
+                } else {
+                    let group = makeBindGroup();
+                    let raw = group.Get();
+                    cached.push((layoutKey, samplerKey, group));
+                    raw
+                };
+                unsafe {
+                    drawEncoder.SetBindGroup(
+                        PER_DRAW_BINDINGS_SET as u32,
+                        rawGroup,
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+            } else {
+                let bindings = makeBindGroup();
+                unsafe {
+                    drawEncoder.SetBindGroup(
+                        PER_DRAW_BINDINGS_SET as u32,
+                        bindings.Get(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+            }
             boundImageTextureView = imageTextureView;
             boundImageSampler = Some(batch.imageSampler);
         }

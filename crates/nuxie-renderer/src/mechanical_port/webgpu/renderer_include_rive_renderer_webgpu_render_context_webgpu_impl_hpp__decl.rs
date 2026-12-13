@@ -208,6 +208,10 @@ pub(crate) struct RenderContextWebGPUImpl {
     pub(crate) m_nullTexture: ManuallyDrop<WagyuTexture>,
     pub(crate) m_nullTextureView: ManuallyDrop<TextureView>,
     pub(crate) m_nullStorageBuffer: ManuallyDrop<Buffer>,
+    /// Persistent per-draw bind groups for `m_nullTextureView`, keyed by
+    /// `(layout_ptr, sampler_key)` so vector batches do not recreate and drop a
+    /// `WGPUBindGroup` on every switch back from an image batch.
+    pub(crate) m_nullImageBindGroups: ManuallyDrop<std::cell::RefCell<Vec<(usize, u8, BindGroup)>>>,
 }
 
 impl RenderContextWebGPUImpl {
@@ -339,6 +343,7 @@ pub(crate) fn MakeContext(
 impl Drop for RenderContextWebGPUImpl {
     fn drop(&mut self) {
         unsafe {
+            ManuallyDrop::drop(&mut self.m_nullImageBindGroups);
             ManuallyDrop::drop(&mut self.m_nullStorageBuffer);
             ManuallyDrop::drop(&mut self.m_nullTextureView);
             ManuallyDrop::drop(&mut self.m_nullTexture);
@@ -467,6 +472,9 @@ pub(crate) struct TextureWebGPUImpl {
     pub(crate) base: ManuallyDrop<Texture>,
     pub(crate) m_texture: ManuallyDrop<WagyuTexture>,
     pub(crate) m_textureView: ManuallyDrop<TextureView>,
+    /// Persistent per-draw bind groups keyed by `(layout_ptr, sampler_key)`,
+    /// automatically released when this texture drops.
+    pub(crate) m_cachedBindGroups: ManuallyDrop<std::cell::RefCell<Vec<(usize, u8, BindGroup)>>>,
 }
 
 unsafe fn textureWebGPUNativeHandle(base: *const Texture) -> *mut c_void {
@@ -485,6 +493,7 @@ impl TextureWebGPUImpl {
             base: ManuallyDrop::new(base),
             m_texture: ManuallyDrop::new(texture),
             m_textureView: ManuallyDrop::new(view),
+            m_cachedBindGroups: ManuallyDrop::new(std::cell::RefCell::new(Vec::new())),
         })
     }
     pub(crate) fn texture(&self) -> WagyuTexture {
@@ -510,6 +519,7 @@ unsafe impl RefCntTarget for TextureWebGPUImpl {
 impl Drop for TextureWebGPUImpl {
     fn drop(&mut self) {
         unsafe {
+            ManuallyDrop::drop(&mut self.m_cachedBindGroups);
             ManuallyDrop::drop(&mut self.m_textureView);
             ManuallyDrop::drop(&mut self.m_texture);
             ManuallyDrop::drop(&mut self.base);

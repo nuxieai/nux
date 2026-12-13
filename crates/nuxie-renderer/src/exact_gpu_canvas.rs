@@ -44,6 +44,26 @@ const MAX_BINDING_INDEX: u32 = 7;
 const MAX_UNIFORM_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_VERTEX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RETAINED_TEXTURES: usize = 16;
+const MAX_CACHED_PIPELINES: usize = 64;
+
+#[derive(Clone, PartialEq)]
+struct PipelineCacheKey {
+    vertex_ptr: usize,
+    fragment_ptr: Option<usize>,
+    vertex_entry: Option<GpuCanvasShaderEntrySelection>,
+    fragment_entry: Option<GpuCanvasShaderEntrySelection>,
+    vertex_layouts: Vec<nuxie_render_api::GpuCanvasVertexLayout>,
+    pipeline_state: nuxie_render_api::GpuCanvasPipelineState,
+    index_format: Option<String>,
+}
+
+struct CachedPipelineEntry {
+    key: PipelineCacheKey,
+    _vertex_shader: Arc<dyn RenderGpuCanvasShader>,
+    _fragment_shader: Option<Arc<dyn RenderGpuCanvasShader>>,
+    pipeline: AnyResourceHandle,
+    layouts: Vec<Option<AnyResourceHandle>>,
+}
 
 fn rejected(message: impl Into<String>) -> GpuCanvasError {
     GpuCanvasError::new(format!("exact GPU-canvas: {}", message.into()))
@@ -66,6 +86,7 @@ pub(crate) struct ExactGpuCanvas<C: ContextApi> {
     context: ExactGpuCanvasContext<C>,
     profile: GpuCanvasShaderProfile,
     retained_textures: Vec<RetainedTexture>,
+    cached_pipelines: Vec<CachedPipelineEntry>,
     frame_number: u64,
 }
 
@@ -107,6 +128,7 @@ impl<C: ContextApi + 'static> ExactGpuCanvas<C> {
             context,
             profile,
             retained_textures: Vec::new(),
+            cached_pipelines: Vec::new(),
             frame_number: 0,
         })
     }
@@ -235,6 +257,7 @@ impl<C: ContextApi + 'static> ExactGpuCanvas<C> {
                 shaders,
                 pipeline_plan,
                 &retained_textures,
+                &mut self.cached_pipelines,
                 execution_anchor,
             )?);
         }
@@ -541,19 +564,59 @@ fn build_pipeline(
     shaders: &GpuCanvasPipelineShaders,
     plan: &GpuCanvasPipelinePlan,
     retained_textures: &BTreeMap<u64, RetainedTextureResource>,
+    cached_pipelines: &mut Vec<CachedPipelineEntry>,
     execution_anchor: &Rc<dyn Any>,
 ) -> Result<BuiltPipeline, GpuCanvasError> {
     let vertex = shader_occurrence(&shaders.vertex, profile, execution_anchor, "vertex")?;
-    let (vertex_module, vertex_entry) =
-        vertex.module_for(GpuCanvasShaderStage::Vertex, plan.vertex_entry.as_ref())?;
-    // Upstream resolves an explicit fragment before parsing color targets.
-    // The combined-file fallback remains deferred until the parsed target
-    // count is known.
     let explicit_fragment = shaders
         .fragment
         .as_ref()
         .map(|fragment| shader_occurrence(fragment, profile, execution_anchor, "fragment"))
         .transpose()?;
+
+    let cache_key = PipelineCacheKey {
+        vertex_ptr: Arc::as_ptr(&shaders.vertex) as *const () as usize,
+        fragment_ptr: shaders
+            .fragment
+            .as_ref()
+            .map(|f| Arc::as_ptr(f) as *const () as usize),
+        vertex_entry: plan.vertex_entry.clone(),
+        fragment_entry: plan.fragment_entry.clone(),
+        vertex_layouts: plan.vertex_layouts.clone(),
+        pipeline_state: plan.pipeline_state.clone(),
+        index_format: plan.index_buffer.as_ref().map(|b| b.format.clone()),
+    };
+
+    if let Some(pos) = cached_pipelines
+        .iter()
+        .position(|entry| entry.key == cache_key)
+    {
+        let entry = if pos + 1 == cached_pipelines.len() {
+            cached_pipelines.last().expect("checked")
+        } else {
+            let moved = cached_pipelines.remove(pos);
+            cached_pipelines.push(moved);
+            cached_pipelines.last().expect("pushed")
+        };
+        let resources = make_pipeline_resources(context, plan, &entry.layouts, retained_textures)?;
+        return Ok(BuiltPipeline {
+            pipeline: entry.pipeline.clone(),
+            groups: resources.groups,
+            vertex_buffers: resources.vertex_buffers,
+            index_buffer: resources.index_buffer,
+            _layouts: entry.layouts.clone(),
+            _buffers: resources.buffers,
+            _textures: resources.textures,
+            _views: resources.views,
+            _samplers: resources.samplers,
+        });
+    }
+
+    let (vertex_module, vertex_entry) =
+        vertex.module_for(GpuCanvasShaderStage::Vertex, plan.vertex_entry.as_ref())?;
+    // Upstream resolves an explicit fragment before parsing color targets.
+    // The combined-file fallback remains deferred until the parsed target
+    // count is known.
     let explicit_fragment_module_and_entry = explicit_fragment
         .map(|fragment| {
             fragment.module_for(GpuCanvasShaderStage::Fragment, plan.fragment_entry.as_ref())
@@ -662,6 +725,17 @@ fn build_pipeline(
                 pipeline_error
             })
         })?;
+
+    if cached_pipelines.len() >= MAX_CACHED_PIPELINES {
+        cached_pipelines.remove(0);
+    }
+    cached_pipelines.push(CachedPipelineEntry {
+        key: cache_key,
+        _vertex_shader: Arc::clone(&shaders.vertex),
+        _fragment_shader: shaders.fragment.as_ref().map(Arc::clone),
+        pipeline: pipeline.clone(),
+        layouts: layouts.clone(),
+    });
 
     let resources = make_pipeline_resources(context, plan, &layouts, retained_textures)?;
     Ok(BuiltPipeline {

@@ -425,6 +425,7 @@ pub struct ShapeTable {
     free_vertices: Vec<VertexId>,
     free_paints: Vec<PaintId>,
     temp_path: RawPath,
+    skinned_dirty_scratch: Vec<ShapeId>,
 }
 
 impl ShapeTable {
@@ -441,6 +442,7 @@ impl ShapeTable {
             free_vertices: Vec::new(),
             free_paints: Vec::new(),
             temp_path: RawPath::default(),
+            skinned_dirty_scratch: Vec::new(),
         }
     }
 
@@ -704,15 +706,17 @@ impl ShapeTable {
         if rigs.is_empty() {
             return;
         }
-        let mut to_mark = Vec::new();
+        let mut to_mark = std::mem::take(&mut self.skinned_dirty_scratch);
+        to_mark.clear();
         for p in &self.paths {
             if p.alive && rigs.skin_for_path(p.node).is_some() {
                 to_mark.push(p.owner_shape);
             }
         }
-        for shape_id in to_mark {
+        for &shape_id in &to_mark {
             self.mark_shape_dirty(shape_id);
         }
+        self.skinned_dirty_scratch = to_mark;
     }
 
     pub fn alloc_paint(

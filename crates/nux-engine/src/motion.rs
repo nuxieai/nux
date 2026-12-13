@@ -818,6 +818,9 @@ pub struct MotionTable {
     layer_writes: Vec<PropertyWrite>,
     /// Reusable scratch buffer for blend-state child evaluation.
     eval_scratch: Vec<PropertyWrite>,
+    /// Reusable scratch buffers for cross-fading outgoing and incoming pose states.
+    blend_from_scratch: Vec<PropertyWrite>,
+    blend_to_scratch: Vec<PropertyWrite>,
     /// State transitions observed since the last `drain_state_changes()` call.
     state_changes: Vec<StateChangeReport>,
     /// Motion events (`Event` / `animationcue` / `animationend` / state `entered`) reported since last drain.
@@ -859,6 +862,8 @@ impl MotionTable {
             layer_accum: Vec::new(),
             layer_writes: Vec::new(),
             eval_scratch: Vec::new(),
+            blend_from_scratch: Vec::new(),
+            blend_to_scratch: Vec::new(),
             state_changes: Vec::new(),
             reported_events: Vec::new(),
             last_animation: None,
@@ -3766,8 +3771,8 @@ impl MotionTable {
                 && cur_st.kind.is_pose_state()
             {
                 self.blend_scratch.clear();
-                let mut tmp_from = Vec::new();
-                let mut tmp_to = Vec::new();
+                self.blend_from_scratch.clear();
+                self.blend_to_scratch.clear();
                 eval_sm_state(
                     from_st,
                     from_time,
@@ -3777,7 +3782,7 @@ impl MotionTable {
                     &self.interpolators,
                     targets,
                     &mut self.eval_scratch,
-                    &mut tmp_from,
+                    &mut self.blend_from_scratch,
                 );
                 eval_sm_state(
                     cur_st,
@@ -3788,12 +3793,12 @@ impl MotionTable {
                     &self.interpolators,
                     targets,
                     &mut self.eval_scratch,
-                    &mut tmp_to,
+                    &mut self.blend_to_scratch,
                 );
-                for w in &tmp_from {
+                for w in &self.blend_from_scratch {
                     self.blend_scratch.push((w.target, w.property, w.value));
                 }
-                for w in &tmp_to {
+                for w in &self.blend_to_scratch {
                     if let Some((_, _, existing)) = self
                         .blend_scratch
                         .iter_mut()
