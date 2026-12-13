@@ -52,6 +52,12 @@ ANDROID_API_LEVEL = 23
 ANDROID_LOAD_ALIGNMENT = 0x4000
 ROOT_PACKAGE = "nux-capi"
 FEATURES = ["android-authored-wgsl", "android-vulkan", "scripting"]
+ROOT_RESOLVED_FEATURES = [
+    "android-authored-wgsl",
+    "android-vulkan",
+    "scripting",
+    "scripting-luau",
+]
 EMBEDDED_FEATURES = "android-vulkan,android-authored-wgsl,scripting"
 TARGETS = ["aarch64-linux-android", "x86_64-linux-android"]
 ABIS = ["arm64-v8a", "x86_64"]
@@ -465,7 +471,7 @@ def validate_build_inputs(document: object, encoded: bytes | None = None) -> dic
             roots.append(item)
     if identities != sorted(set(identities)):
         raise ContractError("build-input packages are not unique and sorted")
-    if len(roots) != 1 or roots[0]["targets"] != {target: FEATURES for target in TARGETS}:
+    if len(roots) != 1 or roots[0]["targets"] != {target: ROOT_RESOLVED_FEATURES for target in TARGETS}:
         raise ContractError("build-input package closure has the wrong shipping root or features")
 
     tools = value["tools"]

@@ -25,6 +25,7 @@ from tools.android_runtime_contract import DISTRIBUTION_INPUTS
 from tools.android_runtime_contract import EXPECTED_FILES
 from tools.android_runtime_contract import FEATURES
 from tools.android_runtime_contract import RELEASE_TAG
+from tools.android_runtime_contract import ROOT_RESOLVED_FEATURES
 from tools.android_runtime_contract import RUST_TOOLCHAIN
 from tools.android_runtime_contract import TARGETS
 from tools.android_runtime_contract import TOOL_ROLES
@@ -88,7 +89,7 @@ def valid_inputs() -> dict[str, object]:
             "name": "nux-capi", "version": "0.9.0", "source": None,
             "checksum": None, "lockEntryHash": None, "resolvedSourceHash": None,
             "manifestPath": "crates/nux-capi/Cargo.toml",
-            "targets": {target: FEATURES for target in TARGETS},
+            "targets": {target: ROOT_RESOLVED_FEATURES for target in TARGETS},
         }],
         "rootPackage": "nux-capi",
         "runtimeVersion": "0.9.0",
