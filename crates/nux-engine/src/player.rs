@@ -1466,7 +1466,7 @@ impl EnginePlayer {
                 driver_wrote = true;
                 // Settle driver writes within the same frame with dt = 0.0.
                 let settle = self.scene.step(0.0);
-                owes_time |= settle.owes_time;
+                owes_time = settle.owes_time;
                 total_advance.transforms_updated = total_advance
                     .transforms_updated
                     .saturating_add(settle.advance.transforms_updated);
@@ -1478,7 +1478,7 @@ impl EnginePlayer {
                     .motion
                     .writes_emitted
                     .saturating_add(settle.advance.motion.writes_emitted);
-                total_advance.owes_time |= settle.advance.owes_time;
+                total_advance.owes_time = settle.advance.owes_time;
                 any_focus_changed |= settle.focus_changed;
 
                 round_events.clear();
@@ -2692,5 +2692,175 @@ mod tests {
         // Next idle step has driver_wrote == false.
         let idle = player.step(&EngineStepInput::default()).expect("idle");
         assert!(!idle.driver_wrote);
+    }
+
+    #[test]
+    fn driver_fire_sleep_settle_and_end_clears_owes_time() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_ANIM_STATE_ANIMATION_ID,
+            PROP_CONDITION_INPUT_ID, PROP_EVENT_NAME, PROP_FIRE_EVENT_ID, PROP_FIRE_EVENT_OCCURS,
+            PROP_TRANSITION_STATE_TO_ID, TYPE_ANIMATION_STATE, TYPE_ENTRY_STATE, TYPE_EVENT,
+            TYPE_LINEAR_ANIMATION, TYPE_STATE_MACHINE, TYPE_STATE_MACHINE_FIRE_EVENT,
+            TYPE_STATE_MACHINE_LAYER, TYPE_STATE_MACHINE_TRIGGER, TYPE_STATE_TRANSITION,
+            TYPE_TRANSITION_TRIGGER_CONDITION,
+        };
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+        use crate::tree::NodeFlags;
+
+        #[derive(Clone, Copy)]
+        enum Action {
+            None,
+            Fire,
+            Sleep,
+            End,
+        }
+
+        struct ScriptedDriver {
+            action: Rc<Cell<Action>>,
+        }
+        impl EngineDriver for ScriptedDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index > 0 {
+                    return Ok(());
+                }
+                match self.action.replace(Action::None) {
+                    Action::None => {}
+                    Action::Fire => {
+                        let mut b = NxcbBuilder::new();
+                        b.fire_trigger(100, 20);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Action::Sleep => {
+                        let mut b = NxcbBuilder::new();
+                        b.sleep(true, &[ObjectRef::Id(1)]);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Action::End => {
+                        let mut b = NxcbBuilder::new();
+                        b.end_motion(100);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut player = EngineFile::new_empty(200.0, 200.0)
+            .expect("empty")
+            .instantiate(0)
+            .expect("instantiate");
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(5, TYPE_EVENT, None, None)
+            .set_text(ObjectRef::Id(5), PROP_EVENT_NAME, "#m 100 active")
+            // Looping 1s animation (keeps owes_time == true while running)
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 1)
+            // State machine: Entry -> Idle --(trigger 20)--> Active (looping anim + fires event 5)
+            .create(15, TYPE_STATE_MACHINE, None, None)
+            .create(
+                20,
+                TYPE_STATE_MACHINE_TRIGGER,
+                Some(ObjectRef::Id(15)),
+                None,
+            )
+            .create(21, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(15)), None)
+            .create(22, TYPE_ENTRY_STATE, Some(ObjectRef::Id(21)), None)
+            .create(23, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(21)), None)
+            .create(24, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(21)), None)
+            .set_id(
+                ObjectRef::Id(24),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(10),
+            )
+            .create(
+                25,
+                TYPE_STATE_MACHINE_FIRE_EVENT,
+                Some(ObjectRef::Id(24)),
+                None,
+            )
+            .set_id(ObjectRef::Id(25), PROP_FIRE_EVENT_ID, ObjectRef::Id(5))
+            .set_unsigned(ObjectRef::Id(25), PROP_FIRE_EVENT_OCCURS, 0)
+            .create(26, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(22)), None)
+            .set_id(
+                ObjectRef::Id(26),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(23),
+            )
+            .create(27, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(23)), None)
+            .set_id(
+                ObjectRef::Id(27),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(24),
+            )
+            .create(
+                28,
+                TYPE_TRANSITION_TRIGGER_CONDITION,
+                Some(ObjectRef::Id(27)),
+                None,
+            )
+            .set_id(
+                ObjectRef::Id(28),
+                PROP_CONDITION_INPUT_ID,
+                ObjectRef::Id(20),
+            )
+            .play(100, ObjectRef::Id(15), &[]);
+        player.apply_command_buffer(&b.finish()).expect("apply");
+
+        let action = Rc::new(Cell::new(Action::None));
+        player.set_driver(Some(Box::new(ScriptedDriver {
+            action: Rc::clone(&action),
+        })));
+
+        // Prime into Idle (no active timed motion yet -> owes_time == false).
+        let prime = player.step(&EngineStepInput::default()).expect("prime");
+        assert!(!prime.owes_time);
+
+        // 1. Fire-only batch must mark driver_wrote, run settle, transition to Active, and report event.
+        action.set(Action::Fire);
+        let fired = player.step(&EngineStepInput::default()).expect("fire");
+        assert!(fired.driver_wrote, "Fire-only batch must set driver_wrote");
+        assert!(
+            fired.rounds_run >= 2,
+            "Fire-only batch must trigger settle round"
+        );
+        assert_eq!(fired.reported_events, vec!["#m 100 active".to_string()]);
+        assert!(fired.owes_time, "looping animation in Active must owe time");
+
+        // 2. Sleep-only batch must mark driver_wrote and sleep node 1 in the settle step.
+        action.set(Action::Sleep);
+        let slept = player.step(&EngineStepInput::default()).expect("sleep");
+        assert!(slept.driver_wrote, "Sleep-only batch must set driver_wrote");
+        let n1 = player.scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        assert!(player.scene.tree.flags(n1).contains(NodeFlags::ASLEEP));
+
+        // 3. Ending the last active motion in driver round 0 must clear owes_time from settle.
+        action.set(Action::End);
+        let ended = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..EngineStepInput::default()
+            })
+            .expect("end");
+        assert!(ended.driver_wrote, "End batch must set driver_wrote");
+        assert!(
+            !ended.owes_time && !ended.advance.owes_time,
+            "ending the last active motion in a driver round must clear owes_time"
+        );
     }
 }

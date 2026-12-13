@@ -5940,6 +5940,7 @@ impl Scene {
                         && self.motions.is_definition_id(cid)
                     {
                         self.motions.set_part_property(cid, property, value);
+                        receipt.written = receipt.written.saturating_add(1);
                         continue;
                     }
                     let Some(idx) = self.resolve_ref(object) else {
@@ -6083,6 +6084,7 @@ impl Scene {
                 CommandRecord::BindSource { motion, source } => {
                     let src_idx = source.and_then(|s| self.resolve_ref(s));
                     self.motions.bind_source(motion, src_idx);
+                    receipt.written = receipt.written.saturating_add(1);
                 }
                 CommandRecord::End { motion } => {
                     if self.motions.end_motion(motion) {
@@ -6096,6 +6098,7 @@ impl Scene {
                 } => {
                     if let Some(idx) = self.resolve_ref(object) {
                         self.motions.bind_slot(motion, slot, idx);
+                        receipt.written = receipt.written.saturating_add(1);
                     }
                 }
                 CommandRecord::Input {
@@ -6104,15 +6107,18 @@ impl Scene {
                     value,
                 } => {
                     self.motions.set_input(motion, input, value);
+                    receipt.written = receipt.written.saturating_add(1);
                 }
                 CommandRecord::Fire { motion, input } => {
                     self.motions.fire_trigger(motion, input);
+                    receipt.written = receipt.written.saturating_add(1);
                 }
                 CommandRecord::Sleep { asleep, ids } => {
                     for target in ids.iter() {
                         if let ObjectRef::Id(cid) = target
                             && self.motions.set_motion_sleep(cid, asleep)
                         {
+                            receipt.written = receipt.written.saturating_add(1);
                             continue;
                         }
                         if let Some(idx) = self.resolve_ref(target) {
@@ -6124,6 +6130,7 @@ impl Scene {
                                 self.layout
                                     .mark_children_dirty(BoxId(self.tree.payload(parent)));
                             }
+                            receipt.written = receipt.written.saturating_add(1);
                         }
                     }
                 }
@@ -6156,6 +6163,7 @@ impl Scene {
                         &self.transforms,
                     );
                     self.draw_order.mark_all_dirty();
+                    receipt.written = receipt.written.saturating_add(1);
                 }
                 CommandRecord::EndFlights => {
                     self.flights
@@ -6165,6 +6173,7 @@ impl Scene {
                         NodeIdx::ROOT,
                         DirtyBits(DirtyBits::WORLD_TRANSFORM.0 | DirtyBits::OPACITY.0),
                     );
+                    receipt.written = receipt.written.saturating_add(1);
                 }
             }
         }
