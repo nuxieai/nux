@@ -330,31 +330,31 @@ class DistributionToolTests(unittest.TestCase):
         mebibyte = 1024 * 1024
         expected = {
             "full-apple": {
-                "compressedBytes": 75 * mebibyte,
-                "expandedBytes": 230 * mebibyte,
+                "compressedBytes": 28 * mebibyte,
+                "expandedBytes": 72 * mebibyte,
                 "representativeLinkedBytes": {
-                    "c-macos-arm64": 29 * mebibyte,
-                    "swift-macos-arm64": 29 * mebibyte,
+                    "c-macos-arm64": 10 * mebibyte,
+                    "swift-macos-arm64": 10 * mebibyte,
                 },
                 "sliceBytes": {
-                    "aarch64-apple-darwin": 46 * mebibyte,
-                    "aarch64-apple-ios": 47 * mebibyte,
-                    "aarch64-apple-ios-sim": 47 * mebibyte,
-                    "x86_64-apple-darwin": 47 * mebibyte,
-                    "x86_64-apple-ios": 46 * mebibyte + 128 * 1024,
+                    "aarch64-apple-darwin": 13 * mebibyte,
+                    "aarch64-apple-ios": 14 * mebibyte,
+                    "aarch64-apple-ios-sim": 14 * mebibyte,
+                    "x86_64-apple-darwin": 15 * mebibyte,
+                    "x86_64-apple-ios": 15 * mebibyte,
                 },
             },
             "ios-only": {
-                "compressedBytes": 45 * mebibyte,
-                "expandedBytes": 141 * mebibyte,
+                "compressedBytes": 17 * mebibyte,
+                "expandedBytes": 45 * mebibyte,
                 "representativeLinkedBytes": {
-                    "c-ios-arm64": 29 * mebibyte,
-                    "swift-ios-arm64": 29 * mebibyte,
+                    "c-ios-arm64": 11 * mebibyte,
+                    "swift-ios-arm64": 11 * mebibyte,
                 },
                 "sliceBytes": {
-                    "aarch64-apple-ios": 47 * mebibyte,
-                    "aarch64-apple-ios-sim": 47 * mebibyte,
-                    "x86_64-apple-ios": 46 * mebibyte + 128 * 1024,
+                    "aarch64-apple-ios": 14 * mebibyte,
+                    "aarch64-apple-ios-sim": 14 * mebibyte,
+                    "x86_64-apple-ios": 15 * mebibyte,
                 },
             },
         }

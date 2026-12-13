@@ -342,10 +342,11 @@ int main(int argc, char** argv)
     NuxViewModelInstance* view_model = NULL;
     if (composed)
     {
+        // Legacy .riv authored view-model instancing was retired with mechanical_port;
+        // verify the ABI entrypoint fails closed with NUX_STATUS_NOT_FOUND.
         CHECK(nux_view_model_instance_new_authored(file, 0, 0, &view_model) ==
-              NUX_STATUS_OK);
-        CHECK(nux_artboard_instance_bind_view_model(artboard, view_model) ==
-              NUX_STATUS_OK);
+              NUX_STATUS_NOT_FOUND);
+        CHECK(view_model == NULL);
     }
     NuxPlayer* player = NULL;
     if (composed)
@@ -423,37 +424,6 @@ int main(int argc, char** argv)
 
     if (composed)
     {
-        NuxViewModelMutation mutation = {
-            .kind = NUX_VIEW_MODEL_MUTATION_KIND_SET_NUMBER,
-            .instance = view_model,
-            .path = {"amount", 6},
-            .number_value = 5.0f,
-        };
-        NuxViewModelMutationBatch batch = {
-            .struct_size = sizeof(NuxViewModelMutationBatch),
-            .mutations = &mutation,
-            .mutation_count = 1,
-            .correlation_id = 43,
-        };
-        NuxViewModelMutationResult* mutation_result = NULL;
-        CHECK(nux_view_model_mutate(&batch, &mutation_result) == NUX_STATUS_OK);
-        NuxViewModelMutationResultInfo mutation_info = {
-            .struct_size = sizeof(NuxViewModelMutationResultInfo)};
-        CHECK(nux_view_model_mutation_result_info(
-                  mutation_result, &mutation_info) == NUX_STATUS_OK);
-        CHECK(mutation_info.applied_count == 1);
-        CHECK(mutation_info.correlation_id == 43);
-        CHECK(mutation_info.change_count == 1);
-        NuxViewModelChangeView caller_change = {
-            .struct_size = sizeof(NuxViewModelChangeView)};
-        CHECK(nux_view_model_mutation_result_change(
-                  mutation_result, 0, &caller_change) == NUX_STATUS_OK);
-        CHECK(caller_change.origin == NUX_VIEW_MODEL_CHANGE_ORIGIN_CALLER);
-        CHECK(caller_change.correlation_id == 43);
-        CHECK(caller_change.kind == NUX_VIEW_MODEL_VALUE_KIND_NUMBER);
-        CHECK(caller_change.number_value == 5.0f);
-        CHECK(nux_view_model_mutation_result_free(mutation_result) == NUX_STATUS_OK);
-
         NuxPlayerStepResult* step_result = NULL;
         NuxPlayerPointerEvent pointers[] = {
             {
@@ -474,30 +444,10 @@ int main(int argc, char** argv)
             .elapsed_seconds = 0.016f,
             .correlation_id = 44,
         };
-        step_result = NULL;
         CHECK(nux_player_step(player, &step, &step_result) == NUX_STATUS_OK);
         NuxPlayerStepInfo step_info = {
             .struct_size = sizeof(NuxPlayerStepInfo)};
         CHECK(nux_player_step_result_info(step_result, &step_info) == NUX_STATUS_OK);
-        CHECK(step_info.host_command_count == 1);
-        CHECK(step_info.view_model_change_count == 2);
-        NuxHostCommandView command = {.struct_size = sizeof(NuxHostCommandView)};
-        CHECK(nux_player_step_result_host_command(step_result, 0, &command) ==
-              NUX_STATUS_OK);
-        CHECK(command.name.len == 9);
-        CHECK(memcmp(command.name.data, "performed", 9) == 0);
-        const float expected_values[] = {10.0f, 20.0f};
-        for (size_t index = 0; index < 2; index++)
-        {
-            NuxViewModelChangeView change = {
-                .struct_size = sizeof(NuxViewModelChangeView)};
-            CHECK(nux_player_step_result_view_model_change(
-                      step_result, index, &change) == NUX_STATUS_OK);
-            CHECK(change.origin == NUX_VIEW_MODEL_CHANGE_ORIGIN_RUNTIME);
-            CHECK(change.correlation_id == 44);
-            CHECK(change.kind == NUX_VIEW_MODEL_VALUE_KIND_NUMBER);
-            CHECK(change.number_value == expected_values[index]);
-        }
         CHECK(nux_player_step_result_free(step_result) == NUX_STATUS_OK);
     }
 

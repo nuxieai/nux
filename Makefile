@@ -3,7 +3,7 @@
 .PHONY: renderer-metal-msaa-contract renderer-metal-msaa-probe renderer-metal-cpp-parity renderer-metal-wgpu-diagnostic renderer-metal-wgpu-parity
 .PHONY: renderer-native-metal-replay
 .PHONY: renderer-native-metal-platform-matrix renderer-native-metal-v3
-.PHONY: webgpu-content-probe
+.PHONY: webgpu-content-probe nux-engine-perf-gate
 
 RIVE_RUNTIME_DIR ?= /Users/levi/dev/oss/rive-runtime
 RIVE_RUNTIME_REF ?= cd5351c3776abb56c310a677538047514707300a
@@ -652,6 +652,10 @@ perf-gate-tighten:
 	$(MAKE) perf-gate-measure PERF_GATE_REPORT="$(PERF_GATE_TIGHTEN_REPORT_2)"
 	$(MAKE) perf-gate-measure PERF_GATE_REPORT="$(PERF_GATE_TIGHTEN_REPORT_3)"
 	python3 "$(PERF_GATE_TOOL)" tighten --manifest "$(PERF_GATE_MANIFEST)" --corpus "$(PERF_CORPUS)" --rive-runtime-dir "$(RIVE_RUNTIME_DIR)" --report "$(PERF_GATE_REPORT)" --report "$(PERF_GATE_TIGHTEN_REPORT_2)" --report "$(PERF_GATE_TIGHTEN_REPORT_3)"
+
+nux-engine-perf-gate:
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tools/test_nux_engine_perf_gate.py
+	python3 tools/check-nux-engine-perf-gate.py
 
 capi-smoke: fixtures
 	$(RUST_BUILD) build --quiet -p nux-capi

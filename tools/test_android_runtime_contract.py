@@ -959,7 +959,44 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
                 self._write_homelab_receipt(repo, run_id, report_path.read_bytes(), embed_as_symlink=True)
                 with self.assertRaisesRegex(ContractError, "ordinary regular file"):
                     validate_cross_host_report(report_path, repo_root=repo)
+
+                # 4. Authenticated Beam receipts (beam-result.json) pass with provider=="beam" and non-empty vmId,
+                # and reject missing vmId, wrong provider, or simultaneous modal+beam receipts.
+                self._write_homelab_receipt(repo, run_id, report_path.read_bytes())
+                beam_receipt_path = repo / ".nuxie/homelab" / run_id / "beam-result.json"
+                tarball_sha = sha256_bytes(tarball_path.read_bytes())
+                beam_receipt = {
+                    "runId": run_id,
+                    "exitCode": 0,
+                    "provider": "beam",
+                    "vmId": "vm-test-1234",
+                    "resultSha256": tarball_sha,
+                }
+                beam_receipt_path.write_text(json.dumps(beam_receipt), encoding="utf-8")
+                with self.assertRaisesRegex(ContractError, "both modal-result\\.json and beam-result\\.json"):
+                    validate_cross_host_report(report_path, repo_root=repo)
+
+                receipt_path.unlink()
+                validated_beam = validate_cross_host_report(report_path, repo_root=repo)
+                self.assertEqual(validated_beam["runId"], run_id)
+
+                beam_receipt_path.write_text(
+                    json.dumps({**beam_receipt, "vmId": "   "}), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(ContractError, "missing non-empty vmId"):
+                    validate_cross_host_report(report_path, repo_root=repo)
+
+                beam_receipt_path.write_text(
+                    json.dumps({**beam_receipt, "provider": "other"}), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(ContractError, "provider 'beam'"):
+                    validate_cross_host_report(report_path, repo_root=repo)
+
+                beam_receipt_path.unlink()
             finally:
+                beam_receipt_path = repo / ".nuxie/homelab" / run_id / "beam-result.json"
+                if beam_receipt_path.exists() or beam_receipt_path.is_symlink():
+                    beam_receipt_path.unlink()
                 receipt_path.write_bytes(original_receipt)
                 tarball_path.write_bytes(original_tarball)
 
