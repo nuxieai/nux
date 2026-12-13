@@ -166,10 +166,25 @@ fn mat2d_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     Ok(1)
 }
 
+fn check_f64_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f64, HostError> {
+    if n > ctx.top() {
+        return Err(ctx.type_error(n, "number"));
+    }
+    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
+    match val {
+        vm::Value::Number(v) => Ok(v),
+        vm::Value::Integer(v) => Ok(v as f64),
+        vm::Value::String(_) => ctx
+            .coerce_number(&val)?
+            .ok_or_else(|| ctx.type_error(n, "number")),
+        _ => Err(ctx.type_error(n, "number")),
+    }
+}
+
 fn mat2d_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_mat2d(ctx, 1)?;
     let key = ctx.value(2)?;
-    let value = ctx.check_number(3)? as f32;
+    let value = check_f64_arg(ctx, 3)? as f32;
     let Some(index) = field_index_value(ctx, &key) else {
         return Err(HostError::new("invalid index for Mat2D"));
     };
@@ -245,12 +260,12 @@ fn mat2d_identity(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
 }
 
 fn mat2d_values(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let xx = ctx.check_number(1)? as f32;
-    let xy = ctx.check_number(2)? as f32;
-    let yx = ctx.check_number(3)? as f32;
-    let yy = ctx.check_number(4)? as f32;
-    let tx = ctx.check_number(5)? as f32;
-    let ty = ctx.check_number(6)? as f32;
+    let xx = check_f64_arg(ctx, 1)? as f32;
+    let xy = check_f64_arg(ctx, 2)? as f32;
+    let yx = check_f64_arg(ctx, 3)? as f32;
+    let yy = check_f64_arg(ctx, 4)? as f32;
+    let tx = check_f64_arg(ctx, 5)? as f32;
+    let ty = check_f64_arg(ctx, 6)? as f32;
     push_mat2d(ctx, Mat2D([xx, xy, yx, yy, tx, ty]))?;
     Ok(1)
 }
@@ -351,7 +366,7 @@ fn mat2d_with_scale_and_translation(
 }
 
 fn mat2d_with_rotation(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let radians = ctx.check_number(1)? as f32;
+    let radians = check_f64_arg(ctx, 1)? as f32;
     let c = radians.cos();
     let s = radians.sin();
     push_mat2d(ctx, Mat2D([c, s, -s, c, 0.0, 0.0]))?;
@@ -633,6 +648,24 @@ mod upstream_tests {
                 "local a = Mat2D.identity(); local b = Mat2D.withScale(2); \
                  local t = {}; t[a.invert] = 7; \
                  return a.invert == b.invert and a.isIdentity == b.isIdentity and t[b.invert] == 7"
+            )
+            .eval::<bool>()
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn mat2d_accepts_luau_integer_arguments() {
+        let lua = mat2d_lua();
+        lua.globals().set("i0", Value::Integer(0)).unwrap();
+        lua.globals().set("i1", Value::Integer(1)).unwrap();
+        lua.globals().set("i5", Value::Integer(5)).unwrap();
+        assert!(
+            lua.load(
+                "local m = Mat2D.values(i1, i0, i0, i1, i5, i0) \
+                 m.ty = i5 \
+                 local r = Mat2D.withRotation(i0) \
+                 return m.xx == 1 and m.tx == 5 and m.ty == 5 and r:isIdentity()"
             )
             .eval::<bool>()
             .unwrap()

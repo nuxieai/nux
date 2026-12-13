@@ -172,10 +172,25 @@ fn vec_cross3(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     Ok(1)
 }
 
+fn check_f64_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f64, HostError> {
+    if n > ctx.top() {
+        return Err(ctx.type_error(n, "number"));
+    }
+    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
+    match val {
+        vm::Value::Number(v) => Ok(v),
+        vm::Value::Integer(v) => Ok(v as f64),
+        vm::Value::String(_) => ctx
+            .coerce_number(&val)?
+            .ok_or_else(|| ctx.type_error(n, "number")),
+        _ => Err(ctx.type_error(n, "number")),
+    }
+}
+
 fn vec_scale_and_add(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let a = ctx.check_vector(1)?;
     let b = ctx.check_vector(2)?;
-    let scale = ctx.check_number(3)? as f32;
+    let scale = check_f64_arg(ctx, 3)? as f32;
     ctx.push([
         b[0].mul_add(scale, a[0]),
         b[1].mul_add(scale, a[1]),
@@ -187,7 +202,7 @@ fn vec_scale_and_add(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
 fn vec_scale_and_sub(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let a = ctx.check_vector(1)?;
     let b = ctx.check_vector(2)?;
-    let scale = ctx.check_number(3)? as f32;
+    let scale = check_f64_arg(ctx, 3)? as f32;
     ctx.push([
         b[0].mul_add(-scale, a[0]),
         b[1].mul_add(-scale, a[1]),
@@ -199,7 +214,7 @@ fn vec_scale_and_sub(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
 fn vec_lerp(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let lhs = ctx.check_vector(1)?;
     let rhs = ctx.check_vector(2)?;
-    let factor = ctx.check_number(3)? as f32;
+    let factor = check_f64_arg(ctx, 3)? as f32;
     ctx.push([
         vector_lerp_component(lhs[0], rhs[0], factor),
         vector_lerp_component(lhs[1], rhs[1], factor),
@@ -259,12 +274,12 @@ fn write_vector_buffer_ctx(
 ) -> std::result::Result<usize, HostError> {
     let value = ctx.check_vector(1)?;
     let buffer = ctx.check_buffer(2)?;
-    let offset_num = ctx.check_number(3)?;
+    let offset_num = check_f64_arg(ctx, 3)?;
     let err = || HostError::new(format!("Vector:{method} offset out of range"));
-    if !offset_num.is_finite() || offset_num < 0.0 {
+    if !offset_num.is_finite() {
         return Err(err());
     }
-    let offset = offset_num as usize;
+    let truncated = offset_num.trunc();
     let xb = value[0].to_ne_bytes();
     let yb = value[1].to_ne_bytes();
     let zb = value[2].to_ne_bytes();
@@ -287,9 +302,13 @@ fn write_vector_buffer_ctx(
         )
     };
     let buf_len = buffer.len(ctx)?;
-    if buf_len < byte_len || offset > buf_len.saturating_sub(byte_len) {
+    if buf_len < byte_len
+        || truncated < 0.0
+        || truncated > (buf_len.saturating_sub(byte_len) as f64)
+    {
         return Err(err());
     }
+    let offset = truncated as usize;
     let bytes = stack.get(..byte_len).unwrap_or_default();
     buffer.write_bytes(ctx, offset, bytes)?;
     Ok(0)
@@ -300,7 +319,7 @@ fn vec_write_to_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
 }
 
 fn vec_write_vec4(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let w = ctx.check_number(4)? as f32;
+    let w = check_f64_arg(ctx, 4)? as f32;
     write_vector_buffer_ctx(ctx, Some(w), "writeVec4")
 }
 
@@ -507,5 +526,35 @@ mod tests {
         assert_eq!(source(&native, &native_xy), "nuxie_vector_constructors");
 
         assert_eq!(observe(&native), observe(&rust_only));
+    }
+
+    #[test]
+    fn vector_accepts_luau_integers_and_truncates_negative_fraction_offsets() {
+        let lua = Lua::new();
+        install_vector_global(&lua).expect("Vector installs");
+        lua.globals().set("i0", Value::Integer(0)).unwrap();
+        lua.globals().set("i1", Value::Integer(1)).unwrap();
+        lua.globals().set("i2", Value::Integer(2)).unwrap();
+        lua.globals().set("i4", Value::Integer(4)).unwrap();
+        assert!(
+            lua.load(
+                "local a = Vector.xyz(1, 2, 3) \
+                 local b = Vector.xyz(4, 5, 6) \
+                 local added = Vector.scaleAndAdd(a, b, i2) \
+                 local subbed = Vector.scaleAndSub(a, b, i1) \
+                 local lerped = a:lerp(b, i1) \
+                 local buf = buffer.create(16) \
+                 a:writeToBuffer(buf, -0.5) \
+                 local x0 = buffer.readf32(buf, 0) \
+                 a:writeVec4(buf, i0, i4) \
+                 local w0 = buffer.readf32(buf, 12) \
+                 local neg_ok = pcall(function() a:writeToBuffer(buf, -1) end) \
+                 local nan_ok = pcall(function() a:writeToBuffer(buf, 0/0) end) \
+                 return added.x == 9 and subbed.x == -3 and lerped.z == 6 \
+                     and x0 == 1 and w0 == 4 and not neg_ok and not nan_ok"
+            )
+            .eval::<bool>()
+            .unwrap()
+        );
     }
 }

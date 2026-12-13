@@ -356,10 +356,20 @@ fn bytecode_variants(directive: &str, chunk: &[u8]) -> Result<Vec<(String, Vec<u
     Ok(out)
 }
 
-fn run_bytecode_case(header: &Header, name: &str, chunk: &[u8]) -> CaseResult {
+#[derive(Debug)]
+enum ChildOutcome {
+    Ok(String),
+    ScriptError(String),
+    HarnessError(String),
+}
+
+fn run_bytecode_case(header: &Header, name: &str, chunk: &[u8]) -> ChildOutcome {
     let directive = header.bytecode.as_deref().unwrap_or_default();
     let payload = directive.starts_with("payload-");
-    let mut variants = bytecode_variants(directive, chunk).map_err(|e| format!("harness: {e}"))?;
+    let mut variants = match bytecode_variants(directive, chunk) {
+        Ok(variants) => variants,
+        Err(error) => return ChildOutcome::HarnessError(format!("variants: {error}")),
+    };
     // The unchanged chunk goes first and must run, so the variants are
     // known to reach past the loader's first checks.
     let control = if payload {
@@ -371,34 +381,47 @@ fn run_bytecode_case(header: &Header, name: &str, chunk: &[u8]) -> CaseResult {
     let (mut ok, mut errors) = (0usize, 0usize);
     let mut refusals: BTreeSet<String> = BTreeSet::new();
     for (index, (label, bytes)) in variants.iter().enumerate() {
-        let (vm, _factory) = new_vm(header)?;
+        let (vm, _factory) = match new_vm(header) {
+            Ok(vm) => vm,
+            Err(error) => {
+                return ChildOutcome::HarnessError(format!("setup ({label}): {error}"));
+            }
+        };
         let loaded = if payload {
             vm.load_script_asset_payload(name, bytes)
         } else {
             vm.load_module(name, bytes)
         };
         let result = loaded.and_then(|thread| vm.execute_module::<Value>(name, thread));
+        let mut variant_err = None;
         match result {
             Ok(_) => ok += 1,
             Err(error) => {
                 let text = error.to_string();
                 if text.contains("rust panic") || index == 0 {
-                    return Err(format!("{label}: {text}"));
-                }
-                errors += 1;
-                if refusals.len() < 3 {
-                    refusals.insert(text.chars().take(80).collect());
+                    variant_err = Some(format!("{label}: {text}"));
+                } else {
+                    errors += 1;
+                    if refusals.len() < 3 {
+                        refusals.insert(text.chars().take(80).collect());
+                    }
                 }
             }
         }
         // Collection and drop of each variant's VM are part of the case.
-        let _ = vm.lua().gc_collect();
+        let collected = vm.lua().gc_collect();
         drop(vm);
+        if let Err(error) = collected {
+            return ChildOutcome::HarnessError(format!("collect ({label}): {error}"));
+        }
+        if let Some(error) = variant_err {
+            return ChildOutcome::ScriptError(error);
+        }
     }
     // Each variant must end in a load error, a script error or a normal
     // return; which one is not the contract, so the case returns normally.
     let refusals: Vec<String> = refusals.into_iter().collect();
-    Ok(format!(
+    ChildOutcome::Ok(format!(
         "{} variants with the control: {ok} ran, {errors} refused ({})",
         variants.len(),
         refusals.join(" / ")
@@ -424,7 +447,7 @@ fn run_child(case: &str) {
                 run_bytecode_case(&header, &name, &chunk)
             } else {
                 match new_vm(&header) {
-                    Err(error) => Err(format!("harness: {error}")),
+                    Err(error) => ChildOutcome::HarnessError(format!("setup: {error}")),
                     Ok((vm, mut factory)) => {
                         let result = match header.harness {
                             Harness::Instance => run_instance(&vm, &mut factory, &name, &chunk),
@@ -434,15 +457,19 @@ fn run_child(case: &str) {
                         drop(vm);
                         drop(factory);
                         match (result, collected) {
-                            (Ok(text), Err(e)) => Err(format!("{text}; collect: {e}")),
-                            (result, _) => result,
+                            (_, Err(error)) => {
+                                ChildOutcome::HarnessError(format!("collect: {error}"))
+                            }
+                            (Ok(text), Ok(())) => ChildOutcome::Ok(text),
+                            (Err(text), Ok(())) => ChildOutcome::ScriptError(text),
                         }
                     }
                 }
             };
             let line = match &result {
-                Ok(text) => format!("ok {}", one_line(text)),
-                Err(text) => format!("error {}", one_line(text)),
+                ChildOutcome::Ok(text) => format!("ok {}", one_line(text)),
+                ChildOutcome::ScriptError(text) => format!("error {}", one_line(text)),
+                ChildOutcome::HarnessError(text) => format!("harness {}", one_line(text)),
             };
             if std::env::var_os(VERBOSE_ENV).is_some() {
                 println!("HOSTILE-FULL {result:?}");
@@ -473,6 +500,8 @@ enum Kind {
     Panic,
     Timeout,
     Memory,
+    /// Harness setup, variant generation, or post-run GC collection failed.
+    Harness,
     /// A clean exit with the wrong outcome.
     Outcome,
 }
@@ -484,6 +513,7 @@ impl Kind {
             Kind::Panic => "panic",
             Kind::Timeout => "timeout",
             Kind::Memory => "memory",
+            Kind::Harness => "harness",
             Kind::Outcome => "outcome",
         }
     }
@@ -494,6 +524,7 @@ impl Kind {
             Kind::Panic,
             Kind::Timeout,
             Kind::Memory,
+            Kind::Harness,
             Kind::Outcome,
         ]
         .into_iter()
@@ -740,6 +771,9 @@ fn judge(case: &str, header: &Header) -> Verdict {
             crash_summary(&output, "caught host panic")
         };
         return verdict(Some((Kind::Panic, detail)));
+    }
+    if outcome.starts_with("harness ") || outcome == "harness" {
+        return verdict(Some((Kind::Harness, outcome.clone())));
     }
     let (is_ok, text) = match outcome.split_once(' ') {
         Some(("ok", text)) => (true, text),
