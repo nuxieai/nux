@@ -1,0 +1,20 @@
+{
+  "name": "ShaderInputVideo",
+  "key": {
+    "int": 63011,
+    "string": "shaderinputvideo"
+  },
+  "extends": "custom_property.json",
+  "properties": {
+    "assetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 63044
+      },
+      "description": "Index of the file's VideoAsset bound to the owning shader's Group 1 texture slot."
+    }
+  }
+}

@@ -4,6 +4,7 @@ members = [
     "crates/nuxie-audio",
     "crates/nuxie-binary",
     "crates/nuxie-image-codec",
+    "crates/nuxie-model3d",
     "crates/nuxie-ore-metal",
     "crates/nuxie-render-api",
     "crates/nuxie-render-stream",

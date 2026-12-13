@@ -44,6 +44,7 @@ pub const TEXTURE_SAMPLER_PAIR_SECTION: u8 = 1;
 pub const ENTRY_BINDINGS_SECTION: u8 = 2;
 pub const SUPPLEMENTAL_REFLECTION_SECTION: u8 = 128;
 pub const SUPPLEMENTAL_REFLECTION_VERSION: u8 = 1;
+pub const NUX_INTERFACE_SECTION: u8 = crate::nxif::NUX_INTERFACE_SECTION;
 /// Largest RSTB table the host accepts.
 pub const MAX_RSTB_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SHADER_MODULE_BYTES: usize = 1024 * 1024;
@@ -60,7 +61,7 @@ const ENVELOPE_SIGNATURE_BYTES: usize = 64;
 pub struct ShaderAssetError(String);
 
 impl ShaderAssetError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 }
@@ -86,6 +87,7 @@ pub struct RstbIndex<'a> {
     texture_sampler_pairs: Vec<GpuCanvasShaderTextureSamplerPair>,
     entry_bindings: &'a [u8],
     supplemental_reflection: Option<&'a [u8]>,
+    nux_interface: Option<&'a [u8]>,
 }
 
 impl<'a> RstbIndex<'a> {
@@ -120,6 +122,7 @@ impl<'a> RstbIndex<'a> {
         let mut texture_sampler_pairs = Vec::new();
         let mut entry_bindings: &[u8] = &[];
         let mut supplemental_reflection = None;
+        let mut nux_interface = None;
         for _ in 0..section_count {
             let tag = cursor.read_u8("section").map_err(|_| malformed())?;
             let length = usize::from(cursor.read_u16("section").map_err(|_| malformed())?);
@@ -162,6 +165,11 @@ impl<'a> RstbIndex<'a> {
                         ));
                     }
                 }
+                NUX_INTERFACE_SECTION => {
+                    if nux_interface.replace(data).is_some() {
+                        return Err(ShaderAssetError::new("duplicate NXIF sections"));
+                    }
+                }
                 _ => {}
             }
         }
@@ -181,6 +189,7 @@ impl<'a> RstbIndex<'a> {
             texture_sampler_pairs,
             entry_bindings,
             supplemental_reflection,
+            nux_interface,
         })
     }
 
@@ -202,6 +211,18 @@ impl<'a> RstbIndex<'a> {
 
     pub fn supplemental_reflection(&self) -> Option<&'a [u8]> {
         self.supplemental_reflection
+    }
+
+    /// Raw bytes of the private `NXIF` section (`tag = 129`), when present.
+    pub fn nux_interface_bytes(&self) -> Option<&'a [u8]> {
+        self.nux_interface
+    }
+
+    /// Decodes the `NXIF` section (`tag = 129`), returning `Ok(None)` when absent.
+    pub fn decode_nux_interface(&self) -> Result<Option<crate::ShaderInterface>> {
+        self.nux_interface
+            .map(crate::decode_shader_interface)
+            .transpose()
     }
 }
 

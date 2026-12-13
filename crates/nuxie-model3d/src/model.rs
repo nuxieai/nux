@@ -1,0 +1,1375 @@
+//! The model as plain data, built from the glTF JSON and its accessors, in
+//! the shapes the stage uploads: 32-bit float attributes, 16-bit joints and
+//! 32-bit indices.
+use std::sync::Arc;
+
+use super::accessor::Accessors;
+use super::budget::Budget;
+use super::container;
+use super::error::ReadError;
+use super::math::{self, Matrix};
+use super::schema::{self, Document};
+
+/// Extensions a file may require that the reader fully reads.
+const READ_EXTENSIONS: [&str; 3] = [
+    // Integer and normalized attributes, which every accessor read handles.
+    "KHR_mesh_quantization",
+    "KHR_texture_transform",
+    "KHR_materials_emissive_strength",
+];
+/// The glTF primitive modes the editor draws; the others are points and
+/// lines.
+const TRIANGLES: u32 = 4;
+const TRIANGLE_STRIP: u32 = 5;
+const TRIANGLE_FAN: u32 = 6;
+
+const DRACO: &str = "KHR_draco_mesh_compression";
+/// meshopt under its vendor name and its Khronos name.
+pub(super) const MESHOPT: [&str; 2] = ["EXT_meshopt_compression", "KHR_meshopt_compression"];
+const BASISU: &str = "KHR_texture_basisu";
+const WEBP: &str = "EXT_texture_webp";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub meshes: Vec<Mesh>,
+    pub materials: Vec<Material>,
+    pub textures: Vec<Texture>,
+    /// Only the images a texture uses, each PNG or JPEG.
+    pub images: Vec<Image>,
+    pub nodes: Vec<Node>,
+    /// The default scene's top nodes: the file's `scene`, else its first
+    /// scene, else every node without a parent.
+    pub scene: Vec<usize>,
+    pub skins: Vec<Skin>,
+    pub animations: Vec<Animation>,
+    /// Every primitive the default scene draws, in scene order.
+    pub draws: Vec<Draw>,
+    /// The rest box that frames the saved view (spec section 4): the box
+    /// around every drawn vertex at rest, in the model's own units, each
+    /// placed by its node, or when skinned by its joints.
+    pub bounds: Bounds,
+    /// Primitives left out because the editor does not draw them.
+    pub skipped: Vec<SkippedPrimitive>,
+    /// Nodes ordered parent before child.
+    pub(super) order: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mesh {
+    pub name: Option<String>,
+    /// The triangle primitives; others are listed in `Model::skipped`, so
+    /// a primitive's place here can differ from its place in the file.
+    pub primitives: Vec<Primitive>,
+}
+
+/// One primitive's vertices and triangles. Primitives that share an
+/// accessor share its array (`Arc::ptr_eq`), so the stage can upload it once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Primitive {
+    /// Its place among the file mesh's primitives, counting those left out.
+    pub index_in_file: usize,
+    pub positions: Arc<[[f32; 3]]>,
+    pub normals: Option<Arc<[[f32; 3]]>>,
+    pub tangents: Option<Arc<[[f32; 4]]>>,
+    /// Every set of texture coordinates, `TEXCOORD_0` first.
+    pub tex_coords: Vec<Arc<[[f32; 2]]>>,
+    /// Vertex colors; a color without alpha reads as opaque.
+    pub colors: Option<Arc<[[f32; 4]]>>,
+    /// The joints that move each vertex, four to a set. A rig that moves a
+    /// vertex by more than four writes more sets (`JOINTS_1` and
+    /// `WEIGHTS_1`, and so on); a mesh that is not skinned has none.
+    pub influences: Vec<Influences>,
+    /// Three per triangle, counter-clockwise front faces; a primitive
+    /// without indices gets 0 to n, and strips and fans are unrolled.
+    pub indices: Arc<[u32]>,
+    pub material: Option<usize>,
+    /// Its positions' box, computed from the data rather than trusted from
+    /// the accessor's `min` and `max`.
+    pub bounds: Bounds,
+    /// How many morph targets it has; they are not read yet.
+    pub morph_targets: usize,
+}
+
+/// One set of up to four joints per vertex, each with its weight.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Influences {
+    pub joints: Arc<[[u16; 4]]>,
+    pub weights: Arc<[[f32; 4]]>,
+}
+
+impl Primitive {
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkippedPrimitive {
+    pub mesh: usize,
+    /// Its place among the file mesh's primitives.
+    pub index_in_file: usize,
+    pub reason: SkipReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    /// Points or lines, by glTF mode number.
+    Mode(u32),
+    NoPositions,
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shape = match self {
+            Self::NoPositions => return formatter.write_str("It has no vertex positions."),
+            Self::Mode(0) => "points",
+            Self::Mode(1 | 2 | 3) => "lines",
+            Self::Mode(_) => "an unknown shape",
+        };
+        write!(
+            formatter,
+            "It draws {shape}; the editor draws only triangles."
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    pub name: Option<String>,
+    pub base_color_factor: [f32; 4],
+    pub base_color_texture: Option<TextureRef>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    /// Roughness in green, metalness in blue.
+    pub metallic_roughness_texture: Option<TextureRef>,
+    pub normal_texture: Option<TextureRef>,
+    pub normal_scale: f32,
+    /// Occlusion in red.
+    pub occlusion_texture: Option<TextureRef>,
+    pub occlusion_strength: f32,
+    /// Linear emitted light, with `KHR_materials_emissive_strength` applied.
+    pub emissive_factor: [f32; 3],
+    pub emissive_texture: Option<TextureRef>,
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
+    /// `KHR_materials_clearcoat`: how strongly a clear coat covers the
+    /// surface, and its own roughness.
+    pub clearcoat_factor: f32,
+    pub clearcoat_roughness_factor: f32,
+    /// `KHR_materials_specular`: the strength of a dielectric's reflection
+    /// and the color of its reflection face on.
+    pub specular_factor: f32,
+    pub specular_color_factor: [f32; 3],
+    /// `KHR_materials_transmission`: the share of light that passes through
+    /// rather than scattering in the surface.
+    pub transmission_factor: f32,
+}
+
+/// glTF's material for a primitive that names none.
+pub const DEFAULT_MATERIAL: Material = Material {
+    name: None,
+    base_color_factor: [1.0; 4],
+    base_color_texture: None,
+    metallic_factor: 1.0,
+    roughness_factor: 1.0,
+    metallic_roughness_texture: None,
+    normal_texture: None,
+    normal_scale: 1.0,
+    occlusion_texture: None,
+    occlusion_strength: 1.0,
+    emissive_factor: [0.0; 3],
+    emissive_texture: None,
+    alpha_mode: AlphaMode::Opaque,
+    double_sided: false,
+    clearcoat_factor: 0.0,
+    clearcoat_roughness_factor: 0.0,
+    specular_factor: 1.0,
+    specular_color_factor: [1.0; 3],
+    transmission_factor: 0.0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AlphaMode {
+    Opaque,
+    /// Fully opaque at or above `cutoff`, fully clear below.
+    Mask {
+        cutoff: f32,
+    },
+    Blend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextureRef {
+    pub texture: usize,
+    /// Which of a primitive's `tex_coords` it samples. glTF requires every
+    /// primitive that uses the material to have that set; one without it
+    /// reads coordinate (0, 0) at every vertex, as three.js reads a set the
+    /// mesh lacks.
+    pub tex_coord: u32,
+    pub transform: Option<TextureTransform>,
+}
+
+/// `KHR_texture_transform`: coordinates are scaled, then rotated, then
+/// offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextureTransform {
+    pub offset: [f32; 2],
+    pub rotation: f32,
+    pub scale: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Texture {
+    pub image: usize,
+    pub sampler: Sampler,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    pub name: Option<String>,
+    pub format: ImageFormat,
+    /// The encoded file, as stored.
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sampler {
+    pub mag_filter: Filter,
+    pub min_filter: Filter,
+    /// How to blend between mip levels; `None` samples the full image only.
+    pub mipmap_filter: Option<Filter>,
+    pub wrap_s: Wrap,
+    pub wrap_t: Wrap,
+}
+
+/// A texture with no sampler, or a sampler that leaves filtering out, gets
+/// repeat wrapping and smooth, mipmapped filtering.
+pub const DEFAULT_SAMPLER: Sampler = Sampler {
+    mag_filter: Filter::Linear,
+    min_filter: Filter::Linear,
+    mipmap_filter: Some(Filter::Linear),
+    wrap_s: Wrap::Repeat,
+    wrap_t: Wrap::Repeat,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    Nearest,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrap {
+    Repeat,
+    MirroredRepeat,
+    ClampToEdge,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    /// Bone names for poses come from here.
+    pub name: Option<String>,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub transform: Transform,
+    pub mesh: Option<usize>,
+    pub skin: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Transform {
+    Trs {
+        translation: [f32; 3],
+        /// `[x, y, z, w]`.
+        rotation: [f32; 4],
+        scale: [f32; 3],
+    },
+    /// Column-major. glTF forbids animating a node written this way, and
+    /// the reader refuses a file that does.
+    Matrix(Matrix),
+}
+
+impl Transform {
+    pub fn matrix(&self) -> Matrix {
+        match *self {
+            Self::Trs {
+                translation,
+                rotation,
+                scale,
+            } => math::trs(translation, rotation, scale),
+            Self::Matrix(matrix) => matrix,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skin {
+    pub name: Option<String>,
+    /// The joint nodes, in the order a primitive's joint sets count them.
+    pub joints: Vec<usize>,
+    /// One per joint; identity when the file gives none.
+    pub inverse_bind_matrices: Vec<Matrix>,
+    /// The skeleton's top node: the file's, or when it names none (Blender
+    /// never does), the nearest node above or at every joint.
+    pub skeleton: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Animation {
+    pub name: Option<String>,
+    pub channels: Vec<Channel>,
+    pub samplers: Vec<AnimationSampler>,
+    /// Seconds to its last key.
+    pub duration: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Channel {
+    pub sampler: usize,
+    pub node: usize,
+    pub path: AnimationPath,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimationPath {
+    Translation,
+    Rotation,
+    Scale,
+    /// Morph target weights.
+    Weights,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationSampler {
+    /// Key times in seconds, never decreasing. Samplers keyed at the same
+    /// times share the array.
+    pub times: Arc<[f32]>,
+    /// `components` values per key; cubic spline keys hold an in-tangent,
+    /// the value and an out-tangent, in that order.
+    pub values: Arc<[f32]>,
+    pub components: usize,
+    pub interpolation: Interpolation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interpolation {
+    Linear,
+    Step,
+    CubicSpline,
+}
+
+/// One primitive as the default scene draws it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Draw {
+    pub node: usize,
+    pub mesh: usize,
+    /// Its place in `Mesh::primitives`, which leaves out the skipped ones;
+    /// the file's own numbering is `Primitive::index_in_file`.
+    pub primitive: usize,
+    pub material: Option<usize>,
+    /// Where the primitive stands. A skinned draw's is identity: glTF moves
+    /// skinned vertices by their joints alone.
+    pub world: Matrix,
+    pub skin: Option<usize>,
+    /// Front faces wind clockwise: the world transform mirrors, or for a
+    /// skinned draw, what places most of its vertices at rest (the blend of
+    /// their joints' skinning matrices) does.
+    pub mirrored: bool,
+}
+
+/// An axis-aligned box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl Bounds {
+    pub const EMPTY: Self = Self {
+        min: [f32::INFINITY; 3],
+        max: [f32::NEG_INFINITY; 3],
+    };
+
+    pub fn is_empty(&self) -> bool {
+        (0..3).any(|axis| self.min[axis] > self.max[axis])
+    }
+
+    pub fn include(&mut self, point: [f32; 3]) {
+        for axis in 0..3 {
+            self.min[axis] = self.min[axis].min(point[axis]);
+            self.max[axis] = self.max[axis].max(point[axis]);
+        }
+    }
+
+    pub fn union(&mut self, other: &Self) {
+        if !other.is_empty() {
+            self.include(other.min);
+            self.include(other.max);
+        }
+    }
+
+    pub fn center(&self) -> [f32; 3] {
+        std::array::from_fn(|axis| (self.min[axis] + self.max[axis]) * 0.5)
+    }
+
+    /// Half the diagonal: the radius of the sphere around the box.
+    pub fn radius(&self) -> f32 {
+        (0..3)
+            .map(|axis| (self.max[axis] - self.min[axis]) * 0.5)
+            .map(|half| half * half)
+            .sum::<f32>()
+            .sqrt()
+    }
+
+    pub fn corners(&self) -> [[f32; 3]; 8] {
+        std::array::from_fn(|corner| {
+            std::array::from_fn(|axis| {
+                if corner & (1 << axis) == 0 {
+                    self.min[axis]
+                } else {
+                    self.max[axis]
+                }
+            })
+        })
+    }
+}
+
+impl Model {
+    pub fn primitive(&self, draw: &Draw) -> &Primitive {
+        &self.meshes[draw.mesh].primitives[draw.primitive]
+    }
+
+    pub fn material(&self, index: Option<usize>) -> &Material {
+        index
+            .and_then(|index| self.materials.get(index))
+            .unwrap_or(&DEFAULT_MATERIAL)
+    }
+
+    /// Each node's placement in the model, from each node's own transform.
+    /// Passing the rest transforms gives the model at rest; an animation
+    /// passes its posed ones.
+    pub fn world_matrices(&self, locals: &[Matrix]) -> Vec<Matrix> {
+        let mut worlds = vec![math::IDENTITY; self.nodes.len()];
+        for &node in &self.order {
+            let local = locals.get(node).copied().unwrap_or(math::IDENTITY);
+            worlds[node] = match self.nodes[node].parent {
+                Some(parent) => math::multiply(&worlds[parent], &local),
+                None => local,
+            };
+        }
+        worlds
+    }
+
+    pub fn rest_locals(&self) -> Vec<Matrix> {
+        self.nodes
+            .iter()
+            .map(|node| node.transform.matrix())
+            .collect()
+    }
+}
+
+pub(super) fn check_asset(asset: Option<&schema::Asset>) -> Result<(), ReadError> {
+    // Every glTF file says which version it is; JSON that does not is some
+    // other file.
+    let asset = asset.ok_or(ReadError::NotGltf)?;
+    let major = |version: &str| {
+        version
+            .split('.')
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+    };
+    let readable = match &asset.min_version {
+        // A file that asks for at least 2.x reads when x is 0.
+        Some(min_version) => min_version == "2.0",
+        None => major(&asset.version) == Some(2),
+    };
+    if readable {
+        return Ok(());
+    }
+    Err(ReadError::UnsupportedVersion {
+        version: asset
+            .min_version
+            .clone()
+            .unwrap_or_else(|| asset.version.clone()),
+    })
+}
+
+/// Refuses a file that needs an extension the reader does not read. The
+/// compressions the converter decodes get their own reasons.
+pub(super) fn check_required_extensions(document: &Document) -> Result<(), ReadError> {
+    for name in &document.extensions_required {
+        match name.as_str() {
+            DRACO => return Err(ReadError::Draco),
+            name if MESHOPT.contains(&name) => return Err(ReadError::Meshopt),
+            BASISU => return Err(ReadError::Basis),
+            WEBP => return Err(ReadError::WebP),
+            name if READ_EXTENSIONS.contains(&name) => {}
+            name => {
+                return Err(ReadError::UnsupportedExtension {
+                    name: name.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct Built {
+    pub meshes: Vec<Mesh>,
+    pub skipped: Vec<SkippedPrimitive>,
+    pub materials: Vec<Material>,
+    pub textures: Vec<Texture>,
+    pub images: Vec<Image>,
+    pub nodes: Vec<Node>,
+    pub order: Vec<usize>,
+    pub skins: Vec<Skin>,
+    pub animations: Vec<Animation>,
+    pub scene: Vec<usize>,
+}
+
+pub(super) fn build(
+    document: &Document,
+    accessors: &Accessors<'_, '_>,
+) -> Result<Built, ReadError> {
+    let budget = accessors.budget();
+    let (textures, images) = textures(document, accessors)?;
+    let mut materials = budget.vec(document.materials.len())?;
+    for material in document.materials.iter() {
+        materials.push(self::material(material, textures.len())?);
+    }
+    let (meshes, skipped) = meshes(document, accessors, materials.len())?;
+    let (nodes, order) = nodes(document, meshes.len(), budget)?;
+    let skins = skins(document, accessors, &nodes, &order)?;
+    if nodes
+        .iter()
+        .any(|node| node.skin.is_some_and(|skin| skin >= skins.len()))
+    {
+        return Err(ReadError::damaged("a node uses a skin that does not exist"));
+    }
+    let animations = animations(document, accessors, &nodes)?;
+    let scene = scene(document, &nodes, budget)?;
+    Ok(Built {
+        meshes,
+        skipped,
+        materials,
+        textures,
+        images,
+        nodes,
+        order,
+        skins,
+        animations,
+        scene,
+    })
+}
+
+/// Every texture with its image and sampler. Images no texture uses are not
+/// read, and the kept ones are renumbered in the order textures use them.
+fn textures(
+    document: &Document,
+    accessors: &Accessors<'_, '_>,
+) -> Result<(Vec<Texture>, Vec<Image>), ReadError> {
+    let budget = accessors.budget();
+    let mut used = budget.vec(document.textures.len())?;
+    let mut textures = budget.vec(document.textures.len())?;
+    // Each file image's number among the kept ones, once a texture uses it.
+    budget.charge_for::<Option<usize>>(document.images.len())?;
+    let mut kept = vec![None; document.images.len()];
+    for (index, texture) in document.textures.iter().enumerate() {
+        // A texture carrying a Basis or WebP image keeps its PNG or JPEG
+        // fallback, if any, in `source`.
+        let source = match texture.source {
+            Some(source) => source,
+            None if texture.extensions.contains_key(BASISU) => return Err(ReadError::Basis),
+            None if texture.extensions.contains_key(WEBP) => return Err(ReadError::WebP),
+            None => {
+                return Err(ReadError::damaged(format!("texture {index} has no image")));
+            }
+        };
+        if source >= document.images.len() {
+            return Err(ReadError::damaged(format!(
+                "texture {index} uses an image that does not exist"
+            )));
+        }
+        let sampler = match texture.sampler {
+            Some(sampler) => document
+                .samplers
+                .get(sampler)
+                .map(self::sampler)
+                .ok_or_else(|| {
+                    ReadError::damaged(format!(
+                        "texture {index} uses a sampler that does not exist"
+                    ))
+                })?,
+            None => DEFAULT_SAMPLER,
+        };
+        let image = *kept[source].get_or_insert_with(|| {
+            used.push(source);
+            used.len() - 1
+        });
+        textures.push(Texture { image, sampler });
+    }
+    budget.charge_for::<Image>(used.len())?;
+    let images = used
+        .into_iter()
+        .map(|source| image(document, accessors, source))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((textures, images))
+}
+
+fn image(
+    document: &Document,
+    accessors: &Accessors<'_, '_>,
+    index: usize,
+) -> Result<Image, ReadError> {
+    let image = &document.images[index];
+    let bytes = match (&image.uri, image.buffer_view) {
+        (_, Some(view)) => {
+            let bytes = accessors.view(view)?.0;
+            accessors.budget().charge(Some(bytes.len()))?;
+            bytes.to_vec()
+        }
+        (Some(uri), None) => match container::decode_data_uri(uri, accessors.budget())? {
+            Some(bytes) => bytes,
+            None => return Err(ReadError::OutsideFile { uri: uri.clone() }),
+        },
+        (None, None) => {
+            return Err(ReadError::damaged(format!("image {index} has no data")));
+        }
+    };
+    // The bytes decide, not the declared type: a mislabelled PNG still reads.
+    let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ImageFormat::Png
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ImageFormat::Jpeg
+    } else if bytes.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
+        return Err(ReadError::Basis);
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Err(ReadError::WebP);
+    } else {
+        return Err(ReadError::UnsupportedImage);
+    };
+    Ok(Image {
+        name: image.name.clone(),
+        format,
+        bytes,
+    })
+}
+
+fn sampler(sampler: &schema::Sampler) -> Sampler {
+    let (min_filter, mipmap_filter) = match sampler.min_filter {
+        Some(9728) => (Filter::Nearest, None),
+        Some(9729) => (Filter::Linear, None),
+        Some(9984) => (Filter::Nearest, Some(Filter::Nearest)),
+        Some(9985) => (Filter::Linear, Some(Filter::Nearest)),
+        Some(9986) => (Filter::Nearest, Some(Filter::Linear)),
+        Some(9987) => (Filter::Linear, Some(Filter::Linear)),
+        _ => (DEFAULT_SAMPLER.min_filter, DEFAULT_SAMPLER.mipmap_filter),
+    };
+    let wrap = |mode| match mode {
+        33071 => Wrap::ClampToEdge,
+        33648 => Wrap::MirroredRepeat,
+        _ => Wrap::Repeat,
+    };
+    Sampler {
+        mag_filter: match sampler.mag_filter {
+            Some(9728) => Filter::Nearest,
+            _ => Filter::Linear,
+        },
+        min_filter,
+        mipmap_filter,
+        wrap_s: wrap(sampler.wrap_s),
+        wrap_t: wrap(sampler.wrap_t),
+    }
+}
+
+fn material(material: &schema::Material, textures: usize) -> Result<Material, ReadError> {
+    let reference = |index: usize, tex_coord: u32, extensions: &schema::Extensions| {
+        if index >= textures {
+            return Err(ReadError::damaged(format!(
+                "a material uses texture {index}, which does not exist"
+            )));
+        }
+        let transform =
+            schema::extension::<schema::TextureTransform>(extensions, "KHR_texture_transform");
+        Ok(TextureRef {
+            texture: index,
+            tex_coord: transform
+                .as_ref()
+                .and_then(|transform| transform.tex_coord)
+                .unwrap_or(tex_coord),
+            transform: transform.map(|transform| TextureTransform {
+                offset: transform.offset,
+                rotation: transform.rotation,
+                scale: transform.scale,
+            }),
+        })
+    };
+    let info = |info: &Option<schema::TextureInfo>| {
+        info.as_ref()
+            .map(|info| reference(info.index, info.tex_coord, &info.extensions))
+            .transpose()
+    };
+    let pbr = &material.pbr_metallic_roughness;
+    let normal = material
+        .normal_texture
+        .as_ref()
+        .map(|info| {
+            reference(info.index, info.tex_coord, &info.extensions)
+                .map(|texture| (texture, info.scale))
+        })
+        .transpose()?;
+    let occlusion = material
+        .occlusion_texture
+        .as_ref()
+        .map(|info| {
+            reference(info.index, info.tex_coord, &info.extensions)
+                .map(|texture| (texture, info.strength))
+        })
+        .transpose()?;
+    let strength = schema::extension::<schema::EmissiveStrength>(
+        &material.extensions,
+        "KHR_materials_emissive_strength",
+    )
+    .and_then(|extension| extension.emissive_strength)
+    .unwrap_or(1.0);
+    let clearcoat =
+        schema::extension::<schema::Clearcoat>(&material.extensions, "KHR_materials_clearcoat")
+            .unwrap_or_default();
+    let specular =
+        schema::extension::<schema::Specular>(&material.extensions, "KHR_materials_specular")
+            .unwrap_or_default();
+    let transmission = schema::extension::<schema::Transmission>(
+        &material.extensions,
+        "KHR_materials_transmission",
+    )
+    .unwrap_or_default();
+    Ok(Material {
+        name: material.name.clone(),
+        base_color_factor: pbr.base_color_factor,
+        base_color_texture: info(&pbr.base_color_texture)?,
+        metallic_factor: pbr.metallic_factor,
+        roughness_factor: pbr.roughness_factor,
+        metallic_roughness_texture: info(&pbr.metallic_roughness_texture)?,
+        normal_texture: normal.map(|(texture, _)| texture),
+        normal_scale: normal.map_or(1.0, |(_, scale)| scale),
+        occlusion_texture: occlusion.map(|(texture, _)| texture),
+        occlusion_strength: occlusion.map_or(1.0, |(_, strength)| strength),
+        emissive_factor: material.emissive_factor.map(|value| value * strength),
+        emissive_texture: info(&material.emissive_texture)?,
+        alpha_mode: match material.alpha_mode.as_str() {
+            "MASK" => AlphaMode::Mask {
+                cutoff: material.alpha_cutoff,
+            },
+            "BLEND" => AlphaMode::Blend,
+            _ => AlphaMode::Opaque,
+        },
+        double_sided: material.double_sided,
+        clearcoat_factor: clearcoat.clearcoat_factor.clamp(0.0, 1.0),
+        clearcoat_roughness_factor: clearcoat.clearcoat_roughness_factor.clamp(0.0, 1.0),
+        specular_factor: specular.specular_factor.clamp(0.0, 1.0),
+        specular_color_factor: specular.specular_color_factor.map(|value| value.max(0.0)),
+        transmission_factor: transmission.transmission_factor.clamp(0.0, 1.0),
+    })
+}
+
+fn meshes(
+    document: &Document,
+    accessors: &Accessors<'_, '_>,
+    materials: usize,
+) -> Result<(Vec<Mesh>, Vec<SkippedPrimitive>), ReadError> {
+    let budget = accessors.budget();
+    let mut shared = Shared::new(document.accessors.len(), budget)?;
+    let mut skipped = Vec::new();
+    let mut meshes = budget.vec(document.meshes.len())?;
+    for (mesh_index, mesh) in document.meshes.iter().enumerate() {
+        let mut primitives = budget.vec(mesh.primitives.len())?;
+        for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
+            let reason = if !matches!(primitive.mode, TRIANGLES | TRIANGLE_STRIP | TRIANGLE_FAN) {
+                Some(SkipReason::Mode(primitive.mode))
+            } else if !primitive.attributes.contains_key("POSITION") {
+                Some(SkipReason::NoPositions)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                budget.charge_for::<SkippedPrimitive>(1)?;
+                skipped.push(SkippedPrimitive {
+                    mesh: mesh_index,
+                    index_in_file: primitive_index,
+                    reason,
+                });
+                continue;
+            }
+            if primitive
+                .material
+                .is_some_and(|material| material >= materials)
+            {
+                return Err(ReadError::damaged(format!(
+                    "mesh {mesh_index} uses a material that does not exist"
+                )));
+            }
+            primitives.push(self::primitive(
+                primitive,
+                primitive_index,
+                accessors,
+                &mut shared,
+            )?);
+        }
+        meshes.push(Mesh {
+            name: mesh.name.clone(),
+            primitives,
+        });
+    }
+    Ok((meshes, skipped))
+}
+
+/// What a primitive checks of an accessor, worked out once for every
+/// primitive that shares it: exporters write one primitive per material
+/// over the same vertices, and a small file can make thousands share one
+/// large accessor.
+struct Shared {
+    /// A position accessor's box, once its values are known to be numbers.
+    bounds: Vec<Option<Bounds>>,
+    /// An index accessor's largest index, `None` when it holds none.
+    largest_index: Vec<Option<Option<u32>>>,
+    /// Whether a weight accessor is known to hold numbers.
+    finite_weights: Vec<bool>,
+}
+
+impl Shared {
+    fn new(accessors: usize, budget: &Budget) -> Result<Self, ReadError> {
+        budget.charge(accessors.checked_mul(
+            size_of::<Option<Bounds>>() + size_of::<Option<Option<u32>>>() + size_of::<bool>(),
+        ))?;
+        Ok(Self {
+            bounds: vec![None; accessors],
+            largest_index: vec![None; accessors],
+            finite_weights: vec![false; accessors],
+        })
+    }
+}
+
+fn primitive(
+    primitive: &schema::Primitive,
+    index_in_file: usize,
+    accessors: &Accessors<'_, '_>,
+    shared: &mut Shared,
+) -> Result<Primitive, ReadError> {
+    // A Draco primitive may keep uncompressed accessors as a fallback; when
+    // it does not, its accessors have no data and would read as zeros.
+    if primitive.extensions.contains_key(DRACO) {
+        for accessor in primitive
+            .attributes
+            .values()
+            .chain(primitive.indices.iter())
+        {
+            if !accessors.has_data(*accessor)? {
+                return Err(ReadError::Draco);
+            }
+        }
+    }
+    let position_accessor = *primitive
+        .attributes
+        .get("POSITION")
+        .ok_or_else(|| ReadError::damaged("a primitive has no positions"))?;
+    let vertex_count = accessors.count(position_accessor)?;
+    // The accessor named `name`, if the primitive has it, checked to hold
+    // one of `components` per vertex.
+    let attribute = |name: &str, components: &[usize]| -> Result<Option<usize>, ReadError> {
+        let Some(&accessor) = primitive.attributes.get(name) else {
+            return Ok(None);
+        };
+        if !components.contains(&accessors.components(accessor)?)
+            || accessors.count(accessor)? != vertex_count
+        {
+            return Err(ReadError::damaged(format!(
+                "its {name} does not match its positions"
+            )));
+        }
+        Ok(Some(accessor))
+    };
+
+    attribute("POSITION", &[3])?;
+    let positions = accessors.vectors::<3>(position_accessor)?;
+    let bounds = match shared.bounds[position_accessor] {
+        Some(bounds) => bounds,
+        None => {
+            let mut bounds = Bounds::EMPTY;
+            for position in positions.iter() {
+                if position.iter().any(|value| !value.is_finite()) {
+                    return Err(ReadError::damaged("a vertex position is not a number"));
+                }
+                bounds.include(*position);
+            }
+            *shared.bounds[position_accessor].insert(bounds)
+        }
+    };
+    let normals = attribute("NORMAL", &[3])?
+        .map(|accessor| accessors.vectors::<3>(accessor))
+        .transpose()?;
+    let tangents = attribute("TANGENT", &[4])?
+        .map(|accessor| accessors.vectors::<4>(accessor))
+        .transpose()?;
+    // A VEC3 color reads alpha 1.
+    let colors = attribute("COLOR_0", &[3, 4])?
+        .map(|accessor| accessors.vectors::<4>(accessor))
+        .transpose()?;
+    let sets = |prefix: &str| {
+        primitive
+            .attributes
+            .keys()
+            .filter(|name| {
+                name.strip_prefix(prefix)
+                    .is_some_and(|set| set.parse::<u32>().is_ok())
+            })
+            .count()
+    };
+    let tex_coord_sets = sets("TEXCOORD_");
+    accessors
+        .budget()
+        .charge_for::<Arc<[[f32; 2]]>>(tex_coord_sets)?;
+    let tex_coords = (0..tex_coord_sets)
+        .map(|set| {
+            let accessor = attribute(&format!("TEXCOORD_{set}"), &[2])?
+                .ok_or_else(|| ReadError::damaged("its texture coordinate sets skip a number"))?;
+            accessors.vectors::<2>(accessor)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let influence_sets = sets("JOINTS_");
+    if sets("WEIGHTS_") != influence_sets {
+        return Err(ReadError::damaged(
+            "its joint and weight sets do not come in pairs",
+        ));
+    }
+    accessors
+        .budget()
+        .charge_for::<Influences>(influence_sets)?;
+    let influences = (0..influence_sets)
+        .map(|set| {
+            let (Some(joints), Some(weights)) = (
+                attribute(&format!("JOINTS_{set}"), &[4])?,
+                attribute(&format!("WEIGHTS_{set}"), &[4])?,
+            ) else {
+                return Err(ReadError::damaged("its joint sets skip a number"));
+            };
+            let weights_accessor = weights;
+            let weights = accessors.vectors::<4>(weights_accessor)?;
+            if !shared.finite_weights[weights_accessor] {
+                if weights.iter().flatten().any(|weight| !weight.is_finite()) {
+                    return Err(ReadError::damaged("a vertex weight is not a number"));
+                }
+                shared.finite_weights[weights_accessor] = true;
+            }
+            Ok(Influences {
+                joints: accessors.joints(joints)?,
+                weights,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let indices = match primitive.indices {
+        Some(accessor) => {
+            let indices = accessors.indices(accessor)?;
+            let largest = *shared.largest_index[accessor]
+                .get_or_insert_with(|| indices.iter().copied().max());
+            if largest.is_some_and(|largest| largest as usize >= vertex_count) {
+                return Err(ReadError::damaged("an index points past its vertices"));
+            }
+            indices
+        }
+        None => accessors.sequence(vertex_count)?,
+    };
+    let indices = match primitive.mode {
+        // glTF's strip triangle i is v(i), v(i + 1 + i % 2), v(i + 2 - i % 2):
+        // every other one swaps its last two corners to keep the winding.
+        TRIANGLE_STRIP => unroll(accessors, &indices, |i| [i, i + 1 + i % 2, i + 2 - i % 2])?,
+        // A fan's triangle i is v(i + 1), v(i + 2), v(0).
+        TRIANGLE_FAN => unroll(accessors, &indices, |i| [i + 1, i + 2, 0])?,
+        _ if indices.len() % 3 != 0 => {
+            return Err(ReadError::damaged("its triangles do not come in threes"));
+        }
+        _ => indices,
+    };
+
+    Ok(Primitive {
+        index_in_file,
+        positions,
+        normals,
+        tangents,
+        tex_coords,
+        colors,
+        influences,
+        indices,
+        material: primitive.material,
+        bounds,
+        morph_targets: primitive.targets.len(),
+    })
+}
+
+/// A strip's or fan's triangles as a list: triangle `i` takes the vertices
+/// `corners(i)` names, by their position in `indices`.
+fn unroll(
+    accessors: &Accessors<'_, '_>,
+    indices: &[u32],
+    corners: impl Fn(usize) -> [usize; 3],
+) -> Result<Arc<[u32]>, ReadError> {
+    let triangles = indices.len().saturating_sub(2);
+    let count = triangles.checked_mul(3).ok_or(ReadError::TooLarge)?;
+    accessors.budget().charge_for::<u32>(count)?;
+    Ok((0..count)
+        .map(|corner| indices[corners(corner / 3)[corner % 3]])
+        .collect())
+}
+
+/// Nodes with their parents, and an order that visits every parent before
+/// its children. A node listed as a child twice, or a loop, is refused: the
+/// node hierarchy must be a set of trees.
+fn nodes(
+    document: &Document,
+    meshes: usize,
+    budget: &Budget,
+) -> Result<(Vec<Node>, Vec<usize>), ReadError> {
+    let count = document.nodes.len();
+    // Each node's parent, its place in the order and on the stack, and
+    // itself.
+    budget.charge(
+        count.checked_mul(size_of::<Option<usize>>() + 2 * size_of::<usize>() + size_of::<Node>()),
+    )?;
+    let mut parents = vec![None; count];
+    for (index, node) in document.nodes.iter().enumerate() {
+        budget.charge_for::<usize>(node.children.len())?;
+        for &child in &node.children {
+            let parent = parents.get_mut(child).ok_or_else(|| {
+                ReadError::damaged(format!("node {index} has a child that does not exist"))
+            })?;
+            if parent.is_some() || child == index {
+                return Err(ReadError::NodeTree);
+            }
+            *parent = Some(index);
+        }
+        if node.mesh.is_some_and(|mesh| mesh >= meshes) {
+            return Err(ReadError::damaged(format!(
+                "node {index} uses a mesh that does not exist"
+            )));
+        }
+    }
+    let mut order = Vec::with_capacity(count);
+    let mut stack: Vec<usize> = (0..count)
+        .rev()
+        .filter(|node| parents[*node].is_none())
+        .collect();
+    while let Some(node) = stack.pop() {
+        order.push(node);
+        stack.extend(document.nodes[node].children.iter().rev());
+    }
+    // With one parent each, a node no top node reaches sits on a loop.
+    if order.len() != count {
+        return Err(ReadError::NodeTree);
+    }
+    let nodes = document
+        .nodes
+        .iter()
+        .zip(parents)
+        .map(|(node, parent)| Node {
+            name: node.name.clone(),
+            parent,
+            children: node.children.to_vec(),
+            transform: match node.matrix {
+                // glTF forbids a matrix beside TRS parts; the matrix wins,
+                // as three.js, Babylon and the gltf crate read it.
+                Some(matrix) => Transform::Matrix(matrix),
+                None => Transform::Trs {
+                    translation: node.translation.unwrap_or([0.0; 3]),
+                    rotation: node.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                    scale: node.scale.unwrap_or([1.0; 3]),
+                },
+            },
+            mesh: node.mesh,
+            skin: node.skin,
+        })
+        .collect();
+    Ok((nodes, order))
+}
+
+fn skins(
+    document: &Document,
+    accessors: &Accessors<'_, '_>,
+    nodes: &[Node],
+    order: &[usize],
+) -> Result<Vec<Skin>, ReadError> {
+    let budget = accessors.budget();
+    let mut skins = budget.vec(document.skins.len())?;
+    let mut ancestry = None;
+    for (index, skin) in document.skins.iter().enumerate() {
+        if skin.joints.is_empty() || skin.joints.iter().any(|joint| *joint >= nodes.len()) {
+            return Err(ReadError::damaged(format!(
+                "skin {index} has a joint that does not exist"
+            )));
+        }
+        // Its joints, and an inverse bind matrix for each.
+        budget.charge(
+            skin.joints
+                .len()
+                .checked_mul(size_of::<usize>() + size_of::<Matrix>()),
+        )?;
+        let inverse_bind_matrices = match skin.inverse_bind_matrices {
+            Some(accessor) => {
+                if accessors.components(accessor)? != 16 {
+                    return Err(ReadError::damaged(format!(
+                        "skin {index} has inverse bind matrices that are not 4 x 4"
+                    )));
+                }
+                let matrices = accessors.vectors::<16>(accessor)?;
+                let matrices = matrices.get(..skin.joints.len()).ok_or_else(|| {
+                    ReadError::damaged(format!("skin {index} has too few inverse bind matrices"))
+                })?;
+                matrices.to_vec()
+            }
+            None => vec![math::IDENTITY; skin.joints.len()],
+        };
+        let skeleton = match skin.skeleton {
+            Some(skeleton) if skeleton >= nodes.len() => {
+                return Err(ReadError::damaged(format!(
+                    "skin {index} names a skeleton that does not exist"
+                )));
+            }
+            Some(skeleton) => Some(skeleton),
+            None => {
+                if ancestry.is_none() {
+                    ancestry = Some(Ancestry::new(nodes, order, budget)?);
+                }
+                ancestry
+                    .as_ref()
+                    .and_then(|ancestry| ancestry.common(&skin.joints))
+            }
+        };
+        skins.push(Skin {
+            name: skin.name.clone(),
+            joints: skin.joints.to_vec(),
+            inverse_bind_matrices,
+            skeleton,
+        });
+    }
+    Ok(skins)
+}
+
+/// Where each node sits in its tree, for finding the deepest node at or
+/// above a set of joints by jumps of a power of two: a deep tree and many
+/// joints then cost a logarithm per joint, not a walk up the tree.
+struct Ancestry {
+    depth: Vec<usize>,
+    /// The top of each node's tree.
+    root: Vec<usize>,
+    /// `jumps[level][node]`: the node 2^level steps above, or its root.
+    jumps: Vec<Vec<usize>>,
+}
+
+impl Ancestry {
+    fn new(nodes: &[Node], order: &[usize], budget: &Budget) -> Result<Self, ReadError> {
+        let count = nodes.len();
+        // Enough levels to rise from the deepest node, fewer than `count`
+        // below its root, to the root.
+        let levels = (usize::BITS - count.leading_zeros()) as usize;
+        budget.charge(count.checked_mul((levels + 2) * size_of::<usize>()))?;
+        let mut depth = vec![0; count];
+        let mut root: Vec<usize> = (0..count).collect();
+        let mut parent: Vec<usize> = (0..count).collect();
+        for &node in order {
+            if let Some(above) = nodes[node].parent {
+                depth[node] = depth[above] + 1;
+                root[node] = root[above];
+                parent[node] = above;
+            }
+        }
+        let mut jumps = Vec::with_capacity(levels);
+        jumps.push(parent);
+        while jumps.len() < levels {
+            let last: &Vec<usize> = &jumps[jumps.len() - 1];
+            let next = last.iter().map(|&above| last[above]).collect();
+            jumps.push(next);
+        }
+        Ok(Self { depth, root, jumps })
+    }
+
+    /// The deepest node at or above every one of `joints`, if they share a
+    /// tree.
+    fn common(&self, joints: &[usize]) -> Option<usize> {
+        let (&first, rest) = joints.split_first()?;
+        rest.iter()
+            .try_fold(first, |common, &joint| self.pair(common, joint))
+    }
+
+    fn pair(&self, mut a: usize, mut b: usize) -> Option<usize> {
+        if self.root[a] != self.root[b] {
+            return None;
+        }
+        if self.depth[a] < self.depth[b] {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let rise = self.depth[a] - self.depth[b];
+        for (level, jump) in self.jumps.iter().enumerate() {
+            if rise >> level & 1 == 1 {
+                a = jump[a];
+            }
+        }
+        if a == b {
+            return Some(a);
+        }
+        // The highest jumps that keep them apart leave both just below the
+        // node they share.
+        for jump in self.jumps.iter().rev() {
+            if jump[a] != jump[b] {
+                a = jump[a];
+                b = jump[b];
+            }
+        }
+        Some(self.jumps[0][a])
+    }
+}
+
+fn animations(
+    document: &Document,
+    accessors: &Accessors<'_, '_>,
+    nodes: &[Node],
+) -> Result<Vec<Animation>, ReadError> {
+    let budget = accessors.budget();
+    let mut animations = budget.vec(document.animations.len())?;
+    // Whether an accessor is known to hold key times in order.
+    budget.charge_for::<bool>(document.accessors.len())?;
+    let mut ordered_times = vec![false; document.accessors.len()];
+    for (index, animation) in document.animations.iter().enumerate() {
+        let damaged = |detail: &str| ReadError::damaged(format!("animation {index} {detail}"));
+        let mut samplers = budget.vec(animation.samplers.len())?;
+        let mut duration = 0.0_f32;
+        for sampler in &animation.samplers {
+            let (_, times) = accessors.floats(sampler.input)?;
+            let Some(&last) = times.last() else {
+                return Err(damaged("has a sampler with no keys"));
+            };
+            // Samplers share key times, so each set is checked once.
+            if !ordered_times[sampler.input] {
+                if times.iter().any(|time| !time.is_finite()) {
+                    return Err(damaged("has key times that are not numbers"));
+                }
+                if times.windows(2).any(|pair| pair[1] < pair[0]) {
+                    return Err(damaged("has key times out of order"));
+                }
+                ordered_times[sampler.input] = true;
+            }
+            duration = duration.max(last);
+            let interpolation = match sampler.interpolation.as_deref() {
+                Some("STEP") => Interpolation::Step,
+                Some("CUBICSPLINE") => Interpolation::CubicSpline,
+                _ => Interpolation::Linear,
+            };
+            let (components, values) = accessors.floats(sampler.output)?;
+            let per_key = if interpolation == Interpolation::CubicSpline {
+                3
+            } else {
+                1
+            };
+            let keys = times.len() * per_key;
+            // Weights come as one scalar per morph target per key.
+            let components = if components == 1 {
+                values.len() / keys
+            } else {
+                components
+            };
+            if components == 0 || values.len() != keys * components {
+                return Err(damaged("has values that do not match its key times"));
+            }
+            samplers.push(AnimationSampler {
+                times,
+                values,
+                components,
+                interpolation,
+            });
+        }
+        let mut channels = budget.vec(animation.channels.len())?;
+        for channel in &animation.channels {
+            let path = match channel.target.path.as_str() {
+                "translation" => AnimationPath::Translation,
+                "rotation" => AnimationPath::Rotation,
+                "scale" => AnimationPath::Scale,
+                "weights" => AnimationPath::Weights,
+                // Paths from extensions such as KHR_animation_pointer.
+                _ => continue,
+            };
+            let Some(node) = channel.target.node else {
+                continue;
+            };
+            match nodes.get(node) {
+                None => return Err(damaged("moves a node that does not exist")),
+                Some(Node {
+                    transform: Transform::Matrix(_),
+                    ..
+                }) => return Err(damaged("animates a node written as a matrix")),
+                Some(_) => {}
+            }
+            let sampler = samplers
+                .get(channel.sampler)
+                .ok_or_else(|| damaged("uses a sampler that does not exist"))?;
+            let expected = match path {
+                AnimationPath::Translation | AnimationPath::Scale => Some(3),
+                AnimationPath::Rotation => Some(4),
+                AnimationPath::Weights => None,
+            };
+            if expected.is_some_and(|expected| expected != sampler.components) {
+                return Err(damaged("has values of the wrong size"));
+            }
+            channels.push(Channel {
+                sampler: channel.sampler,
+                node,
+                path,
+            });
+        }
+        animations.push(Animation {
+            name: animation.name.clone(),
+            channels,
+            samplers,
+            duration,
+        });
+    }
+    Ok(animations)
+}
+
+fn scene(document: &Document, nodes: &[Node], budget: &Budget) -> Result<Vec<usize>, ReadError> {
+    let listed = match document.scene.map(|scene| document.scenes.get(scene)) {
+        Some(Some(scene)) => Some(&scene.nodes),
+        Some(None) => return Err(ReadError::damaged("its default scene does not exist")),
+        None => document.scenes.first().map(|scene| &scene.nodes),
+    };
+    let roots = match listed {
+        Some(listed) => {
+            budget.charge_for::<usize>(listed.len())?;
+            listed.to_vec()
+        }
+        None => {
+            budget.charge_for::<usize>(nodes.len())?;
+            (0..nodes.len())
+                .filter(|node| nodes[*node].parent.is_none())
+                .collect()
+        }
+    };
+    if roots.iter().any(|node| *node >= nodes.len()) {
+        return Err(ReadError::damaged(
+            "its scene lists a node that does not exist",
+        ));
+    }
+    Ok(roots)
+}

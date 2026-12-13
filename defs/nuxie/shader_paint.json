@@ -1,0 +1,51 @@
+{
+  "name": "ShaderPaint",
+  "key": {
+    "int": 63002,
+    "string": "shaderpaint"
+  },
+  "extends": "component.json",
+  "description": "Procedural GPU fill/stroke paint for CSS boxes, SVG vector paths, and text runs (NXIF hook kind Paint).",
+  "properties": {
+    "shaderAssetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 63020
+      },
+      "description": "Index of the file's ShaderAsset containing the compiled RSTB v4 + NXIF Paint shader."
+    },
+    "opacity": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63021
+      },
+      "description": "Opacity multiplier applied to the paint output (0..1).",
+      "bindable": true,
+      "animates": true
+    },
+    "paused": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63022
+      },
+      "description": "Pauses nux.time for this paint when true.",
+      "bindable": true,
+      "animates": true
+    },
+    "timeScale": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63023
+      },
+      "description": "Multiplier applied to dt when advancing nux.time.",
+      "bindable": true,
+      "animates": true
+    }
+  }
+}

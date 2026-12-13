@@ -1,0 +1,94 @@
+{
+  "name": "ShaderEffect",
+  "key": {
+    "int": 63001,
+    "string": "shadereffect"
+  },
+  "extends": "component.json",
+  "description": "Subtree post-processing filter attached to a CSS box. Captures the box's rasterized subtree into an offscreen target (nux_layer) and composites through the compiled LayerEffect shader.",
+  "properties": {
+    "shaderAssetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 63010
+      },
+      "description": "Index of the file's ShaderAsset containing the compiled RSTB v4 + NXIF LayerEffect shader."
+    },
+    "enabled": {
+      "type": "bool",
+      "initialValue": "true",
+      "key": {
+        "int": 63011
+      },
+      "description": "Bypasses offscreen capture and composites the subtree directly when false.",
+      "bindable": true,
+      "animates": true
+    },
+    "maxSampleOffset": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63012
+      },
+      "description": "Logical-pixel expansion padding around the captured subtree bounds for blurs, halos, and warps.",
+      "bindable": true,
+      "animates": true
+    },
+    "geometryKind": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63013
+      },
+      "description": "Geometry source: 0 = Quad, 1 = Grid."
+    },
+    "gridColumns": {
+      "type": "uint",
+      "initialValue": "16",
+      "key": {
+        "int": 63014
+      },
+      "description": "Subdivision column count when geometryKind == 1 (Grid)."
+    },
+    "gridRows": {
+      "type": "uint",
+      "initialValue": "16",
+      "key": {
+        "int": 63015
+      },
+      "description": "Subdivision row count when geometryKind == 1 (Grid)."
+    },
+    "paused": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63016
+      },
+      "description": "Pauses nux.time for this effect when true.",
+      "bindable": true,
+      "animates": true
+    },
+    "timeScale": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63017
+      },
+      "description": "Multiplier applied to dt when advancing nux.time.",
+      "bindable": true,
+      "animates": true
+    },
+    "resolutionScale": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63018
+      },
+      "description": "Resolution scale factor for the captured layer target (clamped 0.25..2.0).",
+      "bindable": true
+    }
+  }
+}

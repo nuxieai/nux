@@ -1,5 +1,5 @@
 {
-  "checksum": "012026d0300e1c263c34a73dda4220f0e80132dd5a5241c4914a743ab6b851b0",
+  "checksum": "01168ba819f338fbd14c9c4ec52bc030c56c9239b94ca74342660e70d87f191a",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5449,6 +5449,33 @@
       ],
       "version": "0.1.0"
     },
+    "nuxie-model3d 0.1.0": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "serde 1.0.228",
+            "target": "serde"
+          },
+          {
+            "id": "serde_json 1.0.150",
+            "target": "serde_json"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "nuxie_model3d",
+      "name": "nuxie-model3d",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nuxie_model3d",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
     "nuxie-ore-metal 0.1.0": {
       "common_attrs": {
         "crate_features": [
@@ -8218,6 +8245,7 @@
       "common_attrs": {
         "crate_features": [
           "default",
+          "raw_value",
           "std"
         ],
         "deps": {
@@ -11798,6 +11826,7 @@
     "nuxie-codegen 0.1.0": "bazel/native-tools-cargo/nuxie-codegen",
     "nuxie-image-codec 0.1.0": "bazel/native-tools-cargo/nuxie-image-codec",
     "nuxie-luau-vm 0.1.0": "bazel/native-tools-cargo/nuxie-luau-vm",
+    "nuxie-model3d 0.1.0": "bazel/native-tools-cargo/nuxie-model3d",
     "nuxie-ore-metal 0.1.0": "bazel/native-tools-cargo/nuxie-ore-metal",
     "nuxie-project-data 0.1.0": "bazel/native-tools-cargo/nuxie-project-data",
     "nuxie-project-data-scripting 0.1.0": "bazel/native-tools-cargo/nuxie-project-data-scripting",

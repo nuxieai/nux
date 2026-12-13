@@ -1,0 +1,46 @@
+{
+  "name": "ShaderInputVec4",
+  "key": {
+    "int": 63006,
+    "string": "shaderinputvec4"
+  },
+  "extends": "custom_property.json",
+  "properties": {
+    "x": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63036
+      },
+      "bindable": true,
+      "animates": true
+    },
+    "y": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63037
+      },
+      "bindable": true,
+      "animates": true
+    },
+    "z": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63038
+      },
+      "bindable": true,
+      "animates": true
+    },
+    "w": {
+      "type": "double",
+      "initialValue": "0",
+      "key": {
+        "int": 63039
+      },
+      "bindable": true,
+      "animates": true
+    }
+  }
+}
