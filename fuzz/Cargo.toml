@@ -14,8 +14,11 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 nuxie-binary = { path = "../crates/nuxie-binary" }
+nuxie-luau-vm = { path = "../crates/nuxie-luau-vm" }
 nuxie-render-api = { path = "../crates/nuxie-render-api" }
 nuxie-runtime = { path = "../crates/nuxie-runtime" }
+nuxie-script-signature = { path = "../crates/nuxie-script-signature" }
+nuxie-scripting = { path = "../crates/nuxie-scripting" }
 
 [lib]
 path = "src/lib.rs"
@@ -41,6 +44,34 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_luau_bytecode_run"
+path = "fuzz_targets/fuzz_luau_bytecode_run.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_luau_envelope_and_verify"
+path = "fuzz_targets/fuzz_luau_envelope_and_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_luau_scriptvm_hostile"
+path = "fuzz_targets/fuzz_luau_scriptvm_hostile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_luau_compile"
+path = "fuzz_targets/fuzz_luau_compile.rs"
+test = false
+doc = false
+bench = false
+
 # Keep some debug info in the fuzz binaries so crash backtraces are readable.
 [profile.release]
 debug = 1
@@ -52,6 +83,10 @@ debug = 1
 # propagate through path dependencies.
 [patch.crates-io]
 jpeg-decoder = { path = "../vendor/jpeg-decoder-0.3.2-rive-v9f" }
+luaur-ast = { path = "../vendor/luaur-ast-0.1.8" }
+luaur-bytecode = { path = "../vendor/luaur-bytecode-0.1.8" }
+luaur-common = { path = "../vendor/luaur-common-0.1.8" }
+luaur-compiler = { path = "../vendor/luaur-compiler-0.1.8" }
 skrifa = { path = "../vendor/skrifa-0.45.1-rive-harfbuzz" }
 symphonia-bundle-flac = { path = "../vendor/symphonia-bundle-flac-0.5.5" }
 symphonia-bundle-mp3 = { path = "../vendor/symphonia-bundle-mp3-0.5.5" }

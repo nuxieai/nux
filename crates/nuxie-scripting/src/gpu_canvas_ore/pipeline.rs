@@ -109,7 +109,7 @@ fn make_bind_group(
         samplerCount: samplers.len() as u32,
         label: None,
     };
-    let mut ctx = context.borrow_mut();
+    let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
     ctx.clearLastError();
     let value = ctx.makeBindGroup(&desc);
     resource_result(&*ctx, value, "GPUBindGroup.new", "bind group")
@@ -408,7 +408,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             } else {
                 (
                     auto_layouts(
-                        &mut *context.borrow_mut(),
+                        &mut *crate::SafeRefCell::safe_borrow_mut(&*context)?,
                         desc.vertexModule
                             .and_then(|module| module.shaderModuleBase()),
                         desc.vertexEntryPoint,
@@ -436,7 +436,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         }
         desc.sampleCount = number(&table, loan, "sampleCount", 1.0)? as u32;
         let mut error = String::new();
-        let mut ctx = context.borrow_mut();
+        let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
         check_guard(|error| {
             nuxie_ore_metal::script_guards::validateVertexLayout(Some(&*ctx), &desc, Some(error))
         })?;

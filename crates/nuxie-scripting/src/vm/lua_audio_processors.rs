@@ -26,7 +26,12 @@ struct ProcessorOwnerInner {
 impl ProcessorOwnerInner {
     fn dispose(&self) {
         self.disposed.set(true);
-        for processor in self.processors.borrow_mut().drain(..) {
+        let drained: Vec<_> = self
+            .processors
+            .try_borrow_mut()
+            .map(|mut processors| processors.drain(..).collect())
+            .unwrap_or_default();
+        for processor in drained {
             processor.handle.stop();
             processor.handle.abandon_notifications();
         }
@@ -58,9 +63,7 @@ impl ProcessorOwner {
         if self.0.disposed.get() {
             return Err(Error::runtime("audio processor owner has been disposed"));
         }
-        self.0
-            .processors
-            .borrow_mut()
+        crate::SafeRefCell::safe_borrow_mut(&self.0.processors)?
             .retain(|processor| !processor.can_release());
         Ok(())
     }
@@ -102,25 +105,23 @@ fn live_processors(lua: &Lua, owner: &ProcessorOwner) -> usize {
         owners.push(owner.clone());
     }
     owners.iter().fold(0usize, |count, owner| {
-        let live = owner
-            .0
-            .processors
-            .borrow()
-            .iter()
-            .filter(|processor| matches!(processor.handle.state(), "starting" | "running"))
-            .count();
+        let live = owner.0.processors.try_borrow().map_or(0, |processors| {
+            processors
+                .iter()
+                .filter(|processor| matches!(processor.handle.state(), "starting" | "running"))
+                .count()
+        });
         count.saturating_add(live)
     })
 }
 fn live_owners(lua: &Lua) -> Vec<ProcessorOwner> {
     lua.app_data_ref::<VmOwners>()
-        .map(|owners| {
-            owners
-                .0
-                .borrow()
-                .iter()
-                .filter_map(WeakProcessorOwner::upgrade)
-                .collect()
+        .and_then(|owners| {
+            owners.0.try_borrow().ok().map(|list| {
+                list.iter()
+                    .filter_map(WeakProcessorOwner::upgrade)
+                    .collect()
+            })
         })
         .unwrap_or_default()
 }
@@ -133,10 +134,14 @@ pub(super) fn processors(lua: &Lua) -> Vec<ProcessorHandle> {
             owner
                 .0
                 .processors
-                .borrow()
-                .iter()
-                .map(|p| p.handle.clone())
-                .collect::<Vec<_>>()
+                .try_borrow()
+                .map(|processors| {
+                    processors
+                        .iter()
+                        .map(|p| p.handle.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
         })
         .collect()
 }
@@ -145,9 +150,8 @@ pub(super) fn has_pending_work(lua: &Lua) -> bool {
         owner
             .0
             .processors
-            .borrow()
-            .iter()
-            .any(|processor| processor.pending())
+            .try_borrow()
+            .is_ok_and(|processors| processors.iter().any(|processor| processor.pending()))
     })
 }
 /// Deliver processor events on the ordinary script thread. Release registry
@@ -156,7 +160,14 @@ pub(super) fn poll(lua: &Lua) -> bool {
     let owners = live_owners(lua);
     let processors: Vec<Rc<OwnedProcessor>> = owners
         .iter()
-        .flat_map(|owner| owner.0.processors.borrow().clone())
+        .flat_map(|owner| {
+            owner
+                .0
+                .processors
+                .try_borrow()
+                .map(|processors| processors.clone())
+                .unwrap_or_default()
+        })
         .collect();
     let logging = lua
         .app_data_ref::<super::logging_scripting_context::LoggingScriptingContext>()
@@ -191,23 +202,26 @@ pub(super) fn poll(lua: &Lua) -> bool {
         }
     }
     for owner in owners {
-        owner
-            .0
-            .processors
-            .borrow_mut()
-            .retain(|processor| !processor.can_release());
+        if let Ok(mut processors) = owner.0.processors.try_borrow_mut() {
+            processors.retain(|processor| !processor.can_release());
+        }
     }
     changed
 }
 
 pub(super) fn shutdown(lua: &Lua) {
     if let Some(owners) = lua.app_data_ref::<VmOwners>() {
-        for owner in owners
+        let drained: Vec<_> = owners
             .0
-            .borrow_mut()
-            .drain(..)
-            .filter_map(|owner| owner.upgrade())
-        {
+            .try_borrow_mut()
+            .map(|mut owners| {
+                owners
+                    .drain(..)
+                    .filter_map(|owner| owner.upgrade())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for owner in drained {
             owner.dispose();
         }
     }
@@ -248,16 +262,26 @@ pub(super) fn replace_module(
     match bytecode {
         Some(bytecode) => {
             if let Some(modules) = lua.app_data_ref::<ProcessorModules>() {
-                return modules.0.borrow_mut().insert(name.to_owned(), bytecode);
+                return modules
+                    .0
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut map| map.insert(name.to_owned(), bytecode));
             }
             let modules = ProcessorModules::default();
-            modules.0.borrow_mut().insert(name.to_owned(), bytecode);
+            if let Ok(mut map) = modules.0.try_borrow_mut() {
+                map.insert(name.to_owned(), bytecode);
+            }
             lua.set_app_data(modules);
             None
         }
-        None => lua
-            .app_data_ref::<ProcessorModules>()
-            .and_then(|modules| modules.0.borrow_mut().remove(name)),
+        None => lua.app_data_ref::<ProcessorModules>().and_then(|modules| {
+            modules
+                .0
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut map| map.remove(name))
+        }),
     }
 }
 
@@ -508,7 +532,11 @@ impl UserData for ScriptedPcmReader {
 
 pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
     if lua.app_data_ref::<ProcessorSharedBudget>().is_none() {
-        lua.set_app_data(ProcessorSharedBudget(Arc::new(SharedBudget::default())));
+        let host_budget = super::host_memory_budget::HostMemoryBudget::for_lua(lua)?;
+        lua.set_app_data(ProcessorSharedBudget(Arc::new(SharedBudget::with_parent(
+            super::luau_audio_shared::DEFAULT_SHARED_BUDGET,
+            host_budget,
+        ))));
     }
     if lua.app_data_ref::<VmOwners>().is_none() {
         lua.set_app_data(VmOwners::default());
@@ -626,7 +654,8 @@ pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
             }
             let modules = lua
                 .app_data_ref::<ProcessorModules>()
-                .map(|modules| modules.0.borrow().clone())
+                .map(|modules| crate::SafeRefCell::safe_borrow(&modules.0).map(|map| map.clone()))
+                .transpose()?
                 .unwrap_or_default();
             if !modules.contains_key(&name) {
                 return Err(Error::runtime(format!(
@@ -653,17 +682,15 @@ pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
             .map_err(Error::runtime)?;
             // Retain ownership before allocating the public handle: any subsequent
             // Lua allocation failure is covered by script-instance cleanup.
-            owner
-                .0
-                .processors
-                .borrow_mut()
-                .push(Rc::new(OwnedProcessor {
+            crate::SafeRefCell::safe_borrow_mut(&owner.0.processors)?.push(Rc::new(
+                OwnedProcessor {
                     handle: processor.clone(),
                     observed_state: Cell::new("starting"),
                     failure_reported: Cell::new(false),
-                }));
+                },
+            ));
             if let Some(owners) = lua.app_data_ref::<VmOwners>() {
-                let mut tracked = owners.0.borrow_mut();
+                let mut tracked = crate::SafeRefCell::safe_borrow_mut(&owners.0)?;
                 tracked.retain(|owner| owner.0.strong_count() != 0);
                 if !tracked
                     .iter()

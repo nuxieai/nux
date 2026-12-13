@@ -1,5 +1,6 @@
 //! Stateless GPUTarget userdata, read live from the script's ORE context.
 use super::*;
+use crate::SafeRefCell;
 use crate::luau::FromLua;
 
 pub(super) struct Target;
@@ -8,8 +9,11 @@ pub(crate) fn target_userdata(lua: &Lua) -> Result<Option<AnyUserData>> {
     let Some(context) = RendererBindings::for_lua(lua).and_then(|b| b.ore_context()) else {
         return Ok(None);
     };
-    if !context.borrow().isRecording() || !context.borrow().exposesTarget() {
-        return Ok(None);
+    {
+        let ctx = context.safe_borrow()?;
+        if !ctx.isRecording() || !ctx.exposesTarget() {
+            return Ok(None);
+        }
     }
     const KEY: &str = "rive.gpuTarget";
     if let Some(target) = lua.named_registry_value::<Option<AnyUserData>>(KEY)? {
@@ -20,10 +24,11 @@ pub(crate) fn target_userdata(lua: &Lua) -> Result<Option<AnyUserData>> {
     Ok(Some(target))
 }
 
-fn view(lua: &Lua) -> Option<AnyResourceHandle> {
-    RendererBindings::for_lua(lua)
-        .and_then(|b| b.ore_context())
-        .and_then(|context| context.borrow_mut().targetView())
+fn view(lua: &Lua) -> Result<Option<AnyResourceHandle>> {
+    let Some(context) = RendererBindings::for_lua(lua).and_then(|b| b.ore_context()) else {
+        return Ok(None);
+    };
+    Ok(context.safe_borrow_mut()?.targetView())
 }
 
 /// Read the target view's texture; `None` when the host exposes no view.
@@ -31,7 +36,7 @@ fn read_texture<R>(
     lua: &Lua,
     read: impl FnOnce(&AnyResourceHandle) -> Option<R>,
 ) -> Result<Option<R>> {
-    let Some(view) = view(lua) else {
+    let Some(view) = view(lua)? else {
         return Ok(None);
     };
     Ok(read(viewed_texture(&view)?))
@@ -54,7 +59,7 @@ impl UserData for Target {
             Ok(read_texture(lua, |texture| texture.sampleCount())?.unwrap_or(1))
         });
         fields.add_field_method_get("view", |lua, _| {
-            view(lua)
+            view(lua)?
                 .map(|resource| {
                     lua.create_userdata(TextureView {
                         resource,
@@ -70,7 +75,7 @@ impl UserData for Target {
         methods.add_method_lent("beginRenderPass", |lua, _, mut loan, descriptor: Value| {
             let context = super::canvas::check_begin_pass(lua, "GPUTarget")?;
             let table = Table::from_lua(descriptor, lua)?;
-            let target = context.borrow_mut().targetView();
+            let target = context.safe_borrow_mut()?.targetView();
             // luaur propagates errors as Result: the owned view drops on every
             // error path, including descriptor callbacks and stale-view errors.
             super::canvas::begin_pass(

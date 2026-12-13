@@ -243,7 +243,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 .and_then(|entry| entry.module.shaderModuleBase())
         };
         let binding_map = bindingMapForStages(shader.vertex_module(), fragment_module);
-        let mut context = context.borrow_mut();
+        let mut context = crate::SafeRefCell::safe_borrow_mut(&*context)?;
         let resource = makeBindGroupLayoutFromBindingMap(
             &mut *context,
             &binding_map,

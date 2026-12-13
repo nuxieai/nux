@@ -80,13 +80,13 @@ impl ScriptedImage {
     pub(crate) fn from_render_canvas(
         canvas: RenderCanvasHandle,
         charge: Option<crate::gpu_canvas::ore::GpuCharge>,
-    ) -> Self {
-        let image = canvas.borrow().render_image();
-        Self {
+    ) -> Result<Self> {
+        let image = crate::SafeRefCell::safe_borrow(&*canvas)?.render_image();
+        Ok(Self {
             source_canvas: Some(canvas),
             canvas_charge: charge,
             ..Self::from_render_image_rc(image)
-        }
+        })
     }
 
     /// A picture that always shows the video controller's current frame.
@@ -254,7 +254,11 @@ pub(super) fn report_image_lookup_miss(lua: &Lua, name: &str, undecoded: bool) {
             reports
         }
     };
-    if !reports.0.borrow_mut().insert((name.to_owned(), undecoded)) {
+    if !reports
+        .0
+        .try_borrow_mut()
+        .is_ok_and(|mut reports| reports.insert((name.to_owned(), undecoded)))
+    {
         return;
     }
     let Some(logging) = lua
@@ -312,8 +316,8 @@ pub(crate) fn report_shader_lookup_miss(lua: &Lua, name: &str, reason: &str) {
     };
     if !reports
         .0
-        .borrow_mut()
-        .insert((name.to_owned(), reason.to_owned()))
+        .try_borrow_mut()
+        .is_ok_and(|mut reports| reports.insert((name.to_owned(), reason.to_owned())))
     {
         return;
     }

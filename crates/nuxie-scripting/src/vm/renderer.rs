@@ -135,8 +135,11 @@ fn non_finite_gradient(values: &[(&str, f32)], positions: &[f32]) -> Option<Stri
     }
     positions
         .iter()
-        .position(|position| !position.is_finite())
-        .map(|index| format!("its stop {} position ({})", index + 1, positions[index]))
+        .enumerate()
+        .find(|(_, position)| !position.is_finite())
+        .map(|(index, position)| {
+            format!("its stop {} position ({position})", index.saturating_add(1))
+        })
 }
 
 impl UserData for ScriptedGradient {}

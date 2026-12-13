@@ -804,6 +804,11 @@ impl<L: LoanFamily> Vm<L> {
         old
     }
 
+    /// Configures the clock mode used by `os.clock`, `os.time()` and `os.date()`.
+    pub fn set_clock_mode(&mut self, mode: crate::limits::ClockMode) {
+        self.core.set_clock_mode(mode);
+    }
+
     /// Sets the memory limit in bytes (`None`: unlimited) and returns the
     /// previous one ([`Core::set_memory_limit`], here for `Vm` callers:
     /// a method reached through `DerefMut` cannot take a second borrow in
@@ -1898,6 +1903,32 @@ impl Buffer {
             .ok_or_else(|| Error::Host("buffer access out of bounds".to_owned()))?;
         target.copy_from_slice(data);
         Ok(())
+    }
+
+    /// Copies `dst.len()` bytes starting at `offset` into `dst` without allocating.
+    pub fn copy_range<L: LoanFamily>(
+        &self,
+        vm: &Vm<L>,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        let bytes = vm.heap.buffer(self.id(vm)?);
+        let source = offset
+            .checked_add(dst.len())
+            .and_then(|end| bytes.get(offset..end))
+            .ok_or_else(|| Error::Host("buffer access out of bounds".to_owned()))?;
+        dst.copy_from_slice(source);
+        Ok(())
+    }
+
+    /// Borrows the bytes in place without copying: `f` cannot reach the VM.
+    pub fn with_bytes<L: LoanFamily, R>(
+        &self,
+        vm: &Vm<L>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, Error> {
+        let id = self.id(vm)?;
+        Ok(f(vm.heap.buffer(id)))
     }
 
     /// The bytes in place (seam item 10): `f` cannot reach the VM.

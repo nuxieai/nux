@@ -58,7 +58,10 @@ pub(super) fn register(
         let mut pending = BTreeSet::new();
         let mut unblocked_in_batch = vec![false; scripts.len()];
         for index in 0..scripts.len() {
-            if !matches!(vm.registered_module(scripts[index].name)?, Value::Nil) {
+            let Some(script) = scripts.get(index) else {
+                continue;
+            };
+            if !matches!(vm.registered_module(script.name)?, Value::Nil) {
                 continue;
             }
             attempt(
@@ -100,10 +103,14 @@ pub(super) fn register(
             // Retry when all recorded missing dependencies cleared OR when the
             // script's uncaught blocking dependency completed earlier in this
             // batch (even if optional `pcall(require, ...)` probes remain in `deps`).
-            if deps.pairs::<String, bool>().next().is_some() && !unblocked_in_batch[index] {
+            if deps.pairs::<String, bool>().next().is_some()
+                && !unblocked_in_batch.get(index).copied().unwrap_or(false)
+            {
                 continue;
             }
-            unblocked_in_batch[index] = false;
+            if let Some(flag) = unblocked_in_batch.get_mut(index) {
+                *flag = false;
+            }
             attempt(
                 vm,
                 scripts,
@@ -324,16 +331,22 @@ fn attempt(
     }
     match registered {
         Ok(program) => {
-            results[index].completed = true;
-            results[index].program = program;
-            results[index].blocking_dependency = None;
-            results[index].error = None;
+            if let Some(entry) = results.get_mut(index) {
+                entry.completed = true;
+                entry.program = program;
+                entry.blocking_dependency = None;
+                entry.error = None;
+            }
             for (candidate_index, candidate) in scripts.iter().enumerate() {
                 let deps: Table = dependencies.raw_get(candidate.name)?;
                 deps.raw_set(script.name, Value::Nil)?;
-                if results[candidate_index].blocking_dependency.as_deref() == Some(script.name) {
-                    results[candidate_index].blocking_dependency = None;
-                    unblocked_in_batch[candidate_index] = true;
+                if let Some(candidate_result) = results.get_mut(candidate_index)
+                    && candidate_result.blocking_dependency.as_deref() == Some(script.name)
+                {
+                    candidate_result.blocking_dependency = None;
+                    if let Some(flag) = unblocked_in_batch.get_mut(candidate_index) {
+                        *flag = true;
+                    }
                 }
             }
             pending.remove(&index);
@@ -341,12 +354,14 @@ fn attempt(
         Err(error) => {
             let script_error = vm.script_error(error);
             let deps: Table = dependencies.raw_get(script.name)?;
-            results[index].blocking_dependency = if script_error.resource_code().is_none() {
-                uncaught_blocking_dependency(script_error.message(), &deps)?
-            } else {
-                None
-            };
-            results[index].error = Some(script_error);
+            if let Some(entry) = results.get_mut(index) {
+                entry.blocking_dependency = if script_error.resource_code().is_none() {
+                    uncaught_blocking_dependency(script_error.message(), &deps)?
+                } else {
+                    None
+                };
+                entry.error = Some(script_error);
+            }
         }
     }
     Ok(())

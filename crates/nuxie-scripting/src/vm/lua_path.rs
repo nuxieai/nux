@@ -449,13 +449,16 @@ fn next_contour(
     iter: &RefCell<ChargedContourIter>,
 ) -> Result<Option<(Rc<ContourMeasure>, HostMemoryCharge)>> {
     let mut charge = None;
-    let next = iter.borrow_mut().iter.get().next_admitted(|bytes| {
-        // A contour of no length is built and skipped: its tables are gone
-        // by now, so its charge goes before the next one's is taken.
-        drop(charge.take());
-        charge = Some(HostMemoryCharge::for_lua(lua, bytes)?);
-        Ok::<(), Error>(())
-    })?;
+    let next = crate::SafeRefCell::safe_borrow_mut(iter)?
+        .iter
+        .get()
+        .next_admitted(|bytes| {
+            // A contour of no length is built and skipped: its tables are gone
+            // by now, so its charge goes before the next one's is taken.
+            drop(charge.take());
+            charge = Some(HostMemoryCharge::for_lua(lua, bytes)?);
+            Ok::<(), Error>(())
+        })?;
     Ok(next.map(|measure| (measure, charge.unwrap_or_default())))
 }
 

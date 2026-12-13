@@ -89,14 +89,14 @@ impl UserData for Pass {
         methods.add_method_mut("setPipeline",|lua,this,data:Value| {
             if !this.validate()? { return Ok(()); }let data=AnyUserData::from_lua(data,lua)?;let pipeline=data.borrow::<Pipeline>()?;
             if pipeline.sample_count!=this.sample_count {return Err(Error::runtime(format!("pipeline sampleCount ({}) does not match render pass sampleCount ({}) — recreate the pipeline with matching sampleCount",pipeline.sample_count,this.sample_count)));}
-            let context=context(lua)?;context.borrow().clearLastError();
+            let context=context(lua)?;crate::SafeRefCell::safe_borrow(&*context)?.clearLastError();
             if let Some(pass) = this.pass() { pass.setPipeline(Some(&pipeline.resource)); }
             if let Some(groups) = this.deferred_bind_groups.as_mut()
                 && let Some(pass) = this.pass.as_deref_mut()
             {
                 groups.flush(pass);
             }
-            let error=context.borrow().lastError();if !error.is_empty(){return Err(Error::runtime(format!("setPipeline: {error}")));}
+            let error=crate::SafeRefCell::safe_borrow(&*context)?.lastError();if !error.is_empty(){return Err(Error::runtime(format!("setPipeline: {error}")));}
             this.draw_bindings.setPipeline(Some(&pipeline.resource));
             this.pipeline_set=true;Ok(())
         });
@@ -154,7 +154,12 @@ impl UserData for Pass {
                 for index in 1..=offsets.raw_len() {let offset=number_value(lua,offsets.raw_get::<Value>(index)?,0.0)? as u32;values.push(offset);}
             }
             let context = RendererBindings::for_lua(lua).and_then(|bindings| bindings.ore_context());
-            let alignment = scriptDynamicOffsetAlignment(context.as_ref().map(|ctx| ctx.borrow()).as_deref());
+            let borrowed_context = context
+                .as_ref()
+                .map(|ctx| crate::SafeRefCell::safe_borrow(&**ctx))
+                .transpose()?;
+            let alignment = scriptDynamicOffsetAlignment(borrowed_context.as_deref());
+            drop(borrowed_context);
             let mut message = String::new();
             if !validateSetBindGroup(group, bg.resource.bindGroupBase(), Some(&values), values.len() as u32, alignment, Some(&mut message)) {
                 // C++ copies this shared guard message into a 256-byte buffer.
@@ -167,10 +172,10 @@ impl UserData for Pass {
                 this.hold_group(&bg);
                 return Ok(());
             }
-            if let Some(context) = context.as_ref() { context.borrow().clearLastError(); }
+            if let Some(context) = context.as_ref() { crate::SafeRefCell::safe_borrow(&**context)?.clearLastError(); }
             if let Some(pass) = this.pass() { pass.setBindGroup(group,Some(&bg.resource),if values.is_empty(){None}else{Some(&values)},values.len() as u32); }
             if let Some(context) = context.as_ref() {
-                let error = context.borrow().lastError();
+                let error = crate::SafeRefCell::safe_borrow(&**context)?.lastError();
                 if !error.is_empty() { return Err(Error::runtime(format!("setBindGroup: {error}"))); }
             }
             this.draw_bindings.setBindGroup(group, Some(&bg.resource));
@@ -247,7 +252,7 @@ impl UserData for Pass {
                 let first = number_value(lua, first, 0.0)? as u32;
                 let first_instance = number_value(lua, first_instance, 0.0)? as u32;
                 let context = context(lua)?;
-                let ctx = context.borrow();
+                let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
                 if first_instance > 0 && ctx.featuresKnown() && !ctx.features().drawBaseInstance {
                     return Err(Error::runtime(first_instance_message(
                         "draw",
@@ -283,7 +288,7 @@ impl UserData for Pass {
                 let base = number_value(lua, base, 0.0)? as i32;
                 let first_instance = number_value(lua, first_instance, 0.0)? as u32;
                 let context = context(lua)?;
-                let ctx = context.borrow();
+                let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
                 if ctx.featuresKnown() && !ctx.features().drawBaseInstance {
                     if base != 0 {
                         return Err(Error::runtime(base_vertex_message("drawIndexed", base)));

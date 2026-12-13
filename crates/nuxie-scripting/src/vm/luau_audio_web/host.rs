@@ -113,10 +113,16 @@ pub(super) fn now() -> f64 {
     0.0
 }
 
+/// Upper bound on a single JSON request buffer crossing the wasm host boundary.
+const MAX_KERNEL_BUFFER_BYTES: usize = 64 << 20;
+
 /// Hands JS an owned, zeroed buffer of `length` bytes for one request, or
 /// null when it cannot be allocated. JS owns it until it passes the same
 /// address and length to `free`.
 pub fn alloc(length: usize) -> *mut u8 {
+    if length > MAX_KERNEL_BUFFER_BYTES {
+        return std::ptr::null_mut();
+    }
     let mut buffer = Vec::new();
     if buffer.try_reserve_exact(length).is_err() {
         return std::ptr::null_mut();
@@ -131,6 +137,9 @@ pub fn alloc(length: usize) -> *mut u8 {
 /// `alloc` (the length passed to it), not freed before, and JS must not use
 /// the buffer after this call.
 pub unsafe fn free(pointer: *mut u8, length: usize) {
+    if pointer.is_null() || length > MAX_KERNEL_BUFFER_BYTES {
+        return;
+    }
     // SAFETY: by the contract above, these are the raw parts of a live
     // `Box<[u8]>` that `alloc` leaked, so rebuilding and dropping it frees
     // it once.
@@ -144,6 +153,12 @@ pub unsafe fn free(pointer: *mut u8, length: usize) {
 /// memory (normally a buffer from `alloc`), and JS must not write them during
 /// the call.
 pub unsafe fn kernel_request(pointer: *const u8, length: usize) -> *const u8 {
+    if length == 0 {
+        return super::run_kernel_request(&[]);
+    }
+    if pointer.is_null() || length > MAX_KERNEL_BUFFER_BYTES {
+        return super::run_kernel_request(b"{\"op\":\"invalid\"}");
+    }
     // SAFETY: by the contract above, the bytes are readable, initialized
     // and unchanged for this call, which copies what it keeps.
     let input = unsafe { std::slice::from_raw_parts(pointer, length) };

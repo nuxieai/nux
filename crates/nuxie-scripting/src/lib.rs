@@ -16,6 +16,18 @@
 // texture wraps lane D4 left (`shader_asset`, `gpu_canvas_ore`), and test
 // helpers that call the compiler's C entry point (stage 2).
 #![deny(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
 
 pub mod envelope;
 
@@ -44,3 +56,40 @@ pub use vm::{BytecodeValidationError, validate_executable_luau_bytecode};
 /// arguments or builds return values (`vm::ScriptVm::lua` returns this `Lua`).
 #[cfg(feature = "luau-host")]
 pub use crate::luau::{Lua, Value};
+
+/// Non-panicking `RefCell` borrow helpers for host bindings so re-entrant
+/// callbacks raise an ordinary Lua error instead of aborting.
+#[cfg(feature = "luau-host")]
+pub(crate) trait SafeRefCell<T: ?Sized> {
+    fn safe_borrow(&self) -> crate::luau::Result<std::cell::Ref<'_, T>>;
+    fn safe_borrow_mut(&self) -> crate::luau::Result<std::cell::RefMut<'_, T>>;
+}
+
+#[cfg(feature = "luau-host")]
+impl<T: ?Sized> SafeRefCell<T> for std::cell::RefCell<T> {
+    #[inline]
+    fn safe_borrow(&self) -> crate::luau::Result<std::cell::Ref<'_, T>> {
+        self.try_borrow()
+            .map_err(|_| crate::luau::Error::runtime("re-entrant borrow of host scripting state"))
+    }
+
+    #[inline]
+    fn safe_borrow_mut(&self) -> crate::luau::Result<std::cell::RefMut<'_, T>> {
+        self.try_borrow_mut().map_err(|_| {
+            crate::luau::Error::runtime("re-entrant mutable borrow of host scripting state")
+        })
+    }
+}
+
+#[cfg(feature = "luau-host")]
+impl<T: ?Sized> SafeRefCell<T> for std::rc::Rc<std::cell::RefCell<T>> {
+    #[inline]
+    fn safe_borrow(&self) -> crate::luau::Result<std::cell::Ref<'_, T>> {
+        (**self).safe_borrow()
+    }
+
+    #[inline]
+    fn safe_borrow_mut(&self) -> crate::luau::Result<std::cell::RefMut<'_, T>> {
+        (**self).safe_borrow_mut()
+    }
+}

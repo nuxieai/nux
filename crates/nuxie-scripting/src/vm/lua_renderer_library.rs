@@ -53,38 +53,46 @@ impl RendererBindings {
     }
 
     pub(crate) fn register_open_canvas_frame(&self, canvas: AnyUserData) {
-        let mut open = self.open_canvas_frames.borrow_mut();
-        let token = open.next_token;
-        open.next_token = token.wrapping_add(1);
-        open.frames.push(OpenCanvasFrame { token, canvas });
+        if let Ok(mut open) = self.open_canvas_frames.try_borrow_mut() {
+            let token = open.next_token;
+            open.next_token = token.wrapping_add(1);
+            open.frames.push(OpenCanvasFrame { token, canvas });
+        }
     }
 
     pub(crate) fn unregister_open_canvas_frame(&self, canvas: &AnyUserData) {
-        let mut open = self.open_canvas_frames.borrow_mut();
-        if let Some(index) = open.frames.iter().position(|frame| &frame.canvas == canvas) {
+        if let Ok(mut open) = self.open_canvas_frames.try_borrow_mut()
+            && let Some(index) = open.frames.iter().position(|frame| &frame.canvas == canvas)
+        {
             open.frames.remove(index);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn open_canvas_frame_count(&self) -> usize {
-        self.open_canvas_frames.borrow().frames.len()
+        self.open_canvas_frames
+            .try_borrow()
+            .map_or(0, |open| open.frames.len())
     }
 
     pub(crate) fn next_open_canvas_frame_token(&self) -> u64 {
-        self.open_canvas_frames.borrow().next_token
+        self.open_canvas_frames
+            .try_borrow()
+            .map_or(0, |open| open.next_token)
     }
 
     pub(crate) fn take_open_canvas_frames_from(&self, token: u64) -> Vec<AnyUserData> {
         let mut taken = Vec::new();
-        self.open_canvas_frames.borrow_mut().frames.retain(|frame| {
-            if frame.token >= token {
-                taken.push(frame.canvas.clone());
-                false
-            } else {
-                true
-            }
-        });
+        if let Ok(mut open) = self.open_canvas_frames.try_borrow_mut() {
+            open.frames.retain(|frame| {
+                if frame.token >= token {
+                    taken.push(frame.canvas.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         taken
     }
 
@@ -117,13 +125,22 @@ impl RendererBindings {
     }
 
     pub(crate) fn set_render_context(&self, context: Option<PersistentFactoryContext>) {
-        self.routing.borrow_mut().render_context = context;
+        if let Ok(mut routing) = self.routing.try_borrow_mut() {
+            routing.render_context = context;
+        }
     }
     pub(crate) fn render_context_is_late_bound(&self) -> bool {
-        self.routing.borrow().render_context.is_none()
+        self.routing
+            .try_borrow()
+            .is_ok_and(|routing| routing.render_context.is_none())
     }
     pub(crate) fn render_context(&self) -> Option<PersistentFactoryContext> {
-        if let Some(context) = self.routing.borrow().render_context.clone() {
+        if let Some(context) = self
+            .routing
+            .try_borrow()
+            .ok()
+            .and_then(|routing| routing.render_context.clone())
+        {
             return Some(context);
         }
         self.render_context
@@ -140,9 +157,9 @@ impl RendererBindings {
         }
         // Upstream's final fallback uses only the explicitly supplied device.
         self.routing
-            .borrow()
-            .render_context
-            .clone()
+            .try_borrow()
+            .ok()
+            .and_then(|routing| routing.render_context.clone())
             .and_then(|mut context| context.ore())
     }
     pub(crate) fn deferred_canvas_host(&self) -> Option<DeferredCanvasHostHandle> {
@@ -165,7 +182,7 @@ impl RendererBindings {
             // Copied out, so the context is not borrowed while the table is
             // written.
             let features = {
-                let context = context.borrow();
+                let context = crate::SafeRefCell::safe_borrow(&*context)?;
                 context.featuresKnown().then(|| context.features())
             };
             let Some(features) = features else {

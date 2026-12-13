@@ -67,7 +67,11 @@ impl ScriptResourceGuard {
     }
 
     pub(crate) fn host_callback_failure(&self) -> Option<String> {
-        self.tracker.host_callback_failure.borrow().clone()
+        self.tracker
+            .host_callback_failure
+            .try_borrow()
+            .ok()
+            .and_then(|failure| failure.clone())
     }
 }
 
@@ -87,9 +91,15 @@ pub(super) struct ResourceLimitTracker {
 impl ResourceLimitTracker {
     pub(super) fn begin_cycle(&self) {
         self.tripped.set(None);
-        self.message.borrow_mut().take();
-        self.callback_failure.borrow_mut().take();
-        self.host_callback_failure.borrow_mut().take();
+        if let Ok(mut message) = self.message.try_borrow_mut() {
+            message.take();
+        }
+        if let Ok(mut failure) = self.callback_failure.try_borrow_mut() {
+            failure.take();
+        }
+        if let Ok(mut failure) = self.host_callback_failure.try_borrow_mut() {
+            failure.take();
+        }
         self.host_commands.set(0);
     }
 
@@ -115,7 +125,9 @@ impl ResourceLimitTracker {
             Some(terminal) => terminal,
             None => {
                 self.tripped.set(Some(limit));
-                *self.message.borrow_mut() = Some(message.into());
+                if let Ok(mut slot) = self.message.try_borrow_mut() {
+                    *slot = Some(message.into());
+                }
                 limit
             }
         };
@@ -123,8 +135,8 @@ impl ResourceLimitTracker {
     }
 
     fn error(&self, limit: ScriptResourceLimit) -> Error {
-        match self.message.borrow().as_ref() {
-            Some(message) => Error::runtime(message.clone()),
+        match self.message.try_borrow().ok().and_then(|slot| slot.clone()) {
+            Some(message) => Error::runtime(message),
             None => resource_limit_error(limit),
         }
     }
@@ -139,28 +151,35 @@ impl ResourceLimitTracker {
 
     pub(super) fn observe_callback_failure(&self, error: &Error) {
         self.observe_callback_diagnostic(error);
-        let mut failure = self.host_callback_failure.borrow_mut();
-        if failure.is_none() {
+        if let Ok(mut failure) = self.host_callback_failure.try_borrow_mut()
+            && failure.is_none()
+        {
             *failure = Some(error.to_string());
         }
     }
 
     pub(super) fn observe_callback_diagnostic(&self, error: &Error) {
-        let mut failure = self.callback_failure.borrow_mut();
-        if failure.is_none() {
+        if let Ok(mut failure) = self.callback_failure.try_borrow_mut()
+            && failure.is_none()
+        {
             *failure = Some(error.to_string());
         }
     }
 
     fn callback_failure(&self) -> Option<String> {
-        self.callback_failure.borrow().clone()
+        self.callback_failure
+            .try_borrow()
+            .ok()
+            .and_then(|failure| failure.clone())
     }
 
     fn record(&self, limit: ScriptResourceLimit) -> ScriptResourceLimit {
         match self.tripped.get() {
             Some(terminal) => terminal,
             None => {
-                self.message.borrow_mut().take();
+                if let Ok(mut slot) = self.message.try_borrow_mut() {
+                    slot.take();
+                }
                 self.tripped.set(Some(limit));
                 limit
             }

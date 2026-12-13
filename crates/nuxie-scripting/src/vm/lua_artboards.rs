@@ -162,14 +162,14 @@ impl UserData for ScriptedArtboard {
             Ok(())
         });
         fields.add_field_method_get("data", |lua, this| {
-            if let Some(data) = this.data.borrow().as_ref() {
+            if let Some(data) = crate::SafeRefCell::safe_borrow(&this.data)?.as_ref() {
                 return Ok(data.clone());
             }
             let data = match this.owner.artboard.data() {
                 Some(model) => Value::Table(create_scripted_view_model(lua, model)?),
                 None => Value::Nil,
             };
-            *this.data.borrow_mut() = Some(data.clone());
+            *crate::SafeRefCell::safe_borrow_mut(&this.data)? = Some(data.clone());
             Ok(data)
         });
     }

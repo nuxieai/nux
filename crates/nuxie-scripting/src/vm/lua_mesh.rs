@@ -337,7 +337,7 @@ impl ScriptedImageMeshInstances {
                 } else {
                     return None;
                 };
-                Some(format!("instance {}'s {name}", index + 1))
+                Some(format!("instance {}'s {name}", index.saturating_add(1)))
             })
     }
 
@@ -395,7 +395,9 @@ impl ScriptedImageMeshInstances {
         if !self.dirty {
             return;
         }
-        let mut instances = self.instances.borrow_mut();
+        let Ok(mut instances) = self.instances.try_borrow_mut() else {
+            return;
+        };
         let mirror = instances.edit(Some(self.staged.len()));
         for (slot, value) in mirror.iter_mut().zip(&self.staged) {
             *slot = *value;

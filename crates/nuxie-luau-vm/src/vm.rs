@@ -372,7 +372,11 @@ impl Core {
         limits.max_stack_slots = limits
             .max_stack_slots
             .min(u32::MAX.saturating_sub(1) as usize);
-        let mut heap = Heap::new(limits.max_memory_bytes, limits.max_string_bytes);
+        let mut heap = Heap::new_with_seed(
+            limits.max_memory_bytes,
+            limits.max_string_bytes,
+            limits.hash_seed,
+        );
         // The memory error message is the first string (heap.rs
         // `MEMORY_ERROR_MESSAGE`).
         let memerr = heap.intern(MEMORY_ERROR_TEXT)?;
@@ -689,28 +693,41 @@ impl Core {
         self.gc_step(kb)
     }
 
-    /// C++ `luaL_sandbox`: the library tables, the string metatable and
-    /// the global table become read-only, and the globals safe (imports
-    /// may be cached). The scripts then run with these globals; C++
-    /// `luaL_sandboxthread`, a writable global table per thread over them,
-    /// is the lane-6 API's `Vm::sandbox`.
+    /// Configures the clock mode used by `os.clock`, `os.time()` and `os.date()`.
+    pub fn set_clock_mode(&mut self, mode: crate::limits::ClockMode) {
+        self.limits.clock_mode = mode;
+    }
+
+    /// C++ `luaL_sandbox`: the library tables, the string and vector metatables,
+    /// any reachable sub-tables and metatables, and the global table become
+    /// read-only, and the globals safe (imports may be cached). The scripts then
+    /// run with these globals; C++ `luaL_sandboxthread`, a writable global table
+    /// per thread over them, is the lane-6 API's `Vm::sandbox`.
     pub fn sandbox_globals(&mut self) {
         let globals = self.exec.globals;
-        let mut cursor = 0usize;
-        let mut libs: Vec<TableId> = Vec::new();
-        while let Some((next, _, v)) = self.heap.table(globals).next_from(cursor) {
-            if let Value::Table(t) = v {
-                libs.push(t);
-            }
-            cursor = next;
-        }
-        for t in libs {
-            self.heap.table_mut(t).readonly = true;
-        }
+        let mut stack: Vec<TableId> = vec![globals];
         if let Some(mt) = self.string_meta {
-            self.heap.table_mut(mt).readonly = true;
+            stack.push(mt);
         }
-        self.heap.table_mut(globals).readonly = true;
+        if let Some(mt) = self.vector_meta {
+            stack.push(mt);
+        }
+        while let Some(t) = stack.pop() {
+            if self.heap.table(t).readonly {
+                continue;
+            }
+            self.heap.table_mut(t).readonly = true;
+            if let Some(mt) = self.heap.table(t).meta {
+                stack.push(mt);
+            }
+            let mut cursor = 0usize;
+            while let Some((next, _, v)) = self.heap.table(t).next_from(cursor) {
+                if let Value::Table(child) = v {
+                    stack.push(child);
+                }
+                cursor = next;
+            }
+        }
         self.heap.table_mut(globals).safeenv = true;
     }
 

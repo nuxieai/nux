@@ -69,14 +69,15 @@ impl Canvas {
             .ore_context()
             .ok_or_else(|| Error::runtime("GPU context not initialized"))?;
         #[allow(unsafe_code)]
-        let color_view = unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }
-            .ok_or_else(|| Error::runtime(format!("{caller} failed to wrap canvas texture")))?;
+        let color_view =
+            unsafe { crate::SafeRefCell::safe_borrow_mut(&*ore)?.wrapCanvasTextureInfo(info) }
+                .ok_or_else(|| Error::runtime(format!("{caller} failed to wrap canvas texture")))?;
         // The recorder registers the canvas with its frame when it wraps it.
-        keep_with_recording(&*ore.borrow(), &charge);
+        keep_with_recording(&*crate::SafeRefCell::safe_borrow(&*ore)?, &charge);
         let image = lua.create_userdata(ScriptedImage::from_render_canvas(
             Rc::clone(&canvas),
             Some(Rc::clone(&charge)),
-        ))?;
+        )?)?;
         self.canvas = Some(canvas);
         self.charge = Some(charge);
         self.color_view = Some(color_view);
@@ -104,14 +105,18 @@ impl Canvas {
         )
     }
     fn width(&self) -> u32 {
-        self.canvas
-            .as_ref()
-            .map_or(self.pending_width, |canvas| canvas.borrow().width())
+        self.canvas.as_ref().map_or(self.pending_width, |canvas| {
+            canvas
+                .try_borrow()
+                .map_or(self.pending_width, |canvas| canvas.width())
+        })
     }
     fn height(&self) -> u32 {
-        self.canvas
-            .as_ref()
-            .map_or(self.pending_height, |canvas| canvas.borrow().height())
+        self.canvas.as_ref().map_or(self.pending_height, |canvas| {
+            canvas
+                .try_borrow()
+                .map_or(self.pending_height, |canvas| canvas.height())
+        })
     }
 }
 impl UserData for Canvas {
@@ -180,7 +185,9 @@ impl UserData for Canvas {
                 return Ok(());
             }
             if this.canvas.as_ref().is_some_and(|canvas| {
-                canvas.borrow().width() == width && canvas.borrow().height() == height
+                canvas
+                    .try_borrow()
+                    .is_ok_and(|canvas| canvas.width() == width && canvas.height() == height)
             }) {
                 return Ok(());
             }
@@ -227,7 +234,7 @@ pub(super) fn check_begin_pass(lua: &Lua, type_name: &str) -> Result<OreContextH
             "{type_name}:beginRenderPass() requires a GPU context"
         ))
     })?;
-    if !context.borrow().isRecording() {
+    if !crate::SafeRefCell::safe_borrow(&*context)?.isRecording() {
         return Err(Error::runtime(format!(
             "{type_name}:beginRenderPass() requires the deferred recorder"
         )));
@@ -393,13 +400,13 @@ pub(super) fn begin_pass(
             clearColor: *clear,
         };
     }
-    context.borrow().clearLastError();
+    crate::SafeRefCell::safe_borrow(&*context)?.clearLastError();
     let pass = nuxie_ore_metal::ore_cmd::ore_deferred_render_pass::beginRecordedRenderPass(
         context.clone(),
         &desc,
     );
     if pass.is_none() {
-        let error = context.borrow().lastError();
+        let error = crate::SafeRefCell::safe_borrow(&*context)?.lastError();
         if !error.is_empty() {
             return Err(Error::runtime(format!("beginRenderPass: {error}")));
         }

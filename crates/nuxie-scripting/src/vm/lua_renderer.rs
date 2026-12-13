@@ -450,7 +450,8 @@ impl UserData for ScriptedRenderer {
                 this.bindings.with_factory(|factory| {
                     let render_path = path.render_path(factory);
                     this.with_renderer_mut(loan, |renderer| {
-                        renderer.draw_path(render_path, paint.render_paint.borrow().as_ref());
+                        let paint = crate::SafeRefCell::safe_borrow(&paint.render_paint)?;
+                        renderer.draw_path(render_path, paint.as_ref());
                         Ok(())
                     })
                 })

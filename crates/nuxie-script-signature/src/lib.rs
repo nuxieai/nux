@@ -4,6 +4,19 @@
 //! links the same C verification functions, without the unrelated platform RNG
 //! and key-generation translation units.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
+
 pub const SIGNATURE_BYTES: usize = 64;
 pub const PUBLIC_KEY_BYTES: usize = 32;
 pub const CONTEXT_BYTES: usize = 8;

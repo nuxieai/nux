@@ -95,7 +95,7 @@ pub use hosted::{
     Host, HostContPtr, HostEntry, HostFnPtr, HostPlainPtr, HostedVm, Lent, LoanFamily, NoLoan,
     PlainCtx,
 };
-pub use limits::Limits;
+pub use limits::{ClockMode, Limits};
 pub use native::HostFnId;
 pub use roots::Root;
 pub use stack::{Stack, Type};

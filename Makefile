@@ -336,7 +336,7 @@ luau-abort-gate:
 # Library targets only (src/); deliberately NOT tests and NOT tools/ or
 # nuxie-scripting. NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing
 # flags leak to dependency crates; the per-crate lints tables scope correctly.
-LINT_GATE_DENY_CRATES = nuxie nuxie-schema nuxie-luau-vm
+LINT_GATE_DENY_CRATES = nuxie nuxie-schema nuxie-luau-vm nuxie-scripting nuxie-script-signature nuxie-project-data-scripting
 LINT_GATE_WARN_CRATES = nuxie-audio nuxie-runtime nuxie-binary nuxie-ore-metal nux-capi
 
 .PHONY: lint-gate

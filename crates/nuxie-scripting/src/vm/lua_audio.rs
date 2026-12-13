@@ -89,40 +89,44 @@ impl ScriptedAudioAssets {
     }
 
     pub(super) fn register(&self, name: &str, source: Arc<AudioSource>) {
-        self.direct
-            .borrow_mut()
-            .entry(name.to_owned())
-            .or_default()
-            .push(source);
+        if let Ok(mut direct) = self.direct.try_borrow_mut() {
+            direct.entry(name.to_owned()).or_default().push(source);
+        }
     }
 
     pub(super) fn set_file_owners(&self, owners: Arc<RuntimeAudioAssetOwners>) {
-        *self.owners.borrow_mut() = Some(owners);
+        if let Ok(mut slot) = self.owners.try_borrow_mut() {
+            *slot = Some(owners);
+        }
     }
 
     pub(super) fn register_file_asset(&self, name: &str, global_id: u32) {
-        self.file_assets
-            .borrow_mut()
-            .entry(name.to_owned())
-            .or_default()
-            .push(global_id);
+        if let Ok(mut assets) = self.file_assets.try_borrow_mut() {
+            assets.entry(name.to_owned()).or_default().push(global_id);
+        }
     }
 
     pub(super) fn lookup(lua: &Lua, name: &str) -> Result<Value> {
         let source = lua.app_data_ref::<Self>().and_then(|assets| {
-            let from_file =
-                assets.owners.borrow().as_ref().and_then(|owners| {
-                    assets.file_assets.borrow().get(name).and_then(|matches| {
-                        matches.iter().find_map(|global_id| owners.get(*global_id))
-                    })
-                });
+            let from_file = assets.owners.try_borrow().ok().and_then(|owners| {
+                owners.as_ref().and_then(|owners| {
+                    assets
+                        .file_assets
+                        .try_borrow()
+                        .ok()
+                        .and_then(|file_assets| {
+                            file_assets.get(name).and_then(|matches| {
+                                matches.iter().find_map(|global_id| owners.get(*global_id))
+                            })
+                        })
+                })
+            });
             from_file.or_else(|| {
                 assets
                     .direct
-                    .borrow()
-                    .get(name)
-                    .and_then(|v| v.first())
-                    .cloned()
+                    .try_borrow()
+                    .ok()
+                    .and_then(|direct| direct.get(name).and_then(|v| v.first()).cloned())
             })
         });
         match source {

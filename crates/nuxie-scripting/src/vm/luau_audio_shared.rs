@@ -48,6 +48,7 @@ enum SharedWeak {
 }
 pub struct SharedBudget {
     maximum_bytes: usize,
+    parent: Option<super::host_memory_budget::HostMemoryBudget>,
     state: Mutex<BudgetState>,
 }
 impl Default for SharedBudget {
@@ -59,6 +60,17 @@ impl SharedBudget {
     pub fn new(maximum_bytes: usize) -> Self {
         Self {
             maximum_bytes,
+            parent: None,
+            state: Mutex::new(BudgetState::default()),
+        }
+    }
+    pub(super) fn with_parent(
+        maximum_bytes: usize,
+        parent: super::host_memory_budget::HostMemoryBudget,
+    ) -> Self {
+        Self {
+            maximum_bytes,
+            parent: Some(parent),
             state: Mutex::new(BudgetState::default()),
         }
     }
@@ -72,6 +84,9 @@ impl SharedBudget {
         }
         if objects > MAX_SHARED_OBJECTS.saturating_sub(state.objects) {
             return Err("shared object limit exceeded".into());
+        }
+        if let Some(parent) = &self.parent {
+            parent.charge(bytes).map_err(|error| error.to_string())?;
         }
         // Both fit: each is at most its maximum less what is charged.
         state.bytes = state.bytes.saturating_add(bytes);
@@ -154,6 +169,9 @@ impl Drop for Charge {
         // A charge is refunded once, so this never goes below zero.
         state.bytes = state.bytes.saturating_sub(self.bytes);
         state.objects = state.objects.saturating_sub(self.objects);
+        if let Some(parent) = &self.budget.parent {
+            parent.refund(self.bytes);
+        }
     }
 }
 /// The shared handles one ring record or one snapshot publication keeps

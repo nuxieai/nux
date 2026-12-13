@@ -2,6 +2,4 @@
 # Owners: H1 = nuxie-runtime under script, H2 = nuxie-scripting bindings and
 # the native graphs they own, H3 = renderer. Details and backtraces:
 # docs/evidence/luaur-client-path-lane-h4-2026-11-14.md, "Failures found".
-# Host memory the 64 MiB per-VM budget does not see.
-audio/shared_budget_vs_host_budget.luau | both | outcome | H2 | shared audio objects charge a separate 512 MiB budget (luau_audio_shared.rs DEFAULT_SHARED_BUDGET), not the VM's 64 MiB host budget: zero-filled 32 MiB regions are made past 96 MiB held (384 MiB when the case let them run)
-audio/stream_reader_hostile.luau | both | outcome | H2 | Audio.streamReader buffers reserve against the 512 MiB shared budget only (lua_audio_processors.rs stream_reader_value): 8 readers of 32 MiB are made
+# Zero expected failures: all active hostile cases pass under both unwind and abort.
