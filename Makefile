@@ -382,7 +382,9 @@ feature-compile-gate-portable:
 		"nux-capi Android authored WGSL" "$(RUST_BUILD) check --locked -p nux-capi --no-default-features --features android-vulkan,scripting,android-authored-wgsl" \
 		"rust-golden-runner --features coverage-trace" "RUSTFLAGS=-Cinstrument-coverage $(RUST_BUILD) check -p rust-golden-runner --features coverage-trace --all-targets" \
 		"nuxie-scripting --no-default-features" "$(RUST_BUILD) check -p nuxie-scripting --no-default-features --lib" \
+		"nux-engine --no-default-features" "$(RUST_BUILD) test -p nux-engine --no-default-features --lib tier1_declarative_shader_and_model3d_scene_runs_without_luau" \
 		"nuxie --no-default-features" "$(RUST_BUILD) check -p nuxie --no-default-features --lib" \
+		"nux-capi --no-default-features" "$(RUST_BUILD) check -p nux-capi --no-default-features --lib" \
 		"riv-inspect --features inspect" "$(RUST_BUILD) check -p nuxie-binary --features inspect --bin riv-inspect"
 
 

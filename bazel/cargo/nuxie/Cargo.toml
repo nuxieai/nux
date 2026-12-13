@@ -13,7 +13,7 @@ build = false
 path = "lib.rs"
 
 [features]
-"default" = ["android-authored-wgsl", "js-host-seed", "ore-metal-authored-msl", "renderer-metal", "renderer-vulkan", "scripting"]
+"default" = ["android-authored-wgsl", "js-host-seed", "ore-metal-authored-msl", "renderer-metal", "renderer-vulkan", "scripting", "scripting-luau"]
 "js-host-seed" = ["nuxie-runtime/js-host-seed", "nuxie-scripting?/js-host-seed"]
 "renderer-metal" = ["dep:nuxie-renderer", "nuxie-renderer/renderer-metal"]
 "renderer-vulkan" = ["dep:nuxie-renderer", "nuxie-renderer/renderer-vulkan"]
@@ -22,11 +22,12 @@ path = "lib.rs"
 "ore-metal-authored-msl" = ["scripting", "nuxie-scripting/apple-authored-msl", "dep:nuxie-ore-metal", "dep:objc2", "dep:objc2-metal"]
 "android-authored-wgsl" = ["scripting", "nuxie-scripting/android-authored-wgsl"]
 "threading" = ["nuxie-runtime/threading"]
-"scripting" = ["dep:nuxie-scripting", "nuxie-scripting?/luau"]
+"scripting-luau" = ["nux-engine/scripting-luau", "nuxie-scripting?/luau"]
+"scripting" = ["scripting-luau", "dep:nuxie-scripting"]
 
 [dependencies]
 "anyhow" = { "version" = "1" }
-"nux-engine" = { "path" = "../nux-engine" }
+"nux-engine" = { "path" = "../nux-engine", "default-features" = false }
 "nux-riv-convert" = { "path" = "../nux-riv-convert" }
 "nuxie-binary" = { "path" = "../nuxie-binary" }
 "nuxie-image-codec" = { "path" = "../nuxie-image-codec" }

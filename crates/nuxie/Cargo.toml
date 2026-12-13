@@ -7,7 +7,7 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["js-host-seed"]
+default = ["js-host-seed", "scripting-luau"]
 js-host-seed = ["nuxie-runtime/js-host-seed", "nuxie-scripting?/js-host-seed"]
 renderer-metal = ["dep:nuxie-renderer", "nuxie-renderer/renderer-metal"]
 renderer-vulkan = ["dep:nuxie-renderer", "nuxie-renderer/renderer-vulkan"]
@@ -25,17 +25,24 @@ android-authored-wgsl = [
     "nuxie-scripting/android-authored-wgsl",
 ]
 threading = ["nuxie-runtime/threading"]
+# Optional Luau VM backend (`nuxie-luau-vm`) for Tier 2 scripted nodes and
+# `nuxie-scripting`. Enabled automatically by `scripting` so existing callers
+# retain identical behavior; omit both for slim Tier 1 builds.
+scripting-luau = [
+    "nux-engine/scripting-luau",
+    "nuxie-scripting?/luau",
+]
 # Scripting on the safe Luau VM (`crates/nuxie-luau-vm`, docs/luau-safe-vm-plan.md,
 # Phase 3). `nux-capi`'s `scripting` is this feature, so the shipped artifact
 # runs the safe VM.
 scripting = [
+    "scripting-luau",
     "dep:nuxie-scripting",
-    "nuxie-scripting?/luau",
 ]
 
 [dependencies]
 anyhow = "1"
-nux-engine = { path = "../nux-engine" }
+nux-engine = { path = "../nux-engine", default-features = false }
 nux-riv-convert = { path = "../nux-riv-convert" }
 nuxie-binary = { path = "../nuxie-binary" }
 nuxie-image-codec = { path = "../nuxie-image-codec" }

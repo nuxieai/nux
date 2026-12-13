@@ -10,7 +10,11 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
 default = []
-scripting = ["nuxie/scripting"]
+# Optional Luau VM backend (`nuxie-luau-vm`) for Tier 2 scripted nodes.
+# Enabled automatically by `scripting`; omit both for slim Tier 1 mobile
+# builds (declarative shaders and `Model3d` without linking Luau).
+scripting-luau = ["nuxie/scripting-luau"]
+scripting = ["scripting-luau", "nuxie/scripting"]
 apple-metal = ["nuxie/renderer-metal", "dep:dispatch2", "dep:nuxie-image-codec", "dep:nuxie-renderer", "nuxie-renderer/renderer-metal", "dep:objc2", "dep:objc2-metal", "dep:objc2-quartz-core"]
 android-vulkan = ["nuxie/renderer-vulkan", "dep:nuxie-image-codec", "dep:nuxie-renderer", "nuxie-renderer/renderer-vulkan"]
 apple-authored-msl = ["nuxie/ore-metal-authored-msl"]

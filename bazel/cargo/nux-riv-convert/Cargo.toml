@@ -13,7 +13,7 @@ build = false
 path = "lib.rs"
 
 [dependencies]
-"nux-engine" = { "path" = "../nux-engine" }
+"nux-engine" = { "path" = "../nux-engine", "default-features" = false }
 "nux-kernels" = { "path" = "../nux-kernels" }
 "nuxie-binary" = { "path" = "../nuxie-binary" }
 "nuxie-schema" = { "path" = "../nuxie-schema" }

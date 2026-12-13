@@ -1648,6 +1648,7 @@ mod tests {
         assert_eq!(out.rounds_run, MAX_DRIVER_ROUNDS);
     }
 
+    #[cfg(feature = "scripting-luau")]
     fn compile_luau_envelope_for_test(source: &str) -> Vec<u8> {
         use luaur_ast::records::parse_options::ParseOptions;
         use luaur_bytecode::records::bytecode_encoder::BytecodeEncoder;
@@ -1674,6 +1675,7 @@ mod tests {
         envelope
     }
 
+    #[cfg(feature = "scripting-luau")]
     #[test]
     fn engine_file_luau_stdlib_path_paint_artboard_input_and_awake_content_height() {
         use crate::media::{PROP_IMAGE_ASSET_ID, TYPE_IMAGE};
