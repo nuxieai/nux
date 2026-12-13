@@ -154,11 +154,8 @@ pub(crate) unsafe fn copy_expected_descriptors(
             "nonempty expected asset array is null",
         ));
     }
-    let input = if count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(descriptors, count) }
-    };
+    let input = unsafe { super::borrowed_slice(descriptors, count) }
+        .map_err(|status| (status, "invalid expected asset descriptor slice"))?;
     let mut total_text = 0usize;
     let mut copied = Vec::with_capacity(input.len());
     for descriptor in input {

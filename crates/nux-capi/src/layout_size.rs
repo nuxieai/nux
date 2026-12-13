@@ -147,6 +147,6 @@ pub unsafe extern "C" fn nux_player_content_height(
                 None => NuxStatus::NotFound,
             };
         }
-        { NuxStatus::NotFound }
+        NuxStatus::NotFound
     })
 }

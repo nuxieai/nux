@@ -776,38 +776,66 @@ pub fn deform_point_with_matrices(
     indices: u32,
     values: u32,
 ) -> Vec2D {
-    let mut xx = 0.0f32;
-    let mut yx = 0.0f32;
-    let mut xy = 0.0f32;
-    let mut yy = 0.0f32;
-    let mut tx = 0.0f32;
-    let mut ty = 0.0f32;
-    let mut total_w = 0.0f32;
-
-    for lane in 0..4u32 {
-        let w_byte = (values >> (lane * 8)) & 0xff;
-        if w_byte == 0 {
-            continue;
-        }
-        let weight = (w_byte as f32) * (1.0 / 255.0);
-        let idx = ((indices >> (lane * 8)) & 0xff) as usize;
-        let m = bone_matrices.get(idx).copied().unwrap_or_default();
-        xx += m[0] * weight;
-        yx += m[1] * weight;
-        xy += m[2] * weight;
-        yy += m[3] * weight;
-        tx += m[4] * weight;
-        ty += m[5] * weight;
-        total_w += weight;
-    }
-
-    if total_w <= 0.0 {
+    if values == 0 {
         return point;
     }
-    Vec2D::new(
-        xx * point.x + xy * point.y + tx,
-        yx * point.x + yy * point.y + ty,
-    )
+    let px = point.x;
+    let py = point.y;
+
+    // Common rigid single-bone fast path (weight == 255 in lane 0, others 0).
+    if values == 255 {
+        let idx = (indices & 0xff) as usize;
+        let m = bone_matrices.get(idx).copied().unwrap_or_default();
+        return Vec2D::new(m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5]);
+    }
+
+    // Transform `(px, py)` directly per weighted bone (2 dot products instead of
+    // blending 6 matrix scalars) and apply the `1/255` normalization once.
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let w0 = values & 0xff;
+    if w0 != 0 {
+        let m = bone_matrices
+            .get((indices & 0xff) as usize)
+            .copied()
+            .unwrap_or_default();
+        let w = w0 as f32;
+        sx += (m[0] * px + m[2] * py + m[4]) * w;
+        sy += (m[1] * px + m[3] * py + m[5]) * w;
+    }
+    let w1 = (values >> 8) & 0xff;
+    if w1 != 0 {
+        let m = bone_matrices
+            .get(((indices >> 8) & 0xff) as usize)
+            .copied()
+            .unwrap_or_default();
+        let w = w1 as f32;
+        sx += (m[0] * px + m[2] * py + m[4]) * w;
+        sy += (m[1] * px + m[3] * py + m[5]) * w;
+    }
+    let w2 = (values >> 16) & 0xff;
+    if w2 != 0 {
+        let m = bone_matrices
+            .get(((indices >> 16) & 0xff) as usize)
+            .copied()
+            .unwrap_or_default();
+        let w = w2 as f32;
+        sx += (m[0] * px + m[2] * py + m[4]) * w;
+        sy += (m[1] * px + m[3] * py + m[5]) * w;
+    }
+    let w3 = values >> 24;
+    if w3 != 0 {
+        let m = bone_matrices
+            .get((indices >> 24) as usize)
+            .copied()
+            .unwrap_or_default();
+        let w = w3 as f32;
+        sx += (m[0] * px + m[2] * py + m[4]) * w;
+        sy += (m[1] * px + m[3] * py + m[5]) * w;
+    }
+
+    const INV_255: f32 = 1.0 / 255.0;
+    Vec2D::new(sx * INV_255, sy * INV_255)
 }
 
 fn solve_single_bone_ik(

@@ -43,6 +43,9 @@ pub struct PointerOutcome {
     pub focused_node: Option<NodeIdx>,
     pub tapped_text_input: Option<(NodeIdx, Vec2D)>,
     pub scroll_active: Option<ScrollId>,
+    /// `true` on the pointer-move event that crossed the scroll threshold and
+    /// took ownership of the pointer (listed once in `taken_pointer_ids`).
+    pub scroll_just_started: bool,
     pub drag_active: Option<DragId>,
     pub swipe: Option<SwipeReport>,
     pub slide: Option<(NodeIdx, f32)>,
@@ -1001,6 +1004,7 @@ impl InputTable {
                 focused_node: self.focused_node,
                 tapped_text_input: None,
                 scroll_active: None,
+                scroll_just_started: false,
                 drag_active: None,
                 swipe: None,
                 slide: Some((slider, value)),
@@ -1078,6 +1082,7 @@ impl InputTable {
             focused_node: self.focused_node,
             tapped_text_input,
             scroll_active: self.active_scroll,
+            scroll_just_started: false,
             drag_active: self.active_drag,
             swipe: None,
             slide: None,
@@ -1132,6 +1137,7 @@ impl InputTable {
                     focused_node: self.focused_node,
                     tapped_text_input: None,
                     scroll_active: None,
+                    scroll_just_started: false,
                     drag_active: None,
                     swipe: None,
                     slide: Some((slider, value)),
@@ -1144,6 +1150,7 @@ impl InputTable {
         let dy = pos.y - self.last_pointer_pos.y;
         self.last_pointer_pos = pos;
 
+        let mut scroll_just_started = false;
         if !self.scroll_chain.is_empty() {
             let total_dx = pos.x - self.pointer_down_pos.x;
             let total_dy = pos.y - self.pointer_down_pos.y;
@@ -1201,6 +1208,7 @@ impl InputTable {
                         self.scroll_drag_started = true;
                         self.active_scroll = Some(sid);
                         just_started = true;
+                        scroll_just_started = true;
                         if let Some(s) = scrolls.scroll_mut(sid) {
                             s.active_drag = true;
                         }
@@ -1290,6 +1298,7 @@ impl InputTable {
                 .scroll_drag_started
                 .then_some(self.active_scroll)
                 .flatten(),
+            scroll_just_started,
             drag_active: self.active_drag,
             swipe: None,
             slide: None,
@@ -1349,6 +1358,7 @@ impl InputTable {
                 focused_node: self.focused_node,
                 tapped_text_input: None,
                 scroll_active: None,
+                scroll_just_started: false,
                 drag_active: None,
                 swipe: None,
                 slide,
@@ -1398,6 +1408,7 @@ impl InputTable {
             focused_node: self.focused_node,
             tapped_text_input: None,
             scroll_active: None,
+            scroll_just_started: false,
             drag_active: None,
             swipe,
             slide: None,

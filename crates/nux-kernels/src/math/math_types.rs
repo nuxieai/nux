@@ -1,5 +1,5 @@
 use core::mem::{MaybeUninit, size_of};
-use core::ops::{Add, BitAnd, BitOr, Mul, Not, Sub};
+use core::ops::{Add, BitAnd, Mul, Not};
 
 pub const PI: f32 = core::f32::consts::PI;
 pub const SQRT_2: f32 = core::f32::consts::SQRT_2;
@@ -36,7 +36,7 @@ pub const unsafe fn bit_cast<Dst: Copy, Src: Copy>(source: Src) -> Dst {
             destination.as_mut_ptr().cast::<u8>(),
             size_of::<Src>(),
         );
-        unsafe { destination.assume_init() }
+        destination.assume_init()
     }
 }
 

@@ -1326,13 +1326,10 @@ fn validate_mutation_input(
             "bytes value is too large",
         ));
     }
-    let bytes = if mutation.bytes_value.len == 0 {
-        Vec::new()
-    } else {
-        unsafe {
-            slice::from_raw_parts(mutation.bytes_value.data, mutation.bytes_value.len).to_vec()
-        }
-    };
+    let bytes =
+        unsafe { super::borrowed_byte_slice(mutation.bytes_value.data, mutation.bytes_value.len) }
+            .map_err(|status| (status, Box::from(*b"invalid bytes_value slice")))?
+            .to_vec();
     if mutation.kind == NUX_VIEW_MODEL_MUTATION_KIND_SET_NUMBER
         && !mutation.number_value.is_finite()
     {
@@ -1442,11 +1439,11 @@ pub unsafe extern "C" fn nux_view_model_mutate(
             );
             return NuxStatus::NullArgument;
         }
-        let mutations = if batch.mutation_count == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(batch.mutations, batch.mutation_count) }
-        };
+        let mutations =
+            match unsafe { super::borrowed_slice(batch.mutations, batch.mutation_count) } {
+                Ok(mutations) => mutations,
+                Err(status) => return status,
+            };
         let mut resolved = Vec::with_capacity(mutations.len());
         let mut total_bytes = 0usize;
         for mutation in mutations {
@@ -1705,11 +1702,11 @@ pub unsafe extern "C" fn nux_artboard_instance_set_text_runs(
         if batch.mutations.is_null() && batch.mutation_count != 0 {
             return NuxStatus::NullArgument;
         }
-        let mutations = if batch.mutation_count == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(batch.mutations, batch.mutation_count) }
-        };
+        let mutations =
+            match unsafe { super::borrowed_slice(batch.mutations, batch.mutation_count) } {
+                Ok(mutations) => mutations,
+                Err(status) => return status,
+            };
         let mut resolved = Vec::with_capacity(mutations.len());
         let mut total_bytes = 0usize;
         for mutation in mutations {
@@ -1734,7 +1731,12 @@ pub unsafe extern "C" fn nux_artboard_instance_set_text_runs(
             let text = if mutation.text.len == 0 {
                 String::new()
             } else {
-                let bytes = unsafe { slice::from_raw_parts(mutation.text.data, mutation.text.len) };
+                let bytes = match unsafe {
+                    super::borrowed_byte_slice(mutation.text.data, mutation.text.len)
+                } {
+                    Ok(bytes) => bytes,
+                    Err(status) => return status,
+                };
                 match str::from_utf8(bytes) {
                     Ok(text) => text.to_owned(),
                     Err(_) => return NuxStatus::InvalidArgument,

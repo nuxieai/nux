@@ -385,9 +385,41 @@ impl VideoTable {
     pub fn register_asset(&mut self, entry: VideoAssetEntry) {
         let id = entry.asset_id;
         let dur = entry.duration;
+        let source_replaced = self.assets.get(&id).is_some_and(|prev| {
+            prev.source_key != entry.source_key
+                || prev.content_type != entry.content_type
+                || prev.encoded_bytes != entry.encoded_bytes
+        });
         self.assets.insert(id, entry);
         for v in &mut self.videos {
-            if v.alive && v.asset_id == id && v.duration <= 0.0 && dur > 0.0 {
+            if !v.alive || v.asset_id != id {
+                continue;
+            }
+            if source_replaced {
+                if v.playback_or_seek_started
+                    || v.has_first_frame
+                    || v.state != VideoPlaybackState::Opening
+                {
+                    v.pending_actions.push(VideoDecoderAction::Dispose);
+                }
+                v.position = 0.0;
+                v.ended = false;
+                v.frame_image = None;
+                v.frame_pts = 0.0;
+                v.playback_or_seek_started = false;
+                v.has_first_frame = false;
+                v.set_state(VideoPlaybackState::Opening);
+                v.seek_generation = v.seek_generation.saturating_add(1);
+                v.decoder_generation = v.decoder_generation.saturating_add(1);
+                v.source_generation = v.source_generation.saturating_add(1);
+                v.duration = if dur > 0.0 { dur } else { 0.0 };
+                if v.duration > 0.0 {
+                    v.push_media_event(
+                        VIDEO_MEDIA_EVENT_DURATIONCHANGE,
+                        EngineVideoMediaEvent::DurationChange(v.duration),
+                    );
+                }
+            } else if v.duration <= 0.0 && dur > 0.0 {
                 v.duration = dur;
             }
         }
@@ -1505,5 +1537,57 @@ mod tests {
         assert!(rebound_stats.owes_time);
         assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Playing);
         assert!((table.video(vid).unwrap().position - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reregistering_video_asset_resets_open_video_generation_frame_and_ready_state() {
+        let mut table = VideoTable::new();
+        table.register_named_asset(
+            "hero.mp4",
+            VideoAssetEntry {
+                asset_id: 7,
+                source_key: "v1".into(),
+                content_type: "video/mp4".into(),
+                duration: 4.0,
+                width: 320.0,
+                height: 180.0,
+                encoded_bytes: Some(vec![1, 2, 3]),
+            },
+        );
+        let tree = TreeTable::new(0);
+        let vid = table.alloc_video(NodeIdx::ROOT);
+        assert!(table.set_video_property(
+            vid,
+            PROP_IMAGE_ASSET_ID,
+            BorrowedValue::Asset("hero.mp4")
+        ));
+        assert!(table.set_video_property(vid, PROP_VIDEO_PAUSED, BorrowedValue::Bool(false)));
+        table.advance(0.5, &tree);
+        let old_src_gen = table.video(vid).unwrap().source_generation;
+        let old_dec_gen = table.video(vid).unwrap().decoder_generation;
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Playing);
+        assert!(table.video(vid).unwrap().position > 0.0);
+
+        table.register_named_asset(
+            "hero.mp4",
+            VideoAssetEntry {
+                asset_id: 7,
+                source_key: "v2".into(),
+                content_type: "video/mp4".into(),
+                duration: 9.0,
+                width: 640.0,
+                height: 360.0,
+                encoded_bytes: Some(vec![4, 5, 6]),
+            },
+        );
+        let reset = table.video(vid).unwrap();
+        assert_eq!(reset.state, VideoPlaybackState::Opening);
+        assert!(!reset.has_first_frame);
+        assert!(reset.frame_image.is_none());
+        assert_eq!(reset.position, 0.0);
+        assert!((reset.duration - 9.0).abs() < 1e-6);
+        assert!(reset.source_generation > old_src_gen);
+        assert!(reset.decoder_generation > old_dec_gen);
+        assert!(reset.pending_actions.contains(&VideoDecoderAction::Dispose));
     }
 }

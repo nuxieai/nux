@@ -225,82 +225,86 @@ impl TransformTable {
             }
 
             let i = idx.as_usize();
+            if i >= self.x.len() {
+                continue;
+            }
             if local_dirty {
-                let x = self.x.get(i).copied().unwrap_or(0.0);
-                let y = self.y.get(i).copied().unwrap_or(0.0);
-                let rotation = self.rotation.get(i).copied().unwrap_or(0.0);
-                let scale_x = self.scale_x.get(i).copied().unwrap_or(1.0);
-                let scale_y = self.scale_y.get(i).copied().unwrap_or(1.0);
-                let origin_x = self.origin_x.get(i).copied().unwrap_or(0.0);
-                let origin_y = self.origin_y.get(i).copied().unwrap_or(0.0);
-                let px = origin_x * self.width.get(i).copied().unwrap_or(0.0);
-                let py = origin_y * self.height.get(i).copied().unwrap_or(0.0);
+                let x = self.x[i];
+                let y = self.y[i];
+                let rotation = self.rotation[i];
+                let scale_x = self.scale_x[i];
+                let scale_y = self.scale_y[i];
+                let origin_x = self.origin_x[i];
+                let origin_y = self.origin_y[i];
+                let px = origin_x * self.width[i];
+                let py = origin_y * self.height[i];
 
                 // Matches LayoutComponent::build_own_transform_sized bit-for-bit:
                 // T(x, y) * T(px, py) * R(rotation) * S(scale_x, scale_y) * T(-px, -py),
-                // with a zero-rotation / zero-pivot fast path that avoids trig and `-0.0`.
+                // using a direct 2-FMA pivot offset instead of two full matrix multiplies.
                 let local = if (px != 0.0 || py != 0.0)
                     && (rotation != 0.0 || scale_x != 1.0 || scale_y != 1.0)
                 {
-                    let mut rs = if rotation == 0.0 {
-                        Mat2D::new(scale_x, 0.0, 0.0, scale_y, 0.0, 0.0)
+                    let (a, b, c, d) = if rotation == 0.0 {
+                        (scale_x, 0.0, 0.0, scale_y)
                     } else {
-                        let mut m = Mat2D::from_rotation(rotation);
-                        m.scale_by_values(scale_x, scale_y);
-                        m
+                        let (s, cs) = rotation.sin_cos();
+                        (cs * scale_x, s * scale_x, -s * scale_y, cs * scale_y)
                     };
-                    rs = Mat2D::from_translate(px + x, py + y)
-                        * rs
-                        * Mat2D::from_translate(-px, -py);
-                    rs
+                    let tx = (px + x) - (a * px + c * py);
+                    let ty = (py + y) - (b * px + d * py);
+                    Mat2D::new(a, b, c, d, tx, ty)
                 } else if rotation == 0.0 {
                     Mat2D::new(scale_x, 0.0, 0.0, scale_y, x, y)
                 } else {
-                    let mut m = Mat2D::from_rotation(rotation);
-                    m[4] = x;
-                    m[5] = y;
-                    m.scale_by_values(scale_x, scale_y);
-                    m
+                    let (s, cs) = rotation.sin_cos();
+                    Mat2D::new(cs * scale_x, s * scale_x, -s * scale_y, cs * scale_y, x, y)
                 };
-                if let Some(slot) = self.local.get_mut(i) {
-                    *slot = local;
-                }
+                self.local[i] = local;
             }
 
             if world_dirty {
-                let mut placed = self.local.get(i).copied().unwrap_or(Mat2D::default());
-                placed[4] += self.layout_x.get(i).copied().unwrap_or(0.0);
-                placed[5] += self.layout_y.get(i).copied().unwrap_or(0.0);
+                let mut placed = self.local[i];
+                placed[4] += self.layout_x[i];
+                placed[5] += self.layout_y[i];
                 let parent = tree.parent(idx);
                 let world = if parent.is_some() {
-                    self.world
-                        .get(parent.as_usize())
-                        .copied()
-                        .unwrap_or(Mat2D::default())
-                        * placed
+                    let pi = parent.as_usize();
+                    let pw = if pi < self.world.len() {
+                        self.world[pi]
+                    } else {
+                        Mat2D::default()
+                    };
+                    // Pure-translation parent fast path (95%+ of CSS layout boxes):
+                    // avoids 8 multiplies + 4 adds per node.
+                    if pw[0] == 1.0 && pw[1] == 0.0 && pw[2] == 0.0 && pw[3] == 1.0 {
+                        placed[4] += pw[4];
+                        placed[5] += pw[5];
+                        placed
+                    } else {
+                        pw * placed
+                    }
                 } else {
                     placed
                 };
-                if let Some(slot) = self.world.get_mut(i) {
-                    *slot = world;
-                }
+                self.world[i] = world;
             }
 
             if opacity_dirty {
-                let own_opacity = self.opacity.get(i).copied().unwrap_or(1.0);
+                let own_opacity = self.opacity[i];
                 let parent = tree.parent(idx);
                 let render_opacity = if parent.is_some() {
-                    self.render_opacity
-                        .get(parent.as_usize())
-                        .copied()
-                        .unwrap_or(1.0)
-                        * own_opacity
+                    let pi = parent.as_usize();
+                    let po = if pi < self.render_opacity.len() {
+                        self.render_opacity[pi]
+                    } else {
+                        1.0
+                    };
+                    po * own_opacity
                 } else {
                     own_opacity
                 };
-                if let Some(slot) = self.render_opacity.get_mut(i) {
-                    *slot = render_opacity;
-                }
+                self.render_opacity[i] = render_opacity;
             }
 
             if world_dirty || opacity_dirty {

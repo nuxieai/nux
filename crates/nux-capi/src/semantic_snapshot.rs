@@ -270,7 +270,7 @@ fn copy_nodes(nodes: &[SemanticsDiffNode]) -> Result<Vec<SemanticsDiffNode>, Nux
             max_y: node.max_y,
             label: node.label.clone(),
             hint: node.hint.clone(),
-            value: if node.state_flags & { { SEMANTIC_STATE_OBSCURED } } != 0 {
+            value: if node.state_flags & { SEMANTIC_STATE_OBSCURED } != 0 {
                 String::new()
             } else {
                 node.value.clone()
@@ -298,7 +298,7 @@ pub unsafe extern "C" fn nux_player_enable_semantics(player: *mut NuxPlayer) -> 
             engine.semantics_enabled = true;
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -429,7 +429,7 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
             unsafe { *out_snapshot = snapshot };
             return NuxStatus::Ok;
         }
-        { NuxStatus::RuntimeError }
+        NuxStatus::RuntimeError
     })
 }
 
@@ -549,7 +549,7 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_object(
             unsafe { *out_node_id = id };
             return NuxStatus::Ok;
         }
-        { NuxStatus::NotFound }
+        NuxStatus::NotFound
     })
 }
 
@@ -612,7 +612,7 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_text_run(
                 }
             };
         }
-        { NuxStatus::NotFound }
+        NuxStatus::NotFound
     })
 }
 
@@ -664,7 +664,7 @@ pub unsafe extern "C" fn nux_player_queue_semantic_action(
                 Some(false) | None => NuxStatus::NotFound,
             };
         }
-        { NuxStatus::NotFound }
+        NuxStatus::NotFound
     })
 }
 
@@ -678,7 +678,7 @@ fn takes_pointers(player: &NuxPlayer) -> Result<bool, NuxStatus> {
     if player.artboard.engine.is_some() {
         return Ok(true);
     }
-    { Ok(false) }
+    Ok(false)
 }
 
 /// Run `move_content` on a presented capture's occurrence and fold whether
@@ -777,7 +777,7 @@ pub unsafe extern "C" fn nux_player_reveal_semantic_node(
                     .ok_or(NuxStatus::NotFound)?;
                 return Ok(moved);
             }
-            { Err(NuxStatus::NotFound) }
+            Err(NuxStatus::NotFound)
         })
     })
 }
@@ -833,7 +833,7 @@ pub unsafe extern "C" fn nux_player_scroll_region_by(
                         .map_err(|_| NuxStatus::ReentrantCall)?;
                     return Ok(engine.player.scene.scroll_region_by(scroll_id, dx, dy));
                 }
-                { Err(NuxStatus::NotFound) }
+                Err(NuxStatus::NotFound)
             })
         }
     })

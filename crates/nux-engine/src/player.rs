@@ -1144,9 +1144,6 @@ impl EnginePlayer {
                         || out.slide.is_some()
                     {
                         taken_pointer = true;
-                        if !taken_pointer_ids.contains(&pointer_id) {
-                            taken_pointer_ids.push(pointer_id);
-                        }
                     }
                 }
                 EnginePointerEvent::Move {
@@ -1162,9 +1159,12 @@ impl EnginePlayer {
                         || out.slide.is_some()
                     {
                         taken_pointer = true;
-                        if !taken_pointer_ids.contains(&pointer_id) {
-                            taken_pointer_ids.push(pointer_id);
-                        }
+                    }
+                    // `taken_pointer_ids` maps to `nux_player_step_result_taken_pointer`:
+                    // only pointers taken over by a CSS scroll (listed once in the step
+                    // whose move crossed the scroll threshold), never taps/input presses.
+                    if out.scroll_just_started && !taken_pointer_ids.contains(&pointer_id) {
+                        taken_pointer_ids.push(pointer_id);
                     }
                 }
                 EnginePointerEvent::Up { x, y, pointer_id } => {
@@ -1172,9 +1172,6 @@ impl EnginePlayer {
                     pointer_hit |= out.hit.is_some() || out.slide.is_some();
                     if out.clicked_node.is_some() || out.swipe.is_some() || out.slide.is_some() {
                         taken_pointer = true;
-                        if !taken_pointer_ids.contains(&pointer_id) {
-                            taken_pointer_ids.push(pointer_id);
-                        }
                     }
                 }
                 EnginePointerEvent::Cancel { pointer_id } => {
@@ -2253,6 +2250,159 @@ mod tests {
         assert!(
             opaque_pos < translucent_pos,
             "CSS opacity < 1 stacking context must paint after opaque in-flow sibling"
+        );
+    }
+
+    #[test]
+    fn tapping_input_or_pressable_does_not_mark_pointer_scroll_taken() {
+        use crate::scroll::PROP_SCROLL_INTERACTIVE;
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let mut player = EngineFile::new_empty(390.0, 844.0)
+            .expect("empty")
+            .instantiate(0)
+            .expect("instantiate");
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::PRESSABLE, 1)
+            .create(3, 521, Some(ObjectRef::Id(1)), None)
+            .set_bool(ObjectRef::Id(3), PROP_SCROLL_INTERACTIVE, true);
+        player.apply_command_buffer(&b.finish()).expect("apply");
+        player.refresh_layout();
+
+        let down = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                pointer_events: vec![EnginePointerEvent::Down {
+                    x: 20.0,
+                    y: 20.0,
+                    pointer_id: 7,
+                }],
+                ..Default::default()
+            })
+            .expect("down");
+        assert!(
+            down.taken_pointer_ids.is_empty(),
+            "Down on pressable/scroll candidate must not report scroll-taken pointer: {:?}",
+            down.taken_pointer_ids
+        );
+
+        let up = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                pointer_events: vec![EnginePointerEvent::Up {
+                    x: 20.0,
+                    y: 20.0,
+                    pointer_id: 7,
+                }],
+                ..Default::default()
+            })
+            .expect("up");
+        assert!(
+            up.taken_pointer_ids.is_empty(),
+            "Tap Up must not report scroll-taken pointer: {:?}",
+            up.taken_pointer_ids
+        );
+
+        // Now cross scroll threshold with Move: pointer_id must be listed once.
+        let _ = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                pointer_events: vec![EnginePointerEvent::Down {
+                    x: 20.0,
+                    y: 20.0,
+                    pointer_id: 9,
+                }],
+                ..Default::default()
+            })
+            .expect("down2");
+        let moved = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 20.0,
+                    y: 60.0,
+                    dt: 0.016,
+                    pointer_id: 9,
+                }],
+                ..Default::default()
+            })
+            .expect("move");
+        assert_eq!(moved.taken_pointer_ids, vec![9]);
+        let moved_again = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 20.0,
+                    y: 90.0,
+                    dt: 0.016,
+                    pointer_id: 9,
+                }],
+                ..Default::default()
+            })
+            .expect("move2");
+        assert!(
+            moved_again.taken_pointer_ids.is_empty(),
+            "Scroll-taken pointer must be reported only once, on the threshold-crossing step"
+        );
+    }
+
+    #[test]
+    fn awake_content_height_measures_top_active_sheet_and_direct_leaf_text() {
+        use nux_kernels::css_layout::keys as css_keys;
+
+        // Case 1: two stacked awake rows (600pt behind + 160pt top sheet) -> 160pt.
+        let mut player = EngineFile::new_empty(390.0, 844.0)
+            .expect("empty")
+            .instantiate(0)
+            .expect("instantiate");
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 600.0)
+            .create(
+                3,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 160.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 1)
+            .set_unsigned(ObjectRef::Id(4), css_keys::INSET_TOP_KIND + 6, 1)
+            .set_number(ObjectRef::Id(4), css_keys::INSET_TOP_KIND + 7, 0.0);
+        player.apply_command_buffer(&b.finish()).expect("apply");
+        player.refresh_layout();
+        let h = player.awake_content_height().expect("sheet height");
+        assert!((h - 160.0).abs() < 0.5, "expected top sheet 160, got {h}");
+
+        // Case 2: direct Text leaf under artboard 0 (no Box wrapper) -> Some(h).
+        let mut leaf_player = EngineFile::new_empty(390.0, 844.0)
+            .expect("empty leaf")
+            .instantiate(0)
+            .expect("instantiate leaf");
+        let mut lb = NxcbBuilder::new();
+        lb.create(10, 134, Some(ObjectRef::Loaded(0)), None)
+            .create(11, 135, Some(ObjectRef::Id(10)), None)
+            .set_text(ObjectRef::Id(11), 268, "Hello direct text");
+        leaf_player
+            .apply_command_buffer(&lb.finish())
+            .expect("apply leaf");
+        leaf_player.refresh_layout();
+        assert!(
+            leaf_player.awake_content_height().is_some(),
+            "direct Text leaf under artboard 0 must not return None"
         );
     }
 }

@@ -960,24 +960,72 @@ impl Scene {
         }
     }
 
-    /// Content height across awake layout children directly under the root artboard,
-    /// returning `None` when no awake layout children exist (matching `nux_player_content_height`).
+    /// Intrinsic content height of the active top awake content subtree directly
+    /// under the root artboard, returning `None` when no awake layout content
+    /// exists (matching `nux_player_content_height`).
+    ///
+    /// - When multiple awake non-leaving `Box` rows/sheets exist under `ROOT`
+    ///   (e.g. during a push/overlap), measures the topmost (last) awake non-leaving
+    ///   `Box` subtree independently of sibling rows or viewport `y` offsets.
+    /// - Includes scroll overflow inside any `HAS_SCROLL` box in that subtree so
+    ///   `fit-content` sheets with `scroll height="100%"` report their full content height.
+    /// - When no awake non-leaving `Box` child exists, falls back to direct awake
+    ///   leaf layout children (`Text`, `TextInput`, `Image`, `Video`, `ScriptedLayout`).
     pub fn awake_content_height(&self) -> Option<f32> {
-        let mut max_bottom: Option<f32> = None;
+        let mut top_box: Option<NodeIdx> = None;
+        let mut leaf_max_bottom: Option<f32> = None;
+        let skip_mask =
+            NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0);
         for child in self.tree.children(NodeIdx::ROOT) {
-            if self.tree.kind(child) != NodeKind::Box {
+            if self.tree.flags(child).intersects(skip_mask) {
                 continue;
             }
-            let flags = self.tree.flags(child);
-            if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
-                continue;
+            match self.tree.kind(child) {
+                NodeKind::Box => {
+                    top_box = Some(child);
+                }
+                NodeKind::Text
+                | NodeKind::TextInput
+                | NodeKind::Image
+                | NodeKind::Video
+                | NodeKind::ScriptedLayout => {
+                    let rect = self.layout.leaf_solved_rect(child);
+                    let bottom = (rect.y + rect.height).max(0.0);
+                    leaf_max_bottom = Some(leaf_max_bottom.map_or(bottom, |prev| prev.max(bottom)));
+                }
+                _ => {}
             }
-            let box_id = BoxId(self.tree.payload(child));
-            let rect = self.layout.solved_rect(box_id);
-            let bottom = (rect.y + rect.height).max(0.0);
-            max_bottom = Some(max_bottom.map_or(bottom, |prev| prev.max(bottom)));
         }
-        max_bottom
+        if let Some(sheet_root) = top_box {
+            let root_box = BoxId(self.tree.payload(sheet_root));
+            let root_rect = self.layout.solved_rect(root_box);
+            let mut height = root_rect
+                .height
+                .max(self.layout.solved_content_rect(root_box).height)
+                .max(0.0);
+            let mut stack: Vec<(NodeIdx, f32)> = vec![(sheet_root, 0.0)];
+            while let Some((node, rel_y)) = stack.pop() {
+                if self.tree.flags(node).contains(NodeFlags::HAS_SCROLL) {
+                    let box_id = BoxId(self.tree.payload(node));
+                    let (_, scroll_h) = self.layout.solved_scroll_range(box_id);
+                    if scroll_h > 0.0 {
+                        let rect = self.layout.solved_rect(box_id);
+                        height = height.max((rel_y + rect.height + scroll_h).max(0.0));
+                    }
+                }
+                for child in self.tree.children(node) {
+                    if self.tree.kind(child) != NodeKind::Box
+                        || self.tree.flags(child).intersects(skip_mask)
+                    {
+                        continue;
+                    }
+                    let child_rect = self.layout.solved_rect(BoxId(self.tree.payload(child)));
+                    stack.push((child, rel_y + child_rect.y));
+                }
+            }
+            return Some(height);
+        }
+        leaf_max_bottom
     }
 
     /// Submit a decoded video frame texture from a platform decoder (`nuxie-video-host`).
@@ -4162,6 +4210,15 @@ impl Scene {
                                 | NodeKind::ScriptedTransition
                                 | NodeKind::ScriptedInterpolator
                         )
+                        && !(parent_existing == Some(NodeIdx::ROOT)
+                            && matches!(
+                                node_kind,
+                                NodeKind::Text
+                                    | NodeKind::TextInput
+                                    | NodeKind::Image
+                                    | NodeKind::Video
+                                    | NodeKind::ScriptedLayout
+                            ))
                     {
                         return Err(err(BatchProblem::ParentNotNew(parent_ref)));
                     }
@@ -9921,6 +9978,153 @@ mod tests {
         assert!(
             scene.advance(0.016).owes_time,
             "collapsing selection resumes caret blink"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_hot_loops() {
+        use nux_kernels::css_layout::keys as css_keys;
+        use nuxie_render_api::RecordingFactory;
+        use std::time::Instant;
+
+        // 1. 1,000-row flexbox list: two-row swap full frame (apply_command_buffer + advance + draw)
+        let mut list_scene = Scene::new();
+        list_scene.set_viewport_size(390.0, 844.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 390.0);
+        let mut prev: Option<ObjectRef> = None;
+        for row in 0..1000u64 {
+            let rid = 100 + row * 4;
+            b.create(rid, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), prev)
+                .create(
+                    rid + 1,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(rid)),
+                    None,
+                )
+                .set_unsigned(ObjectRef::Id(rid + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(rid + 1), css_keys::HEIGHT_KIND + 1, 44.0)
+                .set_unsigned(ObjectRef::Id(rid + 1), css_keys::PRESSABLE, 1);
+            prev = Some(ObjectRef::Id(rid));
+        }
+        list_scene
+            .apply_command_buffer(&b.finish())
+            .expect("build 1000 rows");
+        list_scene.advance(0.016);
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        list_scene.draw(&mut renderer, &mut factory);
+
+        let mut swap_a = NxcbBuilder::new();
+        swap_a.move_element(
+            ObjectRef::Id(100 + 999 * 4),
+            ObjectRef::Id(1),
+            Some(ObjectRef::Id(100)),
+        );
+        let swap_a_bytes = swap_a.finish();
+        let mut swap_b = NxcbBuilder::new();
+        swap_b.move_element(
+            ObjectRef::Id(100 + 999 * 4),
+            ObjectRef::Id(1),
+            Some(ObjectRef::Id(100 + 998 * 4)),
+        );
+        let swap_b_bytes = swap_b.finish();
+        let iters = 50u32;
+        let t0 = Instant::now();
+        for i in 0..iters {
+            let bytes = if i % 2 == 0 {
+                &swap_a_bytes
+            } else {
+                &swap_b_bytes
+            };
+            list_scene.apply_command_buffer(bytes).expect("swap");
+            list_scene.advance(0.016);
+            let mut r = factory.make_renderer();
+            list_scene.draw(&mut r, &mut factory);
+        }
+        let swap_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+        // 2. 5,000-node idle advance(dt)
+        let mut idle_scene = Scene::new();
+        idle_scene.set_viewport_size(390.0, 844.0);
+        let mut ib = NxcbBuilder::new();
+        for i in 0..5000u64 {
+            ib.create(
+                10 + i,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                None,
+            );
+        }
+        idle_scene.apply_command_buffer(&ib.finish()).expect("5k");
+        idle_scene.advance(0.016);
+        let t1 = Instant::now();
+        for _ in 0..10_000 {
+            idle_scene.advance(0.016);
+        }
+        let idle_us = t1.elapsed().as_secs_f64() * 1e6 / 10_000.0;
+
+        // 3. 2,000-node dirty transform cascade (update_dirty)
+        let mut xform_scene = Scene::new();
+        xform_scene.set_viewport_size(390.0, 844.0);
+        let mut xb = NxcbBuilder::new();
+        for i in 0..2000u64 {
+            xb.create(
+                10 + i,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                None,
+            );
+        }
+        xform_scene.apply_command_buffer(&xb.finish()).expect("2k");
+        xform_scene.advance(0.016);
+        let t2 = Instant::now();
+        let mut stack = Vec::new();
+        for _ in 0..500 {
+            xform_scene
+                .tree
+                .mark_dirty(NodeIdx::ROOT, DirtyBits::WORLD_TRANSFORM);
+            let n = xform_scene
+                .transforms
+                .update_dirty(&mut xform_scene.tree, &mut stack);
+            assert!(n >= 2000);
+        }
+        let xform_us = t2.elapsed().as_secs_f64() * 1e6 / 500.0;
+
+        // 4. 10,000-vertex 4-bone skeletal skinning
+        let mats = [
+            Mat2D::default(),
+            Mat2D::new(0.866, 0.5, -0.5, 0.866, 12.0, -4.0),
+            Mat2D::new(0.5, -0.866, 0.866, 0.5, -3.0, 9.0),
+            Mat2D::new(1.1, 0.1, -0.1, 0.9, 2.0, 5.0),
+            Mat2D::new(0.95, 0.2, -0.2, 1.05, -7.0, 1.0),
+        ];
+        let indices = 1u32 | (2u32 << 8) | (3u32 << 16) | (4u32 << 24);
+        let weights = 100u32 | (75u32 << 8) | (50u32 << 16) | (30u32 << 24);
+        let t3 = Instant::now();
+        let mut acc = 0.0f32;
+        for _ in 0..100 {
+            for v in 0..10_000u32 {
+                let p = crate::rig::deform_point_with_matrices(
+                    &mats,
+                    Vec2D::new(v as f32 * 0.1, v as f32 * 0.2),
+                    indices,
+                    weights,
+                );
+                acc += p.x + p.y;
+            }
+        }
+        let skin_us = t3.elapsed().as_secs_f64() * 1e6 / 100.0;
+        std::hint::black_box(acc);
+
+        eprintln!(
+            "BENCH_RESULT swap_1000_us={swap_us:.1} idle_5000_us={idle_us:.3} xform_2000_us={xform_us:.1} skin_10k_4bone_us={skin_us:.1}"
         );
     }
 }
