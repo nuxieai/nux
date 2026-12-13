@@ -10,9 +10,13 @@ const GLB_MAGIC: &[u8; 4] = b"glTF";
 const CHUNK_JSON: u32 = 0x4E4F_534A;
 const CHUNK_BIN: u32 = 0x004E_4942;
 
-fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
+fn base64_decoded_upper_bound(encoded_len: usize) -> usize {
+    (encoded_len / 4).saturating_mul(3).saturating_add(3)
+}
+
+fn decode_standard_base64(input: &str, budget: &Budget) -> Result<Vec<u8>, ReadError> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let mut out = budget.vec::<u8>(base64_decoded_upper_bound(bytes.len()))?;
     let mut buf = 0u32;
     let mut bits = 0u32;
     let mut saw_pad = false;
@@ -25,7 +29,7 @@ fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
             continue;
         }
         if saw_pad {
-            return None;
+            return Err(ReadError::damaged("a data URI holds invalid base64"));
         }
         let val = match b {
             b'A'..=b'Z' => (b - b'A') as u32,
@@ -33,7 +37,7 @@ fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
             b'0'..=b'9' => (b - b'0' + 52) as u32,
             b'+' => 62,
             b'/' => 63,
-            _ => return None,
+            _ => return Err(ReadError::damaged("a data URI holds invalid base64")),
         };
         buf = (buf << 6) | val;
         bits += 6;
@@ -43,9 +47,9 @@ fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     if bits >= 6 {
-        return None;
+        return Err(ReadError::damaged("a data URI holds invalid base64"));
     }
-    Some(out)
+    Ok(out)
 }
 
 pub(super) struct Container<'a> {
@@ -179,10 +183,87 @@ pub(super) fn decode_data_uri(uri: &str, budget: &Budget) -> Result<Option<Vec<u
     if !header.ends_with(";base64") {
         return Err(ReadError::damaged("a data URI is not base64"));
     }
-    budget.charge(Some(
-        (payload.len() / 4).saturating_mul(3).saturating_add(3),
-    ))?;
-    decode_standard_base64(payload)
-        .map(Some)
-        .ok_or_else(|| ReadError::damaged("a data URI holds invalid base64"))
+    decode_standard_base64(payload, budget).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_data_uri_preallocates_and_charges_partial_base64_groups() {
+        let full_groups = "QUJD".repeat(1024); // 1024 * 3 = 3072 bytes ("ABC" * 1024)
+        let mut expected_1024 = Vec::with_capacity(3072);
+        for _ in 0..1024 {
+            expected_1024.extend_from_slice(b"ABC");
+        }
+
+        let mut expected_rem2 = expected_1024.clone();
+        expected_rem2.push(b'A');
+
+        let mut expected_rem3 = expected_1024.clone();
+        expected_rem3.extend_from_slice(b"AB");
+
+        let cases = [
+            ("QQ".to_string(), b"A".to_vec()),
+            ("QUI".to_string(), b"AB".to_vec()),
+            ("QUJD".to_string(), b"ABC".to_vec()),
+            (format!("{full_groups}QQ"), expected_rem2),
+            (format!("{full_groups}QUI"), expected_rem3),
+        ];
+
+        for (payload, expected) in cases {
+            let uri = format!("data:application/octet-stream;base64,{payload}");
+            let expected_bound = base64_decoded_upper_bound(payload.len());
+            assert_eq!(
+                expected_bound,
+                (payload.len() / 4).saturating_mul(3).saturating_add(3)
+            );
+
+            // Budget 1 byte below the upper bound fails cleanly before allocating.
+            let too_small = Budget::new(expected_bound - 1);
+            assert_eq!(
+                decode_data_uri(&uri, &too_small),
+                Err(ReadError::TooLarge),
+                "payload len {} should fail when budget is 1 byte short",
+                payload.len()
+            );
+            assert_eq!(too_small.remaining(), expected_bound - 1);
+
+            // Exact budget succeeds with exact pre-allocated capacity (no doubling realloc).
+            let exact = Budget::new(expected_bound);
+            let decoded = decode_data_uri(&uri, &exact)
+                .expect("exact budget should succeed")
+                .expect("data URI should decode");
+            assert_eq!(decoded, expected);
+            assert_eq!(exact.remaining(), 0);
+            assert!(
+                decoded.capacity() <= expected_bound,
+                "payload len {} allocated {} bytes past its {} byte budgeted upper bound",
+                payload.len(),
+                decoded.capacity(),
+                expected_bound,
+            );
+        }
+    }
+
+    #[test]
+    fn decode_data_uri_handles_outside_and_invalid_inputs() {
+        let budget = Budget::new(64);
+        assert_eq!(decode_data_uri("mesh.bin", &budget), Ok(None));
+        assert_eq!(budget.remaining(), 64);
+
+        assert!(matches!(
+            decode_data_uri("data:application/octet-stream;base64,Q", &budget),
+            Err(ReadError::Damaged { .. })
+        ));
+        assert!(matches!(
+            decode_data_uri("data:application/octet-stream;base64,QQ=A", &budget),
+            Err(ReadError::Damaged { .. })
+        ));
+        assert!(matches!(
+            decode_data_uri("data:application/octet-stream;base64,!!!!", &budget),
+            Err(ReadError::Damaged { .. })
+        ));
+    }
 }
