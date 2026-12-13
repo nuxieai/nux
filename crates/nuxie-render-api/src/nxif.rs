@@ -9,8 +9,17 @@ use crate::{ColorInt, ShaderAssetError};
 pub const NUX_INTERFACE_SECTION: u8 = 129;
 
 const NXIF_MAGIC: [u8; 4] = *b"NXIF";
-const NXIF_VERSION: u8 = 1;
+const NXIF_VERSION_V1: u8 = 1;
+const NXIF_VERSION_V2: u8 = 2;
 const MAX_INPUTS_UBO_BYTES: u32 = 4096;
+/// Maximum number of named `@pass` stages permitted in one `NXIF` multi-pass DAG.
+pub const MAX_NXIF_PASSES: usize = 8;
+/// Maximum number of sampled pass/layer inputs declared by a single `@pass`.
+pub const MAX_NXIF_PASS_READS: usize = 8;
+/// Reserved pass-read token naming the captured `ShaderEffect` subtree (`nux_layer`).
+pub const NUX_PASS_INPUT_LAYER: &str = "nux_layer";
+/// Reserved pass-read token naming the previous frame's feedback output (`nux_prev`).
+pub const NUX_PASS_INPUT_PREV: &str = "nux_prev";
 
 /// Which Primer shader hook contract a compiled shader targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -147,6 +156,215 @@ pub struct TextureSlot {
     pub sampled: bool,
 }
 
+/// One named `@pass` stage inside a multi-pass WGSL render-graph DAG.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShaderPassSpec {
+    /// Logical pass name referenced by downstream `reads` (e.g. `"extract"`, `"blur_h"`, `"composite"`).
+    pub name: String,
+    /// Backing resolution scale relative to the surface dimensions (default `1.0`, e.g. `0.5` for half-res bloom).
+    pub scale: f32,
+    /// Fragment entry point name inside the compiled RSTB shader artifact (e.g. `"fs_extract"`).
+    pub entry_point: String,
+    /// Ordered list of prior pass names, `"nux_layer"`, or `"nux_prev"` sampled by this pass.
+    pub reads: Vec<String>,
+}
+
+/// Validated, pruned, topologically sorted execution plan for a multi-pass WGSL DAG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiPassPlan {
+    /// Indices into [`ShaderInterface::passes`] in topological execution order;
+    /// the final output pass is always last. Unreachable passes are pruned.
+    pub execution_order: Vec<usize>,
+    /// Indices into [`ShaderInterface::passes`] pruned because they are
+    /// unreachable from the final output pass via `reads`.
+    pub pruned_indices: Vec<usize>,
+    /// `true` if any reachable pass samples `"nux_prev"`.
+    pub uses_prev: bool,
+    /// `true` if any reachable pass samples `"nux_layer"`.
+    pub uses_layer: bool,
+}
+
+/// Validates a declared `@pass` list, prunes passes unreachable from the final
+/// output pass via `reads`, and returns a topological execution order.
+pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, String> {
+    if passes.is_empty() {
+        return Ok(MultiPassPlan {
+            execution_order: Vec::new(),
+            pruned_indices: Vec::new(),
+            uses_prev: false,
+            uses_layer: false,
+        });
+    }
+    if passes.len() > MAX_NXIF_PASSES {
+        return Err(format!(
+            "multi-pass shader declares {} passes, exceeding limit of {MAX_NXIF_PASSES}",
+            passes.len()
+        ));
+    }
+
+    let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(passes.len());
+    for (idx, pass) in passes.iter().enumerate() {
+        if pass.name.is_empty() {
+            return Err(format!("pass {idx} has an empty name"));
+        }
+        if pass.name == NUX_PASS_INPUT_LAYER || pass.name == NUX_PASS_INPUT_PREV {
+            return Err(format!(
+                "pass {idx} uses reserved input name '{}'",
+                pass.name
+            ));
+        }
+        if name_to_idx.insert(pass.name.as_str(), idx).is_some() {
+            return Err(format!("duplicate pass name '{}'", pass.name));
+        }
+        if pass.entry_point.is_empty() {
+            return Err(format!("pass '{}' has an empty entry_point", pass.name));
+        }
+        if !pass.scale.is_finite() || pass.scale <= 0.0 || pass.scale > 2.0 {
+            return Err(format!(
+                "pass '{}' has invalid scale {} (expected finite value in (0.0, 2.0])",
+                pass.name, pass.scale
+            ));
+        }
+        if pass.reads.len() > MAX_NXIF_PASS_READS {
+            return Err(format!(
+                "pass '{}' declares {} reads, exceeding limit of {MAX_NXIF_PASS_READS}",
+                pass.name,
+                pass.reads.len()
+            ));
+        }
+    }
+
+    for pass in passes {
+        for read in &pass.reads {
+            if read.is_empty() {
+                return Err(format!("pass '{}' has an empty read target", pass.name));
+            }
+            if read == NUX_PASS_INPUT_LAYER || read == NUX_PASS_INPUT_PREV {
+                continue;
+            }
+            if read == &pass.name {
+                return Err(format!(
+                    "pass '{}' cannot directly read its own output (use '{NUX_PASS_INPUT_PREV}' for feedback)",
+                    pass.name
+                ));
+            }
+            if !name_to_idx.contains_key(read.as_str()) {
+                return Err(format!("pass '{}' reads unknown pass '{read}'", pass.name));
+            }
+        }
+    }
+
+    // DFS post-order from the final pass (`passes.len() - 1`):
+    // - visits only passes reachable through `reads` (dead-pass pruning)
+    // - detects cycles via 3-color marking (0 = unvisited, 1 = visiting, 2 = visited)
+    // - emits every upstream dependency strictly before its consumers.
+    fn dfs_visit(
+        idx: usize,
+        passes: &[ShaderPassSpec],
+        name_to_idx: &HashMap<&str, usize>,
+        state: &mut [u8],
+        execution_order: &mut Vec<usize>,
+        uses_prev: &mut bool,
+        uses_layer: &mut bool,
+        record_reachable: bool,
+    ) -> Result<(), String> {
+        state[idx] = 1;
+        for read in &passes[idx].reads {
+            if read == NUX_PASS_INPUT_PREV {
+                if record_reachable {
+                    *uses_prev = true;
+                }
+                continue;
+            }
+            if read == NUX_PASS_INPUT_LAYER {
+                if record_reachable {
+                    *uses_layer = true;
+                }
+                continue;
+            }
+            if let Some(&dep_idx) = name_to_idx.get(read.as_str()) {
+                match state[dep_idx] {
+                    1 => {
+                        return Err(format!(
+                            "cyclic pass dependency detected between '{}' and '{}'",
+                            passes[idx].name, passes[dep_idx].name
+                        ));
+                    }
+                    0 => {
+                        dfs_visit(
+                            dep_idx,
+                            passes,
+                            name_to_idx,
+                            state,
+                            execution_order,
+                            uses_prev,
+                            uses_layer,
+                            record_reachable,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        state[idx] = 2;
+        if record_reachable {
+            execution_order.push(idx);
+        }
+        Ok(())
+    }
+
+    let final_idx = passes.len() - 1;
+    let mut state = vec![0u8; passes.len()];
+    let mut execution_order = Vec::with_capacity(passes.len());
+    let mut uses_prev = false;
+    let mut uses_layer = false;
+
+    dfs_visit(
+        final_idx,
+        passes,
+        &name_to_idx,
+        &mut state,
+        &mut execution_order,
+        &mut uses_prev,
+        &mut uses_layer,
+        true,
+    )?;
+
+    let mut pruned_indices = Vec::new();
+    for (idx, &st) in state.iter().enumerate() {
+        if st == 0 {
+            pruned_indices.push(idx);
+        }
+    }
+
+    // Also validate any pruned islands are acyclic so malformed graphs never slip through.
+    let mut cycle_state = state;
+    let mut dummy_order = Vec::new();
+    let mut dummy_prev = false;
+    let mut dummy_layer = false;
+    for &idx in &pruned_indices {
+        if cycle_state[idx] == 0 {
+            dfs_visit(
+                idx,
+                passes,
+                &name_to_idx,
+                &mut cycle_state,
+                &mut dummy_order,
+                &mut dummy_prev,
+                &mut dummy_layer,
+                false,
+            )?;
+        }
+    }
+
+    Ok(MultiPassPlan {
+        execution_order,
+        pruned_indices,
+        uses_prev,
+        uses_layer,
+    })
+}
+
 /// Complete reflected interface decoded from the RSTB v4 `NXIF` section.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShaderInterface {
@@ -156,6 +374,8 @@ pub struct ShaderInterface {
     pub ubo_size: u32,
     pub fields: Vec<UniformField>,
     pub textures: Vec<TextureSlot>,
+    /// Optional ordered list of named `@pass` stages (empty for legacy v1 single-pass shaders).
+    pub passes: Vec<ShaderPassSpec>,
 }
 
 /// Typed runtime uniform value supplied from a `ShaderInput*` scene object.
@@ -294,6 +514,38 @@ fn clamp_i32_range(v: i32, range: Option<(f32, f32)>) -> i32 {
 }
 
 impl ShaderInterface {
+    /// Plans and prunes this interface's named `@pass` DAG (empty plan when single-pass).
+    pub fn plan_passes(&self) -> Result<MultiPassPlan, String> {
+        plan_multipass_dag(&self.passes)
+    }
+
+    /// Returns `true` when this shader requires previous-frame feedback (`nux_prev`).
+    ///
+    /// For single-pass v1 interfaces, reflects `reads.uses_prev`.
+    /// For multi-pass v2 DAGs, derives strictly from reachable (non-pruned)
+    /// pass `reads` so a pruned pass never keeps allocating feedback targets or
+    /// waking redraws even if the top-level bit was set.
+    pub fn effective_uses_prev(&self) -> bool {
+        if self.passes.is_empty() {
+            self.reads.uses_prev
+        } else {
+            self.plan_passes().is_ok_and(|p| p.uses_prev)
+        }
+    }
+
+    /// Returns `true` when this shader samples the captured layer (`nux_layer`).
+    ///
+    /// For single-pass v1 interfaces, reflects `reads.uses_layer`.
+    /// For multi-pass v2 DAGs, derives strictly from reachable (non-pruned)
+    /// pass `reads`.
+    pub fn effective_uses_layer(&self) -> bool {
+        if self.passes.is_empty() {
+            self.reads.uses_layer
+        } else {
+            self.plan_passes().is_ok_and(|p| p.uses_layer)
+        }
+    }
+
     /// Packs `values` (keyed by `Inputs` field name) into a 16-byte-aligned UBO
     /// buffer sized `self.ubo_size`, applying field defaults and range clamps.
     pub fn pack_inputs_ubo(&self, values: &HashMap<String, ShaderUniformValue>) -> Vec<u8> {
@@ -454,9 +706,114 @@ fn read_string(bytes: &[u8], cursor: &mut usize) -> Option<String> {
     std::str::from_utf8(raw).ok().map(str::to_owned)
 }
 
-/// Strictly decode canonical `NXIF` bytes into a [`ShaderInterface`].
-/// Rejects unknown versions, invalid flags, out-of-bounds offsets, non-finite
-/// floats, and trailing bytes.
+fn write_string(out: &mut Vec<u8>, s: &str) -> Result<(), ShaderAssetError> {
+    let len = u16::try_from(s.len())
+        .map_err(|_| ShaderAssetError::new("NXIF string exceeds u16 length"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+/// Encodes a [`ShaderInterface`] into canonical `NXIF` wire bytes.
+///
+/// Emits v1 bytes when `iface.passes` is empty (100% backwards-compatible with
+/// existing v1 readers) and v2 bytes when named `@pass` stages are present.
+pub fn encode_shader_interface(iface: &ShaderInterface) -> Result<Vec<u8>, ShaderAssetError> {
+    if iface.ubo_size > MAX_INPUTS_UBO_BYTES || iface.ubo_size % 16 != 0 {
+        return Err(ShaderAssetError::new("NXIF invalid ubo size or alignment"));
+    }
+    let field_count = u8::try_from(iface.fields.len())
+        .map_err(|_| ShaderAssetError::new("NXIF field count exceeds u8"))?;
+    let texture_count = u8::try_from(iface.textures.len())
+        .map_err(|_| ShaderAssetError::new("NXIF texture count exceeds u8"))?;
+    if !iface.passes.is_empty() {
+        plan_multipass_dag(&iface.passes).map_err(ShaderAssetError::new)?;
+    }
+
+    let version = if iface.passes.is_empty() {
+        NXIF_VERSION_V1
+    } else {
+        NXIF_VERSION_V2
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(&NXIF_MAGIC);
+    out.push(version);
+    out.push(iface.hook_kind as u8);
+    out.push(iface.geometry as u8);
+    out.push(iface.reads.to_bits());
+    out.extend_from_slice(&iface.ubo_size.to_le_bytes());
+    out.push(field_count);
+    out.push(texture_count);
+
+    for field in &iface.fields {
+        if field.name.is_empty() {
+            return Err(ShaderAssetError::new("NXIF empty field name"));
+        }
+        if field.byte_size < field.kind.expected_byte_size()
+            || field
+                .byte_offset
+                .checked_add(field.byte_size)
+                .is_none_or(|end| end > iface.ubo_size)
+        {
+            return Err(ShaderAssetError::new("NXIF field offset/size exceeds ubo"));
+        }
+        write_string(&mut out, &field.name)?;
+        out.push(field.kind as u8);
+        let meta_flags = u8::from(field.default.is_some()) | (u8::from(field.range.is_some()) << 1);
+        out.push(meta_flags);
+        out.extend_from_slice(&field.byte_offset.to_le_bytes());
+        out.extend_from_slice(&field.byte_size.to_le_bytes());
+        if let Some(default) = field.default {
+            for v in default {
+                if !v.is_finite() {
+                    return Err(ShaderAssetError::new("NXIF non-finite default value"));
+                }
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if let Some((lo, hi)) = field.range {
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                return Err(ShaderAssetError::new("NXIF invalid field range"));
+            }
+            out.extend_from_slice(&lo.to_le_bytes());
+            out.extend_from_slice(&hi.to_le_bytes());
+        }
+    }
+
+    for tex in &iface.textures {
+        if tex.name.is_empty() {
+            return Err(ShaderAssetError::new("NXIF empty texture name"));
+        }
+        write_string(&mut out, &tex.name)?;
+        out.push(tex.group);
+        out.push(tex.binding);
+        out.push(u8::from(tex.sampled));
+    }
+
+    if version == NXIF_VERSION_V2 {
+        let pass_count = u8::try_from(iface.passes.len())
+            .map_err(|_| ShaderAssetError::new("NXIF pass count exceeds u8"))?;
+        out.push(pass_count);
+        for pass in &iface.passes {
+            write_string(&mut out, &pass.name)?;
+            write_string(&mut out, &pass.entry_point)?;
+            out.extend_from_slice(&pass.scale.to_le_bytes());
+            let read_count = u8::try_from(pass.reads.len())
+                .map_err(|_| ShaderAssetError::new("NXIF pass read count exceeds u8"))?;
+            out.push(read_count);
+            for read in &pass.reads {
+                write_string(&mut out, read)?;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Strictly decode canonical `NXIF` bytes (v1 single-pass or v2 multi-pass DAG)
+/// into a [`ShaderInterface`]. Rejects unknown versions, invalid flags,
+/// out-of-bounds offsets, non-finite floats, cyclic/invalid pass DAGs, and
+/// trailing bytes.
 pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAssetError> {
     let malformed = |why: &str| ShaderAssetError::new(format!("NXIF section malformed: {why}"));
     if bytes.get(0..4) != Some(&NXIF_MAGIC[..]) {
@@ -464,7 +821,7 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
     }
     let mut cursor = 4usize;
     let version = read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated version"))?;
-    if version != NXIF_VERSION {
+    if version != NXIF_VERSION_V1 && version != NXIF_VERSION_V2 {
         return Err(malformed("unsupported version"));
     }
     let hook_kind = read_u8(bytes, &mut cursor)
@@ -566,6 +923,47 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
         });
     }
 
+    let mut passes = Vec::new();
+    if version == NXIF_VERSION_V2 {
+        let pass_count = usize::from(
+            read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated pass count"))?,
+        );
+        if pass_count > MAX_NXIF_PASSES {
+            return Err(malformed("pass count exceeds limit"));
+        }
+        passes.reserve(pass_count);
+        for _ in 0..pass_count {
+            let name =
+                read_string(bytes, &mut cursor).ok_or_else(|| malformed("truncated pass name"))?;
+            let entry_point = read_string(bytes, &mut cursor)
+                .ok_or_else(|| malformed("truncated pass entry point"))?;
+            let scale =
+                read_f32(bytes, &mut cursor).ok_or_else(|| malformed("invalid pass scale"))?;
+            let read_count = usize::from(
+                read_u8(bytes, &mut cursor)
+                    .ok_or_else(|| malformed("truncated pass read count"))?,
+            );
+            if read_count > MAX_NXIF_PASS_READS {
+                return Err(malformed("pass read count exceeds limit"));
+            }
+            let mut pass_reads = Vec::with_capacity(read_count);
+            for _ in 0..read_count {
+                let target = read_string(bytes, &mut cursor)
+                    .ok_or_else(|| malformed("truncated pass read target"))?;
+                pass_reads.push(target);
+            }
+            passes.push(ShaderPassSpec {
+                name,
+                scale,
+                entry_point,
+                reads: pass_reads,
+            });
+        }
+        if !passes.is_empty() {
+            plan_multipass_dag(&passes).map_err(|why| malformed(&why))?;
+        }
+    }
+
     if cursor != bytes.len() {
         return Err(malformed("trailing bytes"));
     }
@@ -577,6 +975,7 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
         ubo_size,
         fields,
         textures,
+        passes,
     })
 }
 
@@ -747,6 +1146,7 @@ mod tests {
                 },
             ],
             textures: Vec::new(),
+            passes: Vec::new(),
         };
         let mut overrides = HashMap::new();
         overrides.insert("count".to_owned(), ShaderUniformValue::Int(99));
@@ -759,5 +1159,214 @@ mod tests {
             3_000_000_001
         );
         assert_eq!(u32::from_le_bytes(ubo[8..12].try_into().unwrap()), 8);
+    }
+
+    #[test]
+    fn roundtrips_legacy_v1_and_multipass_v2_nxif() {
+        // Legacy v1 single-pass interface (passes empty -> encodes as version 1).
+        let legacy = decode_shader_interface(&sample_nxif_bytes()).expect("valid v1 NXIF");
+        assert!(legacy.passes.is_empty());
+        let reencoded_v1 = encode_shader_interface(&legacy).expect("encode v1");
+        assert_eq!(reencoded_v1[4], NXIF_VERSION_V1);
+        assert_eq!(
+            decode_shader_interface(&reencoded_v1).expect("decode reencoded v1"),
+            legacy
+        );
+
+        // Multi-pass v2 interface with named `@pass` bloom DAG.
+        let mut multipass = legacy.clone();
+        multipass.hook_kind = ShaderHookKind::LayerEffect;
+        multipass.reads.uses_layer = true;
+        multipass.passes = vec![
+            ShaderPassSpec {
+                name: "extract".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_extract".to_owned(),
+                reads: vec![NUX_PASS_INPUT_LAYER.to_owned()],
+            },
+            ShaderPassSpec {
+                name: "blur_h".to_owned(),
+                scale: 0.5,
+                entry_point: "fs_blur_h".to_owned(),
+                reads: vec!["extract".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "blur_v".to_owned(),
+                scale: 0.5,
+                entry_point: "fs_blur_v".to_owned(),
+                reads: vec!["blur_h".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "composite".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_composite".to_owned(),
+                reads: vec![NUX_PASS_INPUT_LAYER.to_owned(), "blur_v".to_owned()],
+            },
+        ];
+
+        let v2_bytes = encode_shader_interface(&multipass).expect("encode v2");
+        assert_eq!(v2_bytes[4], NXIF_VERSION_V2);
+        let decoded = decode_shader_interface(&v2_bytes).expect("decode v2");
+        assert_eq!(decoded, multipass);
+        assert_eq!(decoded.passes.len(), 4);
+        assert_eq!(decoded.passes[1].name, "blur_h");
+        assert_eq!(decoded.passes[1].scale, 0.5);
+        assert_eq!(decoded.passes[3].reads, vec!["nux_layer", "blur_v"]);
+    }
+
+    #[test]
+    fn prunes_unreachable_passes_and_sorts_dag_topologically() {
+        // Passes declared out of dependency order, with a diamond dependency
+        // (`extract` -> `blur_a`, `blur_b` -> `composite`) and two unreachable
+        // dead passes (`dead_prev` reading `nux_prev` and `dead_leaf`).
+        let passes = vec![
+            ShaderPassSpec {
+                name: "dead_prev".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_dead_prev".to_owned(),
+                reads: vec![NUX_PASS_INPUT_PREV.to_owned()],
+            },
+            ShaderPassSpec {
+                name: "blur_b".to_owned(),
+                scale: 0.5,
+                entry_point: "fs_blur_b".to_owned(),
+                reads: vec!["extract".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "dead_leaf".to_owned(),
+                scale: 2.0,
+                entry_point: "fs_dead_leaf".to_owned(),
+                reads: vec!["dead_prev".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "blur_a".to_owned(),
+                scale: 0.5,
+                entry_point: "fs_blur_a".to_owned(),
+                reads: vec!["extract".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "extract".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_extract".to_owned(),
+                reads: vec![NUX_PASS_INPUT_LAYER.to_owned()],
+            },
+            ShaderPassSpec {
+                name: "composite".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_composite".to_owned(),
+                reads: vec!["blur_a".to_owned(), "blur_b".to_owned()],
+            },
+        ];
+
+        let plan = plan_multipass_dag(&passes).expect("valid DAG");
+        let exec_names: Vec<&str> = plan
+            .execution_order
+            .iter()
+            .map(|&i| passes[i].name.as_str())
+            .collect();
+        assert_eq!(exec_names, vec!["extract", "blur_a", "blur_b", "composite"]);
+
+        let pruned_names: Vec<&str> = plan
+            .pruned_indices
+            .iter()
+            .map(|&i| passes[i].name.as_str())
+            .collect();
+        assert_eq!(pruned_names, vec!["dead_prev", "dead_leaf"]);
+
+        // Only reachable passes determine `uses_layer` / `uses_prev`!
+        assert!(plan.uses_layer);
+        assert!(
+            !plan.uses_prev,
+            "pruned dead_prev must not mark plan.uses_prev"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_multipass_dags() {
+        // Cycle: a -> b -> a
+        let cyclic = vec![
+            ShaderPassSpec {
+                name: "a".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_a".to_owned(),
+                reads: vec!["b".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "b".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_b".to_owned(),
+                reads: vec!["a".to_owned()],
+            },
+        ];
+        assert!(plan_multipass_dag(&cyclic).unwrap_err().contains("cyclic"));
+
+        // Self-read (must use nux_prev)
+        let self_read = vec![ShaderPassSpec {
+            name: "a".to_owned(),
+            scale: 1.0,
+            entry_point: "fs_a".to_owned(),
+            reads: vec!["a".to_owned()],
+        }];
+        assert!(
+            plan_multipass_dag(&self_read)
+                .unwrap_err()
+                .contains("nux_prev")
+        );
+
+        // Unknown read target
+        let unknown = vec![ShaderPassSpec {
+            name: "final".to_owned(),
+            scale: 1.0,
+            entry_point: "fs_final".to_owned(),
+            reads: vec!["does_not_exist".to_owned()],
+        }];
+        assert!(
+            plan_multipass_dag(&unknown)
+                .unwrap_err()
+                .contains("unknown pass")
+        );
+
+        // Reserved pass name
+        let reserved = vec![ShaderPassSpec {
+            name: NUX_PASS_INPUT_LAYER.to_owned(),
+            scale: 1.0,
+            entry_point: "fs_layer".to_owned(),
+            reads: vec![],
+        }];
+        assert!(
+            plan_multipass_dag(&reserved)
+                .unwrap_err()
+                .contains("reserved")
+        );
+
+        // Duplicate pass names
+        let dup = vec![
+            ShaderPassSpec {
+                name: "dup".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_1".to_owned(),
+                reads: vec![],
+            },
+            ShaderPassSpec {
+                name: "dup".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_2".to_owned(),
+                reads: vec![],
+            },
+        ];
+        assert!(plan_multipass_dag(&dup).unwrap_err().contains("duplicate"));
+
+        // Invalid scale
+        let bad_scale = vec![ShaderPassSpec {
+            name: "p".to_owned(),
+            scale: 0.0,
+            entry_point: "fs_p".to_owned(),
+            reads: vec![],
+        }];
+        assert!(
+            plan_multipass_dag(&bad_scale)
+                .unwrap_err()
+                .contains("invalid scale")
+        );
     }
 }

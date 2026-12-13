@@ -1357,18 +1357,38 @@ impl Scene {
     pub fn set_reduce_motion(&mut self, reduced: bool) {
         self.reduce_motion = reduced;
         if reduced {
+            let mut mutated_gpu_node = false;
             for w in self.motions.drain_reducible_transitions() {
-                if self.tree.is_idx_alive(w.target) {
-                    let val = match w.value {
-                        MotionValue::Number(n) => BorrowedValue::Number(n),
-                        MotionValue::Color(c) => BorrowedValue::Color(c),
-                        MotionValue::Bool(b) => BorrowedValue::Bool(b),
-                        MotionValue::Unsigned(u) => BorrowedValue::Unsigned(u),
-                    };
-                    self.apply_property(w.target, w.property, val);
-                }
+                mutated_gpu_node |= self.apply_motion_write(w);
+            }
+            if mutated_gpu_node {
+                self.revision = self.revision.saturating_add(1);
             }
         }
+    }
+
+    #[inline]
+    fn apply_motion_write(&mut self, w: PropertyWrite) -> bool {
+        if !self.tree.is_idx_alive(w.target) {
+            return false;
+        }
+        let val = match w.value {
+            MotionValue::Number(n) => BorrowedValue::Number(n),
+            MotionValue::Color(c) => BorrowedValue::Color(c),
+            MotionValue::Bool(b) => BorrowedValue::Bool(b),
+            MotionValue::Unsigned(u) => BorrowedValue::Unsigned(u),
+        };
+        if !self.apply_property(w.target, w.property, val) {
+            return false;
+        }
+        matches!(
+            self.tree.kind(w.target),
+            NodeKind::ShaderDrawable
+                | NodeKind::ShaderEffect
+                | NodeKind::ShaderPaint
+                | NodeKind::ShaderInput
+                | NodeKind::Model3d
+        )
     }
 
     #[inline]
@@ -1677,6 +1697,9 @@ impl Scene {
         };
         let ctx = self.tree.stacking_ctx(idx);
         self.tree.set_sleep(idx, asleep);
+        if asleep {
+            self.shaders.release_asleep_targets(&self.tree);
+        }
         if self.tree.kind(idx) == NodeKind::ShaderPaint {
             let sid = ShaderId(self.tree.payload(idx));
             let owner = self
@@ -2490,6 +2513,9 @@ impl Scene {
                             }
                             crate::shader::PROP_SHADER_DRAWABLE_HAS_FEEDBACK => {
                                 Some(OwnedPropertyValue::Bool(s.has_feedback))
+                            }
+                            crate::shader::PROP_SHADER_DRAWABLE_DEPTH => {
+                                Some(OwnedPropertyValue::Bool(s.depth))
                             }
                             _ => None,
                         }
@@ -4432,19 +4458,14 @@ impl Scene {
         ) {
             return false;
         }
+        let mut mutated_gpu_node = false;
         let writes_len = self.motion_writes_scratch.len();
         for i in 0..writes_len {
             let w = self.motion_writes_scratch[i];
-            if !self.tree.is_idx_alive(w.target) {
-                continue;
-            }
-            let val = match w.value {
-                MotionValue::Number(n) => BorrowedValue::Number(n),
-                MotionValue::Color(c) => BorrowedValue::Color(c),
-                MotionValue::Bool(b) => BorrowedValue::Bool(b),
-                MotionValue::Unsigned(u) => BorrowedValue::Unsigned(u),
-            };
-            self.apply_property(w.target, w.property, val);
+            mutated_gpu_node |= self.apply_motion_write(w);
+        }
+        if mutated_gpu_node {
+            self.revision = self.revision.saturating_add(1);
         }
         self.refresh_layout();
         true
@@ -4565,8 +4586,8 @@ impl Scene {
                 .sync_and_advance(dt, &mut self.tree, &self.layout, &mut self.transforms);
         let video = self.videos.advance(dt, &self.tree);
         let script = self.scripts.advance(dt, &self.tree);
-        let shader = self.shaders.advance(dt, self.reduce_motion, &self.tree);
-        let model3d = self.models.advance(dt, &self.tree);
+        let mut shader = self.shaders.advance(dt, self.reduce_motion, &self.tree);
+        let mut model3d = self.models.advance(dt, &self.tree);
         if shader.ticked > 0
             || model3d.ticked > 0
             || (dt > 0.0 && (shader.needs_redraw || model3d.needs_redraw))
@@ -4601,19 +4622,23 @@ impl Scene {
             &mut self.completed_exits_scratch,
         );
 
+        let mut motion_mutated_gpu_node = false;
         let writes_len = self.motion_writes_scratch.len();
         for i in 0..writes_len {
             let w = self.motion_writes_scratch[i];
-            if !self.tree.is_idx_alive(w.target) {
-                continue;
+            motion_mutated_gpu_node |= self.apply_motion_write(w);
+        }
+        if motion_mutated_gpu_node {
+            self.revision = self.revision.saturating_add(1);
+            if self
+                .shaders
+                .has_active_redraw_shaders(self.reduce_motion, &self.tree)
+            {
+                shader.needs_redraw = true;
             }
-            let val = match w.value {
-                MotionValue::Number(n) => BorrowedValue::Number(n),
-                MotionValue::Color(c) => BorrowedValue::Color(c),
-                MotionValue::Bool(b) => BorrowedValue::Bool(b),
-                MotionValue::Unsigned(u) => BorrowedValue::Unsigned(u),
-            };
-            self.apply_property(w.target, w.property, val);
+            if self.models.has_active_motion(&self.tree) {
+                model3d.needs_redraw = true;
+            }
         }
 
         let exits_len = self.completed_exits_scratch.len();
@@ -6154,6 +6179,7 @@ impl Scene {
                     receipt.written = receipt.written.saturating_add(1);
                 }
                 CommandRecord::Sleep { asleep, ids } => {
+                    let mut any_node_slept = false;
                     for target in ids.iter() {
                         if let ObjectRef::Id(cid) = target
                             && self.motions.set_motion_sleep(cid, asleep)
@@ -6164,6 +6190,9 @@ impl Scene {
                         if let Some(idx) = self.resolve_ref(target) {
                             let ctx = self.tree.stacking_ctx(idx);
                             self.tree.set_sleep(idx, asleep);
+                            if asleep {
+                                any_node_slept = true;
+                            }
                             self.mark_stacking_ctx_dirty(ctx);
                             let parent = self.tree.parent(idx);
                             if parent.is_some() && self.tree.kind(parent).is_layout_box() {
@@ -6172,6 +6201,9 @@ impl Scene {
                             }
                             receipt.written = receipt.written.saturating_add(1);
                         }
+                    }
+                    if any_node_slept {
+                        self.shaders.release_asleep_targets(&self.tree);
                     }
                 }
                 CommandRecord::BeginFlights { flights } => {
@@ -7233,11 +7265,25 @@ impl Scene {
                     let was_translucent = *slot < 1.0;
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::OPACITY);
-                    if was_translucent != (v < 1.0)
-                        && idx != NodeIdx::ROOT
-                        && self.tree.kind(idx) == NodeKind::Box
-                    {
-                        self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
+                    match self.tree.kind(idx) {
+                        NodeKind::Box if was_translucent != (v < 1.0) && idx != NodeIdx::ROOT => {
+                            self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
+                        }
+                        NodeKind::ShaderDrawable => {
+                            if let Some(s) =
+                                self.shaders.shader_mut(ShaderId(self.tree.payload(idx)))
+                            {
+                                s.dirty = true;
+                            }
+                        }
+                        NodeKind::Model3d => {
+                            if let Some(m) =
+                                self.models.model_mut(Model3dId(self.tree.payload(idx)))
+                            {
+                                m.dirty = true;
+                            }
+                        }
+                        _ => {}
                     }
                     true
                 } else {
@@ -7671,7 +7717,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("build");
         scene.advance(1.0 / 60.0);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let s1 = scene.draw(&mut renderer, &mut factory);
         assert_eq!(s1.shapes.shapes_rebuilt, 2);
@@ -7863,7 +7909,7 @@ mod tests {
             "wrapped text should span multiple lines: {r_narrow:?}"
         );
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let d1 = scene.draw(&mut renderer, &mut factory);
         assert_eq!(d1.texts.texts_rebuilt, 1);
@@ -7963,7 +8009,7 @@ mod tests {
         assert_eq!(img_rect.width, 200.0);
         assert_eq!(img_rect.height, 120.0);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats.draw.boxes_drawn, 1);
@@ -8368,7 +8414,7 @@ mod tests {
         assert_eq!(down.pressed_node, Some(idx3));
         scene.advance(0.15);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw_pressed = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw_pressed.draw.boxes_drawn, 1);
@@ -8688,7 +8734,7 @@ mod tests {
         );
 
         // Verify skinned PointsPath draws cleanly into RecordingFactory.
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw_stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw_stats.shapes.shapes_rebuilt, 1);
@@ -8769,7 +8815,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("visual fx");
         scene.advance(0.0);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats.draw.shapes_drawn, 1);
@@ -8881,7 +8927,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("z-index");
         scene.advance(0.0);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats.draw.boxes_drawn, 3);
@@ -8940,7 +8986,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("text fx");
         scene.advance(0.0);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw.draw.texts_drawn, 1);
@@ -9645,7 +9691,7 @@ mod tests {
             }
         }
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let poster: Rc<dyn RenderImage> = StubVideoFrame::new(160, 90);
         let frame: Rc<dyn RenderImage> = StubVideoFrame::new(320, 180);
 
@@ -9908,7 +9954,7 @@ mod tests {
         );
 
         // ScriptedDrawable::draw emits real GPU rect draw command via RecordingFactory!
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw.draw.scripts_drawn, 1);
@@ -10489,7 +10535,7 @@ mod tests {
         assert_eq!((st_marked.selection_start, st_marked.selection_end), (3, 5));
 
         // Drawing while composing emits text glyphs + composition underline in text paint color.
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         scene.draw(&mut renderer, &mut factory);
         let stream = factory.canonical_recording().stream().to_owned();
@@ -10692,7 +10738,7 @@ mod tests {
         assert_eq!(scene.text_input_state(ti_ref).unwrap().marked, None);
 
         // Must draw cleanly without mid-UTF-8 char-boundary panics.
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         scene.draw(&mut renderer, &mut factory);
     }
@@ -10992,7 +11038,7 @@ mod tests {
             .apply_command_buffer(&b.finish())
             .expect("build 1000 rows");
         list_scene.advance(0.016);
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         list_scene.draw(&mut renderer, &mut factory);
 
@@ -13195,7 +13241,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box node");
         let paint_idx = scene.resolve_ref(ObjectRef::Id(3)).expect("paint node");
@@ -13911,7 +13957,7 @@ mod tests {
         assert!(scene.videos.video(vid).unwrap().position >= 0.24);
 
         // Submitting a decoded frame via ObjectRef targets ShaderInputVideo cleanly and dirties owner shader.
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let frame_img: std::rc::Rc<dyn nuxie_render_api::RenderImage> =
             std::rc::Rc::from(factory.decode_image(&[0u8; 4]).unwrap());
         let shader_sid = ShaderId(
@@ -14961,7 +15007,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw_stats = scene.draw(&mut renderer, &mut factory);
 
@@ -15072,7 +15118,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let _stats = scene.draw(&mut renderer, &mut factory);
 
@@ -15260,7 +15306,7 @@ mod tests {
 
         // Draw rejects the oversized batch before per-glyph execution, releases glyph_states,
         // records budget error, and falls back to normal text drawing.
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats.draw.texts_drawn, 1);
@@ -15347,7 +15393,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
 
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let _ = scene.draw(&mut renderer, &mut factory);
         let paint_sid = crate::id::ShaderId(
@@ -15583,7 +15629,7 @@ mod tests {
             .set_text(ObjectRef::Id(11), PROP_TEXT_RUN_TEXT, "fi");
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let _ = scene.draw(&mut renderer, &mut factory);
 
@@ -15835,7 +15881,7 @@ mod tests {
             .set_text(ObjectRef::Id(9), PROP_TEXT_RUN_TEXT, "CDEFGHIJ");
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
-        let mut factory = RecordingFactory::new();
+        let mut factory = nuxie_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let _ = scene.draw(&mut renderer, &mut factory);
 
@@ -15934,5 +15980,1134 @@ mod tests {
         // Synthetic ellipsis dots (x = 55, y = 10) must NOT hit Run 0 OR hidden Run 1.
         assert_ne!(scene.hit_test(55.0, 10.0), Some(run0_idx));
         assert_ne!(scene.hit_test(55.0, 10.0), Some(run1_idx));
+    }
+
+    fn build_rstb_from_nxif_interface(iface: &nuxie_render_api::ShaderInterface) -> Vec<u8> {
+        let nxif = nuxie_render_api::encode_shader_interface(iface).expect("encode NXIF");
+        let mut out = vec![0u8];
+        out.extend_from_slice(&nuxie_render_api::shader_asset::RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&nuxie_render_api::shader_asset::RSTB_VERSION.to_le_bytes());
+        out.push(0); // variant_count
+        out.push(1); // section_count
+        out.push(nuxie_render_api::NUX_INTERFACE_SECTION);
+        out.extend_from_slice(&(nxif.len() as u16).to_le_bytes());
+        out.extend_from_slice(&nxif);
+        out
+    }
+
+    #[test]
+    fn shader_drawable_depth_property_and_budget_propagation() {
+        use crate::shader::{
+            PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_DRAWABLE_DEPTH,
+            PROP_SHADER_DRAWABLE_GEOMETRY_KIND, PROP_SHADER_DRAWABLE_VERTEX_COUNT,
+            TYPE_SHADER_DRAWABLE,
+        };
+
+        let mut scene = Scene::with_size(200.0, 100.0);
+        let rstb = build_minimal_rstb_with_nxif(0, false, false, false);
+        scene
+            .register_shader_asset(500, "shaders/prism.wgsl", rstb)
+            .expect("register prism");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_ASSET_ID, 500)
+            .set_unsigned(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_GEOMETRY_KIND, 2)
+            .set_unsigned(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_VERTEX_COUNT, 36)
+            .set_bool(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_DEPTH, true);
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("create ShaderDrawable with depth=true");
+
+        let node_idx = scene.resolve_ref(ObjectRef::Id(2)).expect("shader node");
+        let sid = ShaderId(scene.tree.payload(node_idx));
+        assert!(scene.shaders.shader(sid).expect("shader").depth);
+        assert_eq!(
+            scene.read_property(
+                node_idx.0,
+                PROP_SHADER_DRAWABLE_DEPTH,
+                DriverPropertyKind::Bool
+            ),
+            Some(OwnedPropertyValue::Bool(true))
+        );
+
+        // 200x100 color (80_000 bytes) + depth32float (80_000 bytes) = 160_000 bytes.
+        assert_eq!(
+            scene
+                .shaders
+                .estimate_total_target_bytes(sid, 200.0, 100.0, None),
+            Some(160_000)
+        );
+
+        // Toggling depth back to false via host driver shrinks budget to color-only (80_000 bytes).
+        assert!(scene.set_driver_bool(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_DEPTH, false));
+        assert!(!scene.shaders.shader(sid).expect("shader").depth);
+        assert_eq!(
+            scene.read_property(
+                node_idx.0,
+                PROP_SHADER_DRAWABLE_DEPTH,
+                DriverPropertyKind::Bool
+            ),
+            Some(OwnedPropertyValue::Bool(false))
+        );
+        assert_eq!(
+            scene
+                .shaders
+                .estimate_total_target_bytes(sid, 200.0, 100.0, None),
+            Some(80_000)
+        );
+    }
+
+    #[test]
+    fn multipass_nxif_dag_budget_feedback_and_sleep_release() {
+        use crate::shader::{
+            PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_EFFECT_ASSET_ID, TYPE_SHADER_DRAWABLE,
+            TYPE_SHADER_EFFECT,
+        };
+        use nuxie_render_api::{
+            NUX_PASS_INPUT_LAYER, NUX_PASS_INPUT_PREV, ShaderGeometryKind, ShaderHookKind,
+            ShaderInterface, ShaderPassSpec, ShaderReadFlags,
+        };
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+
+        // Multi-pass bloom DAG with a dead 2x pass that also reads nux_prev.
+        let bloom_iface = ShaderInterface {
+            hook_kind: ShaderHookKind::LayerEffect,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags {
+                uses_layer: true,
+                ..ShaderReadFlags::default()
+            },
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: vec![
+                ShaderPassSpec {
+                    name: "extract".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_extract".to_owned(),
+                    reads: vec![NUX_PASS_INPUT_LAYER.to_owned()],
+                },
+                ShaderPassSpec {
+                    name: "dead_debug".to_owned(),
+                    scale: 2.0,
+                    entry_point: "fs_dead".to_owned(),
+                    reads: vec![NUX_PASS_INPUT_PREV.to_owned()],
+                },
+                ShaderPassSpec {
+                    name: "blur_h".to_owned(),
+                    scale: 0.5,
+                    entry_point: "fs_blur_h".to_owned(),
+                    reads: vec!["extract".to_owned()],
+                },
+                ShaderPassSpec {
+                    name: "blur_v".to_owned(),
+                    scale: 0.5,
+                    entry_point: "fs_blur_v".to_owned(),
+                    reads: vec!["blur_h".to_owned()],
+                },
+                ShaderPassSpec {
+                    name: "composite".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_composite".to_owned(),
+                    reads: vec![NUX_PASS_INPUT_LAYER.to_owned(), "blur_v".to_owned()],
+                },
+            ],
+        };
+        let bloom_rstb = build_rstb_from_nxif_interface(&bloom_iface);
+        let registered = scene
+            .register_shader_asset(600, "shaders/bloom.wgsl", bloom_rstb)
+            .expect("register multipass bloom");
+        assert_eq!(registered.passes.len(), 5);
+        assert!(
+            !registered.effective_uses_prev(),
+            "unreachable dead_debug reading nux_prev must be pruned"
+        );
+
+        // Feedback multi-pass DAG where a reachable pass reads nux_prev.
+        let trail_iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags::default(),
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: vec![
+                ShaderPassSpec {
+                    name: "sim".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_sim".to_owned(),
+                    reads: vec![NUX_PASS_INPUT_PREV.to_owned()],
+                },
+                ShaderPassSpec {
+                    name: "present".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_present".to_owned(),
+                    reads: vec!["sim".to_owned()],
+                },
+            ],
+        };
+        let trail_rstb = build_rstb_from_nxif_interface(&trail_iface);
+        let trail_reg = scene
+            .register_shader_asset(601, "shaders/trail.wgsl", trail_rstb)
+            .expect("register multipass trail");
+        assert!(trail_reg.effective_uses_prev());
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SHADER_EFFECT_ASSET_ID, 600)
+            .create(3, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_SHADER_DRAWABLE_ASSET_ID, 600);
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("apply multipass scene");
+
+        let fx_sid = ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(2)).unwrap()),
+        );
+        let surf_sid = ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(3)).unwrap()),
+        );
+
+        // Static bloom DAG (dead_debug pruned) must NOT owe time on advance.
+        let adv_static = scene.advance(0.016);
+        assert!(!adv_static.shader.needs_redraw);
+        assert!(!adv_static.owes_time);
+
+        // Budget for 400x400 bloom DAG (excluding dead_debug):
+        // extract (400^2*4) + blur_h (200^2*4) + blur_v (200^2*4) + composite (400^2*4)
+        // = 640_000 + 160_000 + 160_000 + 640_000 = 1_600_000 bytes.
+        assert_eq!(
+            scene
+                .shaders
+                .estimate_total_target_bytes(surf_sid, 400.0, 400.0, None),
+            Some(1_600_000)
+        );
+        // Over-64MiB draw on 4096x4096 is rejected cleanly by budget preflight.
+        assert!(
+            scene
+                .shaders
+                .estimate_total_target_bytes(surf_sid, 4096.0, 4096.0, None)
+                .unwrap()
+                > crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES
+        );
+
+        // Switch surface to feedback trail DAG (601): reachable pass reads nux_prev -> owes time!
+        let mut b2 = NxcbBuilder::new();
+        b2.set_unsigned(ObjectRef::Id(3), PROP_SHADER_DRAWABLE_ASSET_ID, 601);
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("switch to trail");
+        let adv_fb = scene.advance(0.016);
+        assert!(adv_fb.shader.needs_redraw);
+        assert!(adv_fb.owes_time);
+
+        // Seed cached offscreen targets (effect_canvas, pass_states, glyph_states) on the
+        // ShaderEffect, then Sleep Box 1 via CommandRecord::Sleep: all offscreen targets must
+        // be released and the shader marked dirty for wake-up!
+        struct DummyImage(nuxie_render_api::RenderImageSizeState);
+        impl nuxie_render_api::RenderImage for DummyImage {
+            fn width(&self) -> u32 {
+                128
+            }
+            fn height(&self) -> u32 {
+                128
+            }
+            fn image_size_state(&self) -> &nuxie_render_api::RenderImageSizeState {
+                &self.0
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+                self
+            }
+            fn retain_image(&self) -> std::rc::Rc<dyn nuxie_render_api::RenderImage> {
+                std::rc::Rc::new(Self(nuxie_render_api::RenderImageSizeState::default()))
+            }
+            fn image_identity(&self) -> usize {
+                self as *const Self as usize
+            }
+        }
+        struct DummyCanvas;
+        impl nuxie_render_api::RenderCanvas for DummyCanvas {
+            fn width(&self) -> u32 {
+                128
+            }
+            fn height(&self) -> u32 {
+                128
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> std::rc::Rc<dyn nuxie_render_api::RenderImage> {
+                std::rc::Rc::new(DummyImage(nuxie_render_api::RenderImageSizeState::default()))
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _clear_color: nuxie_render_api::ColorInt,
+                _mode: nuxie_render_api::RenderCanvasFrameMode,
+            ) -> Result<
+                Box<dyn nuxie_render_api::RenderCanvasFrame>,
+                nuxie_render_api::RenderCanvasError,
+            > {
+                Err(nuxie_render_api::RenderCanvasError::unsupported())
+            }
+        }
+        {
+            let fx_entry = scene.shaders.shader_mut(fx_sid).unwrap();
+            fx_entry.effect_canvas = Some(std::rc::Rc::new(std::cell::RefCell::new(Box::new(
+                DummyCanvas,
+            )
+                as Box<dyn nuxie_render_api::RenderCanvas>)));
+            fx_entry
+                .pass_states
+                .insert(0, nuxie_render_api::ShaderHookSurfaceState::default());
+            fx_entry
+                .glyph_states
+                .push(nuxie_render_api::ShaderHookSurfaceState::default());
+            fx_entry.dirty = false;
+        }
+        assert!(
+            scene
+                .shaders
+                .shader(fx_sid)
+                .unwrap()
+                .effect_canvas
+                .is_some()
+        );
+        assert!(!scene.shaders.shader(fx_sid).unwrap().pass_states.is_empty());
+        assert!(
+            !scene
+                .shaders
+                .shader(fx_sid)
+                .unwrap()
+                .glyph_states
+                .is_empty()
+        );
+
+        let mut sleep_cmd = NxcbBuilder::new();
+        sleep_cmd.sleep(true, &[ObjectRef::Id(1)]);
+        scene
+            .apply_command_buffer(&sleep_cmd.finish())
+            .expect("sleep box 1");
+        let fx_after = scene.shaders.shader(fx_sid).unwrap();
+        assert!(
+            fx_after.effect_canvas.is_none(),
+            "Sleep must release cached effect_canvas GPU targets"
+        );
+        assert!(
+            fx_after.pass_states.is_empty(),
+            "Sleep must release cached multi-pass targets"
+        );
+        assert!(
+            fx_after.glyph_states.is_empty(),
+            "Sleep must release cached glyph targets"
+        );
+        assert!(
+            fx_after.dirty,
+            "Sleep release must mark shader dirty so wake-up re-renders"
+        );
+
+        // While asleep, feedback trail shader must NOT owe time.
+        let adv_asleep = scene.advance(0.016);
+        assert!(!adv_asleep.shader.needs_redraw);
+        assert!(!adv_asleep.owes_time);
+    }
+
+    #[test]
+    fn motion_table_animates_shader_inputs_effects_paints_and_model3d() {
+        use crate::model3d::{
+            PROP_MODEL3D_ANIMATION_TIME, PROP_MODEL3D_ASSET_ID, PROP_MODEL3D_AUTO_ROTATE_SPEED,
+            PROP_MODEL3D_DISTANCE, PROP_MODEL3D_EXPOSURE, PROP_MODEL3D_FOV, PROP_MODEL3D_PAUSED,
+            PROP_MODEL3D_PITCH, PROP_MODEL3D_YAW, TYPE_MODEL3D,
+        };
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_BOOL_VALUE, PROP_KEYFRAME_COLOR_VALUE, PROP_KEYFRAME_DOUBLE_VALUE,
+            PROP_KEYFRAME_FRAME, PROP_KEYFRAME_INTERP_TYPE, PROP_PROP_TRANSITION_DURATION,
+            PROP_PROP_TRANSITION_KEY, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_BOOL,
+            TYPE_KEYFRAME_COLOR, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+            TYPE_PROPERTY_TRANSITION,
+        };
+        use crate::shader::{
+            PROP_COMPONENT_NAME, PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_DRAWABLE_PAUSED,
+            PROP_SHADER_DRAWABLE_TIME_SCALE, PROP_SHADER_EFFECT_ASSET_ID,
+            PROP_SHADER_EFFECT_ENABLED, PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET,
+            PROP_SHADER_EFFECT_RESOLUTION_SCALE, PROP_SHADER_EFFECT_TIME_SCALE,
+            PROP_SHADER_INPUT_BOOL_VALUE, PROP_SHADER_INPUT_COLOR_VALUE,
+            PROP_SHADER_INPUT_FLOAT_VALUE, PROP_SHADER_INPUT_INT_VALUE, PROP_SHADER_INPUT_VEC2_X,
+            PROP_SHADER_INPUT_VEC2_Y, PROP_SHADER_INPUT_VEC3_Z, PROP_SHADER_INPUT_VEC4_W,
+            PROP_SHADER_PAINT_ASSET_ID, PROP_SHADER_PAINT_OPACITY, PROP_SHADER_PAINT_PAUSED,
+            PROP_SHADER_PAINT_TIME_SCALE, TYPE_SHADER_DRAWABLE, TYPE_SHADER_EFFECT,
+            TYPE_SHADER_INPUT_BOOL, TYPE_SHADER_INPUT_COLOR, TYPE_SHADER_INPUT_FLOAT,
+            TYPE_SHADER_INPUT_INT, TYPE_SHADER_INPUT_VEC2, TYPE_SHADER_INPUT_VEC3,
+            TYPE_SHADER_INPUT_VEC4, TYPE_SHADER_PAINT,
+        };
+        use nuxie_render_api::{
+            ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderReadFlags, UniformField,
+            UniformFieldKind,
+        };
+
+        let mut scene = Scene::with_size(320.0, 240.0);
+
+        // Register a static shader interface with float, vec2, vec3, vec4, color, bool, int fields.
+        let iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags::default(),
+            ubo_size: 96,
+            fields: vec![
+                UniformField {
+                    name: "intensity".to_owned(),
+                    kind: UniformFieldKind::F32,
+                    byte_offset: 0,
+                    byte_size: 4,
+                    default: Some([0.0; 4]),
+                    range: None,
+                },
+                UniformField {
+                    name: "offset".to_owned(),
+                    kind: UniformFieldKind::Vec2,
+                    byte_offset: 8,
+                    byte_size: 8,
+                    default: Some([0.0; 4]),
+                    range: None,
+                },
+                UniformField {
+                    name: "dir".to_owned(),
+                    kind: UniformFieldKind::Vec3,
+                    byte_offset: 16,
+                    byte_size: 12,
+                    default: Some([0.0; 4]),
+                    range: None,
+                },
+                UniformField {
+                    name: "rect".to_owned(),
+                    kind: UniformFieldKind::Vec4,
+                    byte_offset: 32,
+                    byte_size: 16,
+                    default: Some([0.0; 4]),
+                    range: None,
+                },
+                UniformField {
+                    name: "tint".to_owned(),
+                    kind: UniformFieldKind::Color,
+                    byte_offset: 48,
+                    byte_size: 16,
+                    default: Some([1.0; 4]),
+                    range: None,
+                },
+                UniformField {
+                    name: "active".to_owned(),
+                    kind: UniformFieldKind::Bool,
+                    byte_offset: 64,
+                    byte_size: 4,
+                    default: Some([0.0; 4]),
+                    range: None,
+                },
+                UniformField {
+                    name: "steps".to_owned(),
+                    kind: UniformFieldKind::I32,
+                    byte_offset: 68,
+                    byte_size: 4,
+                    default: Some([0.0; 4]),
+                    range: None,
+                },
+            ],
+            textures: Vec::new(),
+            passes: Vec::new(),
+        };
+        scene
+            .register_shader_asset(
+                700,
+                "shaders/motion.wgsl",
+                build_rstb_from_nxif_interface(&iface),
+            )
+            .expect("register motion shader");
+        scene
+            .register_shader_asset(
+                701,
+                "shaders/effect.wgsl",
+                build_minimal_rstb_with_nxif(1, false, false, true),
+            )
+            .expect("register effect");
+        scene
+            .register_shader_asset(
+                702,
+                "shaders/paint.wgsl",
+                build_minimal_rstb_with_nxif(2, false, false, false),
+            )
+            .expect("register paint");
+        scene
+            .register_shader_asset(
+                703,
+                "shaders/time.wgsl",
+                build_minimal_rstb_with_nxif(0, true, false, false),
+            )
+            .expect("register time shader");
+        scene
+            .register_model3d_asset(800, "models/tri.glb", &build_minimal_glb_triangle())
+            .expect("register glb");
+
+        // Build scene tree:
+        // 1: Box
+        // 2: ShaderDrawable (700)
+        // 3..=9: ShaderInputFloat, Vec2, Vec3, Vec4, Color, Bool, Int
+        // 10: ShaderEffect (701)
+        // 11: ShaderPaint (702)
+        // 12: Model3d (800)
+        // 13: ShaderDrawable (703, uses_time=true, initially paused=true)
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_ASSET_ID, 700)
+            .create(3, TYPE_SHADER_INPUT_FLOAT, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(3), PROP_COMPONENT_NAME, "intensity")
+            .create(4, TYPE_SHADER_INPUT_VEC2, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(4), PROP_COMPONENT_NAME, "offset")
+            .create(5, TYPE_SHADER_INPUT_VEC3, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(5), PROP_COMPONENT_NAME, "dir")
+            .create(6, TYPE_SHADER_INPUT_VEC4, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(6), PROP_COMPONENT_NAME, "rect")
+            .create(7, TYPE_SHADER_INPUT_COLOR, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(7), PROP_COMPONENT_NAME, "tint")
+            .create(8, TYPE_SHADER_INPUT_BOOL, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(8), PROP_COMPONENT_NAME, "active")
+            .create(9, TYPE_SHADER_INPUT_INT, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(9), PROP_COMPONENT_NAME, "steps")
+            .create(10, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(10), PROP_SHADER_EFFECT_ASSET_ID, 701)
+            .create(11, TYPE_SHADER_PAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_SHADER_PAINT_ASSET_ID, 702)
+            .create(12, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_MODEL3D_ASSET_ID, 800)
+            .create(13, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_SHADER_DRAWABLE_ASSET_ID, 703)
+            .set_bool(ObjectRef::Id(13), PROP_SHADER_DRAWABLE_PAUSED, true);
+
+        // Helper to append a 2-keyframe linear double track on a keyed object.
+        let mut next_id = 100u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+        let anim_id = alloc();
+        b.create(anim_id, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(anim_id), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(anim_id), PROP_ANIM_DURATION, 60);
+
+        let add_double_track = |b: &mut NxcbBuilder,
+                                alloc: &mut dyn FnMut() -> u64,
+                                ko_id: u64,
+                                prop_key: u16,
+                                start: f32,
+                                end: f32| {
+            let kp = alloc();
+            let k0 = alloc();
+            let k1 = alloc();
+            b.create(kp, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(ko_id)), None)
+                .set_unsigned(
+                    ObjectRef::Id(kp),
+                    PROP_KEYED_PROPERTY_KEY,
+                    u32::from(prop_key),
+                )
+                .create(k0, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(kp)), None)
+                .set_unsigned(ObjectRef::Id(k0), PROP_KEYFRAME_FRAME, 0)
+                .set_unsigned(ObjectRef::Id(k0), PROP_KEYFRAME_INTERP_TYPE, 1)
+                .set_number(ObjectRef::Id(k0), PROP_KEYFRAME_DOUBLE_VALUE, start)
+                .create(k1, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(kp)), None)
+                .set_unsigned(ObjectRef::Id(k1), PROP_KEYFRAME_FRAME, 60)
+                .set_unsigned(ObjectRef::Id(k1), PROP_KEYFRAME_INTERP_TYPE, 1)
+                .set_number(ObjectRef::Id(k1), PROP_KEYFRAME_DOUBLE_VALUE, end);
+        };
+        let add_bool_track = |b: &mut NxcbBuilder,
+                              alloc: &mut dyn FnMut() -> u64,
+                              ko_id: u64,
+                              prop_key: u16,
+                              f0: u32,
+                              v0: bool,
+                              f1: u32,
+                              v1: bool| {
+            let kp = alloc();
+            let k0 = alloc();
+            let k1 = alloc();
+            b.create(kp, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(ko_id)), None)
+                .set_unsigned(
+                    ObjectRef::Id(kp),
+                    PROP_KEYED_PROPERTY_KEY,
+                    u32::from(prop_key),
+                )
+                .create(k0, TYPE_KEYFRAME_BOOL, Some(ObjectRef::Id(kp)), None)
+                .set_unsigned(ObjectRef::Id(k0), PROP_KEYFRAME_FRAME, f0)
+                .set_bool(ObjectRef::Id(k0), PROP_KEYFRAME_BOOL_VALUE, v0)
+                .create(k1, TYPE_KEYFRAME_BOOL, Some(ObjectRef::Id(kp)), None)
+                .set_unsigned(ObjectRef::Id(k1), PROP_KEYFRAME_FRAME, f1)
+                .set_bool(ObjectRef::Id(k1), PROP_KEYFRAME_BOOL_VALUE, v1);
+        };
+
+        // Target slot mapping:
+        // 0 -> ShaderDrawable (2)
+        // 1 -> ShaderInputFloat (3)
+        // 2 -> ShaderInputVec2 (4)
+        // 3 -> ShaderInputVec3 (5)
+        // 4 -> ShaderInputVec4 (6)
+        // 5 -> ShaderInputColor (7)
+        // 6 -> ShaderInputBool (8)
+        // 7 -> ShaderInputInt (9)
+        // 8 -> ShaderEffect (10)
+        // 9 -> ShaderPaint (11)
+        // 10 -> Model3d (12)
+        // 11 -> time ShaderDrawable (13)
+
+        // Slot 0: ShaderDrawable (opacity, time_scale, paused)
+        let ko0 = alloc();
+        b.create(ko0, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko0), PROP_KEYED_OBJECT_ID, 0);
+        add_double_track(&mut b, &mut alloc, ko0, PROP_OPACITY, 0.2, 1.0);
+        add_double_track(
+            &mut b,
+            &mut alloc,
+            ko0,
+            PROP_SHADER_DRAWABLE_TIME_SCALE,
+            1.0,
+            3.0,
+        );
+        add_bool_track(
+            &mut b,
+            &mut alloc,
+            ko0,
+            PROP_SHADER_DRAWABLE_PAUSED,
+            0,
+            false,
+            30,
+            true,
+        );
+
+        // Slot 1: ShaderInputFloat
+        let ko1 = alloc();
+        b.create(ko1, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko1), PROP_KEYED_OBJECT_ID, 1);
+        add_double_track(
+            &mut b,
+            &mut alloc,
+            ko1,
+            PROP_SHADER_INPUT_FLOAT_VALUE,
+            0.0,
+            1.0,
+        );
+
+        // Slot 2: ShaderInputVec2
+        let ko2 = alloc();
+        b.create(ko2, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko2), PROP_KEYED_OBJECT_ID, 2);
+        add_double_track(&mut b, &mut alloc, ko2, PROP_SHADER_INPUT_VEC2_X, 0.0, 10.0);
+        add_double_track(&mut b, &mut alloc, ko2, PROP_SHADER_INPUT_VEC2_Y, 2.0, 6.0);
+
+        // Slot 3: ShaderInputVec3
+        let ko3 = alloc();
+        b.create(ko3, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko3), PROP_KEYED_OBJECT_ID, 3);
+        add_double_track(&mut b, &mut alloc, ko3, PROP_SHADER_INPUT_VEC3_Z, 0.0, 4.0);
+
+        // Slot 4: ShaderInputVec4
+        let ko4 = alloc();
+        b.create(ko4, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko4), PROP_KEYED_OBJECT_ID, 4);
+        add_double_track(&mut b, &mut alloc, ko4, PROP_SHADER_INPUT_VEC4_W, 1.0, 5.0);
+
+        // Slot 5: ShaderInputColor (interpolates blue 0xFF00_00FF -> red 0xFFFF_0000)
+        let ko5 = alloc();
+        let kp_col = alloc();
+        let kc0 = alloc();
+        let kc1 = alloc();
+        b.create(ko5, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko5), PROP_KEYED_OBJECT_ID, 5)
+            .create(kp_col, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(ko5)), None)
+            .set_unsigned(
+                ObjectRef::Id(kp_col),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_SHADER_INPUT_COLOR_VALUE),
+            )
+            .create(kc0, TYPE_KEYFRAME_COLOR, Some(ObjectRef::Id(kp_col)), None)
+            .set_unsigned(ObjectRef::Id(kc0), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(kc0), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_color(ObjectRef::Id(kc0), PROP_KEYFRAME_COLOR_VALUE, 0xFF00_00FF)
+            .create(kc1, TYPE_KEYFRAME_COLOR, Some(ObjectRef::Id(kp_col)), None)
+            .set_unsigned(ObjectRef::Id(kc1), PROP_KEYFRAME_FRAME, 60)
+            .set_unsigned(ObjectRef::Id(kc1), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_color(ObjectRef::Id(kc1), PROP_KEYFRAME_COLOR_VALUE, 0xFFFF_0000);
+
+        // Slot 6: ShaderInputBool
+        let ko6 = alloc();
+        b.create(ko6, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko6), PROP_KEYED_OBJECT_ID, 6);
+        add_bool_track(
+            &mut b,
+            &mut alloc,
+            ko6,
+            PROP_SHADER_INPUT_BOOL_VALUE,
+            0,
+            false,
+            30,
+            true,
+        );
+
+        // Slot 7: ShaderInputInt
+        let ko7 = alloc();
+        b.create(ko7, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko7), PROP_KEYED_OBJECT_ID, 7);
+        add_double_track(
+            &mut b,
+            &mut alloc,
+            ko7,
+            PROP_SHADER_INPUT_INT_VALUE,
+            0.0,
+            10.0,
+        );
+
+        // Slot 8: ShaderEffect (max_sample_offset, time_scale, resolution_scale, enabled)
+        let ko8 = alloc();
+        b.create(ko8, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko8), PROP_KEYED_OBJECT_ID, 8);
+        add_double_track(
+            &mut b,
+            &mut alloc,
+            ko8,
+            PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET,
+            0.0,
+            24.0,
+        );
+        add_double_track(
+            &mut b,
+            &mut alloc,
+            ko8,
+            PROP_SHADER_EFFECT_TIME_SCALE,
+            1.0,
+            2.0,
+        );
+        add_double_track(
+            &mut b,
+            &mut alloc,
+            ko8,
+            PROP_SHADER_EFFECT_RESOLUTION_SCALE,
+            0.5,
+            1.5,
+        );
+        add_bool_track(
+            &mut b,
+            &mut alloc,
+            ko8,
+            PROP_SHADER_EFFECT_ENABLED,
+            0,
+            true,
+            60,
+            false,
+        );
+
+        // Slot 9: ShaderPaint (opacity, time_scale, paused)
+        let ko9 = alloc();
+        b.create(ko9, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko9), PROP_KEYED_OBJECT_ID, 9);
+        add_double_track(&mut b, &mut alloc, ko9, PROP_SHADER_PAINT_OPACITY, 0.0, 1.0);
+        add_double_track(
+            &mut b,
+            &mut alloc,
+            ko9,
+            PROP_SHADER_PAINT_TIME_SCALE,
+            0.5,
+            2.5,
+        );
+        add_bool_track(
+            &mut b,
+            &mut alloc,
+            ko9,
+            PROP_SHADER_PAINT_PAUSED,
+            0,
+            false,
+            30,
+            true,
+        );
+
+        // Slot 10: Model3d (yaw, pitch, distance, fov, auto_rotate_speed, exposure, animation_time, paused)
+        let ko10 = alloc();
+        b.create(ko10, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko10), PROP_KEYED_OBJECT_ID, 10);
+        add_double_track(&mut b, &mut alloc, ko10, PROP_MODEL3D_YAW, 0.0, 180.0);
+        add_double_track(&mut b, &mut alloc, ko10, PROP_MODEL3D_PITCH, -20.0, 40.0);
+        add_double_track(&mut b, &mut alloc, ko10, PROP_MODEL3D_DISTANCE, 2.0, 6.0);
+        add_double_track(&mut b, &mut alloc, ko10, PROP_MODEL3D_FOV, 30.0, 60.0);
+        add_double_track(
+            &mut b,
+            &mut alloc,
+            ko10,
+            PROP_MODEL3D_AUTO_ROTATE_SPEED,
+            0.0,
+            0.0,
+        );
+        add_double_track(&mut b, &mut alloc, ko10, PROP_MODEL3D_EXPOSURE, 1.0, 3.0);
+        add_double_track(
+            &mut b,
+            &mut alloc,
+            ko10,
+            PROP_MODEL3D_ANIMATION_TIME,
+            0.0,
+            2.0,
+        );
+        add_bool_track(
+            &mut b,
+            &mut alloc,
+            ko10,
+            PROP_MODEL3D_PAUSED,
+            0,
+            true,
+            30,
+            false,
+        );
+
+        // Slot 11: unpauses time-driven ShaderDrawable on the final frame (60)
+        let ko11 = alloc();
+        b.create(ko11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(anim_id)), None)
+            .set_unsigned(ObjectRef::Id(ko11), PROP_KEYED_OBJECT_ID, 11);
+        add_bool_track(
+            &mut b,
+            &mut alloc,
+            ko11,
+            PROP_SHADER_DRAWABLE_PAUSED,
+            0,
+            true,
+            60,
+            false,
+        );
+
+        let motion_id = alloc();
+        b.play(
+            motion_id,
+            ObjectRef::Id(anim_id),
+            &[
+                Some(ObjectRef::Id(2)),
+                Some(ObjectRef::Id(3)),
+                Some(ObjectRef::Id(4)),
+                Some(ObjectRef::Id(5)),
+                Some(ObjectRef::Id(6)),
+                Some(ObjectRef::Id(7)),
+                Some(ObjectRef::Id(8)),
+                Some(ObjectRef::Id(9)),
+                Some(ObjectRef::Id(10)),
+                Some(ObjectRef::Id(11)),
+                Some(ObjectRef::Id(12)),
+                Some(ObjectRef::Id(13)),
+            ],
+        );
+
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("apply motion tracks batch");
+
+        let surf_node = scene.resolve_ref(ObjectRef::Id(2)).unwrap();
+        let surf_sid = ShaderId(scene.tree.payload(surf_node));
+        let fx_sid = ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(10)).unwrap()),
+        );
+        let paint_sid = ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(11)).unwrap()),
+        );
+        let model_id = Model3dId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(12)).unwrap()),
+        );
+
+        // Clear dirty flags and capture initial revision + camera matrix before advancing.
+        scene.shaders.shader_mut(surf_sid).unwrap().dirty = false;
+        scene.shaders.shader_mut(fx_sid).unwrap().dirty = false;
+        scene.shaders.shader_mut(paint_sid).unwrap().dirty = false;
+        scene.models.model_mut(model_id).unwrap().dirty = false;
+        let rev_before = scene.revision();
+        let cam_before = nuxie_model3d::bake::orbit_camera_matrices(0.0, -20.0, 2.0, 30.0, 1.0);
+
+        // Advance to midpoint (t = 0.5s, frame 30).
+        let adv_mid = scene.advance(0.5);
+        assert!(adv_mid.motion.writes_emitted > 0);
+        assert!(adv_mid.owes_time);
+        assert!(
+            scene.revision() > rev_before,
+            "MotionTable writes to shader/Model3d must bump scene.revision()"
+        );
+        assert!(scene.shaders.shader(surf_sid).unwrap().dirty);
+        assert!(scene.shaders.shader(fx_sid).unwrap().dirty);
+        assert!(scene.shaders.shader(paint_sid).unwrap().dirty);
+        assert!(scene.models.model(model_id).unwrap().dirty);
+
+        // Verify packed UBO reflects midpoint animated ShaderInput* values!
+        let (_, ubo) = scene
+            .shaders
+            .pack_frame_and_inputs(surf_sid, 320.0, 240.0)
+            .expect("pack UBO");
+        let read_f32 = |off: usize| f32::from_le_bytes(ubo[off..off + 4].try_into().unwrap());
+        let read_u32 = |off: usize| u32::from_le_bytes(ubo[off..off + 4].try_into().unwrap());
+        let read_i32 = |off: usize| i32::from_le_bytes(ubo[off..off + 4].try_into().unwrap());
+        assert!(
+            (read_f32(0) - 0.5).abs() < 1e-4,
+            "intensity={}",
+            read_f32(0)
+        );
+        assert!((read_f32(8) - 5.0).abs() < 1e-4, "offset.x={}", read_f32(8));
+        assert!(
+            (read_f32(12) - 4.0).abs() < 1e-4,
+            "offset.y={}",
+            read_f32(12)
+        );
+        assert!((read_f32(24) - 2.0).abs() < 1e-4, "dir.z={}", read_f32(24));
+        assert!((read_f32(44) - 3.0).abs() < 1e-4, "rect.w={}", read_f32(44));
+        // Color interpolation midpoint between 0xFF00_00FF and 0xFFFF_0000 -> r ~ 128/255, g = 0, b ~ 128/255, a = 1
+        assert!(
+            (read_f32(48) - (128.0 / 255.0)).abs() < 1e-2,
+            "tint.r={}",
+            read_f32(48)
+        );
+        assert!(read_f32(52).abs() < 1e-4, "tint.g={}", read_f32(52));
+        assert!(
+            (read_f32(56) - (128.0 / 255.0)).abs() < 1e-2,
+            "tint.b={}",
+            read_f32(56)
+        );
+        assert!((read_f32(60) - 1.0).abs() < 1e-4, "tint.a={}", read_f32(60));
+        assert_eq!(read_u32(64), 1, "active bool must flip true at frame 30");
+        assert_eq!(read_i32(68), 5, "steps int must reach 5 at midpoint");
+
+        // Verify ShaderDrawable, ShaderEffect, ShaderPaint animated fields!
+        assert!((scene.transforms.opacity[surf_node.as_usize()] - 0.6).abs() < 1e-4);
+        assert!((scene.shaders.shader(surf_sid).unwrap().time_scale - 2.0).abs() < 1e-4);
+        assert!(scene.shaders.shader(surf_sid).unwrap().paused);
+
+        let fx = scene.shaders.shader(fx_sid).unwrap();
+        assert!((fx.max_sample_offset - 12.0).abs() < 1e-4);
+        assert!((fx.time_scale - 1.5).abs() < 1e-4);
+        assert!((fx.resolution_scale - 1.0).abs() < 1e-4);
+        assert!(fx.enabled);
+
+        let paint = scene.shaders.shader(paint_sid).unwrap();
+        assert!((paint.opacity - 0.5).abs() < 1e-4);
+        assert!((paint.time_scale - 1.5).abs() < 1e-4);
+        assert!(paint.paused);
+
+        // Verify Model3d animated pose & camera matrices!
+        let m = scene.models.model(model_id).unwrap();
+        assert!((m.yaw - 90.0).abs() < 1e-3);
+        assert!((m.pitch - 10.0).abs() < 1e-3);
+        assert!((m.distance - 4.0).abs() < 1e-3);
+        assert!((m.fov - 45.0).abs() < 1e-3);
+        assert!((m.exposure - 2.0).abs() < 1e-3);
+        assert!((m.animation_time - 1.0).abs() < 1e-3);
+        assert!(!m.paused);
+        let cam_mid =
+            nuxie_model3d::bake::orbit_camera_matrices(m.yaw, m.pitch, m.distance, m.fov, 1.0);
+        assert_ne!(
+            cam_mid.0, cam_before.0,
+            "animated yaw/pitch/distance must move camera"
+        );
+
+        // Advance to end (t = 1.0s, frame 60): unpausing time ShaderDrawable (13) on the
+        // final frame must keep `owes_time == true` cleanly!
+        let adv_end = scene.advance(0.5);
+        assert!(!scene.shaders.shader(fx_sid).unwrap().enabled);
+        assert!(
+            adv_end.shader.needs_redraw && adv_end.owes_time,
+            "unpausing uses_time shader on final keyframe must wake continuous redraws"
+        );
+
+        // Also verify PropertyTransition smoothly interpolates ShaderInputFloat & Model3d::yaw!
+        let pt_float = alloc();
+        let pt_yaw = alloc();
+        let mut b_pt = NxcbBuilder::new();
+        b_pt.create(
+            pt_float,
+            TYPE_PROPERTY_TRANSITION,
+            Some(ObjectRef::Id(3)),
+            None,
+        )
+        .set_unsigned(
+            ObjectRef::Id(pt_float),
+            PROP_PROP_TRANSITION_KEY,
+            u32::from(PROP_SHADER_INPUT_FLOAT_VALUE),
+        )
+        .set_number(ObjectRef::Id(pt_float), PROP_PROP_TRANSITION_DURATION, 1.0)
+        .create(
+            pt_yaw,
+            TYPE_PROPERTY_TRANSITION,
+            Some(ObjectRef::Id(12)),
+            None,
+        )
+        .set_unsigned(
+            ObjectRef::Id(pt_yaw),
+            PROP_PROP_TRANSITION_KEY,
+            u32::from(PROP_MODEL3D_YAW),
+        )
+        .set_number(ObjectRef::Id(pt_yaw), PROP_PROP_TRANSITION_DURATION, 1.0);
+        scene
+            .apply_command_buffer(&b_pt.finish())
+            .expect("attach PropertyTransition");
+        // Establish before-change style tick.
+        scene.advance(0.0);
+        assert!(scene.set_driver_number(ObjectRef::Id(3), PROP_SHADER_INPUT_FLOAT_VALUE, 0.0));
+        assert!(scene.set_driver_number(ObjectRef::Id(12), PROP_MODEL3D_YAW, 0.0));
+        scene.advance(0.5);
+        let (_, ubo_tr) = scene
+            .shaders
+            .pack_frame_and_inputs(surf_sid, 320.0, 240.0)
+            .expect("pack UBO after transition");
+        let mid_intensity = f32::from_le_bytes(ubo_tr[0..4].try_into().unwrap());
+        let mid_yaw = scene.models.model(model_id).unwrap().yaw;
+        assert!(
+            mid_intensity > 0.05 && mid_intensity < 0.95,
+            "PropertyTransition must interpolate ShaderInputFloat smoothly, got {mid_intensity}"
+        );
+        assert!(
+            mid_yaw > 10.0 && mid_yaw < 170.0,
+            "PropertyTransition must interpolate Model3d::yaw smoothly, got {mid_yaw}"
+        );
+    }
+
+    #[test]
+    fn child_pass_dag_budget_glyph_batch_depth_and_pruned_prev_flag() {
+        use crate::shader::{
+            PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_DRAWABLE_DEPTH, PROP_SHADER_EFFECT_ASSET_ID,
+            PROP_SHADER_PAINT_ASSET_ID, PROP_SHADER_PASS_ASSET_ID, PROP_SHADER_PASS_ORDER,
+            TYPE_SHADER_DRAWABLE, TYPE_SHADER_EFFECT, TYPE_SHADER_PAINT, TYPE_SHADER_PASS,
+        };
+        use nuxie_render_api::{
+            NUX_PASS_INPUT_PREV, ShaderGeometryKind, ShaderHookKind, ShaderInterface,
+            ShaderPassSpec, ShaderReadFlags,
+        };
+
+        let mut scene = Scene::with_size(2400.0, 2400.0);
+
+        // Two-stage full-res DAG asset (stage0 -> stage1), PLUS top-level uses_prev=true
+        // coming ONLY from a pruned stage.
+        let two_stage_dag = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags {
+                uses_prev: true,
+                ..ShaderReadFlags::default()
+            },
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: vec![
+                ShaderPassSpec {
+                    name: "pruned_prev".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_pruned".to_owned(),
+                    reads: vec![NUX_PASS_INPUT_PREV.to_owned()],
+                },
+                ShaderPassSpec {
+                    name: "stage0".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_stage0".to_owned(),
+                    reads: vec![],
+                },
+                ShaderPassSpec {
+                    name: "stage1".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_stage1".to_owned(),
+                    reads: vec!["stage0".to_owned()],
+                },
+            ],
+        };
+        scene
+            .register_shader_asset(
+                900,
+                "shaders/two_stage.wgsl",
+                build_rstb_from_nxif_interface(&two_stage_dag),
+            )
+            .expect("register two_stage");
+        scene
+            .register_shader_asset(
+                901,
+                "shaders/single.wgsl",
+                build_minimal_rstb_with_nxif(0, false, false, false),
+            )
+            .expect("register single");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            // ShaderEffect with child ShaderPass carrying two-stage DAG (900)
+            .create(2, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SHADER_EFFECT_ASSET_ID, 901)
+            .create(3, TYPE_SHADER_PASS, Some(ObjectRef::Id(2)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_SHADER_PASS_ASSET_ID, 900)
+            .set_unsigned(ObjectRef::Id(3), PROP_SHADER_PASS_ORDER, 0)
+            // ShaderDrawable with depth=true delegating to 2 child ShaderPass nodes
+            .create(4, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(4), PROP_SHADER_DRAWABLE_ASSET_ID, 901)
+            .set_bool(ObjectRef::Id(4), PROP_SHADER_DRAWABLE_DEPTH, true)
+            .create(5, TYPE_SHADER_PASS, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(5), PROP_SHADER_PASS_ASSET_ID, 901)
+            .set_unsigned(ObjectRef::Id(5), PROP_SHADER_PASS_ORDER, 0)
+            .create(6, TYPE_SHADER_PASS, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(6), PROP_SHADER_PASS_ASSET_ID, 901)
+            .set_unsigned(ObjectRef::Id(6), PROP_SHADER_PASS_ORDER, 1)
+            // ShaderPaint carrying two-stage DAG (900)
+            .create(7, TYPE_SHADER_PAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(7), PROP_SHADER_PAINT_ASSET_ID, 900);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+
+        let fx_sid = ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(2)).unwrap()),
+        );
+        let surf_sid = ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(4)).unwrap()),
+        );
+        let paint_sid = ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(7)).unwrap()),
+        );
+
+        // 1. Pruned stage reading nux_prev must NOT wake continuous redraws even with top-level flag set.
+        let adv = scene.advance(0.016);
+        assert!(!adv.shader.needs_redraw);
+        assert!(!adv.owes_time);
+
+        // 2. 2400x2400 capture (23.04 MB) + child 2-stage DAG (2 * 23.04 MB) = 69.12 MB > 64 MiB!
+        let fx_bytes = scene
+            .shaders
+            .effect_total_target_bytes(fx_sid, 2400.0, 2400.0, 2400, 2400);
+        assert_eq!(fx_bytes, 2400 * 2400 * 4 * 3);
+        assert!(fx_bytes > crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES);
+
+        // 3. ShaderDrawable with depth=true and 2 child passes at 100x100:
+        // pass 0 (color + depth32float = 80_000) + pass 1 (color = 40_000) = 120_000 bytes.
+        assert_eq!(
+            scene
+                .shaders
+                .estimate_total_target_bytes(surf_sid, 100.0, 100.0, None),
+            Some(120_000)
+        );
+
+        // 4. Glyph batch with 2-stage DAG counts both reachable stages per glyph:
+        // 2 glyphs of 50x50 -> 2 * (2 * 50*50*4) = 40_000 bytes.
+        assert_eq!(
+            scene.shaders.estimate_glyph_batch_target_bytes(
+                paint_sid,
+                &[[0.0, 0.0, 50.0, 50.0], [60.0, 0.0, 50.0, 50.0]]
+            ),
+            Some(40_000)
+        );
     }
 }

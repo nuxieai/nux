@@ -237,7 +237,7 @@
  * The schema digest this runtime reads command buffers by. A buffer that
  * carries another is refused whole.
  */
-#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 16938842357615000470ull
+#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 10093379357011489668ull
 
 #define NUX_SCENE_COMMAND_TAG_BEGIN_FLIGHTS 13
 

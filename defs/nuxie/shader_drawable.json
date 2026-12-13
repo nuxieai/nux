@@ -92,6 +92,16 @@
         "int": 63009
       },
       "description": "Resolution scale factor for the shader's backing render target (clamped 0.25..2.0).",
+      "bindable": true,
+      "animates": true
+    },
+    "depth": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63019
+      },
+      "description": "Allocates a depth32float depth buffer (compare Less, write enabled, cleared to 1.0) for procedural 3D shader draws when true.",
       "bindable": true
     }
   }
