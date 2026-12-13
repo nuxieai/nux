@@ -1035,6 +1035,20 @@ pub enum BytecodeTrustPolicy {
     RequireVerified(BytecodeSignatureVerifier),
 }
 
+impl BytecodeTrustPolicy {
+    /// Require a valid libhydrogen signature under `public_key` and `context`
+    /// (for example `*b"RiveCode"`), verified via the pure-Rust
+    /// `nuxie-script-signature` verifier on every target.
+    pub fn verified_with_public_key(
+        public_key: [u8; nuxie_script_signature::PUBLIC_KEY_BYTES],
+        context: [u8; nuxie_script_signature::CONTEXT_BYTES],
+    ) -> Self {
+        Self::RequireVerified(Arc::new(move |signature, bytecode| {
+            nuxie_script_signature::verify(signature, bytecode, &context, &public_key)
+        }))
+    }
+}
+
 /// A booted Luau VM.
 ///
 /// Thin wrapper over [`crate::luau::Lua`] with the Rive-specific entry points;
@@ -1171,6 +1185,61 @@ mod lifecycle_tests {
         let thread = vm.load_script_asset_payload("valid_sig", &signed_payload)?;
         let table: Table = vm.execute_module("valid_sig", thread)?;
         assert_eq!(table.get::<i64>("answer")?, 42);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(feature = "compiler", not(target_arch = "wasm32")))]
+    fn bytecode_trust_policy_verified_with_public_key_checks_libhydrogen_signatures() -> Result<()>
+    {
+        libhydrogen::init().expect("libhydrogen init");
+        let keypair = libhydrogen::sign::KeyPair::gen_deterministic(
+            &libhydrogen::sign::Seed::from([0x24; 32]),
+        );
+        let public_key: [u8; nuxie_script_signature::PUBLIC_KEY_BYTES] = keypair.public_key.into();
+        let context = *b"RiveCode";
+
+        let vm = ScriptVm::new();
+        vm.install_rive_globals()?;
+        vm.set_trust_policy(BytecodeTrustPolicy::verified_with_public_key(
+            public_key, context,
+        ));
+
+        let bytecode = crate::luau::compile(b"return { verified = 99 }")?;
+        let signature: [u8; crate::envelope::SIGNATURE_SIZE] = libhydrogen::sign::create(
+            &bytecode,
+            &libhydrogen::sign::Context::from(context),
+            &keypair.secret_key,
+        )
+        .expect("sign bytecode")
+        .into();
+
+        let mut signed_payload = Vec::with_capacity(1 + signature.len() + bytecode.len());
+        signed_payload.push(0x80);
+        signed_payload.extend_from_slice(&signature);
+        signed_payload.extend_from_slice(&bytecode);
+
+        let mut tampered_sig = signed_payload.clone();
+        tampered_sig[1] ^= 1;
+        assert!(
+            vm.load_script_asset_payload("tampered_sig", &tampered_sig)
+                .is_err(),
+            "single-bit signature tamper must be rejected"
+        );
+
+        let mut tampered_body = signed_payload.clone();
+        if let Some(last) = tampered_body.last_mut() {
+            *last ^= 1;
+        }
+        assert!(
+            vm.load_script_asset_payload("tampered_body", &tampered_body)
+                .is_err(),
+            "single-bit bytecode tamper must be rejected"
+        );
+
+        let thread = vm.load_script_asset_payload("signed_ok", &signed_payload)?;
+        let table: Table = vm.execute_module("signed_ok", thread)?;
+        assert_eq!(table.get::<i64>("verified")?, 99);
         Ok(())
     }
 

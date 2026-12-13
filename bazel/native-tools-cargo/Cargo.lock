@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "nux-apple-product-extension"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "nux-capi",
  "nuxie-project-data",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "nux-capi"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "cbindgen",
  "dispatch2",
@@ -1359,6 +1359,7 @@ dependencies = [
  "harfrust",
  "nuxie-audio",
  "nuxie-binary",
+ "nuxie-model3d",
  "nuxie-ore-metal",
  "sha2",
 ]
@@ -1459,11 +1460,8 @@ dependencies = [
 name = "nuxie-script-signature"
 version = "0.1.0"
 dependencies = [
- "cc",
  "libhydrogen",
- "libhydrogen-sys",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -1484,6 +1482,7 @@ dependencies = [
  "nuxie-renderer",
  "nuxie-runtime",
  "nuxie-schema",
+ "nuxie-script-signature",
  "nuxie-sriv",
  "runtime-test-support",
  "serde_json",

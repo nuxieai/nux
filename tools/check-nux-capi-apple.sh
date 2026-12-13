@@ -134,6 +134,10 @@ for target in "${targets[@]}"; do
         echo "luaur-common leaked into the Apple device graph for $target" >&2
         exit 4
     fi
+    if grep -Eq '(^| )libhydrogen(?:-sys)? v' <<< "$tree_output"; then
+        echo "C libhydrogen leaked into the pure-Rust Apple device graph for $target" >&2
+        exit 4
+    fi
 
     sdk_path=$(xcrun --sdk "$sdk" --show-sdk-path)
     c_output="$work_dir/capi-metal-$target"

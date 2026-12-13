@@ -1,5 +1,5 @@
 {
-  "checksum": "59bc79bfca03a991f79c1c9976a9c2596b7d7457ee547c270eccaeda0966495d",
+  "checksum": "bf7580796fcf27f2b515474ed861f7a019c7eb2be44f14bccef1adfe5d5662d6",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4259,7 +4259,7 @@
       ],
       "version": "0.2.19"
     },
-    "nux-apple-product-extension 1.2.0": {
+    "nux-apple-product-extension 1.3.0": {
       "build_script_attrs": {},
       "common_attrs": {
         "crate_features": [
@@ -4288,9 +4288,9 @@
           }
         }
       ],
-      "version": "1.2.0"
+      "version": "1.3.0"
     },
-    "nux-capi 1.2.0": {
+    "nux-capi 1.3.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -4306,7 +4306,8 @@
           "apple-authored-msl",
           "apple-metal",
           "default",
-          "scripting"
+          "scripting",
+          "scripting-luau"
         ],
         "deps": {
           "common": [],
@@ -4445,10 +4446,14 @@
           }
         }
       ],
-      "version": "1.2.0"
+      "version": "1.3.0"
     },
     "nux-engine 0.1.0": {
       "common_attrs": {
+        "crate_features": [
+          "default",
+          "scripting-luau"
+        ],
         "edition": "2024"
       },
       "library_target_name": "nux_engine",
@@ -4543,7 +4548,8 @@
           "ore-metal-authored-msl",
           "renderer-metal",
           "renderer-vulkan",
-          "scripting"
+          "scripting",
+          "scripting-luau"
         ],
         "deps": {
           "common": [
@@ -5390,44 +5396,24 @@
       "version": "0.1.0"
     },
     "nuxie-script-signature 0.1.0": {
-      "build_script_attrs": {
-        "deps": [
-          {
-            "id": "cc 1.2.65",
-            "target": "cc"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          }
-        ]
-      },
       "common_attrs": {
-        "deps": {
-          "common": [],
+        "deps_dev": {
+          "common": [
+            {
+              "id": "serde_json 1.0.150",
+              "target": "serde_json"
+            }
+          ],
           "selects": {
             "cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))": [
               {
                 "id": "libhydrogen 0.4.6",
                 "target": "libhydrogen"
-              },
-              {
-                "id": "libhydrogen-sys 0.9.4",
-                "target": "libhydrogen_sys"
               }
             ]
           }
         },
-        "deps_dev": [
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          }
-        ],
-        "edition": "2024",
-        "extra_deps": [
-          ":build_script_build"
-        ]
+        "edition": "2024"
       },
       "library_target_name": "nuxie_script_signature",
       "name": "nuxie-script-signature",
@@ -5438,18 +5424,11 @@
             "crate_name": "nuxie_script_signature",
             "crate_root": "lib.rs"
           }
-        },
-        {
-          "BuildScript": {
-            "crate_name": "build_script_build",
-            "crate_root": "build.rs"
-          }
         }
       ],
       "version": "0.1.0"
     },
     "nuxie-scripting 0.1.0": {
-      "build_script_attrs": {},
       "common_attrs": {
         "crate_features": [
           "android-authored-wgsl",
@@ -5481,10 +5460,7 @@
             "target": "sha2"
           }
         ],
-        "edition": "2024",
-        "extra_deps": [
-          ":build_script_build"
-        ]
+        "edition": "2024"
       },
       "library_target_name": "nuxie_scripting",
       "name": "nuxie-scripting",
@@ -5494,12 +5470,6 @@
           "Library": {
             "crate_name": "nuxie_scripting",
             "crate_root": "lib.rs"
-          }
-        },
-        {
-          "BuildScript": {
-            "crate_name": "build_script_build",
-            "crate_root": "build.rs"
           }
         }
       ],
@@ -9460,23 +9430,17 @@
     },
     "windows-sys 0.52.0": {
       "common_attrs": {
-        "crate_features": {
-          "common": [
-            "Win32",
-            "Win32_Foundation",
-            "Win32_System",
-            "Win32_System_Performance",
-            "default"
-          ],
-          "selects": {
-            "x86_64-pc-windows-msvc": [
-              "Win32_Globalization",
-              "Win32_System_Diagnostics",
-              "Win32_System_Diagnostics_Debug",
-              "Win32_System_LibraryLoader"
-            ]
-          }
-        },
+        "crate_features": [
+          "Win32",
+          "Win32_Foundation",
+          "Win32_Globalization",
+          "Win32_System",
+          "Win32_System_Diagnostics",
+          "Win32_System_Diagnostics_Debug",
+          "Win32_System_LibraryLoader",
+          "Win32_System_Performance",
+          "default"
+        ],
         "deps": [
           {
             "id": "windows-targets 0.52.6",
@@ -10471,8 +10435,6 @@
     "js-sys 0.3.103",
     "lazy_static 1.5.0",
     "libc 0.2.186",
-    "libhydrogen 0.4.6",
-    "libhydrogen-sys 0.9.4",
     "log 0.4.33",
     "moxcms 0.8.1",
     "objc2 0.6.4",
@@ -10502,6 +10464,7 @@
   ],
   "direct_dev_deps": [
     "ed25519-dalek 2.2.0",
+    "libhydrogen 0.4.6",
     "objc2-core-foundation 0.3.2"
   ],
   "workspace_members": {
@@ -10513,8 +10476,8 @@
     "luaur-bytecode 0.1.8": "bazel/cargo/luaur-bytecode",
     "luaur-common 0.1.8": "bazel/cargo/luaur-common",
     "luaur-compiler 0.1.8": "bazel/cargo/luaur-compiler",
-    "nux-apple-product-extension 1.2.0": "bazel/cargo/nux-apple-product-extension",
-    "nux-capi 1.2.0": "bazel/cargo/nux-capi",
+    "nux-apple-product-extension 1.3.0": "bazel/cargo/nux-apple-product-extension",
+    "nux-capi 1.3.0": "bazel/cargo/nux-capi",
     "nux-engine 0.1.0": "bazel/cargo/nux-engine",
     "nux-kernels 0.1.0": "bazel/cargo/nux-kernels",
     "nux-riv-convert 0.1.0": "bazel/cargo/nux-riv-convert",
