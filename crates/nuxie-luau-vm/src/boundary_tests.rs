@@ -14,6 +14,7 @@ const CORE: &[(&str, &str)] = &[
     ("budget.rs", include_str!("budget.rs")),
     ("bytecode/mod.rs", include_str!("bytecode/mod.rs")),
     ("bytecode/load.rs", include_str!("bytecode/load.rs")),
+    ("bytecode/validate.rs", include_str!("bytecode/validate.rs")),
     ("bytecode/verify.rs", include_str!("bytecode/verify.rs")),
     ("call.rs", include_str!("call.rs")),
     ("error.rs", include_str!("error.rs")),

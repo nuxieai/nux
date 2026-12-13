@@ -80,35 +80,9 @@ pub(super) fn listener_action_argument(
     Ok(Value::Nil)
 }
 
-pub(super) fn scripted_drawable_input_argument(
-    _lua: &Lua,
-    _invocation: &ScriptListenerInvocation,
-) -> Result<Value> {
-    Ok(Value::Nil)
-}
-
 pub(super) fn artboard_input_invocation(
     _method: ScriptMethod,
     _event: &AnyUserData,
 ) -> Result<ScriptListenerInvocation> {
     Ok(ScriptListenerInvocation::default())
-}
-
-pub(super) fn scripted_drawable_scroll_argument(
-    lua: &Lua,
-    pointer_id: i32,
-    local_x: f32,
-    local_y: f32,
-    _event: nuxie_runtime::source::scroll_event::ScrollEvent,
-    timestamp: f32,
-) -> Result<(Value, ScriptedPointerHitResultHandle)> {
-    let hit_result = Rc::new(Cell::new(ScriptedPointerHitResult::None));
-    let ud = lua.create_userdata(ScriptedPointerEvent {
-        id: pointer_id,
-        position: (local_x, local_y),
-        previous_position: (0.0, 0.0),
-        timestamp,
-        hit_result: Rc::clone(&hit_result),
-    })?;
-    Ok((Value::UserData(ud), hit_result))
 }

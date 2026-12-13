@@ -500,6 +500,9 @@ fn read_proto(
 /// `__index` function, which `GETIMPORT` then calls at run time.
 fn resolve_import(vm: &Core, env: TableId, k: &[Value], id: u32) -> Result<Value, Error> {
     let count = id >> 30;
+    if count == 0 {
+        return Err(malformed("import has zero path segments"));
+    }
     let ids = [(id >> 20) & 1023, (id >> 10) & 1023, id & 1023];
     for &key in ids.iter().take(count as usize) {
         if k.get(key as usize).is_none() {

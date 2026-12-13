@@ -239,8 +239,8 @@ fn install_vm_constructors(lua: &Lua, vector: &Table, metatable: &Table) -> Resu
     metatable.set("__call", call)
 }
 
-#[allow(dead_code)]
-const VECTOR_CONSTRUCTORS_SOURCE: &str = r#"
+#[cfg(all(test, feature = "compiler"))]
+pub(super) const VECTOR_CONSTRUCTORS_SOURCE: &str = r#"
 -- The Rust constructors read integral numbers through i64, which turns -0
 -- into 0. `n == 0` holds only for zeros, so this keeps every other value,
 -- NaN included, exactly as the native constructor would read it.

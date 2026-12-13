@@ -37,10 +37,10 @@ const USAGE: &str = "usage:
 const RESULT_MARKER: &str = "\u{1e}luau-conformance-result\t";
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
-/// The script thread's stack, sized for the vendored VM this tool first ran
-/// (its transliterated interpreter recursed through Rust frames). The safe
-/// VM runs Lua calls as frames, not Rust recursion, and needs far less.
-const DEFAULT_STACK_MIB: usize = 256;
+/// The script thread's stack. The safe VM runs Lua calls as explicit frames,
+/// not Rust recursion, so a compact 4 MiB stack catches accidental host-stack
+/// regressions early.
+const DEFAULT_STACK_MIB: usize = 4;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

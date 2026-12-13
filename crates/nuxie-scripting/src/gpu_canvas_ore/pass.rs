@@ -17,6 +17,7 @@ pub(super) struct Pass {
     pub sample_count: u32,
     pub pipeline_set: bool,
     pub draw_call_count: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub label: String,
     pub held: HeldCharges,
 }

@@ -115,8 +115,8 @@ pub(super) fn install_promise_globals(lua: &Lua) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-const PROMISE_LIBRARY: &str = r##"
+#[cfg(all(test, feature = "compiler"))]
+pub(super) const PROMISE_LIBRARY: &str = r##"
 return function(newPromise, newAsyncThread)
     local PENDING = "Pending"
     local FULFILLED = "Fulfilled"

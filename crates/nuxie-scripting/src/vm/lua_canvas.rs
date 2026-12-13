@@ -6,9 +6,9 @@ use std::rc::Rc;
 
 use crate::luau::{AnyUserData, Lua, Result, UserData, UserDataFields, UserDataMethods, Value};
 use nuxie_render_api::{
-    BlendMode, ColorInt, DeferredCanvasHostHandle, Factory, ImageSampler, Mat2D,
-    PersistentFactoryContext, RenderBuffer, RenderCanvas, RenderCanvasError, RenderCanvasFrame,
-    RenderCanvasHandle, RenderImage, RenderPaint, RenderPath, Renderer,
+    BlendMode, DeferredCanvasHostHandle, Factory, ImageSampler, Mat2D, PersistentFactoryContext,
+    RenderBuffer, RenderCanvasError, RenderCanvasFrame, RenderCanvasHandle, RenderImage,
+    RenderPaint, RenderPath, Renderer,
 };
 
 use super::lua_image::ScriptedImage;
@@ -178,10 +178,10 @@ impl ScriptedCanvas {
     }
 
     fn end_renderer(&mut self) {
-        if let Some(renderer) = self.renderer.take() {
-            if let Ok(renderer) = renderer.borrow::<ScriptedRenderer>() {
-                renderer.end(None);
-            }
+        if let Some(renderer) = self.renderer.take()
+            && let Ok(renderer) = renderer.borrow::<ScriptedRenderer>()
+        {
+            renderer.end(None);
         }
     }
 }
@@ -518,8 +518,8 @@ mod tests {
     use nuxie_render_api::{
         BlendMode, ColorInt, Factory, FillRule, ImageDecodeError, ImageSampler, Mat2D,
         OreContextHandle, PersistentFactory, RawPath, RecordingFactory, RenderBuffer,
-        RenderBufferFlags, RenderBufferType, RenderCanvasError, RenderImage, RenderPaint,
-        RenderPath, RenderShader, Renderer,
+        RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError, RenderImage,
+        RenderPaint, RenderPath, RenderShader, Renderer,
     };
 
     use crate::vm::ScriptVm;
@@ -933,7 +933,7 @@ mod tests {
             let result = super::super::lua_path::call_path_effect_update(
                 &effect,
                 RawPath::new(),
-                nuxie_runtime::ScriptNode::snapshot(None, None),
+                nuxie_runtime::ScriptNode::default(),
                 None,
             );
             if fail {

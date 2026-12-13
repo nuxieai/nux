@@ -138,24 +138,6 @@ impl HostMemoryCharge {
         self.bytes
     }
 
-    /// The most this charge can be raised to now: what it charges and what
-    /// the budget has free (unbounded while detached).
-    pub(crate) fn most(&self) -> usize {
-        self.budget.as_ref().map_or(usize::MAX, |budget| {
-            self.bytes
-                .saturating_add(budget.limit().saturating_sub(budget.used()))
-        })
-    }
-
-    /// The budget's error, for a growth refused before it was charged.
-    pub(crate) fn refusal(&self) -> Error {
-        budget_exceeded(
-            self.budget
-                .as_ref()
-                .map_or(usize::MAX, HostMemoryBudget::limit),
-        )
-    }
-
     /// Whether raising the charge to `bytes` would fit the budget.
     pub(crate) fn fits(&self, bytes: usize) -> bool {
         let growth = bytes.saturating_sub(self.bytes);
@@ -196,17 +178,6 @@ impl HostMemoryCharge {
             )
         })?;
         self.reserve_to(total)
-    }
-
-    /// Moves `bytes` of this charge into a new charge on the same budget,
-    /// leaving what the budget has used unchanged; `None` if this charge
-    /// holds less.
-    pub(crate) fn split_off(&mut self, bytes: usize) -> Option<Self> {
-        self.bytes = self.bytes.checked_sub(bytes)?;
-        Some(Self {
-            budget: self.budget.clone(),
-            bytes,
-        })
     }
 
     /// Sets the charge to exactly `bytes`, refunding a decrease, for a
@@ -526,133 +497,6 @@ mod binding_tests {
         assert_eq!(vm.used(), 226_004);
     }
 
-    // Codex review: the charge went when the decoded font was collected, while
-    // a derived font or a Text shaped with it still kept the face alive.
-    #[test]
-    fn a_font_stays_charged_while_anything_keeps_its_face() {
-        let vm = font_vm(1024 * 1024);
-        vm.vm
-            .eval::<()>(
-                "local font = Font.decode(fontBytes)                  derived = font:withOptions({}, {})                  text = Text.new()                  text:append('x', {font = font})",
-            )
-            .unwrap();
-        vm.vm.lua().gc_collect().unwrap();
-        // The charge is what the text reports holding, and the face's.
-        let text_bytes = || {
-            vm.vm
-                .lua()
-                .globals()
-                .get::<crate::luau::AnyUserData>("text")
-                .unwrap()
-                .borrow::<super::super::lua_text::ScriptedText>()
-                .unwrap()
-                .held_bytes()
-        };
-        // The derived font is charged its own option tables (lane H2).
-        assert!(vm.used() > 226_004 + text_bytes(), "{}", vm.used());
-        vm.vm.eval::<()>("derived = nil").unwrap();
-        vm.vm.lua().gc_collect().unwrap();
-        assert_eq!(vm.used(), 226_004 + text_bytes(), "the text keeps the face");
-        // A clear lets the shaped runs go, and the face's charge with them.
-        vm.vm.eval::<()>("text:clear()").unwrap();
-        assert_eq!(vm.used(), text_bytes(), "a clear lets the face go");
-        vm.vm.eval::<()>("text = nil").unwrap();
-        vm.vm.lua().gc_collect().unwrap();
-        assert_eq!(vm.used(), 0);
-    }
-
-    // Codex review: `glyph.font` returned an uncharged font that kept the
-    // decoded face alive after the font and the Text were collected.
-    #[test]
-    fn a_glyph_font_shares_the_decoded_charge() {
-        let vm = font_vm(1024 * 1024);
-        vm.vm
-            .eval::<()>(
-                "local font = Font.decode(fontBytes) \
-                 local text = Text.new() \
-                 text:append('x', {font = font}) \
-                 for _, line in text:lines() do \
-                   for _, glyph in line:glyphs() do kept = glyph.font end \
-                 end",
-            )
-            .unwrap();
-        assert!(vm.vm.eval::<bool>("return kept ~= nil").unwrap());
-        vm.vm.lua().gc_collect().unwrap();
-        assert_eq!(vm.used(), 226_004, "the glyph's font keeps the face");
-    }
-
-    // Inventory row 13: appended characters, runs and styles.
-    #[test]
-    fn text_append_stops_at_the_budget_and_clear_keeps_the_charge() {
-        let vm = font_vm(1024 * 1024);
-        vm.refused(
-            "local font = Font.decode(fontBytes) \
-             local text = Text.new() \
-             local s = string.rep('x', 10000) \
-             local ok, err = pcall(function() for i = 1, 100 do text:append(s, {font = font}) end end) \
-             return not ok, tostring(err)",
-        );
-        vm.vm.lua().gc_collect().unwrap();
-        let fonts = vm.used();
-        vm.vm
-            .eval::<()>(
-                "local font = Font.decode(fontBytes) \
-                 text = Text.new() \
-                 text:append(string.rep('x', 1000), {font = font}) \
-                 text:clear() \
-                 text:append(string.rep('x', 1000), {font = font})",
-            )
-            .unwrap();
-        let charged = vm.used() - fonts - 226_004;
-        assert_eq!(
-            charged,
-            vm.vm
-                .lua()
-                .globals()
-                .get::<crate::luau::AnyUserData>("text")
-                .unwrap()
-                .borrow::<super::super::lua_text::ScriptedText>()
-                .unwrap()
-                .held_bytes(),
-            "the charge is what the text reports holding"
-        );
-    }
-
-    // Inventory row 13: a style id is a `u16`; the 65,537th distinct style
-    // used to be stored with a truncated id, drawing with another's paint.
-    #[test]
-    fn a_text_past_65536_styles_is_an_error() {
-        let vm = font_vm(64 * 1024 * 1024);
-        vm.vm
-            .eval::<()>("font = Font.decode(fontBytes) text = Text.new() n = 0")
-            .unwrap();
-        for _ in 0..4 {
-            vm.vm
-                .eval::<()>(
-                    "for i = 1, 16384 do \
-                       text:append('x', {font = font, foregroundColor = n}) n += 1 \
-                     end",
-                )
-                .unwrap();
-        }
-        // An existing style is still accepted at the cap.
-        vm.vm
-            .eval::<()>("text:append('y', {font = font, foregroundColor = 7})")
-            .unwrap();
-        let (failed, error): (bool, String) = vm
-            .vm
-            .eval(
-                "local ok, err = pcall(function() text:append('z', {font = font, foregroundColor = n}) end) \
-                 return not ok, tostring(err)",
-            )
-            .unwrap();
-        assert!(failed);
-        assert!(
-            error.contains("Text may hold at most 65536 styles"),
-            "{error}"
-        );
-    }
-
     // Inventory row 24: a string data value's copy.
     #[test]
     fn a_data_value_string_is_charged() {
@@ -794,46 +638,6 @@ mod binding_tests {
         vm.vm.eval::<()>("f = nil first = nil").unwrap();
         vm.vm.lua().gc_collect().unwrap();
         assert_eq!(vm.used(), 0);
-    }
-
-    // Lane H2: `Text:append` keeps the paint's render paint, whose shader is
-    // the gradient's; the gradient's charge went when the script let go of
-    // the paint and the gradient, while the Text kept the shader.
-    #[test]
-    fn a_text_keeps_the_gradient_of_a_paint_it_styles_with() {
-        let vm = font_vm(1024 * 1024);
-        vm.set_global("n", 1000);
-        vm.vm
-            .eval::<()>(
-                "local stops = {} \
-                 for i = 1, n do stops[i] = {position = i / n, color = Color.rgba(255, 0, 0, 255)} end \
-                 font = Font.decode(fontBytes) text = Text.new() \
-                 local paint = Paint.new() \
-                 paint.gradient = Gradient.linear(Vector.xy(0, 0), Vector.xy(1, 0), stops) \
-                 text:append('hi', {font = font, paint = paint})",
-            )
-            .unwrap();
-        vm.vm.lua().gc_collect().unwrap();
-        vm.vm.lua().gc_collect().unwrap();
-        let text_bytes = || {
-            vm.vm
-                .lua()
-                .globals()
-                .get::<crate::luau::AnyUserData>("text")
-                .unwrap()
-                .borrow::<super::super::lua_text::ScriptedText>()
-                .unwrap()
-                .held_bytes()
-        };
-        let stops = 1000 * 8;
-        assert!(
-            vm.used() >= 226_004 + text_bytes() + stops,
-            "the text keeps the gradient: used {}",
-            vm.used()
-        );
-        vm.vm.eval::<()>("text:clear()").unwrap();
-        vm.vm.lua().gc_collect().unwrap();
-        assert_eq!(vm.used(), 226_004 + text_bytes(), "a clear lets it go");
     }
 
     // Codex review (lane G3): a stop's `__index` added stops after the

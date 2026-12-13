@@ -130,7 +130,7 @@ struct PendingDecode {
     status: Option<WorkStatusHandle>,
     sliced: Option<DecodeTask>,
     stop: Arc<AtomicBool>,
-    reservation: DecodeReservation,
+    _reservation: DecodeReservation,
 }
 impl Drop for PendingDecode {
     fn drop(&mut self) {
@@ -190,9 +190,6 @@ impl Drop for RegistryOwner {
     fn drop(&mut self) {
         self.0.shutdown();
     }
-}
-pub(super) fn install(lua: &Lua) -> Result<()> {
-    registry(lua).map(drop)
 }
 fn registry(lua: &Lua) -> Result<Rc<Registry>> {
     if let Some(registry) = installed(lua) {
@@ -282,7 +279,7 @@ pub(super) fn to_blob(
             status: task.as_ref().map(WorkTask::status_handle),
             sliced,
             stop,
-            reservation,
+            _reservation: reservation,
         },
     );
     if let Some(task) = task {
@@ -743,7 +740,7 @@ pub(super) fn poll(lua: &Lua, limit: usize) -> Result<bool> {
             stream.close();
             continue;
         }
-        if let Err(_) = stream.pump() {
+        if stream.pump().is_err() {
             stream.close();
         }
     }
@@ -859,7 +856,7 @@ mod tests {
                     status: None,
                     stop: task.stop.clone(),
                     sliced: Some(task),
-                    reservation: registry.budget.reserve_decode(5000 * 4).unwrap(),
+                    _reservation: registry.budget.reserve_decode(5000 * 4).unwrap(),
                 },
             );
         }

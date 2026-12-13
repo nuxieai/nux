@@ -1,8 +1,9 @@
-//! Luau helpers compiled into this crate at build time (see `build.rs`).
+//! Precompiled Luau helper chunks committed under `src/vm/embedded/`.
 //!
 //! The safe VM validates the bytecode it loads. Only the variants below can be
-//! loaded through here, and each one is the output of the pinned build-time
-//! compiler for Luau source embedded in this crate.
+//! loaded through here, and the unit test
+//! `embedded_bytecode_matches_compiled_sources` asserts byte-for-byte parity
+//! with compiling each embedded Luau source constant via the pinned compiler.
 
 use crate::luau::{FromLuaMulti, Function, IntoLuaMulti, Lua, Result, VmState};
 
@@ -24,22 +25,16 @@ impl EmbeddedChunk {
         }
     }
 
-    fn bytecode(self) -> &'static [u8] {
+    pub(super) fn bytecode(self) -> &'static [u8] {
         match self {
-            Self::PromiseLibrary => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/promise-library.luau-bytecode"))
+            Self::PromiseLibrary => include_bytes!("embedded/promise-library.luau-bytecode"),
+            Self::DataValueMetatable => {
+                include_bytes!("embedded/data-value-metatable.luau-bytecode")
             }
-            Self::DataValueMetatable => include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/data-value-metatable.luau-bytecode"
-            )),
-            Self::HostDispatch => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/host-dispatch.luau-bytecode"))
+            Self::HostDispatch => include_bytes!("embedded/host-dispatch.luau-bytecode"),
+            Self::VectorConstructors => {
+                include_bytes!("embedded/vector-constructors.luau-bytecode")
             }
-            Self::VectorConstructors => include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/vector-constructors.luau-bytecode"
-            )),
         }
     }
 
@@ -67,4 +62,42 @@ pub(super) fn call<R: FromLuaMulti>(
 ) -> Result<R> {
     let _set_aside = lua.scoped_interrupt(|_| Ok(VmState::Continue));
     function.call(args)
+}
+
+#[cfg(all(test, feature = "compiler"))]
+mod tests {
+    use super::EmbeddedChunk;
+
+    #[test]
+    fn embedded_bytecode_matches_compiled_sources() {
+        for (name, source, expected) in [
+            (
+                "promise-library.luau-bytecode",
+                crate::vm::lua_promise::PROMISE_LIBRARY,
+                EmbeddedChunk::PromiseLibrary.bytecode(),
+            ),
+            (
+                "data-value-metatable.luau-bytecode",
+                crate::vm::lua_data_value::DATA_VALUE_METATABLE_PATCHER_SOURCE,
+                EmbeddedChunk::DataValueMetatable.bytecode(),
+            ),
+            (
+                "host-dispatch.luau-bytecode",
+                crate::vm::host_dispatch::HOST_DISPATCH_SOURCE,
+                EmbeddedChunk::HostDispatch.bytecode(),
+            ),
+            (
+                "vector-constructors.luau-bytecode",
+                crate::vm::lua_vec2d::VECTOR_CONSTRUCTORS_SOURCE,
+                EmbeddedChunk::VectorConstructors.bytecode(),
+            ),
+        ] {
+            let compiled = crate::luau::compile(source.as_bytes()).expect("compile embedded chunk");
+            assert_eq!(
+                compiled.as_slice(),
+                expected,
+                "committed embedded chunk {name} drifted from its Luau source"
+            );
+        }
+    }
 }

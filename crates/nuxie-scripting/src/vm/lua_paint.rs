@@ -218,11 +218,6 @@ impl ScriptedPaint {
             .shader(slot.as_ref().map(|gradient| &*gradient.shader));
     }
 
-    /// The slot of the gradient this paint's render paint draws with.
-    pub(super) fn gradient_slot(&self) -> GradientSlot {
-        Rc::clone(&self.gradient)
-    }
-
     fn set_gradient_value(&mut self, value: Value) -> Result<()> {
         match value {
             Value::UserData(gradient) => {

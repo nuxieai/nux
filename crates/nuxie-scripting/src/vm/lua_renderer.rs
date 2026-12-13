@@ -34,7 +34,7 @@ fn with_scripted_image<R>(
 }
 
 impl RendererBindings {
-    pub(crate) fn call_draw(
+    pub(super) fn call_draw(
         &self,
         table: &Table,
         factory: &mut dyn RenderFactory,
@@ -245,41 +245,6 @@ impl ScriptedRenderer {
         }
     }
 
-    /// Runs `callback` with a new scope over `renderer` (reborrowed from
-    /// the renderer this userdata's host call holds), this userdata
-    /// targeting it meanwhile: Lua run with that scope lent draws through
-    /// the same userdata into `renderer`.
-    pub(super) fn with_reborrowed_renderer<R>(
-        &self,
-        renderer: &mut dyn Renderer,
-        callback: impl FnOnce(&mut RendererScope<'_>) -> Result<R>,
-    ) -> Result<R> {
-        let mut scope = RendererScope::new(renderer);
-        let mut target = self
-            .target
-            .try_borrow_mut()
-            .map_err(|_| already_borrowed())?;
-        let previous = target.replace(RendererTarget::CallScoped(scope.token));
-        drop(target);
-        let _restore = RestoreTarget {
-            renderer: self,
-            previous,
-            in_use: self.in_use.replace(false),
-        };
-        callback(&mut scope)
-    }
-
-    pub(super) fn save_count(&self) -> usize {
-        self.save_count.get()
-    }
-
-    pub(super) fn restore_to(&self, mut loan: Loan<'_>, count: usize) -> Result<()> {
-        while self.save_count.get() > count {
-            self.restore(reborrow_loan(&mut loan))?;
-        }
-        Ok(())
-    }
-
     fn save(&self, loan: Loan<'_>) -> Result<()> {
         self.with_renderer_mut(loan, |renderer| {
             renderer.save();
@@ -326,23 +291,6 @@ impl ScriptedRenderer {
         })?;
         report_skipped_call(lua, call, what);
         Ok(())
-    }
-}
-
-/// Puts back the target and in-use mark a reborrowed scope replaced, on
-/// return and on unwinding.
-struct RestoreTarget<'a> {
-    renderer: &'a ScriptedRenderer,
-    previous: Option<RendererTarget>,
-    in_use: bool,
-}
-
-impl Drop for RestoreTarget<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut target) = self.renderer.target.try_borrow_mut() {
-            *target = self.previous.take();
-        }
-        self.renderer.in_use.set(self.in_use);
     }
 }
 

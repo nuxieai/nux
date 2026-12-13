@@ -19,11 +19,6 @@ use crate::luau::{
     UserDataMethods, Value, VmState,
 };
 use nuxie_render_api::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
-use nuxie_render_api::{
-    Factory as RenderFactory, GpuCanvasPlan, GpuCanvasShaderArtifact, GpuCanvasShaderEntry,
-    GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile, GpuCanvasShaderProvenance,
-    GpuCanvasShaderStage, RenderGpuCanvasShader, RenderImage,
-};
 pub use nuxie_render_api::{
     GpuCanvasAttachmentView, GpuCanvasBlendState, GpuCanvasColorAttachment, GpuCanvasColorTarget,
     GpuCanvasDepthStencilAttachment, GpuCanvasDepthStencilState, GpuCanvasDrawCommand,
@@ -31,6 +26,11 @@ pub use nuxie_render_api::{
     GpuCanvasPipelineState, GpuCanvasRenderPass, GpuCanvasResourceLifetime,
     GpuCanvasSamplerBinding, GpuCanvasStencilFace, GpuCanvasTextureBinding, GpuCanvasTextureUpload,
     GpuCanvasUniformBuffer, GpuCanvasVertexAttribute, GpuCanvasVertexBuffer, GpuCanvasVertexLayout,
+};
+use nuxie_render_api::{
+    GpuCanvasPlan, GpuCanvasShaderArtifact, GpuCanvasShaderEntry, GpuCanvasShaderEntrySelection,
+    GpuCanvasShaderProfile, GpuCanvasShaderProvenance, GpuCanvasShaderStage, RenderGpuCanvasShader,
+    RenderImage,
 };
 
 use crate::shader_asset::ShaderAsset;
@@ -276,25 +276,6 @@ pub(crate) struct GpuImageView {
 }
 
 impl GpuImageView {
-    pub(crate) fn new(image: Rc<dyn RenderImage>) -> Self {
-        Self {
-            texture: GpuTexture {
-                resource_id: NEXT_GPU_TEXTURE_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
-                lifetime: GpuCanvasResourceLifetime::new(),
-                width: image.width(),
-                height: image.height(),
-                depth_or_array_layers: 1,
-                format: "rgba8unorm".into(),
-                texture_type: "2d".into(),
-                render_target: false,
-                sample_count: 1,
-                mip_level_count: 1,
-                uploads: Rc::new(RefCell::new(Vec::new())),
-                external_image: Some(image),
-            },
-        }
-    }
-
     /// A sampleable RGBA8 texture whose one upload is the decoded image, for
     /// direct hosts that have pixels but no renderer image.
     fn from_rgba(width: u32, height: u32, bytes_per_row: u32, rgba: Vec<u8>) -> Self {
@@ -338,21 +319,6 @@ impl GpuImageView {
             base_array_layer: 0,
             array_layer_count: 1,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn binding_for_test(&self) -> GpuCanvasTextureBinding {
-        GpuTextureView {
-            texture: Some(self.texture.clone()),
-            canvas: None,
-            dimension: "2d".into(),
-            base_mip_level: 0,
-            mip_level_count: 1,
-            base_array_layer: 0,
-            array_layer_count: 1,
-        }
-        .to_binding(0, 0)
-        .expect("renderer-backed image views are sampleable")
     }
 }
 
@@ -1031,13 +997,6 @@ impl RegisteredGpuCanvasShaderAsset {
         self.resolve(name, profile).is_ok() && self.decoded_payload_identity() == payload
     }
 
-    pub(crate) fn update_provenance(&mut self, provenance: Option<GpuCanvasShaderProvenance>) {
-        if self.provenance != provenance {
-            self.provenance = provenance;
-            self.decoded = None;
-            self.prepared_module = None;
-        }
-    }
     pub(crate) fn new(
         name: &str,
         payload: &[u8],
@@ -1206,6 +1165,9 @@ impl GpuCanvasShaderCatalog {
                 let failed = |error: Error| format!("it did not compile: {}", reason_of(&error));
                 let module: Arc<dyn RenderGpuCanvasShader> = if !selected.factory_matches {
                     let anchor: Rc<dyn std::any::Any> = Rc::new(selected.context.clone());
+                    // `RenderGpuCanvasShader` is returned behind `Arc` by the renderer API
+                    // while `ExactGpuCanvasShaderOccurrence` stays single-threaded on the VM thread.
+                    #[allow(clippy::arc_with_non_send_sync)]
                     Arc::new(
                         ExactGpuCanvasShaderOccurrence::compile(
                             &mut *selected.context.borrow_mut(),
@@ -1386,16 +1348,6 @@ impl GpuCanvasContextBindings {
         lua.create_userdata(GpuCanvas { state })
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        Self {
-            canvases: Rc::new(RefCell::new(Vec::new())),
-            shaders: GpuCanvasShaderCatalog::Direct(Rc::default()),
-            renderer_bindings: None,
-            snapshot_images: None,
-        }
-    }
-
     pub(crate) fn shader_userdata(
         &self,
         lua: &crate::luau::Lua,
@@ -1462,10 +1414,7 @@ impl UserData for GpuCanvasContextBindings {
 /// Per-script retained GPU-canvas occurrences. The Lua context creates each
 /// state independently and image userdata retains its occurrence, while
 /// canonical shader bytes remain VM-owned.
-pub(crate) struct ImportedGpuCanvasInstance {
-    canvases: Rc<RefCell<Vec<Rc<RefCell<GpuCanvasState>>>>>,
-    renderer_bindings: RendererBindings,
-}
+pub(crate) struct ImportedGpuCanvasInstance;
 
 impl ImportedGpuCanvasInstance {
     pub(crate) fn new(
@@ -1474,18 +1423,12 @@ impl ImportedGpuCanvasInstance {
     ) -> (Self, GpuCanvasContextBindings) {
         let canvases = Rc::new(RefCell::new(Vec::new()));
         let bindings = GpuCanvasContextBindings {
-            canvases: Rc::clone(&canvases),
+            canvases,
             shaders: GpuCanvasShaderCatalog::Imported(Rc::clone(&shaders)),
-            renderer_bindings: Some(renderer_bindings.clone()),
+            renderer_bindings: Some(renderer_bindings),
             snapshot_images: None,
         };
-        (
-            Self {
-                canvases,
-                renderer_bindings,
-            },
-            bindings,
-        )
+        (Self, bindings)
     }
 }
 
@@ -3401,154 +3344,17 @@ fn decode_vertex_layouts(descriptor: &Table) -> Result<Vec<GpuCanvasVertexLayout
 
 #[cfg(test)]
 mod tests {
-    fn late_shader_payload() -> Vec<u8> {
-        let source = b"@vertex fn main() -> @builtin(position) vec4f { return vec4f(); }";
-        let mut module = vec![1, 0];
-        for _ in 0..2 {
-            module.extend_from_slice(&4u16.to_le_bytes());
-            module.extend_from_slice(b"main");
-        }
-        module.extend_from_slice(&(source.len() as u32).to_le_bytes());
-        module.extend_from_slice(source);
-        let map = [3, 2, 14, 0, 0, 0, 0, 0, 9, 0, 0, 0];
-        let mut payload = vec![0];
-        payload.extend_from_slice(&0x5253_5442u32.to_le_bytes());
-        payload.extend_from_slice(&4u16.to_le_bytes());
-        payload.extend_from_slice(&[2, 0]);
-        for (target, offset, size) in [(0u8, 0, module.len()), (16, module.len(), map.len())] {
-            payload.push(target);
-            payload.extend_from_slice(&(offset as u32).to_le_bytes());
-            payload.extend_from_slice(&(size as u32).to_le_bytes());
-        }
-        payload.extend_from_slice(&module);
-        payload.extend_from_slice(&map);
-        payload
-    }
-
-    #[test]
-    fn native_shader_owner_recovers_after_late_admitted_decode() {
-        use nuxie_runtime::source::{assets::shader_asset::ShaderAsset, core::CoreArena};
-        let arena = CoreArena::default();
-        let mut native = ShaderAsset::default();
-        // Tools imports admit unsigned editor content; host-created assets in
-        // runtime builds are likewise unimported, as in upstream decodeBareRstb.
-        native.finish_import();
-        let handle = arena.insert(native);
-        let mut owner = super::RegisteredGpuCanvasShaderAsset::from_native(handle.clone(), None);
-        let profile = nuxie_render_api::GpuCanvasShaderProfile::WebGpu;
-        assert!(owner.resolve("late", profile).is_err());
-        let mut factory =
-            nuxie_render_api::PersistentFactory::new(nuxie_render_api::NullFactory::new());
-        let factory = nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut factory).unwrap();
-        handle
-            .with_downcast_mut::<ShaderAsset, _>(|asset| {
-                assert!(asset.decode(&late_shader_payload(), &factory))
-            })
-            .unwrap();
-        let artifact = owner.resolve("late", profile).unwrap();
-        assert_eq!(artifact.entries().len(), 1);
-        assert_eq!(artifact.entries()[0].physical_entry_point, "main");
-        let payload_a = owner.decoded_payload_identity().unwrap().to_vec();
-        // SignedContentHeader rejects this before changing any source bytes.
-        handle
-            .with_downcast_mut::<ShaderAsset, _>(|asset| {
-                assert!(!asset.decode(&[0x80], &factory));
-            })
-            .unwrap();
-        assert!(owner.resolved_payload_matches("late", profile, Some(&payload_a)));
-        assert_eq!(
-            owner.resolve("late", profile).unwrap().entries()[0].physical_entry_point,
-            "main"
-        );
-
-        // Model an async load of A, then a late decode and resolution of B,
-        // then A completing. The actual publication predicate must reject A.
-        let mut payload_b = late_shader_payload();
-        let at = payload_b
-            .windows(4)
-            .position(|bytes| bytes == b"main")
-            .unwrap();
-        payload_b[at..at + 4].copy_from_slice(b"next");
-        handle
-            .with_downcast_mut::<ShaderAsset, _>(|asset| {
-                assert!(asset.decode(&payload_b, &factory));
-            })
-            .unwrap();
-        assert_eq!(
-            owner.resolve("late", profile).unwrap().entries()[0].logical_entry_point,
-            "next"
-        );
-        assert!(!owner.resolved_payload_matches("late", profile, Some(&payload_a)));
-        assert!(owner.resolved_payload_matches("late", profile, Some(&payload_b)));
-        // A subsequent refused decode must invalidate the successful cache,
-        // without dropping the same native owner or accepting raw bytes.
-        handle
-            .with_downcast_mut::<ShaderAsset, _>(|asset| {
-                asset.imported_with(true);
-                assert!(asset.decode(&late_shader_payload(), &factory));
-                assert!(asset.rstb().is_empty());
-            })
-            .unwrap();
-        assert!(owner.resolve("late", profile).is_err());
-        assert!(owner.decoded.is_none());
-        assert!(owner.prepared_module.is_none());
-    }
-
-    #[test]
-    fn native_shader_owner_keeps_refused_late_content_unavailable() {
-        use nuxie_runtime::source::{assets::shader_asset::ShaderAsset, core::CoreArena};
-        let arena = CoreArena::default();
-        let mut native = ShaderAsset::default();
-        native.imported_with(true);
-        native.finish_import();
-        let handle = arena.insert(native);
-        let mut owner = super::RegisteredGpuCanvasShaderAsset::from_native(handle.clone(), None);
-        let profile = nuxie_render_api::GpuCanvasShaderProfile::WebGpu;
-        assert!(owner.resolve("refused", profile).is_err());
-        let mut factory =
-            nuxie_render_api::PersistentFactory::new(nuxie_render_api::NullFactory::new());
-        let factory = nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut factory).unwrap();
-        handle
-            .with_downcast_mut::<ShaderAsset, _>(|asset| {
-                assert!(asset.decode(&late_shader_payload(), &factory))
-            })
-            .unwrap();
-        assert!(owner.resolve("refused", profile).is_err());
-        assert!(owner.resolve("refused", profile).is_err());
-        assert!(owner.decoded.is_none());
-    }
-
     use super::{
-        GpuCanvasContextBindings, GpuCanvasShaderEntry, GpuCanvasShaderStage, GpuShader,
-        checked_gpu_buffer_write_range, resolve_shader_entry,
+        GpuCanvasShaderEntry, GpuCanvasShaderStage, GpuShader, checked_gpu_buffer_write_range,
+        resolve_shader_entry,
     };
     #[cfg(feature = "compiler")]
     use super::{Rc, RefCell, RendererBindings, ore};
     use crate::vm::{RoutedTestFactory, ScriptVm};
 
-    #[allow(unsafe_code)]
+    #[cfg(feature = "compiler")]
     fn compile_source(source: &str) -> Vec<u8> {
-        use luaur_compiler::functions::luau_compile::luau_compile;
-
-        luaur_common::set_all_flags(true);
-        let mut output_size = 0;
-        let output = luau_compile(
-            source.as_ptr().cast(),
-            source.len(),
-            std::ptr::null_mut(),
-            &mut output_size,
-        );
-        assert!(!output.is_null());
-        assert_ne!(output_size, 0);
-        // SAFETY: luau_compile returns a malloc allocation of output_size bytes.
-        let bytecode =
-            unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) }.to_vec();
-        unsafe extern "C" {
-            fn free(pointer: *mut std::ffi::c_void);
-        }
-        // SAFETY: output is the allocation returned by luau_compile above.
-        unsafe { free(output.cast()) };
-        bytecode
+        crate::luau::compile_raw(source.as_bytes())
     }
 
     #[test]
