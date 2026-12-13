@@ -47,6 +47,14 @@
       },
       "initialValue": "false",
       "description": "Lands at once while the player's host asks for reduced motion (nux_player_set_reduce_motion). The compiler sets it for properties that move or resize an element."
+    },
+    "endEvent": {
+      "type": "String",
+      "key": {
+        "int": 60051
+      },
+      "initialValue": "''",
+      "description": "Event name reported when this transition completes and no other active transition on the same target shares the same endEvent."
     }
   }
 }

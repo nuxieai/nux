@@ -324,6 +324,9 @@ fn nuxie_augmentations_stay_out_of_the_cpp_registry() {
     assert_eq!(
         pinned,
         [
+            ("StateMachineLayer", "blendMode", 60052),
+            ("StateMachineLayer", "mixValue", 60053),
+            ("StateMachineLayer", "mixInputId", 60054),
             ("StateTransition", "isHold", 60023),
             ("TextValueRun", "pressable", 60050),
             ("ArtboardComponentList", "rowArtboardId", 60024),
