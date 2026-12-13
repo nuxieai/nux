@@ -7091,4 +7091,236 @@ mod firewall_tests {
         );
         assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
     }
+
+    #[test]
+    fn engine_non_structural_driver_writes_mark_dirty_and_render_required() {
+        use nuxie::engine::id::ObjectRef;
+        use nuxie::engine::nxcb::NxcbBuilder;
+        use nuxie::engine::scene::TYPE_LAYOUT_COMPONENT;
+        use nuxie::engine::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            NoOp,
+            SetColorDirect(u32),
+            SetColorBatch(u32),
+        }
+
+        struct ColorDriverCtx {
+            mode: std::cell::Cell<Mode>,
+        }
+
+        unsafe extern "C" fn drive_cb(
+            ctx: *mut c_void,
+            round: *const player_driver::NuxPlayerDriverRound,
+            writer: *mut player_driver::NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &*ctx.cast::<ColorDriverCtx>() };
+            let r = unsafe { &*round };
+            if r.index > 0 {
+                return NuxStatus::Ok;
+            }
+            match state.mode.get() {
+                Mode::NoOp => {}
+                Mode::SetColorDirect(color) => {
+                    let obj = player_driver::NuxSceneObject {
+                        struct_size: u32::try_from(std::mem::size_of::<
+                            player_driver::NuxSceneObject,
+                        >())
+                        .unwrap(),
+                        local_id: 0,
+                        path: ptr::null(),
+                        path_len: 0,
+                        row_keys: ptr::null(),
+                        row_key_count: 0,
+                        created_id: 3,
+                        object_kind: player_driver::NUX_SCENE_COMMAND_OBJECT_ID,
+                    };
+                    let mut changed = false;
+                    let st = unsafe {
+                        player_driver::nux_scene_writer_set_color(
+                            writer,
+                            &obj,
+                            PROP_SOLID_COLOR_VALUE,
+                            color,
+                            &mut changed,
+                        )
+                    };
+                    assert_eq!(st, NuxStatus::Ok);
+                }
+                Mode::SetColorBatch(color) => {
+                    let target = player_driver::NuxSceneObject {
+                        struct_size: u32::try_from(std::mem::size_of::<
+                            player_driver::NuxSceneObject,
+                        >())
+                        .unwrap(),
+                        local_id: 0,
+                        path: ptr::null(),
+                        path_len: 0,
+                        row_keys: ptr::null(),
+                        row_key_count: 0,
+                        created_id: 0,
+                        object_kind: 0,
+                    };
+                    let mut b = NxcbBuilder::new();
+                    b.set_color(ObjectRef::Id(3), PROP_SOLID_COLOR_VALUE, color);
+                    let bytes = b.finish();
+                    let mut outcome =
+                        unsafe { std::mem::zeroed::<player_driver::NuxSceneCommandOutcome>() };
+                    outcome.struct_size =
+                        u32::try_from(std::mem::size_of::<player_driver::NuxSceneCommandOutcome>())
+                            .unwrap();
+                    let st = unsafe {
+                        player_driver::nux_scene_writer_apply_commands(
+                            writer,
+                            &target,
+                            bytes.as_ptr(),
+                            bytes.len(),
+                            &mut outcome,
+                        )
+                    };
+                    assert_eq!(st, NuxStatus::Ok);
+                }
+            }
+            NuxStatus::Ok
+        }
+
+        let callbacks = NuxRenderCallbacks::default();
+        let mut file = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty(200.0, 200.0, &callbacks, &mut file) },
+            NuxStatus::Ok
+        );
+        let mut artboard = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
+            NuxStatus::Ok
+        );
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &mut player) },
+            NuxStatus::Ok
+        );
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(2)), None)
+            .set_color(ObjectRef::Id(3), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000);
+        {
+            let art = unsafe { &*artboard };
+            let mut engine = art.occurrence.engine.as_ref().expect("engine").borrow_mut();
+            engine
+                .player
+                .scene
+                .apply_command_buffer(&b.finish())
+                .expect("apply");
+        }
+
+        let ctx = ColorDriverCtx {
+            mode: std::cell::Cell::new(Mode::NoOp),
+        };
+        let driver = player_driver::NuxPlayerDriver {
+            struct_size: u32::try_from(std::mem::size_of::<player_driver::NuxPlayerDriver>())
+                .unwrap(),
+            context: (&raw const ctx).cast_mut().cast(),
+            drive: Some(drive_cb),
+            release: None,
+        };
+        assert_eq!(
+            unsafe { player_driver::nux_player_driver_set(player, &driver) },
+            NuxStatus::Ok
+        );
+
+        let step_and_read = || -> NuxPlayerSchedulingInfo {
+            let step = NuxPlayerStep {
+                struct_size: u32::try_from(std::mem::size_of::<NuxPlayerStep>()).unwrap(),
+                elapsed_seconds: 0.0,
+                ..NuxPlayerStep::default()
+            };
+            let mut res = ptr::null_mut();
+            assert_eq!(
+                unsafe { nux_player_step(player, &step, &mut res) },
+                NuxStatus::Ok
+            );
+            let mut sched = NuxPlayerSchedulingInfo {
+                struct_size: u32::try_from(std::mem::size_of::<NuxPlayerSchedulingInfo>()).unwrap(),
+                ..NuxPlayerSchedulingInfo::default()
+            };
+            assert_eq!(
+                unsafe { nux_player_step_result_scheduling(res, &mut sched) },
+                NuxStatus::Ok
+            );
+            assert_eq!(unsafe { nux_player_step_result_free(res) }, NuxStatus::Ok);
+            sched
+        };
+
+        // Prime initial layout/transforms and acknowledge presentation so render_required clears.
+        let prime = step_and_read();
+        assert_eq!(
+            unsafe { nux_player_acknowledge_presented(player, prime.render_revision) },
+            NuxStatus::Ok
+        );
+
+        // No-op driver step must stay clean and not require render.
+        let idle = step_and_read();
+        assert!(!idle.dirty, "idle driver step must not be dirty");
+        assert!(
+            !idle.render_required,
+            "idle driver step must not require render"
+        );
+
+        // Direct non-structural color write via nux_scene_writer_set_color must mark dirty + render_required.
+        ctx.mode.set(Mode::SetColorDirect(0xFF00_FF00));
+        let direct = step_and_read();
+        assert!(
+            direct.dirty,
+            "nux_scene_writer_set_color must mark scheduling dirty"
+        );
+        assert!(
+            direct.render_required,
+            "nux_scene_writer_set_color must mark render_required"
+        );
+        assert!(direct.render_revision > idle.render_revision);
+        assert_eq!(
+            unsafe { nux_player_acknowledge_presented(player, direct.render_revision) },
+            NuxStatus::Ok
+        );
+
+        // Set-only command batch mutating fill color must mark dirty + render_required.
+        ctx.mode.set(Mode::SetColorBatch(0xFF00_00FF));
+        let batch = step_and_read();
+        assert!(
+            batch.dirty,
+            "Set-only command batch must mark scheduling dirty"
+        );
+        assert!(
+            batch.render_required,
+            "Set-only command batch must mark render_required"
+        );
+        assert!(batch.render_revision > direct.render_revision);
+        assert_eq!(
+            unsafe { nux_player_acknowledge_presented(player, batch.render_revision) },
+            NuxStatus::Ok
+        );
+
+        // Set-only command batch writing the same color (no-op) must NOT mark dirty.
+        ctx.mode.set(Mode::SetColorBatch(0xFF00_00FF));
+        let same_batch = step_and_read();
+        assert!(
+            !same_batch.dirty,
+            "no-op Set-only command batch must not mark scheduling dirty"
+        );
+        assert!(
+            !same_batch.render_required,
+            "no-op Set-only command batch must not require render"
+        );
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+    }
 }

@@ -1089,6 +1089,7 @@ pub(crate) fn run_engine_step(
 
     let rev_after = occ.player.scene.revision();
     let runtime_dirty = rev_after != rev_before
+        || out.driver_wrote
         || out.advance.transforms_updated > 0
         || out.advance.layout.rects_changed > 0
         || out.advance.motion.writes_emitted > 0
