@@ -958,13 +958,16 @@ impl Table {
                     return next;
                 }
                 // Sequential pop (`table.remove(t)`): border moved -1.
+                // Only valid when `ab > 1` and `t[ab - 1]` is non-nil; when
+                // `ab == 1`, clearing `t[1]` may leave higher array elements
+                // populated in a sparse table, so fall through to binary search.
                 if !prev_live
                     && cur_nil
-                    && (ab == 1
-                        || self
-                            .array
-                            .get(ab.wrapping_sub(2))
-                            .is_some_and(|v| !v.is_nil()))
+                    && ab > 1
+                    && self
+                        .array
+                        .get(ab.wrapping_sub(2))
+                        .is_some_and(|v| !v.is_nil())
                 {
                     let prev = ab.wrapping_sub(1);
                     if let Ok(b) = u32::try_from(prev) {

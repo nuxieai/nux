@@ -1140,3 +1140,17 @@ fn sandbox_traverses_already_readonly_tables_and_metatables() -> TestResult {
         "nested library table under pre-frozen globals must be frozen by sandbox()",
     )
 }
+
+#[test]
+fn sparse_table_len_after_clearing_first_element_finds_border() -> TestResult {
+    let mut vm = Vm::new()?;
+    let t = vm.create_table_with_capacity(8, 0)?;
+    t.raw_set(&mut vm, 1i64, 10.0)?;
+    check(t.raw_len(&vm)? == 1, "initial border should be 1")?;
+    t.raw_set(&mut vm, 1i64, Value::Nil)?;
+    t.raw_set(&mut vm, 5i64, 50.0)?;
+    check(
+        t.raw_len(&vm)? == 5,
+        "clearing t[1] and setting t[5] in a preallocated table must find border 5",
+    )
+}
