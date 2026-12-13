@@ -9741,7 +9741,11 @@ mod tests {
 
         let video_idx = scene.resolve_ref(ObjectRef::Id(3)).expect("video idx");
         let vid = VideoId(scene.tree.payload(video_idx));
-        let actions = scene.videos.drain_decoder_actions(vid);
+        let (actions, _, _) = scene
+            .videos
+            .step_host_observation(vid, 1, 0, 10.0)
+            .expect("ready step")
+            .expect("video exists");
         assert!(actions.contains(&VideoDecoderAction::Play));
         assert!(actions.contains(&VideoDecoderAction::Rate(2.0)));
 
@@ -17698,5 +17702,274 @@ mod tests {
             Some(bottom_idx),
             "equal z-index tie must fall back to later sibling in tree order"
         );
+    }
+
+    #[test]
+    fn univ_8590_negative_z_index_child_hits_behind_parent_and_hoisted_descendant_wins() {
+        // 1. Single z-index: -1 child (child_count == 1) inside a pressable stacking-context
+        //    parent box: parent must beat the negative z-index child inside parent bounds,
+        //    while points outside parent bounds still hit an overflowing negative z-index child.
+        let mut scene1 = Scene::with_size(300.0, 200.0);
+        let mut b1 = NxcbBuilder::new();
+        b1.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::Z_INDEX, 0.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::PRESSABLE, 1)
+            // Single child at z-index: -1 extending to 150x100.
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 150.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::Z_INDEX, -1.0);
+        scene1
+            .apply_command_buffer(&b1.finish())
+            .expect("apply 1-child");
+        scene1.advance(0.0);
+
+        let parent1 = scene1.resolve_ref(ObjectRef::Id(10)).expect("parent1");
+        let neg_child1 = scene1.resolve_ref(ObjectRef::Id(12)).expect("neg_child1");
+        assert_eq!(
+            scene1.hit_test(50.0, 50.0),
+            Some(parent1),
+            "pressable parent must beat single z-index: -1 child"
+        );
+        assert_eq!(
+            scene1.hit_test(125.0, 50.0),
+            Some(neg_child1),
+            "overflowing z-index: -1 child must still be hit outside parent bounds"
+        );
+
+        // 2. Adding a second sibling (child_count == 2) beside the z-index: -1 child:
+        //    normal child wins where it covers, parent wins over z-index: -1 where normal misses.
+        let mut b1_extra = NxcbBuilder::new();
+        b1_extra
+            .create(
+                14,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(10)),
+                Some(ObjectRef::Id(12)),
+            )
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(15), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 40.0);
+        scene1
+            .apply_command_buffer(&b1_extra.finish())
+            .expect("apply 2nd child");
+        scene1.advance(0.0);
+        let normal_child = scene1.resolve_ref(ObjectRef::Id(14)).expect("normal_child");
+        assert_eq!(scene1.hit_test(20.0, 20.0), Some(normal_child));
+        assert_eq!(
+            scene1.hit_test(75.0, 75.0),
+            Some(parent1),
+            "parent must beat z-index: -1 child when child_count >= 2"
+        );
+
+        // 3. Hoisted stacking-context descendant: Root -> Wrapper(!stacking) -> Overlay(z=10)
+        //    must beat later SiblingB(z=auto) in Root.
+        let mut scene2 = Scene::with_size(300.0, 200.0);
+        let mut b2 = NxcbBuilder::new();
+        b2.create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 200.0)
+            // Hoisted Overlay(z=10) inside non-stacking Wrapper 20.
+            .create(22, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(20)), None)
+            .create(
+                23,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(22)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(23), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(23), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(23), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(23), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(23), css_keys::HEIGHT_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(23), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(23), css_keys::Z_INDEX, 10.0)
+            // Later sibling SiblingB(z=auto) under Root covering the same region.
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(20)),
+            )
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 200.0);
+        scene2
+            .apply_command_buffer(&b2.finish())
+            .expect("apply hoisted");
+        scene2.advance(0.0);
+
+        let overlay = scene2.resolve_ref(ObjectRef::Id(22)).expect("overlay");
+        let sibling_b = scene2.resolve_ref(ObjectRef::Id(30)).expect("sibling_b");
+        assert_eq!(
+            scene2.hit_test(60.0, 60.0),
+            Some(overlay),
+            "hoisted Overlay(z=10) inside non-stacking wrapper must beat later SiblingB"
+        );
+        assert_eq!(
+            scene2.hit_test(160.0, 160.0),
+            Some(sibling_b),
+            "outside hoisted Overlay, later SiblingB must still win over Wrapper"
+        );
+    }
+
+    #[test]
+    fn univ_8588_reveal_clamps_on_content_shrink_and_cancels_on_visible_refocus() {
+        use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
+        use crate::semantics::{PROP_SEMANTIC_LABEL, PROP_SEMANTIC_ROLE, TYPE_SEMANTIC_DATA};
+
+        let mut scene = Scene::with_size(300.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            // Top visible button at y = 0..40.
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_number(ObjectRef::Id(11), css_keys::FLEX_SHRINK, 0.0)
+            .create(12, TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_SEMANTIC_ROLE, 1)
+            .set_text(ObjectRef::Id(12), PROP_SEMANTIC_LABEL, "Top")
+            // Spacer height 500.
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 500.0)
+            .set_number(ObjectRef::Id(21), css_keys::FLEX_SHRINK, 0.0)
+            // Bottom button at y = 540..580.
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(20)),
+            )
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_number(ObjectRef::Id(31), css_keys::FLEX_SHRINK, 0.0)
+            .create(32, TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(32), PROP_SEMANTIC_ROLE, 1)
+            .set_text(ObjectRef::Id(32), PROP_SEMANTIC_LABEL, "Bottom");
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let top_sem = scene.semantic_id_for_object(ObjectRef::Id(10)).unwrap();
+        let bottom_sem = scene.semantic_id_for_object(ObjectRef::Id(30)).unwrap();
+        let scroll_owner = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let scroll_id = scene.scrolls.scroll_for_node(scroll_owner).unwrap();
+
+        // Start revealing Bottom; before it finishes, refocusing already-visible Top cancels it.
+        assert_eq!(scene.reveal_semantic_node(bottom_sem), Some(true));
+        assert!(scene.scrolls.scroll(scroll_id).unwrap().has_active_reveal());
+        assert_eq!(scene.reveal_semantic_node(top_sem), Some(false));
+        assert!(
+            !scene.scrolls.scroll(scroll_id).unwrap().has_active_reveal(),
+            "refocusing an already-visible node must cancel any stale in-flight reveal"
+        );
+        assert!(!scene.advance(1.0 / 60.0).owes_time);
+
+        // Scroll down to 380, start revealing Top (start_y=380 -> target_y=0), then shrink content
+        // so max_scroll_y drops to 100 mid-reveal: live offset must clamp to <= max_scroll_y.
+        scene.scrolls.set_content_offset(scroll_id, 0.0, 380.0);
+        scene.advance(0.0);
+        assert_eq!(scene.reveal_semantic_node(top_sem), Some(true));
+        let mut shrink = NxcbBuilder::new();
+        shrink.set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 220.0);
+        scene
+            .apply_command_buffer(&shrink.finish())
+            .expect("shrink");
+        let st = scene.advance(1.0 / 60.0);
+        let s = scene.scrolls.scroll(scroll_id).unwrap();
+        let max_y = s.max_scroll_y();
+        assert!(
+            s.offset_y <= max_y + 1e-4,
+            "mid-reveal offset {} must not exceed shrunk max_scroll_y {}",
+            s.offset_y,
+            max_y
+        );
+        assert!(st.owes_time);
     }
 }

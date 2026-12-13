@@ -457,7 +457,7 @@ impl VideoTable {
                             EngineVideoMediaEvent::DurationChange(v.duration),
                         );
                     }
-                    if v.wants_play() {
+                    if v.state != VideoPlaybackState::Opening && v.wants_play() {
                         v.pending_actions.push(VideoDecoderAction::Play);
                     }
                 }
@@ -834,7 +834,7 @@ impl VideoTable {
                         EngineVideoMediaEvent::DurationChange(v.duration),
                     );
                 }
-                if !had_source && v.wants_play() {
+                if !had_source && v.state != VideoPlaybackState::Opening && v.wants_play() {
                     v.pending_actions.push(VideoDecoderAction::Play);
                 }
             } else if let Some(dur) = asset_dur
@@ -872,7 +872,9 @@ impl VideoTable {
                 if a != 0 && v.paused {
                     v.paused = false;
                     v.playback_or_seek_started = true;
-                    v.pending_actions.push(VideoDecoderAction::Play);
+                    if v.state != VideoPlaybackState::Opening {
+                        v.pending_actions.push(VideoDecoderAction::Play);
+                    }
                 }
                 c
             }
@@ -963,26 +965,38 @@ impl VideoTable {
                 v.paused = paused;
                 if c {
                     if paused {
-                        v.set_state(VideoPlaybackState::Paused);
-                        v.pending_actions.push(VideoDecoderAction::Pause);
-                        v.push_media_event(VIDEO_MEDIA_EVENT_PAUSE, EngineVideoMediaEvent::Pause);
+                        if v.state != VideoPlaybackState::Opening {
+                            v.set_state(VideoPlaybackState::Paused);
+                            v.pending_actions.push(VideoDecoderAction::Pause);
+                            v.push_media_event(
+                                VIDEO_MEDIA_EVENT_PAUSE,
+                                EngineVideoMediaEvent::Pause,
+                            );
+                        }
                     } else {
                         v.playback_or_seek_started = true;
-                        if v.ended {
+                        let was_ended = v.ended;
+                        if was_ended {
                             v.ended = false;
                             v.position = v.loop_start;
-                            v.seek_generation = v.seek_generation.saturating_add(1);
-                            v.pending_actions.push(VideoDecoderAction::Seek {
-                                seconds: v.position,
-                                generation: v.seek_generation,
-                            });
                         }
-                        v.set_state(VideoPlaybackState::Playing);
-                        v.pending_actions.push(VideoDecoderAction::Play);
-                        v.push_media_event(
-                            VIDEO_MEDIA_EVENT_PLAYING,
-                            EngineVideoMediaEvent::Playing,
-                        );
+                        if v.state != VideoPlaybackState::Opening {
+                            if was_ended {
+                                v.seek_generation = v.seek_generation.saturating_add(1);
+                                v.set_state(VideoPlaybackState::Seeking);
+                                v.pending_actions.push(VideoDecoderAction::Seek {
+                                    seconds: v.position,
+                                    generation: v.seek_generation,
+                                });
+                            } else {
+                                v.set_state(VideoPlaybackState::Playing);
+                            }
+                            v.pending_actions.push(VideoDecoderAction::Play);
+                            v.push_media_event(
+                                VIDEO_MEDIA_EVENT_PLAYING,
+                                EngineVideoMediaEvent::Playing,
+                            );
+                        }
                     }
                 }
                 c
@@ -997,18 +1011,20 @@ impl VideoTable {
                 } else {
                     target
                 };
-                if v.position.to_bits() == clamped.to_bits() {
+                if v.position.to_bits() == clamped.to_bits() && v.playback_or_seek_started {
                     return false;
                 }
                 v.position = clamped;
                 v.ended = false;
                 v.playback_or_seek_started = true;
-                v.seek_generation = v.seek_generation.saturating_add(1);
-                v.set_state(VideoPlaybackState::Seeking);
-                v.pending_actions.push(VideoDecoderAction::Seek {
-                    seconds: clamped,
-                    generation: v.seek_generation,
-                });
+                if v.state != VideoPlaybackState::Opening {
+                    v.seek_generation = v.seek_generation.saturating_add(1);
+                    v.set_state(VideoPlaybackState::Seeking);
+                    v.pending_actions.push(VideoDecoderAction::Seek {
+                        seconds: clamped,
+                        generation: v.seek_generation,
+                    });
+                }
                 true
             }
             (PROP_VIDEO_DRAWN_BY_SCRIPT, BorrowedValue::Bool(b)) => {
@@ -1056,6 +1072,8 @@ impl VideoTable {
                 || matches!(
                     v.state,
                     VideoPlaybackState::Opening
+                        | VideoPlaybackState::Seeking
+                        | VideoPlaybackState::Buffering
                         | VideoPlaybackState::Failed
                         | VideoPlaybackState::Disposed
                 )
@@ -1148,16 +1166,22 @@ impl VideoTable {
         let Some(v) = self.video_mut(id) else {
             return Ok(None);
         };
-        if v.state == VideoPlaybackState::Disposed && kind != 8 {
+        if matches!(
+            v.state,
+            VideoPlaybackState::Failed | VideoPlaybackState::Disposed
+        ) && kind != 8
+        {
             return Err(());
         }
         match kind {
             1 => {
                 if !v.paused {
                     v.paused = true;
-                    v.set_state(VideoPlaybackState::Paused);
-                    v.pending_actions.push(VideoDecoderAction::Pause);
-                    v.push_media_event(VIDEO_MEDIA_EVENT_PAUSE, EngineVideoMediaEvent::Pause);
+                    if v.state != VideoPlaybackState::Opening {
+                        v.set_state(VideoPlaybackState::Paused);
+                        v.pending_actions.push(VideoDecoderAction::Pause);
+                        v.push_media_event(VIDEO_MEDIA_EVENT_PAUSE, EngineVideoMediaEvent::Pause);
+                    }
                 }
             }
             6 => {
@@ -1181,23 +1205,30 @@ impl VideoTable {
             }
             7 => {
                 let was_playing = v.wants_play();
+                let is_opening = v.state == VideoPlaybackState::Opening;
                 // Per defs/nuxie/video.json and video/properties.rs: reentry == 0 is Restart.
                 if v.reentry == 0 {
                     v.position = if v.looping { v.loop_start } else { 0.0 };
                     v.ended = false;
                     v.paused = v.autoplay == 0;
                     v.playback_or_seek_started = true;
-                    v.seek_generation = v.seek_generation.saturating_add(1);
-                    v.set_state(VideoPlaybackState::Seeking);
-                    v.pending_actions.push(VideoDecoderAction::Seek {
-                        seconds: v.position,
-                        generation: v.seek_generation,
-                    });
+                    if !is_opening {
+                        v.seek_generation = v.seek_generation.saturating_add(1);
+                        v.set_state(VideoPlaybackState::Seeking);
+                        v.pending_actions.push(VideoDecoderAction::Seek {
+                            seconds: v.position,
+                            generation: v.seek_generation,
+                        });
+                    }
                 }
-                if v.wants_play() {
-                    v.pending_actions.push(VideoDecoderAction::Play);
-                } else if was_playing {
-                    v.pending_actions.push(VideoDecoderAction::Pause);
+                if !is_opening {
+                    if v.wants_play() {
+                        if v.reentry == 0 || v.state != VideoPlaybackState::Playing {
+                            v.pending_actions.push(VideoDecoderAction::Play);
+                        }
+                    } else if was_playing {
+                        v.pending_actions.push(VideoDecoderAction::Pause);
+                    }
                 }
             }
             8 => {
@@ -1253,6 +1284,7 @@ impl VideoTable {
         if generation == v.seek_generation {
             match observation {
                 1 => {
+                    let was_opening = v.state == VideoPlaybackState::Opening;
                     if value > 0.0 && v.duration.to_bits() != value.to_bits() {
                         v.duration = value;
                         v.push_media_event(
@@ -1260,22 +1292,22 @@ impl VideoTable {
                             EngineVideoMediaEvent::DurationChange(value),
                         );
                     }
-                    if v.state == VideoPlaybackState::Opening {
+                    if was_opening {
                         v.set_state(VideoPlaybackState::Ready);
-                    }
-                    if v.position > 0.0 {
-                        if v.duration > 0.0 {
-                            v.position = v.position.min(v.duration);
+                        if v.position > 0.0 {
+                            if v.duration > 0.0 {
+                                v.position = v.position.min(v.duration);
+                            }
+                            v.playback_or_seek_started = true;
+                            actions.push(VideoDecoderAction::Seek {
+                                seconds: v.position,
+                                generation: v.seek_generation,
+                            });
                         }
-                        v.playback_or_seek_started = true;
-                        actions.push(VideoDecoderAction::Seek {
-                            seconds: v.position,
-                            generation: v.seek_generation,
-                        });
-                    }
-                    if v.wants_play() {
-                        v.playback_or_seek_started = true;
-                        actions.push(VideoDecoderAction::Play);
+                        if v.wants_play() {
+                            v.playback_or_seek_started = true;
+                            actions.push(VideoDecoderAction::Play);
+                        }
                     }
                 }
                 2 => {
@@ -1355,7 +1387,7 @@ impl VideoTable {
         v.frame_image = Some(image);
         v.frame_pts = pts;
         v.has_first_frame = true;
-        if !v.paused || was_seeking || pts > 0.0 {
+        if v.wants_play() || was_seeking {
             v.playback_or_seek_started = true;
         }
         if was_first {
@@ -1590,7 +1622,8 @@ mod tests {
         assert_eq!(table.video(id).unwrap().effective_audio_policy(), 0);
         assert_eq!(table.video(id).unwrap().volume, 0.5);
 
-        // Unchanged position does not re-seek.
+        // Unchanged position does not re-seek (after decoder is Ready).
+        let _ = table.step_host_observation(id, 1, 0, 4.0).unwrap();
         let _ = table.drain_decoder_actions(id);
         assert!(table.set_video_property(id, PROP_VIDEO_POSITION, BorrowedValue::Number(1.5)));
         assert!(!table.set_video_property(id, PROP_VIDEO_POSITION, BorrowedValue::Number(1.5)));
@@ -1642,6 +1675,7 @@ mod tests {
         let vid = table.alloc_video(NodeIdx::ROOT);
         assert!(table.set_video_property(vid, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("clip_a")));
         assert!(table.set_video_property(vid, PROP_VIDEO_PAUSED, BorrowedValue::Bool(false)));
+        let _ = table.step_host_observation(vid, 1, 0, 4.0).unwrap();
         let playing_stats = table.advance(0.5, &tree);
         assert_eq!(playing_stats.playing_videos, 1);
         assert!(playing_stats.owes_time);
@@ -1746,28 +1780,56 @@ mod tests {
         assert!(table.video(vid).unwrap().holds_explicit_poster());
         assert_eq!(table.active_texture(vid).unwrap().width(), 16);
 
-        // Decoder ready + initial paused frame at pts 0 keeps explicit poster held.
+        // Decoder ready + initial paused frame (including non-zero B-frame composition PTS 0.033)
+        // must keep the explicit poster held until play or an explicit seek starts.
         let gen0 = table.video(vid).unwrap().seek_generation;
         table.step_host_observation(vid, 1, gen0, 5.0).unwrap();
         assert!(
             table
-                .present_host_frame(vid, gen0, 0.0, || Ok(Rc::clone(&frame0_img)))
+                .present_host_frame(vid, gen0, 0.033, || Ok(Rc::clone(&frame0_img)))
                 .unwrap()
                 .unwrap()
         );
         assert!(table.video(vid).unwrap().holds_explicit_poster());
         assert_eq!(table.active_texture(vid).unwrap().width(), 16);
 
-        // Delivering a decoded seek frame (pts > 0) clears holds_explicit_poster and shows frame.
+        // An explicit seek to 0.0 clears holds_explicit_poster and switches to the decoded seek frame.
+        assert!(table.set_video_property(vid, PROP_VIDEO_POSITION, BorrowedValue::Number(0.0)));
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Seeking);
+        let gen1 = table.video(vid).unwrap().seek_generation;
+        assert_eq!(gen1, gen0 + 1);
         assert!(
             table
-                .present_host_frame(vid, gen0, 1.25, || Ok(Rc::clone(&seek_img)))
+                .present_host_frame(vid, gen1, 0.0, || Ok(Rc::clone(&seek_img)))
                 .unwrap()
                 .unwrap()
         );
         assert!(table.video(vid).unwrap().playback_or_seek_started);
         assert!(!table.video(vid).unwrap().holds_explicit_poster());
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Paused);
         assert_eq!(table.active_texture(vid).unwrap().width(), 48);
+
+        // Suspended autoplay video (wants_play() == false) must not flip playback_or_seek_started
+        // on an unsolicited initial frame.
+        let vid_susp = table.alloc_video(NodeIdx::ROOT);
+        table.set_video_property(
+            vid_susp,
+            PROP_IMAGE_ASSET_ID,
+            BorrowedValue::Asset("clip.mp4"),
+        );
+        table.set_video_property(
+            vid_susp,
+            PROP_VIDEO_POSTER_ASSET_ID,
+            BorrowedValue::Unsigned(9),
+        );
+        table.enqueue_host_command(vid_susp, 6, 1.0, 2).unwrap();
+        table.step_host_observation(vid_susp, 1, 0, 5.0).unwrap();
+        table
+            .present_host_frame(vid_susp, 0, 0.033, || Ok(Rc::clone(&frame0_img)))
+            .unwrap();
+        assert!(!table.video(vid_susp).unwrap().playback_or_seek_started);
+        assert!(table.video(vid_susp).unwrap().holds_explicit_poster());
+        assert_eq!(table.active_texture(vid_susp).unwrap().width(), 16);
     }
 
     #[test]
@@ -1785,6 +1847,7 @@ mod tests {
                 encoded_bytes: None,
             },
         );
+        let tree = TreeTable::new(0);
         // Default reentry == 0 (Restart), autoplay == 1.
         let vid = table.alloc_video(NodeIdx::ROOT);
         table.set_video_property(vid, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("clip.mp4"));
@@ -1810,6 +1873,18 @@ mod tests {
                 VideoDecoderAction::Play,
             ]
         );
+        // advance() must preserve Seeking until a frame or Playing observation arrives.
+        let seek_adv = table.advance(0.25, &tree);
+        assert_eq!(seek_adv.playing_videos, 0);
+        assert!(!seek_adv.owes_time);
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Seeking);
+
+        // Once Playing observation arrives, advance resumes normal playback.
+        table.step_host_observation(vid, 2, 1, 0.0).unwrap();
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Playing);
+        let play_adv = table.advance(0.25, &tree);
+        assert_eq!(play_adv.playing_videos, 1);
+        assert!(play_adv.owes_time);
 
         // reentry == 0 with autoplay == 0 transitions to Seeking and sets paused = true.
         let vid_paused = table.alloc_video(NodeIdx::ROOT);
@@ -1818,6 +1893,7 @@ mod tests {
             PROP_IMAGE_ASSET_ID,
             BorrowedValue::Asset("clip.mp4"),
         );
+        table.step_host_observation(vid_paused, 1, 0, 5.0).unwrap();
         table.set_video_property(vid_paused, PROP_VIDEO_PAUSED, BorrowedValue::Bool(false));
         table.video_mut(vid_paused).unwrap().position = 1.5;
         let _ = table.drain_decoder_actions(vid_paused);
@@ -1840,7 +1916,7 @@ mod tests {
             ]
         );
 
-        // reentry == 1 (Continue) does NOT seek or increment generation.
+        // reentry == 1 (Continue) does NOT seek or emit redundant Play when already Playing.
         let vid_cont = table.alloc_video(NodeIdx::ROOT);
         table.set_video_property(
             vid_cont,
@@ -1850,6 +1926,7 @@ mod tests {
         table.set_video_property(vid_cont, PROP_VIDEO_REENTRY, BorrowedValue::Unsigned(1));
         table.set_video_property(vid_cont, PROP_VIDEO_AUTOPLAY, BorrowedValue::Unsigned(1));
         table.step_host_observation(vid_cont, 1, 0, 5.0).unwrap();
+        table.step_host_observation(vid_cont, 2, 0, 0.0).unwrap();
         table.video_mut(vid_cont).unwrap().position = 2.0;
         let _ = table.drain_decoder_actions(vid_cont);
 
@@ -1857,10 +1934,57 @@ mod tests {
         let vc = table.video(vid_cont).unwrap();
         assert_eq!(vc.seek_generation, 0);
         assert_eq!(vc.position, 2.0);
-        assert_eq!(vc.state, VideoPlaybackState::Ready);
+        assert_eq!(vc.state, VideoPlaybackState::Playing);
+        assert!(table.drain_decoder_actions(vid_cont).is_empty());
+
+        // Reenter while Opening stays Opening and defers Play until Ready arrives.
+        let vid_open = table.alloc_video(NodeIdx::ROOT);
+        table.set_video_property(
+            vid_open,
+            PROP_IMAGE_ASSET_ID,
+            BorrowedValue::Asset("clip.mp4"),
+        );
+        table.set_video_property(vid_open, PROP_VIDEO_AUTOPLAY, BorrowedValue::Unsigned(1));
+        table.enqueue_host_command(vid_open, 7, 0.0, 0).unwrap();
         assert_eq!(
-            table.drain_decoder_actions(vid_cont),
-            vec![VideoDecoderAction::Play]
+            table.video(vid_open).unwrap().state,
+            VideoPlaybackState::Opening
+        );
+        assert_eq!(table.video(vid_open).unwrap().seek_generation, 0);
+        assert!(table.drain_decoder_actions(vid_open).is_empty());
+        let (ready_actions, _, _) = table
+            .step_host_observation(vid_open, 1, 0, 5.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready_actions, vec![VideoDecoderAction::Play]);
+        // Duplicate Ready must not re-emit spurious Play or Seek.
+        let (dup_ready_actions, _, _) = table
+            .step_host_observation(vid_open, 1, 0, 5.0)
+            .unwrap()
+            .unwrap();
+        assert!(dup_ready_actions.is_empty());
+
+        // Failed video rejects Reenter (only Dispose kind 8 is permitted).
+        let vid_fail = table.alloc_video(NodeIdx::ROOT);
+        table.set_video_property(
+            vid_fail,
+            PROP_IMAGE_ASSET_ID,
+            BorrowedValue::Asset("clip.mp4"),
+        );
+        table.step_host_observation(vid_fail, 6, 0, 0.0).unwrap();
+        assert_eq!(
+            table.video(vid_fail).unwrap().state,
+            VideoPlaybackState::Failed
+        );
+        assert!(table.enqueue_host_command(vid_fail, 7, 0.0, 0).is_err());
+        assert_eq!(
+            table.video(vid_fail).unwrap().state,
+            VideoPlaybackState::Failed
+        );
+        assert!(table.enqueue_host_command(vid_fail, 8, 0.0, 0).is_ok());
+        assert_eq!(
+            table.video(vid_fail).unwrap().state,
+            VideoPlaybackState::Disposed
         );
     }
 
@@ -1933,6 +2057,7 @@ mod tests {
             BorrowedValue::Asset("hero.mp4")
         ));
         assert!(table.set_video_property(vid, PROP_VIDEO_PAUSED, BorrowedValue::Bool(false)));
+        table.step_host_observation(vid, 1, 0, 4.0).unwrap();
         table.advance(0.5, &tree);
         let old_src_gen = table.video(vid).unwrap().source_generation;
         let old_dec_gen = table.video(vid).unwrap().decoder_generation;

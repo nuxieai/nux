@@ -1067,18 +1067,25 @@ impl ScrollTable {
                 let max_x = s.max_scroll_x();
                 let max_y = s.max_scroll_y();
                 if let Some(mut anim) = s.reveal {
+                    anim.start_x = anim.start_x.clamp(0.0, max_x);
+                    anim.start_y = anim.start_y.clamp(0.0, max_y);
                     anim.target_x = anim.target_x.clamp(0.0, max_x);
                     anim.target_y = anim.target_y.clamp(0.0, max_y);
                     anim.elapsed += dt.max(0.0);
-                    if anim.elapsed >= anim.duration || anim.duration <= 0.0 {
+                    let no_remaining_travel = (anim.target_x - anim.start_x).abs() <= 1e-4
+                        && (anim.target_y - anim.start_y).abs() <= 1e-4;
+                    if anim.elapsed >= anim.duration || anim.duration <= 0.0 || no_remaining_travel
+                    {
                         s.offset_x = anim.target_x;
                         s.offset_y = anim.target_y;
                         s.reveal = None;
                     } else {
                         let u = (anim.elapsed / anim.duration).clamp(0.0, 1.0);
                         let eased = 1.0 - (1.0 - u) * (1.0 - u);
-                        s.offset_x = anim.start_x + (anim.target_x - anim.start_x) * eased;
-                        s.offset_y = anim.start_y + (anim.target_y - anim.start_y) * eased;
+                        s.offset_x = (anim.start_x + (anim.target_x - anim.start_x) * eased)
+                            .clamp(0.0, max_x);
+                        s.offset_y = (anim.start_y + (anim.target_y - anim.start_y) * eased)
+                            .clamp(0.0, max_y);
                         s.reveal = Some(anim);
                         stats.owes_time = true;
                     }
@@ -1464,6 +1471,8 @@ impl ScrollTable {
                         });
                     }
                     any_moved = true;
+                } else if s.reveal.is_some() {
+                    s.reveal = None;
                 }
             }
             cursor = tree.parent(cursor);
