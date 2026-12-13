@@ -1364,6 +1364,10 @@ impl Scene {
             if mutated_gpu_node {
                 self.revision = self.revision.saturating_add(1);
             }
+            if self.scrolls.snap_active_reveals() {
+                self.tree
+                    .mark_dirty(NodeIdx::ROOT, DirtyBits::WORLD_TRANSFORM);
+            }
         }
     }
 
@@ -3577,17 +3581,19 @@ impl Scene {
             );
             let max_x = s.max_scroll_x();
             let max_y = s.max_scroll_y();
+            let target_x = s.target_offset_x();
+            let target_y = s.target_offset_y();
             let mut can_scroll = 0u32;
-            if s.direction.allows_y() && s.offset_y > 0.5 {
+            if s.direction.allows_y() && target_y > 0.5 {
                 can_scroll |= 1 << 0;
             }
-            if s.direction.allows_y() && s.offset_y < max_y - 0.5 {
+            if s.direction.allows_y() && target_y < max_y - 0.5 {
                 can_scroll |= 1 << 1;
             }
-            if s.direction.allows_x() && s.offset_x > 0.5 {
+            if s.direction.allows_x() && target_x > 0.5 {
                 can_scroll |= 1 << 2;
             }
-            if s.direction.allows_x() && s.offset_x < max_x - 0.5 {
+            if s.direction.allows_x() && target_x < max_x - 0.5 {
                 can_scroll |= 1 << 3;
             }
             let idx = out.len() as i32;
@@ -3598,12 +3604,12 @@ impl Scene {
                 can_scroll,
                 parent: parent_region,
                 scroll_x: if s.direction.allows_x() {
-                    s.offset_x.max(0.0)
+                    target_x.max(0.0)
                 } else {
                     0.0
                 },
                 scroll_y: if s.direction.allows_y() {
-                    s.offset_y.max(0.0)
+                    target_y.max(0.0)
                 } else {
                     0.0
                 },
@@ -3652,9 +3658,13 @@ impl Scene {
         {
             return None;
         }
-        let moved = self
-            .scrolls
-            .reveal_node(owner, &self.tree, &self.transforms, &self.layout);
+        let moved = self.scrolls.reveal_node(
+            owner,
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            self.reduce_motion,
+        );
         if moved {
             self.tree
                 .mark_dirty(NodeIdx::ROOT, DirtyBits::WORLD_TRANSFORM);
@@ -17108,6 +17118,581 @@ mod tests {
                 &[[0.0, 0.0, 50.0, 50.0], [60.0, 0.0, 50.0, 50.0]]
             ),
             Some(40_000)
+        );
+    }
+
+    #[test]
+    fn univ_8587_box_border_ring_reverses_hole_winding_and_never_mutates_submitted_paths() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nuxie_render_api::{
+            BlendMode, ColorInt, Factory, FillRule, ImageDecodeError, ImageSampler,
+            Mat2D as RenderMat2D, PathVerb as ApiVerb, RawPath as ApiRawPath, RawPathRef,
+            RecordingFactory, RenderBuffer, RenderBufferFlags, RenderBufferType, RenderImage,
+            RenderPaint, RenderPath, RenderShader, Renderer,
+        };
+        use std::any::Any;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        #[derive(Clone)]
+        struct RecordedPathData {
+            id: usize,
+            fill_rule: FillRule,
+            verbs: Vec<ApiVerb>,
+            points: Vec<(f32, f32)>,
+        }
+
+        struct LockCheckingPath {
+            id: usize,
+            locked: Cell<bool>,
+            data: RefCell<RecordedPathData>,
+        }
+
+        impl LockCheckingPath {
+            fn assert_unlocked(&self, op: &str) {
+                assert!(
+                    !self.locked.get(),
+                    "RenderPath {} mutated via `{op}` after submission before flush",
+                    self.id
+                );
+            }
+        }
+
+        impl RenderPath for LockCheckingPath {
+            fn rewind(&mut self) {
+                self.assert_unlocked("rewind");
+                let mut d = self.data.borrow_mut();
+                d.verbs.clear();
+                d.points.clear();
+            }
+            fn fill_rule(&mut self, value: FillRule) {
+                self.assert_unlocked("fill_rule");
+                self.data.borrow_mut().fill_rule = value;
+            }
+            fn add_raw_path(&mut self, path: RawPathRef<'_>) {
+                self.assert_unlocked("add_raw_path");
+                let mut d = self.data.borrow_mut();
+                d.verbs.extend_from_slice(path.verbs());
+                d.points.extend(path.points().iter().map(|p| (p.x, p.y)));
+            }
+            fn add_render_path(&mut self, _path: &dyn RenderPath, _transform: RenderMat2D) {
+                self.assert_unlocked("add_render_path");
+            }
+            fn add_render_path_backwards(
+                &mut self,
+                _path: &dyn RenderPath,
+                _transform: RenderMat2D,
+            ) {
+                self.assert_unlocked("add_render_path_backwards");
+            }
+            fn add_render_path_self(&mut self, _transform: RenderMat2D) {
+                self.assert_unlocked("add_render_path_self");
+            }
+            fn move_to(&mut self, x: f32, y: f32) {
+                self.assert_unlocked("move_to");
+                let mut d = self.data.borrow_mut();
+                d.verbs.push(ApiVerb::Move);
+                d.points.push((x, y));
+            }
+            fn line_to(&mut self, x: f32, y: f32) {
+                self.assert_unlocked("line_to");
+                let mut d = self.data.borrow_mut();
+                d.verbs.push(ApiVerb::Line);
+                d.points.push((x, y));
+            }
+            fn cubic_to(&mut self, ox: f32, oy: f32, ix: f32, iy: f32, x: f32, y: f32) {
+                self.assert_unlocked("cubic_to");
+                let mut d = self.data.borrow_mut();
+                d.verbs.push(ApiVerb::Cubic);
+                d.points.push((ox, oy));
+                d.points.push((ix, iy));
+                d.points.push((x, y));
+            }
+            fn close(&mut self) {
+                self.assert_unlocked("close");
+                self.data.borrow_mut().verbs.push(ApiVerb::Close);
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        struct LockCheckingFactory {
+            inner: RecordingFactory,
+            next_id: usize,
+        }
+
+        impl Factory for LockCheckingFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(&mut self, p: ApiRawPath, fr: FillRule) -> Box<dyn RenderPath> {
+                let id = self.next_id;
+                self.next_id += 1;
+                let mut rp = LockCheckingPath {
+                    id,
+                    locked: Cell::new(false),
+                    data: RefCell::new(RecordedPathData {
+                        id,
+                        fill_rule: fr,
+                        verbs: Vec::new(),
+                        points: Vec::new(),
+                    }),
+                };
+                rp.add_raw_path(p.as_ref());
+                Box::new(rp)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                let id = self.next_id;
+                self.next_id += 1;
+                Box::new(LockCheckingPath {
+                    id,
+                    locked: Cell::new(false),
+                    data: RefCell::new(RecordedPathData {
+                        id,
+                        fill_rule: FillRule::NonZero,
+                        verbs: Vec::new(),
+                        points: Vec::new(),
+                    }),
+                })
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(&mut self, d: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(d)
+            }
+        }
+
+        struct LockCheckingRenderer {
+            submitted: Rc<RefCell<Vec<RecordedPathData>>>,
+        }
+
+        impl Renderer for LockCheckingRenderer {
+            fn save(&mut self) {}
+            fn restore(&mut self) {}
+            fn transform(&mut self, _t: RenderMat2D) {}
+            fn draw_path(&mut self, path: &dyn RenderPath, _paint: &dyn RenderPaint) {
+                if let Some(lp) = path.as_any().downcast_ref::<LockCheckingPath>() {
+                    lp.locked.set(true);
+                    self.submitted.borrow_mut().push(lp.data.borrow().clone());
+                }
+            }
+            fn clip_path(&mut self, path: &dyn RenderPath) {
+                if let Some(lp) = path.as_any().downcast_ref::<LockCheckingPath>() {
+                    lp.locked.set(true);
+                }
+            }
+            fn modulate_opacity(&mut self, _o: f32) {}
+            fn draw_image(
+                &mut self,
+                _i: Option<&dyn RenderImage>,
+                _s: ImageSampler,
+                _bm: BlendMode,
+                _o: f32,
+            ) {
+            }
+            fn draw_image_mesh(
+                &mut self,
+                _i: Option<&dyn RenderImage>,
+                _s: ImageSampler,
+                _v: Option<&dyn RenderBuffer>,
+                _u: Option<&dyn RenderBuffer>,
+                _idx: Option<&dyn RenderBuffer>,
+                _vc: u32,
+                _ic: u32,
+                _bm: BlendMode,
+                _o: f32,
+            ) {
+            }
+        }
+
+        // Compute signed area per closed contour (positive = CW in y-down screen coords,
+        // negative = CCW).
+        fn contour_signed_areas(verbs: &[ApiVerb], points: &[(f32, f32)]) -> Vec<f32> {
+            let mut areas = Vec::new();
+            let mut contour: Vec<(f32, f32)> = Vec::new();
+            let mut pi = 0usize;
+            for &verb in verbs {
+                match verb {
+                    ApiVerb::Move => {
+                        contour.clear();
+                        contour.push(points[pi]);
+                        pi += 1;
+                    }
+                    ApiVerb::Line => {
+                        contour.push(points[pi]);
+                        pi += 1;
+                    }
+                    ApiVerb::Quad => {
+                        contour.push(points[pi + 1]);
+                        pi += 2;
+                    }
+                    ApiVerb::Cubic => {
+                        contour.push(points[pi + 2]);
+                        pi += 3;
+                    }
+                    ApiVerb::Close => {
+                        let mut area2 = 0.0f32;
+                        for w in contour.windows(2) {
+                            area2 += w[0].0 * w[1].1 - w[1].0 * w[0].1;
+                        }
+                        if let (Some(&first), Some(&last)) = (contour.first(), contour.last()) {
+                            area2 += last.0 * first.1 - first.0 * last.1;
+                        }
+                        areas.push(area2 * 0.5);
+                        contour.clear();
+                    }
+                }
+            }
+            areas
+        }
+
+        let mut scene = Scene::with_size(300.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        // Two sibling boxes, each with a 4px border ring and rounded corners.
+        for (idx, top_y) in [(10u64, 10.0f32), (20u64, 90.0f32)] {
+            b.create(idx, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(
+                    idx + 1,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(idx)),
+                    None,
+                )
+                .set_unsigned(ObjectRef::Id(idx + 1), css_keys::POSITION, 1)
+                .set_unsigned(ObjectRef::Id(idx + 1), css_keys::INSET_TOP_KIND, 1)
+                .set_number(ObjectRef::Id(idx + 1), css_keys::INSET_TOP_KIND + 1, top_y)
+                .set_unsigned(ObjectRef::Id(idx + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(idx + 1), css_keys::WIDTH_KIND + 1, 120.0)
+                .set_unsigned(ObjectRef::Id(idx + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(idx + 1), css_keys::HEIGHT_KIND + 1, 60.0)
+                .set_number(ObjectRef::Id(idx + 1), css_keys::BORDER_TOP, 4.0)
+                .set_number(ObjectRef::Id(idx + 1), css_keys::BORDER_TOP + 1, 4.0)
+                .set_number(ObjectRef::Id(idx + 1), css_keys::BORDER_TOP + 2, 4.0)
+                .set_number(ObjectRef::Id(idx + 1), css_keys::BORDER_TOP + 3, 4.0)
+                .set_number(
+                    ObjectRef::Id(idx + 1),
+                    css_keys::RADIUS_TOP_LEFT_PERCENT,
+                    10.0,
+                )
+                .set_number(
+                    ObjectRef::Id(idx + 1),
+                    css_keys::RADIUS_TOP_LEFT_PERCENT + 1,
+                    10.0,
+                )
+                .set_number(
+                    ObjectRef::Id(idx + 1),
+                    css_keys::RADIUS_TOP_LEFT_PERCENT + 2,
+                    10.0,
+                )
+                .set_number(
+                    ObjectRef::Id(idx + 1),
+                    css_keys::RADIUS_TOP_LEFT_PERCENT + 3,
+                    10.0,
+                )
+                // Border paint (Fill + SolidColor + BoxBorder).
+                .create(idx + 2, TYPE_FILL, Some(ObjectRef::Id(idx)), None)
+                .create(
+                    idx + 3,
+                    TYPE_SOLID_COLOR,
+                    Some(ObjectRef::Id(idx + 2)),
+                    None,
+                )
+                .set_color(ObjectRef::Id(idx + 3), PROP_SOLID_COLOR_VALUE, 0xFF_DDE3_E0)
+                .create(
+                    idx + 4,
+                    css_keys::BOX_BORDER,
+                    Some(ObjectRef::Id(idx + 2)),
+                    None,
+                );
+        }
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("apply bordered boxes");
+        scene.advance(0.016);
+
+        let submitted = Rc::new(RefCell::new(Vec::new()));
+        let mut factory = LockCheckingFactory {
+            inner: RecordingFactory::new(),
+            next_id: 1,
+        };
+        let mut renderer = LockCheckingRenderer {
+            submitted: Rc::clone(&submitted),
+        };
+        // Drawing both bordered boxes in the same frame must not mutate any submitted path.
+        scene.draw(&mut renderer, &mut factory);
+
+        let paths = submitted.borrow();
+        assert_eq!(
+            paths.len(),
+            2,
+            "expected 2 border ring draws, got {}",
+            paths.len()
+        );
+        assert_ne!(
+            paths[0].id, paths[1].id,
+            "each bordered box in one frame must submit a distinct RenderPath"
+        );
+        for p in paths.iter() {
+            assert_eq!(
+                p.fill_rule,
+                FillRule::NonZero,
+                "border ring must use NonZero (compatible with Clockwise fill override)"
+            );
+            let areas = contour_signed_areas(&p.verbs, &p.points);
+            assert_eq!(
+                areas.len(),
+                2,
+                "border ring must contain outline and hole contours, got {areas:?}"
+            );
+            assert!(
+                areas[0] > 0.0,
+                "outer border outline must wind clockwise (+area), got {}",
+                areas[0]
+            );
+            assert!(
+                areas[1] < 0.0,
+                "inner border hole must wind counter-clockwise (-area) to cut out interior under clockwise fill, got {}",
+                areas[1]
+            );
+            assert!(
+                areas[0] > -areas[1],
+                "outer outline area ({}) must exceed inner hole area ({})",
+                areas[0],
+                -areas[1]
+            );
+        }
+    }
+
+    #[test]
+    fn univ_8588_reveal_semantic_node_animates_across_frames_and_snaps_on_reduce_motion() {
+        use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
+        use crate::semantics::{PROP_SEMANTIC_LABEL, PROP_SEMANTIC_ROLE, TYPE_SEMANTIC_DATA};
+
+        let build_scroll_scene = || {
+            let mut scene = Scene::with_size(300.0, 200.0);
+            let mut b = NxcbBuilder::new();
+            // Viewport box (height 200) with ScrollConstraint + tall content (child at y=500).
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+                .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+                // Spacer pushing target button well below the 200px viewport.
+                .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+                .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 300.0)
+                .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, 500.0)
+                .set_number(ObjectRef::Id(5), css_keys::FLEX_SHRINK, 0.0)
+                // Target button at y = 500..540.
+                .create(
+                    6,
+                    TYPE_LAYOUT_COMPONENT,
+                    Some(ObjectRef::Id(1)),
+                    Some(ObjectRef::Id(4)),
+                )
+                .create(7, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(6)), None)
+                .set_unsigned(ObjectRef::Id(7), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(7), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(7), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(7), css_keys::HEIGHT_KIND + 1, 40.0)
+                .set_number(ObjectRef::Id(7), css_keys::FLEX_SHRINK, 0.0)
+                .create(8, TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(6)), None)
+                .set_unsigned(ObjectRef::Id(8), PROP_SEMANTIC_ROLE, 1)
+                .set_text(ObjectRef::Id(8), PROP_SEMANTIC_LABEL, "Restore");
+            scene
+                .apply_command_buffer(&b.finish())
+                .expect("apply scroll scene");
+            scene.advance(0.0);
+            let sem_id = scene
+                .semantic_id_for_object(ObjectRef::Id(6))
+                .expect("semantic id");
+            let scroll_owner = scene.resolve_ref(ObjectRef::Id(1)).expect("scroll owner");
+            let scroll_id = scene
+                .scrolls
+                .scroll_for_node(scroll_owner)
+                .expect("scroll id");
+            (scene, sem_id, scroll_id)
+        };
+
+        // 1. Normal mode (`reduce_motion == false`): multi-frame animated reveal with owes_time=true.
+        let (mut scene, sem_id, scroll_id) = build_scroll_scene();
+        assert_eq!(scene.reveal_semantic_node(sem_id), Some(true));
+        // Region scroll reports destination target immediately while offset animates.
+        let regions = scene.scroll_regions();
+        assert!(
+            (regions[0].scroll_y - 340.0).abs() < 1.0,
+            "expected scroll region target ~340, got {}",
+            regions[0].scroll_y
+        );
+
+        let mut in_flight_frames = 0usize;
+        let mut prev_offset = 0.0f32;
+        for _ in 0..30 {
+            let st = scene.advance(1.0 / 60.0);
+            let cur = scene.scrolls.scroll(scroll_id).unwrap().offset_y;
+            assert!(
+                cur >= prev_offset - 1e-4,
+                "reveal offset must progress monotonically"
+            );
+            prev_offset = cur;
+            if st.owes_time {
+                in_flight_frames += 1;
+                assert!(
+                    cur > 0.0 && cur < 340.0,
+                    "in-flight offset should be intermediate: {cur}"
+                );
+            } else {
+                break;
+            }
+        }
+        assert!(
+            in_flight_frames >= 5,
+            "reveal should animate across multiple frames, got {in_flight_frames}"
+        );
+        assert!(
+            (scene.scrolls.scroll(scroll_id).unwrap().offset_y - 340.0).abs() < 0.5,
+            "reveal should converge to 340"
+        );
+        assert!(
+            !scene.advance(1.0 / 60.0).owes_time,
+            "must settle after reaching target"
+        );
+
+        // 2. User wheel input mid-reveal cancels the reveal cleanly.
+        let (mut scene_cancel, sem_id_c, scroll_id_c) = build_scroll_scene();
+        assert_eq!(scene_cancel.reveal_semantic_node(sem_id_c), Some(true));
+        assert!(scene_cancel.advance(1.0 / 60.0).owes_time);
+        assert!(
+            scene_cancel
+                .scrolls
+                .scroll(scroll_id_c)
+                .unwrap()
+                .has_active_reveal()
+        );
+        assert!(scene_cancel.scrolls.scroll_wheel(scroll_id_c, 0.0, 10.0));
+        assert!(
+            !scene_cancel
+                .scrolls
+                .scroll(scroll_id_c)
+                .unwrap()
+                .has_active_reveal()
+        );
+        assert!(!scene_cancel.advance(1.0 / 60.0).owes_time);
+
+        // 3. `reduce_motion == true`: reveal snaps immediately in 1 frame (`owes_time == false`).
+        let (mut scene_rm, sem_id_rm, scroll_id_rm) = build_scroll_scene();
+        scene_rm.set_reduce_motion(true);
+        assert_eq!(scene_rm.reveal_semantic_node(sem_id_rm), Some(true));
+        let st_rm = scene_rm.advance(1.0 / 60.0);
+        assert!(
+            !st_rm.owes_time,
+            "reduce_motion reveal must settle immediately without owes_time"
+        );
+        assert!(
+            (scene_rm.scrolls.scroll(scroll_id_rm).unwrap().offset_y - 340.0).abs() < 0.5,
+            "reduce_motion reveal must land directly at target offset"
+        );
+    }
+
+    #[test]
+    fn univ_8590_hit_test_respects_stacking_context_z_index_and_tie_breaks_by_tree_order() {
+        let mut scene = Scene::with_size(300.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        // Bottom row created first under ROOT (z-index: auto).
+        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            // Overlay row prepended BEFORE Bottom (after: None -> first_child) with z-index: 2.
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::Z_INDEX, 2.0);
+        scene.apply_command_buffer(&b.finish()).expect("apply rows");
+        scene.advance(0.0);
+
+        let bottom_idx = scene.resolve_ref(ObjectRef::Id(10)).expect("bottom");
+        let overlay_idx = scene.resolve_ref(ObjectRef::Id(20)).expect("overlay");
+        // Verify Overlay is indeed earlier in sibling order than Bottom.
+        assert_eq!(scene.tree.first_child(NodeIdx::ROOT), overlay_idx);
+        assert_eq!(scene.tree.last_child(NodeIdx::ROOT), bottom_idx);
+
+        // Prepended Overlay(z=2) must win hit-testing over later Bottom(z=auto).
+        assert_eq!(
+            scene.hit_test(100.0, 100.0),
+            Some(overlay_idx),
+            "prepended z-index: 2 overlay must beat later z-index: auto sibling"
+        );
+
+        // Tie at equal z-index: 2 must still hit the later sibling in tree order (Bottom).
+        let mut tie_b = NxcbBuilder::new();
+        tie_b
+            .set_unsigned(ObjectRef::Id(11), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::Z_INDEX, 2.0);
+        scene
+            .apply_command_buffer(&tie_b.finish())
+            .expect("tie z-index");
+        scene.advance(0.0);
+        assert_eq!(
+            scene.hit_test(100.0, 100.0),
+            Some(bottom_idx),
+            "equal z-index tie must fall back to later sibling in tree order"
         );
     }
 }

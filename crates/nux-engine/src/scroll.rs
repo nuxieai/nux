@@ -53,6 +53,19 @@ const SCROLL_STOP_VELOCITY: f32 = 4.0;
 const ELASTIC_BOUNCE_RATE: f32 = 14.0;
 const SNAP_PULL_RATE: f32 = 12.0;
 const SETTLE_EPSILON: f32 = 0.1;
+/// Duration of an animated focus-reveal scroll when `reduce_motion` is false.
+const REVEAL_DURATION: f32 = 0.25;
+
+/// Multi-frame animated scroll reveal state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RevealAnim {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub elapsed: f32,
+    pub duration: f32,
+}
 
 /// Scroll physics mode attached to a `ScrollConstraint`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,6 +166,7 @@ pub struct ScrollEntry {
     pub physics: ScrollPhysicsKind,
     pub snap_target_x: Option<f32>,
     pub snap_target_y: Option<f32>,
+    pub reveal: Option<RevealAnim>,
     pub threshold: f32,
     pub drag_multiplier: f32,
     pub active_drag: bool,
@@ -175,6 +189,24 @@ impl ScrollEntry {
     #[inline]
     pub fn is_elastic(&self) -> bool {
         matches!(self.physics, ScrollPhysicsKind::Elastic { .. })
+    }
+
+    /// Destination scroll offset along X (in-flight reveal target when animating).
+    #[inline]
+    pub fn target_offset_x(&self) -> f32 {
+        self.reveal.map_or(self.offset_x, |r| r.target_x)
+    }
+
+    /// Destination scroll offset along Y (in-flight reveal target when animating).
+    #[inline]
+    pub fn target_offset_y(&self) -> f32 {
+        self.reveal.map_or(self.offset_y, |r| r.target_y)
+    }
+
+    /// Whether a focus-reveal scroll animation is currently active.
+    #[inline]
+    pub fn has_active_reveal(&self) -> bool {
+        self.reveal.is_some()
     }
 
     /// Whether this scroller has non-zero remaining room along `axis` (`0=Y, 1=X`)
@@ -230,6 +262,7 @@ impl ScrollEntry {
     ) -> (f32, f32) {
         self.snap_target_x = None;
         self.snap_target_y = None;
+        self.reveal = None;
         let speed_mult = match self.physics {
             ScrollPhysicsKind::Elastic {
                 speed_multiplier, ..
@@ -541,6 +574,7 @@ impl ScrollTable {
                     physics: ScrollPhysicsKind::Clamped,
                     snap_target_x: None,
                     snap_target_y: None,
+                    reveal: None,
                     threshold: 10.0,
                     drag_multiplier: 1.0,
                     active_drag: false,
@@ -572,6 +606,7 @@ impl ScrollTable {
                 physics: ScrollPhysicsKind::Clamped,
                 snap_target_x: None,
                 snap_target_y: None,
+                reveal: None,
                 threshold: 10.0,
                 drag_multiplier: 1.0,
                 active_drag: false,
@@ -737,10 +772,12 @@ impl ScrollTable {
         if let Some((_, tx)) = best_x {
             s.snap_target_x = Some(tx);
             s.velocity_x = 0.0;
+            s.reveal = None;
         }
         if let Some((_, ty)) = best_y {
             s.snap_target_y = Some(ty);
             s.velocity_y = 0.0;
+            s.reveal = None;
         }
     }
 
@@ -774,21 +811,25 @@ impl ScrollTable {
             (PROP_SCROLL_OFFSET_X, BorrowedValue::Number(v)) => {
                 entry.offset_x = v;
                 entry.velocity_x = 0.0;
+                entry.reveal = None;
                 true
             }
             (PROP_SCROLL_OFFSET_Y, BorrowedValue::Number(v)) => {
                 entry.offset_y = v;
                 entry.velocity_y = 0.0;
+                entry.reveal = None;
                 true
             }
             (PROP_SCROLL_PERCENT_X, BorrowedValue::Number(p)) => {
                 entry.offset_x = p.clamp(0.0, 1.0) * entry.max_scroll_x();
                 entry.velocity_x = 0.0;
+                entry.reveal = None;
                 true
             }
             (PROP_SCROLL_PERCENT_Y, BorrowedValue::Number(p)) => {
                 entry.offset_y = p.clamp(0.0, 1.0) * entry.max_scroll_y();
                 entry.velocity_y = 0.0;
+                entry.reveal = None;
                 true
             }
             (PROP_SCROLL_INTERACTIVE, BorrowedValue::Bool(b)) => {
@@ -825,10 +866,12 @@ impl ScrollTable {
             }
             (PROP_SCROLL_VELOCITY_X, BorrowedValue::Number(v)) => {
                 entry.velocity_x = v;
+                entry.reveal = None;
                 true
             }
             (PROP_SCROLL_VELOCITY_Y, BorrowedValue::Number(v)) => {
                 entry.velocity_y = v;
+                entry.reveal = None;
                 true
             }
             _ => false,
@@ -1018,108 +1061,130 @@ impl ScrollTable {
                 s.content_height = max_bottom;
             }
 
-            // Step inertial velocity, elastic bounce-back, and snap-to-child when not actively dragging.
+            // Step animated reveal, inertial velocity, elastic bounce-back, and snap-to-child
+            // when not actively dragging.
             if !s.active_drag {
-                let friction = match s.physics {
-                    ScrollPhysicsKind::Elastic { friction, .. } => friction.max(0.5),
-                    ScrollPhysicsKind::Clamped => SCROLL_FRICTION,
-                };
-                let s_decay = (-friction * dt.max(0.0)).exp();
-                let bounce_alpha = 1.0 - (-ELASTIC_BOUNCE_RATE * dt.max(0.0)).exp();
-                let snap_alpha = 1.0 - (-SNAP_PULL_RATE * dt.max(0.0)).exp();
                 let max_x = s.max_scroll_x();
                 let max_y = s.max_scroll_y();
-
-                // X axis
-                if let Some(target_x) = s.snap_target_x {
-                    let diff = target_x - s.offset_x;
-                    if diff.abs() <= SETTLE_EPSILON {
-                        s.offset_x = target_x;
-                        s.snap_target_x = None;
+                if let Some(mut anim) = s.reveal {
+                    anim.target_x = anim.target_x.clamp(0.0, max_x);
+                    anim.target_y = anim.target_y.clamp(0.0, max_y);
+                    anim.elapsed += dt.max(0.0);
+                    if anim.elapsed >= anim.duration || anim.duration <= 0.0 {
+                        s.offset_x = anim.target_x;
+                        s.offset_y = anim.target_y;
+                        s.reveal = None;
                     } else {
-                        s.offset_x += diff * snap_alpha;
+                        let u = (anim.elapsed / anim.duration).clamp(0.0, 1.0);
+                        let eased = 1.0 - (1.0 - u) * (1.0 - u);
+                        s.offset_x = anim.start_x + (anim.target_x - anim.start_x) * eased;
+                        s.offset_y = anim.start_y + (anim.target_y - anim.start_y) * eased;
+                        s.reveal = Some(anim);
                         stats.owes_time = true;
                     }
                     s.velocity_x = 0.0;
-                } else {
-                    if s.velocity_x.abs() > SCROLL_STOP_VELOCITY {
-                        s.offset_x += s.velocity_x * dt;
-                        s.velocity_x *= s_decay;
-                        stats.owes_time = true;
-                    } else {
-                        s.velocity_x = 0.0;
-                    }
-                    if s.is_elastic() {
-                        if s.offset_x < 0.0 {
-                            s.velocity_x = 0.0;
-                            if -s.offset_x <= SETTLE_EPSILON {
-                                s.offset_x = 0.0;
-                            } else {
-                                s.offset_x += (0.0 - s.offset_x) * bounce_alpha;
-                                stats.owes_time = true;
-                            }
-                        } else if s.offset_x > max_x {
-                            s.velocity_x = 0.0;
-                            if (s.offset_x - max_x) <= SETTLE_EPSILON {
-                                s.offset_x = max_x;
-                            } else {
-                                s.offset_x += (max_x - s.offset_x) * bounce_alpha;
-                                stats.owes_time = true;
-                            }
-                        }
-                    } else {
-                        s.offset_x = s.offset_x.clamp(0.0, max_x);
-                        if s.offset_x == 0.0 || s.offset_x == max_x {
-                            s.velocity_x = 0.0;
-                        }
-                    }
-                }
-
-                // Y axis
-                if let Some(target_y) = s.snap_target_y {
-                    let diff = target_y - s.offset_y;
-                    if diff.abs() <= SETTLE_EPSILON {
-                        s.offset_y = target_y;
-                        s.snap_target_y = None;
-                    } else {
-                        s.offset_y += diff * snap_alpha;
-                        stats.owes_time = true;
-                    }
                     s.velocity_y = 0.0;
                 } else {
-                    if s.velocity_y.abs() > SCROLL_STOP_VELOCITY {
-                        s.offset_y += s.velocity_y * dt;
-                        s.velocity_y *= s_decay;
-                        stats.owes_time = true;
+                    let friction = match s.physics {
+                        ScrollPhysicsKind::Elastic { friction, .. } => friction.max(0.5),
+                        ScrollPhysicsKind::Clamped => SCROLL_FRICTION,
+                    };
+                    let s_decay = (-friction * dt.max(0.0)).exp();
+                    let bounce_alpha = 1.0 - (-ELASTIC_BOUNCE_RATE * dt.max(0.0)).exp();
+                    let snap_alpha = 1.0 - (-SNAP_PULL_RATE * dt.max(0.0)).exp();
+
+                    // X axis
+                    if let Some(target_x) = s.snap_target_x {
+                        let diff = target_x - s.offset_x;
+                        if diff.abs() <= SETTLE_EPSILON {
+                            s.offset_x = target_x;
+                            s.snap_target_x = None;
+                        } else {
+                            s.offset_x += diff * snap_alpha;
+                            stats.owes_time = true;
+                        }
+                        s.velocity_x = 0.0;
                     } else {
-                        s.velocity_y = 0.0;
-                    }
-                    if s.is_elastic() {
-                        if s.offset_y < 0.0 {
-                            s.velocity_y = 0.0;
-                            if -s.offset_y <= SETTLE_EPSILON {
-                                s.offset_y = 0.0;
-                            } else {
-                                s.offset_y += (0.0 - s.offset_y) * bounce_alpha;
-                                stats.owes_time = true;
+                        if s.velocity_x.abs() > SCROLL_STOP_VELOCITY {
+                            s.offset_x += s.velocity_x * dt;
+                            s.velocity_x *= s_decay;
+                            stats.owes_time = true;
+                        } else {
+                            s.velocity_x = 0.0;
+                        }
+                        if s.is_elastic() {
+                            if s.offset_x < 0.0 {
+                                s.velocity_x = 0.0;
+                                if -s.offset_x <= SETTLE_EPSILON {
+                                    s.offset_x = 0.0;
+                                } else {
+                                    s.offset_x += (0.0 - s.offset_x) * bounce_alpha;
+                                    stats.owes_time = true;
+                                }
+                            } else if s.offset_x > max_x {
+                                s.velocity_x = 0.0;
+                                if (s.offset_x - max_x) <= SETTLE_EPSILON {
+                                    s.offset_x = max_x;
+                                } else {
+                                    s.offset_x += (max_x - s.offset_x) * bounce_alpha;
+                                    stats.owes_time = true;
+                                }
                             }
-                        } else if s.offset_y > max_y {
-                            s.velocity_y = 0.0;
-                            if (s.offset_y - max_y) <= SETTLE_EPSILON {
-                                s.offset_y = max_y;
-                            } else {
-                                s.offset_y += (max_y - s.offset_y) * bounce_alpha;
-                                stats.owes_time = true;
+                        } else {
+                            s.offset_x = s.offset_x.clamp(0.0, max_x);
+                            if s.offset_x == 0.0 || s.offset_x == max_x {
+                                s.velocity_x = 0.0;
                             }
                         }
+                    }
+
+                    // Y axis
+                    if let Some(target_y) = s.snap_target_y {
+                        let diff = target_y - s.offset_y;
+                        if diff.abs() <= SETTLE_EPSILON {
+                            s.offset_y = target_y;
+                            s.snap_target_y = None;
+                        } else {
+                            s.offset_y += diff * snap_alpha;
+                            stats.owes_time = true;
+                        }
+                        s.velocity_y = 0.0;
                     } else {
-                        s.offset_y = s.offset_y.clamp(0.0, max_y);
-                        if s.offset_y == 0.0 || s.offset_y == max_y {
+                        if s.velocity_y.abs() > SCROLL_STOP_VELOCITY {
+                            s.offset_y += s.velocity_y * dt;
+                            s.velocity_y *= s_decay;
+                            stats.owes_time = true;
+                        } else {
                             s.velocity_y = 0.0;
+                        }
+                        if s.is_elastic() {
+                            if s.offset_y < 0.0 {
+                                s.velocity_y = 0.0;
+                                if -s.offset_y <= SETTLE_EPSILON {
+                                    s.offset_y = 0.0;
+                                } else {
+                                    s.offset_y += (0.0 - s.offset_y) * bounce_alpha;
+                                    stats.owes_time = true;
+                                }
+                            } else if s.offset_y > max_y {
+                                s.velocity_y = 0.0;
+                                if (s.offset_y - max_y) <= SETTLE_EPSILON {
+                                    s.offset_y = max_y;
+                                } else {
+                                    s.offset_y += (max_y - s.offset_y) * bounce_alpha;
+                                    stats.owes_time = true;
+                                }
+                            }
+                        } else {
+                            s.offset_y = s.offset_y.clamp(0.0, max_y);
+                            if s.offset_y == 0.0 || s.offset_y == max_y {
+                                s.velocity_y = 0.0;
+                            }
                         }
                     }
                 }
             } else {
+                s.reveal = None;
                 if !s.moved_this_frame {
                     s.velocity_x = 0.0;
                     s.velocity_y = 0.0;
@@ -1208,7 +1273,10 @@ impl ScrollTable {
         } else {
             0.0
         };
-        if s.offset_x.to_bits() == next_x.to_bits() && s.offset_y.to_bits() == next_y.to_bits() {
+        if s.offset_x.to_bits() == next_x.to_bits()
+            && s.offset_y.to_bits() == next_y.to_bits()
+            && s.reveal.is_none()
+        {
             return Some(false);
         }
         s.offset_x = next_x;
@@ -1217,7 +1285,27 @@ impl ScrollTable {
         s.velocity_y = 0.0;
         s.snap_target_x = None;
         s.snap_target_y = None;
+        s.reveal = None;
         Some(true)
+    }
+
+    /// Snap any active reveal animations directly to their target offsets (used
+    /// when `reduce_motion` is turned on while a reveal is in flight).
+    pub fn snap_active_reveals(&mut self) -> bool {
+        let mut snapped = false;
+        for s in &mut self.scrolls {
+            if !s.alive {
+                continue;
+            }
+            if let Some(anim) = s.reveal.take() {
+                s.offset_x = anim.target_x.clamp(0.0, s.max_scroll_x());
+                s.offset_y = anim.target_y.clamp(0.0, s.max_scroll_y());
+                s.velocity_x = 0.0;
+                s.velocity_y = 0.0;
+                snapped = true;
+            }
+        }
+        snapped
     }
 
     /// Move `id`'s content by `(dx, dy)` in wheel-delta sense (negative `dy` moves
@@ -1228,23 +1316,27 @@ impl ScrollTable {
             return false;
         };
         let mut moved = false;
+        let base_x = s.target_offset_x();
+        let base_y = s.target_offset_y();
         if s.direction.allows_x() && dx.is_finite() && dx != 0.0 {
             let max_x = s.max_scroll_x();
-            let next_x = (s.offset_x - dx).clamp(0.0, max_x);
-            if (next_x - s.offset_x).abs() > 1e-4 {
+            let next_x = (base_x - dx).clamp(0.0, max_x);
+            if (next_x - base_x).abs() > 1e-4 {
                 s.offset_x = next_x;
                 s.velocity_x = 0.0;
                 s.snap_target_x = None;
+                s.reveal = None;
                 moved = true;
             }
         }
         if s.direction.allows_y() && dy.is_finite() && dy != 0.0 {
             let max_y = s.max_scroll_y();
-            let next_y = (s.offset_y - dy).clamp(0.0, max_y);
-            if (next_y - s.offset_y).abs() > 1e-4 {
+            let next_y = (base_y - dy).clamp(0.0, max_y);
+            if (next_y - base_y).abs() > 1e-4 {
                 s.offset_y = next_y;
                 s.velocity_y = 0.0;
                 s.snap_target_y = None;
+                s.reveal = None;
                 moved = true;
             }
         }
@@ -1252,13 +1344,17 @@ impl ScrollTable {
     }
 
     /// Minimally scroll ancestor `ScrollConstraint`s to bring `target`'s world
-    /// bounds into view. Returns `true` iff any scroller moved.
+    /// bounds into view. When `reduce_motion` is `false`, starts a multi-frame
+    /// eased reveal animation (`owes_time = true` until settled); when
+    /// `reduce_motion` is `true`, snaps immediately. Returns `true` iff any
+    /// scroller moved or began revealing.
     pub fn reveal_node(
         &mut self,
         target: NodeIdx,
         tree: &TreeTable,
         transforms: &TransformTable,
         layout: &LayoutTable,
+        reduce_motion: bool,
     ) -> bool {
         use nux_kernels::math::vec2d::Vec2D;
         let t_world = transforms.world(target);
@@ -1305,6 +1401,9 @@ impl ScrollTable {
                 let v_min_y = vp0.y.min(vp1.y);
                 let v_max_y = vp0.y.max(vp1.y);
 
+                let mut target_x = s.offset_x;
+                let mut target_y = s.offset_y;
+                let mut scroller_moved = false;
                 if s.direction.allows_x() {
                     let target_w = t_max_x - t_min_x;
                     let vp_w = v_max_x - v_min_x;
@@ -1321,10 +1420,8 @@ impl ScrollTable {
                     };
                     let next_x = (s.offset_x + delta).clamp(0.0, s.max_scroll_x());
                     if (next_x - s.offset_x).abs() > 1e-4 {
-                        s.offset_x = next_x;
-                        s.velocity_x = 0.0;
-                        s.snap_target_x = None;
-                        any_moved = true;
+                        target_x = next_x;
+                        scroller_moved = true;
                     }
                 }
                 if s.direction.allows_y() {
@@ -1343,11 +1440,30 @@ impl ScrollTable {
                     };
                     let next_y = (s.offset_y + delta).clamp(0.0, s.max_scroll_y());
                     if (next_y - s.offset_y).abs() > 1e-4 {
-                        s.offset_y = next_y;
-                        s.velocity_y = 0.0;
-                        s.snap_target_y = None;
-                        any_moved = true;
+                        target_y = next_y;
+                        scroller_moved = true;
                     }
+                }
+                if scroller_moved {
+                    s.velocity_x = 0.0;
+                    s.velocity_y = 0.0;
+                    s.snap_target_x = None;
+                    s.snap_target_y = None;
+                    if reduce_motion {
+                        s.offset_x = target_x;
+                        s.offset_y = target_y;
+                        s.reveal = None;
+                    } else {
+                        s.reveal = Some(RevealAnim {
+                            start_x: s.offset_x,
+                            start_y: s.offset_y,
+                            target_x,
+                            target_y,
+                            elapsed: 0.0,
+                            duration: REVEAL_DURATION,
+                        });
+                    }
+                    any_moved = true;
                 }
             }
             cursor = tree.parent(cursor);

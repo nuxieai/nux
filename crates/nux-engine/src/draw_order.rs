@@ -148,8 +148,6 @@ pub struct DrawOrder {
     pressed_overlay_paint: Option<Box<dyn RenderPaint>>,
     flight_shadow_paint: Option<Box<dyn RenderPaint>>,
     border_paint: Option<Box<dyn RenderPaint>>,
-    border_ring_rp: Option<Box<dyn RenderPath>>,
-    border_aux_rp: Option<Box<dyn RenderPath>>,
     clip_box_rp: Option<Box<dyn RenderPath>>,
     glyph_clip_rp: Option<Box<dyn RenderPath>>,
     text_input_rp: Option<Box<dyn RenderPath>>,
@@ -250,8 +248,6 @@ impl DrawOrder {
             pressed_overlay_paint: None,
             flight_shadow_paint: None,
             border_paint: None,
-            border_ring_rp: None,
-            border_aux_rp: None,
             clip_box_rp: None,
             glyph_clip_rp: None,
             text_input_rp: None,
@@ -1737,15 +1733,15 @@ impl DrawOrder {
                                 2 => BorderStyle::Dotted,
                                 _ => BorderStyle::Solid,
                             };
-                            let ring_rp = self
-                                .border_ring_rp
-                                .get_or_insert_with(|| factory.make_empty_render_path());
-                            ring_rp.rewind();
-                            ring_rp.fill_rule(FillRule::EvenOdd);
-                            ring_rp.add_raw_path(geom.path.outline.as_render_path_ref());
+                            let mut ring_raw = geom.path.outline;
                             if !geom.path.holes.empty() {
-                                ring_rp.add_raw_path(geom.path.holes.as_render_path_ref());
+                                // Wind holes counter-clockwise opposite the clockwise outline so
+                                // NonZero and Clockwise fill rules both cut out the box interior.
+                                ring_raw.add_path_backwards(&geom.path.holes, None);
                             }
+                            let mut ring_rp = factory.make_empty_render_path();
+                            ring_rp.fill_rule(FillRule::NonZero);
+                            ring_rp.add_raw_path(ring_raw.as_render_path_ref());
                             let marks =
                                 border_marks(border_box, radii, border, sides, border_style);
                             let bp = self
@@ -1768,11 +1764,7 @@ impl DrawOrder {
                                             group.sides,
                                         );
                                         if let Some(clip) = ggeom.clip {
-                                            let clip_rp =
-                                                self.border_aux_rp.get_or_insert_with(|| {
-                                                    factory.make_empty_render_path()
-                                                });
-                                            clip_rp.rewind();
+                                            let mut clip_rp = factory.make_empty_render_path();
                                             clip_rp.fill_rule(FillRule::NonZero);
                                             clip_rp.add_raw_path(clip.outline.as_render_path_ref());
                                             renderer.clip_path(clip_rp.as_ref());
@@ -1780,10 +1772,7 @@ impl DrawOrder {
                                     }
                                     if !group.fills.empty() {
                                         bp.style(RenderPaintStyle::Fill);
-                                        let frp = self.border_aux_rp.get_or_insert_with(|| {
-                                            factory.make_empty_render_path()
-                                        });
-                                        frp.rewind();
+                                        let mut frp = factory.make_empty_render_path();
                                         frp.fill_rule(FillRule::NonZero);
                                         frp.add_raw_path(group.fills.as_render_path_ref());
                                         renderer.draw_path(frp.as_ref(), bp.as_ref());
@@ -1792,10 +1781,7 @@ impl DrawOrder {
                                         if !spath.empty() {
                                             bp.style(RenderPaintStyle::Stroke);
                                             bp.thickness(thickness);
-                                            let srp = self.border_aux_rp.get_or_insert_with(|| {
-                                                factory.make_empty_render_path()
-                                            });
-                                            srp.rewind();
+                                            let mut srp = factory.make_empty_render_path();
                                             srp.fill_rule(FillRule::NonZero);
                                             srp.add_raw_path(spath.as_render_path_ref());
                                             renderer.draw_path(srp.as_ref(), bp.as_ref());
@@ -1809,10 +1795,7 @@ impl DrawOrder {
                                 renderer.save();
                                 renderer.transform(RenderMat2D(*world.values()));
                                 if let Some(clip) = geom.clip {
-                                    let clip_rp = self
-                                        .border_aux_rp
-                                        .get_or_insert_with(|| factory.make_empty_render_path());
-                                    clip_rp.rewind();
+                                    let mut clip_rp = factory.make_empty_render_path();
                                     clip_rp.fill_rule(FillRule::NonZero);
                                     clip_rp.add_raw_path(clip.outline.as_render_path_ref());
                                     renderer.clip_path(clip_rp.as_ref());
