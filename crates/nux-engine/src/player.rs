@@ -943,6 +943,7 @@ pub struct EngineStepOutput {
     pub taken_pointer: bool,
     pub taken_pointer_ids: Vec<i32>,
     pub rounds_run: usize,
+    pub driver_wrote: bool,
     pub presses: Vec<PressReport>,
     pub swipes: Vec<SwipeReport>,
     pub state_changes: Vec<StateChangeReport>,
@@ -983,7 +984,13 @@ impl<'a> EngineWriter<'a> {
                 *self.recorded_batches_bytes = next;
             }
         }
-        self.wrote = true;
+        if receipt.structural_changed
+            || receipt.written > 0
+            || !receipt.played.is_empty()
+            || !receipt.ended.is_empty()
+        {
+            self.wrote = true;
+        }
         Ok(receipt)
     }
 
@@ -1412,7 +1419,7 @@ impl EnginePlayer {
         let mut all_state_changes = std::mem::take(&mut report.state_changes);
         let mut all_reported_events = std::mem::take(&mut report.reported_events);
         let mut any_focus_changed = report.focus_changed;
-        let mut last_advance = report.advance;
+        let mut total_advance = report.advance;
         let mut owes_time = report.owes_time;
 
         let mut round_events: Vec<EnginePlayerEvent> = self.undelivered_events.drain(..).collect();
@@ -1429,6 +1436,7 @@ impl EnginePlayer {
         // 5. Transactional multi-round driver loop (up to MAX_DRIVER_ROUNDS = 8).
         let mut settled = true;
         let mut rounds_run = 0usize;
+        let mut driver_wrote = false;
         if let Some(mut driver) = self.driver.take() {
             let mut driver_err: Option<PlayerError> = None;
             for round_idx in 0..MAX_DRIVER_ROUNDS {
@@ -1455,10 +1463,22 @@ impl EnginePlayer {
                 if !wrote {
                     break;
                 }
+                driver_wrote = true;
                 // Settle driver writes within the same frame with dt = 0.0.
                 let settle = self.scene.step(0.0);
                 owes_time |= settle.owes_time;
-                last_advance = settle.advance;
+                total_advance.transforms_updated = total_advance
+                    .transforms_updated
+                    .saturating_add(settle.advance.transforms_updated);
+                total_advance.layout.rects_changed = total_advance
+                    .layout
+                    .rects_changed
+                    .saturating_add(settle.advance.layout.rects_changed);
+                total_advance.motion.writes_emitted = total_advance
+                    .motion
+                    .writes_emitted
+                    .saturating_add(settle.advance.motion.writes_emitted);
+                total_advance.owes_time |= settle.advance.owes_time;
                 any_focus_changed |= settle.focus_changed;
 
                 round_events.clear();
@@ -1494,6 +1514,7 @@ impl EnginePlayer {
             taken_pointer,
             taken_pointer_ids,
             rounds_run,
+            driver_wrote,
             presses: all_presses,
             swipes: all_swipes,
             state_changes: all_state_changes,
@@ -1501,7 +1522,7 @@ impl EnginePlayer {
             focus_changed: any_focus_changed,
             focused_node: self.scene.input.focused_node(),
             focus_handled,
-            advance: last_advance,
+            advance: total_advance,
         })
     }
 
@@ -2585,5 +2606,91 @@ mod tests {
             leaf_player.awake_content_height().is_some(),
             "direct Text leaf under artboard 0 must not return None"
         );
+    }
+
+    #[test]
+    fn driver_settle_accumulates_primary_advance_and_sets_driver_wrote() {
+        use crate::motion::{
+            PROP_PROP_TRANSITION_DELAY, PROP_PROP_TRANSITION_DURATION,
+            PROP_PROP_TRANSITION_END_EVENT, PROP_PROP_TRANSITION_KEY,
+            PROP_PROP_TRANSITION_REDUCIBLE, TYPE_PROPERTY_TRANSITION,
+        };
+        use crate::scene::{PROP_NODE_X, TYPE_LAYOUT_COMPONENT};
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        struct ColorWriteOnReportDriver;
+        impl EngineDriver for ColorWriteOnReportDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round
+                    .events
+                    .iter()
+                    .any(|ev| matches!(ev, EnginePlayerEvent::Reported(n) if n == "#t 1 end"))
+                {
+                    // Non-structural fill color write: does not move transforms or layout rects.
+                    writer.set_color(ObjectRef::Id(3), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00);
+                }
+                Ok(())
+            }
+        }
+
+        let mut player = EngineFile::new_empty(200.0, 200.0)
+            .expect("empty")
+            .instantiate(0)
+            .expect("instantiate");
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 0.0)
+            .create(2, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(2)), None)
+            .set_color(ObjectRef::Id(3), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(4, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(
+                ObjectRef::Id(4),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .set_number(ObjectRef::Id(4), PROP_PROP_TRANSITION_DURATION, 0.2)
+            .set_number(ObjectRef::Id(4), PROP_PROP_TRANSITION_DELAY, 0.0)
+            .set_bool(ObjectRef::Id(4), PROP_PROP_TRANSITION_REDUCIBLE, true)
+            .set_text(ObjectRef::Id(4), PROP_PROP_TRANSITION_END_EVENT, "#t 1 end");
+        player.apply_command_buffer(&b.finish()).expect("apply");
+        player.set_driver(Some(Box::new(ColorWriteOnReportDriver)));
+
+        // Prime scene and start transition on X.
+        let _ = player.step(&EngineStepInput::default()).expect("prime");
+        assert!(
+            player
+                .scene
+                .set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 50.0)
+        );
+
+        // Step 0.25s: primary advance settles transition (writes_emitted > 0, transforms_updated > 0)
+        // and emits `#t 1 end`; driver writes fill color (non-structural), triggering settle step(0.0).
+        let out = player
+            .step(&EngineStepInput {
+                dt: 0.25,
+                ..EngineStepInput::default()
+            })
+            .expect("step");
+        assert!(
+            out.driver_wrote,
+            "non-structural driver write must set driver_wrote"
+        );
+        assert!(
+            out.advance.motion.writes_emitted > 0,
+            "primary advance motion writes_emitted must not be clobbered by settle round"
+        );
+        assert!(
+            out.advance.transforms_updated > 0,
+            "primary advance transforms_updated must not be clobbered by settle round"
+        );
+
+        // Next idle step has driver_wrote == false.
+        let idle = player.step(&EngineStepInput::default()).expect("idle");
+        assert!(!idle.driver_wrote);
     }
 }
