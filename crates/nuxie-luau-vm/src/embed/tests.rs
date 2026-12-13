@@ -1116,6 +1116,10 @@ fn sandbox_traverses_already_readonly_tables_and_metatables() -> TestResult {
     let globals = vm.globals()?;
     let nested = vm.create_table()?;
     let nested_meta = vm.create_table()?;
+    let key_table = vm.create_table()?;
+    let key_table_meta = vm.create_table()?;
+    key_table.set_metatable(&mut vm, Some(&key_table_meta))?;
+    nested.set(&mut vm, &key_table, 1.0)?;
     nested.set_metatable(&mut vm, Some(&nested_meta))?;
     nested.set_readonly(&mut vm, true)?;
     globals.set(&mut vm, "FrozenWrapper", &nested)?;
@@ -1125,6 +1129,10 @@ fn sandbox_traverses_already_readonly_tables_and_metatables() -> TestResult {
     check(
         nested_meta.is_readonly(&vm)?,
         "metatable of already-readonly table must be frozen by sandbox()",
+    )?;
+    check(
+        key_table.is_readonly(&vm)? && key_table_meta.is_readonly(&vm)?,
+        "table-valued keys and their metatables must be frozen by sandbox()",
     )?;
     let math: Table = globals.get(&mut vm, "math")?;
     check(

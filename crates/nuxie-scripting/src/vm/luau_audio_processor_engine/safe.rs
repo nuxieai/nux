@@ -485,6 +485,33 @@ fn lua_message(e: &Error, fallback: &str) -> String {
     }
 }
 
+impl SafeProcessor {
+    #[cfg(panic = "unwind")]
+    fn run_process_block(
+        &mut self,
+        block: &mut [f32],
+        count: u32,
+        frame: u64,
+    ) -> Result<(), String> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.process_block(block, count, frame)
+        })) {
+            Ok(result) => result,
+            Err(_) => Err("audio processor panicked".into()),
+        }
+    }
+
+    #[cfg(not(panic = "unwind"))]
+    fn run_process_block(
+        &mut self,
+        block: &mut [f32],
+        count: u32,
+        frame: u64,
+    ) -> Result<(), String> {
+        self.process_block(block, count, frame)
+    }
+}
+
 impl AudioRenderer for SafeProcessor {
     fn render(&mut self, out: &mut [f32], frames: u32, start: u64) {
         out.fill(0.0);
@@ -513,7 +540,7 @@ impl AudioRenderer for SafeProcessor {
                 self.shared().fail(FORMAT_TEXT.into());
                 break;
             };
-            match self.process_block(block, count, frame) {
+            match self.run_process_block(block, count, frame) {
                 Ok(()) => {}
                 Err(error) => {
                     block.fill(0.0);

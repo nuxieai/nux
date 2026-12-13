@@ -1077,6 +1077,7 @@ pub struct ScriptVm {
     logging: LoggingScriptingContext,
     module_hooks: RefCell<Option<Rc<dyn ModuleHooks>>>,
     trust_policy: RefCell<BytecodeTrustPolicy>,
+    modules_admitted: Cell<bool>,
     // The image decode registry once found in this VM's app data; async
     // polling runs every frame and skips the app-data lookup after that.
     image_decode: std::cell::OnceCell<Rc<lua_image_decode::ImageDecodeRegistry>>,
@@ -1170,12 +1171,17 @@ mod lifecycle_tests {
 
         vm.set_trust_policy(BytecodeTrustPolicy::RequireVerified(Arc::new(
             move |sig, content| sig == &expected_sig && !content.is_empty(),
-        )));
+        )))?;
 
         assert!(
             vm.load_script_asset_payload("unsigned", &unsigned_payload)
                 .is_err(),
             "unsigned payload must be rejected when RequireVerified is active"
+        );
+        assert!(
+            vm.register_audio_processor_module("raw_audio", &bytecode)
+                .is_err(),
+            "raw unsigned audio processor bytecode must be rejected when RequireVerified is active"
         );
         assert!(
             vm.load_script_asset_payload("bad_sig", &bad_signed_payload)
@@ -1185,6 +1191,28 @@ mod lifecycle_tests {
         let thread = vm.load_script_asset_payload("valid_sig", &signed_payload)?;
         let table: Table = vm.execute_module("valid_sig", thread)?;
         assert_eq!(table.get::<i64>("answer")?, 42);
+
+        // Once any module has been admitted, changing trust policy must be rejected
+        // so previously cached unsigned modules cannot remain reachable.
+        let vm_late = ScriptVm::new();
+        vm_late.install_rive_globals()?;
+        vm_late.register_module("pre_cached", &unsigned_payload)?;
+        assert!(
+            vm_late
+                .set_trust_policy(BytecodeTrustPolicy::RequireVerified(Arc::new(|_, _| false)))
+                .is_err(),
+            "enabling RequireVerified after admitting unsigned modules must fail"
+        );
+
+        let vm_ctor = ScriptVm::new_with_trust_policy(BytecodeTrustPolicy::RequireVerified(
+            Arc::new(move |sig, content| sig == &expected_sig && !content.is_empty()),
+        ));
+        assert!(
+            vm_ctor
+                .register_module("unsigned_ctor", &unsigned_payload)
+                .is_err(),
+            "new_with_trust_policy must enforce verification from the first module"
+        );
         Ok(())
     }
 
@@ -1203,7 +1231,7 @@ mod lifecycle_tests {
         vm.install_rive_globals()?;
         vm.set_trust_policy(BytecodeTrustPolicy::verified_with_public_key(
             public_key, context,
-        ));
+        ))?;
 
         let bytecode = crate::luau::compile(b"return { verified = 99 }")?;
         let signature: [u8; crate::envelope::SIGNATURE_SIZE] = libhydrogen::sign::create(
@@ -2391,16 +2419,33 @@ impl ScriptVm {
             logging: LoggingScriptingContext::default(),
             module_hooks: RefCell::new(None),
             trust_policy: RefCell::new(BytecodeTrustPolicy::default()),
+            modules_admitted: Cell::new(false),
             image_decode: std::cell::OnceCell::new(),
             image_decode_absent: Cell::new(false),
         }
     }
 
+    /// Boot a VM with the Luau standard libraries open and an initial
+    /// [`BytecodeTrustPolicy`] installed before any modules can be admitted.
+    pub fn new_with_trust_policy(policy: BytecodeTrustPolicy) -> Self {
+        let mut vm = Self::new();
+        vm.trust_policy = RefCell::new(policy);
+        vm
+    }
+
     /// Configure the bytecode signature trust policy enforced on `ScriptAsset` payloads.
-    pub fn set_trust_policy(&self, policy: BytecodeTrustPolicy) {
-        if let Ok(mut slot) = self.trust_policy.try_borrow_mut() {
-            *slot = policy;
+    ///
+    /// Must be called before any script modules or bytecode are admitted into this VM
+    /// so previously cached unsigned modules cannot remain reachable under a stricter policy.
+    pub fn set_trust_policy(&self, policy: BytecodeTrustPolicy) -> Result<()> {
+        if self.modules_admitted.get() {
+            return Err(Error::runtime(
+                "cannot change bytecode trust policy after modules or bytecode have been admitted",
+            ));
         }
+        let mut slot = crate::SafeRefCell::safe_borrow_mut(&self.trust_policy)?;
+        *slot = policy;
+        Ok(())
     }
 
     /// Configure deterministic fixed `os.time()` / `os.clock()` values for replay
@@ -2913,6 +2958,9 @@ impl ScriptVm {
             };
             self.lua.load_bytecode_as(name.as_bytes(), bytecode)
         };
+        if result.is_ok() {
+            self.modules_admitted.set(true);
+        }
         self.track_resource_result(result)
     }
 
@@ -2999,11 +3047,18 @@ impl ScriptVm {
     /// Ordinary ScriptAsset registration also retains validated module bytes.
     pub fn register_audio_processor_module(&self, name: &str, bytecode: &[u8]) -> Result<()> {
         self.install_rive_globals()?;
+        let policy = crate::SafeRefCell::safe_borrow(&self.trust_policy)?.clone();
+        if matches!(policy, BytecodeTrustPolicy::RequireVerified(_)) {
+            return Err(Error::runtime(format!(
+                "audio module '{name}': raw unsigned bytecode rejected by trust policy"
+            )));
+        }
         validate_luau_bytecode(bytecode).map_err(|error| {
             Error::runtime(format!(
                 "audio module '{name}': malformed Luau bytecode: {error}"
             ))
         })?;
+        self.modules_admitted.set(true);
         lua_audio_processors::register_module(&self.lua, name, Arc::from(bytecode))
     }
 
@@ -3134,6 +3189,9 @@ impl ScriptVm {
     pub fn set_registered_module(&self, name: &str, value: Value) -> Result<Value> {
         let cache = self.module_cache()?;
         let previous = cache.raw_get::<Value>(name)?;
+        if !matches!(value, Value::Nil) {
+            self.modules_admitted.set(true);
+        }
         cache.raw_set(name, value)?;
         Ok(previous)
     }
