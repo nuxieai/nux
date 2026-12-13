@@ -72,7 +72,11 @@ impl Budget {
     /// An empty vector with room for `capacity` values, counted first.
     pub fn vec<T>(&self, capacity: usize) -> Result<Vec<T>, ReadError> {
         self.charge_for::<T>(capacity)?;
-        Ok(Vec::with_capacity(capacity))
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(capacity)
+            .map_err(|_| ReadError::TooLarge)?;
+        Ok(values)
     }
 
     /// Runs `parse`, counting every `List` and `Map` it fills; `TooLarge`
