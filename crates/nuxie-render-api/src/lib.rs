@@ -44,8 +44,8 @@ pub mod shader_hook_runner;
 pub use aabb::{AABBi16, AABBu16, Aabb, AabbInteger, AabbScalarBounds, IntegerAabb, TypedAabb};
 pub use model3d_runner::{
     MODEL3D_UBO_BYTE_SIZE, Model3dAddressMode, Model3dFilterMode, Model3dGpuCache,
-    Model3dMeshPrimitiveData, Model3dPassDraw, Model3dPassParams, Model3dSamplerSpec,
-    Model3dSurfaceState, Model3dTextureData,
+    Model3dImageData, Model3dMeshPrimitiveData, Model3dPassDraw, Model3dPassParams,
+    Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData,
 };
 pub use nuxie_audio::{AudioDecodeError, AudioSource};
 pub use nuxie_ore_metal::context::FrameDescriptor as OreFrameDescriptor;

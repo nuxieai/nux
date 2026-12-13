@@ -276,6 +276,160 @@ pub fn decode_apple_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
     })
 }
 
+/// Inspect the header of an encoded PNG or JPEG image and return its
+/// raw dimensions without enforcing dimension ceilings or allocating pixels.
+///
+/// Useful when a caller enforces its own cumulative decoded-pixel budget
+/// across multiple images and wants to distinguish an oversized image from
+/// corrupt/unsupported bytes.
+#[must_use]
+pub fn peek_png_or_jpeg_dimensions(data: &[u8]) -> Option<DecodedImageDimensions> {
+    let (width, height) = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut decoder = png_decoder_with_limit(data, None);
+        let info = decoder.read_header_info().ok()?;
+        (info.width, info.height)
+    } else if data.starts_with(&[0xff, 0xd8]) {
+        let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
+        decoder.read_info().ok()?;
+        let info = decoder.info()?;
+        (u32::from(info.width), u32::from(info.height))
+    } else {
+        return None;
+    };
+    Some(DecodedImageDimensions { width, height })
+}
+
+/// Decode an encoded PNG or JPEG image into tightly-packed **straight-alpha**
+/// RGBA8 pixels while enforcing `max_decoded_bytes` before pixel allocation.
+///
+/// Unlike [`decode_image_rgba`], RGB channels are never premultiplied by alpha
+/// and no ICC-to-sRGB transform is applied so glTF PBR material textures
+/// (`baseColorTexture`, `metallicRoughnessTexture`, `normalTexture`,
+/// `occlusionTexture`, `emissiveTexture`) retain exact channel values across
+/// every platform.
+#[must_use]
+pub fn decode_straight_rgba_with_limit(
+    data: &[u8],
+    max_decoded_bytes: usize,
+) -> Option<DecodedImageRgba> {
+    if data.len() > MAX_ENCODED_IMAGE_BYTES || max_decoded_bytes == 0 {
+        return None;
+    }
+    let effective_limit = max_decoded_bytes.min(MAX_DECODED_IMAGE_BYTES);
+    let (width, height, pixels) = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_portable_straight_png_rgba(data, effective_limit)?
+    } else if data.starts_with(&[0xff, 0xd8]) {
+        decode_portable_straight_jpeg_rgba(data, effective_limit)?
+    } else {
+        return None;
+    };
+    let expected_len = decoded_rgba_len_with_limit(width, height, Some(effective_limit))?;
+    if pixels.len() != expected_len {
+        return None;
+    }
+    Some(DecodedImageRgba {
+        width,
+        height,
+        pixels,
+    })
+}
+
+fn decode_portable_straight_png_rgba(
+    data: &[u8],
+    max_decoded_bytes: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    // Allow small bounded overhead for PNG scanline filter bytes / palette expansion
+    // while strictly enforcing `max_decoded_bytes` on the decoded RGBA output.
+    let codec_limit = max_decoded_bytes.saturating_add(64 * 1024);
+    let mut decoder = png_decoder_with_limit(data, Some(codec_limit));
+    let header = decoder.read_header_info().ok()?;
+    let expected_rgba =
+        decoded_rgba_len_with_limit(header.width, header.height, Some(max_decoded_bytes))?;
+    let mut reader = decoder.read_info().ok()?;
+    let output_buffer_size = reader.output_buffer_size()?;
+    if output_buffer_size > expected_rgba {
+        return None;
+    }
+    let mut decoded = zeroed_buffer(output_buffer_size)?;
+    let info = reader.next_frame(&mut decoded).ok()?;
+    decoded.truncate(info.buffer_size());
+    if info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let pixels = match info.color_type {
+        png::ColorType::Rgba => decoded,
+        png::ColorType::Rgb => {
+            let mut pixels = zeroed_buffer(expected_rgba)?;
+            for (out, rgb) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(3)) {
+                out.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            pixels
+        }
+        png::ColorType::Grayscale => {
+            let mut pixels = zeroed_buffer(expected_rgba)?;
+            for (out, value) in pixels.chunks_exact_mut(4).zip(decoded) {
+                out.copy_from_slice(&[value, value, value, 255]);
+            }
+            pixels
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut pixels = zeroed_buffer(expected_rgba)?;
+            for (out, ga) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(2)) {
+                out.copy_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+            }
+            pixels
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Some((info.width, info.height, pixels))
+}
+
+fn decode_portable_straight_jpeg_rgba(
+    data: &[u8],
+    max_decoded_bytes: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let codec_limit = max_decoded_bytes.saturating_add(64 * 1024);
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
+    decoder.set_max_decoding_buffer_size(codec_limit);
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    let expected_rgba = decoded_rgba_len_with_limit(width, height, Some(max_decoded_bytes))?;
+    let decoded = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let mut pixels = zeroed_buffer(expected_rgba)?;
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => {
+            for (out, value) in pixels.chunks_exact_mut(4).zip(decoded) {
+                out.copy_from_slice(&[value, value, value, 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::L16 => {
+            for (out, value) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(2)) {
+                out.copy_from_slice(&[value[0], value[0], value[0], 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::RGB24 => {
+            for (out, rgb) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(3)) {
+                out.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            for (out, cmyk) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(4)) {
+                let key = u16::from(cmyk[3]);
+                out.copy_from_slice(&[
+                    ((u16::from(cmyk[0]) * key + 127) / 255) as u8,
+                    ((u16::from(cmyk[1]) * key + 127) / 255) as u8,
+                    ((u16::from(cmyk[2]) * key + 127) / 255) as u8,
+                    255,
+                ]);
+            }
+        }
+    }
+    Some((width, height, pixels))
+}
+
 /// Fully decode a supported encoded image into the same canonical pixel
 /// representation used by Rive's `Bitmap::decode` scripting path.
 #[must_use]
@@ -1200,5 +1354,33 @@ mod tests {
         assert!(portable.decode().is_ok());
         assert!(super::decode_macos_image_rgba(&encoded, None).is_none());
         assert!(decode_image_rgba(&encoded).is_none());
+    }
+
+    #[test]
+    fn decodes_png_straight_alpha_without_premultiplication_and_enforces_limit() {
+        let mut encoded = Vec::new();
+        let mut encoder = png::Encoder::new(&mut encoded, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .expect("PNG header")
+            .write_image_data(&[240, 120, 60, 128, 128, 128, 255, 0])
+            .expect("PNG data");
+
+        assert_eq!(
+            super::peek_png_or_jpeg_dimensions(&encoded),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 1,
+            })
+        );
+        // Tight budget rejects 8-byte decoded image when limit is 7.
+        assert_eq!(super::decode_straight_rgba_with_limit(&encoded, 7), None);
+        // Exact budget succeeds and preserves straight-alpha RGB channels (even when alpha == 0).
+        let decoded =
+            super::decode_straight_rgba_with_limit(&encoded, 8).expect("straight-alpha PNG decode");
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.pixels, [240, 120, 60, 128, 128, 128, 255, 0]);
     }
 }
