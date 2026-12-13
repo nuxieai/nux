@@ -11,7 +11,7 @@ use nux_kernels::math::{
     mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D,
 };
 use nuxie_render_api::{
-    BlendMode, ColorInt, Factory, FillRule, RenderPaint, RenderPaintStyle, RenderPath,
+    BlendMode, ColorInt, Factory, FillRule, PaintVertex, RenderPaint, RenderPaintStyle, RenderPath,
     RenderShader, StrokeCap, StrokeJoin,
 };
 
@@ -457,6 +457,31 @@ impl ShapeTable {
     #[inline]
     pub fn paint_mut(&mut self, id: PaintId) -> Option<&mut PaintEntry> {
         self.paints.get_mut(id.as_usize()).filter(|p| p.alive)
+    }
+
+    /// Builds arc-length parameterized stroke ribbon vertices for `shape_id`,
+    /// applying any `TrimPath` / `DashPath` attached to `stroke_paint_id`.
+    pub fn build_stroke_ribbon_for_paint(
+        &self,
+        shape_id: ShapeId,
+        stroke_paint_id: Option<PaintId>,
+        thickness: f32,
+    ) -> Option<(Aabb, Vec<PaintVertex>)> {
+        let shape = self.shape(shape_id)?;
+        if let Some(pid) = stroke_paint_id
+            && let Some(paint) = self.paint(pid)
+            && (paint.trim.is_some() || paint.dash.as_ref().is_some_and(|d| !d.dashes.is_empty()))
+        {
+            let mut effective = RawPath::default();
+            apply_trim_and_dash(
+                &shape.composed,
+                paint.trim,
+                paint.dash.as_ref(),
+                &mut effective,
+            );
+            return build_stroke_ribbon_vertices(&effective, thickness);
+        }
+        build_stroke_ribbon_vertices(&shape.composed, thickness)
     }
 
     pub fn alloc_shape(&mut self, node: NodeIdx) -> ShapeId {
@@ -2337,4 +2362,229 @@ fn build_closed_straight_polygon(verts: &[(Vec2D, f32)], out: &mut RawPath) {
     }
     out.line_to_point(start_point);
     out.close();
+}
+
+/// Tessellates `path` into a stroked triangle ribbon of width `thickness` with
+/// arc-length parameterized `stroke_uv`:
+/// - `stroke_uv.x` runs from `0.0` to `1.0` along the total measured centerline arc length.
+/// - `stroke_uv.y` runs from `0.0` (left normal edge) to `1.0` (right normal edge).
+///
+/// Returns `(expanded_bounds, vertices)` where every vertex's `local_pos`, `uv`,
+/// and `clip_pos` are mapped into `expanded_bounds`.
+pub fn build_stroke_ribbon_vertices(
+    path: &RawPath,
+    thickness: f32,
+) -> Option<(Aabb, Vec<PaintVertex>)> {
+    const MAX_RIBBON_VERTICES: usize = 65_536;
+    if !thickness.is_finite() || thickness <= 0.0 || path.empty() {
+        return None;
+    }
+    let mut iter = ContourMeasureIter::new(path, 0.25);
+    let mut contours = Vec::new();
+    while let Some(contour) = iter.next() {
+        if contour.length().is_finite() && contour.length() > 1e-4 {
+            contours.push(contour);
+        }
+    }
+    if contours.is_empty() {
+        return None;
+    }
+    let total_len: f32 = contours.iter().map(|c| c.length()).sum();
+    if !total_len.is_finite() || total_len <= 1e-4 {
+        return None;
+    }
+
+    let total_segments: usize = contours
+        .iter()
+        .map(|c| ((c.length() / 2.0).ceil() as usize).clamp(1, 512))
+        .fold(0usize, usize::saturating_add);
+    let total_vertices = total_segments.saturating_mul(6);
+    if total_vertices == 0 || total_vertices > MAX_RIBBON_VERTICES {
+        return None;
+    }
+
+    let half_w = thickness * 0.5;
+    let mut strips: Vec<Vec<(Vec2D, Vec2D, f32)>> = Vec::with_capacity(contours.len());
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut cum_len = 0.0f32;
+
+    for contour in &contours {
+        let len = contour.length();
+        let steps = ((len / 2.0).ceil() as usize).clamp(1, 512);
+        let mut strip = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let d = if i == steps {
+                len
+            } else {
+                len * (i as f32 / steps as f32)
+            };
+            let pt = contour.get_pos_tan(d);
+            let mut tan = pt.tan;
+            if !tan.x.is_finite() || !tan.y.is_finite() || tan.length_squared() < 1e-10 {
+                tan = Vec2D::new(1.0, 0.0);
+            } else {
+                tan = tan.normalized();
+            }
+            let normal = Vec2D::new(-tan.y, tan.x);
+            let left = Vec2D::new(pt.pos.x + normal.x * half_w, pt.pos.y + normal.y * half_w);
+            let right = Vec2D::new(pt.pos.x - normal.x * half_w, pt.pos.y - normal.y * half_w);
+            min_x = min_x.min(left.x).min(right.x);
+            min_y = min_y.min(left.y).min(right.y);
+            max_x = max_x.max(left.x).max(right.x);
+            max_y = max_y.max(left.y).max(right.y);
+            let stroke_u = ((cum_len + d) / total_len).clamp(0.0, 1.0);
+            strip.push((left, right, stroke_u));
+        }
+        strips.push(strip);
+        cum_len += len;
+    }
+
+    let w = (max_x - min_x).max(0.0);
+    let h = (max_y - min_y).max(0.0);
+    if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+
+    let mut verts = Vec::with_capacity(total_vertices);
+    let make_vert = |p: Vec2D, stroke_u: f32, stroke_v: f32| -> PaintVertex {
+        let lx = p.x - min_x;
+        let ly = p.y - min_y;
+        let u = lx / w;
+        let v = ly / h;
+        PaintVertex {
+            clip_pos: [u * 2.0 - 1.0, 1.0 - v * 2.0],
+            local_pos: [lx, ly],
+            uv: [u, v],
+            stroke_uv: [stroke_u, stroke_v],
+            glyph_uv: [u, v],
+        }
+    };
+
+    for strip in &strips {
+        for pair in strip.windows(2) {
+            let (l0, r0, u0) = pair[0];
+            let (l1, r1, u1) = pair[1];
+            let vl0 = make_vert(l0, u0, 0.0);
+            let vr0 = make_vert(r0, u0, 1.0);
+            let vl1 = make_vert(l1, u1, 0.0);
+            let vr1 = make_vert(r1, u1, 1.0);
+            verts.extend_from_slice(&[vl0, vr0, vl1, vl1, vr0, vr1]);
+        }
+    }
+
+    if verts.is_empty() {
+        return None;
+    }
+    Some((Aabb::new(min_x, min_y, max_x, max_y), verts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stroke_ribbon_vertices_parameterize_open_and_closed_paths() {
+        // Horizontal open line (0, 20) -> (100, 20) with stroke thickness 8.
+        let mut line = RawPath::default();
+        line.move_to(0.0, 20.0);
+        line.line_to(100.0, 20.0);
+        let (bounds, verts) =
+            build_stroke_ribbon_vertices(&line, 8.0).expect("open line stroke ribbon");
+        assert!((bounds.min_x - 0.0).abs() < 1e-4);
+        assert!((bounds.max_x - 100.0).abs() < 1e-4);
+        assert!((bounds.min_y - 16.0).abs() < 1e-4);
+        assert!((bounds.max_y - 24.0).abs() < 1e-4);
+        assert_eq!(verts.len() % 6, 0);
+        assert!((verts.first().unwrap().stroke_uv[0] - 0.0).abs() < 1e-5);
+        assert!((verts.last().unwrap().stroke_uv[0] - 1.0).abs() < 1e-5);
+        assert!(verts.iter().any(|v| (v.stroke_uv[1] - 0.0).abs() < 1e-5));
+        assert!(verts.iter().any(|v| (v.stroke_uv[1] - 1.0).abs() < 1e-5));
+        // Midpoint vertex at x=50 should have stroke_uv.x == 0.5.
+        let mid = verts
+            .iter()
+            .find(|v| (v.local_pos[0] - 50.0).abs() < 1.5)
+            .expect("midpoint vertex");
+        assert!((mid.stroke_uv[0] - 0.5).abs() < 0.02);
+
+        // Closed rectangle path.
+        let mut rect = RawPath::default();
+        rect.move_to(10.0, 10.0);
+        rect.line_to(50.0, 10.0);
+        rect.line_to(50.0, 30.0);
+        rect.line_to(10.0, 30.0);
+        rect.close();
+        let (rbounds, rverts) =
+            build_stroke_ribbon_vertices(&rect, 4.0).expect("closed rect stroke ribbon");
+        assert!((rbounds.min_x - 8.0).abs() < 1e-4);
+        assert!((rbounds.max_x - 52.0).abs() < 1e-4);
+        assert!((rbounds.min_y - 8.0).abs() < 1e-4);
+        assert!((rbounds.max_y - 32.0).abs() < 1e-4);
+        assert!(!rverts.is_empty());
+        assert!((rverts.first().unwrap().stroke_uv[0] - 0.0).abs() < 1e-5);
+        assert!((rverts.last().unwrap().stroke_uv[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stroke_ribbon_returns_none_instead_of_truncating_above_vertex_cap() {
+        // 30 contours of length 1024 => 30 * 512 * 6 = 92_160 > 65_536 vertices.
+        let mut huge = RawPath::default();
+        for i in 0..30 {
+            let y = (i as f32) * 10.0;
+            huge.move_to(0.0, y);
+            huge.line_to(1024.0, y);
+        }
+        assert!(
+            build_stroke_ribbon_vertices(&huge, 4.0).is_none(),
+            "oversized stroke path must return None instead of silently truncating"
+        );
+    }
+
+    #[test]
+    fn stroke_ribbon_for_paint_applies_trim_and_dash_effects() {
+        let mut shapes = ShapeTable::new();
+        let shape_id = shapes.alloc_shape(NodeIdx(1));
+        let paint_id = shapes.alloc_paint(
+            PaintOwner::Shape(shape_id),
+            NodeIdx(1),
+            NodeIdx(2),
+            PaintKind::Stroke {
+                thickness: 6.0,
+                cap: StrokeCap::Butt,
+                join: StrokeJoin::Miter,
+                transform_affects_stroke: true,
+            },
+        );
+        // Set composed path to (0, 20) -> (100, 20) directly for focused unit check.
+        shapes.shapes[shape_id.as_usize()]
+            .composed
+            .move_to(0.0, 20.0);
+        shapes.shapes[shape_id.as_usize()]
+            .composed
+            .line_to(100.0, 20.0);
+        // Attach a 0.0..0.5 trim -> ribbon must cover only x in [0, 50].
+        shapes.attach_trim(paint_id);
+        shapes.set_trim_property(paint_id, PROP_TRIM_START, BorrowedValue::Number(0.0));
+        shapes.set_trim_property(paint_id, PROP_TRIM_END, BorrowedValue::Number(0.5));
+        let (bounds, verts) = shapes
+            .build_stroke_ribbon_for_paint(shape_id, Some(paint_id), 6.0)
+            .expect("trimmed stroke ribbon");
+        assert!((bounds.min_x - 0.0).abs() < 1e-3);
+        assert!((bounds.max_x - 50.0).abs() < 1e-2);
+        assert!((bounds.min_y - 17.0).abs() < 1e-3);
+        assert!((bounds.max_y - 23.0).abs() < 1e-3);
+        assert!(!verts.is_empty());
+
+        // Attach a DashPath (10px dash, 10px gap) -> produces multiple dashed segments within [0, 50].
+        shapes.attach_dash_path(paint_id);
+        shapes.add_dash(paint_id, NodeIdx(3));
+        shapes.add_dash(paint_id, NodeIdx(4));
+        let (dbounds, dverts) = shapes
+            .build_stroke_ribbon_for_paint(shape_id, Some(paint_id), 6.0)
+            .expect("trimmed + dashed stroke ribbon");
+        assert!(dbounds.max_x <= 50.1);
+        assert!(dverts.len() < verts.len());
+    }
 }

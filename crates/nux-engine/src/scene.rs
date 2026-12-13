@@ -6292,18 +6292,17 @@ impl Scene {
                         .filter(|n| n.is_some())
                         .unwrap_or_else(|| self.tree.parent(r_idx));
                     self.shaders.retire_shader(sid);
-                    if was_paint
-                        && parent_idx != NodeIdx::NONE
-                        && self.tree.kind(parent_idx) == NodeKind::Box
-                    {
-                        let box_id = BoxId(self.tree.payload(parent_idx));
-                        if let Some(flags) = self.tree.flags.get_mut(parent_idx.as_usize()) {
-                            flags.set(
-                                NodeFlags::HAS_BOX_PAINT,
-                                !self.layout.box_paints(box_id).is_empty()
-                                    || self.layout.press_bg_color(box_id).is_some()
-                                    || self.shaders.owner_paint(parent_idx).is_some(),
-                            );
+                    if was_paint && parent_idx != NodeIdx::NONE {
+                        if self.tree.kind(parent_idx) == NodeKind::Box {
+                            let box_id = BoxId(self.tree.payload(parent_idx));
+                            if let Some(flags) = self.tree.flags.get_mut(parent_idx.as_usize()) {
+                                flags.set(
+                                    NodeFlags::HAS_BOX_PAINT,
+                                    !self.layout.box_paints(box_id).is_empty()
+                                        || self.layout.press_bg_color(box_id).is_some()
+                                        || self.shaders.owner_paint(parent_idx).is_some(),
+                                );
+                            }
                         }
                         self.draw_order
                             .mark_dirty(self.tree.stacking_ctx(parent_idx));
@@ -14694,5 +14693,628 @@ mod tests {
         );
         let r4 = scene.step(0.45);
         assert_eq!(r4.reported_events, vec!["#t 1 transitionend 1".to_string()]);
+    }
+
+    #[test]
+    fn text_shader_paint_collects_exact_multiline_multirun_glyph_meta_and_falls_back_headlessly() {
+        use crate::shader::{PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT};
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT,
+            TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+        use nux_kernels::math::raw_path::RawPath;
+        use nux_kernels::math::vec2d::Vec2D;
+        use nux_kernels::text::text_engine::{
+            Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
+            Paragraph, TextRun, Unichar,
+        };
+        use nuxie_render_api::RecordingFactory;
+        use std::sync::Arc;
+
+        struct MultiLineRunMonoFont {
+            base: FontBase,
+        }
+        impl Font for MultiLineRunMonoFont {
+            fn base(&self) -> &FontBase {
+                &self.base
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn get_weight(&self) -> u16 {
+                400
+            }
+            fn is_italic(&self) -> bool {
+                false
+            }
+            fn features(&self) -> Vec<u32> {
+                Vec::new()
+            }
+            fn has_glyph(&self, _value: Unichar) -> bool {
+                true
+            }
+            fn codepoints(&self) -> Vec<Unichar> {
+                Vec::new()
+            }
+            fn get_axis(&self, _index: u16) -> Axis {
+                Axis {
+                    tag: 0,
+                    min: 0.0,
+                    def: 0.0,
+                    max: 0.0,
+                }
+            }
+            fn get_axis_count(&self) -> u16 {
+                0
+            }
+            fn get_axis_value(&self, _axis_tag: u32) -> f32 {
+                0.0
+            }
+            fn get_feature_value(&self, _feature_tag: u32) -> u32 {
+                0
+            }
+            fn with_options(&self, _coords: &[Coord], _features: &[Feature]) -> FontRef {
+                Arc::new(Self {
+                    base: FontBase::new(*self.base.line_metrics()),
+                })
+            }
+            fn get_path(&self, glyph: GlyphId) -> RawPath {
+                // Whitespace/newlines have no outline path; visible glyphs get a positive inset
+                // box so adjacent glyphs have strictly non-overlapping bounds.
+                if glyph <= b' ' as u16 {
+                    return RawPath::default();
+                }
+                let mut p = RawPath::default();
+                p.move_to(0.05, -0.7);
+                p.line_to(0.45, -0.7);
+                p.line_to(0.45, 0.0);
+                p.line_to(0.05, 0.0);
+                p.close();
+                p
+            }
+            fn on_shape_text(
+                &self,
+                text: &[Unichar],
+                runs: &[TextRun],
+                _text_direction_flag: i32,
+            ) -> Vec<Paragraph> {
+                // Split into paragraphs after '\n' (including '\n' as a zero-width whitespace
+                // glyph so `Font::shape_text` closes word breaks at the paragraph boundary,
+                // matching HarfRust shaping).
+                let mut paragraphs: Vec<Paragraph> = Vec::new();
+                let mut current_runs: Vec<GlyphRun> = Vec::new();
+                let mut cp_cursor = 0usize;
+                for tr in runs {
+                    let run_end = (cp_cursor + tr.unichar_count as usize).min(text.len());
+                    let mut seg_start = cp_cursor;
+                    while seg_start < run_end {
+                        let nl = text[seg_start..run_end]
+                            .iter()
+                            .position(|&cp| cp == '\n' as u32);
+                        let seg_end = nl.map_or(run_end, |rel| seg_start + rel + 1);
+                        if seg_end > seg_start {
+                            let count = seg_end - seg_start;
+                            let mut gr = GlyphRun::new(count);
+                            gr.font = tr.font.clone();
+                            gr.size = tr.size;
+                            gr.line_height = tr.line_height;
+                            gr.letter_spacing = tr.letter_spacing;
+                            gr.style_id = tr.style_id;
+                            let adv = tr.size * 0.5;
+                            let mut x = 0.0f32;
+                            gr.xpos[0] = 0.0;
+                            for (i, cp_idx) in (seg_start..seg_end).enumerate() {
+                                let cp = text[cp_idx];
+                                let g_adv = if cp == '\n' as u32 { 0.0 } else { adv };
+                                gr.glyphs[i] = (cp as u16).max(1);
+                                gr.text_indices[i] = cp_idx as u32;
+                                gr.advances[i] = g_adv;
+                                gr.offsets[i] = Vec2D::default();
+                                x += g_adv;
+                                gr.xpos[i + 1] = x;
+                            }
+                            current_runs.push(gr);
+                        }
+                        if nl.is_some() {
+                            paragraphs.push(Paragraph {
+                                runs: std::mem::take(&mut current_runs),
+                                level: 0,
+                            });
+                        }
+                        seg_start = seg_end;
+                    }
+                    cp_cursor = run_end;
+                }
+                if !current_runs.is_empty() {
+                    paragraphs.push(Paragraph {
+                        runs: current_runs,
+                        level: 0,
+                    });
+                }
+                paragraphs
+            }
+        }
+
+        let font: FontRef = Arc::new(MultiLineRunMonoFont {
+            base: FontBase::new(LineMetrics {
+                ascent: -0.8,
+                descent: 0.2,
+                cap_height: 0.7,
+                x_height: 0.5,
+            }),
+        });
+
+        let rstb = build_minimal_rstb_with_nxif(2, false, false, false);
+        let mut scene = Scene::with_size(300.0, 200.0);
+        scene.set_default_font(font);
+        scene
+            .register_shader_asset(501, "shaders/text_wave.wgsl", rstb)
+            .expect("register paint shader");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ObjectRef::Loaded(0)), None)
+            // Style 0 + fallback fill
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF22_3344)
+            // Style 1 + fallback fill
+            .create(5, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(5), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(6, TYPE_FILL, Some(ObjectRef::Id(5)), None)
+            .create(7, TYPE_SOLID_COLOR, Some(ObjectRef::Id(6)), None)
+            .set_color(ObjectRef::Id(7), PROP_SOLID_COLOR_VALUE, 0xFF44_5566)
+            // Run 0 (line 0: "AB CD", line 1 prefix: "EF")
+            .create(8, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(8), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(8), PROP_TEXT_RUN_TEXT, "AB CD\nEF")
+            // Run 1 (line 1 suffix: "GH")
+            .create(9, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(9), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(5))
+            .set_text(ObjectRef::Id(9), PROP_TEXT_RUN_TEXT, "GH")
+            // ShaderPaint attached directly to the Text owner
+            .create(10, TYPE_SHADER_PAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(10), PROP_SHADER_PAINT_ASSET_ID, 501);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw_stats = scene.draw(&mut renderer, &mut factory);
+
+        let text_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("text node");
+        let text_id = TextId(scene.tree.payload(text_idx));
+        let paint_idx = scene.resolve_ref(ObjectRef::Id(10)).expect("paint node");
+        let paint_sid = crate::id::ShaderId(scene.tree.payload(paint_idx));
+
+        // Headless draw attempts the ShaderPaint once and cleanly falls back to normal text fill.
+        assert_eq!(
+            scene.shaders.shader(paint_sid).expect("paint").draw_count,
+            1
+        );
+        assert_eq!(draw_stats.draw.texts_drawn, 1);
+
+        // Verify collected per-glyph metadata across 2 lines and 2 runs:
+        // Line 0: A, B, C, D (4 glyphs, run 0)
+        // Line 1: E, F (run 0), G, H (run 1) (4 glyphs, index_in_line resets to 0!)
+        let items = scene.texts.collect_glyph_paint_items(text_id);
+        assert_eq!(items.len(), 8);
+        let expected: [(u32, u32, u32, u32, u32); 8] = [
+            // (glyph_index, glyph_count, line_index, index_in_line, run_index)
+            (0, 8, 0, 0, 0),
+            (1, 8, 0, 1, 0),
+            (2, 8, 0, 2, 0),
+            (3, 8, 0, 3, 0),
+            (4, 8, 1, 0, 0),
+            (5, 8, 1, 1, 0),
+            (6, 8, 1, 2, 1),
+            (7, 8, 1, 3, 1),
+        ];
+        for (i, (item, exp)) in items.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                (
+                    item.meta.glyph_index,
+                    item.meta.glyph_count,
+                    item.meta.line_index,
+                    item.meta.index_in_line,
+                    item.meta.run_index,
+                ),
+                *exp,
+                "glyph {i} metadata mismatch"
+            );
+            let [gx, gy, gw, gh] = item.meta.glyph_box;
+            assert!(
+                gw > 0.0 && gh > 0.0,
+                "glyph {i} must have positive box, got {:?}",
+                item.meta.glyph_box
+            );
+            assert!(gx.is_finite() && gy.is_finite());
+        }
+        // Verify non-overlapping glyph boxes on each line and across lines.
+        for i in 0..items.len() {
+            let [ax, ay, aw, ah] = items[i].meta.glyph_box;
+            for j in (i + 1)..items.len() {
+                let [bx, by, bw, bh] = items[j].meta.glyph_box;
+                let sep_x = (ax + aw) <= bx || (bx + bw) <= ax;
+                let sep_y = (ay + ah) <= by || (by + bh) <= ay;
+                assert!(
+                    sep_x || sep_y,
+                    "glyphs {i} ({:?}) and {j} ({:?}) must not overlap",
+                    items[i].meta.glyph_box,
+                    items[j].meta.glyph_box
+                );
+            }
+        }
+        // Line 1 sits strictly below line 0.
+        let line0_bottom = items[0].meta.glyph_box[1] + items[0].meta.glyph_box[3];
+        let line1_top = items[4].meta.glyph_box[1];
+        assert!(
+            line1_top > line0_bottom,
+            "line 1 ({line1_top}) must sit below line 0 ({line0_bottom})"
+        );
+    }
+
+    #[test]
+    fn shape_stroked_shader_paint_draws_open_line_via_stroke_ribbon() {
+        use crate::shader::{PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT};
+        use crate::shape::{
+            PROP_PATH_IS_CLOSED, PROP_STROKE_THICKNESS, PROP_VERTEX_X, PROP_VERTEX_Y,
+            TYPE_POINTS_PATH, TYPE_SHAPE, TYPE_STRAIGHT_VERTEX, TYPE_STROKE,
+        };
+        use nuxie_render_api::RecordingFactory;
+
+        let rstb = build_minimal_rstb_with_nxif(2, false, false, false);
+        let mut scene = Scene::with_size(200.0, 100.0);
+        scene
+            .register_shader_asset(502, "shaders/glow_stroke.wgsl", rstb)
+            .expect("register stroke paint shader");
+
+        // Horizontal open line (10, 50) -> (150, 50): centerline bounds have height == 0,
+        // so only the stroke ribbon path expands bounds and dispatches the stroked ShaderPaint.
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_POINTS_PATH, Some(ObjectRef::Id(2)), None)
+            .set_bool(ObjectRef::Id(3), PROP_PATH_IS_CLOSED, false)
+            .create(4, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(4), PROP_VERTEX_X, 10.0)
+            .set_number(ObjectRef::Id(4), PROP_VERTEX_Y, 50.0)
+            .create(5, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(5), PROP_VERTEX_X, 150.0)
+            .set_number(ObjectRef::Id(5), PROP_VERTEX_Y, 50.0)
+            .create(6, TYPE_STROKE, Some(ObjectRef::Id(2)), None)
+            .set_number(ObjectRef::Id(6), PROP_STROKE_THICKNESS, 8.0)
+            .create(7, TYPE_SHADER_PAINT, Some(ObjectRef::Id(2)), None)
+            .set_unsigned(ObjectRef::Id(7), PROP_SHADER_PAINT_ASSET_ID, 502);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _stats = scene.draw(&mut renderer, &mut factory);
+
+        let paint_idx = scene.resolve_ref(ObjectRef::Id(7)).expect("paint node");
+        let paint_sid = crate::id::ShaderId(scene.tree.payload(paint_idx));
+        assert_eq!(
+            scene.shaders.shader(paint_sid).expect("paint").draw_count,
+            1
+        );
+    }
+
+    #[test]
+    fn text_shader_paint_aggregate_64mib_budget_preflight_rejects_oversized_glyph_batch() {
+        use crate::shader::{
+            MAX_SHADER_AGGREGATE_TARGET_BYTES, PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT,
+        };
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_DECORATION_LINE, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
+            PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+            TYPE_TEXT_STYLE_DECORATION,
+        };
+        use nux_kernels::math::raw_path::RawPath;
+        use nux_kernels::math::vec2d::Vec2D;
+        use nux_kernels::text::text_engine::{
+            Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
+            Paragraph, TextRun, Unichar,
+        };
+        use nuxie_render_api::{RecordingFactory, ShaderHookSurfaceState};
+        use std::sync::Arc;
+
+        struct BigGlyphFont {
+            base: FontBase,
+        }
+        impl Font for BigGlyphFont {
+            fn base(&self) -> &FontBase {
+                &self.base
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn get_weight(&self) -> u16 {
+                400
+            }
+            fn is_italic(&self) -> bool {
+                false
+            }
+            fn features(&self) -> Vec<u32> {
+                Vec::new()
+            }
+            fn has_glyph(&self, _value: Unichar) -> bool {
+                true
+            }
+            fn codepoints(&self) -> Vec<Unichar> {
+                Vec::new()
+            }
+            fn get_axis(&self, _index: u16) -> Axis {
+                Axis {
+                    tag: 0,
+                    min: 0.0,
+                    def: 0.0,
+                    max: 0.0,
+                }
+            }
+            fn get_axis_count(&self) -> u16 {
+                0
+            }
+            fn get_axis_value(&self, _axis_tag: u32) -> f32 {
+                0.0
+            }
+            fn get_feature_value(&self, _feature_tag: u32) -> u32 {
+                0
+            }
+            fn with_options(&self, _coords: &[Coord], _features: &[Feature]) -> FontRef {
+                Arc::new(Self {
+                    base: FontBase::new(*self.base.line_metrics()),
+                })
+            }
+            fn get_path(&self, _glyph: GlyphId) -> RawPath {
+                let mut p = RawPath::default();
+                p.move_to(0.0, -1.0);
+                p.line_to(1.0, -1.0);
+                p.line_to(1.0, 0.0);
+                p.line_to(0.0, 0.0);
+                p.close();
+                p
+            }
+            fn on_shape_text(
+                &self,
+                text: &[Unichar],
+                runs: &[TextRun],
+                _text_direction_flag: i32,
+            ) -> Vec<Paragraph> {
+                let Some(first) = runs.first() else {
+                    return Vec::new();
+                };
+                let mut gr = GlyphRun::new(text.len());
+                gr.font = first.font.clone();
+                gr.size = first.size;
+                gr.line_height = first.line_height;
+                gr.letter_spacing = first.letter_spacing;
+                gr.style_id = first.style_id;
+                let adv = first.size;
+                let mut x = 0.0f32;
+                gr.xpos[0] = 0.0;
+                for (i, &cp) in text.iter().enumerate() {
+                    gr.glyphs[i] = (cp as u16).max(1);
+                    gr.text_indices[i] = i as u32;
+                    gr.advances[i] = adv;
+                    gr.offsets[i] = Vec2D::default();
+                    x += adv;
+                    gr.xpos[i + 1] = x;
+                }
+                vec![Paragraph {
+                    runs: vec![gr],
+                    level: 0,
+                }]
+            }
+        }
+
+        let font: FontRef = Arc::new(BigGlyphFont {
+            base: FontBase::new(LineMetrics {
+                ascent: -1.0,
+                descent: 0.0,
+                cap_height: 1.0,
+                x_height: 0.7,
+            }),
+        });
+
+        // Paint shader; 20 glyphs at 1000x1000 px * 4 bytes = 80_000_000 bytes > 64 MiB.
+        let rstb_paint = build_minimal_rstb_with_nxif(2, false, false, false);
+        let mut scene = Scene::with_size(24000.0, 2000.0);
+        scene.set_default_font(font);
+        scene
+            .register_shader_asset(510, "shaders/feedback_text.wgsl", rstb_paint)
+            .expect("register paint shader");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 1000.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+            .create(5, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(2)), None)
+            .set_unsigned(ObjectRef::Id(5), PROP_TEXT_DECORATION_LINE, 3)
+            .create(6, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(6), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(6), PROP_TEXT_RUN_TEXT, "01234567890123456789")
+            .create(7, TYPE_SHADER_PAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(7), PROP_SHADER_PAINT_ASSET_ID, 510);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let text_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("text node");
+        let text_id = TextId(scene.tree.payload(text_idx));
+        let paint_idx = scene.resolve_ref(ObjectRef::Id(7)).expect("paint node");
+        let paint_sid = crate::id::ShaderId(scene.tree.payload(paint_idx));
+
+        // Seed stale glyph states to prove preflight rejection releases them.
+        scene
+            .shaders
+            .shader_mut(paint_sid)
+            .expect("paint")
+            .glyph_states
+            .resize_with(4, ShaderHookSurfaceState::default);
+
+        // Preflight estimate sums across all 20 glyphs (80_000_000 bytes), and doubles
+        // when feedback ping-pong targets are active (160_000_000 bytes).
+        let huge_boxes = [[0.0, 0.0, 1000.0, 1000.0]; 20];
+        let est = scene
+            .shaders
+            .estimate_glyph_batch_target_bytes(paint_sid, &huge_boxes)
+            .expect("estimate");
+        assert_eq!(est, 80_000_000);
+        assert!(est > MAX_SHADER_AGGREGATE_TARGET_BYTES);
+        scene.shaders.shader_mut(paint_sid).unwrap().has_feedback = true;
+        assert_eq!(
+            scene
+                .shaders
+                .estimate_glyph_batch_target_bytes(paint_sid, &huge_boxes),
+            Some(160_000_000)
+        );
+        scene.shaders.shader_mut(paint_sid).unwrap().has_feedback = false;
+
+        // Draw rejects the oversized batch before per-glyph execution, releases glyph_states,
+        // records budget error, and falls back to normal text drawing.
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let stats = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(stats.draw.texts_drawn, 1);
+        let paint_entry = scene.shaders.shader(paint_sid).expect("paint");
+        assert!(
+            paint_entry
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("budget")),
+            "expected budget error, got {:?}",
+            paint_entry.last_error
+        );
+        assert!(
+            paint_entry.glyph_states.is_empty(),
+            "oversized glyph batch must clear retained glyph states"
+        );
+
+        // Verify authored underline + line-through decoration geometry is collected for ShaderPaint texts.
+        let decos = scene.texts.collect_decoration_paths(text_id);
+        assert_eq!(decos.len(), 1);
+        assert!(!decos[0].raw_path.empty());
+
+        // Emptying the text run must unconditionally trim retained glyph_states to 0.
+        scene
+            .shaders
+            .shader_mut(paint_sid)
+            .expect("paint")
+            .glyph_states
+            .resize_with(3, ShaderHookSurfaceState::default);
+        let mut b2 = NxcbBuilder::new();
+        b2.set_text(ObjectRef::Id(6), PROP_TEXT_RUN_TEXT, "");
+        scene.apply_command_buffer(&b2.finish()).expect("clear");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert!(
+            scene
+                .shaders
+                .shader(paint_sid)
+                .expect("paint")
+                .glyph_states
+                .is_empty(),
+            "empty text must trim retained glyph states to 0"
+        );
+    }
+
+    #[test]
+    fn shape_zero_width_stroke_and_non_paint_chained_pass_handled_cleanly() {
+        use crate::shader::{
+            PROP_SHADER_PAINT_ASSET_ID, PROP_SHADER_PASS_ASSET_ID, TYPE_SHADER_PAINT,
+            TYPE_SHADER_PASS,
+        };
+        use crate::shape::{
+            PROP_PATH_IS_CLOSED, PROP_STROKE_THICKNESS, PROP_VERTEX_X, PROP_VERTEX_Y,
+            TYPE_POINTS_PATH, TYPE_SHAPE, TYPE_STRAIGHT_VERTEX, TYPE_STROKE,
+        };
+        use nuxie_render_api::RecordingFactory;
+
+        let rstb_paint = build_minimal_rstb_with_nxif(2, false, false, false);
+        let rstb_surface = build_minimal_rstb_with_nxif(0, false, false, false);
+        let mut scene = Scene::with_size(200.0, 100.0);
+        scene
+            .register_shader_asset(520, "shaders/stroke_paint.wgsl", rstb_paint)
+            .expect("register paint");
+        scene
+            .register_shader_asset(521, "shaders/surface_pass.wgsl", rstb_surface)
+            .expect("register surface pass");
+
+        // 1. Authored stroke with thickness == 0.0 must skip stroked ShaderPaint completely.
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_POINTS_PATH, Some(ObjectRef::Id(2)), None)
+            .set_bool(ObjectRef::Id(3), PROP_PATH_IS_CLOSED, false)
+            .create(4, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(4), PROP_VERTEX_X, 10.0)
+            .set_number(ObjectRef::Id(4), PROP_VERTEX_Y, 50.0)
+            .create(5, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(5), PROP_VERTEX_X, 150.0)
+            .set_number(ObjectRef::Id(5), PROP_VERTEX_Y, 50.0)
+            .create(6, TYPE_STROKE, Some(ObjectRef::Id(2)), None)
+            .set_number(ObjectRef::Id(6), PROP_STROKE_THICKNESS, 0.0)
+            .create(7, TYPE_SHADER_PAINT, Some(ObjectRef::Id(2)), None)
+            .set_unsigned(ObjectRef::Id(7), PROP_SHADER_PAINT_ASSET_ID, 520);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let paint_sid = crate::id::ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(7)).unwrap()),
+        );
+        assert_eq!(
+            scene.shaders.shader(paint_sid).expect("paint").draw_count,
+            0,
+            "zero-width authored stroke must not draw with fallback thickness 2.0"
+        );
+
+        // 2. A stroked shape whose ShaderPaint has a non-Paint child ShaderPass must refuse
+        //    to draw an unclipped full quad outside stroke coverage and report an error.
+        let mut b2 = NxcbBuilder::new();
+        b2.create(8, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(9, TYPE_SHAPE, Some(ObjectRef::Id(8)), None)
+            .create(10, TYPE_POINTS_PATH, Some(ObjectRef::Id(9)), None)
+            .set_bool(ObjectRef::Id(10), PROP_PATH_IS_CLOSED, false)
+            .create(11, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(11), PROP_VERTEX_X, 10.0)
+            .set_number(ObjectRef::Id(11), PROP_VERTEX_Y, 50.0)
+            .create(12, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_VERTEX_X, 150.0)
+            .set_number(ObjectRef::Id(12), PROP_VERTEX_Y, 50.0)
+            .create(13, TYPE_STROKE, Some(ObjectRef::Id(9)), None)
+            .set_number(ObjectRef::Id(13), PROP_STROKE_THICKNESS, 6.0)
+            .create(14, TYPE_SHADER_PAINT, Some(ObjectRef::Id(9)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_SHADER_PAINT_ASSET_ID, 520)
+            .create(15, TYPE_SHADER_PASS, Some(ObjectRef::Id(14)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_PASS_ASSET_ID, 521);
+        scene.apply_command_buffer(&b2.finish()).expect("apply2");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let paint2_sid = crate::id::ShaderId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(14)).unwrap()),
+        );
+        let paint_entry = scene.shaders.shader(paint2_sid).expect("paint2");
+        assert!(
+            paint_entry
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("non-paint")),
+            "expected non-paint chained pass refusal, got {:?}",
+            paint_entry.last_error
+        );
     }
 }

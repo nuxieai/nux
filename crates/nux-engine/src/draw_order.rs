@@ -151,6 +151,7 @@ pub struct DrawOrder {
     border_ring_rp: Option<Box<dyn RenderPath>>,
     border_aux_rp: Option<Box<dyn RenderPath>>,
     clip_box_rp: Option<Box<dyn RenderPath>>,
+    glyph_clip_rp: Option<Box<dyn RenderPath>>,
     text_input_rp: Option<Box<dyn RenderPath>>,
     shadow_spread_raw: RawPath,
     shadow_spread_rp: Option<Box<dyn RenderPath>>,
@@ -252,6 +253,7 @@ impl DrawOrder {
             border_ring_rp: None,
             border_aux_rp: None,
             clip_box_rp: None,
+            glyph_clip_rp: None,
             text_input_rp: None,
             shadow_spread_raw: RawPath::default(),
             shadow_spread_rp: None,
@@ -2080,33 +2082,94 @@ impl DrawOrder {
                     drew_any = true;
                 }
                 if let Some(sp_id) = shader_paint_id {
-                    let bounds = shape.bounds;
-                    let w = (bounds.max_x - bounds.min_x).max(0.0);
-                    let h = (bounds.max_y - bounds.min_y).max(0.0);
-                    let mut inv = Mat2D::default();
-                    if w > 0.0 && h > 0.0 && world.invert(&mut inv) {
-                        let shader_world =
-                            world * Mat2D::from_translate(bounds.min_x, bounds.min_y);
-                        renderer.save();
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.clip_path(base_render_path);
-                        renderer.transform(RenderMat2D(*inv.values()));
-                        if shaders.draw_shader(
-                            sp_id,
-                            w,
-                            h,
-                            shader_world,
-                            opacity,
-                            None,
-                            media,
-                            videos,
-                            renderer,
-                            factory,
-                        ) {
-                            stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
-                            drew_any = true;
+                    let mut selected_stroke: Option<(PaintId, f32)> = None;
+                    let mut selected_stroke_visible = false;
+                    let mut has_fill_paint = false;
+                    for &paint_id in &shape.paints {
+                        if let Some(paint) = shapes.paint(paint_id) {
+                            match paint.kind {
+                                crate::shape::PaintKind::Fill { .. } => has_fill_paint = true,
+                                crate::shape::PaintKind::Stroke { thickness, .. } => {
+                                    if selected_stroke.is_none()
+                                        || (paint.visible && !selected_stroke_visible)
+                                    {
+                                        selected_stroke = Some((paint_id, thickness));
+                                        selected_stroke_visible = paint.visible;
+                                    }
+                                }
+                            }
                         }
-                        renderer.restore();
+                    }
+                    let use_stroke_ribbon = shaders.paint_uses_stroke_uv(sp_id)
+                        || (selected_stroke.is_some() && !has_fill_paint);
+                    if use_stroke_ribbon {
+                        let thickness = match selected_stroke {
+                            Some((_, authored)) => authored,
+                            None => 2.0,
+                        };
+                        if thickness.is_finite()
+                            && thickness > 0.0
+                            && let Some((stroke_bounds, verts)) = shapes
+                                .build_stroke_ribbon_for_paint(
+                                    shape_id,
+                                    selected_stroke.map(|(pid, _)| pid),
+                                    thickness,
+                                )
+                        {
+                            let w = (stroke_bounds.max_x - stroke_bounds.min_x).max(0.0);
+                            let h = (stroke_bounds.max_y - stroke_bounds.min_y).max(0.0);
+                            if w > 0.0 && h > 0.0 {
+                                let shader_world = world
+                                    * Mat2D::from_translate(
+                                        stroke_bounds.min_x,
+                                        stroke_bounds.min_y,
+                                    );
+                                if shaders.draw_shader_paint_vertices(
+                                    sp_id,
+                                    w,
+                                    h,
+                                    &verts,
+                                    shader_world,
+                                    opacity,
+                                    media,
+                                    videos,
+                                    renderer,
+                                    factory,
+                                ) {
+                                    stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
+                                    drew_any = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let bounds = shape.bounds;
+                        let w = (bounds.max_x - bounds.min_x).max(0.0);
+                        let h = (bounds.max_y - bounds.min_y).max(0.0);
+                        let mut inv = Mat2D::default();
+                        if w > 0.0 && h > 0.0 && world.invert(&mut inv) {
+                            let shader_world =
+                                world * Mat2D::from_translate(bounds.min_x, bounds.min_y);
+                            renderer.save();
+                            renderer.transform(RenderMat2D(*world.values()));
+                            renderer.clip_path(base_render_path);
+                            renderer.transform(RenderMat2D(*inv.values()));
+                            if shaders.draw_shader(
+                                sp_id,
+                                w,
+                                h,
+                                shader_world,
+                                opacity,
+                                None,
+                                media,
+                                videos,
+                                renderer,
+                                factory,
+                            ) {
+                                stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
+                                drew_any = true;
+                            }
+                            renderer.restore();
+                        }
                     }
                 }
                 if drew_any {
@@ -2125,13 +2188,137 @@ impl DrawOrder {
                 if opacity <= 0.0 {
                     return;
                 }
+                let world = transforms.world(node);
+                if let Some(sp_id) = shaders.owner_paint_awake(node, tree) {
+                    let (text_w, text_h) = texts.paint_box_size(text_id);
+                    let mut inv = Mat2D::default();
+                    if text_w > 0.0 && text_h > 0.0 && world.invert(&mut inv) {
+                        texts.prepare_glyph_paint_data(text_id);
+                        let glyphs = texts.glyph_paint_items(text_id);
+                        shaders.trim_glyph_states(sp_id, glyphs.len());
+                        let glyph_boxes: Vec<[f32; 4]> =
+                            glyphs.iter().map(|g| g.meta.glyph_box).collect();
+                        if !glyphs.is_empty() && shaders.preflight_glyph_batch(sp_id, &glyph_boxes)
+                        {
+                            let mut drew_shader_paint = false;
+                            let mut counted_draw = false;
+                            for (slot_idx, item) in glyphs.iter().enumerate() {
+                                let eff_opacity = (opacity * item.opacity_mod).clamp(0.0, 1.0);
+                                if eff_opacity <= 0.0
+                                    || item.meta.glyph_box[2] <= 0.0
+                                    || item.meta.glyph_box[3] <= 0.0
+                                {
+                                    continue;
+                                }
+                                let clip_rp = self
+                                    .glyph_clip_rp
+                                    .get_or_insert_with(|| factory.make_empty_render_path());
+                                clip_rp.rewind();
+                                clip_rp.fill_rule(FillRule::NonZero);
+                                clip_rp.add_raw_path(item.raw_path.as_render_path_ref());
+                                let count_this = !counted_draw;
+                                counted_draw = true;
+                                renderer.save();
+                                renderer.transform(RenderMat2D(*world.values()));
+                                renderer.clip_path(clip_rp.as_ref());
+                                renderer.transform(RenderMat2D(*inv.values()));
+                                let ok = shaders.draw_shader_paint_glyph(
+                                    sp_id,
+                                    slot_idx,
+                                    text_w,
+                                    text_h,
+                                    item.meta,
+                                    world,
+                                    eff_opacity,
+                                    count_this,
+                                    media,
+                                    videos,
+                                    renderer,
+                                    factory,
+                                );
+                                renderer.restore();
+                                if ok {
+                                    drew_shader_paint = true;
+                                } else if !drew_shader_paint {
+                                    break;
+                                } else {
+                                    // Earlier glyphs succeeded via ShaderPaint; fall back to
+                                    // authored style paints for this glyph so no character hole appears.
+                                    let paints = texts.style_paints(item.style_id);
+                                    for &paint_id in paints {
+                                        if shapes.paint(paint_id).is_some_and(|p| p.visible) {
+                                            shapes.ensure_paint_opacity(
+                                                paint_id,
+                                                eff_opacity,
+                                                factory,
+                                            );
+                                        }
+                                    }
+                                    for &paint_id in paints {
+                                        let Some(paint) = shapes.paint(paint_id) else {
+                                            continue;
+                                        };
+                                        if !paint.visible {
+                                            continue;
+                                        }
+                                        let Some(render_paint) = paint.render_paint.as_deref()
+                                        else {
+                                            continue;
+                                        };
+                                        renderer.save();
+                                        renderer.transform(RenderMat2D(*world.values()));
+                                        renderer.draw_path(clip_rp.as_ref(), render_paint);
+                                        renderer.restore();
+                                    }
+                                }
+                            }
+                            if drew_shader_paint {
+                                // Preserve authored underline / line-through decorations.
+                                for deco in texts.decoration_paths(text_id) {
+                                    let paints = texts.style_paints(deco.style_id);
+                                    for &paint_id in paints {
+                                        if shapes.paint(paint_id).is_some_and(|p| p.visible) {
+                                            shapes.ensure_paint_opacity(paint_id, opacity, factory);
+                                        }
+                                    }
+                                    let deco_rp = self
+                                        .glyph_clip_rp
+                                        .get_or_insert_with(|| factory.make_empty_render_path());
+                                    deco_rp.rewind();
+                                    deco_rp.fill_rule(FillRule::NonZero);
+                                    deco_rp.add_raw_path(deco.raw_path.as_render_path_ref());
+                                    for &paint_id in paints {
+                                        let Some(paint) = shapes.paint(paint_id) else {
+                                            continue;
+                                        };
+                                        if !paint.visible {
+                                            continue;
+                                        }
+                                        let Some(render_paint) = paint.render_paint.as_deref()
+                                        else {
+                                            continue;
+                                        };
+                                        renderer.save();
+                                        renderer.transform(RenderMat2D(*world.values()));
+                                        renderer.draw_path(deco_rp.as_ref(), render_paint);
+                                        renderer.restore();
+                                    }
+                                }
+                                stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
+                                stats.texts_drawn = stats.texts_drawn.saturating_add(1);
+                                return;
+                            }
+                        }
+                    } else {
+                        shaders.trim_glyph_states(sp_id, 0);
+                    }
+                }
                 let Some(text) = texts.text(text_id) else {
                     return;
                 };
                 if text.render_styles.is_empty() {
                     return;
                 }
-                let world = transforms.world(node);
                 let mut drew_any = false;
                 for rs in &text.render_styles {
                     if !rs.has_glyphs {
