@@ -22,6 +22,9 @@
 //! The table library (`libs/table.rs`) builds on `new`, `resize_array`,
 //! `len`, `next_from`, `clear` and `max_number_key` here.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU16, Ordering};
+
 use crate::budget::Budget;
 use crate::value::{StrId, TableId, Value};
 
@@ -67,6 +70,9 @@ pub(crate) struct Table {
     /// C++ `lastfree`: every node at or above it has been handed out.
     lastfree: usize,
     pub(crate) meta: Option<TableId>,
+    /// Cached array border hint (C++ `aboundary`), invalidated on `resize` and
+    /// `clear`. Fits in existing struct padding beside `readonly`/`safeenv`.
+    aboundary: Cell<u32>,
     pub(crate) readonly: bool,
     /// C++ `safeenv`: imports and builtin fast paths may assume the
     /// environment's library functions are the original ones.
@@ -314,7 +320,7 @@ impl Table {
         loop {
             let node = self.nodes.get(i)?;
             if let Value::String(s) = node.key
-                && s == key
+                && s.index == key.index
                 && !node.dead
             {
                 return Some(i);
@@ -331,6 +337,36 @@ impl Table {
         self.find_str(key)
             .and_then(|i| self.nodes.get(i))
             .map_or(Value::Nil, |n| n.val)
+    }
+
+    /// String lookup accelerated by a per-instruction inline slot cache.
+    #[inline(always)]
+    pub(crate) fn get_str_cached(&self, key: StrId, cache: Option<&AtomicU16>) -> Value {
+        if self.nodes.is_empty() {
+            return Value::Nil;
+        }
+        if let Some(slot) = cache {
+            let idx = usize::from(slot.load(Ordering::Relaxed));
+            if let Some(node) = self.nodes.get(idx)
+                && let Value::String(s) = node.key
+                && s.index == key.index
+                && !node.dead
+            {
+                return node.val;
+            }
+        }
+        self.get_str_cached_miss(key, cache)
+    }
+
+    #[inline(never)]
+    fn get_str_cached_miss(&self, key: StrId, cache: Option<&AtomicU16>) -> Value {
+        if let Some(i) = self.find_str(key) {
+            if let (Some(slot), Ok(idx)) = (cache, u16::try_from(i)) {
+                slot.store(idx, Ordering::Relaxed);
+            }
+            return self.nodes.get(i).map_or(Value::Nil, |n| n.val);
+        }
+        Value::Nil
     }
 
     #[inline]
@@ -413,28 +449,61 @@ impl Table {
         self.nodes.get_mut(i).map(|n| &mut n.val)
     }
 
-    /// The slot of `key` when it holds a value (not nil) and the table is
-    /// writable: a store there adds no key, so no `__newindex` question
-    /// and no growth (`Heap::table_slot_mut`).
+    /// The slot of `key` when a store there adds no key and cannot trigger
+    /// `__newindex`: writable table, slot exists, and either already holds a
+    /// non-nil value or the table has no metatable.
     #[inline(always)]
     pub(crate) fn live_slot_mut(&mut self, key: Value) -> Option<&mut Value> {
         if self.readonly {
             return None;
         }
-        self.slot_mut(key).filter(|v| !v.is_nil())
+        let no_meta = self.meta.is_none();
+        self.slot_mut(key).filter(|v| !v.is_nil() || no_meta)
     }
 
-    /// [`Table::live_slot_mut`] for a string key.
+    /// Direct 0-based array slot for an in-place store (`SETTABLE` /
+    /// `SETTABLEN`) when the table is writable and either the slot is non-nil
+    /// or the table has no metatable.
     #[inline(always)]
-    pub(crate) fn live_str_slot_mut(&mut self, key: StrId) -> Option<&mut Value> {
+    pub(crate) fn live_array_slot_mut(&mut self, idx0: usize) -> Option<&mut Value> {
         if self.readonly {
             return None;
         }
+        let no_meta = self.meta.is_none();
+        self.array.get_mut(idx0).filter(|v| !v.is_nil() || no_meta)
+    }
+
+    /// [`Table::live_slot_mut`] for a string key, accelerated by a
+    /// per-instruction inline slot cache.
+    #[inline(always)]
+    pub(crate) fn live_str_slot_mut_cached(
+        &mut self,
+        key: StrId,
+        cache: Option<&AtomicU16>,
+    ) -> Option<&mut Value> {
+        if self.readonly || self.nodes.is_empty() {
+            return None;
+        }
+        let no_meta = self.meta.is_none();
+        if let Some(slot) = cache {
+            let idx = usize::from(slot.load(Ordering::Relaxed));
+            if let Some(node) = self.nodes.get(idx)
+                && let Value::String(s) = node.key
+                && s.index == key.index
+                && !node.dead
+                && (!node.val.is_nil() || no_meta)
+            {
+                return self.nodes.get_mut(idx).map(|n| &mut n.val);
+            }
+        }
         let i = self.find_str(key)?;
+        if let (Some(slot), Ok(idx)) = (cache, u16::try_from(i)) {
+            slot.store(idx, Ordering::Relaxed);
+        }
         self.nodes
             .get_mut(i)
             .map(|n| &mut n.val)
-            .filter(|v| !v.is_nil())
+            .filter(|v| !v.is_nil() || no_meta)
     }
 
     /// A key the table has no slot for, checked for insertion (C++
@@ -723,6 +792,7 @@ impl Table {
         if nasize > MAXSIZE || nhsize > MAXSIZE {
             return Err(TableError::Overflow);
         }
+        self.aboundary.set(0);
         let old = std::mem::take(&mut self.nodes);
         self.set_sizenode(next_pow2(nhsize));
         if nasize > self.array.len() {
@@ -821,6 +891,7 @@ impl Table {
     /// C++ `luaH_clear`: every entry is removed and both parts keep their
     /// capacity.
     pub(crate) fn clear(&mut self) {
+        self.aboundary.set(0);
         self.array.fill(Value::Nil);
         self.nodes.fill(Node::default());
         self.lastfree = self.nodes.len();
@@ -852,7 +923,8 @@ impl Table {
         self.array.len().saturating_add(self.nodes.len().max(1))
     }
 
-    /// C++ `luaH_getn` without the `aboundary` cache.
+    /// C++ `luaH_getn`, with the `aboundary` O(1) hint cache for sequential
+    /// appends (`t[#t + 1] = x`, `table.insert(t, x)`) and pops (`table.remove`).
     pub(crate) fn len(&self) -> usize {
         let j = self.array.len();
         if j > 0
@@ -861,6 +933,46 @@ impl Table {
                 .get(j.wrapping_sub(1))
                 .is_some_and(|v| v.is_nil())
         {
+            let ab = self.aboundary.get() as usize;
+            if ab > 0 && ab < j {
+                let prev_live = self
+                    .array
+                    .get(ab.wrapping_sub(1))
+                    .is_some_and(|v| !v.is_nil());
+                let cur_nil = self.array.get(ab).is_some_and(|v| v.is_nil());
+                if prev_live && cur_nil {
+                    return ab;
+                }
+                // Sequential append (`t[#t + 1] = x`): border moved +1.
+                if prev_live
+                    && !cur_nil
+                    && self
+                        .array
+                        .get(ab.wrapping_add(1))
+                        .is_none_or(|v| v.is_nil())
+                {
+                    let next = ab.wrapping_add(1);
+                    if let Ok(b) = u32::try_from(next) {
+                        self.aboundary.set(b);
+                    }
+                    return next;
+                }
+                // Sequential pop (`table.remove(t)`): border moved -1.
+                if !prev_live
+                    && cur_nil
+                    && (ab == 1
+                        || self
+                            .array
+                            .get(ab.wrapping_sub(2))
+                            .is_some_and(|v| !v.is_nil()))
+                {
+                    let prev = ab.wrapping_sub(1);
+                    if let Ok(b) = u32::try_from(prev) {
+                        self.aboundary.set(b);
+                    }
+                    return prev;
+                }
+            }
             // Binary search for a border in the array part.
             let mut base = 0usize;
             let mut rest = j;
@@ -875,7 +987,12 @@ impl Table {
                 }
                 rest = rest.saturating_sub(half);
             }
-            usize::from(self.array.get(base).is_some_and(|v| !v.is_nil())).saturating_add(base)
+            let border =
+                usize::from(self.array.get(base).is_some_and(|v| !v.is_nil())).saturating_add(base);
+            if let Ok(b) = u32::try_from(border) {
+                self.aboundary.set(b);
+            }
+            border
         } else {
             // C++ asserts the array part is a border here: the rehash
             // trigger keeps `sizearray + 1` out of the hash part.
@@ -960,7 +1077,9 @@ impl Table {
         }
         if !weak_values {
             for &v in &self.array {
-                visit(v);
+                if is_collectable(v) {
+                    visit(v);
+                }
             }
         }
         for node in &mut self.nodes {
@@ -969,10 +1088,10 @@ impl Table {
                     node.dead = true;
                 }
             } else {
-                if !weak_keys {
+                if !weak_keys && is_collectable(node.key) {
                     visit(node.key);
                 }
-                if !weak_values {
+                if !weak_values && is_collectable(node.val) {
                     visit(node.val);
                 }
             }

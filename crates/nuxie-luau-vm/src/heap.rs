@@ -53,7 +53,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::budget::Budget;
 use crate::bytecode::Proto;
@@ -131,6 +131,24 @@ impl<T: Default> Arena<T> {
                 self.dummy = T::default();
                 &mut self.dummy
             }
+        }
+    }
+
+    /// Borrows `src` immutably and distinct `dst` mutably without moving
+    /// either slot out of the arena.
+    #[inline]
+    fn get_pair_mut(&mut self, src: u32, dst: u32) -> Option<(&T, &mut T)> {
+        let s = src as usize;
+        let d = dst as usize;
+        if s == d || s >= self.items.len() || d >= self.items.len() {
+            return None;
+        }
+        if s < d {
+            let (left, right) = self.items.split_at_mut_checked(d)?;
+            Some((left.get(s)?, right.first_mut()?))
+        } else {
+            let (left, right) = self.items.split_at_mut_checked(s)?;
+            Some((right.first()?, left.get_mut(d)?))
         }
     }
 
@@ -578,10 +596,11 @@ impl ProtoTable {
     }
 }
 
-/// What a prototype costs: the header, its code and its constants.
+/// What a prototype costs: the header, its code, its inline caches and its constants.
 fn proto_bytes(proto: &Proto) -> usize {
     PROTO_BYTES
         .saturating_add(proto.code.len().saturating_mul(4))
+        .saturating_add(proto.ic.len().saturating_mul(2))
         .saturating_add(proto.k.len().saturating_mul(SLOT_BYTES))
 }
 
@@ -1121,11 +1140,68 @@ impl Heap {
         self.tables.get_mut(id.0).live_slot_mut(key)
     }
 
-    /// [`Heap::table_slot_mut`] for a string key (`SETTABLEKS`).
+    /// Direct 0-based array slot for an in-place store (`SETTABLE`/`SETTABLEN`).
     #[inline(always)]
-    pub(crate) fn table_str_slot_mut(&mut self, id: TableId, key: StrId) -> Option<&mut Value> {
+    pub(crate) fn table_array_slot_mut(&mut self, id: TableId, idx0: usize) -> Option<&mut Value> {
         self.barrier(GcRef::Table(id.0));
-        self.tables.get_mut(id.0).live_str_slot_mut(key)
+        self.tables.get_mut(id.0).live_array_slot_mut(idx0)
+    }
+
+    /// [`Heap::table_slot_mut`] for a string key (`SETTABLEKS`), with a
+    /// per-instruction inline slot cache.
+    #[inline(always)]
+    pub(crate) fn table_str_slot_mut_cached(
+        &mut self,
+        id: TableId,
+        key: StrId,
+        cache: Option<&AtomicU16>,
+    ) -> Option<&mut Value> {
+        self.barrier(GcRef::Table(id.0));
+        self.tables
+            .get_mut(id.0)
+            .live_str_slot_mut_cached(key, cache)
+    }
+
+    /// Copies `len` array slots from `src[src_start..]` to `dst[dst_start..]`
+    /// in one slice blit, behind one write barrier on `dst`.
+    pub(crate) fn copy_table_array_slice(
+        &mut self,
+        src: TableId,
+        src_start: usize,
+        dst: TableId,
+        dst_start: usize,
+        len: usize,
+    ) -> bool {
+        if len == 0 {
+            return true;
+        }
+        self.barrier(GcRef::Table(dst.0));
+        if src == dst {
+            let arr = self.tables.get_mut(dst.0).array_mut();
+            let Some(src_end) = src_start.checked_add(len) else {
+                return false;
+            };
+            let Some(dst_end) = dst_start.checked_add(len) else {
+                return false;
+            };
+            if src_end <= arr.len() && dst_end <= arr.len() {
+                arr.copy_within(src_start..src_end, dst_start);
+                return true;
+            }
+            return false;
+        }
+        if let Some((src_tbl, dst_tbl)) = self.tables.get_pair_mut(src.0, dst.0)
+            && let Some(src_end) = src_start.checked_add(len)
+            && let Some(dst_end) = dst_start.checked_add(len)
+            && let (Some(from), Some(to)) = (
+                src_tbl.array().get(src_start..src_end),
+                dst_tbl.array_mut().get_mut(dst_start..dst_end),
+            )
+        {
+            to.copy_from_slice(from);
+            return true;
+        }
+        false
     }
 
     /// C++ `luaH_resizearray`, with the growth charged.

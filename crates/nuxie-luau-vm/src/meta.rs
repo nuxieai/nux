@@ -10,7 +10,7 @@
 //! `Limits::max_reentry`).
 
 use crate::error::VmResult;
-use crate::num::{num2str, str2d};
+use crate::num::{format_i64_bytes, format_num_bytes, str2d};
 use crate::value::{StrId, TableId, Value};
 use crate::vm::{Core, Tm};
 
@@ -221,7 +221,10 @@ impl Core {
     pub(crate) fn coerce_to_str(&mut self, value: Value) -> VmResult<Option<StrId>> {
         match value {
             Value::String(id) => Ok(Some(id)),
-            Value::Number(n) => Ok(Some(self.heap.intern(num2str(n).as_bytes())?)),
+            Value::Number(n) => {
+                let mut buf = [0u8; 32];
+                Ok(Some(self.heap.intern(format_num_bytes(n, &mut buf))?))
+            }
             _ => Ok(None),
         }
     }
@@ -504,17 +507,17 @@ impl Core {
     pub(crate) fn concat_step(&mut self, total: usize, last: usize) -> VmResult<ConcatStep> {
         let mut total = total;
         let mut last = last;
+        let mut num_buf = [0u8; 32];
         while total > 1 {
             let top = last.saturating_add(1);
             let a_slot = top.saturating_sub(2);
             let b_slot = top.saturating_sub(1);
             let a = self.get(a_slot);
             let b = self.get(b_slot);
-            let mut n = 2usize;
             let a_ok = matches!(a, Value::String(_) | Value::Number(_));
-            let b_str = if a_ok { self.coerce_to_str(b)? } else { None };
-            match b_str {
-                None => match self.bin_tm(a, b, Tm::Concat) {
+            let b_ok = matches!(b, Value::String(_) | Value::Number(_));
+            if !(a_ok && b_ok) {
+                match self.bin_tm(a, b, Tm::Concat) {
                     Some(call) => {
                         // Two operands become one.
                         return Ok(ConcatStep::Call {
@@ -531,42 +534,74 @@ impl Core {
                             self.runtime_error(format!("attempt to concatenate {t1} with {t2}"))
                         );
                     }
-                },
-                Some(b_id) => {
-                    self.set(b_slot, Value::String(b_id));
-                    if self.heap.str_bytes(b_id).is_empty() {
-                        if let Some(a_id) = self.coerce_to_str(a)? {
-                            self.set(a_slot, Value::String(a_id));
-                        }
-                    } else {
-                        // Collect as many string-convertible operands as
-                        // possible, right to left.
-                        let mut length = self.heap.str_bytes(b_id).len();
-                        n = 1;
-                        while n < total {
-                            let slot = top.saturating_sub(n.saturating_add(1));
-                            let Some(id) = self.coerce_to_str(self.get(slot))? else {
-                                break;
-                            };
-                            self.set(slot, Value::String(id));
-                            let l = self.heap.str_bytes(id).len();
-                            if l > self.limits.max_string_bytes.saturating_sub(length) {
-                                return Err(self.runtime_error("string length overflow"));
-                            }
-                            length = length.saturating_add(l);
-                            n = n.saturating_add(1);
-                        }
-                        self.heap.check_alloc(length)?;
-                        let mut buffer = Vec::with_capacity(length);
-                        for i in (1..=n).rev() {
-                            if let Value::String(id) = self.get(top.saturating_sub(i)) {
-                                buffer.extend_from_slice(self.heap.str_bytes(id));
-                            }
-                        }
-                        let id = self.heap.intern(&buffer)?;
-                        self.set(top.saturating_sub(n), Value::String(id));
-                    }
                 }
+            }
+            let n;
+            if let Value::String(b_id) = b
+                && self.heap.str_bytes(b_id).is_empty()
+            {
+                n = 2;
+                if let Value::Number(num) = a {
+                    let id = self.heap.intern(format_num_bytes(num, &mut num_buf))?;
+                    self.set(a_slot, Value::String(id));
+                }
+            } else {
+                // Collect as many string/number operands as possible, right to
+                // left, without interning intermediate numbers.
+                let mut length = match b {
+                    Value::String(id) => self.heap.str_bytes(id).len(),
+                    Value::Number(num) => format_num_bytes(num, &mut num_buf).len(),
+                    _ => 0,
+                };
+                if length > self.limits.max_string_bytes {
+                    return Err(self.runtime_error("string length overflow"));
+                }
+                let mut count = 1usize;
+                while count < total {
+                    let slot = top.saturating_sub(count.saturating_add(1));
+                    let l = match self.get(slot) {
+                        Value::String(id) => self.heap.str_bytes(id).len(),
+                        Value::Number(num) => format_num_bytes(num, &mut num_buf).len(),
+                        _ => break,
+                    };
+                    if l > self.limits.max_string_bytes.saturating_sub(length) {
+                        return Err(self.runtime_error("string length overflow"));
+                    }
+                    length = length.saturating_add(l);
+                    count = count.saturating_add(1);
+                }
+                n = count;
+                let id = if length <= 256 {
+                    let mut stack_buf = [0u8; 256];
+                    let mut pos = 0usize;
+                    for i in (1..=n).rev() {
+                        let bytes = match self.get(top.saturating_sub(i)) {
+                            Value::String(id) => self.heap.str_bytes(id),
+                            Value::Number(num) => format_num_bytes(num, &mut num_buf),
+                            _ => b"",
+                        };
+                        let end = pos.saturating_add(bytes.len());
+                        if let Some(dst) = stack_buf.get_mut(pos..end) {
+                            dst.copy_from_slice(bytes);
+                        }
+                        pos = end;
+                    }
+                    self.heap.intern(stack_buf.get(..pos).unwrap_or(b""))?
+                } else {
+                    self.heap.check_alloc(length)?;
+                    let mut buffer = Vec::with_capacity(length);
+                    for i in (1..=n).rev() {
+                        match self.get(top.saturating_sub(i)) {
+                            Value::String(id) => buffer.extend_from_slice(self.heap.str_bytes(id)),
+                            Value::Number(num) => {
+                                buffer.extend_from_slice(format_num_bytes(num, &mut num_buf));
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.heap.intern(&buffer)?
+                };
+                self.set(top.saturating_sub(n), Value::String(id));
             }
             total = total.saturating_sub(n.saturating_sub(1));
             last = last.saturating_sub(n.saturating_sub(1));
@@ -597,29 +632,48 @@ impl Core {
 
     /// The default rendering, without `__tostring`.
     pub(crate) fn tostring_plain(&mut self, value: Value) -> VmResult<StrId> {
-        let text = match value {
-            Value::Nil => "nil".to_owned(),
-            Value::Boolean(true) => "true".to_owned(),
-            Value::Boolean(false) => "false".to_owned(),
-            Value::Number(n) => num2str(n),
-            // `luai_int2str`: plain decimal digits, no suffix.
-            Value::Integer(i) => i.to_string(),
-            Value::Vector(v) => {
-                format!(
-                    "{}, {}, {}",
-                    num2str(f64::from(v[0])),
-                    num2str(f64::from(v[1])),
-                    num2str(f64::from(v[2]))
-                )
+        match value {
+            Value::Nil => self.heap.intern(b"nil"),
+            Value::Boolean(true) => self.heap.intern(b"true"),
+            Value::Boolean(false) => self.heap.intern(b"false"),
+            Value::Number(n) => {
+                let mut buf = [0u8; 32];
+                self.heap.intern(format_num_bytes(n, &mut buf))
             }
-            Value::String(id) => return Ok(id),
-            other => format!(
-                "{}: 0x{:016x}",
-                other.type_name(),
-                self.pseudo_address(other)
-            ),
-        };
-        self.heap.intern(text.as_bytes())
+            // `luai_int2str`: plain decimal digits, no suffix.
+            Value::Integer(i) => {
+                let mut buf = [0u8; 32];
+                let s = format_i64_bytes(i, &mut buf);
+                self.heap.intern(s)
+            }
+            Value::Vector(v) => {
+                let mut b0 = [0u8; 32];
+                let mut b1 = [0u8; 32];
+                let mut b2 = [0u8; 32];
+                let s0 = format_num_bytes(f64::from(v[0]), &mut b0);
+                let s1 = format_num_bytes(f64::from(v[1]), &mut b1);
+                let s2 = format_num_bytes(f64::from(v[2]), &mut b2);
+                let mut out = [0u8; 104];
+                let mut pos = 0usize;
+                for part in [s0, b", ".as_slice(), s1, b", ".as_slice(), s2] {
+                    let end = pos.saturating_add(part.len());
+                    if let Some(dst) = out.get_mut(pos..end) {
+                        dst.copy_from_slice(part);
+                    }
+                    pos = end;
+                }
+                self.heap.intern(out.get(..pos).unwrap_or(b""))
+            }
+            Value::String(id) => Ok(id),
+            other => {
+                let text = format!(
+                    "{}: 0x{:016x}",
+                    other.type_name(),
+                    self.pseudo_address(other)
+                );
+                self.heap.intern(text.as_bytes())
+            }
+        }
     }
 
     /// A stable stand-in for C++'s encoded object pointer: the arena id with

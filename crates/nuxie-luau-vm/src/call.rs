@@ -672,7 +672,24 @@ impl Core {
     #[inline]
     pub(crate) fn return_plain(&mut self, done: Frame, caller: Frame, first: usize, n: usize) {
         let func = done.func();
-        let (want, top) = match usize::try_from(done.nresults()) {
+        let nresults = done.nresults();
+        if nresults == 1 {
+            let v = if n >= 1 {
+                self.exec.stack.get(first).copied().unwrap_or_default()
+            } else {
+                Value::Nil
+            };
+            if let Some(slot) = self.exec.stack.get_mut(func) {
+                *slot = v;
+            }
+            self.exec.top = caller.top();
+            return;
+        }
+        if nresults == 0 {
+            self.exec.top = caller.top();
+            return;
+        }
+        let (want, top) = match usize::try_from(nresults) {
             Ok(want) => (want, caller.top()),
             Err(_) => (n, func.saturating_add(n)),
         };
@@ -753,6 +770,7 @@ impl Core {
         let argtop = base.saturating_add(nargs);
         self.ensure_stack(argtop.saturating_add(MIN_STACK))?;
         self.exec.top = argtop;
+        let bytes_before = self.heap.total_bytes();
         // Slots fit a `u32`: `Limits::max_stack_slots` is capped below it.
         self.frameless = u32::try_from(base).unwrap_or(0);
         let args = Args { base, nargs };
@@ -806,7 +824,9 @@ impl Core {
             }
             self.exec.top = func.saturating_add(n);
         }
-        self.safepoint();
+        if self.heap.total_bytes() > bytes_before {
+            self.safepoint();
+        }
         Ok(observed)
     }
 

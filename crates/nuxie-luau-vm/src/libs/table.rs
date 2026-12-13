@@ -148,6 +148,7 @@ fn concat(vm: &mut Core, host: &mut dyn Dispatch, args: Args) -> VmResult<usize>
     let default_last = len_of(vm, t);
     let last = vm.opt_integer(args, 4, default_last)?;
     let mut out = Vec::new();
+    let mut num_buf = [0u8; 32];
     let mut k = i;
     let mut steps = 0u32;
     while k <= last {
@@ -158,7 +159,9 @@ fn concat(vm: &mut Core, host: &mut dyn Dispatch, args: Args) -> VmResult<usize>
         let v = vm.heap.table(t).get_int(i64::from(k));
         match v {
             Value::String(id) => append(vm, &mut out, vm.heap.str_bytes(id))?,
-            Value::Number(n) => append(vm, &mut out, crate::num::num2str(n).as_bytes())?,
+            Value::Number(n) => {
+                append(vm, &mut out, crate::num::format_num_bytes(n, &mut num_buf))?;
+            }
             other => {
                 let tn = vm.obj_type_name(other);
                 return Err(vm.lib_error(format!(
@@ -183,22 +186,52 @@ fn move_elements(vm: &mut Core, t: TableId, f: i32, e: i32, to: i32) -> VmResult
     if f > e {
         return Ok(());
     }
-    let count = i64::from(e).saturating_sub(i64::from(f));
-    let step = |k: i64| -> (i64, i64) {
-        (
-            i64::from(f).saturating_add(k),
-            i64::from(to).saturating_add(k),
-        )
-    };
-    let order: Box<dyn Iterator<Item = i64>> = if to > f {
-        Box::new((0..=count).rev())
+    let f = i64::from(f);
+    let mut e = i64::from(e);
+    let to = i64::from(to);
+    // When shifting right for `table.insert`, the highest destination slot may
+    // sit at `array.len() + 1` and trigger C++'s `sizearray + 1` geometric
+    // rehash. Write that boundary element first so the remaining range fits in
+    // the grown array and shifts in one `copy_within`.
+    if to > f && f >= 1 && to >= 1 {
+        let len = e.saturating_sub(f).saturating_add(1);
+        let dst_end = to.saturating_add(len).saturating_sub(1);
+        let arr_len = vm.heap.table(t).array().len() as i64;
+        if dst_end == arr_len.saturating_add(1) {
+            let v = vm.heap.table(t).get_int(e);
+            vm.raw_set(t, Value::Number(dst_end as f64), v)?;
+            if e == f {
+                return Ok(());
+            }
+            e = e.saturating_sub(1);
+        }
+    }
+    if f >= 1 && to >= 1 {
+        let len = e.saturating_sub(f).saturating_add(1);
+        let arr_len = vm.heap.table(t).array().len() as i64;
+        if e <= arr_len && to.saturating_add(len).saturating_sub(1) <= arr_len {
+            let src_start = usize::try_from(f.saturating_sub(1)).unwrap_or(0);
+            let dst_start = usize::try_from(to.saturating_sub(1)).unwrap_or(0);
+            let n = usize::try_from(len).unwrap_or(0);
+            if vm
+                .heap
+                .copy_table_array_slice(t, src_start, t, dst_start, n)
+            {
+                return Ok(());
+            }
+        }
+    }
+    let count = e.saturating_sub(f);
+    if to > f {
+        for k in (0..=count).rev() {
+            let v = vm.heap.table(t).get_int(f.saturating_add(k));
+            vm.raw_set(t, Value::Number(to.saturating_add(k) as f64), v)?;
+        }
     } else {
-        Box::new(0..=count)
-    };
-    for k in order {
-        let (src, dst) = step(k);
-        let v = vm.heap.table(t).get_int(src);
-        vm.raw_set(t, Value::Number(dst as f64), v)?;
+        for k in 0..=count {
+            let v = vm.heap.table(t).get_int(f.saturating_add(k));
+            vm.raw_set(t, Value::Number(to.saturating_add(k) as f64), v)?;
+        }
     }
     Ok(())
 }
@@ -218,6 +251,16 @@ fn insert(vm: &mut Core, args: Args) -> VmResult<usize> {
         _ => return Err(vm.lib_error("wrong number of arguments to 'insert'")),
     };
     let v = vm.get(args.base.saturating_add(args.nargs).saturating_sub(1));
+    if !vm.heap.table(t).readonly
+        && pos >= 1
+        && let Ok(slot_idx) = usize::try_from(pos.saturating_sub(1))
+        && slot_idx < vm.heap.table(t).array().len()
+    {
+        if let Some(slot) = vm.heap.table_mut(t).array_mut().get_mut(slot_idx) {
+            *slot = v;
+        }
+        return Ok(0);
+    }
     rawseti(vm, t, pos, v)?;
     Ok(0)
 }
@@ -235,7 +278,14 @@ pub(crate) fn fast_insert(
     if nparams != 2 || nresults > 0 || vm.heap.table(t).readonly {
         return None;
     }
-    let pos = len_of(vm, t).saturating_add(1);
+    let n = vm.heap.table(t).len();
+    if n < vm.heap.table(t).array().len() {
+        if let Some(slot) = vm.heap.table_mut(t).array_mut().get_mut(n) {
+            *slot = a1;
+        }
+        return Some(0);
+    }
+    let pos = i32::try_from(n).unwrap_or(i32::MAX).saturating_add(1);
     vm.raw_set(t, Value::Number(f64::from(pos)), a1).ok()?;
     Some(0)
 }
@@ -250,6 +300,15 @@ fn remove(vm: &mut Core, args: Args) -> VmResult<usize> {
     let v = vm.heap.table(t).get_int(i64::from(pos));
     vm.push(v)?;
     move_elements(vm, t, pos.saturating_add(1), n, pos)?;
+    if !vm.heap.table(t).readonly
+        && let Ok(slot_idx) = usize::try_from(n.saturating_sub(1))
+        && slot_idx < vm.heap.table(t).array().len()
+    {
+        if let Some(slot) = vm.heap.table_mut(t).array_mut().get_mut(slot_idx) {
+            *slot = Value::Nil;
+        }
+        return Ok(1);
+    }
     rawseti(vm, t, n, Value::Nil)?;
     Ok(1)
 }
@@ -611,6 +670,52 @@ fn move_between(
         && r.t >= 1
         && r.f.saturating_sub(1).saturating_add(r.n) <= src_size
         && r.t.saturating_sub(1).saturating_add(r.n) <= dst_size;
+    if in_arrays
+        && let (Ok(src_start), Ok(dst_start), Ok(len)) = (
+            usize::try_from(r.f.saturating_sub(1)),
+            usize::try_from(r.t.saturating_sub(1)),
+            usize::try_from(r.n),
+        )
+    {
+        if !vm.interrupt_on || len <= 65_536 {
+            if vm.interrupt_on {
+                vm.interrupt(host)?;
+            }
+            if vm
+                .heap
+                .copy_table_array_slice(src, src_start, dst, dst_start, len)
+            {
+                return Ok(());
+            }
+        } else {
+            const CHUNK: usize = 65_536;
+            let mut remaining = len;
+            let mut offset = 0usize;
+            while remaining > 0 {
+                vm.interrupt(host)?;
+                let step = remaining.min(CHUNK);
+                let chunk_off = if backwards {
+                    remaining.saturating_sub(step)
+                } else {
+                    offset
+                };
+                if !vm.heap.copy_table_array_slice(
+                    src,
+                    src_start.saturating_add(chunk_off),
+                    dst,
+                    dst_start.saturating_add(chunk_off),
+                    step,
+                ) {
+                    break;
+                }
+                remaining = remaining.saturating_sub(step);
+                offset = offset.saturating_add(step);
+            }
+            if remaining == 0 {
+                return Ok(());
+            }
+        }
+    }
     if sparse && !in_arrays {
         return move_sparse(vm, src, dst, r);
     }

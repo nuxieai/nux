@@ -17,15 +17,16 @@
 //! the frame continues at the next one (C++ `luau_finishop`, which upstream
 //! needs only after a yield).
 
+use std::sync::atomic::AtomicU16;
+
 use crate::bytecode::{insn_a, insn_b, insn_c, insn_d, insn_e, insn_op, op};
 use crate::call::{CallMode, Exit, Flow, Wait};
 use crate::error::VmResult;
-use crate::heap::Upval;
-use crate::heap::{Function, LuaClosure};
+use crate::heap::{Function, Heap, LuaClosure, Upval};
 use crate::hosted::Dispatch;
 use crate::meta::{Arith, ConcatStep, Meta, MetaCall, Post};
 use crate::native::NativeFn;
-use crate::value::{FnId, LU_TAG_ITERATOR, TableId, UdId, Value};
+use crate::value::{FnId, LU_TAG_ITERATOR, StrId, TableId, UdId, Value};
 use crate::vm::{Core, Frame, MIN_STACK, WINDOW};
 
 /// The rest of an instruction that waits on a metamethod call: where its
@@ -89,6 +90,15 @@ fn number(v: Value) -> f64 {
     }
 }
 
+#[inline]
+fn vector_component_str(heap: &Heap, v: [f32; 3], key: StrId) -> Option<f64> {
+    let index = match heap.str_bytes(key) {
+        [c] => usize::from((c | b' ').checked_sub(b'x')?),
+        _ => return None,
+    };
+    v.get(index).map(|&c| f64::from(c))
+}
+
 impl Core {
     /// The `GETTABLEKS` vector fast path (C++ `lvmexecute.cpp`): a
     /// one-letter key `x`, `y` or `z`, either case, is that component.
@@ -97,11 +107,7 @@ impl Core {
         let Value::String(key) = key else {
             return None;
         };
-        let index = match self.heap.str_bytes(key) {
-            [c] => usize::from((c | b' ').checked_sub(b'x')?),
-            _ => return None,
-        };
-        v.get(index).map(|&c| f64::from(c))
+        vector_component_str(&self.heap, v, key)
     }
 
     /// The `GETTABLEKS` direct-field read: `Some` when `ud`'s tag has
@@ -473,6 +479,7 @@ impl Core {
         // The prototypes, held for the loop (heap.rs, "Prototypes"). Nothing
         // the loop runs adds one, but a newer table is picked up anyway.
         let mut protos = std::sync::Arc::clone(self.heap.proto_table());
+        let tm_index = self.tm(crate::vm::Tm::Index);
         'frame: loop {
             let Some(frame) = self.exec.frames.last() else {
                 return Ok(Exit::Returned);
@@ -490,16 +497,16 @@ impl Core {
             // `RETURN` to a plain Lua caller switch them in place
             // (docs/luau-safe-vm-call-path.md, 4.3) without leaving the
             // dispatch loop; everything else re-enters this loop. The loop
-            // carries the window, the code, the constants, `pc` and the
-            // closure (docs/luau-safe-vm-register-window.md, 4.2); what a
-            // general arm needs of the frame besides (`func`, `top`, the
-            // prototype) it reads from the frame on top, where it lives.
-            // `base` changes only with the running frame (`switch_to!`).
+            // carries the window, the code, the inline cache, the constants,
+            // `pc`, the closure, its env and `frame_top`.
             let proto = protos.get(proto_id);
             let mut closure = frame.closure;
+            let mut env_id = self.closure_env(closure);
             let mut base = frame.base();
+            let mut frame_top = frame.top();
             let mut pc = frame.savedpc();
             let mut code: &[u32] = &proto.code;
+            let mut ic: &[AtomicU16] = &proto.ic;
             let mut k: &[Value] = &proto.k;
 
             // Switches the locals to frame `$frame` running `$proto` from
@@ -509,9 +516,12 @@ impl Core {
                     let frame: Frame = $frame;
                     let proto = $proto;
                     closure = frame.closure;
+                    env_id = self.closure_env(closure);
                     base = frame.base();
+                    frame_top = frame.top();
                     pc = $pc;
                     code = &proto.code;
+                    ic = &proto.ic;
                     k = &proto.k;
                 }};
             }
@@ -543,31 +553,23 @@ impl Core {
                     code.get(pc).copied().unwrap_or(0)
                 };
             }
-            // A `FASTCALL*` form: builtin `$id`, the `CALL` at `$call_at`,
-            // and the arguments with their count (`$args`, given the
-            // `CALL`'s result register and word).
-            macro_rules! fastcall {
-                ($id:expr, $call_at:expr, |$ra:ident, $call:ident| $args:expr) => {{
+            // Slow-path fallback for `FASTCALL*` when `safeenv` and
+            // `insn_op(call) == op::CALL` have already been verified.
+            macro_rules! fastcall_checked {
+                ($id:expr, $call_at:expr, $call:expr, $args:expr) => {{
                     if let Some(fast) = crate::fastcall::entry($id) {
-                        // The running closure's environment's flag, read
-                        // where it lives each time (no cached copy).
-                        let fast_safe = self.heap.table(self.closure_env(closure)).safeenv;
-                        let call_at: usize = $call_at;
-                        let $call = code.get(call_at).copied().unwrap_or(0);
-                        if fast_safe && insn_op($call) == op::CALL {
-                            let $ra = base.saturating_add(usize::from(insn_a($call)));
-                            let nresults = i32::from(insn_c($call)).saturating_sub(1);
-                            let (args, nparams): ([Value; 3], usize) = $args;
-                            if let Some(n) = (fast.f)(self, $ra, nresults, args, nparams) {
-                                self.exec.top = if nresults < 0 {
-                                    $ra.saturating_add(n)
-                                } else {
-                                    top_frame!().top()
-                                };
-                                pc = call_at.saturating_add(1);
-                                if fast.allocates {
-                                    self.safepoint();
-                                }
+                        let ra = base.saturating_add(usize::from(insn_a($call)));
+                        let nresults = i32::from(insn_c($call)).saturating_sub(1);
+                        let (args, nparams): ([Value; 3], usize) = $args;
+                        if let Some(n) = (fast.f)(self, ra, nresults, args, nparams) {
+                            self.exec.top = if nresults < 0 {
+                                ra.saturating_add(n)
+                            } else {
+                                frame_top
+                            };
+                            pc = $call_at.saturating_add(1);
+                            if fast.allocates {
+                                self.safepoint();
                             }
                         }
                     }
@@ -677,55 +679,184 @@ impl Core {
                     // aux word is the aux word itself (upstream: `skip = C -
                     // 1` after `pc++` past aux).
                     op::FASTCALL => {
+                        if !self.heap.table(env_id).safeenv {
+                            continue;
+                        }
+                        let call_at = pc.saturating_add(usize::from(c));
+                        let call = code.get(call_at).copied().unwrap_or(0);
+                        if insn_op(call) != op::CALL {
+                            continue;
+                        }
                         sync_pc!();
-                        fastcall!(a, pc.saturating_add(usize::from(c)), |ra, call| {
-                            let nparams = match insn_b(call) {
-                                0 => self.exec.top.saturating_sub(ra.saturating_add(1)),
-                                nb => usize::from(nb).saturating_sub(1),
-                            };
-                            let arg = |i: usize| self.get(ra.saturating_add(i));
-                            ([arg(1), arg(2), arg(3)], nparams)
-                        })
+                        let ra = base.saturating_add(usize::from(insn_a(call)));
+                        let nparams = match insn_b(call) {
+                            0 => self.exec.top.saturating_sub(ra.saturating_add(1)),
+                            nb => usize::from(nb).saturating_sub(1),
+                        };
+                        let arg = |i: usize| self.get(ra.saturating_add(i));
+                        let args = ([arg(1), arg(2), arg(3)], nparams);
+                        fastcall_checked!(a, call_at, call, args);
                     }
-                    // The other forms read their arguments from the window,
-                    // then run the body as a general arm.
+                    // The other forms read their arguments from the window;
+                    // pure builtins run inline inside the register window
+                    // without dropping `regs` or making an indirect call.
                     op::FASTCALL1 => {
-                        let args = ([r!(b), Value::Nil, Value::Nil], 1);
+                        if !self.heap.table(env_id).safeenv {
+                            continue;
+                        }
+                        let call_at = pc.saturating_add(usize::from(c));
+                        let call = code.get(call_at).copied().unwrap_or(0);
+                        if insn_op(call) != op::CALL {
+                            continue;
+                        }
+                        let a0 = r!(b);
+                        let nres_byte = insn_c(call);
+                        if a == 1 && nres_byte == 1 && a0.truthy() {
+                            self.exec.top = frame_top;
+                            pc = call_at.saturating_add(1);
+                            continue;
+                        }
+                        if nres_byte <= 2
+                            && let Some(val) = crate::fastcall::try_inline1(a, a0, &self.heap)
+                        {
+                            let ra = insn_a(call);
+                            set_r!(ra, val);
+                            self.exec.top = if nres_byte == 0 {
+                                base.saturating_add(usize::from(ra)).saturating_add(1)
+                            } else {
+                                frame_top
+                            };
+                            pc = call_at.saturating_add(1);
+                            continue;
+                        }
+                        let args = ([a0, Value::Nil, Value::Nil], 1);
                         sync_pc!();
-                        fastcall!(a, pc.saturating_add(usize::from(c)), |_ra, _call| args)
+                        fastcall_checked!(a, call_at, call, args);
                     }
                     op::FASTCALL2 => {
                         let aux = aux!();
-                        let args = ([r!(b), r!(aux as u8), Value::Nil], 2);
-                        sync_pc!();
                         pc = pc.saturating_add(1);
-                        fastcall!(
-                            a,
-                            pc.saturating_add(usize::from(c)).saturating_sub(1),
-                            |_ra, _call| args
-                        )
+                        if !self.heap.table(env_id).safeenv {
+                            continue;
+                        }
+                        let call_at = pc.saturating_add(usize::from(c)).saturating_sub(1);
+                        let call = code.get(call_at).copied().unwrap_or(0);
+                        if insn_op(call) != op::CALL {
+                            continue;
+                        }
+                        let a0 = r!(b);
+                        let a1 = r!(aux as u8);
+                        let nres_byte = insn_c(call);
+                        if a == 52 && nres_byte <= 1 {
+                            if let Value::Table(t) = a0
+                                && !self.heap.table(t).readonly
+                            {
+                                let n = self.heap.table(t).len();
+                                if n < self.heap.table(t).array().len() {
+                                    if let Some(slot) =
+                                        self.heap.table_mut(t).array_mut().get_mut(n)
+                                    {
+                                        *slot = a1;
+                                    }
+                                    self.exec.top = if nres_byte == 0 {
+                                        base.saturating_add(usize::from(insn_a(call)))
+                                    } else {
+                                        frame_top
+                                    };
+                                    pc = call_at.saturating_add(1);
+                                    continue;
+                                }
+                            }
+                        } else if nres_byte <= 2
+                            && let Some(val) = crate::fastcall::try_inline2(a, a0, a1, &self.heap)
+                        {
+                            let ra = insn_a(call);
+                            set_r!(ra, val);
+                            self.exec.top = if nres_byte == 0 {
+                                base.saturating_add(usize::from(ra)).saturating_add(1)
+                            } else {
+                                frame_top
+                            };
+                            pc = call_at.saturating_add(1);
+                            continue;
+                        }
+                        let args = ([a0, a1, Value::Nil], 2);
+                        sync_pc!();
+                        fastcall_checked!(a, call_at, call, args);
                     }
                     op::FASTCALL2K => {
                         let aux = aux!();
-                        let args = ([r!(b), kst!(aux), Value::Nil], 2);
-                        sync_pc!();
                         pc = pc.saturating_add(1);
-                        fastcall!(
-                            a,
-                            pc.saturating_add(usize::from(c)).saturating_sub(1),
-                            |_ra, _call| args
-                        )
+                        if !self.heap.table(env_id).safeenv {
+                            continue;
+                        }
+                        let call_at = pc.saturating_add(usize::from(c)).saturating_sub(1);
+                        let call = code.get(call_at).copied().unwrap_or(0);
+                        if insn_op(call) != op::CALL {
+                            continue;
+                        }
+                        let a0 = r!(b);
+                        let a1 = kst!(aux);
+                        let nres_byte = insn_c(call);
+                        if nres_byte <= 2
+                            && let Some(val) = crate::fastcall::try_inline2(a, a0, a1, &self.heap)
+                        {
+                            let ra = insn_a(call);
+                            set_r!(ra, val);
+                            self.exec.top = if nres_byte == 0 {
+                                base.saturating_add(usize::from(ra)).saturating_add(1)
+                            } else {
+                                frame_top
+                            };
+                            pc = call_at.saturating_add(1);
+                            continue;
+                        }
+                        let args = ([a0, a1, Value::Nil], 2);
+                        sync_pc!();
+                        fastcall_checked!(a, call_at, call, args);
                     }
                     op::FASTCALL3 => {
                         let aux = aux!();
-                        let args = ([r!(b), r!(aux as u8), r!((aux >> 8) as u8)], 3);
-                        sync_pc!();
                         pc = pc.saturating_add(1);
-                        fastcall!(
-                            a,
-                            pc.saturating_add(usize::from(c)).saturating_sub(1),
-                            |_ra, _call| args
-                        )
+                        if !self.heap.table(env_id).safeenv {
+                            continue;
+                        }
+                        let call_at = pc.saturating_add(usize::from(c)).saturating_sub(1);
+                        let call = code.get(call_at).copied().unwrap_or(0);
+                        if insn_op(call) != op::CALL {
+                            continue;
+                        }
+                        let a0 = r!(b);
+                        let a1 = r!(aux as u8);
+                        let a2 = r!((aux >> 8) as u8);
+                        let nres_byte = insn_c(call);
+                        if nres_byte <= 1
+                            && crate::fastcall::try_inline3_write(a, a0, a1, a2, &mut self.heap)
+                        {
+                            self.exec.top = if nres_byte == 0 {
+                                base.saturating_add(usize::from(insn_a(call)))
+                            } else {
+                                frame_top
+                            };
+                            pc = call_at.saturating_add(1);
+                            continue;
+                        }
+                        if nres_byte <= 2
+                            && let Some(val) = crate::fastcall::try_inline3(a, a0, a1, a2)
+                        {
+                            let ra = insn_a(call);
+                            set_r!(ra, val);
+                            self.exec.top = if nres_byte == 0 {
+                                base.saturating_add(usize::from(ra)).saturating_add(1)
+                            } else {
+                                frame_top
+                            };
+                            pc = call_at.saturating_add(1);
+                            continue;
+                        }
+                        let args = ([a0, a1, a2], 3);
+                        sync_pc!();
+                        fastcall_checked!(a, call_at, call, args);
                     }
                     op::LOADNIL => {
                         set_r!(a, Value::Nil);
@@ -755,14 +886,25 @@ impl Core {
                         continue;
                     }
                     op::GETGLOBAL => {
-                        sync_pc!();
+                        let insn_pc = pc.wrapping_sub(1);
                         let key = kst!(aux!());
+                        if let Value::String(key_id) = key {
+                            let v = self
+                                .heap
+                                .table(env_id)
+                                .get_str_cached(key_id, ic.get(insn_pc));
+                            if !v.is_nil() {
+                                set_r!(a, v);
+                                pc = pc.saturating_add(1);
+                                continue;
+                            }
+                        }
+                        sync_pc!();
                         pc = pc.saturating_add(1);
-                        let env = self.closure_env(closure);
-                        let v = self.heap.table(env).get(key);
+                        let v = self.heap.table(env_id).get(key);
                         let v = if v.is_nil() {
                             meta!(
-                                self.get_table_step(Value::Table(env), key)?,
+                                self.get_table_step(Value::Table(env_id), key)?,
                                 FinishKind::Store(a),
                                 pc
                             )
@@ -841,32 +983,44 @@ impl Core {
                         self.close_upvals(base.saturating_add(usize::from(a)));
                     }
                     op::GETIMPORT => {
-                        sync_pc!();
                         let kv = kst!(insn_d(insn));
+                        if !kv.is_nil() && self.heap.table(env_id).safeenv {
+                            set_r!(a, kv);
+                            pc = pc.saturating_add(1);
+                            continue;
+                        }
+                        sync_pc!();
                         let aux = aux!();
                         pc = pc.saturating_add(1);
-                        let env = self.closure_env(closure);
-                        if !kv.is_nil() && self.heap.table(env).safeenv {
-                            set_reg!(a, kv);
-                        } else {
-                            // C++ `luaV_getimport` with `propagatenil` false.
-                            match self.import_steps(k, aux, 0, Value::Table(env))? {
-                                Ok(v) => set_reg!(a, v),
-                                Err((call, done)) => {
-                                    self.push_meta(call, FinishKind::Import { a, aux, done }, pc)?;
-                                    continue 'frame;
-                                }
+                        // C++ `luaV_getimport` with `propagatenil` false.
+                        match self.import_steps(k, aux, 0, Value::Table(env_id))? {
+                            Ok(v) => set_reg!(a, v),
+                            Err((call, done)) => {
+                                self.push_meta(call, FinishKind::Import { a, aux, done }, pc)?;
+                                continue 'frame;
                             }
                         }
                     }
                     // Tables beside the window (4.4): a raw read that finds a
-                    // value, or a store to a key that holds one, by heap
-                    // field. Nil, another receiver, a read-only table and a
-                    // new key take the general arm.
+                    // value (or nil on a table without a metatable), or an
+                    // in-place store, directly in the register window.
                     op::GETTABLE => {
                         if let Value::Table(t) = r!(b) {
-                            let v = self.heap.table(t).get(r!(c));
-                            if !v.is_nil() {
+                            let table = self.heap.table(t);
+                            let key = r!(c);
+                            if let Value::Number(n) = key {
+                                let i = n as i32;
+                                if f64::from(i) == n
+                                    && i >= 1
+                                    && let Some(&v) = table.array().get(i.wrapping_sub(1) as usize)
+                                    && (!v.is_nil() || table.meta.is_none())
+                                {
+                                    set_r!(a, v);
+                                    continue;
+                                }
+                            }
+                            let v = table.get(key);
+                            if !v.is_nil() || table.meta.is_none() {
                                 set_r!(a, v);
                                 continue;
                             }
@@ -882,7 +1036,19 @@ impl Core {
                     op::SETTABLE => {
                         if let Value::Table(t) = r!(b) {
                             let v = r!(a);
-                            if let Some(slot) = self.heap.table_slot_mut(t, r!(c)) {
+                            let key = r!(c);
+                            if let Value::Number(n) = key {
+                                let i = n as i32;
+                                if f64::from(i) == n
+                                    && i >= 1
+                                    && let Some(slot) = self
+                                        .heap
+                                        .table_array_slot_mut(t, i.wrapping_sub(1) as usize)
+                                {
+                                    *slot = v;
+                                    continue;
+                                }
+                            } else if let Some(slot) = self.heap.table_slot_mut(t, key) {
                                 *slot = v;
                                 continue;
                             }
@@ -895,23 +1061,57 @@ impl Core {
                         );
                     }
                     op::GETTABLEKS => {
-                        // The table whose raw lookup missed, if the arm
-                        // made one: its `__index` chain starts at the
-                        // metatable below.
+                        let insn_pc = pc.wrapping_sub(1);
+                        let key = kst!(aux!());
+                        let rb = r!(b);
                         let mut missed = None;
-                        if let Value::Table(t) = r!(b)
-                            && let Value::String(key) = kst!(aux!())
-                        {
-                            let v = self.heap.table(t).get_str(key);
-                            if !v.is_nil() {
-                                set_r!(a, v);
-                                pc = pc.saturating_add(1);
-                                continue;
+                        if let Value::String(key_id) = key {
+                            match rb {
+                                Value::Table(t) => {
+                                    let table = self.heap.table(t);
+                                    let v = table.get_str_cached(key_id, ic.get(insn_pc));
+                                    if !v.is_nil() {
+                                        set_r!(a, v);
+                                        pc = pc.saturating_add(1);
+                                        continue;
+                                    }
+                                    match table.meta {
+                                        None => {
+                                            set_r!(a, Value::Nil);
+                                            pc = pc.saturating_add(1);
+                                            continue;
+                                        }
+                                        Some(mt) => {
+                                            if let Value::Table(idx_t) =
+                                                self.heap.table(mt).get_str(tm_index)
+                                            {
+                                                let mv = self
+                                                    .heap
+                                                    .table(idx_t)
+                                                    .get_str_cached(key_id, ic.get(pc));
+                                                if !mv.is_nil() {
+                                                    set_r!(a, mv);
+                                                    pc = pc.saturating_add(1);
+                                                    continue;
+                                                }
+                                            }
+                                            missed = Some(t);
+                                        }
+                                    }
+                                }
+                                Value::Vector(vec) => {
+                                    // C++ GETTABLEKS reads x/y/z (either case)
+                                    // before any metatable.
+                                    if let Some(x) = vector_component_str(&self.heap, vec, key_id) {
+                                        set_r!(a, Value::Number(x));
+                                        pc = pc.saturating_add(1);
+                                        continue;
+                                    }
+                                }
+                                _ => {}
                             }
-                            missed = Some(t);
                         }
                         sync_pc!();
-                        let key = kst!(aux!());
                         pc = pc.saturating_add(1);
                         let object = reg!(b);
                         // Lane 6: a userdata tag's direct-field getter
@@ -923,9 +1123,6 @@ impl Core {
                         } else if let Value::Vector(v) = object
                             && let Some(x) = self.vector_component(v, key)
                         {
-                            // C++ GETTABLEKS reads x/y/z (either case)
-                            // before any metatable, so a host vector
-                            // metatable cannot hide them.
                             set_reg!(a, Value::Number(x));
                         } else {
                             let step = match missed {
@@ -937,11 +1134,14 @@ impl Core {
                         }
                     }
                     op::SETTABLEKS => {
+                        let insn_pc = pc.wrapping_sub(1);
                         if let Value::Table(t) = r!(b)
                             && let Value::String(key) = kst!(aux!())
                         {
                             let v = r!(a);
-                            if let Some(slot) = self.heap.table_str_slot_mut(t, key) {
+                            if let Some(slot) =
+                                self.heap.table_str_slot_mut_cached(t, key, ic.get(insn_pc))
+                            {
                                 *slot = v;
                                 pc = pc.saturating_add(1);
                                 continue;
@@ -958,10 +1158,19 @@ impl Core {
                     }
                     op::GETTABLEN => {
                         if let Value::Table(t) = r!(b) {
-                            let v = self.heap.table(t).get_int(i64::from(c).saturating_add(1));
-                            if !v.is_nil() {
-                                set_r!(a, v);
-                                continue;
+                            let table = self.heap.table(t);
+                            let idx = usize::from(c);
+                            if let Some(&v) = table.array().get(idx) {
+                                if !v.is_nil() || table.meta.is_none() {
+                                    set_r!(a, v);
+                                    continue;
+                                }
+                            } else {
+                                let v = table.get_int(i64::from(c).saturating_add(1));
+                                if !v.is_nil() || table.meta.is_none() {
+                                    set_r!(a, v);
+                                    continue;
+                                }
                             }
                         }
                         sync_pc!();
@@ -972,8 +1181,7 @@ impl Core {
                     op::SETTABLEN => {
                         if let Value::Table(t) = r!(b) {
                             let v = r!(a);
-                            let key = Value::Number(f64::from(c) + 1.0);
-                            if let Some(slot) = self.heap.table_slot_mut(t, key) {
+                            if let Some(slot) = self.heap.table_array_slot_mut(t, usize::from(c)) {
                                 *slot = v;
                                 continue;
                             }
@@ -1083,9 +1291,27 @@ impl Core {
                         }
                     }
                     op::NAMECALL => {
-                        sync_pc!();
+                        let insn_pc = pc.wrapping_sub(1);
                         let kidx = aux!();
                         let key = kst!(kidx);
+                        let rb = r!(b);
+                        if let (Value::Table(t), Value::String(key_id)) = (rb, key) {
+                            let table = self.heap.table(t);
+                            let mut v = table.get_str_cached(key_id, ic.get(insn_pc));
+                            if v.is_nil()
+                                && let Some(mt) = table.meta
+                                && let Value::Table(idx_t) = self.heap.table(mt).get_str(tm_index)
+                            {
+                                v = self.heap.table(idx_t).get_str_cached(key_id, ic.get(pc));
+                            }
+                            if !v.is_nil() {
+                                set_r!(a.wrapping_add(1), rb);
+                                set_r!(a, v);
+                                pc = pc.saturating_add(1);
+                                continue;
+                            }
+                        }
+                        sync_pc!();
                         pc = pc.saturating_add(1);
                         let rb = reg!(b);
                         if let Value::Table(t) = rb {
@@ -1093,7 +1319,7 @@ impl Core {
                             set_reg!(usize::from(a).saturating_add(1), rb);
                             let v = if v.is_nil() {
                                 meta!(
-                                    self.get_table_step(rb, key)?,
+                                    self.get_table_miss_step(t, key)?,
                                     FinishKind::NameCall { a, key: kidx },
                                     pc
                                 )
@@ -1131,7 +1357,9 @@ impl Core {
                         // The callee is read from the window (4.6).
                         let callee_value = r!(a);
                         sync_pc!();
-                        self.interrupt(host)?;
+                        if self.interrupt_on {
+                            self.interrupt(host)?;
+                        }
                         if insn_op(insn) == op::CALLFB {
                             pc = pc.saturating_add(1);
                             self.exec.pc = pc;
@@ -1181,10 +1409,12 @@ impl Core {
                                             (id, func),
                                             nargs,
                                             nresults,
-                                            top_frame!().top(),
+                                            frame_top,
                                         )? {
                                             continue 'frame;
                                         }
+                                        // `setfenv` may have changed the running closure's env.
+                                        env_id = self.closure_env(closure);
                                         regs = window!();
                                         continue;
                                     }
@@ -1214,14 +1444,18 @@ impl Core {
                         // A native callee runs now; one that returns plainly
                         // leaves this frame running (`deliver` reset `top`).
                         match self.step_native(host)? {
-                            Flow::Inline => {}
+                            Flow::Inline => {
+                                env_id = self.closure_env(closure);
+                            }
                             Flow::Continue => continue 'frame,
                             Flow::Exit(exit) => return Ok(exit),
                         }
                     }
                     op::RETURN => {
                         sync_pc!();
-                        self.interrupt(host)?;
+                        if self.interrupt_on {
+                            self.interrupt(host)?;
+                        }
                         let ra = base.saturating_add(usize::from(a));
                         let n = if b == 0 {
                             self.exec.top.saturating_sub(ra)
@@ -1488,7 +1722,7 @@ impl Core {
                         let first = base.saturating_add(usize::from(b));
                         let count = if c == 0 {
                             let n = self.exec.top.saturating_sub(first);
-                            self.exec.top = top_frame!().top();
+                            self.exec.top = frame_top;
                             n
                         } else {
                             usize::from(c).saturating_sub(1)
@@ -1509,15 +1743,22 @@ impl Core {
                             if last > self.heap.table(t).array().len() {
                                 self.resize_array(t, last)?;
                             }
-                            for i in 0..count {
-                                let v = self.get(first.saturating_add(i));
-                                if let Some(slot) = self
-                                    .heap
-                                    .table_mut(t)
-                                    .array_mut()
-                                    .get_mut(start.saturating_add(i))
-                                {
-                                    *slot = v;
+                            if let (Some(src), Some(dst)) = (
+                                self.exec.stack.get(first..first.saturating_add(count)),
+                                self.heap.table_mut(t).array_mut().get_mut(start..last),
+                            ) {
+                                dst.copy_from_slice(src);
+                            } else {
+                                for i in 0..count {
+                                    let v = self.get(first.saturating_add(i));
+                                    if let Some(slot) = self
+                                        .heap
+                                        .table_mut(t)
+                                        .array_mut()
+                                        .get_mut(start.saturating_add(i))
+                                    {
+                                        *slot = v;
+                                    }
                                 }
                             }
                         }
@@ -1605,14 +1846,14 @@ impl Core {
                         pc = jump(pc, insn_d(insn));
                     }
                     op::FORGLOOP => {
-                        sync_pc!();
-                        self.interrupt(host)?;
+                        if self.interrupt_on {
+                            sync_pc!();
+                            self.interrupt(host)?;
+                            regs = window!();
+                        }
                         let aux = aux!();
-                        let ra = usize::from(a);
-                        if let (Value::Nil, Value::Table(t)) =
-                            (reg!(ra), reg!(ra.saturating_add(1)))
-                        {
-                            let index = match reg!(ra.saturating_add(2)) {
+                        if let (Value::Nil, Value::Table(t)) = (r!(a), r!(a.wrapping_add(1))) {
+                            let index = match r!(a.wrapping_add(2)) {
                                 Value::LightUserdata(p, _) => {
                                     usize::try_from(p).unwrap_or(usize::MAX)
                                 }
@@ -1621,58 +1862,68 @@ impl Core {
                             let vars = aux as i32;
                             if vars > 2 {
                                 for i in 2..vars.unsigned_abs() as usize {
-                                    set_reg!(ra.saturating_add(3).saturating_add(i), Value::Nil);
+                                    set_r!(a.wrapping_add(3).wrapping_add(i as u8), Value::Nil);
                                 }
                             }
                             let table = self.heap.table(t);
-                            if vars < 0 && table.array().get(index).is_none_or(|v| v.is_nil()) {
-                                pc = pc.saturating_add(1);
-                                regs = window!();
+                            if vars < 0 {
+                                if let Some(&value) = table.array().get(index)
+                                    && !value.is_nil()
+                                {
+                                    let next = index.saturating_add(1);
+                                    set_r!(
+                                        a.wrapping_add(2),
+                                        Value::LightUserdata(next as u64, LU_TAG_ITERATOR)
+                                    );
+                                    set_r!(a.wrapping_add(3), Value::Number(next as f64));
+                                    if (aux & 0xff) >= 2 {
+                                        set_r!(a.wrapping_add(4), value);
+                                    }
+                                    pc = jump(pc, insn_d(insn));
+                                } else {
+                                    pc = pc.saturating_add(1);
+                                }
                                 continue;
                             }
                             match table.next_from(index) {
                                 Some((next, key, value)) => {
-                                    set_reg!(
-                                        ra.saturating_add(2),
+                                    set_r!(
+                                        a.wrapping_add(2),
                                         Value::LightUserdata(next as u64, LU_TAG_ITERATOR)
                                     );
-                                    set_reg!(ra.saturating_add(3), key);
+                                    set_r!(a.wrapping_add(3), key);
                                     if (aux & 0xff) >= 2 {
-                                        set_reg!(ra.saturating_add(4), value);
+                                        set_r!(a.wrapping_add(4), value);
                                     }
                                     pc = jump(pc, insn_d(insn));
                                 }
                                 None => pc = pc.saturating_add(1),
                             }
-                        } else {
-                            let call = base.saturating_add(ra).saturating_add(3);
-                            let func = reg!(ra);
-                            let state = reg!(ra.saturating_add(1));
-                            let control = reg!(ra.saturating_add(2));
-                            self.ensure_stack(call.saturating_add(3).saturating_add(MIN_STACK))?;
-                            self.set(call.saturating_add(2), control);
-                            self.set(call.saturating_add(1), state);
-                            self.set(call, func);
-                            self.exec.top = call.saturating_add(3);
-                            // C++ `luaD_performcall`: counted, and yieldable.
-                            let finish = Finish {
-                                kind: FinishKind::ForGLoop {
-                                    a,
-                                    target: jump(pc, insn_d(insn)),
-                                },
-                                post: Post::Value,
-                                pc: pc.saturating_add(1),
-                            };
-                            let nresults = (aux & 0xff) as i32;
-                            self.wait_then_call(
-                                finish,
-                                call,
-                                2,
-                                nresults,
-                                CallMode::CountedYieldable,
-                            )?;
-                            continue 'frame;
+                            continue;
                         }
+                        sync_pc!();
+                        let ra = usize::from(a);
+                        let call = base.saturating_add(ra).saturating_add(3);
+                        let func = reg!(ra);
+                        let state = reg!(ra.saturating_add(1));
+                        let control = reg!(ra.saturating_add(2));
+                        self.ensure_stack(call.saturating_add(3).saturating_add(MIN_STACK))?;
+                        self.set(call.saturating_add(2), control);
+                        self.set(call.saturating_add(1), state);
+                        self.set(call, func);
+                        self.exec.top = call.saturating_add(3);
+                        // C++ `luaD_performcall`: counted, and yieldable.
+                        let finish = Finish {
+                            kind: FinishKind::ForGLoop {
+                                a,
+                                target: jump(pc, insn_d(insn)),
+                            },
+                            post: Post::Value,
+                            pc: pc.saturating_add(1),
+                        };
+                        let nresults = (aux & 0xff) as i32;
+                        self.wait_then_call(finish, call, 2, nresults, CallMode::CountedYieldable)?;
+                        continue 'frame;
                     }
                     o @ (op::FORGPREP_INEXT | op::FORGPREP_NEXT) => {
                         sync_pc!();

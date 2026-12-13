@@ -14,6 +14,8 @@ pub(crate) mod load;
 pub(crate) mod validate;
 pub(crate) mod verify;
 
+use std::sync::atomic::{AtomicU16, Ordering};
+
 use crate::value::{ProtoId, StrId, Value};
 
 pub const VERSION_MIN: u8 = 3;
@@ -355,14 +357,20 @@ impl LineInfo {
     }
 }
 
-/// A function prototype, immutable once loaded and verified.
-#[derive(Clone, Debug, Default)]
+/// A function prototype, immutable once loaded and verified (except its
+/// relaxed-atomic inline slot cache `ic`).
+#[derive(Debug, Default)]
 pub(crate) struct Proto {
     pub(crate) maxstacksize: u8,
     pub(crate) numparams: u8,
     pub(crate) nups: u8,
     pub(crate) is_vararg: bool,
     pub(crate) code: Box<[u32]>,
+    /// Per-instruction-word inline hash slot cache (`GETTABLEKS`, `SETTABLEKS`,
+    /// `NAMECALL`, `GETGLOBAL`). Two-word ops (`insn_pc`, `aux_pc`) get two
+    /// slots: `ic[insn_pc]` for the table itself and `ic[aux_pc]` for a
+    /// metatable `__index` table.
+    pub(crate) ic: Box<[AtomicU16]>,
     pub(crate) k: Box<[Value]>,
     pub(crate) children: Box<[ProtoId]>,
     /// The chunk name the proto was loaded under (C++ `source`).
@@ -370,6 +378,29 @@ pub(crate) struct Proto {
     pub(crate) debugname: Option<StrId>,
     pub(crate) linedefined: u32,
     pub(crate) lineinfo: Option<LineInfo>,
+}
+
+impl Clone for Proto {
+    fn clone(&self) -> Self {
+        Self {
+            maxstacksize: self.maxstacksize,
+            numparams: self.numparams,
+            nups: self.nups,
+            is_vararg: self.is_vararg,
+            code: self.code.clone(),
+            ic: self
+                .ic
+                .iter()
+                .map(|slot| AtomicU16::new(slot.load(Ordering::Relaxed)))
+                .collect(),
+            k: self.k.clone(),
+            children: self.children.clone(),
+            source: self.source,
+            debugname: self.debugname,
+            linedefined: self.linedefined,
+            lineinfo: self.lineinfo.clone(),
+        }
+    }
 }
 
 impl Proto {
