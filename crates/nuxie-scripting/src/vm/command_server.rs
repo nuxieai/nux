@@ -28,7 +28,7 @@ impl PersistentRenderContext {
             Error::runtime("scripted files require a PersistentFactory renderer context")
         })?;
         let candidate_identity = candidate.identity();
-        let mut installed = self.context.borrow_mut();
+        let mut installed = crate::SafeRefCell::safe_borrow_mut(&self.context)?;
         match installed.as_ref() {
             None => {
                 *installed = Some(candidate);
@@ -49,7 +49,9 @@ impl PersistentRenderContext {
     /// reaching a factory from another device domain. (The host's
     /// `route_to_import_factory` has no error channel to report it sooner.)
     pub(crate) fn adopt(&self, factory: &mut dyn RenderFactory) {
-        *self.context.borrow_mut() = factory.persistent_context();
+        if let Ok(mut installed) = self.context.try_borrow_mut() {
+            *installed = factory.persistent_context();
+        }
     }
 
     /// Verify a callback adapter still carries the factory installed before
@@ -58,7 +60,7 @@ impl PersistentRenderContext {
         let candidate = factory.persistent_context().ok_or_else(|| {
             Error::runtime("scripted files require a PersistentFactory renderer context")
         })?;
-        let installed = self.context.borrow();
+        let installed = crate::SafeRefCell::safe_borrow(&self.context)?;
         match installed.as_ref() {
             Some(current) if current.identity() == candidate.identity() => Ok(()),
             Some(_) => Err(Error::runtime(
@@ -74,7 +76,7 @@ impl PersistentRenderContext {
         &self,
         f: impl FnOnce(&mut dyn RenderFactory) -> Result<R>,
     ) -> Result<R> {
-        let context = self.context.borrow().clone();
+        let context = crate::SafeRefCell::safe_borrow(&self.context)?.clone();
         let Some(mut context) = context else {
             return Err(Error::runtime(
                 "renderer resource allocation requires the VM's persistent render context",
@@ -89,7 +91,7 @@ impl PersistentRenderContext {
         &self,
         f: impl FnOnce(&mut dyn RenderFactory) -> R,
     ) -> Option<R> {
-        let mut context = self.context.borrow().clone()?;
+        let mut context = self.context.try_borrow().ok()?.clone()?;
         Some(f(&mut context))
     }
 }

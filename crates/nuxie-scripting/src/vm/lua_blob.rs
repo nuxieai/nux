@@ -56,7 +56,7 @@ impl ScriptedBlobAssets {
     }
 
     pub(super) fn register(&self, name: &str, short_name: &str, bytes: &[u8]) -> Result<()> {
-        self.assets.borrow_mut().push(Rc::new(ScriptedBlobData {
+        crate::SafeRefCell::safe_borrow_mut(&self.assets)?.push(Rc::new(ScriptedBlobData {
             name: name.to_owned(),
             asset: Arc::new(RuntimeBlobAsset::new(short_name, Arc::from(bytes))),
         }));
@@ -70,7 +70,7 @@ impl ScriptedBlobAssets {
         let reference = ScopedAssetReference::new(lua, name);
         let mut best_rank = 0;
         let mut asset = None;
-        for candidate in assets.assets.borrow().iter() {
+        for candidate in crate::SafeRefCell::safe_borrow(&assets.assets)?.iter() {
             let rank = reference.rank(&candidate.name, candidate.asset.name());
             if rank > best_rank && !candidate.asset.bytes().is_empty() {
                 best_rank = rank;

@@ -367,7 +367,9 @@ impl Drop for Owner {
         #[cfg(target_arch = "wasm32")]
         if let Some(id) = self.web_id {
             WEB_OWNERS.with(|owners| {
-                owners.borrow_mut().remove(&id);
+                if let Ok(mut owners) = owners.try_borrow_mut() {
+                    owners.remove(&id);
+                }
             });
             let _ = super::luau_audio_web::request(
                 serde_json::json!({"op":"processor.release","id":id}),
@@ -381,8 +383,12 @@ thread_local! {
 }
 #[cfg(target_arch = "wasm32")]
 pub(super) fn browser_notify(id: u32) {
-    let owner =
-        WEB_OWNERS.with(|owners| owners.borrow().get(&id).and_then(std::sync::Weak::upgrade));
+    let owner = WEB_OWNERS.with(|owners| {
+        owners
+            .try_borrow()
+            .ok()
+            .and_then(|owners| owners.get(&id).and_then(std::sync::Weak::upgrade))
+    });
     if let Some(owner) = owner {
         owner.shared.notify();
     }
@@ -436,7 +442,9 @@ impl ProcessorHandle {
                 web_id: Some(id),
             });
             WEB_OWNERS.with(|owners| {
-                owners.borrow_mut().insert(id, Arc::downgrade(&owner));
+                if let Ok(mut owners) = owners.try_borrow_mut() {
+                    owners.insert(id, Arc::downgrade(&owner));
+                }
             });
             return Ok(Self(owner));
         }

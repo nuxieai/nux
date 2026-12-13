@@ -63,7 +63,9 @@ pub(super) fn report_non_finite(lua: &Lua, call: &'static str, outcome: &str, wh
         }
     };
     {
-        let mut reports = reports.0.borrow_mut();
+        let Ok(mut reports) = reports.0.try_borrow_mut() else {
+            return;
+        };
         if reports.len() >= MAX_REPORTED_CALLS || !reports.insert((location.clone(), call)) {
             return;
         }

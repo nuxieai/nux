@@ -272,8 +272,19 @@ fn clock_seconds() -> f64 {
     0.0
 }
 
+fn now_for(vm: &Core) -> i64 {
+    match vm.limits.clock_mode {
+        crate::limits::ClockMode::Host => now(),
+        crate::limits::ClockMode::Fixed { unix_seconds, .. } => unix_seconds,
+    }
+}
+
 fn clock(vm: &mut Core, _args: Args) -> VmResult<usize> {
-    vm.ret(&[Value::Number(clock_seconds())])
+    let seconds = match vm.limits.clock_mode {
+        crate::limits::ClockMode::Host => clock_seconds(),
+        crate::limits::ClockMode::Fixed { clock_micros, .. } => (clock_micros as f64) / 1_000_000.0,
+    };
+    vm.ret(&[Value::Number(seconds)])
 }
 
 fn difftime(vm: &mut Core, args: Args) -> VmResult<usize> {
@@ -301,7 +312,7 @@ fn getfield(vm: &mut Core, t: TableId, key: &str, default: i32) -> VmResult<i64>
 
 fn time(vm: &mut Core, args: Args) -> VmResult<usize> {
     let t = if vm.arg_or_nil(args, 1).is_nil() {
-        Some(now())
+        Some(now_for(vm))
     } else {
         let table = vm.check_table(args, 1)?;
         // C `int` fields: `month - 1` and `year - 1900` wrap as the
@@ -356,7 +367,7 @@ fn date(vm: &mut Core, args: Args) -> VmResult<usize> {
         None => std::sync::Arc::from(&b"%c"[..]),
     };
     let t = if vm.arg_or_nil(args, 2).is_nil() {
-        now()
+        now_for(vm)
     } else {
         // C `(time_t)` of a double; saturating here.
         vm.check_number(args, 2)? as i64

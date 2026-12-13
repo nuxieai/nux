@@ -116,7 +116,9 @@ impl ScriptedPaint {
         copy.set_cap(source.cap);
         copy.set_feather(source.feather);
         copy.set_blend_mode(source.blend_mode);
-        copy.set_gradient(source.gradient.borrow().clone());
+        if let Ok(gradient) = source.gradient.try_borrow() {
+            copy.set_gradient(gradient.clone());
+        }
         copy.set_gradient_transform(source.gradient_transform);
         copy
     }
@@ -148,17 +150,23 @@ impl ScriptedPaint {
 
     fn set_style(&mut self, style: RenderPaintStyle) {
         self.style = style;
-        self.render_paint.borrow_mut().style(style);
+        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+            paint.style(style);
+        }
     }
 
     fn set_color(&mut self, color: ColorInt) {
         self.color = color;
-        self.render_paint.borrow_mut().color(color);
+        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+            paint.color(color);
+        }
     }
 
     fn set_thickness(&mut self, thickness: f32) {
         self.thickness = thickness;
-        self.render_paint.borrow_mut().thickness(thickness);
+        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+            paint.thickness(thickness);
+        }
     }
 
     /// Sets a thickness from a script. A number that is not finite is
@@ -187,35 +195,44 @@ impl ScriptedPaint {
 
     fn set_join(&mut self, join: StrokeJoin) {
         self.join = join;
-        self.render_paint.borrow_mut().join(join);
+        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+            paint.join(join);
+        }
     }
 
     fn set_cap(&mut self, cap: StrokeCap) {
         self.cap = cap;
-        self.render_paint.borrow_mut().cap(cap);
+        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+            paint.cap(cap);
+        }
     }
 
     fn set_feather(&mut self, feather: f32) {
         self.feather = feather;
-        self.render_paint.borrow_mut().feather(feather);
+        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+            paint.feather(feather);
+        }
     }
 
     fn set_blend_mode(&mut self, blend_mode: BlendMode) {
         self.blend_mode = blend_mode;
-        self.render_paint.borrow_mut().blend_mode(blend_mode);
-        self.render_paint.borrow_mut().additiveness(
-            nuxie_runtime::source::shapes::paint::blend_mode::additiveness_for(blend_mode, 255),
-        );
+        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+            paint.blend_mode(blend_mode);
+            paint.additiveness(
+                nuxie_runtime::source::shapes::paint::blend_mode::additiveness_for(blend_mode, 255),
+            );
+        }
     }
 
     /// Sets the gradient; the gradient's slot keeps its charge for as long
     /// as the render paint draws with its shader.
     fn set_gradient(&mut self, gradient: Option<ScriptedGradient>) {
-        let mut slot = self.gradient.borrow_mut();
-        *slot = gradient;
-        self.render_paint
-            .borrow_mut()
-            .shader(slot.as_ref().map(|gradient| &*gradient.shader));
+        if let Ok(mut slot) = self.gradient.try_borrow_mut() {
+            *slot = gradient;
+            if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+                paint.shader(slot.as_ref().map(|gradient| &*gradient.shader));
+            }
+        }
     }
 
     fn set_gradient_value(&mut self, value: Value) -> Result<()> {
@@ -235,7 +252,9 @@ impl ScriptedPaint {
 
     fn set_gradient_transform(&mut self, transform: Mat2D) {
         self.gradient_transform = transform;
-        self.render_paint.borrow_mut().shader_transform(transform);
+        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+            paint.shader_transform(transform);
+        }
     }
 
     fn set_gradient_transform_value(&mut self, lua: &Lua, value: Value) -> Result<()> {
@@ -297,8 +316,9 @@ impl UserData for ScriptedPaint {
             Ok(())
         });
         fields.add_field_method_get("gradient", |lua, this| {
-            Ok(match &*this.gradient.borrow() {
-                Some(gradient) => Value::UserData(lua.create_userdata(gradient.clone())?),
+            let gradient = crate::SafeRefCell::safe_borrow(&this.gradient)?.clone();
+            Ok(match gradient {
+                Some(gradient) => Value::UserData(lua.create_userdata(gradient)?),
                 None => Value::Nil,
             })
         });

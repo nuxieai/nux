@@ -35,7 +35,9 @@ pub(super) struct ScriptedPropertyOwnerScope {
 
 impl Drop for ScriptedPropertyOwnerScope {
     fn drop(&mut self) {
-        *self.current_owner.borrow_mut() = self.previous.take();
+        if let Ok(mut current) = self.current_owner.try_borrow_mut() {
+            *current = self.previous.take();
+        }
     }
 }
 
@@ -50,7 +52,11 @@ impl ScriptViewModelFrameContext {
         &self,
         owner: ScriptedPropertyListenerOwner,
     ) -> ScriptedPropertyOwnerScope {
-        let previous = self.current_owner.borrow_mut().replace(owner);
+        let previous = self
+            .current_owner
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.replace(owner));
         ScriptedPropertyOwnerScope {
             current_owner: Rc::clone(&self.current_owner),
             previous,
@@ -61,9 +67,9 @@ impl ScriptViewModelFrameContext {
         &self,
     ) -> Option<super::lua_audio_processors::ProcessorOwner> {
         self.current_owner
-            .borrow()
-            .as_ref()
-            .map(|owner| owner.audio_processors.clone())
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|owner| owner.audio_processors.clone()))
     }
 }
 

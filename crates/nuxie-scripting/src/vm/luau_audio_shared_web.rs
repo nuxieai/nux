@@ -12,6 +12,7 @@ include!("luau_audio_shared_codec.rs");
 
 pub struct SharedBudget {
     maximum_bytes: usize,
+    parent: Option<super::host_memory_budget::HostMemoryBudget>,
     owner: Mutex<Option<Result<Value, String>>>,
 }
 impl Default for SharedBudget {
@@ -23,22 +24,56 @@ impl SharedBudget {
     pub fn new(maximum_bytes: usize) -> Self {
         Self {
             maximum_bytes,
+            parent: None,
+            owner: Mutex::new(None),
+        }
+    }
+    pub(super) fn with_parent(
+        maximum_bytes: usize,
+        parent: super::host_memory_budget::HostMemoryBudget,
+    ) -> Self {
+        Self {
+            maximum_bytes,
+            parent: Some(parent),
             owner: Mutex::new(None),
         }
     }
     fn owner(&self) -> Result<Value, String> {
+        let effective_max = self.parent.as_ref().map_or(self.maximum_bytes, |parent| {
+            self.maximum_bytes.min(parent.limit())
+        });
         self.owner
             .lock()
             .map_err(|_| "shared budget lock poisoned")?
             .get_or_insert_with(|| {
-                request(json!({"op":"owner.create","maximumBytes":self.maximum_bytes}))
+                request(json!({"op":"owner.create","maximumBytes":effective_max}))
             })
             .clone()
     }
     pub fn reserve_decode(self: &Arc<Self>, bytes: usize) -> Result<DecodeReservation, String> {
-        let owner = self.owner()?;
-        request(json!({"op":"owner.reserve","owner":owner,"bytes":bytes}))?;
-        Ok(DecodeReservation { owner, bytes })
+        if let Some(parent) = &self.parent {
+            parent.charge(bytes).map_err(|error| error.to_string())?;
+        }
+        let owner = match self.owner() {
+            Ok(owner) => owner,
+            Err(error) => {
+                if let Some(parent) = &self.parent {
+                    parent.refund(bytes);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = request(json!({"op":"owner.reserve","owner":owner,"bytes":bytes})) {
+            if let Some(parent) = &self.parent {
+                parent.refund(bytes);
+            }
+            return Err(error);
+        }
+        Ok(DecodeReservation {
+            owner,
+            bytes,
+            parent: self.parent.clone(),
+        })
     }
     pub fn close(&self) {
         if let Ok(mut owner) = self.owner.lock() {
@@ -52,10 +87,14 @@ impl SharedBudget {
 pub struct DecodeReservation {
     owner: Value,
     bytes: usize,
+    parent: Option<super::host_memory_budget::HostMemoryBudget>,
 }
 impl Drop for DecodeReservation {
     fn drop(&mut self) {
         let _ = request(json!({"op":"owner.refund","owner":self.owner,"bytes":self.bytes}));
+        if let Some(parent) = &self.parent {
+            parent.refund(self.bytes);
+        }
     }
 }
 #[derive(Debug)]

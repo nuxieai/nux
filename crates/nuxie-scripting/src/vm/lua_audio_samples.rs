@@ -147,8 +147,9 @@ struct StreamWait {
 }
 impl StreamWait {
     fn ready(&self) -> bool {
-        let stream = self.stream.borrow();
-        !stream.live || !stream.controller || stream.ended || stream.descriptor.ring.used() != 0
+        self.stream.try_borrow().is_ok_and(|stream| {
+            !stream.live || !stream.controller || stream.ended || stream.descriptor.ring.used() != 0
+        })
     }
 }
 impl Drop for StreamWait {
@@ -175,13 +176,26 @@ impl Registry {
         Ok(id)
     }
     fn cancel(&self, id: u64) {
-        self.pending.borrow_mut().remove(&id);
+        if let Ok(mut pending) = self.pending.try_borrow_mut() {
+            pending.remove(&id);
+        }
     }
     fn shutdown(&self) {
-        self.pending.borrow_mut().clear();
-        self.waits.borrow_mut().clear();
-        for stream in self.streams.borrow_mut().drain(..) {
-            stream.borrow_mut().close();
+        if let Ok(mut pending) = self.pending.try_borrow_mut() {
+            pending.clear();
+        }
+        if let Ok(mut waits) = self.waits.try_borrow_mut() {
+            waits.clear();
+        }
+        let streams: Vec<_> = self
+            .streams
+            .try_borrow_mut()
+            .map(|mut streams| streams.drain(..).collect())
+            .unwrap_or_default();
+        for stream in streams {
+            if let Ok(mut stream) = stream.try_borrow_mut() {
+                stream.close();
+            }
         }
     }
 }
@@ -271,7 +285,7 @@ pub(super) fn to_blob(
         Ok(())
     })?;
     lua_promise::set_on_cancel(lua, promise.clone(), cancel)?;
-    registry.pending.borrow_mut().insert(
+    crate::SafeRefCell::safe_borrow_mut(&registry.pending)?.insert(
         id,
         PendingDecode {
             promise: reference,
@@ -445,15 +459,16 @@ impl StreamController {
     fn stream(&self) -> Result<Rc<RefCell<HostStream>>> {
         self.stream
             .upgrade()
-            .filter(|s| !self.released.get() && s.borrow().live)
+            .filter(|s| !self.released.get() && s.try_borrow().is_ok_and(|stream| stream.live))
             .ok_or_else(|| Error::runtime("audio stream released"))
     }
     fn release(&self) {
         if self.released.replace(true) {
             return;
         }
-        if let Some(stream) = self.stream.upgrade() {
-            let mut stream = stream.borrow_mut();
+        if let Some(stream) = self.stream.upgrade()
+            && let Ok(mut stream) = stream.try_borrow_mut()
+        {
             stream.controller = false;
             stream.wake(true);
         }
@@ -467,33 +482,48 @@ impl Drop for StreamController {
 impl UserData for StreamController {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("sampleRate", |_, this| {
-            Ok(this.stream()?.borrow().reader.sample_rate())
+            let stream = this.stream()?;
+            Ok(crate::SafeRefCell::safe_borrow(&*stream)?
+                .reader
+                .sample_rate())
         });
         fields.add_field_method_get("channels", |_, this| {
-            Ok(this.stream()?.borrow().reader.channels())
+            let stream = this.stream()?;
+            Ok(crate::SafeRefCell::safe_borrow(&*stream)?.reader.channels())
         });
-        fields.add_field_method_get("ended", |_, this| Ok(this.stream()?.borrow().ended));
-        fields.add_field_method_get("loop", |_, this| Ok(this.stream()?.borrow().looping));
+        fields.add_field_method_get("ended", |_, this| {
+            let stream = this.stream()?;
+            Ok(crate::SafeRefCell::safe_borrow(&*stream)?.ended)
+        });
+        fields.add_field_method_get("loop", |_, this| {
+            let stream = this.stream()?;
+            Ok(crate::SafeRefCell::safe_borrow(&*stream)?.looping)
+        });
         fields.add_field_method_set("loop", |_, this, value: bool| {
-            this.stream()?
-                .borrow_mut()
+            let stream = this.stream()?;
+            crate::SafeRefCell::safe_borrow_mut(&*stream)?
                 .set_loop(value)
                 .map_err(Error::runtime)
         });
         fields.add_field_method_get("descriptor", |lua, this| {
-            lua_audio_processors::descriptor_value(lua, &this.stream()?.borrow().descriptor)
+            let stream = this.stream()?;
+            let descriptor = crate::SafeRefCell::safe_borrow(&*stream)?
+                .descriptor
+                .clone();
+            lua_audio_processors::descriptor_value(lua, &descriptor)
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("reader", |lua, this, ()| {
-            lua_audio_processors::stream_reader_value(
-                lua,
-                this.stream()?.borrow().descriptor.clone(),
-            )
+            let stream = this.stream()?;
+            let descriptor = crate::SafeRefCell::safe_borrow(&*stream)?
+                .descriptor
+                .clone();
+            lua_audio_processors::stream_reader_value(lua, descriptor)
         });
         methods.add_method("seekFrame", |_, this, frame: f64| {
-            this.stream()?
-                .borrow_mut()
+            let stream = this.stream()?;
+            crate::SafeRefCell::safe_borrow_mut(&*stream)?
                 .restart(if frame > 0.0 {
                     frame.min(1.8e19) as u64
                 } else {
@@ -588,8 +618,9 @@ pub(super) fn stream(
         lua,
         promise.clone(),
         lua.create_function(move |_, ()| {
-            if let Some(stream) = weak.upgrade() {
-                let mut stream = stream.borrow_mut();
+            if let Some(stream) = weak.upgrade()
+                && let Ok(mut stream) = stream.try_borrow_mut()
+            {
                 stream.controller = false;
                 stream.wake(true);
             }
@@ -597,12 +628,12 @@ pub(super) fn stream(
         })?,
     )?;
     nuxie_runtime::vm_completions_queued(1);
-    registry.waits.borrow_mut().push_back(StreamWait {
+    crate::SafeRefCell::safe_borrow_mut(&registry.waits)?.push_back(StreamWait {
         sequence: lua_image_decode::next_completion_sequence(),
         promise: key,
         stream: stream.clone(),
     });
-    registry.streams.borrow_mut().push(stream);
+    crate::SafeRefCell::safe_borrow_mut(&registry.streams)?.push(stream);
     Ok(promise)
 }
 
@@ -611,10 +642,9 @@ pub(super) fn pending_sequence(lua: &Lua) -> Option<u64> {
     let decode = lock(&registry.completions).0.front().map(|c| c.sequence);
     let stream = registry
         .waits
-        .borrow()
-        .iter()
-        .find(|wait| wait.ready())
-        .map(|w| w.sequence);
+        .try_borrow()
+        .ok()
+        .and_then(|waits| waits.iter().find(|wait| wait.ready()).map(|w| w.sequence));
     match (decode, stream) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -622,10 +652,14 @@ pub(super) fn pending_sequence(lua: &Lua) -> Option<u64> {
 }
 pub(super) fn has_pending_work(lua: &Lua) -> bool {
     installed(lua).is_some_and(|r| {
-        !r.pending.borrow().is_empty()
-            || !r.waits.borrow().is_empty()
+        r.pending.try_borrow().is_ok_and(|p| !p.is_empty())
+            || r.waits.try_borrow().is_ok_and(|w| !w.is_empty())
             || !lock(&r.completions).0.is_empty()
-            || r.streams.borrow().iter().any(|s| s.borrow().wake)
+            || r.streams.try_borrow().is_ok_and(|streams| {
+                streams
+                    .iter()
+                    .any(|s| s.try_borrow().is_ok_and(|stream| stream.wake))
+            })
     })
 }
 fn advance_decodes(registry: &Registry, offline: bool, slice_end: i64) {
@@ -633,10 +667,14 @@ fn advance_decodes(registry: &Registry, offline: bool, slice_end: i64) {
     // No registry borrow crosses decoding or a threaded join.
     let mut jobs: Vec<_> = registry
         .pending
-        .borrow()
-        .iter()
-        .map(|(id, job)| (*id, job.status.clone()))
-        .collect();
+        .try_borrow()
+        .map(|pending| {
+            pending
+                .iter()
+                .map(|(id, job)| (*id, job.status.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     jobs.sort_by_key(|(id, _)| *id);
     for (id, status) in jobs {
         if let Some(status) = status {
@@ -647,9 +685,9 @@ fn advance_decodes(registry: &Registry, offline: bool, slice_end: i64) {
         }
         let task = registry
             .pending
-            .borrow_mut()
-            .get_mut(&id)
-            .and_then(|job| job.sliced.take());
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut pending| pending.get_mut(&id).and_then(|job| job.sliced.take()));
         let Some(mut task) = task else { continue };
         if task.decode_until((!offline).then_some(slice_end)) {
             if task.result.is_some() {
@@ -657,7 +695,9 @@ fn advance_decodes(registry: &Registry, offline: bool, slice_end: i64) {
             } else {
                 task.on_error(DECODE_ERROR);
             }
-        } else if let Some(pending) = registry.pending.borrow_mut().get_mut(&id) {
+        } else if let Ok(mut pending_map) = registry.pending.try_borrow_mut()
+            && let Some(pending) = pending_map.get_mut(&id)
+        {
             pending.sliced = Some(task);
         }
     }
@@ -677,9 +717,7 @@ pub(super) fn poll(lua: &Lua, limit: usize) -> Result<bool> {
     let mut outcomes: Vec<(AnyUserData, std::result::Result<Value, String>)> = Vec::new();
     for _ in 0..limit {
         let decode = lock(&registry.completions).0.front().map(|c| c.sequence);
-        let wait = registry
-            .waits
-            .borrow()
+        let wait = crate::SafeRefCell::safe_borrow(&registry.waits)?
             .iter()
             .enumerate()
             .find(|(_, wait)| wait.ready())
@@ -689,17 +727,22 @@ pub(super) fn poll(lua: &Lua, limit: usize) -> Result<bool> {
         }
         if let Some((index, _)) = wait.filter(|(_, sequence)| decode.is_none_or(|d| *sequence < d))
         {
-            let Some(wait) = registry.waits.borrow_mut().remove(index) else {
+            let Some(wait) = crate::SafeRefCell::safe_borrow_mut(&registry.waits)?.remove(index)
+            else {
                 continue;
             };
             let promise = lua.registry_value::<AnyUserData>(&wait.promise)?;
-            if wait.stream.borrow().live && wait.stream.borrow().controller {
+            let (live, controller) = {
+                let s = crate::SafeRefCell::safe_borrow(&*wait.stream)?;
+                (s.live, s.controller)
+            };
+            if live && controller {
                 let controller = lua.create_userdata(StreamController {
                     stream: Rc::downgrade(&wait.stream),
                     released: Cell::new(false),
                 })?;
                 outcomes.push((promise, Ok(Value::UserData(controller))));
-            } else if wait.stream.borrow().controller {
+            } else if controller {
                 outcomes.push((
                     promise,
                     Err("audio stream closed before initial fill".into()),
@@ -711,7 +754,9 @@ pub(super) fn poll(lua: &Lua, limit: usize) -> Result<bool> {
         let Some(completion) = lock(&registry.completions).pop() else {
             break;
         };
-        let Some(pending) = registry.pending.borrow_mut().remove(&completion.request) else {
+        let Some(pending) =
+            crate::SafeRefCell::safe_borrow_mut(&registry.pending)?.remove(&completion.request)
+        else {
             continue;
         };
         let promise = lua.registry_value::<AnyUserData>(&pending.promise)?;
@@ -733,9 +778,11 @@ pub(super) fn poll(lua: &Lua, limit: usize) -> Result<bool> {
         }
         settled = true;
     }
-    let streams = registry.streams.borrow().clone();
+    let streams = crate::SafeRefCell::safe_borrow(&registry.streams)?.clone();
     for stream in streams {
-        let mut stream = stream.borrow_mut();
+        let Ok(mut stream) = stream.try_borrow_mut() else {
+            continue;
+        };
         if !stream.controller && (stream.ended || stream.descriptor.external_holds() == 0) {
             stream.close();
             continue;
@@ -744,10 +791,8 @@ pub(super) fn poll(lua: &Lua, limit: usize) -> Result<bool> {
             stream.close();
         }
     }
-    registry
-        .streams
-        .borrow_mut()
-        .retain(|stream| stream.borrow().live);
+    crate::SafeRefCell::safe_borrow_mut(&registry.streams)?
+        .retain(|stream| stream.try_borrow().is_ok_and(|stream| stream.live));
     // Upstream holds script outcomes until all stream pumps have run.
     for (promise, outcome) in outcomes {
         match outcome {

@@ -713,6 +713,14 @@ impl Lua {
         self.0.with_vm(|vm| Ok(vm.used_memory())).unwrap_or(0)
     }
 
+    /// Configures the clock mode used by `os.clock`, `os.time()` and `os.date()`.
+    pub fn set_clock_mode(&self, mode: vm::ClockMode) -> Result<()> {
+        self.0.with_vm(|vm| {
+            vm.set_clock_mode(mode);
+            Ok(())
+        })
+    }
+
     /// Caps the VM's memory; returns the previous cap. `0` means no cap,
     /// both ways (the old binding crate and mlua).
     pub fn set_memory_limit(&self, limit: usize) -> Result<usize> {

@@ -16,17 +16,26 @@ impl UserData for Buffer {
         methods.add_method("write", |lua, this, (data, dst, src, length): (LuaBuffer, Value, Value, Value)| {
             if this.immutable { return Err(Error::runtime("GPUBuffer:write: buffer was created with immutable=true; its contents are fixed at construction")); }
             let dst = number_value(lua, dst, 0.0)? as u32; let src = number_value(lua, src, 0.0)? as u32;
-            let bytes = data.to_vec();
-            let Some(source) = bytes.get(src as usize..) else { return Err(Error::runtime(format!("GPUBuffer:write: srcOffset({src}) exceeds source buffer size({})", bytes.len()))); };
-            let length = number_value(lua, length, source.len() as f64)? as u32;
-            if u64::from(length) > source.len() as u64 { return Err(Error::runtime("GPUBuffer:write: source range exceeds source buffer size")); }
+            let data_len = data.len();
+            let Some(available) = data_len.checked_sub(src as usize) else {
+                return Err(Error::runtime(format!("GPUBuffer:write: srcOffset({src}) exceeds source buffer size({data_len})")));
+            };
+            let length = number_value(lua, length, available as f64)? as u32;
+            if u64::from(length) > available as u64 { return Err(Error::runtime("GPUBuffer:write: source range exceeds source buffer size")); }
             let size = this.resource.size().unwrap_or(0);
             // Both operands are widened u32s, so the sum cannot overflow u64.
             if u64::from(dst).saturating_add(u64::from(length)) > u64::from(size) { return Err(Error::runtime("GPUBuffer:write: destination range exceeds buffer size")); }
             // A recorder keeps a copy of the written bytes until its frame is reset.
             let copy = charge_gpu_bytes(lua, u64::from(length))?;
-            this.resource.update(source, length, dst).map_err(|error| Error::runtime(format!("GPUBuffer:write: {error:?}")))?;
-            keep_with_recording(&*context(lua)?.borrow(), &copy);
+            data.with_bytes(|bytes| {
+                let Some(source) = bytes.get(src as usize..) else {
+                    return Err(Error::runtime(format!("GPUBuffer:write: srcOffset({src}) exceeds source buffer size({})", bytes.len())));
+                };
+                this.resource.update(source, length, dst).map_err(|error| Error::runtime(format!("GPUBuffer:write: {error:?}")))
+            })??;
+            let ctx = context(lua)?;
+            let ctx = ctx.try_borrow().map_err(|_| Error::runtime("GPUBuffer:write: GPU context is busy"))?;
+            keep_with_recording(&*ctx, &copy);
             Ok(())
         });
     }
@@ -158,7 +167,7 @@ impl UserData for Texture {
                 }
             }
             let context = context(lua)?;
-            let mut ctx = context.borrow_mut();
+            let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
             ctx.clearLastError();
             let result = ctx.makeTextureView(&desc);
             let resource = resource_result(&*ctx, result, "GPUTexture:view", "texture view")?;
@@ -175,27 +184,42 @@ impl UserData for Texture {
         methods.add_method_lent("upload", |lua, this, mut loan, table: Table| {
             let loan = &mut loan;
             let data: LuaBuffer = table.get_with(reborrow_loan(loan), "data")?;
-            let bytes = data.to_vec();
-            let desc = TextureDataDesc {
-                data: Some(&bytes),
-                dataSize: bytes.len() as u32,
-                width: number(&table, loan, "width", 0.0)? as u32,
-                height: number(&table, loan, "height", 0.0)? as u32,
-                depth: number(&table, loan, "depth", 1.0)? as u32,
-                x: number(&table, loan, "x", 0.0)? as u32,
-                y: number(&table, loan, "y", 0.0)? as u32,
-                z: number(&table, loan, "z", 0.0)? as u32,
-                mipLevel: number(&table, loan, "mipLevel", 0.0)? as u32,
-                layer: number(&table, loan, "layer", 0.0)? as u32,
-                bytesPerRow: number(&table, loan, "bytesPerRow", 0.0)? as u32,
-                rowsPerImage: number(&table, loan, "rowsPerImage", 0.0)? as u32,
-            };
+            let width = number(&table, loan, "width", 0.0)? as u32;
+            let height = number(&table, loan, "height", 0.0)? as u32;
+            let depth = number(&table, loan, "depth", 1.0)? as u32;
+            let x = number(&table, loan, "x", 0.0)? as u32;
+            let y = number(&table, loan, "y", 0.0)? as u32;
+            let z = number(&table, loan, "z", 0.0)? as u32;
+            let mip_level = number(&table, loan, "mipLevel", 0.0)? as u32;
+            let layer = number(&table, loan, "layer", 0.0)? as u32;
+            let bytes_per_row = number(&table, loan, "bytesPerRow", 0.0)? as u32;
+            let rows_per_image = number(&table, loan, "rowsPerImage", 0.0)? as u32;
             // A recorder keeps a copy of the uploaded bytes until its frame is reset.
-            let copy = charge_gpu_bytes(lua, bytes.len() as u64)?;
-            this.resource
-                .upload(&desc)
-                .map_err(|error| Error::runtime(error.to_string()))?;
-            keep_with_recording(&*context(lua)?.borrow(), &copy);
+            let copy = charge_gpu_bytes(lua, data.len() as u64)?;
+            data.with_bytes(|bytes| {
+                let desc = TextureDataDesc {
+                    data: Some(bytes),
+                    dataSize: bytes.len() as u32,
+                    width,
+                    height,
+                    depth,
+                    x,
+                    y,
+                    z,
+                    mipLevel: mip_level,
+                    layer,
+                    bytesPerRow: bytes_per_row,
+                    rowsPerImage: rows_per_image,
+                };
+                this.resource
+                    .upload(&desc)
+                    .map_err(|error| Error::runtime(error.to_string()))
+            })??;
+            let ctx = context(lua)?;
+            let ctx = ctx
+                .try_borrow()
+                .map_err(|_| Error::runtime("GPUTexture:upload: GPU context is busy"))?;
+            keep_with_recording(&*ctx, &copy);
             Ok(())
         });
     }
@@ -249,37 +273,51 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             }
         };
         let immutable = boolean(&table, loan, "immutable", false)?;
-        let bytes = table
-            .get_with::<Option<LuaBuffer>>(reborrow_loan(loan), "data")?
-            .map(|data| data.to_vec());
-        if bytes
+        let data = table.get_with::<Option<LuaBuffer>>(reborrow_loan(loan), "data")?;
+        if data
             .as_ref()
-            .is_some_and(|bytes| bytes.len() != size as usize)
+            .is_some_and(|data| data.len() != size as usize)
         {
             return Err(Error::runtime("GPUBuffer.new: data length must equal size"));
         }
-        if immutable && bytes.is_none() {
+        if immutable && data.is_none() {
             return Err(Error::runtime(
                 "GPUBuffer.new: immutable=true requires 'data' (the GPU buffer is GPU-only after creation)",
             ));
         }
         let label = string(&table, loan, "label")?;
-        let desc = BufferDesc {
-            usage,
-            size: size as u32,
-            data: bytes.as_deref(),
-            immutable,
-            label: label.as_deref(),
-        };
-        let charge = charge_gpu_bytes(lua, u64::from(desc.size))?;
+        let charge = charge_gpu_bytes(lua, u64::from(size as u32))?;
         // A recorder keeps a copy of the initial data until its frame is reset.
-        let copy = bytes
+        let copy = data
             .as_ref()
-            .map(|bytes| charge_gpu_bytes(lua, bytes.len() as u64))
+            .map(|data| charge_gpu_bytes(lua, data.len() as u64))
             .transpose()?;
-        let mut ctx = context.borrow_mut();
+        let mut ctx = context
+            .try_borrow_mut()
+            .map_err(|_| Error::runtime("GPUBuffer.new: GPU context is busy"))?;
         ctx.clearLastError();
-        let value = ctx.makeBuffer(&desc);
+        let value = match &data {
+            Some(data) => data.with_bytes(|bytes| {
+                let desc = BufferDesc {
+                    usage,
+                    size: size as u32,
+                    data: Some(bytes),
+                    immutable,
+                    label: label.as_deref(),
+                };
+                ctx.makeBuffer(&desc)
+            })?,
+            None => {
+                let desc = BufferDesc {
+                    usage,
+                    size: size as u32,
+                    data: None,
+                    immutable,
+                    label: label.as_deref(),
+                };
+                ctx.makeBuffer(&desc)
+            }
+        };
         let resource = resource_result(&*ctx, value, "GPUBuffer.new", "buffer")?;
         keep_with_recording(&*ctx, &charge);
         if let Some(copy) = &copy {
@@ -309,7 +347,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             desc.format = texture_format(&value)?;
         }
         {
-            let ctx = context.borrow();
+            let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
             check_guard(|error| {
                 nuxie_ore_metal::script_guards::validateTextureFormat(
                     Some(&*ctx),
@@ -323,7 +361,10 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         }
         desc.renderTarget = boolean(&table, loan, "renderTarget", false)?;
         desc.sampleCount = number(&table, loan, "sampleCount", 1.0)? as u32;
-        check_sample_count(&*context.borrow(), desc.sampleCount)?;
+        check_sample_count(
+            &*crate::SafeRefCell::safe_borrow(&*context)?,
+            desc.sampleCount,
+        )?;
         desc.numMipmaps = number(&table, loan, "mipmaps", 1.0)? as u32;
         desc.depthOrArrayLayers = number(&table, loan, "layers", 1.0)? as u32;
         check_gpu_size(
@@ -335,7 +376,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let charge = charge_gpu_bytes(lua, texture_bytes(&desc))?;
         // Lua field access can invoke __index, including another ORE call.
         // Borrow the selected context only after those source field reads.
-        let mut ctx = context.borrow_mut();
+        let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
         if desc.renderTarget && ctx.featuresKnown() {
             let cap = match desc.format {
                 TextureFormat::rgba16float | TextureFormat::rg16float | TextureFormat::r16float
@@ -405,7 +446,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 desc.minLod = number(&table, loan, "minLod", 0.0)? as f32;
                 desc.maxLod = number(&table, loan, "maxLod", 32.0)? as f32;
                 desc.maxAnisotropy = number(&table, loan, "maxAnisotropy", 1.0)? as u32;
-                let ctx = context.borrow();
+                let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
                 check_guard(|error| {
                     nuxie_ore_metal::script_guards::validateSamplerDesc(
                         Some(&*ctx),
@@ -414,7 +455,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                     )
                 })?;
             }
-            let mut ctx = context.borrow_mut();
+            let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
             ctx.clearLastError();
             let value = ctx.makeSampler(&desc);
             let resource = resource_result(&*ctx, value, "GPUSampler.new", "sampler")?;

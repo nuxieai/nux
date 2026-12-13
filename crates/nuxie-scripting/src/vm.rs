@@ -1017,6 +1017,24 @@ pub trait ModuleHooks {
     fn on_module_error(&self, _module_thread: &Thread) {}
 }
 
+/// Callback verifying `(signature, bytecode)` for [`BytecodeTrustPolicy::RequireVerified`].
+pub type BytecodeSignatureVerifier =
+    Arc<dyn Fn(&[u8; crate::envelope::SIGNATURE_SIZE], &[u8]) -> bool + Send + Sync>;
+
+/// Signature-verification policy enforced when loading `ScriptAsset` payloads
+/// through [`ScriptVm::load_script_asset_payload`] and [`ScriptVm::register_module`].
+#[derive(Clone, Default)]
+pub enum BytecodeTrustPolicy {
+    /// Accept both signed and unsigned `SignedContent` envelopes (legacy default
+    /// for local/editor development and corpus tests).
+    #[default]
+    UnsignedAllowed,
+    /// Require a cryptographically verified signature on every `ScriptAsset`
+    /// envelope before bytecode validation or loading. The verifier callback
+    /// receives `(signature, bytecode)` and returns `true` iff authentic.
+    RequireVerified(BytecodeSignatureVerifier),
+}
+
 /// A booted Luau VM.
 ///
 /// Thin wrapper over [`crate::luau::Lua`] with the Rive-specific entry points;
@@ -1044,6 +1062,7 @@ pub struct ScriptVm {
         RefCell<std::collections::HashMap<Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance>>,
     logging: LoggingScriptingContext,
     module_hooks: RefCell<Option<Rc<dyn ModuleHooks>>>,
+    trust_policy: RefCell<BytecodeTrustPolicy>,
     // The image decode registry once found in this VM's app data; async
     // polling runs every frame and skips the app-data lookup after that.
     image_decode: std::cell::OnceCell<Rc<lua_image_decode::ImageDecodeRegistry>>,
@@ -1080,6 +1099,78 @@ mod lifecycle_tests {
             weak.try_upgrade().is_none(),
             "exercised globals retained Lua"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "compiler")]
+    fn sandbox_recursively_freezes_subtables_and_vector_metatable() -> Result<()> {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals()?;
+        vm.lua
+            .load(
+                r#"
+                assert(table.isfrozen(Audio), "Audio must be frozen")
+                assert(table.isfrozen(Audio.Region), "Audio.Region subtable must be frozen")
+                assert(not pcall(function() Audio.Region.create = function() end end))
+                local v = Vector.xy(1, 2)
+                local mt = getmetatable(v)
+                if type(mt) == "table" then
+                    assert(table.isfrozen(mt), "Vector metatable must be frozen")
+                end
+            "#,
+            )
+            .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "compiler")]
+    fn deterministic_clock_pins_os_time_and_os_clock() -> Result<()> {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals()?;
+        vm.set_deterministic_clock(Some((1_700_000_000, 12_345_678)))?;
+        let (t, c): (f64, f64) = vm.lua.load("return os.time(), os.clock()").eval()?;
+        assert_eq!(t, 1_700_000_000.0);
+        assert!((c - 12.345_678).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "compiler")]
+    fn bytecode_trust_policy_enforces_signed_envelopes() -> Result<()> {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals()?;
+        let bytecode = crate::luau::compile(b"return { answer = 42 }")?;
+        let mut unsigned_payload = vec![0u8];
+        unsigned_payload.extend_from_slice(&bytecode);
+
+        let expected_sig = [0xABu8; crate::envelope::SIGNATURE_SIZE];
+        let mut signed_payload = vec![0x80u8];
+        signed_payload.extend_from_slice(&expected_sig);
+        signed_payload.extend_from_slice(&bytecode);
+
+        let mut bad_signed_payload = vec![0x80u8];
+        bad_signed_payload.extend_from_slice(&[0xCDu8; crate::envelope::SIGNATURE_SIZE]);
+        bad_signed_payload.extend_from_slice(&bytecode);
+
+        vm.set_trust_policy(BytecodeTrustPolicy::RequireVerified(Arc::new(
+            move |sig, content| sig == &expected_sig && !content.is_empty(),
+        )));
+
+        assert!(
+            vm.load_script_asset_payload("unsigned", &unsigned_payload)
+                .is_err(),
+            "unsigned payload must be rejected when RequireVerified is active"
+        );
+        assert!(
+            vm.load_script_asset_payload("bad_sig", &bad_signed_payload)
+                .is_err(),
+            "bad signature must be rejected when RequireVerified is active"
+        );
+        let thread = vm.load_script_asset_payload("valid_sig", &signed_payload)?;
+        let table: Table = vm.execute_module("valid_sig", thread)?;
+        assert_eq!(table.get::<i64>("answer")?, 42);
         Ok(())
     }
 
@@ -1620,9 +1711,14 @@ impl LuaScriptInstance {
         // tracked properties on the actual ScriptedObject until its teardown.
         let owner = std::mem::take(&mut self.property_listener_owner);
         let cleanup_owner = owner.clone();
-        let retained = self.context_source.borrow().as_ref().is_some_and(|source| {
-            source.retain_failed_script_cleanup(Rc::new(move || cleanup_owner.dispose()))
-        });
+        let retained = self
+            .context_source
+            .try_borrow()
+            .ok()
+            .and_then(|source| source.clone())
+            .is_some_and(|source| {
+                source.retain_failed_script_cleanup(Rc::new(move || cleanup_owner.dispose()))
+            });
         if !retained {
             owner.dispose();
         }
@@ -2225,9 +2321,30 @@ impl ScriptVm {
             native_shader_authorities: RefCell::new(std::collections::HashMap::new()),
             logging: LoggingScriptingContext::default(),
             module_hooks: RefCell::new(None),
+            trust_policy: RefCell::new(BytecodeTrustPolicy::default()),
             image_decode: std::cell::OnceCell::new(),
             image_decode_absent: Cell::new(false),
         }
+    }
+
+    /// Configure the bytecode signature trust policy enforced on `ScriptAsset` payloads.
+    pub fn set_trust_policy(&self, policy: BytecodeTrustPolicy) {
+        if let Ok(mut slot) = self.trust_policy.try_borrow_mut() {
+            *slot = policy;
+        }
+    }
+
+    /// Configure deterministic fixed `os.time()` / `os.clock()` values for replay
+    /// and headless testing (`None` restores the host platform clock).
+    pub fn set_deterministic_clock(&self, fixed: Option<(i64, u64)>) -> Result<()> {
+        let mode = match fixed {
+            Some((unix_seconds, clock_micros)) => nuxie_luau_vm::ClockMode::Fixed {
+                unix_seconds,
+                clock_micros,
+            },
+            None => nuxie_luau_vm::ClockMode::Host,
+        };
+        self.lua.set_clock_mode(mode)
     }
 
     /// Boot a VM whose script console and Lua errors are routed to `sink`.
@@ -2355,7 +2472,8 @@ impl ScriptVm {
     ) -> std::result::Result<(), ScriptError> {
         if self
             .gpu_canvas_shaders
-            .borrow()
+            .try_borrow()
+            .map_err(|_| ScriptError::new("shader catalog is already borrowed"))?
             .iter()
             .any(|entry| entry.name == name)
         {
@@ -2394,7 +2512,8 @@ impl ScriptVm {
             name, payload, provenance,
         )));
         self.gpu_canvas_shaders
-            .borrow_mut()
+            .try_borrow_mut()
+            .map_err(|_| ScriptError::new("shader catalog is already borrowed"))?
             .push(ImportedGpuCanvasShaderAssetEntry {
                 name: name.to_owned(),
                 short_name: short_name.to_owned(),
@@ -2427,9 +2546,15 @@ impl ScriptVm {
         // Validate neutral RSTB decode BEFORE mutating existing entries so a
         // failed replacement leaves any prior trusted shader intact.
         Self::validate_gpu_canvas_shader_asset(name, payload)?;
-        let mut shaders = self.gpu_canvas_shaders.borrow_mut();
+        let mut shaders = self
+            .gpu_canvas_shaders
+            .try_borrow_mut()
+            .map_err(|_| ScriptError::new("shader catalog is already borrowed"))?;
         if let Some(entry) = shaders.iter_mut().find(|e| e.name == name) {
-            *entry.owner.borrow_mut() =
+            *entry
+                .owner
+                .try_borrow_mut()
+                .map_err(|_| ScriptError::new("shader asset owner is already borrowed"))? =
                 RegisteredGpuCanvasShaderAsset::new(name, payload, provenance);
         } else {
             let owner = Rc::new(RefCell::new(RegisteredGpuCanvasShaderAsset::new(
@@ -2517,7 +2642,10 @@ impl ScriptVm {
                 "ShaderAsset registration requires at least one alias",
             ));
         };
-        let shaders = self.gpu_canvas_shaders.borrow();
+        let shaders = self
+            .gpu_canvas_shaders
+            .try_borrow()
+            .map_err(|_| ScriptError::new("shader catalog is already borrowed"))?;
         let mut requested_aliases = BTreeSet::new();
         for alias in aliases {
             if !requested_aliases.insert(*alias) || shaders.iter().any(|entry| entry.name == *alias)
@@ -2532,7 +2660,10 @@ impl ScriptVm {
         let owner = Rc::new(RefCell::new(RegisteredGpuCanvasShaderAsset::new(
             owner_name, payload, None,
         )));
-        let mut shaders = self.gpu_canvas_shaders.borrow_mut();
+        let mut shaders = self
+            .gpu_canvas_shaders
+            .try_borrow_mut()
+            .map_err(|_| ScriptError::new("shader catalog is already borrowed"))?;
         for alias in aliases {
             shaders.push(ImportedGpuCanvasShaderAssetEntry {
                 name: (*alias).to_owned(),
@@ -2590,7 +2721,9 @@ impl ScriptVm {
         &self,
         entries: impl IntoIterator<Item = (Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance)>,
     ) {
-        *self.native_shader_authorities.borrow_mut() = entries.into_iter().collect();
+        if let Ok(mut authorities) = self.native_shader_authorities.try_borrow_mut() {
+            *authorities = entries.into_iter().collect();
+        }
     }
 
     pub fn add_native_shader_authority(
@@ -2598,9 +2731,9 @@ impl ScriptVm {
         payload: Arc<[u8]>,
         provenance: nuxie_render_api::GpuCanvasShaderProvenance,
     ) {
-        self.native_shader_authorities
-            .borrow_mut()
-            .insert(payload, provenance);
+        if let Ok(mut authorities) = self.native_shader_authorities.try_borrow_mut() {
+            authorities.insert(payload, provenance);
+        }
     }
 
     pub fn set_default_context_view_model(&mut self, view_model: Option<ScriptViewModel>) {
@@ -2753,7 +2886,9 @@ impl ScriptVm {
     }
 
     pub fn set_module_hooks(&self, hooks: Option<Rc<dyn ModuleHooks>>) {
-        *self.module_hooks.borrow_mut() = hooks;
+        if let Ok(mut slot) = self.module_hooks.try_borrow_mut() {
+            *slot = hooks;
+        }
     }
 
     /// Set the host's block deadline multiplier for subsequently started audio
@@ -2824,7 +2959,11 @@ impl ScriptVm {
             )));
         }
         let thread = self.lua.create_module_thread(chunk)?;
-        let hooks = self.module_hooks.borrow().clone();
+        let hooks = self
+            .module_hooks
+            .try_borrow()
+            .ok()
+            .and_then(|hooks| hooks.clone());
         if let Some(hooks) = hooks {
             hooks.on_module_loaded(&thread, display_name);
         }
@@ -2833,7 +2972,11 @@ impl ScriptVm {
 
     /// Execute the same thread previously returned by [`Self::load_module`].
     pub fn execute_module<R: FromLuaMulti>(&self, display_name: &str, thread: Thread) -> Result<R> {
-        let hooks = self.module_hooks.borrow().clone();
+        let hooks = self
+            .module_hooks
+            .try_borrow()
+            .ok()
+            .and_then(|hooks| hooks.clone());
         let scope = crate::gpu_canvas::enter_script_call_gpu_scope(&self.lua);
         let result = thread.resume_module(
             display_name,
@@ -2849,12 +2992,24 @@ impl ScriptVm {
     }
 
     /// Load a raw `ScriptAsset` payload as it appears in a `.riv` file:
-    /// strip the signed-content envelope, then load the inner Luau bytecode.
-    /// Signature *verification* is out of scope for the spike (unsigned
-    /// in-band bytecode is the corpus norm; C++ merely marks unverified).
+    /// parse the signed-content envelope, enforce [`BytecodeTrustPolicy`]
+    /// when configured, validate the Luau bytecode, and load it.
     pub fn load_script_asset_payload(&self, name: &str, payload: &[u8]) -> Result<Thread> {
         let envelope = SignedContent::parse(payload)
             .map_err(|e| Error::runtime(format!("ScriptAsset '{name}': {e}")))?;
+        let policy = crate::SafeRefCell::safe_borrow(&self.trust_policy)?.clone();
+        if let BytecodeTrustPolicy::RequireVerified(verify) = policy {
+            let Some(signature) = envelope.signature else {
+                return Err(Error::runtime(format!(
+                    "ScriptAsset '{name}': unsigned bytecode rejected by trust policy"
+                )));
+            };
+            if !verify(signature, envelope.content) {
+                return Err(Error::runtime(format!(
+                    "ScriptAsset '{name}': bytecode signature verification failed"
+                )));
+            }
+        }
         self.load_module(name, envelope.content)
     }
 
@@ -3424,7 +3579,10 @@ impl ScriptInstance for LuaScriptInstance {
         &mut self,
         view_model: Option<ScriptViewModel>,
     ) -> std::result::Result<(), ScriptError> {
-        *self.context_view_model.borrow_mut() = view_model;
+        *self
+            .context_view_model
+            .try_borrow_mut()
+            .map_err(|_| ScriptError::new("context view model is already borrowed"))? = view_model;
         // Attaching a DataContext and resolving its main ViewModel are
         // separate states. If this value is None and init asks for it, the
         // Context marks missingRequestedData and C++ rejects that lifetime
@@ -3439,7 +3597,10 @@ impl ScriptInstance for LuaScriptInstance {
         &mut self,
         source: Option<ScriptedContextSource>,
     ) -> std::result::Result<(), ScriptError> {
-        *self.context_source.borrow_mut() = source;
+        *self
+            .context_source
+            .try_borrow_mut()
+            .map_err(|_| ScriptError::new("context source is already borrowed"))? = source;
         Ok(())
     }
 
@@ -3448,7 +3609,10 @@ impl ScriptInstance for LuaScriptInstance {
         view_model: Option<ScriptViewModel>,
         parents: Vec<Option<ScriptViewModel>>,
     ) -> std::result::Result<(), ScriptError> {
-        *self.context_view_model.borrow_mut() = view_model;
+        *self
+            .context_view_model
+            .try_borrow_mut()
+            .map_err(|_| ScriptError::new("context view model is already borrowed"))? = view_model;
         self.context_parent_view_models = parents.clone();
         if let Some(context) = self.context.as_ref() {
             let mut context = context
@@ -3462,7 +3626,10 @@ impl ScriptInstance for LuaScriptInstance {
     }
 
     fn clear_unresolved_context_view_model(&mut self) -> std::result::Result<(), ScriptError> {
-        *self.context_view_model.borrow_mut() = None;
+        *self
+            .context_view_model
+            .try_borrow_mut()
+            .map_err(|_| ScriptError::new("context view model is already borrowed"))? = None;
         self.context_view_model_is_resolved = false;
         self.context_present.set(false);
         Ok(())

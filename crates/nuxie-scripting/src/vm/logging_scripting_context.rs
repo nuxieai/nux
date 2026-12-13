@@ -14,40 +14,57 @@ pub(super) struct LoggingScriptingContext {
 
 impl LoggingScriptingContext {
     pub(super) fn set_sink(&self, sink: LocalLogSink) {
-        *self.sink.borrow_mut() = Some(sink);
+        if let Ok(mut slot) = self.sink.try_borrow_mut() {
+            *slot = Some(sink);
+        }
     }
 
     pub(super) fn clear_sink(&self) {
-        *self.sink.borrow_mut() = None;
+        if let Ok(mut slot) = self.sink.try_borrow_mut() {
+            *slot = None;
+        }
     }
 
     pub(super) fn begin_line(&self) {
-        self.line.borrow_mut().clear();
+        if let Ok(mut line) = self.line.try_borrow_mut() {
+            line.clear();
+        }
     }
 
     pub(super) fn append(&self, bytes: &[u8]) {
-        self.line.borrow_mut().extend_from_slice(bytes);
+        if let Ok(mut line) = self.line.try_borrow_mut() {
+            line.extend_from_slice(bytes);
+        }
     }
 
     pub(super) fn print_separator(&self) {
-        self.line.borrow_mut().push(b'\t');
+        if let Ok(mut line) = self.line.try_borrow_mut() {
+            line.push(b'\t');
+        }
     }
 
     pub(super) fn end_line(&self) {
-        let bytes = std::mem::take(&mut *self.line.borrow_mut());
-        if let Some(sink) = self.sink.borrow().as_ref() {
+        let bytes = self
+            .line
+            .try_borrow_mut()
+            .map(|mut line| std::mem::take(&mut *line))
+            .unwrap_or_default();
+        let sink = self.sink.try_borrow().ok().and_then(|slot| slot.clone());
+        if let Some(sink) = sink {
             sink(ScriptingLogLevel::Info, &bytes);
         }
     }
 
     pub(super) fn print_warning(&self, message: &[u8]) {
-        if let Some(sink) = self.sink.borrow().as_ref() {
+        let sink = self.sink.try_borrow().ok().and_then(|slot| slot.clone());
+        if let Some(sink) = sink {
             sink(ScriptingLogLevel::Warn, message);
         }
     }
 
     pub(super) fn print_error(&self, message: Option<&[u8]>) {
-        if let Some(sink) = self.sink.borrow().as_ref()
+        let sink = self.sink.try_borrow().ok().and_then(|slot| slot.clone());
+        if let Some(sink) = sink
             && let Some(bytes) = message
         {
             sink(ScriptingLogLevel::Error, bytes);

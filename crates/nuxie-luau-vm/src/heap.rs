@@ -50,9 +50,10 @@
 //! loop holds the table (`reap_protos`: a load, a full collection from the
 //! host), always before the id is handed out again.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::budget::Budget;
 use crate::bytecode::Proto;
@@ -270,38 +271,235 @@ impl Default for Upval {
 #[derive(Default)]
 pub(crate) struct StrObj {
     pub(crate) bytes: Arc<[u8]>,
+    pub(crate) intern_hash: u64,
 }
 
-/// FxHash, for the interner (no external dependency; hash flooding is not a
-/// concern inside one VM).
-#[derive(Default)]
-pub(crate) struct FxHasher(u64);
+const INTERN_EMPTY_INDEX: u32 = u32::MAX;
 
-impl Hasher for FxHasher {
+#[derive(Clone, Copy)]
+struct InternSlot {
+    hash: u64,
+    id: StrId,
+}
+
+impl InternSlot {
+    const EMPTY: InternSlot = InternSlot {
+        hash: 0,
+        id: StrId {
+            index: INTERN_EMPTY_INDEX,
+            hash: 0,
+        },
+    };
+
     #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            for (dst, src) in word.iter_mut().zip(chunk) {
-                *dst = *src;
-            }
-            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word))
-                .wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    fn is_empty(self) -> bool {
+        self.id.index == INTERN_EMPTY_INDEX
+    }
+}
+
+/// Per-VM seeded SipHash-1-3 over `bytes`. Protects the internal string intern
+/// table against hash-flooding DoS without altering observable Luau `pairs`
+/// ordering (which uses `StrId::hash` = `luau_string_hash`).
+#[inline]
+fn siphash13(bytes: &[u8], k0: u64, k1: u64) -> u64 {
+    macro_rules! sipround {
+        ($v0:ident, $v1:ident, $v2:ident, $v3:ident) => {
+            $v0 = $v0.wrapping_add($v1);
+            $v1 = $v1.rotate_left(13);
+            $v1 ^= $v0;
+            $v0 = $v0.rotate_left(32);
+            $v2 = $v2.wrapping_add($v3);
+            $v3 = $v3.rotate_left(16);
+            $v3 ^= $v2;
+            $v0 = $v0.wrapping_add($v3);
+            $v3 = $v3.rotate_left(21);
+            $v3 ^= $v0;
+            $v2 = $v2.wrapping_add($v1);
+            $v1 = $v1.rotate_left(17);
+            $v1 ^= $v2;
+            $v2 = $v2.rotate_left(32);
+        };
+    }
+
+    let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
+    let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
+    let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
+    let mut v3 = k1 ^ 0x7465_6462_7974_6573;
+
+    let chunks = bytes.chunks_exact(8);
+    let remainder = chunks.remainder();
+    for chunk in chunks {
+        if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+            let m = u64::from_le_bytes(arr);
+            v3 ^= m;
+            sipround!(v0, v1, v2, v3);
+            v0 ^= m;
+        }
+    }
+
+    let mut b = (bytes.len() as u64).wrapping_shl(56);
+    for (i, &byte) in remainder.iter().enumerate() {
+        b |= u64::from(byte).wrapping_shl((i as u32).wrapping_mul(8));
+    }
+    v3 ^= b;
+    sipround!(v0, v1, v2, v3);
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    sipround!(v0, v1, v2, v3);
+    sipround!(v0, v1, v2, v3);
+    sipround!(v0, v1, v2, v3);
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+fn random_hash_seed() -> (u64, u64) {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let state = RandomState::new();
+    let mut h0 = state.build_hasher();
+    h0.write_u64(seq);
+    let mut h1 = state.build_hasher();
+    h1.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa076_1d64_78bd_642f);
+    (h0.finish(), h1.finish())
+}
+
+/// Compact open-addressed string intern table storing `(hash, StrId)` with
+/// backward-shift deletion (zero tombstones, zero duplicate `Arc<[u8]>` keys,
+/// zero re-hashing on grow or GC sweep).
+struct InternTable {
+    slots: Vec<InternSlot>,
+    len: usize,
+    k0: u64,
+    k1: u64,
+}
+
+impl InternTable {
+    fn new(seed: Option<(u64, u64)>) -> InternTable {
+        let (k0, k1) = seed.unwrap_or_else(random_hash_seed);
+        InternTable {
+            slots: Vec::new(),
+            len: 0,
+            k0,
+            k1,
         }
     }
 
     #[inline]
-    fn write_usize(&mut self, n: usize) {
-        self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    fn hash(&self, bytes: &[u8]) -> u64 {
+        siphash13(bytes, self.k0, self.k1)
     }
 
     #[inline]
-    fn finish(&self) -> u64 {
-        self.0
+    fn get(&self, strings: &Arena<StrObj>, bytes: &[u8], hash: u64) -> Option<StrId> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap.wrapping_sub(1);
+        let mut pos = (hash as usize) & mask;
+        for _ in 0..cap {
+            let slot = self.slots.get(pos).copied()?;
+            if slot.is_empty() {
+                return None;
+            }
+            if slot.hash == hash && strings.get(slot.id.index).bytes.as_ref() == bytes {
+                return Some(slot.id);
+            }
+            pos = pos.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.slots.len().saturating_mul(2).max(64);
+        let mut new_slots = vec![InternSlot::EMPTY; new_cap];
+        let mask = new_cap.wrapping_sub(1);
+        for &slot in &self.slots {
+            if slot.is_empty() {
+                continue;
+            }
+            let mut pos = (slot.hash as usize) & mask;
+            for _ in 0..new_cap {
+                if let Some(dst) = new_slots.get_mut(pos)
+                    && dst.is_empty()
+                {
+                    *dst = slot;
+                    break;
+                }
+                pos = pos.wrapping_add(1) & mask;
+            }
+        }
+        self.slots = new_slots;
+    }
+
+    fn insert(&mut self, hash: u64, id: StrId) {
+        if self.slots.is_empty()
+            || self.len.saturating_mul(10) >= self.slots.len().saturating_mul(7)
+        {
+            self.grow();
+        }
+        let cap = self.slots.len();
+        let mask = cap.wrapping_sub(1);
+        let mut pos = (hash as usize) & mask;
+        for _ in 0..cap {
+            if let Some(dst) = self.slots.get_mut(pos)
+                && dst.is_empty()
+            {
+                *dst = InternSlot { hash, id };
+                self.len = self.len.saturating_add(1);
+                return;
+            }
+            pos = pos.wrapping_add(1) & mask;
+        }
+    }
+
+    fn remove(&mut self, hash: u64, index: u32) {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return;
+        }
+        let mask = cap.wrapping_sub(1);
+        let mut pos = (hash as usize) & mask;
+        let mut found = None;
+        for _ in 0..cap {
+            let Some(slot) = self.slots.get(pos).copied() else {
+                return;
+            };
+            if slot.is_empty() {
+                return;
+            }
+            if slot.hash == hash && slot.id.index == index {
+                found = Some(pos);
+                break;
+            }
+            pos = pos.wrapping_add(1) & mask;
+        }
+        let Some(mut hole) = found else {
+            return;
+        };
+        let mut cur = hole.wrapping_add(1) & mask;
+        for _ in 0..cap {
+            let Some(slot) = self.slots.get(cur).copied() else {
+                break;
+            };
+            if slot.is_empty() {
+                break;
+            }
+            let ideal = (slot.hash as usize) & mask;
+            if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
+                if let Some(dst) = self.slots.get_mut(hole) {
+                    *dst = slot;
+                }
+                hole = cur;
+            }
+            cur = cur.wrapping_add(1) & mask;
+        }
+        if let Some(dst) = self.slots.get_mut(hole) {
+            *dst = InternSlot::EMPTY;
+        }
+        self.len = self.len.saturating_sub(1);
     }
 }
-
-type FxBuild = BuildHasherDefault<FxHasher>;
 
 /// Object costs for the memory budget and the collector's work count.
 /// They approximate C++'s `sizeof`s; what matters is that `object_cost`
@@ -474,7 +672,7 @@ pub(crate) struct Heap {
     /// them as leaves, like strings.
     pub(crate) buffers: Arena<Vec<u8>>,
     pub(crate) userdata: Arena<Userdata>,
-    interned: HashMap<Arc<[u8]>, StrId, FxBuild>,
+    interned: InternTable,
     /// The one accounting point (budget.rs).
     pub(crate) budget: Budget,
     pub(crate) gc: Gc,
@@ -498,7 +696,16 @@ pub(crate) struct Heap {
 }
 
 impl Heap {
+    #[cfg(test)]
     pub(crate) fn new(memory_limit: Option<usize>, string_limit: usize) -> Heap {
+        Heap::new_with_seed(memory_limit, string_limit, None)
+    }
+
+    pub(crate) fn new_with_seed(
+        memory_limit: Option<usize>,
+        string_limit: usize,
+        hash_seed: Option<(u64, u64)>,
+    ) -> Heap {
         Heap {
             tables: Arena::new(),
             functions: Arena::new(),
@@ -510,7 +717,7 @@ impl Heap {
             threads: Arena::new(),
             buffers: Arena::new(),
             userdata: Arena::new(),
-            interned: HashMap::default(),
+            interned: InternTable::new(hash_seed),
             budget: Budget::new(memory_limit),
             gc: Gc {
                 phase: Phase::Pause,
@@ -742,7 +949,8 @@ impl Heap {
     /// Interns a string. Every Luau string is interned, so equal strings
     /// have equal ids.
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> VmResult<StrId> {
-        if let Some(&id) = self.interned.get(bytes) {
+        let intern_hash = self.interned.hash(bytes);
+        if let Some(id) = self.interned.get(&self.strings, bytes, intern_hash) {
             return Ok(id);
         }
         if bytes.len() > self.string_limit {
@@ -751,14 +959,19 @@ impl Heap {
         let cost = string_cost(bytes.len());
         self.charge(cost)?;
         let shared: Arc<[u8]> = Arc::from(bytes);
-        let Some(id) = self.strings.alloc(StrObj {
-            bytes: Arc::clone(&shared),
-        }) else {
+        let Some(index) = self
+            .strings
+            .alloc(StrObj {
+                bytes: shared,
+                intern_hash,
+            })
+            .filter(|&index| index != INTERN_EMPTY_INDEX)
+        else {
             self.budget.credit(cost);
             return Err(self.memory_error());
         };
-        let id = StrId::new(id, bytes);
-        self.interned.insert(shared, id);
+        let id = StrId::new(index, bytes);
+        self.interned.insert(intern_hash, id);
         Ok(id)
     }
 
@@ -1153,9 +1366,9 @@ impl Heap {
         freed_bytes = freed_bytes.saturating_add(bytes);
         self.budget.credit_external(stacks);
         let interned = &mut self.interned;
-        let (n, bytes) = self.strings.sweep(|_, string| {
+        let (n, bytes) = self.strings.sweep(|index, string| {
             let cost = string_cost(string.bytes.len());
-            interned.remove(&string.bytes);
+            interned.remove(string.intern_hash, index);
             *string = StrObj::default();
             cost
         });
@@ -1582,5 +1795,59 @@ mod tests {
             return Err("accounting drift");
         }
         Ok(())
+    }
+
+    #[test]
+    fn intern_table_handles_insert_delete_wraparound_and_sweep() -> TestResult {
+        let mut heap = Heap::new_with_seed(None, 1 << 20, Some((0x1111, 0x2222)));
+        let mut ids = Vec::new();
+        for i in 0..512u32 {
+            let s = format!("key_{i}");
+            let id = heap.intern(s.as_bytes()).map_err(|_| "intern")?;
+            ids.push((s, id));
+        }
+        for (s, id) in &ids {
+            let again = heap.intern(s.as_bytes()).map_err(|_| "re-intern")?;
+            if again != *id {
+                return Err("intern id mismatch");
+            }
+        }
+        // Keep only every 3rd string live across a full GC sweep, exercising
+        // backward-shift deletion across wraparound boundaries.
+        let roots: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 == 0)
+            .map(|(_, (_, id))| crate::value::Value::String(*id))
+            .collect();
+        heap.abandon_cycle();
+        loop {
+            heap.gc_step(usize::MAX, &roots);
+            if heap.gc.phase == Phase::Pause {
+                break;
+            }
+        }
+        for (i, (s, id)) in ids.iter().enumerate() {
+            if i % 3 == 0 {
+                let found = heap.intern(s.as_bytes()).map_err(|_| "kept intern")?;
+                if found != *id {
+                    return Err("kept string lost after backward-shift delete");
+                }
+            }
+        }
+        if heap.recount() != heap.total_bytes() {
+            return Err("accounting drift after intern sweep");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_intern_seeds_are_distinct_across_heaps() {
+        let a = Heap::new(None, 1 << 20);
+        let b = Heap::new(None, 1 << 20);
+        assert_ne!(
+            (a.interned.k0, a.interned.k1),
+            (b.interned.k0, b.interned.k1)
+        );
     }
 }

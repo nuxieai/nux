@@ -249,21 +249,29 @@ impl ImageDecodeRegistry {
     fn next_request_id(&self) -> u64 {
         let request_id = self.next_request_id.get();
         let mut next = request_id.wrapping_add(1);
-        while next == 0 || self.pending.borrow().contains_key(&next) {
-            next = next.wrapping_add(1);
+        if let Ok(pending) = self.pending.try_borrow() {
+            while next == 0 || pending.contains_key(&next) {
+                next = next.wrapping_add(1);
+            }
         }
         self.next_request_id.set(next);
         request_id
     }
 
     fn cancel(&self, request_id: u64) {
-        let removed = self.pending.borrow_mut().remove(&request_id);
+        let removed = self
+            .pending
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut pending| pending.remove(&request_id));
         if let Some(pending) = removed {
             pending.cancellation.cancel();
             self.release_cancelled();
-            if !pending.released.load(Ordering::Acquire) {
+            if !pending.released.load(Ordering::Acquire)
+                && let Ok(mut cancelled) = self.cancelled.try_borrow_mut()
+            {
                 // Within the in-flight cap the slots were reserved at start.
-                self.cancelled.borrow_mut().push(CancelledDecode {
+                cancelled.push(CancelledDecode {
                     released: pending.released,
                     _charge: pending.charge,
                 });
@@ -273,19 +281,16 @@ impl ImageDecodeRegistry {
 
     /// Refunds cancelled requests whose tasks have let go of their buffers.
     fn release_cancelled(&self) {
-        self.cancelled
-            .borrow_mut()
-            .retain(|cancelled| !cancelled.released.load(Ordering::Acquire));
+        if let Ok(mut cancelled) = self.cancelled.try_borrow_mut() {
+            cancelled.retain(|cancelled| !cancelled.released.load(Ordering::Acquire));
+        }
     }
 
     fn cancel_all(&self) {
-        for pending in self
-            .pending
-            .borrow_mut()
-            .drain()
-            .map(|(_, pending)| pending)
-        {
-            pending.cancellation.cancel();
+        if let Ok(mut pending_map) = self.pending.try_borrow_mut() {
+            for pending in pending_map.drain().map(|(_, pending)| pending) {
+                pending.cancellation.cancel();
+            }
         }
     }
 }
@@ -345,7 +350,7 @@ pub(super) fn start(lua: &Lua, encoded: Buffer) -> Result<AnyUserData> {
         in_flight,
     ));
     task.set_owner_id(registry.owner_id);
-    registry.pending.borrow_mut().insert(
+    crate::SafeRefCell::safe_borrow_mut(&registry.pending)?.insert(
         request_id,
         PendingDecode {
             promise: promise_ref,
@@ -418,7 +423,9 @@ pub(super) fn poll_registry_completed(
             DecodeCompletion::Success { request_id, .. }
             | DecodeCompletion::Failure { request_id, .. } => *request_id,
         };
-        let Some(pending) = registry.pending.borrow_mut().remove(&request_id) else {
+        let Some(pending) =
+            crate::SafeRefCell::safe_borrow_mut(&registry.pending)?.remove(&request_id)
+        else {
             continue;
         };
         settled = true;

@@ -6,6 +6,20 @@
 //! [`ProjectDataScriptProgramAdapter`] to an authenticated script capability;
 //! ordinary script assets continue to the configured Luau backend unchanged.
 
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use nuxie::{

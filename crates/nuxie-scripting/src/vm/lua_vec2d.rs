@@ -199,6 +199,7 @@ pub(super) fn install_vector_global(lua: &Lua) -> Result<()> {
     for name in VECTOR_INSTANCE_METHODS {
         instance_methods.raw_set(name, vector.get::<Value>(name)?)?;
     }
+    instance_methods.set_readonly(true);
     value_metatable.set(
         "__index",
         super::host_dispatch::methods_first_index(lua, &instance_methods, fallback)?,

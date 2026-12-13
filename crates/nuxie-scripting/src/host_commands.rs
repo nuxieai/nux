@@ -230,7 +230,9 @@ impl HostCommandHost {
     }
 
     pub fn begin_cycle(&self) -> HostCycleCheckpoint {
-        self.state.commands.borrow_mut().clear();
+        if let Ok(mut commands) = self.state.commands.try_borrow_mut() {
+            commands.clear();
+        }
         self.state.commands_this_cycle.set(0);
         self.state.nodes_this_cycle.set(0);
         self.state.bytes_this_cycle.set(0);
@@ -249,7 +251,11 @@ impl HostCommandHost {
     pub fn checkpoint_effects(&self) -> HostEffectCheckpoint {
         HostEffectCheckpoint {
             state: Rc::downgrade(&self.state),
-            queued_commands: self.state.commands.borrow().len(),
+            queued_commands: self
+                .state
+                .commands
+                .try_borrow()
+                .map_or(0, |commands| commands.len()),
         }
     }
 
@@ -266,12 +272,20 @@ impl HostCommandHost {
             return Vec::new();
         }
         self.state.active.set(false);
-        self.state.commands.borrow_mut().drain(..).collect()
+        self.state
+            .commands
+            .try_borrow_mut()
+            .map(|mut commands| commands.drain(..).collect())
+            .unwrap_or_default()
     }
 
     pub fn drain_effects(&self) -> Vec<HostCommand> {
         self.state.active.set(false);
-        self.state.commands.borrow_mut().drain(..).collect()
+        self.state
+            .commands
+            .try_borrow_mut()
+            .map(|mut commands| commands.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// Return the first authored callback failure observed by this VM during
@@ -286,8 +300,9 @@ impl HostCommandHost {
         if state
             .upgrade()
             .is_some_and(|state| Rc::ptr_eq(&state, &self.state))
+            && let Ok(mut commands) = self.state.commands.try_borrow_mut()
         {
-            self.state.commands.borrow_mut().truncate(queued_commands);
+            commands.truncate(queued_commands);
         }
     }
 
@@ -347,7 +362,7 @@ impl HostCommandHost {
                 ),
             ));
         }
-        self.state.commands.borrow_mut().push_back(command);
+        crate::SafeRefCell::safe_borrow_mut(&self.state.commands)?.push_back(command);
         self.state.resource_guard.note_host_command();
         // Below the per-cycle cap, so the sum is exact.
         self.state.commands_this_cycle.set(count.saturating_add(1));

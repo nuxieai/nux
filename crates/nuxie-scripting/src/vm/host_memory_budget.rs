@@ -73,7 +73,7 @@ impl HostMemoryBudget {
         self.0.used.load(Ordering::Relaxed)
     }
 
-    fn charge(&self, bytes: usize) -> Result<()> {
+    pub(crate) fn charge(&self, bytes: usize) -> Result<()> {
         let limit = self.limit();
         self.0
             .used
@@ -85,7 +85,7 @@ impl HostMemoryBudget {
             .map_err(|_| budget_exceeded(limit))
     }
 
-    fn refund(&self, bytes: usize) {
+    pub(crate) fn refund(&self, bytes: usize) {
         // The closure always returns `Some`, so the update cannot fail.
         let _ = self
             .0

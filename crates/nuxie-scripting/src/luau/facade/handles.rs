@@ -709,6 +709,23 @@ impl Buffer {
         out
     }
 
+    /// Copies `dst.len()` bytes starting at `offset` into `dst` without allocating.
+    pub fn copy_range(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        let raw = self.raw()?;
+        self.lua
+            .0
+            .with_vm(|vm| raw.copy_range(vm, offset, dst).map_err(Error::from_vm))
+    }
+
+    /// Borrows the buffer's bytes in place without allocating a temporary `Vec<u8>`.
+    /// `f` must not re-enter the owning `Lua` VM.
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let raw = self.raw()?;
+        self.lua
+            .0
+            .with_vm(|vm| raw.with_bytes(vm, f).map_err(Error::from_vm))
+    }
+
     /// Writes `bytes` at `offset`; an out-of-bounds write does nothing
     /// (the old binding crate panics there).
     pub fn write_bytes(&self, offset: usize, bytes: &[u8]) {

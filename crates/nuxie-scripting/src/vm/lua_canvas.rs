@@ -66,7 +66,7 @@ impl OpenFrame {
                 .finish()
                 .map_err(|error| crate::luau::Error::runtime(error.to_string())),
             OpenFrame::WithoutRenderer { host, canvas } => {
-                host.borrow_mut().end_canvas_content(&canvas);
+                crate::SafeRefCell::safe_borrow_mut(&*host)?.end_canvas_content(&canvas);
                 Ok(())
             }
         }
@@ -90,7 +90,7 @@ fn new_backing(
     let image = lua.create_userdata(ScriptedImage::from_render_canvas(
         Rc::clone(&canvas),
         Some(Rc::clone(&charge)),
-    ))?;
+    )?)?;
     Ok((canvas, image, charge))
 }
 
@@ -195,7 +195,8 @@ pub(crate) fn allocate_script_render_canvas(
 ) -> std::result::Result<RenderCanvasHandle, RenderCanvasError> {
     if let Some(host) = bindings.deferred_canvas_host() {
         return host
-            .borrow_mut()
+            .try_borrow_mut()
+            .map_err(|_| RenderCanvasError::new("deferred host is already borrowed"))?
             .make_content_canvas(width, height)
             .ok_or_else(|| RenderCanvasError::new("deferred host could not create RenderCanvas"));
     }
@@ -231,7 +232,10 @@ impl RenderCanvasFrame for DeferredCanvasFrame {
         self
     }
     fn finish(self: Box<Self>) -> std::result::Result<(), RenderCanvasError> {
-        self.host.borrow_mut().end_canvas_content(&self.canvas);
+        self.host
+            .try_borrow_mut()
+            .map_err(|_| RenderCanvasError::new("deferred host is already borrowed"))?
+            .end_canvas_content(&self.canvas);
         Ok(())
     }
 }
@@ -403,18 +407,18 @@ impl UserData for ScriptedCanvas {
         fields.add_field_function_get("width", |lua, userdata| {
             let mut this = userdata.borrow_mut::<Self>()?;
             this.satisfy_pending(lua)?;
-            Ok(this
-                .canvas
-                .as_ref()
-                .map_or(this.pending_width, |canvas| canvas.borrow().width()))
+            match this.canvas.as_ref() {
+                Some(canvas) => Ok(crate::SafeRefCell::safe_borrow(&**canvas)?.width()),
+                None => Ok(this.pending_width),
+            }
         });
         fields.add_field_function_get("height", |lua, userdata| {
             let mut this = userdata.borrow_mut::<Self>()?;
             this.satisfy_pending(lua)?;
-            Ok(this
-                .canvas
-                .as_ref()
-                .map_or(this.pending_height, |canvas| canvas.borrow().height()))
+            match this.canvas.as_ref() {
+                Some(canvas) => Ok(crate::SafeRefCell::safe_borrow(&**canvas)?.height()),
+                None => Ok(this.pending_height),
+            }
         });
     }
 
@@ -433,11 +437,11 @@ impl UserData for ScriptedCanvas {
                 this.pending_height = 0;
                 return Ok(());
             }
-            if this.canvas.as_ref().is_some_and(|canvas| {
-                let canvas = canvas.borrow();
-                canvas.width() == width && canvas.height() == height
-            }) {
-                return Ok(());
+            if let Some(canvas) = this.canvas.as_ref() {
+                let canvas = crate::SafeRefCell::safe_borrow(&**canvas)?;
+                if canvas.width() == width && canvas.height() == height {
+                    return Ok(());
+                }
             }
             check_gpu_size("Canvas:resize()", width, height, 1)?;
             this.pending_width = width;
@@ -452,7 +456,11 @@ impl UserData for ScriptedCanvas {
                 if this.render_context.is_none() {
                     return Err(crate::luau::Error::runtime("Canvas: renderCtx not initialized"));
                 }
-                if !this.bindings.ore_context().is_some_and(|context| context.borrow().isRecording()) {
+                let recording = match this.bindings.ore_context() {
+                    Some(context) => crate::SafeRefCell::safe_borrow(&*context)?.isRecording(),
+                    None => false,
+                };
+                if !recording {
                     return Err(crate::luau::Error::runtime(
                         "Canvas:beginFrame() requires the deferred recorder",
                     ));
@@ -475,14 +483,18 @@ impl UserData for ScriptedCanvas {
                     _ => 0,
                 };
                 let frame = if let Some(host) = this.bindings.deferred_canvas_host() {
-                    let renderer = host.borrow_mut().begin_canvas_content(Rc::clone(&canvas), clear_color);
+                    let renderer = crate::SafeRefCell::safe_borrow_mut(&*host)?
+                        .begin_canvas_content(Rc::clone(&canvas), clear_color);
                     match renderer {
                         Some(renderer) => OpenFrame::drawing(Box::new(DeferredCanvasFrame { host, canvas, renderer })),
                         None => OpenFrame::WithoutRenderer { host, canvas },
                     }
                 } else {
-                    OpenFrame::drawing(canvas.borrow_mut().begin_frame(clear_color)
-                        .map_err(|error| crate::luau::Error::runtime(error.to_string()))?)
+                    OpenFrame::drawing(
+                        crate::SafeRefCell::safe_borrow_mut(&*canvas)?
+                            .begin_frame(clear_color)
+                            .map_err(|error| crate::luau::Error::runtime(error.to_string()))?,
+                    )
                 };
                 let drawing = frame.drawing_target();
                 this.frame = Some(frame);

@@ -79,11 +79,23 @@ impl GpuCanvasResourceBudget {
 /// renderer API seam.
 pub type GpuCanvasDrawPlan = GpuCanvasPlan;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct GpuBuffer {
     usage: GpuBufferUsage,
     immutable: bool,
     bytes: Rc<RefCell<Vec<u8>>>,
+    _charge: ore::GpuCharge,
+}
+
+impl std::fmt::Debug for GpuBuffer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GpuBuffer")
+            .field("usage", &self.usage)
+            .field("immutable", &self.immutable)
+            .field("len", &self.bytes.try_borrow().map(|b| b.len()).ok())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +107,9 @@ enum GpuBufferUsage {
 
 impl UserData for GpuBuffer {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("size", |_, this| Ok(this.bytes.borrow().len()));
+        fields.add_field_method_get("size", |_, this| {
+            Ok(crate::SafeRefCell::safe_borrow(&*this.bytes)?.len())
+        });
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -132,32 +146,25 @@ impl UserData for GpuBuffer {
                         source.len()
                     )));
                 }
-                let destination_len = this.bytes.borrow().len();
+                let destination_len = crate::SafeRefCell::safe_borrow(&*this.bytes)?.len();
                 let (destination_offset, destination_end) = checked_gpu_buffer_write_range(
                     byte_length,
                     destination_offset,
                     destination_len,
                 )?;
-                // LuaBuffer::to_vec performs a host allocation. Only copy
-                // after the source length and destination range are accepted.
-                let source = source.to_vec();
-                let mut destination = this.bytes.borrow_mut();
-                // Both ranges were checked above and are `byte_length` long;
-                // the checked lookups only guard against the buffers changing
-                // in between, which nothing on this path can do.
-                match (
-                    destination.get_mut(destination_offset..destination_end),
-                    source.get(source_offset..source_end),
-                ) {
-                    (Some(destination), Some(source)) if destination.len() == source.len() => {
-                        destination.copy_from_slice(source);
-                        Ok(())
-                    }
-                    _ => Err(Error::runtime(format!(
+                let mut destination = this
+                    .bytes
+                    .try_borrow_mut()
+                    .map_err(|_| Error::runtime("GPUBuffer:write: buffer is already borrowed"))?;
+                let Some(destination_slice) =
+                    destination.get_mut(destination_offset..destination_end)
+                else {
+                    return Err(Error::runtime(format!(
                         "GPUBuffer:write range {destination_offset}..{destination_end} exceeds {} bytes",
                         destination.len()
-                    ))),
-                }
+                    )));
+                };
+                source.copy_range(source_offset, destination_slice)
             },
         );
     }
@@ -176,6 +183,7 @@ struct GpuTexture {
     sample_count: u32,
     mip_level_count: u32,
     uploads: Rc<RefCell<Vec<GpuCanvasTextureUpload>>>,
+    upload_charges: Rc<RefCell<Vec<ore::GpuCharge>>>,
     external_image: Option<Rc<dyn RenderImage>>,
 }
 
@@ -241,7 +249,7 @@ impl GpuTextureView {
             mip_level_count_in_view: self.mip_level_count,
             base_array_layer: self.base_array_layer,
             array_layer_count: self.array_layer_count,
-            uploads: texture.uploads.borrow().clone(),
+            uploads: crate::SafeRefCell::safe_borrow(&*texture.uploads)?.clone(),
             external_image: texture.external_image.clone(),
         })
     }
@@ -304,6 +312,7 @@ impl GpuImageView {
                     bytes_per_row,
                     rows_per_image: height,
                 }])),
+                upload_charges: Rc::new(RefCell::new(Vec::new())),
                 external_image: None,
             },
         }
@@ -459,7 +468,7 @@ impl UserData for GpuTexture {
                 array_layer_count,
             })
         });
-        methods.add_method_mut("upload", |_, this, descriptor: Table| {
+        methods.add_method_mut("upload", |lua, this, descriptor: Table| {
             reject_unknown_fields(
                 &descriptor,
                 &[
@@ -478,7 +487,16 @@ impl UserData for GpuTexture {
                 "GPUTexture upload",
             )?;
             let data: LuaBuffer = descriptor.get("data")?;
-            let bytes = data.to_vec();
+            let mip_level = descriptor.get::<Option<u32>>("mipLevel")?.unwrap_or(0);
+            let layer = descriptor.get::<Option<u32>>("layer")?.unwrap_or(0);
+            let x = descriptor.get::<Option<u32>>("x")?.unwrap_or(0);
+            let y = descriptor.get::<Option<u32>>("y")?.unwrap_or(0);
+            let z = descriptor.get::<Option<u32>>("z")?.unwrap_or(0);
+            let width = descriptor.get::<Option<u32>>("width")?.unwrap_or(0);
+            let height = descriptor.get::<Option<u32>>("height")?.unwrap_or(0);
+            let depth = descriptor.get::<Option<u32>>("depth")?.unwrap_or(1);
+            let bytes_per_row = descriptor.get::<Option<u32>>("bytesPerRow")?.unwrap_or(0);
+            let rows_per_image = descriptor.get::<Option<u32>>("rowsPerImage")?.unwrap_or(0);
             let texture_desc = nuxie_ore_metal::types::TextureDesc {
                 width: this.width,
                 height: this.height,
@@ -490,37 +508,75 @@ impl UserData for GpuTexture {
                 sampleCount: this.sample_count,
                 label: None,
             };
-            let data_desc = nuxie_ore_metal::types::TextureDataDesc {
-                data: Some(&bytes),
-                dataSize: bytes.len() as u32,
-                mipLevel: descriptor.get::<Option<u32>>("mipLevel")?.unwrap_or(0),
-                layer: descriptor.get::<Option<u32>>("layer")?.unwrap_or(0),
-                x: descriptor.get::<Option<u32>>("x")?.unwrap_or(0),
-                y: descriptor.get::<Option<u32>>("y")?.unwrap_or(0),
-                z: descriptor.get::<Option<u32>>("z")?.unwrap_or(0),
-                width: descriptor.get::<Option<u32>>("width")?.unwrap_or(0),
-                height: descriptor.get::<Option<u32>>("height")?.unwrap_or(0),
-                depth: descriptor.get::<Option<u32>>("depth")?.unwrap_or(1),
-                bytesPerRow: descriptor.get::<Option<u32>>("bytesPerRow")?.unwrap_or(0),
-                rowsPerImage: descriptor.get::<Option<u32>>("rowsPerImage")?.unwrap_or(0),
-            };
-            let data_desc =
+            let normalized = data.with_bytes(|bytes| {
+                let data_desc = nuxie_ore_metal::types::TextureDataDesc {
+                    data: Some(bytes),
+                    dataSize: bytes.len() as u32,
+                    mipLevel: mip_level,
+                    layer,
+                    x,
+                    y,
+                    z,
+                    width,
+                    height,
+                    depth,
+                    bytesPerRow: bytes_per_row,
+                    rowsPerImage: rows_per_image,
+                };
                 nuxie_ore_metal::texture::normalizeTextureUploadForDesc(&texture_desc, &data_desc)
-                    .map_err(|error| Error::runtime(error.to_string()))?;
+                    .map(|desc| {
+                        (
+                            desc.width,
+                            desc.height,
+                            desc.depth,
+                            desc.x,
+                            desc.y,
+                            desc.z,
+                            desc.mipLevel,
+                            desc.layer,
+                            desc.bytesPerRow,
+                            desc.rowsPerImage,
+                            bytes.len(),
+                        )
+                    })
+                    .map_err(|error| Error::runtime(error.to_string()))
+            })??;
+            let (
+                width,
+                height,
+                depth,
+                x,
+                y,
+                z,
+                mip_level,
+                array_layer,
+                bytes_per_row,
+                rows_per_image,
+                byte_len,
+            ) = normalized;
+            let charge = ore::charge_gpu_bytes(lua, byte_len as u64)?;
+            let bytes = data.to_vec();
             let upload = GpuCanvasTextureUpload {
-                width: data_desc.width,
-                height: data_desc.height,
-                depth: data_desc.depth,
-                x: data_desc.x,
-                y: data_desc.y,
-                z: data_desc.z,
-                mip_level: data_desc.mipLevel,
-                array_layer: data_desc.layer,
-                bytes_per_row: data_desc.bytesPerRow,
-                rows_per_image: data_desc.rowsPerImage,
+                width,
+                height,
+                depth,
+                x,
+                y,
+                z,
+                mip_level,
+                array_layer,
+                bytes_per_row,
+                rows_per_image,
                 bytes,
             };
-            this.uploads.borrow_mut().push(upload);
+            this.uploads
+                .try_borrow_mut()
+                .map_err(|_| Error::runtime("GPUTexture:upload: texture uploads are busy"))?
+                .push(upload);
+            this.upload_charges
+                .try_borrow_mut()
+                .map_err(|_| Error::runtime("GPUTexture:upload: texture charges are busy"))?
+                .push(charge);
             Ok(())
         });
     }
@@ -723,7 +779,10 @@ struct GpuCanvas {
 impl UserData for GpuCanvas {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("image", |lua, this| {
-            if this.state.borrow().image.is_none() {
+            if crate::SafeRefCell::safe_borrow(&*this.state)?
+                .image
+                .is_none()
+            {
                 return Ok(Value::Nil);
             }
             lua.create_userdata(GpuCanvasImage {
@@ -731,8 +790,12 @@ impl UserData for GpuCanvas {
             })
             .map(Value::UserData)
         });
-        fields.add_field_method_get("width", |_, this| Ok(this.state.borrow().width));
-        fields.add_field_method_get("height", |_, this| Ok(this.state.borrow().height));
+        fields.add_field_method_get("width", |_, this| {
+            Ok(crate::SafeRefCell::safe_borrow(&*this.state)?.width)
+        });
+        fields.add_field_method_get("height", |_, this| {
+            Ok(crate::SafeRefCell::safe_borrow(&*this.state)?.height)
+        });
         fields.add_field_method_get("format", |_, _| Ok("rgba8unorm"));
     }
 
@@ -743,7 +806,7 @@ impl UserData for GpuCanvas {
                     "GPUCanvas:resize dimensions must be at most {MAX_GPU_CANVAS_DIMENSION}"
                 )));
             }
-            let mut state = this.state.borrow_mut();
+            let mut state = crate::SafeRefCell::safe_borrow_mut(&*this.state)?;
             state.width = width;
             state.height = height;
             if width == 0 || height == 0 {
@@ -752,7 +815,7 @@ impl UserData for GpuCanvas {
             Ok(())
         });
         methods.add_method("colorView", |lua, this, ()| {
-            let state = this.state.borrow();
+            let state = crate::SafeRefCell::safe_borrow(&*this.state)?;
             if state.width == 0 || state.height == 0 {
                 return Err(Error::runtime(
                     "GPUCanvas:colorView requires a non-zero canvas size",
@@ -885,7 +948,7 @@ impl UserData for GpuCanvas {
                 ));
             }
             {
-                let mut state = this.state.borrow_mut();
+                let mut state = crate::SafeRefCell::safe_borrow_mut(&*this.state)?;
                 state.unfinished_passes = state
                     .unfinished_passes
                     .checked_add(1)
@@ -943,7 +1006,7 @@ impl SelectedShaderContext {
         // lua_gpu.cpp obtains both the shader target and modules from the
         // selected ORE context, which may override the construction factory.
         let context = bindings.ore_context()?;
-        let profile = profile_for_target(context.borrow().shaderTarget());
+        let profile = profile_for_target(context.try_borrow().ok()?.shaderTarget());
         let factory_matches = bindings
             .with_factory(|factory| {
                 Ok(factory.ore().is_some_and(|factory_context| {
@@ -1099,7 +1162,10 @@ impl GpuCanvasShaderCatalog {
                 if shader.entries.is_empty() {
                     return Err("this program was given no shader".to_owned());
                 }
-                let mut bound = shader.name.borrow_mut();
+                let mut bound = shader
+                    .name
+                    .try_borrow_mut()
+                    .map_err(|_| "shader name is already borrowed".to_owned())?;
                 let bound = bound.get_or_insert_with(|| name.to_owned());
                 if bound != name {
                     return Err(format!("this program's shader is linked as \"{bound}\""));
@@ -1114,7 +1180,11 @@ impl GpuCanvasShaderCatalog {
                 let reference = crate::vm::lua_blob::ScopedAssetReference::new(lua, name);
                 let mut best_rank = 0;
                 let mut selected = None;
-                for entry in shaders.borrow().iter() {
+                for entry in shaders
+                    .try_borrow()
+                    .map_err(|_| "shader catalog is already borrowed".to_owned())?
+                    .iter()
+                {
                     let rank = reference.rank(&entry.name, &entry.short_name);
                     if rank > best_rank {
                         best_rank = rank;
@@ -1123,7 +1193,8 @@ impl GpuCanvasShaderCatalog {
                 }
                 let Some((registered_name, owner)) = selected else {
                     let names = shaders
-                        .borrow()
+                        .try_borrow()
+                        .map_err(|_| "shader catalog is already borrowed".to_owned())?
                         .iter()
                         .map(|entry| format!("\"{}\"", entry.name))
                         .collect::<Vec<_>>();
@@ -1139,7 +1210,9 @@ impl GpuCanvasShaderCatalog {
                 let no_device = || "this renderer has no GPU device for shaders".to_owned();
                 let bindings = renderer_bindings.ok_or_else(no_device)?;
                 let selected = SelectedShaderContext::new(bindings).ok_or_else(no_device)?;
-                let mut owner = owner.borrow_mut();
+                let mut owner = owner
+                    .try_borrow_mut()
+                    .map_err(|_| "shader asset owner is already borrowed".to_owned())?;
                 let shader = owner
                     .resolve(&registered_name, selected.profile)
                     .map_err(|error| reason_of(&error))?
@@ -1170,7 +1243,10 @@ impl GpuCanvasShaderCatalog {
                     #[allow(clippy::arc_with_non_send_sync)]
                     Arc::new(
                         ExactGpuCanvasShaderOccurrence::compile(
-                            &mut *selected.context.borrow_mut(),
+                            &mut *selected
+                                .context
+                                .try_borrow_mut()
+                                .map_err(|_| "GPU context is already borrowed".to_owned())?,
                             selected.profile,
                             &shader,
                             anchor,
@@ -1259,7 +1335,7 @@ impl GpuCanvasContextBindings {
         let Some(bindings) = self.renderer_bindings.as_ref() else {
             return Ok(());
         };
-        let entries = shaders.borrow().clone();
+        let entries = crate::SafeRefCell::safe_borrow(&**shaders)?.clone();
         for entry in entries {
             let Some(selected) = SelectedShaderContext::new(bindings) else {
                 continue;
@@ -1270,7 +1346,7 @@ impl GpuCanvasContextBindings {
                 continue;
             }
             let (shader, payload_identity) = {
-                let mut owner = entry.owner.borrow_mut();
+                let mut owner = crate::SafeRefCell::safe_borrow_mut(&*entry.owner)?;
                 // Resolve first: a cached device module cannot hide a later
                 // asset refusal or replacement.
                 let shader = match owner.resolve(&entry.name, selected.profile) {
@@ -1306,7 +1382,7 @@ impl GpuCanvasContextBindings {
                 {
                     continue;
                 }
-                let mut owner = entry.owner.borrow_mut();
+                let mut owner = crate::SafeRefCell::safe_borrow_mut(&*entry.owner)?;
                 // A late asset decode can complete while compilation awaits.
                 // Never attach A's module to B's currently decoded metadata.
                 if owner.resolved_payload_matches(
@@ -1344,7 +1420,7 @@ impl GpuCanvasContextBindings {
             height,
             ..GpuCanvasState::default()
         }));
-        self.canvases.borrow_mut().push(Rc::clone(&state));
+        crate::SafeRefCell::safe_borrow_mut(&*self.canvases)?.push(Rc::clone(&state));
         lua.create_userdata(GpuCanvas { state })
     }
 
@@ -1400,7 +1476,7 @@ impl UserData for GpuCanvasContextBindings {
                     })
                     .map(Value::UserData),
                 None => {
-                    images.missed.borrow_mut().insert(name);
+                    crate::SafeRefCell::safe_borrow_mut(&images.missed)?.insert(name);
                     Ok(Value::Nil)
                 }
             }
@@ -1436,7 +1512,7 @@ pub(crate) fn with_gpu_canvas_image<R>(
     image: &GpuCanvasImage,
     callback: impl FnOnce(&dyn RenderImage) -> R,
 ) -> Result<R> {
-    let state = image.state.borrow();
+    let state = crate::SafeRefCell::safe_borrow(&*image.state)?;
     let image = state
         .image
         .as_deref()
@@ -1750,7 +1826,7 @@ impl UserData for GpuRenderPass {
         methods.add_method_mut("finish", |_, this, ()| {
             this.ensure_open()?;
             if this.draws.is_empty() {
-                let mut state = this.state.borrow_mut();
+                let mut state = crate::SafeRefCell::safe_borrow_mut(&*this.state)?;
                 if state.width == 0 || state.height == 0 {
                     return Err(Error::runtime(
                         "GPU canvas must be resized before its first render pass",
@@ -1837,14 +1913,16 @@ impl UserData for GpuRenderPass {
                     let required_bytes = vertex_end
                         .checked_mul(layout.stride)
                         .ok_or_else(|| Error::runtime("GPU vertex byte range overflow"))?;
-                    if required_bytes > buffer.bytes.borrow().len() as u64 {
+                    if required_bytes
+                        > crate::SafeRefCell::safe_borrow(&*buffer.bytes)?.len() as u64
+                    {
                         return Err(Error::runtime(format!(
                             "GPU vertex buffer slot {slot} requires {required_bytes} bytes"
                         )));
                     }
                 }
             }
-            let mut state = this.state.borrow_mut();
+            let mut state = crate::SafeRefCell::safe_borrow_mut(&*this.state)?;
             if state.width == 0 || state.height == 0 {
                 return Err(Error::runtime(
                     "GPU canvas must be resized before its first render pass",
@@ -1874,7 +1952,7 @@ impl UserData for GpuRenderPass {
                     let end = start
                         .checked_add(uniform.size)
                         .ok_or_else(|| Error::runtime("GPU uniform range overflow"))?;
-                    let bytes = uniform.buffer.bytes.borrow();
+                    let bytes = crate::SafeRefCell::safe_borrow(&*uniform.buffer.bytes)?;
                     let Some(range) = bytes.get(start..end) else {
                         return Err(Error::runtime(format!(
                             "GPU uniform binding {} range {start}..{end} exceeds {} bytes",
@@ -1903,11 +1981,13 @@ impl UserData for GpuRenderPass {
             let vertex_buffers = this
                 .vertex_buffers
                 .iter()
-                .map(|(slot, buffer)| GpuCanvasVertexBuffer {
-                    slot: *slot,
-                    bytes: buffer.bytes.borrow().clone(),
+                .map(|(slot, buffer)| {
+                    Ok(GpuCanvasVertexBuffer {
+                        slot: *slot,
+                        bytes: crate::SafeRefCell::safe_borrow(&*buffer.bytes)?.clone(),
+                    })
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
             let draws = this
                 .draws
                 .iter()
@@ -1953,13 +2033,16 @@ impl UserData for GpuRenderPass {
                 .first()
                 .cloned()
                 .ok_or_else(|| Error::runtime("GPU render pass must issue a draw before finish"))?;
-            let index_buffer =
-                this.index_buffer
-                    .as_ref()
-                    .map(|(buffer, format)| GpuCanvasIndexBuffer {
-                        bytes: buffer.bytes.borrow().clone(),
+            let index_buffer = this
+                .index_buffer
+                .as_ref()
+                .map(|(buffer, format)| {
+                    Result::Ok(GpuCanvasIndexBuffer {
+                        bytes: crate::SafeRefCell::safe_borrow(&*buffer.bytes)?.clone(),
                         format: format.clone(),
-                    });
+                    })
+                })
+                .transpose()?;
             let render_pass = GpuCanvasRenderPass {
                 label: this.label.clone(),
                 color_attachments: this.color_attachments.clone(),
@@ -2280,9 +2363,12 @@ impl GpuCanvasBytecodeProgram {
         let instance: Table = generator
             .call(context)
             .map_err(|error| Error::runtime(format!("gpu-canvas generator failed: {error}")))?;
-        let state = canvases.borrow().first().cloned().ok_or_else(|| {
-            Error::runtime("gpu-canvas generator did not create a GPUCanvas occurrence")
-        })?;
+        let state = crate::SafeRefCell::safe_borrow(&*canvases)?
+            .first()
+            .cloned()
+            .ok_or_else(|| {
+                Error::runtime("gpu-canvas generator did not create a GPUCanvas occurrence")
+            })?;
         Ok(Self {
             vm,
             instance,
@@ -2295,7 +2381,11 @@ impl GpuCanvasBytecodeProgram {
 
     /// Names the script asked `context:image` for that were not supplied.
     pub fn missing_images(&self) -> Vec<String> {
-        self.images.missed.borrow().iter().cloned().collect()
+        self.images
+            .missed
+            .try_borrow()
+            .map(|missed| missed.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Advance the retained script by an exact fixed-step delta. A missing
@@ -2345,7 +2435,7 @@ impl GpuCanvasBytecodeProgram {
     /// Execute the direct-host `draw` callback and return its completed plan.
     pub fn draw(&mut self) -> Result<GpuCanvasDrawPlan> {
         {
-            let mut state = self.state.borrow_mut();
+            let mut state = crate::SafeRefCell::safe_borrow_mut(&*self.state)?;
             state.completed = None;
             state.unfinished_passes = 0;
         }
@@ -2357,14 +2447,13 @@ impl GpuCanvasBytecodeProgram {
         };
         self.execution_budget.set(MAX_LUAU_INTERRUPTS_PER_CALL);
         method.call::<()>((self.instance.clone(), self.renderer.clone()))?;
-        if self.state.borrow().unfinished_passes != 0 {
-            self.state.borrow_mut().completed = None;
+        if crate::SafeRefCell::safe_borrow(&*self.state)?.unfinished_passes != 0 {
+            crate::SafeRefCell::safe_borrow_mut(&*self.state)?.completed = None;
             return Err(Error::runtime(
                 "GPU render pass left open at script return; call finish() on every pass",
             ));
         }
-        self.state
-            .borrow_mut()
+        crate::SafeRefCell::safe_borrow_mut(&*self.state)?
             .completed
             .take()
             .map(|completed| completed.plan)
@@ -2396,9 +2485,11 @@ pub(crate) fn enter_script_call_gpu_scope(lua: &crate::luau::Lua) -> ScriptCallG
     };
     ScriptCallGpuScope {
         open_canvas_frame_token: bindings.next_open_canvas_frame_token(),
-        open_render_pass_token: bindings
-            .ore_context()
-            .map_or(0, |context| context.borrow().nextRenderPassToken()),
+        open_render_pass_token: bindings.ore_context().map_or(0, |context| {
+            context
+                .try_borrow()
+                .map_or(0, |context| context.nextRenderPassToken())
+        }),
     }
 }
 
@@ -2498,7 +2589,7 @@ fn install_gpu_canvas_globals_with_budget(
                     "buffer.create size must be between 1 and {MAX_CPU_BUFFER_BYTES} bytes"
                 )));
             }
-            cpu_buffer_budget.borrow_mut().reserve(size)?;
+            crate::SafeRefCell::safe_borrow_mut(&*cpu_buffer_budget)?.reserve(size)?;
             lua.create_buffer_with_capacity(size)
         })?,
     )?;
@@ -2565,7 +2656,11 @@ fn install_gpu_canvas_globals_with_budget(
                 source.len()
             )));
         }
-        gpu_buffer_budget.borrow_mut().reserve(size)?;
+        let charge = ore::charge_gpu_bytes(lua, size as u64)?;
+        gpu_buffer_budget
+            .try_borrow_mut()
+            .map_err(|_| Error::runtime("GPUBuffer: buffer budget is busy"))?
+            .reserve(size)?;
         // Validate both the descriptor and aggregate budget before copying
         // Luau-owned bytes into the retained host buffer.
         let source = source.map_or_else(|| vec![0; size], |source| source.to_vec());
@@ -2573,6 +2668,7 @@ fn install_gpu_canvas_globals_with_budget(
             usage,
             immutable,
             bytes: Rc::new(RefCell::new(source)),
+            _charge: charge,
         })
     })?;
     install_constructor(lua, "GPUTexture", |lua, descriptor| {
@@ -2649,6 +2745,7 @@ fn install_gpu_canvas_globals_with_budget(
             sample_count,
             mip_level_count,
             uploads: Rc::new(RefCell::new(Vec::new())),
+            upload_charges: Rc::new(RefCell::new(Vec::new())),
             external_image: None,
         })
     })?;
@@ -2868,15 +2965,12 @@ fn install_gpu_canvas_globals_with_budget(
                     "GPUBindGroup UBO entry requires a uniform GPUBuffer",
                 ));
             }
+            let buffer_len = crate::SafeRefCell::safe_borrow(&*buffer.bytes)?.len();
             let offset = entry.get::<Option<usize>>("offset")?.unwrap_or(0);
             let size = entry
                 .get::<Option<usize>>("size")?
-                .unwrap_or_else(|| buffer.bytes.borrow().len().saturating_sub(offset));
-            if size == 0
-                || offset
-                    .checked_add(size)
-                    .is_none_or(|end| end > buffer.bytes.borrow().len())
-            {
+                .unwrap_or_else(|| buffer_len.saturating_sub(offset));
+            if size == 0 || offset.checked_add(size).is_none_or(|end| end > buffer_len) {
                 return Err(Error::runtime(format!(
                     "GPUBindGroup UBO binding {binding} range is out of bounds"
                 )));

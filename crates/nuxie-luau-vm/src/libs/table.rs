@@ -4,9 +4,10 @@
 
 use crate::call::{CallMode, Outcome, Resume};
 use crate::error::VmResult;
+use crate::hosted::Dispatch;
 use crate::libs::append;
 use crate::meta::{Meta, Post};
-use crate::native::{Args, plain, resumable};
+use crate::native::{Args, interruptible, plain, resumable};
 use crate::table::{MAXSIZE, TableError};
 use crate::value::{TableId, Value};
 use crate::vm::{Core, MIN_STACK, Tm};
@@ -17,7 +18,7 @@ pub(crate) fn open(vm: &mut Core) -> VmResult<()> {
         // C++ `tab_funcs` order (docs/luau-safe-vm-pairs-order.md, 3.3
         // item 8).
         &[
-            ("concat", plain(concat)),
+            ("concat", interruptible(concat)),
             ("foreach", resumable(foreach)),
             ("foreachi", resumable(foreachi)),
             ("getn", plain(getn)),
@@ -27,7 +28,7 @@ pub(crate) fn open(vm: &mut Core) -> VmResult<()> {
             ("sort", resumable(crate::libs::sort::sort)),
             ("pack", plain(pack)),
             ("unpack", plain(unpack)),
-            ("move", plain(tmove)),
+            ("move", interruptible(tmove)),
             ("create", plain(create)),
             ("find", resumable(find)),
             ("clear", plain(clear)),
@@ -137,7 +138,7 @@ pub(crate) fn fast_unpack(
     Some(n)
 }
 
-fn concat(vm: &mut Core, args: Args) -> VmResult<usize> {
+fn concat(vm: &mut Core, host: &mut dyn Dispatch, args: Args) -> VmResult<usize> {
     let sep = match vm.opt_string(args, 2)? {
         Some(id) => vm.heap.str_bytes(id).to_vec(),
         None => Vec::new(),
@@ -148,7 +149,12 @@ fn concat(vm: &mut Core, args: Args) -> VmResult<usize> {
     let last = vm.opt_integer(args, 4, default_last)?;
     let mut out = Vec::new();
     let mut k = i;
+    let mut steps = 0u32;
     while k <= last {
+        steps = steps.wrapping_add(1);
+        if vm.interrupt_on && (steps & 1023) == 0 {
+            vm.interrupt(host)?;
+        }
         let v = vm.heap.table(t).get_int(i64::from(k));
         match v {
             Value::String(id) => append(vm, &mut out, vm.heap.str_bytes(id))?,
@@ -519,7 +525,7 @@ fn clone(vm: &mut Core, args: Args) -> VmResult<usize> {
 }
 
 /// C++ `tmove`: `a2[t..] = a1[f..=e]`, returning `a2` (default `a1`).
-fn tmove(vm: &mut Core, args: Args) -> VmResult<usize> {
+fn tmove(vm: &mut Core, host: &mut dyn Dispatch, args: Args) -> VmResult<usize> {
     let src = vm.check_table(args, 1)?;
     let f = i64::from(vm.check_integer(args, 2)?);
     let e = i64::from(vm.check_integer(args, 3)?);
@@ -556,7 +562,7 @@ fn tmove(vm: &mut Core, args: Args) -> VmResult<usize> {
         if t > 0 && t1 <= size && grown > size {
             vm.resize_array(dst, usize::try_from(grown).unwrap_or(usize::MAX))?;
         }
-        move_between(vm, src, dst, Range { f, n, t }, sparse)?;
+        move_between(vm, host, src, dst, Range { f, n, t }, sparse)?;
     }
     vm.ret(&[Value::Table(dst)])
 }
@@ -590,7 +596,14 @@ impl Range {
 /// profile turns on): the array fast path, the sparse path for ranges much
 /// larger than both tables, and the element loop otherwise. The fast path
 /// and the loop store the same values, so one loop serves both.
-fn move_between(vm: &mut Core, src: TableId, dst: TableId, r: Range, sparse: bool) -> VmResult<()> {
+fn move_between(
+    vm: &mut Core,
+    host: &mut dyn Dispatch,
+    src: TableId,
+    dst: TableId,
+    r: Range,
+    sparse: bool,
+) -> VmResult<()> {
     let backwards = !(r.t > r.last() || r.t <= r.f || src != dst);
     let src_size = i64::try_from(vm.heap.table(src).array().len()).unwrap_or(i64::MAX);
     let dst_size = i64::try_from(vm.heap.table(dst).array().len()).unwrap_or(i64::MAX);
@@ -602,6 +615,9 @@ fn move_between(vm: &mut Core, src: TableId, dst: TableId, r: Range, sparse: boo
         return move_sparse(vm, src, dst, r);
     }
     for k in 0..r.n {
+        if vm.interrupt_on && (k & 1023) == 1023 {
+            vm.interrupt(host)?;
+        }
         let (from, to) = r.pair(k, backwards);
         let v = vm.heap.table(src).get_int(from);
         vm.raw_set(dst, Value::Number(to as f64), v)?;

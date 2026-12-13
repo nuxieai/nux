@@ -1,6 +1,21 @@
 //! Plan decision D3: every limit the VM enforces is a field of one struct.
 //! Defaults follow the vendored VM's compile-time constants.
 
+/// Clock source used by `os.clock`, `os.time()` and `os.date()` (when called
+/// without an explicit timestamp).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ClockMode {
+    /// Read the host platform's monotonic / wall clock (default).
+    #[default]
+    Host,
+    /// Return deterministic fixed values (`os.time()` -> `unix_seconds`,
+    /// `os.clock()` -> `clock_micros / 1_000_000.0`).
+    Fixed {
+        unix_seconds: i64,
+        clock_micros: u64,
+    },
+}
+
 /// The limits a VM enforces. Exceeding one is a Lua error (or, for
 /// bytecode, a load error), never a panic or an abort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +54,12 @@ pub struct Limits {
     /// a memory error. `None` means unbounded. The accounting is lane 1's
     /// stand-in; lane 3 (collector) makes it exact.
     pub max_memory_bytes: Option<usize>,
+    /// Optional 128-bit SipHash seed for the internal string intern table.
+    /// `None` generates a fresh randomized per-VM seed to prevent intern-table
+    /// hash-flooding DoS; `Some((k0, k1))` fixes the seed deterministically.
+    pub hash_seed: Option<(u64, u64)>,
+    /// Clock mode for `os.clock`, `os.time()`, and `os.date()`.
+    pub clock_mode: ClockMode,
 }
 
 impl Default for Limits {
@@ -52,6 +73,8 @@ impl Default for Limits {
             max_bytecode_bytes: 64 << 20,
             max_string_bytes: 1 << 30,
             max_memory_bytes: None,
+            hash_seed: None,
+            clock_mode: ClockMode::Host,
         }
     }
 }
