@@ -6,22 +6,16 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Compile the exact freestanding verifier alongside the original native
-# backend for differential tests. Never needed by a shipping consumer.
+# Retained as a no-op feature for caller compatibility; the pure-Rust verifier
+# is now the sole implementation on every target and differential tests run by
+# default on native hosts.
 freestanding-tests = []
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-libhydrogen = "=0.4.6"
-# Keep the native oracle and vendored verifier on the same C source even when
-# this crate is consumed from a different workspace lockfile.
-libhydrogen-sys = "=0.9.4"
-
-[build-dependencies]
-cc = "1"
-sha2 = "0.10"
 
 [dev-dependencies]
 serde_json = "1"
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
+libhydrogen = "=0.4.6"
 
 [[example]]
 name = "wasm_probe"

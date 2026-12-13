@@ -49,6 +49,7 @@ serde_json = "1"
 nuxie-ore-metal = { path = "../nuxie-ore-metal", default-features = false, optional = true }
 nuxie-render-api = { path = "../nuxie-render-api", optional = true }
 nuxie-runtime = { path = "../nuxie-runtime", default-features = false }
+nuxie-script-signature = { path = "../nuxie-script-signature" }
 # Pinned exactly: luaur-common 0.1.8 (docs/luau-fork.md), the compiler's
 # flags, under `compiler` only. The bytecode validator takes its tables from
 # nuxie-luau-vm.

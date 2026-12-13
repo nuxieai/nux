@@ -1282,11 +1282,8 @@ dependencies = [
 name = "nuxie-script-signature"
 version = "0.1.0"
 dependencies = [
- "cc",
  "libhydrogen",
- "libhydrogen-sys",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -1307,6 +1304,7 @@ dependencies = [
  "nuxie-renderer",
  "nuxie-runtime",
  "nuxie-schema",
+ "nuxie-script-signature",
  "nuxie-sriv",
  "runtime-test-support",
  "serde_json",

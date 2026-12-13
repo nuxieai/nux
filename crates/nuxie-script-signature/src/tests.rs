@@ -1,21 +1,25 @@
 use super::*;
 
-fn assert_backends(
+fn assert_matches_libhydrogen(
     signature: &[u8; SIGNATURE_BYTES],
     message: &[u8],
     context: &[u8; CONTEXT_BYTES],
     public_key: &[u8; PUBLIC_KEY_BYTES],
     expected: bool,
 ) {
+    let oracle = libhydrogen::sign::verify(
+        &libhydrogen::sign::Signature::from(*signature),
+        message,
+        &libhydrogen::sign::Context::from(*context),
+        &libhydrogen::sign::PublicKey::from(*public_key),
+    )
+    .is_ok();
+    assert_eq!(oracle, expected);
     assert_eq!(verify(signature, message, context, public_key), expected);
-    assert_eq!(
-        freestanding_verify(signature, message, context, public_key),
-        expected
-    );
 }
 
 #[test]
-fn exact_c_verifier_matches_original_native_library() {
+fn pure_rust_verifier_matches_libhydrogen_oracle() {
     libhydrogen::init().unwrap();
     let keypair =
         libhydrogen::sign::KeyPair::gen_deterministic(&libhydrogen::sign::Seed::from([0x42; 32]));
@@ -30,26 +34,33 @@ fn exact_c_verifier_matches_original_native_library() {
             )
             .unwrap()
             .into();
-            assert_backends(&signature, &message, &context, &public_key, true);
+            assert_matches_libhydrogen(&signature, &message, &context, &public_key, true);
             for index in 0..SIGNATURE_BYTES {
                 let mut changed = signature;
                 changed[index] ^= 1;
-                assert_backends(&changed, &message, &context, &public_key, false);
+                assert_matches_libhydrogen(&changed, &message, &context, &public_key, false);
             }
             let mut changed_message = message.clone();
             changed_message.push(1);
-            assert_backends(&signature, &changed_message, &context, &public_key, false);
+            assert_matches_libhydrogen(&signature, &changed_message, &context, &public_key, false);
             let mut changed_context = context;
             changed_context[0] ^= 1;
-            assert_backends(&signature, &message, &changed_context, &public_key, false);
+            assert_matches_libhydrogen(&signature, &message, &changed_context, &public_key, false);
             let mut changed_key = public_key;
             changed_key[0] ^= 1;
-            assert_backends(&signature, &message, &context, &changed_key, false);
-            assert_backends(
+            assert_matches_libhydrogen(&signature, &message, &context, &changed_key, false);
+            assert_matches_libhydrogen(
                 &[0; SIGNATURE_BYTES],
                 &message,
                 &context,
                 &public_key,
+                false,
+            );
+            assert_matches_libhydrogen(
+                &[0xff; SIGNATURE_BYTES],
+                &message,
+                &context,
+                &[0; PUBLIC_KEY_BYTES],
                 false,
             );
         }
