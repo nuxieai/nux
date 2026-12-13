@@ -7,8 +7,6 @@ use super::player_driver::{
 };
 use super::*;
 use nuxie::page_player::SceneObject;
-#[cfg(feature = "legacy-runtime")]
-use nuxie::page_player::{TextFieldReadError, scene_text, text_field_look};
 
 /// The most fields one read takes.
 const NUX_PLAYER_TEXT_FIELDS_MAX: usize = 4096;
@@ -357,54 +355,6 @@ pub unsafe extern "C" fn nux_player_text_fields(
                 });
             }
         } else {
-            #[cfg(feature = "legacy-runtime")]
-            {
-                let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-                    return NuxStatus::NotFound;
-                };
-                let artboard = artboard_cell.borrow();
-                for (field, placeholder) in &objects {
-                    let look = match text_field_look(&artboard, field, placeholder.as_ref()) {
-                        Ok(look) => look,
-                        Err(TextFieldReadError::NotFound) => return NuxStatus::NotFound,
-                        Err(
-                            TextFieldReadError::NotATextInput
-                            | TextFieldReadError::NotAText
-                            | TextFieldReadError::NotText,
-                        ) => return NuxStatus::InvalidArgument,
-                    };
-                    if ![
-                        look.font_size,
-                        look.weight.unwrap_or(0.0),
-                        look.letter_spacing,
-                    ]
-                    .iter()
-                    .all(|number| number.is_finite())
-                    {
-                        return NuxStatus::RuntimeError;
-                    }
-                    looks.push(NuxTextFieldLook {
-                        struct_size: std::mem::size_of::<NuxTextFieldLook>() as u32,
-                        render_revision: step.scheduling.render_revision,
-                        font_asset: look.font_asset.unwrap_or(u32::MAX),
-                        font_from_host: u32::from(look.font_from_host),
-                        font_size: look.font_size,
-                        has_weight: u32::from(look.weight.is_some()),
-                        weight: look.weight.unwrap_or(0.0),
-                        letter_spacing: look.letter_spacing,
-                        color: look.color,
-                        has_placeholder: u32::from(look.placeholder_color.is_some()),
-                        placeholder_color: look.placeholder_color.unwrap_or(0),
-                        align: look.align,
-                        obscured: u32::from(look.obscured),
-                        max_characters: look.max_characters,
-                        disabled: u32::from(look.disabled),
-                        value_length: look.value_len,
-                        placeholder_length: look.placeholder_len,
-                    });
-                }
-            }
-            #[cfg(not(feature = "legacy-runtime"))]
             {
                 return NuxStatus::NotFound;
             }
@@ -488,19 +438,6 @@ pub unsafe extern "C" fn nux_player_scene_text_copy(
                 Err(_) => return NuxStatus::InvalidArgument,
             }
         } else {
-            #[cfg(feature = "legacy-runtime")]
-            {
-                let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-                    return NuxStatus::NotFound;
-                };
-                let artboard = artboard_cell.borrow();
-                match scene_text(&artboard, &object) {
-                    Ok(text) => text,
-                    Err(TextFieldReadError::NotFound) => return NuxStatus::NotFound,
-                    Err(_) => return NuxStatus::InvalidArgument,
-                }
-            }
-            #[cfg(not(feature = "legacy-runtime"))]
             {
                 return NuxStatus::NotFound;
             }
@@ -909,7 +846,3 @@ pub unsafe extern "C" fn nux_player_text_input_offset_at(
         NuxStatus::Ok
     })
 }
-
-#[cfg(test)]
-#[path = "text_fields_tests.rs"]
-mod text_fields_tests;

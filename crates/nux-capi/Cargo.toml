@@ -10,14 +10,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
 default = []
-# Legacy Rive OOP port (`mechanical_port/`). Enabled only by dev-dependencies
-# for legacy `.riv` ViewModel unit tests until mechanical_port is deleted;
-# shipping `nux-capi`, Apple XCFramework, and Android builds leave this off.
-legacy-runtime = ["nuxie/legacy-runtime"]
-# Counters and literal fixtures are absent from shipping builds. Only this
-# crate's own test graph turns it on: the counters it guards live behind
-# nuxie-runtime's test-support, which only the dev-dependency below enables.
-test-support = ["legacy-runtime"]
 scripting = ["nuxie/scripting"]
 apple-metal = ["nuxie/renderer-metal", "dep:dispatch2", "dep:nuxie-image-codec", "dep:nuxie-renderer", "nuxie-renderer/renderer-metal", "dep:objc2", "dep:objc2-metal", "dep:objc2-quartz-core"]
 android-vulkan = ["nuxie/renderer-vulkan", "dep:nuxie-image-codec", "dep:nuxie-renderer", "nuxie-renderer/renderer-vulkan"]
@@ -33,14 +25,14 @@ nuxie-renderer = { path = "../nuxie-renderer", optional = true, default-features
 nuxie-ore-metal = { path = "../nuxie-ore-metal", default-features = false }
 
 [dev-dependencies]
-nux-capi = { path = ".", features = ["test-support", "scripting", "legacy-runtime"] }
+nux-capi = { path = ".", features = ["scripting"] }
 nuxie-video-host = { path = "../nuxie-video-host" }
 nuxie-binary = { path = "../nuxie-binary", features = ["test-support"] }
 luaur-common = "=0.1.8"
 luaur-compiler = "=0.1.8"
-nuxie = { path = "../nuxie", default-features = false, features = ["test-support", "legacy-runtime"] }
+nuxie = { path = "../nuxie", default-features = false }
 nuxie-render-api = { path = "../nuxie-render-api" }
-nuxie-runtime = { path = "../nuxie-runtime", default-features = false, features = ["legacy-runtime", "policy-pass-counter", "test-support"] }
+nuxie-runtime = { path = "../nuxie-runtime", default-features = false }
 nuxie-project-data = { path = "../nuxie-project-data" }
 nuxie-schema = { path = "../nuxie-schema" }
 serde_json = "1"

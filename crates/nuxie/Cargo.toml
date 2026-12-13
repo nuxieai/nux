@@ -7,8 +7,7 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["js-host-seed", "legacy-runtime"]
-legacy-runtime = ["nuxie-runtime/legacy-runtime", "nuxie-scripting?/legacy-runtime"]
+default = ["js-host-seed"]
 js-host-seed = ["nuxie-runtime/js-host-seed", "nuxie-scripting?/js-host-seed"]
 renderer-metal = ["dep:nuxie-renderer", "nuxie-renderer/renderer-metal"]
 renderer-vulkan = ["dep:nuxie-renderer", "nuxie-renderer/renderer-vulkan"]
@@ -26,8 +25,6 @@ android-authored-wgsl = [
     "nuxie-scripting/android-authored-wgsl",
 ]
 threading = ["nuxie-runtime/threading"]
-scriptnet = ["scripting", "legacy-runtime", "nuxie-scripting/scriptnet"]
-test-support = ["legacy-runtime", "nuxie-runtime/tools", "nuxie-scripting?/tools"]
 # Scripting on the safe Luau VM (`crates/nuxie-luau-vm`, docs/luau-safe-vm-plan.md,
 # Phase 3). `nux-capi`'s `scripting` is this feature, so the shipped artifact
 # runs the safe VM.
@@ -60,28 +57,13 @@ nuxie-renderer = { path = "../nuxie-renderer", default-features = false }
 luaur-common = "=0.1.8"
 luaur-compiler = "=0.1.8"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-# Self dev-dependency: integration tests build the library without cfg(test),
-# so the test-support feature must be enabled for the test-only import surface
-# (e.g. `File::import_with_unsigned_scripts`) to remain visible to them.
-nuxie = { path = ".", default-features = false, features = ["scripting", "test-support"] }
-# Runtime test support (script borrow reports, shared scene builders) reaches
-# nuxie's tests only through this dev-dependency, never through a feature.
-nuxie-runtime = { path = "../nuxie-runtime", default-features = false, features = ["test-support"] }
+nuxie = { path = ".", default-features = false, features = ["scripting"] }
+nuxie-runtime = { path = "../nuxie-runtime", default-features = false }
 nuxie-binary = { path = "../nuxie-binary", features = ["test-support"] }
 nuxie-render-stream = { path = "../nuxie-render-stream" }
 nuxie-schema = { path = "../nuxie-schema" }
 serde_json = "1"
-silver-corpus = { path = "../../tools/silver-corpus" }
 runtime-test-support = { path = "../../tools/runtime-test-support" }
-
-# This crate is fully CLEAN on the workspace panic-freedom clippy lints (see
-# [workspace.lints.clippy] in the root Cargo.toml), so it pins them at DENY
-# here (a crate lints table cannot combine `workspace = true` with overrides).
-# `make lint-gate` / CI enforce this on the library target.
-# Scripting startup measured by a whole-process counter (see the header).
-[[example]]
-name = "scripted_startup"
-required-features = ["scripting", "test-support"]
 
 [lints.clippy]
 unwrap_used = "deny"

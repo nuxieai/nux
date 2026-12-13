@@ -3,20 +3,15 @@
 use crate::luau::Error;
 
 pub use nuxie_runtime::source::logging_scripting_context::{ScriptingLogLevel, ScriptingLogSink};
-#[cfg(feature = "legacy-runtime")]
-pub(super) use nuxie_runtime::source::lua::logging_scripting_context::LoggingScriptingContext;
 
-#[cfg(not(feature = "legacy-runtime"))]
 type LocalLogSink = std::rc::Rc<dyn Fn(ScriptingLogLevel, &[u8])>;
 
-#[cfg(not(feature = "legacy-runtime"))]
 #[derive(Clone, Default)]
 pub(super) struct LoggingScriptingContext {
     sink: std::rc::Rc<std::cell::RefCell<Option<LocalLogSink>>>,
     line: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
 }
 
-#[cfg(not(feature = "legacy-runtime"))]
 impl LoggingScriptingContext {
     pub(super) fn set_sink(&self, sink: LocalLogSink) {
         *self.sink.borrow_mut() = Some(sink);

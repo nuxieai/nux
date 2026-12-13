@@ -528,10 +528,6 @@ pub fn get_global_work_pool_if_exists() -> Option<&'static Arc<WorkPool>> {
 
 /// Deliver at most `max_callbacks` outcomes; upstream's default budget is 32.
 pub fn rive_poll_async_work(max_callbacks: u32) -> u32 {
-    #[cfg(feature = "scriptnet")]
-    let mut processed =
-        crate::mechanical_port::source::scriptnet::net::poll(max_callbacks.wrapping_add(1) / 2);
-    #[cfg(not(feature = "scriptnet"))]
     let mut processed = 0;
     if let Some(pool) = get_global_work_pool_if_exists() {
         if pool.has_pending_work() {
@@ -571,10 +567,6 @@ pub fn vm_async_work_idle() -> bool {
     if get_global_work_pool_if_exists().is_some_and(|pool| pool.has_undelivered_work()) {
         return false;
     }
-    #[cfg(feature = "scriptnet")]
-    if crate::mechanical_port::source::scriptnet::net::has_outstanding_requests() {
-        return false;
-    }
     true
 }
 
@@ -584,8 +576,5 @@ pub fn rive_has_pending_async_work() -> bool {
             return true;
         }
     }
-    #[cfg(feature = "scriptnet")]
-    return crate::mechanical_port::source::scriptnet::net::has_pending_work();
-    #[cfg(not(feature = "scriptnet"))]
     false
 }

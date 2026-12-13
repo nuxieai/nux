@@ -19,7 +19,5 @@ pub mod scene;
 
 pub mod pool;
 
-pub mod sync;
-
 #[cfg(any(target_os = "android", test))]
 mod audio;

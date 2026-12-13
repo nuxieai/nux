@@ -3,7 +3,6 @@
 NATIVE_TOOLS_ROOTS = {
     "nuxie-audio": ["audio-device"],
     "renderer-replay": ["native-metal", "native-ore-metal"],
-    "nuxie-runtime": ["scriptnet"],
 }
 
 

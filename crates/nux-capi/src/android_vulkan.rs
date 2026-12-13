@@ -645,40 +645,6 @@ fn with_rendered_player<T>(
         }
         engine.draw_with_renderer(recording.as_mut());
     } else {
-        #[cfg(feature = "legacy-runtime")]
-        {
-            let artboard_cell = player.artboard.legacy_instance().map_err(|status| {
-                ApiFailure::new(status, "player occurrence has no legacy artboard")
-            })?;
-            let artboard = artboard_cell.try_borrow_mut().map_err(|_| {
-                ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
-            })?;
-            let transform = if fit == NUX_ANDROID_VULKAN_RENDERER_FIT_CONTAIN_CENTER {
-                Some(centered_contain_transform(
-                    artboard.artboard_bounds(),
-                    (state.pixel_width, state.pixel_height),
-                )?)
-            } else if fit == NUX_ANDROID_VULKAN_RENDERER_FIT_LAYOUT {
-                Some(
-                    super::renderer_layout::layout_transform(
-                        artboard.artboard_bounds(),
-                        (state.pixel_width, state.pixel_height),
-                        layout_scale_factor,
-                    )
-                    .map_err(|message| ApiFailure::new(NuxStatus::InvalidArgument, message))?,
-                )
-            } else {
-                None
-            };
-            player
-                .artboard
-                .report_script_pixel_ratio(transform.as_ref());
-            if let Some(transform) = transform {
-                recording.transform(transform);
-            }
-            artboard.draw(recording.as_mut());
-        }
-        #[cfg(not(feature = "legacy-runtime"))]
         {
             return Err(ApiFailure::new(
                 NuxStatus::RuntimeError,

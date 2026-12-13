@@ -2,7 +2,7 @@
 use crate::*;
 // This module decodes and applies requests only. The existing player step
 // boundary owns guards, transactions, effects, publication and failure policy.
-#[cfg_attr(not(feature = "legacy-runtime"), allow(dead_code))]
+#[allow(dead_code)]
 pub(super) enum Request {
     Begin(NuxStringView, *const NuxStringView),
     End(NuxStringView, *const NuxStringView),
@@ -12,77 +12,6 @@ pub(super) enum Request {
     EndRow(NuxByteView),
     BeginBetween(NuxByteView, NuxByteView, NuxStringView),
     EndBetween(NuxByteView, NuxByteView, NuxStringView),
-}
-/// Copy a key's bytes: NULL is allowed only with length 0.
-#[cfg(feature = "legacy-runtime")]
-fn key_bytes(key: NuxByteView) -> Result<Vec<u8>, NuxStatus> {
-    if key.data.is_null() && key.len != 0 {
-        return Err(NuxStatus::NullArgument);
-    }
-    Ok(if key.len == 0 {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(key.data, key.len) }.to_vec()
-    })
-}
-#[cfg(feature = "legacy-runtime")]
-use nuxie::page_player::Operation;
-#[cfg(feature = "legacy-runtime")]
-impl Request {
-    pub(super) fn prepare(self) -> Result<Operation, NuxStatus> {
-        fn names(
-            incoming: NuxStringView,
-            name: *const NuxStringView,
-        ) -> Result<(String, Option<String>), NuxStatus> {
-            Ok((
-                with_utf8_view(incoming, str::to_owned)?,
-                if name.is_null() {
-                    None
-                } else {
-                    Some(with_utf8_view(unsafe { *name }, str::to_owned)?)
-                },
-            ))
-        }
-        Ok(match self {
-            Self::Begin(incoming, name) => {
-                let (incoming, name) = names(incoming, name)?;
-                Operation::Begin(incoming, name)
-            }
-            Self::End(incoming, name) => {
-                let (incoming, name) = names(incoming, name)?;
-                Operation::End(incoming, name)
-            }
-            Self::Row(list, row, collapsed) => {
-                if collapsed > 1 || row > i32::MAX as u32 {
-                    return Err(NuxStatus::InvalidArgument);
-                }
-                Operation::Row(
-                    with_utf8_view(list, str::to_owned)?,
-                    row as i32,
-                    collapsed != 0,
-                )
-            }
-            Self::KeyedRow(list, key, collapsed) => {
-                if collapsed > 1 {
-                    return Err(NuxStatus::InvalidArgument);
-                }
-                let key = key_bytes(key)?;
-                Operation::KeyedRow(with_utf8_view(list, str::to_owned)?, key, collapsed != 0)
-            }
-            Self::BeginRow(key) => Operation::BeginRow(key_bytes(key)?),
-            Self::EndRow(key) => Operation::EndRow(key_bytes(key)?),
-            Self::BeginBetween(outgoing, incoming, name) => Operation::BeginBetween {
-                outgoing: key_bytes(outgoing)?,
-                incoming: key_bytes(incoming)?,
-                name: with_utf8_view(name, str::to_owned)?,
-            },
-            Self::EndBetween(outgoing, incoming, name) => Operation::EndBetween {
-                outgoing: key_bytes(outgoing)?,
-                incoming: key_bytes(incoming)?,
-                name: with_utf8_view(name, str::to_owned)?,
-            },
-        })
-    }
 }
 /// Take off the units of a published LiveStep. incoming_screen names the
 /// mounted, expanded Screen artboard. A NULL step_name plays no flights.

@@ -16,21 +16,6 @@ pub trait ManagedPlayer {
     /// resource ownership so the pool cannot silently reuse its slot.
     fn reclaim(&mut self) -> Result<(), Self::Error>;
 }
-impl<D: crate::scene::Decoder> ManagedPlayer for crate::scene::ScenePlayer<D> {
-    type Error = crate::scene::SceneError<D::Error>;
-    fn allocation(&self) -> Allocation {
-        self.allocation()
-    }
-    fn owns_decoder(&self) -> bool {
-        self.owns_decoder()
-    }
-    fn can_decode(&self) -> bool {
-        self.can_decode()
-    }
-    fn reclaim(&mut self) -> Result<(), Self::Error> {
-        self.reclaim()
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MembershipError {

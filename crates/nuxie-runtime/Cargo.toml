@@ -6,30 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Legacy Rive OOP port (`mechanical_port/`). Enabled by default for workspace
-# tests and editor crates until editor cutover completes; disabled in shipping
-# `nux-capi`, Apple XCFramework, and Android runtime builds.
-legacy-runtime = ["dep:i_overlay", "dep:regress", "dep:url"]
-# Upstream editor stroke guard and conservative pending-change classification;
-# no shipped build enables this feature.
-editor = ["legacy-runtime"]
-# Host test observability only; does not enable upstream TESTING behavior.
-policy-pass-counter = ["legacy-runtime"]
-testing = ["legacy-runtime"] # Upstream TESTING observations; test harnesses only.
-# Shared test-only scene builders (src/test_support); never in a shipping build.
-# They construct artboards through the testing-only constructors.
-test-support = ["testing"]
-# Mirrors upstream --no_ffp_contract for the strict unit/Silver lane.
-# Shipping consumers, including default-features=false hosts, keep the
-# production contraction boundaries unless this feature is explicitly selected.
-strict-fp = ["nux-kernels/strict-fp", "nuxie-scripting/strict-fp"]
-# Upstream WITH_RIVE_TOOLS artboard replacement only: File::replace_artboard,
-# File::artboard_byte_range and the retired-source bookkeeping behind them.
-# Unlike `tools`, it enables none of the other editor-only behavior (such as
-# running unsigned scripts), so a host can swap one artboard and still play
-# files the way shipping builds do.
-artboard-replace = ["legacy-runtime"]
-tools = ["artboard-replace", "nux-kernels/tools", "nuxie-render-api/tools"]
+# Mirrors upstream --no_ffp_contract for strict FP lanes.
+strict-fp = ["nux-kernels/strict-fp"]
+tools = ["nux-kernels/tools", "nuxie-render-api/tools"]
 # Optional upstream dictionary segmentation; no language is enabled by default.
 text-dict-thai = ["nuxie-render-api/text-dict-thai"]
 text-dict-lao = ["nuxie-render-api/text-dict-lao"]
@@ -37,27 +16,19 @@ text-dict-khmer = ["nuxie-render-api/text-dict-khmer"]
 text-dict-burmese = ["nuxie-render-api/text-dict-burmese"]
 text-dict-compressed = ["nuxie-render-api/text-dict-compressed"]
 threading = []
-# WITH_RIVE_SCRIPTNET: compiled capability only; providers remain host opt-in.
-scriptnet = ["legacy-runtime", "dep:objc2", "dep:objc2-foundation", "dep:block2", "dep:dispatch2", "dep:web-time"]
-# Mirrors upstream WITH_RIVE_TEST_SIGNATURE, independently of WITH_RIVE_TOOLS.
-# Accepts the public sample signing key; never enable in a shipping build.
+# Mirrors upstream WITH_RIVE_TEST_SIGNATURE. Accepts the public sample signing
+# key; never enable in a shipping build.
 test-script-signature = []
-# The pinned C++ browser build seeds nondeterministic randomness from
-# performance.now() through a JS host. Host-free wasm embedders (the cold
-# publisher) must stay import-free, so the JS seed is a default-on feature.
-# Also supplies the monotonic browser clock for the whole engine. Import-free
-# hosts install source::set_engine_clock before file import or text-input
-# pointer-down.
+# Supplies the monotonic browser clock for the whole engine. Import-free
+# hosts install source::set_engine_clock before use.
 js-host-seed = ["dep:js-sys", "dep:wasm-bindgen"]
-default = ["js-host-seed", "legacy-runtime"]
+default = ["js-host-seed"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 bytemuck = { version = "1.24", features = ["derive"] }
-regress = { version = "=0.12.0", optional = true }
-url = { version = "=2.5.8", optional = true }
 harfrust = "0.12"
 nux-kernels = { path = "../nux-kernels" }
 nuxie-script-signature = { path = "../nuxie-script-signature" }
@@ -67,70 +38,30 @@ nuxie-image-codec = { path = "../nuxie-image-codec" }
 nuxie-render-api = { path = "../nuxie-render-api" }
 nuxie-schema = { path = "../nuxie-schema" }
 skrifa = "0.45.1"
-# Stock Taffy with CSS layout semantics. Layout deliberately diverges from
-# upstream Rive's Yoga (docs/PORTING.md, "Layout"); never patch it toward Yoga.
+# Stock Taffy with CSS layout semantics.
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 unicode-bidi = "0.3.18"
 unicode-script = "0.5.8"
-i_overlay = { version = "=8.1.1", default-features = false, optional = true }
 
 [dev-dependencies]
-# Upstream's unit tests build with TESTING and WITH_RIVE_TOOLS, so this
-# package's own tests always compile with both, whatever else is selected.
-# Without it `-p nuxie-runtime` silently compiles the gated suites out.
-# WITH_RIVE_SCRIPTNET stays a native-tools cut (`make test` runs it apart):
-# enabling it here would put its dependencies in the shipping registry.
-nuxie-runtime = { path = ".", default-features = false, features = ["test-support", "tools"] }
 nux-engine = { path = "../nux-engine" }
-nuxie-scripting = { path = "../nuxie-scripting", features = ["upstream-test-seams"] }
-luaur-common = "=0.1.8"
-luaur-compiler = "=0.1.8"
 nuxie-binary = { path = "../nuxie-binary", features = ["test-support"] }
 nuxie-render-stream = { path = "../nuxie-render-stream" }
 nuxie-sriv = { path = "../nuxie-sriv" }
 png = "0.18"
 sha2 = "0.10"
 
-[[test]]
-name = "upstream_painted_bounds"
-required-features = ["testing"]
-
-[[test]]
-name = "upstream_paint_artboard"
-required-features = ["testing"]
-
-[[test]]
-name = "paint_artboard_context_reentry"
-required-features = ["testing"]
-
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_Globalization", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
-
-[target.'cfg(target_vendor = "apple")'.dependencies]
-objc2 = { version = "0.6.4", optional = true }
-block2 = { version = "0.6.2", optional = true }
-dispatch2 = { version = "0.3.1", optional = true }
-objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = [
-    "NSURLSession", "NSURLRequest", "NSURLResponse", "NSURL",
-    "NSURLAuthenticationChallenge", "NSURLProtectionSpace", "NSURLCredential",
-    "NSHTTPCookieStorage", "NSURLCredentialStorage", "NSURLCache", "NSOperation",
-    "NSData", "NSDate", "NSString", "NSError", "NSDictionary", "NSEnumerator",
-    "NSObjCRuntime", "NSObject", "NSURLError", "NSRange", "block2", "std",
-] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_Globalization", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-web-time = { version = "1.1.0", optional = true }
 js-sys = { version = "0.3", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 
 # Opt into the workspace panic-freedom clippy lints (root Cargo.toml).
 [lints]
 workspace = true
-
-[[example]]
-name = "text_input_clock_probe"
-crate-type = ["cdylib"]

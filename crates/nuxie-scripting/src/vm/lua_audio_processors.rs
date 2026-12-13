@@ -597,12 +597,6 @@ pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
         "start",
         lua.create_function(|lua, args: MultiValue| {
             arity(&args, 1, 2)?;
-            #[cfg(feature = "tools")]
-            if !super::lua_audio::ScriptedAudioToolsState::allows_playback(lua) {
-                return Err(Error::runtime(
-                    "cannot start an audio processor while editor playback is disabled",
-                ));
-            }
             let name = match args.front() {
                 Some(Value::String(value)) => String::from_utf8(value.as_bytes())
                     .map_err(|_| Error::runtime("audio processor module name must be UTF-8"))?
@@ -1046,8 +1040,6 @@ mod tests {
     }
     fn instance(vm: &ScriptVm, source: &str) -> LuaScriptInstance {
         vm.install_rive_globals().unwrap();
-        #[cfg(feature = "tools")]
-        vm.set_is_playing(true);
         let table: Table = vm.lua().load(source).eval().unwrap();
         let mut owned = vm.script_instance_from_table(table);
         assert!(owned.call_init_with_optional_factory(None).unwrap());
@@ -1554,8 +1546,6 @@ mod tests {
         let vm = ScriptVm::new();
         register(&vm, "tone", PROCESSOR);
         vm.install_rive_globals().unwrap();
-        #[cfg(feature = "tools")]
-        vm.set_is_playing(true);
         let table: Table = vm.lua().load("return {init=function(self) retained=Audio.start('tone',{gain=0.1,messages=Audio.Ring.create(1024),meter=Audio.Snapshot.create(1024)}); return false end}").eval().unwrap();
         let mut owned = vm.script_instance_from_table(table);
         assert!(!owned.call_init_with_optional_factory(None).unwrap());
@@ -1563,24 +1553,6 @@ mod tests {
             .load("assert(retained.state == 'stopped')")
             .exec()
             .unwrap();
-    }
-
-    #[cfg(feature = "tools")]
-    #[test]
-    fn authored_audio_start_obeys_editor_playback_state() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
-        let vm = ScriptVm::new();
-        register(&vm, "tone", PROCESSOR);
-        let mut owned = instance(
-            &vm,
-            "return {init=function(self) return true end, advance=function(self) retained=Audio.start('tone',{}); return true end}",
-        );
-        vm.set_is_playing(false);
-        assert!(
-            owned
-                .call_method_value(super::super::ScriptMethod::Advance, &[])
-                .is_err()
-        );
     }
 }
 

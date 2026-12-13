@@ -94,7 +94,7 @@ web-sys = { version = "0.3", optional = true, features = ["Event", "EventTarget"
 
 [dev-dependencies]
 nuxie-render-stream = { path = "../nuxie-render-stream" }
-nuxie-runtime = { path = "../nuxie-runtime", features = ["testing", "test-support", "tools"] }
+nuxie-runtime = { path = "../nuxie-runtime", default-features = false, features = ["tools"] }
 pixel-compare = { path = "../../tools/pixel-compare" }
 
 [[example]]

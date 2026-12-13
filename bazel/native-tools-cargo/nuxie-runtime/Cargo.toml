@@ -13,32 +13,23 @@ build = false
 path = "lib.rs"
 
 [features]
-"legacy-runtime" = ["dep:i_overlay", "dep:regress", "dep:url"]
-"editor" = ["legacy-runtime"]
-"policy-pass-counter" = ["legacy-runtime"]
-"testing" = ["legacy-runtime"]
-"test-support" = ["testing"]
-"strict-fp" = ["nux-kernels/strict-fp", "nuxie-scripting/strict-fp"]
-"artboard-replace" = ["legacy-runtime"]
-"tools" = ["artboard-replace", "nux-kernels/tools", "nuxie-render-api/tools"]
+"strict-fp" = ["nux-kernels/strict-fp"]
+"tools" = ["nux-kernels/tools", "nuxie-render-api/tools"]
 "text-dict-thai" = ["nuxie-render-api/text-dict-thai"]
 "text-dict-lao" = ["nuxie-render-api/text-dict-lao"]
 "text-dict-khmer" = ["nuxie-render-api/text-dict-khmer"]
 "text-dict-burmese" = ["nuxie-render-api/text-dict-burmese"]
 "text-dict-compressed" = ["nuxie-render-api/text-dict-compressed"]
 "threading" = []
-"scriptnet" = ["legacy-runtime", "dep:objc2", "dep:objc2-foundation", "dep:block2", "dep:dispatch2", "dep:web-time"]
 "test-script-signature" = []
 "js-host-seed" = ["dep:js-sys", "dep:wasm-bindgen"]
-"default" = ["artboard-replace", "js-host-seed", "legacy-runtime", "policy-pass-counter", "scriptnet", "test-support", "testing", "tools"]
+"default" = ["js-host-seed", "tools"]
 
 [dependencies]
 "serde" = { "version" = "1", "features" = ["derive"] }
 "serde_json" = { "version" = "1" }
 "anyhow" = { "version" = "1" }
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
-"regress" = { "version" = "=0.12.0", "optional" = true }
-"url" = { "version" = "=2.5.8", "optional" = true }
 "harfrust" = { "version" = "0.12" }
 "nux-kernels" = { "path" = "../nux-kernels" }
 "nuxie-script-signature" = { "path" = "../nuxie-script-signature" }
@@ -52,14 +43,9 @@ path = "lib.rs"
 "unicode-properties" = { "version" = "0.1.4", "default-features" = false, "features" = ["general-category"] }
 "unicode-bidi" = { "version" = "0.3.18" }
 "unicode-script" = { "version" = "0.5.8" }
-"i_overlay" = { "version" = "=8.1.1", "default-features" = false, "optional" = true }
 
 [dev-dependencies]
-"nuxie-runtime" = { "path" = "../nuxie-runtime", "default-features" = false, "features" = ["test-support", "tools"] }
 "nux-engine" = { "path" = "../nux-engine" }
-"nuxie-scripting" = { "path" = "../nuxie-scripting", "features" = ["upstream-test-seams"] }
-"luaur-common" = { "version" = "=0.1.8", "path" = "../luaur-common", "default-features" = false, "features" = ["__bazel_dependency_default"] }
-"luaur-compiler" = { "version" = "=0.1.8", "path" = "../luaur-compiler", "default-features" = false, "features" = ["__bazel_dependency_default"] }
 "nuxie-binary" = { "path" = "../nuxie-binary", "features" = ["test-support"] }
 "nuxie-render-stream" = { "path" = "../nuxie-render-stream" }
 "nuxie-sriv" = { "path" = "../nuxie-sriv" }
@@ -70,15 +56,8 @@ path = "lib.rs"
 "libc" = { "version" = "0.2" }
 
 [target."cfg(windows)".dependencies]
-"windows-sys" = { "version" = "0.52", "features" = ["Win32_Foundation", "Win32_System_Performance", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_Globalization", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
-
-[target."cfg(target_vendor = \"apple\")".dependencies]
-"objc2" = { "version" = "0.6.4", "optional" = true }
-"block2" = { "version" = "0.6.2", "optional" = true }
-"dispatch2" = { "version" = "0.3.1", "optional" = true }
-"objc2-foundation" = { "version" = "0.3.2", "optional" = true, "default-features" = false, "features" = ["NSURLSession", "NSURLRequest", "NSURLResponse", "NSURL", "NSURLAuthenticationChallenge", "NSURLProtectionSpace", "NSURLCredential", "NSHTTPCookieStorage", "NSURLCredentialStorage", "NSURLCache", "NSOperation", "NSData", "NSDate", "NSString", "NSError", "NSDictionary", "NSEnumerator", "NSObjCRuntime", "NSObject", "NSURLError", "NSRange", "block2", "std"] }
+"windows-sys" = { "version" = "0.52", "features" = ["Win32_Foundation", "Win32_System_Performance", "Win32_Globalization", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
 
 [target."cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))".dependencies]
-"web-time" = { "version" = "1.1.0", "optional" = true }
 "js-sys" = { "version" = "0.3", "optional" = true }
 "wasm-bindgen" = { "version" = "0.2", "optional" = true }

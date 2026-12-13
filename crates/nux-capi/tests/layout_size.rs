@@ -125,17 +125,6 @@ impl Drop for LayoutHandles {
 }
 
 #[test]
-fn layout_size_reflows_percentage_width_through_c() {
-    let scene = LayoutHandles::new();
-    for width in [300.0, 500.0] {
-        assert_eq!(scene.set(width, 600.0), NuxStatus::Ok);
-        scene.step();
-        assert_eq!(scene.size(), (width, 600.0));
-        assert_eq!(scene.child_width(), width);
-    }
-}
-
-#[test]
 fn layout_size_refuses_invalid_inputs_without_changing_size_or_revision() {
     let scene = LayoutHandles::new();
     assert_eq!(scene.set(300.0, 600.0), NuxStatus::Ok);

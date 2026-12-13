@@ -17,9 +17,6 @@ mod command_server;
 mod embedded_chunk;
 mod host_dispatch;
 pub(crate) mod host_memory_budget;
-#[cfg(feature = "legacy-runtime")]
-mod listener_invocation;
-#[cfg(not(feature = "legacy-runtime"))]
 #[path = "vm/listener_invocation_slim.rs"]
 mod listener_invocation;
 mod logging_scripting_context;
@@ -38,22 +35,10 @@ mod lua_math;
 mod lua_mesh;
 mod lua_promise;
 mod lua_rive_base;
-#[cfg(feature = "scriptnet")]
-mod lua_rive_file;
-#[cfg(feature = "legacy-runtime")]
-mod lua_scripted_context;
-#[cfg(feature = "scriptnet")]
-mod lua_scriptnet;
-#[cfg(feature = "legacy-runtime")]
-mod lua_text;
 mod lua_vec2d;
 mod luau_audio_samples;
 mod native_registration;
 mod renderer;
-#[cfg(all(test, feature = "compiler", feature = "scriptnet"))]
-mod upstream_scripting_decode_file_test;
-#[cfg(all(test, feature = "compiler", feature = "scriptnet"))]
-mod upstream_scripting_fetch_test;
 #[cfg(all(test, feature = "compiler"))]
 pub(crate) mod upstream_scripting_gpu_features;
 #[cfg(all(test, feature = "compiler"))]
@@ -64,9 +49,6 @@ mod upstream_scripting_module_bound_test;
 mod upstream_scripting_routing;
 
 mod lua_artboards;
-#[cfg(feature = "upstream-test-seams")]
-#[doc(hidden)]
-pub use lua_artboards::upstream_test_scripted_artboard_render;
 mod lua_audio;
 mod lua_audio_processors;
 mod lua_mat2d;
@@ -74,8 +56,6 @@ mod lua_paint;
 mod lua_path;
 mod lua_renderer;
 mod lua_renderer_library;
-#[cfg(feature = "legacy-runtime")]
-mod lua_transition;
 pub(crate) mod lua_video;
 mod luau_audio_processor_engine;
 mod non_finite;
@@ -91,9 +71,6 @@ mod luau_audio_shared;
 #[cfg(target_arch = "wasm32")]
 pub mod luau_audio_web;
 mod resource_limits;
-#[cfg(feature = "legacy-runtime")]
-mod view_model;
-#[cfg(not(feature = "legacy-runtime"))]
 #[path = "vm/view_model_slim.rs"]
 mod view_model;
 
@@ -1039,9 +1016,6 @@ pub trait ModuleHooks {
 /// Thin wrapper over [`crate::luau::Lua`] with the Rive-specific entry points;
 /// [`ScriptVm::lua`] exposes the full mlua-style API for binding work.
 pub struct ScriptVm {
-    #[cfg(feature = "legacy-runtime")]
-    script_backend: nuxie_runtime::source::scripted::script_backend::ScriptBackend,
-    #[cfg(not(feature = "legacy-runtime"))]
     display_scale: Cell<f32>,
     runtime_identity: Rc<()>,
     initializes_data_global_externally: Cell<bool>,
@@ -1060,21 +1034,9 @@ pub struct ScriptVm {
     resource_limits: resource_limits::ResourceLimitTracker,
     blob_assets: lua_blob::ScriptedBlobAssets,
     audio_assets: lua_audio::ScriptedAudioAssets,
-    #[cfg(feature = "tools")]
-    audio_tools_state: lua_audio::ScriptedAudioToolsState,
     gpu_canvas_shaders: ImportedGpuCanvasShaderAssets,
-    #[cfg(feature = "legacy-runtime")]
-    gpu_canvas_shader_by_handle:
-        RefCell<std::collections::HashMap<nuxie_runtime::source::core::CoreHandle, usize>>,
     native_shader_authorities:
         RefCell<std::collections::HashMap<Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance>>,
-    #[cfg(feature = "legacy-runtime")]
-    native_shader_asset_authorities: RefCell<
-        std::collections::HashMap<
-            nuxie_runtime::source::core::CoreHandle,
-            (Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance),
-        >,
-    >,
     logging: LoggingScriptingContext,
     module_hooks: RefCell<Option<Rc<dyn ModuleHooks>>>,
     // The image decode registry once found in this VM's app data; async
@@ -1196,24 +1158,11 @@ impl ProtectedScriptCall for Function {
         args: impl IntoLuaMulti,
     ) -> Result<R> {
         let lua = self.lua();
-        #[cfg(feature = "tools")]
-        let _write_source = luau_write_scope(&lua);
         let scope = crate::gpu_canvas::enter_script_call_gpu_scope(&lua);
         let result = self.call_with(loan, args);
         exit_script_call_gpu_scope(&lua, &scope);
         result
     }
-}
-
-#[cfg(feature = "tools")]
-fn luau_write_scope(
-    lua: &Lua,
-) -> nuxie_runtime::source::viewmodel::write_attribution::WriteAttributionScope {
-    use nuxie_runtime::source::viewmodel::write_attribution::{
-        WriteAttributionScope, WriteSourceKind,
-    };
-    // The source attributes the calling lua_State, including a coroutine.
-    WriteAttributionScope::new(WriteSourceKind::luau, lua.state_identity(), None)
 }
 
 fn exit_script_call_gpu_scope(lua: &Lua, scope: &crate::gpu_canvas::ScriptCallGpuScope) {
@@ -1247,7 +1196,7 @@ pub struct ScriptProgram {
     generator: Function,
 }
 
-#[cfg(any(test, feature = "upstream-test-seams"))]
+#[cfg(test)]
 impl ScriptProgram {
     /// Read a numeric getter from the script chunk's own private environment.
     ///
@@ -1810,11 +1759,6 @@ impl Drop for ScriptVm {
     fn drop(&mut self) {
         lua_audio_samples::shutdown(&self.lua);
         lua_audio_processors::shutdown(&self.lua);
-        #[cfg(feature = "scriptnet")]
-        lua_scriptnet::shutdown(&self.lua);
-        #[cfg(feature = "tools")]
-        self.view_model_frame_context
-            .dispose_orphan_scripted_properties(true);
     }
 }
 
@@ -1846,58 +1790,13 @@ fn caller_chunk_source(lua: &Lua) -> Option<String> {
 }
 
 impl ScriptVm {
-    #[cfg(feature = "tools")]
-    pub fn set_orphan_owner_tag(&self, tag: u32) {
-        self.view_model_frame_context.set_orphan_owner_tag(tag);
-    }
-
-    #[cfg(feature = "tools")]
-    pub fn dispose_orphan_scripted_properties(&self, all_tags: bool) {
-        self.view_model_frame_context
-            .dispose_orphan_scripted_properties(all_tags);
-    }
-
-    #[cfg(feature = "tools")]
-    pub fn dispose_orphan_scripted_properties_for_tag(&self, tag: u32) {
-        self.view_model_frame_context
-            .dispose_orphan_scripted_properties_for_tag(tag);
-    }
     pub fn display_scale(&self) -> f32 {
-        #[cfg(feature = "legacy-runtime")]
-        {
-            self.script_backend.display_scale()
-        }
-        #[cfg(not(feature = "legacy-runtime"))]
-        {
-            self.display_scale.get()
-        }
+        { self.display_scale.get() }
     }
     pub fn set_display_scale(&self, scale: f32) {
-        #[cfg(feature = "legacy-runtime")]
-        {
-            self.script_backend.set_display_scale(scale);
-        }
-        #[cfg(not(feature = "legacy-runtime"))]
         {
             self.display_scale.set(scale);
         }
-    }
-    #[cfg(feature = "legacy-runtime")]
-    pub fn register_scripted_object(&self, object: nuxie_runtime::source::core::CoreHandle) {
-        self.script_backend.register_scripted_object(object);
-    }
-    #[cfg(feature = "legacy-runtime")]
-    pub fn unregister_scripted_object(&self, object: &nuxie_runtime::source::core::CoreHandle) {
-        self.script_backend.unregister_scripted_object(object);
-    }
-    #[cfg(feature = "legacy-runtime")]
-    pub fn call_layout_resize(
-        &self,
-        instance: &mut dyn ScriptInstance,
-        size: nuxie_runtime::source::math::vec2d::Vec2D,
-        host: &mut dyn ScriptHost,
-    ) -> std::result::Result<ScriptOptionalMethodResult, ScriptError> {
-        RuntimeScriptingVm::call_layout_resize(self, instance, size, host)
     }
     fn script_error(&self, error: Error) -> ScriptError {
         tracked_script_error(error, &self.resource_limits)
@@ -2255,8 +2154,6 @@ impl ScriptVm {
                 });
         let blob_assets = lua_blob::ScriptedBlobAssets::install(&lua);
         let audio_assets = lua_audio::ScriptedAudioAssets::install(&lua);
-        #[cfg(feature = "tools")]
-        let audio_tools_state = lua_audio::ScriptedAudioToolsState::install(&lua);
         let initialization_error = lua
             .set_memory_limit(SCRIPT_VM_MEMORY_LIMIT_BYTES)
             .err()
@@ -2276,9 +2173,6 @@ impl ScriptVm {
         });
         Self {
             lua,
-            #[cfg(feature = "legacy-runtime")]
-            script_backend: Default::default(),
-            #[cfg(not(feature = "legacy-runtime"))]
             display_scale: Cell::new(1.0),
             runtime_identity: Rc::new(()),
             initializes_data_global_externally: Cell::new(false),
@@ -2296,14 +2190,8 @@ impl ScriptVm {
             resource_limits,
             blob_assets,
             audio_assets,
-            #[cfg(feature = "tools")]
-            audio_tools_state,
             gpu_canvas_shaders: Rc::new(RefCell::new(Vec::new())),
-            #[cfg(feature = "legacy-runtime")]
-            gpu_canvas_shader_by_handle: RefCell::new(std::collections::HashMap::new()),
             native_shader_authorities: RefCell::new(std::collections::HashMap::new()),
-            #[cfg(feature = "legacy-runtime")]
-            native_shader_asset_authorities: RefCell::new(std::collections::HashMap::new()),
             logging: LoggingScriptingContext::default(),
             module_hooks: RefCell::new(None),
             image_decode: std::cell::OnceCell::new(),
@@ -2316,12 +2204,6 @@ impl ScriptVm {
         let vm = Self::new();
         vm.set_log_sink(sink);
         vm
-    }
-
-    /// Set the tools playback state used by the pinned `ScriptingContext`.
-    #[cfg(feature = "tools")]
-    pub fn set_is_playing(&self, value: bool) {
-        self.audio_tools_state.set_is_playing(value);
     }
 
     /// Route future complete script log lines to a host-provided sink.
@@ -2690,100 +2572,6 @@ impl ScriptVm {
             .insert(payload, provenance);
     }
 
-    /// Install per-asset native shader proofs keyed by exact `ShaderAsset`
-    /// handle and exact payload bytes, so revoking or replacing one shader
-    /// registration never affects another asset sharing the same bytes.
-    #[cfg(feature = "legacy-runtime")]
-    pub fn set_native_shader_asset_authorities(
-        &self,
-        entries: impl IntoIterator<
-            Item = (
-                nuxie_runtime::source::core::CoreHandle,
-                (Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance),
-            ),
-        >,
-    ) {
-        *self.native_shader_asset_authorities.borrow_mut() = entries.into_iter().collect();
-    }
-
-    #[cfg(feature = "legacy-runtime")]
-    pub fn set_native_shader_asset_authority(
-        &self,
-        asset: nuxie_runtime::source::core::CoreHandle,
-        payload: Arc<[u8]>,
-        provenance: nuxie_render_api::GpuCanvasShaderProvenance,
-    ) {
-        self.native_shader_asset_authorities
-            .borrow_mut()
-            .insert(asset, (payload, provenance));
-    }
-
-    #[cfg(feature = "legacy-runtime")]
-    pub fn revoke_native_shader_asset_authority(
-        &self,
-        asset: &nuxie_runtime::source::core::CoreHandle,
-    ) {
-        self.native_shader_asset_authorities
-            .borrow_mut()
-            .remove(asset);
-    }
-
-    /// Synchronize a single native `ShaderAsset` into this VM's shader catalog
-    /// in O(1), matching existing entries by exact asset handle identity rather
-    /// than `(name, short_name)`.
-    #[cfg(feature = "legacy-runtime")]
-    pub fn sync_native_shader_asset(&self, asset: &nuxie_runtime::source::core::CoreHandle) {
-        let Some((name, short_name, provenance)) = asset.with_downcast::<nuxie_runtime::mechanical_port::source::assets::shader_asset::ShaderAsset, _>(|shader| {
-            let short_name = shader.base.name().to_owned();
-            let folder_path = shader.base.folder_path();
-            let name = if folder_path.is_empty() {
-                short_name.clone()
-            } else {
-                format!("{folder_path}/{short_name}")
-            };
-            let provenance = self
-                .native_shader_asset_authorities
-                .borrow()
-                .get(asset)
-                .and_then(|(payload, proof)| {
-                    (payload.as_ref() == shader.encoded_payload()).then(|| proof.clone())
-                })
-                .or_else(|| {
-                    self.native_shader_authorities
-                        .borrow()
-                        .get(shader.encoded_payload())
-                        .cloned()
-                });
-            (name, short_name, provenance)
-        }) else {
-            return;
-        };
-        if let Some(&entry_index) = self.gpu_canvas_shader_by_handle.borrow().get(asset) {
-            let mut shaders = self.gpu_canvas_shaders.borrow_mut();
-            if let Some(entry) = shaders.get_mut(entry_index) {
-                entry.name = name;
-                entry.short_name = short_name;
-                entry.owner.borrow_mut().update_provenance(provenance);
-                return;
-            }
-        }
-        let owner = Rc::new(RefCell::new(RegisteredGpuCanvasShaderAsset::from_native(
-            asset.clone(),
-            provenance,
-        )));
-        let mut shaders = self.gpu_canvas_shaders.borrow_mut();
-        let entry_index = shaders.len();
-        shaders.push(ImportedGpuCanvasShaderAssetEntry {
-            name,
-            short_name,
-            owner,
-        });
-        drop(shaders);
-        self.gpu_canvas_shader_by_handle
-            .borrow_mut()
-            .insert(asset.clone(), entry_index);
-    }
-
     pub fn set_default_context_view_model(&mut self, view_model: Option<ScriptViewModel>) {
         self.default_context_view_model = view_model;
         self.default_context_parent_view_models.clear();
@@ -2801,48 +2589,6 @@ impl ScriptVm {
     /// The underlying mlua-style handle (globals, create_function, userdata).
     pub fn lua(&self) -> &Lua {
         &self.lua
-    }
-
-    /// Context owner identity for literal upstream WorkPool host tests.
-    #[cfg(feature = "upstream-test-seams")]
-    #[doc(hidden)]
-    pub fn upstream_test_async_owner_id(&self) -> u64 {
-        self.image_decode_absent.set(false);
-        lua_image_decode::upstream_test_owner_id(&self.lua)
-    }
-
-    /// Exercise the live decoder queue from cross-crate host integration tests.
-    #[cfg(feature = "upstream-test-seams")]
-    #[doc(hidden)]
-    pub fn upstream_test_decode_image(&self, encoded: &[u8]) -> Result<AnyUserData> {
-        lua_image_decode::start(&self.lua, self.lua.create_buffer(encoded)?)
-    }
-
-    /// Exact `ScriptedRenderer::end()` result seam for literal upstream test
-    /// ports that live outside this crate. This is deliberately absent from
-    /// normal runtime builds.
-    #[cfg(feature = "upstream-test-seams")]
-    #[doc(hidden)]
-    pub fn upstream_test_call_draw_with_balance(
-        &self,
-        table: &Table,
-        factory: &mut dyn RenderFactory,
-        renderer: &mut dyn Renderer,
-    ) -> std::result::Result<bool, ScriptError> {
-        self.reset_execution_budget();
-        self.renderer_bindings
-            .call_draw_with_balance(table, factory, renderer, None)
-            .map_err(|error| self.script_error(error))
-    }
-
-    /// The main thread's `lua_gettop`, for literal upstream test ports outside
-    /// this crate that assert a call left the stack balanced. Always `None`:
-    /// the safe VM has no host API for the stack outside a call (the
-    /// assertions it served ran on the deleted vendored VM).
-    #[cfg(feature = "upstream-test-seams")]
-    #[doc(hidden)]
-    pub fn upstream_test_stack_top(&self) -> Option<i32> {
-        None
     }
 
     /// Install the Rive globals that Luau bytecode resolves with GETIMPORT.
@@ -2864,8 +2610,6 @@ impl ScriptVm {
         lua_promise::install_promise_globals(&self.lua)?;
         lua_image_decode::install(&self.lua);
         self.image_decode_absent.set(false);
-        #[cfg(feature = "scriptnet")]
-        lua_scriptnet::install(&self.lua)?;
         lua_audio::install_audio_global(&self.lua)?;
         view_model::install_property_binding_support(&self.lua)?;
 
@@ -2876,12 +2620,6 @@ impl ScriptVm {
 
         // The standard math library starts with a clock seed. Pin its sequence
         // for deterministic runs before any imported script executes.
-        #[cfg(feature = "legacy-runtime")]
-        if nuxie_runtime::File::deterministic_mode() {
-            let math: Table = self.lua.globals().get("math")?;
-            let randomseed: crate::luau::Function = math.get("randomseed")?;
-            randomseed.call::<()>(nuxie_runtime::File::deterministic_seed())?;
-        }
 
         let cache = self.ensure_module_cache()?;
         self.install_require_global(cache)?;
@@ -3359,44 +3097,6 @@ impl ScriptVm {
 }
 
 impl RuntimeScriptingVm for ScriptVm {
-    #[cfg(feature = "tools")]
-    fn dispose_orphan_scripted_properties(&self, all_tags: bool) {
-        self.view_model_frame_context
-            .dispose_orphan_scripted_properties(all_tags);
-    }
-    #[cfg(feature = "legacy-runtime")]
-    fn script_backend(&self) -> &nuxie_runtime::source::scripted::script_backend::ScriptBackend {
-        &self.script_backend
-    }
-    #[cfg(feature = "legacy-runtime")]
-    fn install_native_file_assets(
-        &self,
-        file: nuxie_runtime::mechanical_port::source::file::RuntimeFileWeakHandle,
-    ) -> std::result::Result<(), ScriptError> {
-        self.set_image_asset_owners(Arc::new(
-            nuxie_runtime::RuntimeImageAssetOwners::from_native_file(file.clone()),
-        ));
-        self.set_font_asset_owners(Arc::new(
-            nuxie_runtime::RuntimeFontAssetOwners::from_native_file(file.clone()),
-        ));
-        self.set_audio_asset_owners(Arc::new(
-            nuxie_runtime::RuntimeAudioAssetOwners::from_native_file(file.clone()),
-        ));
-        self.blob_assets.set_native_file(file.clone());
-        if let Some(file) = file.upgrade() {
-            self.set_image_assets(nuxie_runtime::script_image_assets(&file));
-            let assets = file.with_file(|file| file.assets().to_vec());
-            for asset in assets {
-                self.sync_native_shader_asset(&asset);
-                if let Some((name, id)) = asset.with_downcast::<nuxie_runtime::mechanical_port::source::assets::audio_asset::AudioAsset, _>(|asset| {
-                    (asset.base.name().to_owned(), asset.base.asset_id())
-                }) {
-                    self.register_audio_asset_identity(&name, id);
-                }
-            }
-        }
-        Ok(())
-    }
     fn initializes_data_global_externally(&self) -> bool {
         self.initializes_data_global_externally.get()
     }
@@ -3539,9 +3239,6 @@ impl RuntimeScriptingVm for ScriptVm {
         {
             return true;
         }
-        #[cfg(feature = "scriptnet")]
-        return lua_scriptnet::has_pending_work(&self.lua);
-        #[cfg(not(feature = "scriptnet"))]
         false
     }
 
@@ -3944,150 +3641,6 @@ impl ScriptInstance for LuaScriptInstance {
         Ok(true)
     }
 
-    #[cfg(feature = "legacy-runtime")]
-    fn call_scripted_drawable_input(
-        &mut self,
-        invocation: &ScriptListenerInvocation,
-        _host: &mut dyn ScriptHost,
-    ) -> std::result::Result<nuxie_runtime::ScriptedDrawableInputResult, ScriptError> {
-        let (method, gamepad) = match invocation {
-            ScriptListenerInvocation::Keyboard { .. } => ("keyboardEvent", false),
-            ScriptListenerInvocation::TextInput { .. } => ("textEvent", false),
-            ScriptListenerInvocation::GamepadConnected { .. } => ("gamepadConnected", true),
-            ScriptListenerInvocation::GamepadEvent { .. } => ("gamepadEvent", true),
-            ScriptListenerInvocation::GamepadDisconnected { .. } => ("gamepadDisconnected", true),
-            ScriptListenerInvocation::Pointer { .. }
-            | ScriptListenerInvocation::Focus { .. }
-            | ScriptListenerInvocation::ReportedEvent { .. }
-            | ScriptListenerInvocation::ViewModelChange { .. }
-            | ScriptListenerInvocation::None
-            | ScriptListenerInvocation::Semantic { .. } => {
-                return Ok(nuxie_runtime::ScriptedDrawableInputResult::default());
-            }
-        };
-
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(nuxie_runtime::ScriptedDrawableInputResult::default());
-        }
-        let table = self.live_table()?;
-        let value: Value = table
-            .get_field(method)
-            .map_err(|error| self.script_error(error))?;
-        let Value::Function(function) = value else {
-            // C++ treats missing and non-function direct input methods as an
-            // unhandled no-op.
-            return Ok(nuxie_runtime::ScriptedDrawableInputResult::default());
-        };
-        let lua = table.lua();
-        let Some(argument) =
-            listener_invocation::scripted_drawable_input_argument(&lua, invocation)
-                .map_err(|error| self.script_error(error))?
-        else {
-            return Ok(nuxie_runtime::ScriptedDrawableInputResult::default());
-        };
-
-        let _property_owner = self.enter_property_owner(&lua);
-        if gamepad {
-            // `ScriptedDrawable::gamepadDispatch` consumes protected-call
-            // failures and reports the drawable as dispatched whenever the
-            // selected method exists.
-            return match function.protected_call::<()>((table, argument)) {
-                Ok(()) => Ok(nuxie_runtime::ScriptedDrawableInputResult {
-                    invoked: true,
-                    handled: true,
-                }),
-                Err(error) => {
-                    let error = self.script_error(error);
-                    if error.resource_code().is_some() {
-                        Err(error)
-                    } else {
-                        Ok(nuxie_runtime::ScriptedDrawableInputResult {
-                            invoked: true,
-                            handled: true,
-                        })
-                    }
-                }
-            };
-        }
-
-        match function.protected_call::<Value>((table, argument)) {
-            Ok(Value::Boolean(handled)) => Ok(nuxie_runtime::ScriptedDrawableInputResult {
-                invoked: true,
-                handled,
-            }),
-            Ok(_) => Ok(nuxie_runtime::ScriptedDrawableInputResult {
-                invoked: true,
-                handled: false,
-            }),
-            // Keyboard/text protected-call failures are consumed and return
-            // the default unhandled result. Rust's terminal resource fence
-            // remains fail-closed.
-            Err(error) => {
-                let error = self.script_error(error);
-                if error.resource_code().is_some() {
-                    Err(error)
-                } else {
-                    Ok(nuxie_runtime::ScriptedDrawableInputResult {
-                        invoked: true,
-                        handled: false,
-                    })
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "legacy-runtime")]
-    fn call_scripted_drawable_pointer(
-        &mut self,
-        method: nuxie_runtime::ScriptMethod,
-        pointer_id: i32,
-        local_x: f32,
-        local_y: f32,
-        hit_type: nuxie_runtime::source::listener_type::ListenerType,
-        timestamp: f32,
-        _host: &mut dyn ScriptHost,
-    ) -> std::result::Result<nuxie_runtime::ScriptedDrawablePointerResult, ScriptError> {
-        self.reset_execution_budget();
-        let Some(table) = self.table.clone() else {
-            return Ok(nuxie_runtime::ScriptedDrawablePointerResult::default());
-        };
-        let value: Value = table
-            .get_field(method.as_str())
-            .map_err(|error| self.script_error(error))?;
-        let Value::Function(function) = value else {
-            return Ok(nuxie_runtime::ScriptedDrawablePointerResult::default());
-        };
-        let lua = table.lua();
-        let (argument, hit_result) = listener_invocation::scripted_drawable_pointer_argument(
-            &lua, pointer_id, local_x, local_y, hit_type, timestamp,
-        )
-        .map_err(|error| self.script_error(error))?;
-
-        let _property_owner = self.enter_property_owner(&lua);
-        // Keep the event anchored through the hit-result read, matching callHitEvent.
-        let call_result = function.protected_call::<()>((table, argument.clone()));
-        let hit = match hit_result.get() {
-            listener_invocation::ScriptedPointerHitResult::None => {
-                nuxie_runtime::ScriptedDrawablePointerHit::None
-            }
-            listener_invocation::ScriptedPointerHitResult::Hit => {
-                nuxie_runtime::ScriptedDrawablePointerHit::Hit
-            }
-            listener_invocation::ScriptedPointerHitResult::HitOpaque => {
-                nuxie_runtime::ScriptedDrawablePointerHit::HitOpaque
-            }
-        };
-        if let Err(error) = call_result {
-            let error = self.script_error(error);
-            if error.resource_code().is_some() {
-                return Err(error);
-            }
-            eprintln!("{} failed", method.as_str());
-        }
-        Ok(nuxie_runtime::ScriptedDrawablePointerResult { invoked: true, hit })
-    }
-
     fn call_scripted_drawable_scroll(
         &mut self,
         pointer_id: i32,
@@ -4302,80 +3855,6 @@ impl ScriptInstance for LuaScriptInstance {
         }
     }
 
-    #[cfg(feature = "legacy-runtime")]
-    fn call_transition_changed(
-        &mut self,
-        from: &nuxie_runtime::ScriptTransitionChildRef,
-        to: &nuxie_runtime::ScriptTransitionChildRef,
-        direction: i32,
-        host: &mut dyn ScriptHost,
-    ) -> std::result::Result<(), ScriptError> {
-        let Some(table) = self.table.clone() else {
-            return Ok(());
-        };
-        self.reset_execution_budget();
-        self.context_mark_needs_update_requested.set(false);
-        let result = lua_transition::call_changed(
-            &table,
-            from,
-            to,
-            direction,
-            Some(self.property_listener_owner.clone()),
-        );
-        let result = result.map_err(|error| self.script_error(error));
-        if self.context_mark_needs_update_requested.replace(false)
-            && (result.is_ok() || !host.requires_atomic_script_callbacks())
-        {
-            host.mark_script_update();
-        }
-        match result {
-            Err(error)
-                if error.resource_code().is_none() && !host.requires_atomic_script_callbacks() =>
-            {
-                Ok(())
-            }
-            result => result,
-        }
-    }
-
-    #[cfg(feature = "legacy-runtime")]
-    fn call_transition_draw(
-        &mut self,
-        _factory: &mut dyn RenderFactory,
-        renderer: &mut dyn Renderer,
-        from: &nuxie_runtime::ScriptTransitionChildRef,
-        to: &nuxie_runtime::ScriptTransitionChildRef,
-        host: &mut dyn ScriptHost,
-    ) -> std::result::Result<(), ScriptError> {
-        let Some(table) = self.table.clone() else {
-            return Ok(());
-        };
-        self.reset_execution_budget();
-        self.context_mark_needs_update_requested.set(false);
-        let result = lua_transition::call_draw(
-            &self.renderer_bindings,
-            &table,
-            renderer,
-            from,
-            to,
-            Some(self.property_listener_owner.clone()),
-        );
-        let result = result.map_err(|error| self.script_error(error));
-        if self.context_mark_needs_update_requested.replace(false)
-            && (result.is_ok() || !host.requires_atomic_script_callbacks())
-        {
-            host.mark_script_update();
-        }
-        match result {
-            Err(error)
-                if error.resource_code().is_none() && !host.requires_atomic_script_callbacks() =>
-            {
-                Ok(())
-            }
-            result => result,
-        }
-    }
-
     fn call_data_converter(
         &mut self,
         method: ScriptDataConverterMethod,
@@ -4580,71 +4059,6 @@ impl ScriptInstance for LuaScriptInstance {
             Some(image) => Value::UserData(
                 lua.create_userdata(lua_image::ScriptedImage::from_render_image_rc(image))
                     .map_err(|error| self.script_error(error))?,
-            ),
-            None => Value::Nil,
-        };
-        table
-            .set(key, value)
-            .map_err(|error| self.script_error(error))
-    }
-
-    #[cfg(feature = "legacy-runtime")]
-    fn set_video_input(
-        &mut self,
-        name: &str,
-        video: Option<nuxie_runtime::source::core::CoreHandle>,
-    ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let alive = self
-            .context_alive
-            .clone()
-            .unwrap_or_else(|| Rc::new(Cell::new(true)));
-        let value = match video {
-            Some(handle) => Value::UserData(
-                lua.create_userdata(lua_video::ScriptVideo::new(
-                    handle,
-                    alive,
-                    Rc::clone(&self.context_mark_needs_update_requested),
-                ))
-                .map_err(|error| self.script_error(error))?,
-            ),
-            None => Value::Nil,
-        };
-        table
-            .set(name, value)
-            .map_err(|error| self.script_error(error))
-    }
-
-    #[cfg(feature = "legacy-runtime")]
-    fn set_video_input_core(
-        &mut self,
-        name: &ScriptCoreString,
-        video: Option<nuxie_runtime::source::core::CoreHandle>,
-    ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let key = lua.create_string(name.as_c_str_bytes());
-        let alive = self
-            .context_alive
-            .clone()
-            .unwrap_or_else(|| Rc::new(Cell::new(true)));
-        let value = match video {
-            Some(handle) => Value::UserData(
-                lua.create_userdata(lua_video::ScriptVideo::new(
-                    handle,
-                    alive,
-                    Rc::clone(&self.context_mark_needs_update_requested),
-                ))
-                .map_err(|error| self.script_error(error))?,
             ),
             None => Value::Nil,
         };

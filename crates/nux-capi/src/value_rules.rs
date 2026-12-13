@@ -69,124 +69,6 @@ impl Default for NuxValueRuleReportView {
     }
 }
 
-#[cfg(feature = "legacy-runtime")]
-fn copied(view: NuxStringView, bytes: &mut usize) -> Result<String, NuxStatus> {
-    *bytes = bytes
-        .checked_add(view.len)
-        .ok_or(NuxStatus::LimitExceeded)?;
-    if *bytes > MAX_PLAYER_STEP_RESULT_BYTES {
-        return Err(NuxStatus::LimitExceeded);
-    }
-    with_utf8_view(view, str::to_owned)
-}
-
-#[cfg(feature = "legacy-runtime")]
-unsafe fn rule(
-    entry: &NuxValueRule,
-    bytes: &mut usize,
-) -> Result<nuxie::RuntimeValueRule, NuxStatus> {
-    use nuxie::RuntimeValueRuleKind;
-    let mode = match entry.mode {
-        NUX_VALUE_RULE_MARK => nuxie::RuntimeValueRuleMode::Mark,
-        NUX_VALUE_RULE_REFUSE => nuxie::RuntimeValueRuleMode::Refuse,
-        _ => return Err(NuxStatus::InvalidArgument),
-    };
-    if entry.bound_flags & !(NUX_VALUE_RULE_HAS_MINIMUM | NUX_VALUE_RULE_HAS_MAXIMUM) != 0 {
-        return Err(NuxStatus::InvalidArgument);
-    }
-    let counts = matches!(
-        entry.kind,
-        NUX_VALUE_RULE_ITEM_COUNT | NUX_VALUE_RULE_PICKED_COUNT | NUX_VALUE_RULE_LENGTH
-    );
-    let numeric = matches!(
-        entry.kind,
-        NUX_VALUE_RULE_NUMBER_MINIMUM | NUX_VALUE_RULE_NUMBER_MAXIMUM
-    );
-    let text_operand = matches!(
-        entry.kind,
-        NUX_VALUE_RULE_TEXT_MINIMUM | NUX_VALUE_RULE_TEXT_MAXIMUM | NUX_VALUE_RULE_PATTERN
-    );
-    if (!counts && (entry.bound_flags != 0 || entry.minimum != 0 || entry.maximum != 0))
-        || (!numeric && entry.number_bound != 0.0)
-        || (!text_operand && entry.text.len != 0)
-        || (entry.kind != NUX_VALUE_RULE_ALLOWED_VALUES && entry.value_count != 0)
-        || (entry.kind != NUX_VALUE_RULE_PICKED_COUNT && entry.picked_property.len != 0)
-        || (entry.bound_flags & NUX_VALUE_RULE_HAS_MINIMUM == 0 && entry.minimum != 0)
-        || (entry.bound_flags & NUX_VALUE_RULE_HAS_MAXIMUM == 0 && entry.maximum != 0)
-    {
-        return Err(NuxStatus::InvalidArgument);
-    }
-    let minimum = if entry.bound_flags & NUX_VALUE_RULE_HAS_MINIMUM != 0 {
-        entry.minimum
-    } else {
-        0
-    };
-    let maximum = if entry.bound_flags & NUX_VALUE_RULE_HAS_MAXIMUM != 0 {
-        entry.maximum
-    } else {
-        usize::MAX
-    };
-    let kind = match entry.kind {
-        NUX_VALUE_RULE_NUMBER_MINIMUM => RuntimeValueRuleKind::NumberMinimum(entry.number_bound),
-        NUX_VALUE_RULE_NUMBER_MAXIMUM => RuntimeValueRuleKind::NumberMaximum(entry.number_bound),
-        NUX_VALUE_RULE_TEXT_MINIMUM => {
-            RuntimeValueRuleKind::TextMinimum(copied(entry.text, bytes)?)
-        }
-        NUX_VALUE_RULE_TEXT_MAXIMUM => {
-            RuntimeValueRuleKind::TextMaximum(copied(entry.text, bytes)?)
-        }
-        NUX_VALUE_RULE_PATTERN => RuntimeValueRuleKind::Pattern(copied(entry.text, bytes)?),
-        NUX_VALUE_RULE_ALLOWED_VALUES => {
-            if entry.value_count > 4096 {
-                return Err(NuxStatus::LimitExceeded);
-            }
-            if entry.value_count != 0 && entry.values.is_null() {
-                return Err(NuxStatus::NullArgument);
-            }
-            *bytes = bytes
-                .checked_add(
-                    entry
-                        .value_count
-                        .saturating_mul(std::mem::size_of::<NuxStringView>()),
-                )
-                .ok_or(NuxStatus::LimitExceeded)?;
-            if *bytes > MAX_PLAYER_STEP_RESULT_BYTES {
-                return Err(NuxStatus::LimitExceeded);
-            }
-            let values = if entry.value_count == 0 {
-                &[]
-            } else {
-                unsafe { slice::from_raw_parts(entry.values, entry.value_count) }
-            };
-            RuntimeValueRuleKind::AllowedValues(
-                values
-                    .iter()
-                    .map(|value| copied(*value, bytes))
-                    .collect::<Result<_, _>>()?,
-            )
-        }
-        NUX_VALUE_RULE_ITEM_COUNT => RuntimeValueRuleKind::ItemCount { minimum, maximum },
-        NUX_VALUE_RULE_PICKED_COUNT => RuntimeValueRuleKind::PickedCount {
-            property: copied(entry.picked_property, bytes)?,
-            minimum,
-            maximum,
-        },
-        NUX_VALUE_RULE_LENGTH => RuntimeValueRuleKind::Length { minimum, maximum },
-        NUX_VALUE_RULE_REQUIRED => RuntimeValueRuleKind::Required,
-        NUX_VALUE_RULE_URL => RuntimeValueRuleKind::Url,
-        NUX_VALUE_RULE_DATE => RuntimeValueRuleKind::Date,
-        _ => return Err(NuxStatus::InvalidArgument),
-    };
-    Ok(nuxie::RuntimeValueRule {
-        model: copied(entry.model, bytes)?,
-        property: copied(entry.property, bytes)?,
-        kind,
-        mode,
-        code: copied(entry.code, bytes)?,
-        message: copied(entry.message, bytes)?,
-    })
-}
-
 /// Atomically replace this file's ordered rule table; NULL+0 removes it.
 /// Bad names/kinds/bounds or invalid patterns refuse the whole table.
 /// Use nux_file_set_value_rules_with_result to read an invalid pattern's code.
@@ -237,52 +119,6 @@ pub unsafe extern "C" fn nux_file_set_value_rules_with_result(
         if count != 0 && entries.is_null() {
             return NuxStatus::NullArgument;
         }
-        #[cfg(feature = "legacy-runtime")]
-        {
-            let install_error = |error: nuxie::RuntimeValuePolicyError| {
-                if let nuxie::RuntimeValuePolicyError::InvalidPattern { code } = &error
-                    && !out_result.is_null()
-                {
-                    publish_result(out_result, NuxStatus::InvalidArgument, "invalid pattern");
-                    unsafe { (**out_result).code = bounded_diagnostic_bytes(code) };
-                }
-                value_policy::status(error)
-            };
-            let entries = if count == 0 {
-                &[]
-            } else {
-                unsafe { slice::from_raw_parts(entries, count) }
-            };
-            let mut bytes = count.saturating_mul(std::mem::size_of::<NuxValueRule>());
-            let owned = match entries
-                .iter()
-                .map(|entry| unsafe { rule(entry, &mut bytes) })
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(owned) => owned,
-                Err(status) => return status,
-            };
-            let Ok(mut slot) = file.view_model_catalog.value_policy.try_borrow_mut() else {
-                return NuxStatus::ReentrantCall;
-            };
-            if let Some(policy) = slot.as_mut() {
-                return policy
-                    .set_rules(&owned)
-                    .map_or_else(install_error, |()| NuxStatus::Ok);
-            }
-            let Ok(legacy_file) = file.legacy_file() else {
-                return NuxStatus::InvalidArgument;
-            };
-            let mut policy = nuxie::RuntimeValuePolicy::new(legacy_file.clone());
-            match policy.set_rules(&owned) {
-                Ok(()) => {
-                    *slot = Some(policy);
-                    NuxStatus::Ok
-                }
-                Err(error) => install_error(error),
-            }
-        }
-        #[cfg(not(feature = "legacy-runtime"))]
         {
             let _ = (file, entries, out_result);
             if count == 0 {
@@ -292,32 +128,6 @@ pub unsafe extern "C" fn nux_file_set_value_rules_with_result(
             }
         }
     })
-}
-
-#[cfg(feature = "legacy-runtime")]
-pub(super) unsafe fn report_view(
-    report: &nuxie::RuntimeValueRuleReport,
-    origin: u32,
-    correlation_id: u64,
-    out: *mut NuxValueRuleReportView,
-) -> NuxStatus {
-    let change = data_binding::OwnedViewModelChange {
-        origin,
-        correlation_id,
-        change: nuxie::RuntimeViewModelChange {
-            owner_instance_identity: report.owner_instance_identity,
-            property_index: report.property_index,
-            value: report.attempted.clone(),
-        },
-    };
-    let value = NuxValueRuleReportView {
-        rule_index: report.rule_index,
-        refused: u32::from(report.refused),
-        attempted: data_binding::view_model_change_view(&change),
-        ..Default::default()
-    };
-    unsafe { write_caller_struct(out, &value, std::mem::size_of::<NuxValueRuleReportView>()) }
-        .map_or_else(|status| status, |()| NuxStatus::Ok)
 }
 
 /// Read a rule report from a successful step, in attempted-write order.
@@ -345,14 +155,6 @@ pub unsafe extern "C" fn nux_player_step_result_rule_report(
         if result.status != NuxStatus::Ok {
             return result.status;
         }
-        #[cfg(feature = "legacy-runtime")]
-        {
-            let Some(report) = result.rule_reports.get(index) else {
-                return NuxStatus::NotFound;
-            };
-            unsafe { report_view(report, NUX_VIEW_MODEL_CHANGE_ORIGIN_RUNTIME, 0, out) }
-        }
-        #[cfg(not(feature = "legacy-runtime"))]
         {
             let _ = (index, out);
             NuxStatus::NotFound
@@ -388,21 +190,6 @@ pub unsafe extern "C" fn nux_player_step_result_rule_report_list_item(
         if result.status != NuxStatus::Ok {
             return result.status;
         }
-        #[cfg(feature = "legacy-runtime")]
-        {
-            let Some(report) = result.rule_reports.get(report_index) else {
-                return NuxStatus::NotFound;
-            };
-            let RuntimeViewModelChangeValue::List(items) = &report.attempted else {
-                return NuxStatus::InvalidArgument;
-            };
-            let Some(identity) = items.get(item_index) else {
-                return NuxStatus::NotFound;
-            };
-            unsafe { *out_identity = *identity };
-            NuxStatus::Ok
-        }
-        #[cfg(not(feature = "legacy-runtime"))]
         {
             let _ = (report_index, item_index);
             NuxStatus::NotFound

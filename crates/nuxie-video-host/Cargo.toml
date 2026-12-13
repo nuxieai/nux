@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-nuxie-runtime = { path = "../nuxie-runtime" }
+nuxie-runtime = { path = "../nuxie-runtime", default-features = false }
 nuxie-render-api = { path = "../nuxie-render-api" }
 
 [build-dependencies]
@@ -20,7 +20,3 @@ web-sys = { version = "0.3", features = ["Performance", "Window", "Document", "E
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"
-
-[dev-dependencies]
-nuxie-binary = { path = "../nuxie-binary", features = ["test-support"] }
-nuxie-schema = { path = "../nuxie-schema" }

@@ -1,7 +1,5 @@
 //! Direct owner for pinned `src/lua/lua_audio.cpp`.
 
-#[cfg(feature = "tools")]
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -34,30 +32,6 @@ impl UserData for ScriptedAudioSource {
 }
 
 struct ScriptedAudioSound(AudioSound);
-
-#[cfg(feature = "tools")]
-#[derive(Clone, Default)]
-pub(super) struct ScriptedAudioToolsState {
-    is_playing: Rc<Cell<bool>>,
-}
-
-#[cfg(feature = "tools")]
-impl ScriptedAudioToolsState {
-    pub(super) fn install(lua: &Lua) -> Self {
-        let state = Self::default();
-        lua.set_app_data(state.clone());
-        state
-    }
-
-    pub(super) fn set_is_playing(&self, value: bool) {
-        self.is_playing.set(value);
-    }
-
-    pub(super) fn allows_playback(lua: &Lua) -> bool {
-        lua.app_data_ref::<Self>()
-            .is_none_or(|state| state.is_playing.get())
-    }
-}
 
 impl UserData for ScriptedAudioSound {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
@@ -275,11 +249,6 @@ fn play_source(
     frames: bool,
     relative: bool,
 ) -> Result<MultiValue> {
-    #[cfg(feature = "tools")]
-    if !ScriptedAudioToolsState::allows_playback(lua) {
-        return Ok(MultiValue::new());
-    }
-
     let engine = AudioEngine::runtime_engine();
     let sound = if frames {
         let mut start = number_to_frame(time);
@@ -354,53 +323,5 @@ mod tests {
         assert!(seek);
         assert_eq!(frame, 0.0);
         assert_eq!(engine.playing_sound_count(), 1);
-    }
-
-    #[cfg(feature = "tools")]
-    #[test]
-    fn tools_play_methods_require_the_vm_playing_context() {
-        let _guard = AUDIO_TEST_LOCK.lock().expect("audio test lock");
-        let lua = Lua::new();
-        let assets = ScriptedAudioAssets::install(&lua);
-        let tools = ScriptedAudioToolsState::install(&lua);
-        install_audio_global(&lua).expect("Audio global");
-        let engine = AudioEngine::make_and_store(1, 4).expect("runtime engine");
-        assets.register(
-            "tone",
-            Arc::new(AudioSource::from_buffered(vec![0.25, 0.5, 0.75, 1.0], 1, 4).expect("source")),
-        );
-        lua.globals()
-            .set(
-                "source",
-                match ScriptedAudioAssets::lookup(&lua, "tone").expect("lookup") {
-                    Value::UserData(source) => source,
-                    _ => panic!("audio source userdata"),
-                },
-            )
-            .expect("source global");
-
-        let counts: (i64, i64, i64, i64, i64) = lua
-            .load(
-                "return select('#', Audio.play(source)),\n\
-                 select('#', Audio.playAtTime(source, 0)),\n\
-                 select('#', Audio.playInTime(source, 0)),\n\
-                 select('#', Audio.playAtFrame(source, 0)),\n\
-                 select('#', Audio.playInFrame(source, 0))",
-            )
-            .eval()
-            .expect("tools-disabled calls");
-        assert_eq!(counts, (0, 0, 0, 0, 0));
-        assert_eq!(engine.playing_sound_count(), 0);
-
-        tools.set_is_playing(true);
-        let enabled: (bool, bool) = lua
-            .load(
-                "return Audio.playAtTime(source, 0) ~= nil,\n\
-                 Audio.playAtFrame(source, 0) ~= nil",
-            )
-            .eval()
-            .expect("tools-enabled calls");
-        assert_eq!(enabled, (true, true));
-        assert_eq!(engine.playing_sound_count(), 2);
     }
 }

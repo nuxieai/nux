@@ -20,12 +20,6 @@ fn main() {
             "data-value-metatable.luau-bytecode",
         ),
         (
-            "src/vm/view_model.rs",
-            "PROPERTY_METATABLE_PATCHER_SOURCE",
-            "#",
-            "property-metatable.luau-bytecode",
-        ),
-        (
             "src/vm/host_dispatch.rs",
             "HOST_DISPATCH_SOURCE",
             "#",
