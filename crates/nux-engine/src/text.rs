@@ -232,6 +232,8 @@ pub struct TextEntry {
     pub layout_height: f32,
     /// Whether this text is owned by a CSS layout box (uses CSS line-box metrics & `shape_at_size`).
     pub css_owned: bool,
+    /// Disable OpenType ligatures so per-glyph `ShaderPaint` receives distinct glyph indices.
+    pub separate_glyphs: bool,
     css_strut: Option<TextRun>,
     pub styles: Vec<TextStyleId>,
     pub runs: Vec<TextRunId>,
@@ -393,6 +395,7 @@ impl TextTable {
                 entry.layout_width = f32::NAN;
                 entry.layout_height = f32::NAN;
                 entry.css_owned = false;
+                entry.separate_glyphs = false;
                 entry.css_strut = None;
                 entry.styles.clear();
                 entry.runs.clear();
@@ -436,6 +439,7 @@ impl TextTable {
                 layout_width: f32::NAN,
                 layout_height: f32::NAN,
                 css_owned: false,
+                separate_glyphs: false,
                 css_strut: None,
                 styles: Vec::new(),
                 runs: Vec::new(),
@@ -639,6 +643,7 @@ impl TextTable {
             && entry.alive
         {
             entry.alive = false;
+            entry.separate_glyphs = false;
             entry.styles.clear();
             entry.runs.clear();
             entry.codepoints.clear();
@@ -1176,6 +1181,22 @@ impl TextTable {
         Some(resolved)
     }
 
+    /// Mark whether `id` disables OpenType ligatures during shaping so per-glyph
+    /// `ShaderPaint` receives separate glyph indices for ligature pairs like `fi`.
+    ///
+    /// Returns `true` when the flag changed and shaping was invalidated.
+    pub fn set_separate_glyphs(&mut self, id: TextId, separate: bool) -> bool {
+        let Some(entry) = self.texts.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !entry.alive || entry.separate_glyphs == separate {
+            return false;
+        }
+        entry.separate_glyphs = separate;
+        self.mark_shape_dirty(id);
+        true
+    }
+
     /// Mark whether `id` is owned by a CSS layout box (CSS line-box metrics & `shape_at_size`).
     pub fn set_css_owned(&mut self, id: TextId, css_owned: bool) {
         if let Some(entry) = self.texts.get_mut(id.as_usize())
@@ -1198,6 +1219,7 @@ impl TextTable {
             return false;
         }
         let css_owned = entry.css_owned;
+        let separate_glyphs = entry.separate_glyphs;
         let run_ids = entry.runs.clone();
         let fallback_style = entry.styles.first().copied().unwrap_or(TextStyleId::NONE);
 
@@ -1247,6 +1269,7 @@ impl TextTable {
                     style_id: run_idx as u16,
                     level: 0,
                     shape_at_size: true,
+                    disable_ligatures: separate_glyphs,
                 });
             }
             if text_str.is_empty() {
@@ -1288,6 +1311,7 @@ impl TextTable {
                 style_id: style_slot,
                 level: 0,
                 shape_at_size: css_owned,
+                disable_ligatures: separate_glyphs,
             });
         }
 
@@ -1600,6 +1624,7 @@ impl TextTable {
                     let end = ordered.end();
                     while itr != end {
                         let run = itr.run();
+                        let is_ellipsis = itr.is_ellipsis();
                         let gi = itr.glyph_index() as usize;
                         if let Some(font) = run.font.as_ref()
                             && gi < run.glyphs.len()
@@ -1610,13 +1635,17 @@ impl TextTable {
                                 let offset = run.offsets.get(gi).copied().unwrap_or_default();
                                 let glyph_path = font.glyph_path(glyph_id);
                                 if !glyph_path.empty() {
-                                    let cp =
-                                        run.text_indices.get(gi).copied().unwrap_or(0) as usize;
-                                    let gm = glyph_mods
-                                        .as_ref()
-                                        .and_then(|v| v.get(cp))
-                                        .copied()
-                                        .unwrap_or_default();
+                                    let gm = if is_ellipsis {
+                                        GlyphModifierSample::default()
+                                    } else {
+                                        let cp =
+                                            run.text_indices.get(gi).copied().unwrap_or(0) as usize;
+                                        glyph_mods
+                                            .as_ref()
+                                            .and_then(|v| v.get(cp))
+                                            .copied()
+                                            .unwrap_or_default()
+                                    };
                                     let base_style_id = entry
                                         .render_styles
                                         .get(run.style_id as usize)
@@ -1684,6 +1713,7 @@ impl TextTable {
                                 }
                             }
                             if !entry.pressable_run_ranges.is_empty()
+                                && !is_ellipsis
                                 && adv > 0.0
                                 && let Some(&cp) = run.text_indices.get(gi)
                             {
@@ -1856,10 +1886,12 @@ impl TextTable {
                 let mut x = ordered.start_x();
                 let baseline_y = ordered.y();
                 let mut index_in_line: u32 = 0;
+                let mut last_authored_run_index: Option<u32> = None;
                 let mut itr = ordered.begin();
                 let end = ordered.end();
                 while itr != end {
                     let run = itr.run();
+                    let is_ellipsis = itr.is_ellipsis();
                     let gi = itr.glyph_index() as usize;
                     if let Some(font) = run.font.as_ref()
                         && gi < run.glyphs.len()
@@ -1870,13 +1902,21 @@ impl TextTable {
                             let offset = run.offsets.get(gi).copied().unwrap_or_default();
                             let glyph_path = font.glyph_path(glyph_id);
                             if !glyph_path.empty() {
-                                let cp_opt = run.text_indices.get(gi).copied();
-                                let cp = cp_opt.unwrap_or(0) as usize;
-                                let gm = glyph_mods
-                                    .as_ref()
-                                    .and_then(|v| v.get(cp))
-                                    .copied()
-                                    .unwrap_or_default();
+                                let cp_opt = if is_ellipsis {
+                                    itr.ellipsis_source_text_index()
+                                } else {
+                                    run.text_indices.get(gi).copied()
+                                };
+                                let gm = if is_ellipsis {
+                                    GlyphModifierSample::default()
+                                } else {
+                                    cp_opt
+                                        .and_then(|cp| {
+                                            glyph_mods.as_ref().and_then(|v| v.get(cp as usize))
+                                        })
+                                        .copied()
+                                        .unwrap_or_default()
+                                };
                                 let sx = run.size * gm.scale_x;
                                 let sy = run.size * gm.scale_y;
                                 let mat = Mat2D::new(
@@ -1902,7 +1942,17 @@ impl TextTable {
                                             })
                                             .map(|&(_, _, ridx)| ridx)
                                     })
-                                    .unwrap_or(u32::from(run.style_id));
+                                    .unwrap_or_else(|| {
+                                        if is_ellipsis {
+                                            last_authored_run_index
+                                                .unwrap_or(u32::from(run.style_id))
+                                        } else {
+                                            u32::from(run.style_id)
+                                        }
+                                    });
+                                if !is_ellipsis {
+                                    last_authored_run_index = Some(run_index);
+                                }
                                 let style_id = entry
                                     .render_styles
                                     .get(run.style_id as usize)
@@ -2677,6 +2727,7 @@ impl TextTable {
             style_id: 0,
             level: 0,
             shape_at_size: true,
+            disable_ligatures: false,
         };
         let css_metrics = font.css_line_metrics(font_size);
         let strut_height = if line_height >= 0.0 {
@@ -2714,6 +2765,7 @@ impl TextTable {
             style_id: 0,
             level: 0,
             shape_at_size: true,
+            disable_ligatures: false,
         }];
         let paragraphs = font.shape_text(&codepoints, &runs, 0);
         let mut lines = Vec::with_capacity(paragraphs.len());

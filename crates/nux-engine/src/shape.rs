@@ -460,7 +460,7 @@ impl ShapeTable {
     }
 
     /// Builds arc-length parameterized stroke ribbon vertices for `shape_id`,
-    /// applying any `TrimPath` / `DashPath` attached to `stroke_paint_id`.
+    /// applying any `TrimPath`, `DashPath`, and `StrokeCap` attached to `stroke_paint_id`.
     pub fn build_stroke_ribbon_for_paint(
         &self,
         shape_id: ShapeId,
@@ -468,8 +468,12 @@ impl ShapeTable {
         thickness: f32,
     ) -> Option<(Aabb, Vec<PaintVertex>)> {
         let shape = self.shape(shape_id)?;
-        if let Some(pid) = stroke_paint_id
-            && let Some(paint) = self.paint(pid)
+        let paint = stroke_paint_id.and_then(|pid| self.paint(pid));
+        let cap = paint.map_or(StrokeCap::Butt, |p| match p.kind {
+            PaintKind::Stroke { cap, .. } => cap,
+            PaintKind::Fill { .. } => StrokeCap::Butt,
+        });
+        if let Some(paint) = paint
             && (paint.trim.is_some() || paint.dash.as_ref().is_some_and(|d| !d.dashes.is_empty()))
         {
             let mut effective = RawPath::default();
@@ -479,9 +483,9 @@ impl ShapeTable {
                 paint.dash.as_ref(),
                 &mut effective,
             );
-            return build_stroke_ribbon_vertices(&effective, thickness);
+            return build_stroke_ribbon_vertices_with_cap(&effective, thickness, cap);
         }
-        build_stroke_ribbon_vertices(&shape.composed, thickness)
+        build_stroke_ribbon_vertices_with_cap(&shape.composed, thickness, cap)
     }
 
     pub fn alloc_shape(&mut self, node: NodeIdx) -> ShapeId {
@@ -2365,7 +2369,7 @@ fn build_closed_straight_polygon(verts: &[(Vec2D, f32)], out: &mut RawPath) {
 }
 
 /// Tessellates `path` into a stroked triangle ribbon of width `thickness` with
-/// arc-length parameterized `stroke_uv`:
+/// arc-length parameterized `stroke_uv` using [`StrokeCap::Butt`].
 /// - `stroke_uv.x` runs from `0.0` to `1.0` along the total measured centerline arc length.
 /// - `stroke_uv.y` runs from `0.0` (left normal edge) to `1.0` (right normal edge).
 ///
@@ -2374,6 +2378,23 @@ fn build_closed_straight_polygon(verts: &[(Vec2D, f32)], out: &mut RawPath) {
 pub fn build_stroke_ribbon_vertices(
     path: &RawPath,
     thickness: f32,
+) -> Option<(Aabb, Vec<PaintVertex>)> {
+    build_stroke_ribbon_vertices_with_cap(path, thickness, StrokeCap::Butt)
+}
+
+/// Tessellates `path` into a stroked triangle ribbon of width `thickness` and
+/// end-cap style `cap` on open contours (`!contour.is_closed()`):
+/// - [`StrokeCap::Butt`]: terminates flush at the contour endpoints.
+/// - [`StrokeCap::Square`]: extends open start/end endpoints by `thickness * 0.5`
+///   along the endpoint tangent with `stroke_u` clamped to the endpoint value.
+/// - [`StrokeCap::Round`]: adds semicircle triangle fans of radius `thickness * 0.5`
+///   at open start/end endpoints with `stroke_u` clamped to the endpoint value and
+///   continuous across-stroke `stroke_v` (`0.5 - 0.5 * cos(theta)`: `0.0` at left rim,
+///   `0.5` at center and apex tip, `1.0` at right rim).
+pub fn build_stroke_ribbon_vertices_with_cap(
+    path: &RawPath,
+    thickness: f32,
+    cap: StrokeCap,
 ) -> Option<(Aabb, Vec<PaintVertex>)> {
     const MAX_RIBBON_VERTICES: usize = 65_536;
     if !thickness.is_finite() || thickness <= 0.0 || path.empty() {
@@ -2394,27 +2415,95 @@ pub fn build_stroke_ribbon_vertices(
         return None;
     }
 
-    let total_segments: usize = contours
-        .iter()
-        .map(|c| ((c.length() / 2.0).ceil() as usize).clamp(1, 512))
-        .fold(0usize, usize::saturating_add);
-    let total_vertices = total_segments.saturating_mul(6);
-    if total_vertices == 0 || total_vertices > MAX_RIBBON_VERTICES {
+    let half_w = thickness * 0.5;
+    let mut body_vertices = 0usize;
+    let mut open_contours = 0usize;
+    for c in &contours {
+        let segs = ((c.length() / 2.0).ceil() as usize).clamp(1, 512);
+        body_vertices = body_vertices.saturating_add(segs.saturating_mul(6));
+        if !c.is_closed() {
+            open_contours = open_contours.saturating_add(1);
+        }
+    }
+    if body_vertices == 0 || body_vertices > MAX_RIBBON_VERTICES {
         return None;
     }
 
-    let half_w = thickness * 0.5;
-    let mut strips: Vec<Vec<(Vec2D, Vec2D, f32)>> = Vec::with_capacity(contours.len());
+    // Fit caps inside the remaining vertex budget by coarsening round-cap tessellation
+    // or falling back to Butt caps before ever dropping a renderable stroke ribbon.
+    let remaining_budget = MAX_RIBBON_VERTICES - body_vertices;
+    // Always even in 2..=24 so the semicircle fan includes the exact apex at theta = PI / 2.
+    let desired_round_steps =
+        ((((half_w * std::f32::consts::PI / 2.0).ceil() as usize).clamp(8, 24) + 1) & !1).min(24);
+    let (effective_cap, round_cap_steps, cap_verts_per_open_contour) = if open_contours == 0 {
+        (StrokeCap::Butt, 0usize, 0usize)
+    } else {
+        match cap {
+            StrokeCap::Butt => (StrokeCap::Butt, 0, 0),
+            StrokeCap::Square => {
+                if open_contours.saturating_mul(12) <= remaining_budget {
+                    (StrokeCap::Square, 0, 12)
+                } else {
+                    (StrokeCap::Butt, 0, 0)
+                }
+            }
+            StrokeCap::Round => {
+                let desired_total = open_contours.saturating_mul(desired_round_steps * 6);
+                if desired_total <= remaining_budget {
+                    (
+                        StrokeCap::Round,
+                        desired_round_steps,
+                        desired_round_steps * 6,
+                    )
+                } else {
+                    let max_even_steps = (remaining_budget / open_contours.saturating_mul(6)) & !1;
+                    if max_even_steps >= 2 {
+                        let steps = max_even_steps.min(desired_round_steps);
+                        (StrokeCap::Round, steps, steps * 6)
+                    } else {
+                        (StrokeCap::Butt, 0, 0)
+                    }
+                }
+            }
+        }
+    };
+    let total_vertices =
+        body_vertices.saturating_add(open_contours.saturating_mul(cap_verts_per_open_contour));
+
+    struct ContourCapEnd {
+        center: Vec2D,
+        outward: Vec2D,
+        normal: Vec2D,
+        left: Vec2D,
+        right: Vec2D,
+        stroke_u: f32,
+        is_end: bool,
+    }
+    struct ContourStrip {
+        samples: Vec<(Vec2D, Vec2D, f32)>,
+        start_cap: Option<ContourCapEnd>,
+        end_cap: Option<ContourCapEnd>,
+    }
+
+    let mut strips: Vec<ContourStrip> = Vec::with_capacity(contours.len());
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut max_y = f32::NEG_INFINITY;
+    let mut include_pt = |p: Vec2D| {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    };
     let mut cum_len = 0.0f32;
 
     for contour in &contours {
         let len = contour.length();
         let steps = ((len / 2.0).ceil() as usize).clamp(1, 512);
-        let mut strip = Vec::with_capacity(steps + 1);
+        let mut samples = Vec::with_capacity(steps + 1);
+        let mut first_end: Option<(Vec2D, Vec2D, Vec2D, Vec2D, Vec2D, f32)> = None;
+        let mut last_end: Option<(Vec2D, Vec2D, Vec2D, Vec2D, Vec2D, f32)> = None;
         for i in 0..=steps {
             let d = if i == steps {
                 len
@@ -2422,23 +2511,107 @@ pub fn build_stroke_ribbon_vertices(
                 len * (i as f32 / steps as f32)
             };
             let pt = contour.get_pos_tan(d);
-            let mut tan = pt.tan;
-            if !tan.x.is_finite() || !tan.y.is_finite() || tan.length_squared() < 1e-10 {
-                tan = Vec2D::new(1.0, 0.0);
-            } else {
-                tan = tan.normalized();
-            }
+            let normalize_dir = |v: Vec2D| -> Option<Vec2D> {
+                if !v.x.is_finite() || !v.y.is_finite() {
+                    return None;
+                }
+                let l = v.x.hypot(v.y);
+                (l.is_finite() && l > 1e-12).then(|| Vec2D::new(v.x / l, v.y / l))
+            };
+            let tan = normalize_dir(pt.tan)
+                .or_else(|| {
+                    let probe = (len * 1e-3).clamp(1e-4, 0.5).min(len * 0.5);
+                    let delta = if i == 0 {
+                        let next = contour.get_pos_tan(probe).pos;
+                        Vec2D::new(next.x - pt.pos.x, next.y - pt.pos.y)
+                    } else {
+                        let prev = contour.get_pos_tan((d - probe).max(0.0)).pos;
+                        Vec2D::new(pt.pos.x - prev.x, pt.pos.y - prev.y)
+                    };
+                    normalize_dir(delta)
+                })
+                .unwrap_or(Vec2D::new(1.0, 0.0));
             let normal = Vec2D::new(-tan.y, tan.x);
             let left = Vec2D::new(pt.pos.x + normal.x * half_w, pt.pos.y + normal.y * half_w);
             let right = Vec2D::new(pt.pos.x - normal.x * half_w, pt.pos.y - normal.y * half_w);
-            min_x = min_x.min(left.x).min(right.x);
-            min_y = min_y.min(left.y).min(right.y);
-            max_x = max_x.max(left.x).max(right.x);
-            max_y = max_y.max(left.y).max(right.y);
+            include_pt(left);
+            include_pt(right);
             let stroke_u = ((cum_len + d) / total_len).clamp(0.0, 1.0);
-            strip.push((left, right, stroke_u));
+            if i == 0 {
+                first_end = Some((pt.pos, tan, normal, left, right, stroke_u));
+            }
+            if i == steps {
+                last_end = Some((pt.pos, tan, normal, left, right, stroke_u));
+            }
+            samples.push((left, right, stroke_u));
         }
-        strips.push(strip);
+
+        let (start_cap, end_cap) = if !contour.is_closed() && effective_cap != StrokeCap::Butt {
+            let mut expand_cap_bounds =
+                |center: Vec2D, outward: Vec2D, normal: Vec2D| match effective_cap {
+                    StrokeCap::Square => {
+                        let ext = Vec2D::new(
+                            center.x + outward.x * half_w,
+                            center.y + outward.y * half_w,
+                        );
+                        include_pt(Vec2D::new(
+                            ext.x + normal.x * half_w,
+                            ext.y + normal.y * half_w,
+                        ));
+                        include_pt(Vec2D::new(
+                            ext.x - normal.x * half_w,
+                            ext.y - normal.y * half_w,
+                        ));
+                    }
+                    StrokeCap::Round => {
+                        for k in 1..round_cap_steps {
+                            let theta = std::f32::consts::PI * (k as f32 / round_cap_steps as f32);
+                            let (sin_t, cos_t) = theta.sin_cos();
+                            let rim = Vec2D::new(
+                                center.x + (normal.x * cos_t + outward.x * sin_t) * half_w,
+                                center.y + (normal.y * cos_t + outward.y * sin_t) * half_w,
+                            );
+                            include_pt(rim);
+                        }
+                    }
+                    StrokeCap::Butt => {}
+                };
+            let sc = first_end.map(|(center, tan, normal, left, right, stroke_u)| {
+                let outward = Vec2D::new(-tan.x, -tan.y);
+                expand_cap_bounds(center, outward, normal);
+                ContourCapEnd {
+                    center,
+                    outward,
+                    normal,
+                    left,
+                    right,
+                    stroke_u,
+                    is_end: false,
+                }
+            });
+            let ec = last_end.map(|(center, tan, normal, left, right, stroke_u)| {
+                let outward = tan;
+                expand_cap_bounds(center, outward, normal);
+                ContourCapEnd {
+                    center,
+                    outward,
+                    normal,
+                    left,
+                    right,
+                    stroke_u,
+                    is_end: true,
+                }
+            });
+            (sc, ec)
+        } else {
+            (None, None)
+        };
+
+        strips.push(ContourStrip {
+            samples,
+            start_cap,
+            end_cap,
+        });
         cum_len += len;
     }
 
@@ -2463,8 +2636,70 @@ pub fn build_stroke_ribbon_vertices(
         }
     };
 
+    let emit_cap = |cap_end: &ContourCapEnd, verts: &mut Vec<PaintVertex>| match effective_cap {
+        StrokeCap::Butt => {}
+        StrokeCap::Square => {
+            let ext = Vec2D::new(
+                cap_end.center.x + cap_end.outward.x * half_w,
+                cap_end.center.y + cap_end.outward.y * half_w,
+            );
+            let ext_l = Vec2D::new(
+                ext.x + cap_end.normal.x * half_w,
+                ext.y + cap_end.normal.y * half_w,
+            );
+            let ext_r = Vec2D::new(
+                ext.x - cap_end.normal.x * half_w,
+                ext.y - cap_end.normal.y * half_w,
+            );
+            let vl_ext = make_vert(ext_l, cap_end.stroke_u, 0.0);
+            let vr_ext = make_vert(ext_r, cap_end.stroke_u, 1.0);
+            let vl_base = make_vert(cap_end.left, cap_end.stroke_u, 0.0);
+            let vr_base = make_vert(cap_end.right, cap_end.stroke_u, 1.0);
+            if cap_end.is_end {
+                verts.extend_from_slice(&[vl_base, vr_base, vl_ext, vl_ext, vr_base, vr_ext]);
+            } else {
+                verts.extend_from_slice(&[vl_ext, vr_ext, vl_base, vl_base, vr_ext, vr_base]);
+            }
+        }
+        StrokeCap::Round => {
+            let vc = make_vert(cap_end.center, cap_end.stroke_u, 0.5);
+            let rim_point_and_v = |k: usize| -> (Vec2D, f32) {
+                if k == 0 {
+                    (cap_end.left, 0.0)
+                } else if k == round_cap_steps {
+                    (cap_end.right, 1.0)
+                } else {
+                    let theta = std::f32::consts::PI * (k as f32 / round_cap_steps as f32);
+                    let (sin_t, cos_t) = theta.sin_cos();
+                    let pt = Vec2D::new(
+                        cap_end.center.x
+                            + (cap_end.normal.x * cos_t + cap_end.outward.x * sin_t) * half_w,
+                        cap_end.center.y
+                            + (cap_end.normal.y * cos_t + cap_end.outward.y * sin_t) * half_w,
+                    );
+                    let stroke_v = (0.5 - 0.5 * cos_t).clamp(0.0, 1.0);
+                    (pt, stroke_v)
+                }
+            };
+            for k in 0..round_cap_steps {
+                let (p0, sv0) = rim_point_and_v(k);
+                let (p1, sv1) = rim_point_and_v(k + 1);
+                let v0 = make_vert(p0, cap_end.stroke_u, sv0);
+                let v1 = make_vert(p1, cap_end.stroke_u, sv1);
+                if cap_end.is_end {
+                    verts.extend_from_slice(&[vc, v1, v0]);
+                } else {
+                    verts.extend_from_slice(&[vc, v0, v1]);
+                }
+            }
+        }
+    };
+
     for strip in &strips {
-        for pair in strip.windows(2) {
+        if let Some(sc) = &strip.start_cap {
+            emit_cap(sc, &mut verts);
+        }
+        for pair in strip.samples.windows(2) {
             let (l0, r0, u0) = pair[0];
             let (l1, r1, u1) = pair[1];
             let vl0 = make_vert(l0, u0, 0.0);
@@ -2472,6 +2707,9 @@ pub fn build_stroke_ribbon_vertices(
             let vl1 = make_vert(l1, u1, 0.0);
             let vr1 = make_vert(r1, u1, 1.0);
             verts.extend_from_slice(&[vl0, vr0, vl1, vl1, vr0, vr1]);
+        }
+        if let Some(ec) = &strip.end_cap {
+            emit_cap(ec, &mut verts);
         }
     }
 
@@ -2586,5 +2824,182 @@ mod tests {
             .expect("trimmed + dashed stroke ribbon");
         assert!(dbounds.max_x <= 50.1);
         assert!(dverts.len() < verts.len());
+    }
+
+    #[test]
+    fn stroke_ribbon_open_caps_extend_bounds_for_square_and_round_not_butt() {
+        let mut line = RawPath::default();
+        line.move_to(0.0, 20.0);
+        line.line_to(100.0, 20.0);
+        let thickness = 8.0;
+        let half_w = thickness * 0.5;
+
+        let (butt_bounds, butt_verts) =
+            build_stroke_ribbon_vertices_with_cap(&line, thickness, StrokeCap::Butt)
+                .expect("butt ribbon");
+        assert!((butt_bounds.min_x - 0.0).abs() < 1e-4);
+        assert!((butt_bounds.max_x - 100.0).abs() < 1e-4);
+        assert!((butt_bounds.min_y - 16.0).abs() < 1e-4);
+        assert!((butt_bounds.max_y - 24.0).abs() < 1e-4);
+
+        let (sq_bounds, sq_verts) =
+            build_stroke_ribbon_vertices_with_cap(&line, thickness, StrokeCap::Square)
+                .expect("square ribbon");
+        assert!((sq_bounds.min_x - (-half_w)).abs() < 1e-4);
+        assert!((sq_bounds.max_x - (100.0 + half_w)).abs() < 1e-4);
+        assert!((sq_bounds.min_y - 16.0).abs() < 1e-4);
+        assert!((sq_bounds.max_y - 24.0).abs() < 1e-4);
+        assert_eq!(sq_verts.len(), butt_verts.len() + 12);
+        assert!((sq_verts.first().unwrap().stroke_uv[0] - 0.0).abs() < 1e-5);
+        assert!((sq_verts.last().unwrap().stroke_uv[0] - 1.0).abs() < 1e-5);
+
+        let (rd_bounds, rd_verts) =
+            build_stroke_ribbon_vertices_with_cap(&line, thickness, StrokeCap::Round)
+                .expect("round ribbon");
+        assert!((rd_bounds.min_x - (-half_w)).abs() < 1e-4);
+        assert!((rd_bounds.max_x - (100.0 + half_w)).abs() < 1e-4);
+        assert!((rd_bounds.min_y - 16.0).abs() < 1e-4);
+        assert!((rd_bounds.max_y - 24.0).abs() < 1e-4);
+        assert!(rd_verts.len() > sq_verts.len());
+        assert!((rd_verts.first().unwrap().stroke_uv[0] - 0.0).abs() < 1e-5);
+        assert!((rd_verts.last().unwrap().stroke_uv[0] - 1.0).abs() < 1e-5);
+        // Round caps must emit center vertices at stroke_v == 0.5 and continuous
+        // across-stroke stroke_v on rim vertices (0.5 at both apex tips, no 0.0/1.0 seam).
+        assert!(
+            rd_verts
+                .iter()
+                .any(|v| (v.stroke_uv[0] - 0.0).abs() < 1e-5 && (v.stroke_uv[1] - 0.5).abs() < 1e-5)
+        );
+        assert!(
+            rd_verts
+                .iter()
+                .any(|v| (v.stroke_uv[0] - 1.0).abs() < 1e-5 && (v.stroke_uv[1] - 0.5).abs() < 1e-5)
+        );
+        let mut start_tip_hits = 0usize;
+        let mut end_tip_hits = 0usize;
+        for v in &rd_verts {
+            if v.local_pos[0].abs() < 1e-4 {
+                start_tip_hits += 1;
+                assert!(
+                    (v.stroke_uv[1] - 0.5).abs() < 1e-4,
+                    "start round-cap apex vertex must have continuous stroke_v == 0.5, got {:?}",
+                    v.stroke_uv
+                );
+            }
+            if (v.local_pos[0] - (100.0 + thickness)).abs() < 1e-4 {
+                end_tip_hits += 1;
+                assert!(
+                    (v.stroke_uv[1] - 0.5).abs() < 1e-4,
+                    "end round-cap apex vertex must have continuous stroke_v == 0.5, got {:?}",
+                    v.stroke_uv
+                );
+            }
+        }
+        assert_eq!(
+            start_tip_hits, 2,
+            "two triangles must meet at start cap apex"
+        );
+        assert_eq!(end_tip_hits, 2, "two triangles must meet at end cap apex");
+        // Every triangle in both Square and Round ribbons must keep consistent positive winding.
+        for verts in [&sq_verts, &rd_verts] {
+            assert_eq!(verts.len() % 3, 0);
+            for tri in verts.chunks_exact(3) {
+                let a = tri[0].local_pos;
+                let b = tri[1].local_pos;
+                let c = tri[2].local_pos;
+                let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                assert!(
+                    cross > 0.0,
+                    "expected positive triangle winding, got {cross}"
+                );
+            }
+        }
+
+        // High contour count where full round-cap tessellation would exceed MAX_RIBBON_VERTICES
+        // must gracefully coarsen/fallback within the budget instead of dropping the ribbon.
+        let mut many_open = RawPath::default();
+        for i in 0..450 {
+            let y = (i as f32) * 40.0;
+            many_open.move_to(0.0, y);
+            many_open.line_to(2.0, y);
+        }
+        let (_many_bounds, many_verts) =
+            build_stroke_ribbon_vertices_with_cap(&many_open, 32.0, StrokeCap::Round)
+                .expect("450 short open contours with round caps must stay within vertex budget");
+        assert!(many_verts.len() <= 65_536);
+        assert!(many_verts.len() > 450 * 6);
+
+        // Vertical cubic with a tiny non-zero endpoint handle (0, 1e-6) must orient its
+        // round cap along the curve's vertical tangent (extending min_y by -half_w),
+        // NOT falling back to +X.
+        let mut vert_cubic = RawPath::default();
+        vert_cubic.move_to(50.0, 20.0);
+        vert_cubic.cubic_to(50.0, 20.000_002, 50.0, 79.999_998, 50.0, 80.0);
+        let (vc_bounds, _vc_verts) =
+            build_stroke_ribbon_vertices_with_cap(&vert_cubic, 8.0, StrokeCap::Round)
+                .expect("vertical cubic round ribbon");
+        assert!(
+            (vc_bounds.min_y - 16.0).abs() < 1e-2,
+            "start cap must extend upward along vertical tangent, got min_y={}",
+            vc_bounds.min_y
+        );
+        assert!(
+            (vc_bounds.max_y - 84.0).abs() < 1e-2,
+            "end cap must extend downward along vertical tangent, got max_y={}",
+            vc_bounds.max_y
+        );
+        assert!(
+            (vc_bounds.min_x - 46.0).abs() < 1e-2 && (vc_bounds.max_x - 54.0).abs() < 1e-2,
+            "vertical cubic x bounds must stay [46, 54], got [{}, {}]",
+            vc_bounds.min_x,
+            vc_bounds.max_x
+        );
+
+        // Closed contours must NOT receive end caps regardless of authored StrokeCap.
+        let mut rect = RawPath::default();
+        rect.move_to(10.0, 10.0);
+        rect.line_to(50.0, 10.0);
+        rect.line_to(50.0, 30.0);
+        rect.line_to(10.0, 30.0);
+        rect.close();
+        let (cb_bounds, cb_verts) =
+            build_stroke_ribbon_vertices_with_cap(&rect, 4.0, StrokeCap::Butt)
+                .expect("closed butt");
+        let (cr_bounds, cr_verts) =
+            build_stroke_ribbon_vertices_with_cap(&rect, 4.0, StrokeCap::Round)
+                .expect("closed round");
+        let (cs_bounds, cs_verts) =
+            build_stroke_ribbon_vertices_with_cap(&rect, 4.0, StrokeCap::Square)
+                .expect("closed square");
+        assert_eq!(cr_verts.len(), cb_verts.len());
+        assert_eq!(cs_verts.len(), cb_verts.len());
+        assert!((cr_bounds.min_x - cb_bounds.min_x).abs() < 1e-4);
+        assert!((cs_bounds.max_x - cb_bounds.max_x).abs() < 1e-4);
+
+        // ShapeTable::build_stroke_ribbon_for_paint must carry authored StrokeCap through.
+        let mut shapes = ShapeTable::new();
+        let shape_id = shapes.alloc_shape(NodeIdx(1));
+        let paint_id = shapes.alloc_paint(
+            PaintOwner::Shape(shape_id),
+            NodeIdx(1),
+            NodeIdx(2),
+            PaintKind::Stroke {
+                thickness,
+                cap: StrokeCap::Round,
+                join: StrokeJoin::Miter,
+                transform_affects_stroke: true,
+            },
+        );
+        shapes.shapes[shape_id.as_usize()]
+            .composed
+            .move_to(0.0, 20.0);
+        shapes.shapes[shape_id.as_usize()]
+            .composed
+            .line_to(100.0, 20.0);
+        let (paint_bounds, _) = shapes
+            .build_stroke_ribbon_for_paint(shape_id, Some(paint_id), thickness)
+            .expect("paint round stroke ribbon");
+        assert!((paint_bounds.min_x - (-half_w)).abs() < 1e-4);
+        assert!((paint_bounds.max_x - (100.0 + half_w)).abs() < 1e-4);
     }
 }

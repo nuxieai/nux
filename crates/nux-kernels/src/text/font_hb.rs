@@ -43,6 +43,13 @@ impl HbFont {
 const STANDARD_SCALE: i32 = 2048;
 const INVERSE_SCALE: f32 = 1.0 / STANDARD_SCALE as f32;
 const KERN_TAG: u32 = u32::from_be_bytes(*b"kern");
+const SEPARATE_GLYPHS_DISABLE_TAGS: [Tag; 5] = [
+    Tag::new(b"liga"),
+    Tag::new(b"clig"),
+    Tag::new(b"dlig"),
+    Tag::new(b"hlig"),
+    Tag::new(b"calt"),
+];
 
 // The nominal query and coverage enumeration must use the same selected
 // subtable, not the union of mappings. Select the encoding record before
@@ -1586,11 +1593,25 @@ fn shape_run(text: &[Unichar], text_run: &TextRun, text_offset: u32) -> GlyphRun
     let direction = buffer.direction();
     let script = Some(buffer.script());
     let language = buffer.language();
+    let effective_features: std::borrow::Cow<'_, [ShapingFeature]> = if text_run.disable_ligatures {
+        let mut merged: Vec<ShapingFeature> = font
+            .features
+            .iter()
+            .copied()
+            .filter(|f| !SEPARATE_GLYPHS_DISABLE_TAGS.contains(&f.tag))
+            .collect();
+        for tag in SEPARATE_GLYPHS_DISABLE_TAGS {
+            merged.push(ShapingFeature::new(tag, 0, ..));
+        }
+        std::borrow::Cow::Owned(merged)
+    } else {
+        std::borrow::Cow::Borrowed(&font.features)
+    };
     let mut plans = font.face.shape_plans.lock().expect("shape plan cache");
     let key = harfrust::ShapePlanKey::new(script, direction)
         .language(language.as_ref())
         .instance(Some(&font.shaper_instance))
-        .features(&font.features);
+        .features(&effective_features);
     let plan = match plans.iter().position(|plan| key.matches(plan)) {
         Some(index) => index,
         None => {
@@ -1599,7 +1620,7 @@ fn shape_run(text: &[Unichar], text_run: &TextRun, text_offset: u32) -> GlyphRun
                 direction,
                 script,
                 language.as_ref(),
-                &font.features,
+                &effective_features,
             ));
             plans.len() - 1
         }
@@ -1611,7 +1632,7 @@ fn shape_run(text: &[Unichar], text_run: &TextRun, text_offset: u32) -> GlyphRun
         ShapeOptions::new()
             .scale(Some(STANDARD_SCALE))
             .point_size(text_run.shape_at_size.then_some(text_run.size))
-            .features(&font.features)
+            .features(&effective_features)
             .plan(Some(&plans[plan])),
     );
     drop(plans);
@@ -1626,6 +1647,7 @@ fn shape_run(text: &[Unichar], text_run: &TextRun, text_offset: u32) -> GlyphRun
     run.style_id = text_run.style_id;
     run.level = text_run.level;
     run.shape_at_size = text_run.shape_at_size;
+    run.disable_ligatures = text_run.disable_ligatures;
     let scale = text_run.size / STANDARD_SCALE as f32;
     for index in 0..count {
         let source = if text_run.level & 1 != 0 {
@@ -1831,6 +1853,7 @@ impl HbFont {
                     style_id: text_run.style_id,
                     level: last_level,
                     shape_at_size: text_run.shape_at_size,
+                    disable_ligatures: text_run.disable_ligatures,
                 };
                 run_start_text_index = text_index;
                 run_text_index += 1;
@@ -1869,6 +1892,7 @@ impl HbFont {
                             style_id: back.style_id,
                             level: last_level,
                             shape_at_size: back.shape_at_size,
+                            disable_ligatures: back.disable_ligatures,
                         };
                         bidi_runs.push(next_run);
                         run_start_text_index = text_index;
@@ -1972,6 +1996,7 @@ fn extract_subset(original: &GlyphRun, start: usize, end: usize) -> GlyphRun {
     subset.letter_spacing = original.letter_spacing;
     subset.level = original.level;
     subset.shape_at_size = original.shape_at_size;
+    subset.disable_ligatures = original.disable_ligatures;
     *subset.xpos.last_mut().unwrap() = 0.0;
     subset.style_id = original.style_id;
     subset
@@ -2011,6 +2036,7 @@ fn perform_fallback(
                 style_id: original.style_id,
                 level: original.level,
                 shape_at_size: original_text_run.shape_at_size,
+                disable_ligatures: original_text_run.disable_ligatures,
             };
             fallback_font
                 .as_any()
@@ -2620,6 +2646,7 @@ mod tests {
             style_id: 0,
             level: 0,
             shape_at_size: false,
+            disable_ligatures: false,
         };
         let current = TextRun {
             unichar_count: 1,
@@ -2668,6 +2695,7 @@ mod tests {
                 style_id: 0,
                 level: 0,
                 shape_at_size: false,
+                disable_ligatures: false,
             }],
             0,
         );
@@ -2700,5 +2728,183 @@ mod tests {
                 .iter()
                 .any(|feature| { feature.tag == Tag::from_u32(KERN_TAG) && feature.value == 0 })
         );
+    }
+
+    #[test]
+    fn disable_ligatures_splits_fi_preserves_host_outline_and_propagates_to_fallback() {
+        let liga_bytes = include_bytes!("../../../../fixtures/fonts/ibm-plex-sans-arabic.ttf");
+        let base = HbFont::decode(liga_bytes).expect("ibm-plex-sans-arabic decodes");
+        let liga_tag = u32::from_be_bytes(*b"liga");
+
+        // 1. Authored liga=1 ligates "fi" into 1 glyph when disable_ligatures is false,
+        //    and splits "fi" into 2 glyphs when disable_ligatures is true (even with duplicate liga=1).
+        let with_dup_liga = base.with_options(
+            &[],
+            &[
+                Feature {
+                    tag: liga_tag,
+                    value: 1,
+                },
+                Feature {
+                    tag: liga_tag,
+                    value: 1,
+                },
+            ],
+        );
+        let fi: Vec<u32> = "fi".chars().map(u32::from).collect();
+        let ligated = with_dup_liga.shape_text(
+            &fi,
+            &[TextRun {
+                font: Some(with_dup_liga.clone()),
+                size: 20.0,
+                line_height: -1.0,
+                letter_spacing: 0.0,
+                unichar_count: 2,
+                script: u32::from_be_bytes(*b"Latn"),
+                style_id: 0,
+                level: 0,
+                shape_at_size: false,
+                disable_ligatures: false,
+            }],
+            0,
+        );
+        assert_eq!(
+            ligated[0].runs[0].glyphs.len(),
+            1,
+            "fixture font must ligate 'fi' by default"
+        );
+        let split = with_dup_liga.shape_text(
+            &fi,
+            &[TextRun {
+                font: Some(with_dup_liga.clone()),
+                size: 20.0,
+                line_height: -1.0,
+                letter_spacing: 0.0,
+                unichar_count: 2,
+                script: u32::from_be_bytes(*b"Latn"),
+                style_id: 0,
+                level: 0,
+                shape_at_size: false,
+                disable_ligatures: true,
+            }],
+            0,
+        );
+        assert_eq!(
+            split[0].runs[0].glyphs.len(),
+            2,
+            "disable_ligatures must override authored liga=1 and split 'fi'"
+        );
+
+        // 2. Shaping with disable_ligatures=true does NOT replace the font or drop with_host_outline.
+        let hb_base = base.as_any().downcast_ref::<HbFont>().expect("HbFont");
+        let host_outline_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_flag = Arc::clone(&host_outline_called);
+        let with_outline = hb_base.with_host_outline(Arc::new(move |_gid, _coords| {
+            called_flag.store(true, Ordering::SeqCst);
+            let mut p = RawPath::default();
+            p.move_to(0.0, 0.0);
+            p.line_to(1.0, 0.0);
+            p.line_to(1.0, 1.0);
+            p.close();
+            p
+        }));
+        let outlined_split = with_outline.shape_text(
+            &fi,
+            &[TextRun {
+                font: Some(with_outline.clone()),
+                size: 20.0,
+                line_height: -1.0,
+                letter_spacing: 0.0,
+                unichar_count: 2,
+                script: u32::from_be_bytes(*b"Latn"),
+                style_id: 0,
+                level: 0,
+                shape_at_size: false,
+                disable_ligatures: true,
+            }],
+            0,
+        );
+        assert_eq!(outlined_split[0].runs[0].glyphs.len(), 2);
+        let shaped_font = outlined_split[0].runs[0]
+            .font
+            .as_ref()
+            .expect("shaped font");
+        assert!(Arc::ptr_eq(shaped_font, &with_outline));
+        // Space glyph has empty Skrifa outline, so querying its path invokes the retained host_outline.
+        let space_gid = shaped_font.shape_text(
+            &[u32::from(' ')],
+            &[TextRun {
+                font: Some(shaped_font.clone()),
+                size: 20.0,
+                line_height: -1.0,
+                letter_spacing: 0.0,
+                unichar_count: 1,
+                script: u32::from_be_bytes(*b"Latn"),
+                style_id: 0,
+                level: 0,
+                shape_at_size: false,
+                disable_ligatures: true,
+            }],
+            0,
+        )[0]
+        .runs[0]
+            .glyphs[0];
+        let _ = shaped_font.get_path(space_gid);
+        assert!(
+            host_outline_called.load(Ordering::SeqCst),
+            "host_outline callback must survive disable_ligatures shaping"
+        );
+
+        // 3. Fallback font shaping inherits disable_ligatures=true from the primary TextRun.
+        let primary = HbFont::decode(include_bytes!("../../../../fixtures/fonts/roboto-a.ttf"))
+            .expect("roboto-a decodes");
+        fn fallback_to_ibm(_: u32, index: u32, _: &dyn Font) -> Option<FontRef> {
+            (index == 0).then(|| {
+                HbFont::decode(include_bytes!(
+                    "../../../../fixtures/fonts/ibm-plex-sans-arabic.ttf"
+                ))
+                .expect("fallback decodes")
+            })
+        }
+        crate::text::text_engine::with_host_fallback_proc(fallback_to_ibm, || {
+            let fb_ligated = primary.shape_text(
+                &fi,
+                &[TextRun {
+                    font: Some(primary.clone()),
+                    size: 20.0,
+                    line_height: -1.0,
+                    letter_spacing: 0.0,
+                    unichar_count: 2,
+                    script: u32::from_be_bytes(*b"Latn"),
+                    style_id: 0,
+                    level: 0,
+                    shape_at_size: false,
+                    disable_ligatures: false,
+                }],
+                0,
+            );
+            assert_eq!(fb_ligated[0].runs[0].glyphs.len(), 1);
+            let fb_split = primary.shape_text(
+                &fi,
+                &[TextRun {
+                    font: Some(primary.clone()),
+                    size: 20.0,
+                    line_height: -1.0,
+                    letter_spacing: 0.0,
+                    unichar_count: 2,
+                    script: u32::from_be_bytes(*b"Latn"),
+                    style_id: 0,
+                    level: 0,
+                    shape_at_size: false,
+                    disable_ligatures: true,
+                }],
+                0,
+            );
+            assert_eq!(
+                fb_split[0].runs[0].glyphs.len(),
+                2,
+                "fallback font must also split 'fi' when disable_ligatures is true"
+            );
+        });
     }
 }

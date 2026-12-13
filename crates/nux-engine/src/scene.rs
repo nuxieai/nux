@@ -1106,6 +1106,33 @@ impl Scene {
         self.scripts.register_bytecode(asset_id, name, bytecode);
     }
 
+    /// Synchronizes a `Text` node's `separate_glyphs` shaping flag with its
+    /// currently awake `ShaderPaint` (if any), invalidating shaping and layout
+    /// when the flag changes.
+    fn sync_text_shader_separate_glyphs(&mut self, text_node: NodeIdx) {
+        sync_text_shader_separate_glyphs_fields(
+            &self.tree,
+            &self.shaders,
+            &mut self.texts,
+            &mut self.layout,
+            &mut self.draw_order,
+            text_node,
+        );
+    }
+
+    /// Synchronizes `separate_glyphs` for all `Text` nodes that currently own a `ShaderPaint`.
+    fn sync_all_text_shader_separate_glyphs(&mut self) {
+        let text_owners: Vec<NodeIdx> = self
+            .shaders
+            .paint_owner_nodes()
+            .into_iter()
+            .filter(|&n| self.tree.is_idx_alive(n) && self.tree.kind(n) == NodeKind::Text)
+            .collect();
+        for text_node in text_owners {
+            self.sync_text_shader_separate_glyphs(text_node);
+        }
+    }
+
     /// Register a compiled RSTB v4 + `NXIF` declarative shader asset for `asset_id`
     /// without native Metal/Vulkan provenance (portable WebGPU/WebGL2 path).
     pub fn register_shader_asset(
@@ -1117,6 +1144,7 @@ impl Scene {
         let iface = self
             .shaders
             .register_shader_asset(asset_id, name, artifact_bytes)?;
+        self.sync_all_text_shader_separate_glyphs();
         self.draw_order.mark_all_dirty();
         self.revision = self.revision.saturating_add(1);
         Ok(iface)
@@ -1137,6 +1165,7 @@ impl Scene {
             artifact_bytes,
             provenance,
         )?;
+        self.sync_all_text_shader_separate_glyphs();
         self.draw_order.mark_all_dirty();
         self.revision = self.revision.saturating_add(1);
         Ok(iface)
@@ -1648,6 +1677,16 @@ impl Scene {
         };
         let ctx = self.tree.stacking_ctx(idx);
         self.tree.set_sleep(idx, asleep);
+        if self.tree.kind(idx) == NodeKind::ShaderPaint {
+            let sid = ShaderId(self.tree.payload(idx));
+            let owner = self
+                .shaders
+                .shader(sid)
+                .map(|s| s.owner_node)
+                .filter(|n| n.is_some())
+                .unwrap_or_else(|| self.tree.parent(idx));
+            self.sync_text_shader_separate_glyphs(owner);
+        }
         self.draw_order.mark_dirty(ctx);
         true
     }
@@ -5691,6 +5730,7 @@ impl Scene {
                                 {
                                     flags.insert(NodeFlags::HAS_BOX_PAINT);
                                 }
+                                self.sync_text_shader_separate_glyphs(parent_idx);
                                 self.draw_order
                                     .mark_dirty(self.tree.stacking_ctx(parent_idx));
                             }
@@ -6304,6 +6344,14 @@ impl Scene {
                                 );
                             }
                         }
+                        sync_text_shader_separate_glyphs_fields(
+                            &self.tree,
+                            &self.shaders,
+                            &mut self.texts,
+                            &mut self.layout,
+                            &mut self.draw_order,
+                            parent_idx,
+                        );
                         self.draw_order
                             .mark_dirty(self.tree.stacking_ctx(parent_idx));
                     }
@@ -6830,6 +6878,15 @@ impl Scene {
                         )
                     {
                         self.draw_order.mark_all_dirty();
+                    } else if self.tree.kind(idx) == NodeKind::ShaderPaint
+                        && property == crate::shader::PROP_SHADER_PAINT_ASSET_ID
+                        && let Some(owner_node) = self
+                            .shaders
+                            .shader(shader_id)
+                            .map(|s| s.owner_node)
+                            .filter(|n| n.is_some())
+                    {
+                        self.sync_text_shader_separate_glyphs(owner_node);
                     }
                     return true;
                 }
@@ -7272,6 +7329,30 @@ fn world_rect_from_local(world: Mat2D, x0: f32, y0: f32, x1: f32, y1: f32) -> Aa
         c0.x.max(c1.x).max(c2.x).max(c3.x),
         c0.y.max(c1.y).max(c2.y).max(c3.y),
     )
+}
+
+fn sync_text_shader_separate_glyphs_fields(
+    tree: &TreeTable,
+    shaders: &ShaderTable,
+    texts: &mut TextTable,
+    layout: &mut LayoutTable,
+    draw_order: &mut DrawOrder,
+    text_node: NodeIdx,
+) {
+    if !text_node.is_some()
+        || !tree.is_idx_alive(text_node)
+        || tree.kind(text_node) != NodeKind::Text
+    {
+        return;
+    }
+    let text_id = TextId(tree.payload(text_node));
+    let separate = shaders
+        .owner_paint_awake(text_node, tree)
+        .is_some_and(|sp_id| shaders.paint_separate_glyphs(sp_id));
+    if texts.set_separate_glyphs(text_id, separate) {
+        layout.mark_leaf_dirty(text_node);
+        draw_order.mark_dirty(tree.stacking_ctx(text_node));
+    }
 }
 
 #[cfg(test)]
@@ -15316,5 +15397,542 @@ mod tests {
             "expected non-paint chained pass refusal, got {:?}",
             paint_entry.last_error
         );
+    }
+
+    #[test]
+    fn text_shader_paint_separate_glyphs_splits_ligatures_and_invalidates_shaping() {
+        use crate::shader::{
+            PROP_SHADER_PAINT_ASSET_ID, PROP_SHADER_PASS_ASSET_ID, TYPE_SHADER_PAINT,
+            TYPE_SHADER_PASS,
+        };
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT,
+            TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+        use nux_kernels::math::raw_path::RawPath;
+        use nux_kernels::math::vec2d::Vec2D;
+        use nux_kernels::text::text_engine::{
+            Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
+            Paragraph, TextRun, Unichar,
+        };
+        use nuxie_render_api::RecordingFactory;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct LigatureTestFont {
+            base: FontBase,
+            with_options_calls: Arc<AtomicUsize>,
+        }
+        impl Font for LigatureTestFont {
+            fn base(&self) -> &FontBase {
+                &self.base
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn get_weight(&self) -> u16 {
+                400
+            }
+            fn is_italic(&self) -> bool {
+                false
+            }
+            fn features(&self) -> Vec<u32> {
+                Vec::new()
+            }
+            fn has_glyph(&self, _value: Unichar) -> bool {
+                true
+            }
+            fn codepoints(&self) -> Vec<Unichar> {
+                Vec::new()
+            }
+            fn get_axis(&self, _index: u16) -> Axis {
+                Axis {
+                    tag: 0,
+                    min: 0.0,
+                    def: 0.0,
+                    max: 0.0,
+                }
+            }
+            fn get_axis_count(&self) -> u16 {
+                0
+            }
+            fn get_axis_value(&self, _axis_tag: u32) -> f32 {
+                0.0
+            }
+            fn get_feature_value(&self, _feature_tag: u32) -> u32 {
+                1
+            }
+            fn with_options(&self, _coords: &[Coord], _features: &[Feature]) -> FontRef {
+                self.with_options_calls.fetch_add(1, Ordering::SeqCst);
+                Arc::new(Self {
+                    base: FontBase::new(*self.base.line_metrics()),
+                    with_options_calls: Arc::clone(&self.with_options_calls),
+                })
+            }
+            fn get_path(&self, _glyph: GlyphId) -> RawPath {
+                let mut p = RawPath::default();
+                p.move_to(0.0, -0.8);
+                p.line_to(0.6, -0.8);
+                p.line_to(0.6, 0.0);
+                p.line_to(0.0, 0.0);
+                p.close();
+                p
+            }
+            fn on_shape_text(
+                &self,
+                text: &[Unichar],
+                runs: &[TextRun],
+                _text_direction_flag: i32,
+            ) -> Vec<Paragraph> {
+                let Some(run) = runs.first() else {
+                    return Vec::new();
+                };
+                let adv = run.size * 0.6;
+                let mut glyphs = Vec::new();
+                let mut text_indices = Vec::new();
+                let mut advances = Vec::new();
+                let mut xpos = vec![0.0f32];
+                let mut offsets = Vec::new();
+                let mut x = 0.0f32;
+                let mut i = 0usize;
+                while i < text.len() {
+                    if !run.disable_ligatures
+                        && i + 1 < text.len()
+                        && text[i] == u32::from('f')
+                        && text[i + 1] == u32::from('i')
+                    {
+                        // Collapse "fi" into a single ligature glyph.
+                        glyphs.push(999);
+                        text_indices.push(i as u32);
+                        advances.push(adv);
+                        x += adv;
+                        xpos.push(x);
+                        offsets.push(Vec2D::default());
+                        i += 2;
+                    } else {
+                        glyphs.push((text[i] as u16).max(1));
+                        text_indices.push(i as u32);
+                        advances.push(adv);
+                        x += adv;
+                        xpos.push(x);
+                        offsets.push(Vec2D::default());
+                        i += 1;
+                    }
+                }
+                let mut gr = GlyphRun::from_arrays(glyphs, text_indices, advances, xpos, offsets);
+                gr.font = run.font.clone();
+                gr.size = run.size;
+                gr.line_height = run.line_height;
+                gr.letter_spacing = run.letter_spacing;
+                gr.style_id = run.style_id;
+                gr.disable_ligatures = run.disable_ligatures;
+                vec![Paragraph {
+                    runs: vec![gr],
+                    level: 0,
+                }]
+            }
+        }
+
+        let build_paint_rstb = |separate_glyphs: bool| -> Vec<u8> {
+            let mut rstb = build_minimal_rstb_with_nxif(2, false, false, false);
+            // Byte offset inside RSTB: 1 envelope + 4 magic + 2 version + 1 variant_count
+            // + 1 section_count + 1 tag + 2 len + 4 "NXIF" + 1 ver + 1 hook_kind + 1 geom = 19.
+            if separate_glyphs {
+                rstb[19] |= 1 << 5;
+            }
+            rstb
+        };
+
+        let with_options_calls = Arc::new(AtomicUsize::new(0));
+        let font: FontRef = Arc::new(LigatureTestFont {
+            base: FontBase::new(LineMetrics {
+                ascent: -0.8,
+                descent: 0.2,
+                cap_height: 0.7,
+                x_height: 0.5,
+            }),
+            with_options_calls: Arc::clone(&with_options_calls),
+        });
+
+        let mut scene = Scene::with_size(200.0, 100.0);
+        scene.set_default_font(font);
+        scene
+            .register_shader_asset(601, "shaders/plain_paint.wgsl", build_paint_rstb(false))
+            .expect("register non-glyph paint");
+        scene
+            .register_shader_asset(602, "shaders/per_glyph_paint.wgsl", build_paint_rstb(true))
+            .expect("register per-glyph paint");
+
+        // Text 1 owns Style 2; Text 10 shares Style 2 without any ShaderPaint.
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+            .create(5, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(5), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, "fi")
+            .create(10, TYPE_TEXT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, TYPE_TEXT_RUN, Some(ObjectRef::Id(10)), None)
+            .set_id(ObjectRef::Id(11), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(11), PROP_TEXT_RUN_TEXT, "fi");
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = scene.draw(&mut renderer, &mut factory);
+
+        let text1_id = TextId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(1)).unwrap()),
+        );
+        let text10_id = TextId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(10)).unwrap()),
+        );
+
+        // 1. Plain texts retain the "fi" ligature as a single glyph.
+        assert_eq!(scene.texts.collect_glyph_paint_items(text1_id).len(), 1);
+        assert_eq!(scene.texts.collect_glyph_paint_items(text10_id).len(), 1);
+
+        // 2. Attaching a ShaderPaint with separate_glyphs == false (even with a child ShaderPass
+        //    whose asset has separate_glyphs == true, which text never runs) keeps ligatures intact.
+        let mut b2 = NxcbBuilder::new();
+        b2.create(12, TYPE_SHADER_PAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_SHADER_PAINT_ASSET_ID, 601)
+            .create(13, TYPE_SHADER_PASS, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_SHADER_PASS_ASSET_ID, 602);
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("attach plain paint + child pass");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(scene.texts.collect_glyph_paint_items(text1_id).len(), 1);
+
+        // 3. Switching the ShaderPaint to asset 602 (separate_glyphs == true) splits "fi" into 2
+        //    glyphs on Text 1 without calling with_options (preserving host outlines) AND without
+        //    splitting ligatures on Text 10 (which shares Style 2).
+        let mut b3 = NxcbBuilder::new();
+        b3.set_unsigned(ObjectRef::Id(12), PROP_SHADER_PAINT_ASSET_ID, 602);
+        scene
+            .apply_command_buffer(&b3.finish())
+            .expect("switch to glyph paint");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let split_items = scene.texts.collect_glyph_paint_items(text1_id);
+        assert_eq!(split_items.len(), 2);
+        assert_eq!(split_items[0].meta.glyph_index, 0);
+        assert_eq!(split_items[1].meta.glyph_index, 1);
+        assert_eq!(
+            scene.texts.collect_glyph_paint_items(text10_id).len(),
+            1,
+            "unpainted Text sharing the same TextStyle must keep ligatures intact"
+        );
+        assert_eq!(
+            with_options_calls.load(Ordering::SeqCst),
+            0,
+            "separate_glyphs must apply at shaping time without creating a font variant"
+        );
+
+        // 4. Dropping the ShaderPaint restores normal ligature shaping (1 glyph again).
+        let mut b4 = NxcbBuilder::new();
+        b4.drop_element(ObjectRef::Id(12));
+        scene
+            .apply_command_buffer(&b4.finish())
+            .expect("drop paint");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(scene.texts.collect_glyph_paint_items(text1_id).len(), 1);
+
+        // 5. Sleep/wake + late asset registration: sleeping ShaderPaint keeps ligatures intact,
+        //    updating its asset to separate_glyphs=true while asleep stays 1 glyph, and waking it
+        //    via set_sleep(false) resyncs and splits into 2 glyphs.
+        let mut b5 = NxcbBuilder::new();
+        b5.create(14, TYPE_SHADER_PAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_SHADER_PAINT_ASSET_ID, 601);
+        scene
+            .apply_command_buffer(&b5.finish())
+            .expect("attach 601");
+        assert!(scene.set_sleep(ObjectRef::Id(14), true));
+        scene
+            .register_shader_asset(601, "shaders/plain_paint.wgsl", build_paint_rstb(true))
+            .expect("replace 601 while asleep");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            scene.texts.collect_glyph_paint_items(text1_id).len(),
+            1,
+            "sleeping ShaderPaint must not split ligatures"
+        );
+        assert!(scene.set_sleep(ObjectRef::Id(14), false));
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            scene.texts.collect_glyph_paint_items(text1_id).len(),
+            2,
+            "waking ShaderPaint must resync separate_glyphs and split ligatures"
+        );
+    }
+
+    #[test]
+    fn text_ellipsis_in_multi_run_paragraph_assigns_consistent_truncated_run_metadata() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_HEIGHT, PROP_TEXT_OVERFLOW, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
+            PROP_TEXT_SIZING, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH, PROP_TEXT_WRAP,
+            TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+        use nux_kernels::math::raw_path::RawPath;
+        use nux_kernels::math::vec2d::Vec2D;
+        use nux_kernels::text::text_engine::{
+            Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
+            Paragraph, TextRun, Unichar,
+        };
+        use nuxie_render_api::RecordingFactory;
+        use std::sync::Arc;
+
+        struct MultiRunFixedFont {
+            base: FontBase,
+        }
+        impl Font for MultiRunFixedFont {
+            fn base(&self) -> &FontBase {
+                &self.base
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn get_weight(&self) -> u16 {
+                400
+            }
+            fn is_italic(&self) -> bool {
+                false
+            }
+            fn features(&self) -> Vec<u32> {
+                Vec::new()
+            }
+            fn has_glyph(&self, _value: Unichar) -> bool {
+                true
+            }
+            fn codepoints(&self) -> Vec<Unichar> {
+                Vec::new()
+            }
+            fn get_axis(&self, _index: u16) -> Axis {
+                Axis {
+                    tag: 0,
+                    min: 0.0,
+                    def: 0.0,
+                    max: 0.0,
+                }
+            }
+            fn get_axis_count(&self) -> u16 {
+                0
+            }
+            fn get_axis_value(&self, _axis_tag: u32) -> f32 {
+                0.0
+            }
+            fn get_feature_value(&self, _feature_tag: u32) -> u32 {
+                0
+            }
+            fn with_options(&self, _coords: &[Coord], _features: &[Feature]) -> FontRef {
+                Arc::new(Self {
+                    base: FontBase::new(*self.base.line_metrics()),
+                })
+            }
+            fn get_path(&self, _glyph: GlyphId) -> RawPath {
+                let mut p = RawPath::default();
+                p.move_to(0.0, -0.8);
+                p.line_to(0.8, -0.8);
+                p.line_to(0.8, 0.0);
+                p.line_to(0.0, 0.0);
+                p.close();
+                p
+            }
+            fn on_shape_text(
+                &self,
+                text: &[Unichar],
+                runs: &[TextRun],
+                _text_direction_flag: i32,
+            ) -> Vec<Paragraph> {
+                let mut out_runs = Vec::new();
+                let mut offset = 0usize;
+                for run in runs {
+                    let count = run.unichar_count as usize;
+                    let end = (offset + count).min(text.len());
+                    let slice = &text[offset..end];
+                    let mut gr = GlyphRun::new(slice.len());
+                    gr.font = run.font.clone();
+                    gr.size = run.size;
+                    gr.line_height = run.line_height;
+                    gr.letter_spacing = run.letter_spacing;
+                    gr.style_id = run.style_id;
+                    let adv = run.size * 0.5; // 10px per glyph at size=20
+                    let mut x = 0.0f32;
+                    gr.xpos[0] = 0.0;
+                    for (i, &cp) in slice.iter().enumerate() {
+                        gr.glyphs[i] = (cp as u16).max(1);
+                        gr.text_indices[i] = (offset + i) as u32;
+                        gr.advances[i] = adv;
+                        x += adv;
+                        gr.xpos[i + 1] = x;
+                        gr.offsets[i] = Vec2D::default();
+                    }
+                    out_runs.push(gr);
+                    offset = end;
+                }
+                vec![Paragraph {
+                    runs: out_runs,
+                    level: 0,
+                }]
+            }
+        }
+
+        let font: FontRef = Arc::new(MultiRunFixedFont {
+            base: FontBase::new(LineMetrics {
+                ascent: -0.8,
+                descent: 0.2,
+                cap_height: 0.7,
+                x_height: 0.5,
+            }),
+        });
+
+        let mut scene = Scene::with_size(75.0, 100.0);
+        scene.set_default_font(font);
+
+        // Run 0: "AB" (style 0, width 20px, cp 0..2)
+        // Run 1: "CDEFGHIJ" (style 1, width 80px, cp 2..10)
+        // Fixed width = 75px, NoWrap, Ellipsis:
+        // "AB" (20) + "CD" (20) + "..." (30) = 70 <= 75; 'E' overflows (80 > 75).
+        // Truncates inside Run 1 -> all 3 ellipsis dots must receive run_index == 1 and style 1.
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 2) // Fixed
+            .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 75.0)
+            .set_number(ObjectRef::Id(1), PROP_TEXT_HEIGHT, 30.0)
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_WRAP, 1) // NoWrap
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_OVERFLOW, 3) // Ellipsis
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+            .create(5, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(5), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(6, TYPE_FILL, Some(ObjectRef::Id(5)), None)
+            .create(7, TYPE_SOLID_COLOR, Some(ObjectRef::Id(6)), None)
+            .set_color(ObjectRef::Id(7), PROP_SOLID_COLOR_VALUE, 0xFF44_5566)
+            .create(8, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(8), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(8), PROP_TEXT_RUN_TEXT, "AB")
+            .create(9, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(9), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(5))
+            .set_text(ObjectRef::Id(9), PROP_TEXT_RUN_TEXT, "CDEFGHIJ");
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = scene.draw(&mut renderer, &mut factory);
+
+        let text_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("text node");
+        let text_id = TextId(scene.tree.payload(text_idx));
+        let style0_id = crate::id::TextStyleId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(2)).unwrap()),
+        );
+        let style1_id = crate::id::TextStyleId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(5)).unwrap()),
+        );
+
+        let items = scene.texts.collect_glyph_paint_items(text_id);
+        assert_eq!(items.len(), 7, "expected A, B, C, D, ., ., .");
+        assert_eq!(items[0].meta.run_index, 0);
+        assert_eq!(items[1].meta.run_index, 0);
+        assert_eq!(items[0].style_id, style0_id);
+        assert_eq!(items[1].style_id, style0_id);
+        for (i, item) in items[2..7].iter().enumerate() {
+            assert_eq!(
+                item.meta.run_index,
+                1,
+                "glyph {} (including ellipsis dots) must belong to truncated run 1, not run 0",
+                i + 2
+            );
+            assert_eq!(
+                item.style_id,
+                style1_id,
+                "glyph {} (including ellipsis dots) must preserve truncated run's style",
+                i + 2
+            );
+        }
+
+        // Also verify when Run 0 and Run 1 share the SAME TextStyle (style 0):
+        // ellipsis dots must STILL resolve to run_index == 1 (not 0).
+        let mut b2 = NxcbBuilder::new();
+        b2.set_id(ObjectRef::Id(9), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2));
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("share style");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let shared_items = scene.texts.collect_glyph_paint_items(text_id);
+        assert_eq!(shared_items.len(), 7);
+        assert_eq!(shared_items[0].meta.run_index, 0);
+        assert_eq!(shared_items[1].meta.run_index, 0);
+        for (i, item) in shared_items[2..7].iter().enumerate() {
+            assert_eq!(
+                item.meta.run_index,
+                1,
+                "shared-style ellipsis glyph {} must still resolve to run_index 1",
+                i + 2
+            );
+            assert_eq!(item.style_id, style0_id);
+        }
+
+        // Verify synthetic ellipsis dots NEVER extend pressable hit boxes — neither onto
+        // Run 0 (whose codepoints 0..4 previously collided with buffer-local 0, 1, 2!) nor
+        // onto a completely hidden pressable Run 1.
+        let mut b3 = NxcbBuilder::new();
+        b3.set_text(ObjectRef::Id(8), PROP_TEXT_RUN_TEXT, "ABCD") // 40px (fits with 30px "...")
+            .set_bool(ObjectRef::Id(8), crate::text::PROP_TEXT_RUN_PRESSABLE, true)
+            .set_text(ObjectRef::Id(9), PROP_TEXT_RUN_TEXT, "EFGHIJ") // completely truncated
+            .set_bool(ObjectRef::Id(9), crate::text::PROP_TEXT_RUN_PRESSABLE, true);
+        scene
+            .apply_command_buffer(&b3.finish())
+            .expect("truncate pressable runs");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let hidden_press_items = scene.texts.collect_glyph_paint_items(text_id);
+        assert_eq!(hidden_press_items.len(), 7, "expected A, B, C, D, ., ., .");
+        let run0_idx = scene.resolve_ref(ObjectRef::Id(8)).expect("run 0 node");
+        let run1_idx = scene.resolve_ref(ObjectRef::Id(9)).expect("run 1 node");
+        let press_bounds = &scene
+            .texts
+            .text(text_id)
+            .expect("text")
+            .pressable_run_bounds;
+        assert_eq!(
+            press_bounds.len(),
+            1,
+            "only visible pressable run 0 must have a pressable hit box, got {press_bounds:?}"
+        );
+        assert_eq!(press_bounds[0].0, run0_idx);
+        assert!(
+            (press_bounds[0].1.max_x - 40.0).abs() < 1e-3,
+            "ellipsis dots must not extend run 0 pressable max_x past 40.0, got {}",
+            press_bounds[0].1.max_x
+        );
+        // Visible Run 0 glyph (x = 15, y = 10) IS clickable.
+        assert_eq!(scene.hit_test(15.0, 10.0), Some(run0_idx));
+        // Synthetic ellipsis dots (x = 55, y = 10) must NOT hit Run 0 OR hidden Run 1.
+        assert_ne!(scene.hit_test(55.0, 10.0), Some(run0_idx));
+        assert_ne!(scene.hit_test(55.0, 10.0), Some(run1_idx));
     }
 }

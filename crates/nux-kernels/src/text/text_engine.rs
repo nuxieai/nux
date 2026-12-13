@@ -801,6 +801,10 @@ pub struct TextRun {
     /// (AAT `trak`) applies as browsers apply it. Set for CSS text only;
     /// Rive-made text shapes without a size, as upstream does.
     pub shape_at_size: bool,
+    /// Disable OpenType ligature / contextual-alternate features (`liga`, `clig`,
+    /// `dlig`, `hlig`, `calt`) at shaping time so per-glyph `ShaderPaint` receives
+    /// distinct glyphs without creating a font variant or dropping host outlines.
+    pub disable_ligatures: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -841,6 +845,8 @@ pub struct GlyphRun {
     pub css_tabs: Vec<usize>,
     /// Shaped from a run with `TextRun::shape_at_size`.
     pub shape_at_size: bool,
+    /// Shaped from a run with `TextRun::disable_ligatures`.
+    pub disable_ligatures: bool,
 }
 
 impl Default for GlyphRun {
@@ -870,6 +876,7 @@ impl GlyphRun {
             joiners: Vec::new(),
             css_tabs: Vec::new(),
             shape_at_size: false,
+            disable_ligatures: false,
         }
     }
 
@@ -899,6 +906,7 @@ impl GlyphRun {
             joiners: Vec::new(),
             css_tabs: Vec::new(),
             shape_at_size: false,
+            disable_ligatures: false,
         }
     }
 
@@ -1029,6 +1037,11 @@ pub struct OrderedLine {
 struct OrderedRun {
     run: GlyphRun,
     logical_index: Option<usize>,
+    /// Authored paragraph codepoint index where truncation occurred for a
+    /// synthetic ellipsis run (`logical_index.is_none()`). Kept separate from
+    /// `run.text_indices` so consumers never confuse buffer-local `"..."`
+    /// offsets with authored paragraph offsets or pressable hit ranges.
+    ellipsis_source_text_index: Option<u32>,
 }
 
 impl OrderedLine {
@@ -1104,6 +1117,7 @@ impl OrderedLine {
                 logical_runs.push(OrderedRun {
                     run: paragraph.runs[i as usize].clone(),
                     logical_index: Some(i as usize),
+                    ellipsis_source_text_index: None,
                 });
             }
             if !logical_runs.is_empty() {
@@ -1375,6 +1389,7 @@ impl OrderedLine {
                     style_id: run.style_id,
                     level: 0,
                     shape_at_size: run.shape_at_size,
+                    disable_ligatures: run.disable_ligatures,
                 }];
                 let next_shape = ellipsis_font.as_ref().unwrap().shape_text(
                     &ellipsis_code_points,
@@ -1390,6 +1405,8 @@ impl OrderedLine {
                     ellipsis_width = next_width;
                     ellipsis_run = next_run.clone();
                 }
+            } else if ellipsis_run.font.is_some() && x + ellipsis_width <= line_width {
+                ellipsis_run.style_id = run.style_id;
             }
 
             let end_glyph_index = if i == line.end_run_index {
@@ -1410,24 +1427,49 @@ impl OrderedLine {
             logical_runs.push(OrderedRun {
                 run: run.clone(),
                 logical_index: Some(i as usize),
+                ellipsis_source_text_index: None,
             });
             self.end_logical = Some(i as usize);
 
             if ellipsis_overflowed && ellipsis_run.font.is_some() {
+                let source_cp = run
+                    .text_indices
+                    .get(self.end_glyph_index as usize)
+                    .or_else(|| run.text_indices.last())
+                    .copied()
+                    .or_else(|| {
+                        (line.start_run_index..=i)
+                            .rev()
+                            .find_map(|ri| glyph_runs[ri as usize].text_indices.last().copied())
+                    });
                 *stored_ellipsis_run = ellipsis_run.clone();
                 logical_runs.push(OrderedRun {
                     run: stored_ellipsis_run.clone(),
                     logical_index: None,
+                    ellipsis_source_text_index: source_cp,
                 });
                 break;
             }
         }
 
         if !ellipsis_overflowed && ellipsis_run.font.is_some() {
+            let last_run = &glyph_runs[line.end_run_index as usize];
+            let last_gi = line.end_glyph_index.saturating_sub(1) as usize;
+            let source_cp = last_run
+                .text_indices
+                .get(last_gi)
+                .or_else(|| last_run.text_indices.last())
+                .copied()
+                .or_else(|| {
+                    (line.start_run_index..=line.end_run_index)
+                        .rev()
+                        .find_map(|ri| glyph_runs[ri as usize].text_indices.last().copied())
+                });
             *stored_ellipsis_run = ellipsis_run;
             logical_runs.push(OrderedRun {
                 run: stored_ellipsis_run.clone(),
                 logical_index: None,
+                ellipsis_source_text_index: source_cp,
             });
         }
         self.start_logical = logical_runs[0].logical_index;
@@ -1487,6 +1529,18 @@ impl<'a> GlyphItr<'a> {
 
     pub fn glyph_index(&self) -> u32 {
         self.glyph_index
+    }
+
+    /// Returns `true` when the iterator currently points at a synthetic ellipsis run
+    /// rather than an authored paragraph run.
+    pub fn is_ellipsis(&self) -> bool {
+        self.line.runs[self.run_index].logical_index.is_none()
+    }
+
+    /// For a synthetic ellipsis run, returns the authored paragraph codepoint index
+    /// where truncation occurred (or `None` for non-ellipsis runs).
+    pub fn ellipsis_source_text_index(&self) -> Option<u32> {
+        self.line.runs[self.run_index].ellipsis_source_text_index
     }
 }
 

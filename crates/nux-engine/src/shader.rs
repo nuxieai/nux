@@ -1450,6 +1450,20 @@ impl ShaderTable {
             .is_some_and(|a| a.interface.reads.uses_stroke_uv)
     }
 
+    /// Returns true if `id`'s resolved `NXIF` interface reads per-glyph paint
+    /// metadata and requests separate-glyph shaping (`reads.separate_glyphs`).
+    pub fn paint_separate_glyphs(&self, id: ShaderId) -> bool {
+        self.shader(id)
+            .and_then(|e| e.asset_id)
+            .and_then(|aid| self.assets.get(&aid))
+            .is_some_and(|a| a.interface.reads.separate_glyphs)
+    }
+
+    /// Returns all live owner nodes that currently have a `ShaderPaint` attached.
+    pub fn paint_owner_nodes(&self) -> Vec<NodeIdx> {
+        self.owner_to_paint.keys().copied().collect()
+    }
+
     /// Shrinks per-glyph retained GPU surface states on `id` to `glyph_count`
     /// so text edits that reduce glyph count do not retain stale GPU targets.
     pub fn trim_glyph_states(&mut self, id: ShaderId, glyph_count: usize) {
