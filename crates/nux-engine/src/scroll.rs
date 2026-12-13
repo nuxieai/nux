@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::id::{BoxId, DragId, NodeIdx, ScrollId};
+use crate::id::{BoxId, DragId, NodeIdx, ObjectRef, ScrollId};
 use crate::layout::LayoutTable;
 use crate::nxcb::BorrowedValue;
 use crate::transform::TransformTable;
@@ -85,6 +85,9 @@ pub enum SwipeDirection {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SwipeReport {
     pub node: NodeIdx,
+    /// Object identity captured when the swipe committed, before any same-step
+    /// driver rounds can drop `node`.
+    pub object: Option<ObjectRef>,
     pub direction: SwipeDirection,
     pub displacement: f32,
 }
@@ -357,6 +360,7 @@ impl DragEntry {
             };
             return Some(SwipeReport {
                 node: self.owner_node,
+                object: None,
                 direction,
                 displacement: self.presented,
             });
@@ -369,6 +373,7 @@ impl DragEntry {
             };
             return Some(SwipeReport {
                 node: self.owner_node,
+                object: None,
                 direction,
                 displacement: self.presented,
             });

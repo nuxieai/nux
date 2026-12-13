@@ -12,9 +12,10 @@ use std::thread;
 use nuxie::Factory;
 use nuxie::engine::{
     ApplyError, BatchReceipt, DecodeProblem, EngineDriver, EngineDriverRound, EngineFile,
-    EngineFocusInput, EngineInputChange, EnginePlayer, EnginePointerEvent, EnginePressKind,
-    EngineStepInput, EngineStepOutput, EngineTextEdit, EngineTextEditKind, EngineWriter, HbFont,
-    ObjectRef as EngineObjectRef, SwipeDirection as EngineSwipe, VideoAssetEntry,
+    EngineFocusInput, EngineInputChange, EnginePlayer, EnginePlayerEvent, EnginePointerEvent,
+    EnginePressKind, EngineStepInput, EngineStepOutput, EngineTextEdit, EngineTextEditKind,
+    EngineWriter, HbFont, ObjectRef as EngineObjectRef, SwipeDirection as EngineSwipe,
+    VideoAssetEntry,
 };
 use nuxie::page_player::{
     CommandRefusal, FieldText, ObjectRef as LegacyObjectRef, SceneObject,
@@ -26,14 +27,16 @@ use super::player_driver::{
     NUX_SCENE_COMMAND_REFUSAL_BUFFER, NUX_SCENE_COMMAND_REFUSAL_COMMAND,
     NUX_SCENE_COMMAND_REFUSAL_NONE, NUX_SCENE_COMMAND_REFUSAL_SCHEMA,
     NUX_SCENE_COMMAND_REFUSAL_TARGET, NuxPlayerDriverDriveFn, NuxPlayerDriverReleaseFn,
-    NuxPlayerDriverRound, NuxSceneCommandObject, NuxSceneWriter, WriterBackend,
+    NuxPlayerDriverReport, NuxPlayerDriverRound, NuxSceneCommandObject, NuxSceneWriter,
+    WriterBackend,
 };
 use super::video::{NuxVideoInfo, NuxVideoInfoCallback};
 use super::{
     HandleKind, NUX_PLAYER_POINTER_KIND_DOWN, NUX_PLAYER_POINTER_KIND_EXIT,
-    NUX_PLAYER_POINTER_KIND_MOVE, NUX_PLAYER_POINTER_KIND_UP, NuxByteView, NuxPlayerPointerHit,
-    NuxPlayerStep, NuxStatus, NuxStringView, OwnedPlayerPress, OwnedPlayerSwipe,
-    borrowed_byte_slice, register_handle, remove_handle, status_code, with_utf8_view,
+    NUX_PLAYER_POINTER_KIND_MOVE, NUX_PLAYER_POINTER_KIND_UP, NuxByteView,
+    NuxPlayerEventPropertyView, NuxPlayerPointerHit, NuxPlayerStep, NuxStatus, NuxStringView,
+    OwnedPlayerPress, OwnedPlayerSwipe, borrowed_byte_slice, register_handle, remove_handle,
+    status_code, with_utf8_view,
 };
 
 /// Convert a C ABI [`SceneObject`] into an [`EngineObjectRef`] on flat command-built nux-engine surfaces.
@@ -491,13 +494,56 @@ impl EngineDriver for EngineCDriver {
         round: EngineDriverRound<'_>,
         writer: &mut EngineWriter<'_>,
     ) -> Result<(), String> {
+        let reports: Vec<NuxPlayerDriverReport> = round
+            .events
+            .iter()
+            .filter_map(|ev| match ev {
+                EnginePlayerEvent::Reported(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .enumerate()
+            .map(|(idx, name)| NuxPlayerDriverReport {
+                struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
+                    .unwrap_or(u32::MAX),
+                event_local_index: idx,
+                event_core_type: 128,
+                name: NuxStringView {
+                    data: name.as_ptr().cast(),
+                    len: name.len(),
+                },
+                url: NuxStringView::default(),
+                target: NuxStringView::default(),
+                seconds_delay: 0.0,
+                has_source_artboard_global_id: false,
+                source_artboard_global_id: 0,
+                has_listener_target: false,
+                listener_target_local_id: 0,
+                path: ptr::null(),
+                path_len: 0,
+                list_items: ptr::null(),
+                list_item_count: 0,
+                properties: ptr::null(),
+                property_count: 0,
+                property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                row_keys: ptr::null(),
+                row_key_count: 0,
+                has_field_text: false,
+                field_text: NuxStringView::default(),
+                has_motion_ended: false,
+                motion_ended: 0,
+            })
+            .collect();
         let round_view = NuxPlayerDriverRound {
             struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverRound>())
                 .unwrap_or(u32::MAX),
             index: round.index,
-            reports: ptr::null(),
-            report_count: 0,
-            report_stride: std::mem::size_of::<super::player_driver::NuxPlayerDriverReport>(),
+            reports: if reports.is_empty() {
+                ptr::null()
+            } else {
+                reports.as_ptr()
+            },
+            report_count: reports.len(),
+            report_stride: std::mem::size_of::<NuxPlayerDriverReport>(),
         };
         let writer_ptr = Box::into_raw(Box::new(NuxSceneWriter {
             backend: WriterBackend::Engine(
@@ -636,7 +682,7 @@ pub(crate) fn apply_engine_commands(
             EngineCommandApplyOutcome {
                 status: NuxStatus::InvalidArgument,
                 stored: CommandOutcome {
-                    reason: format!("{err:?}"),
+                    reason: err.to_string(),
                     created: Vec::new(),
                     dropped: Vec::new(),
                     moved: Vec::new(),
@@ -654,7 +700,7 @@ pub(crate) fn apply_engine_commands(
         Err(ApplyError::Batch(err)) => EngineCommandApplyOutcome {
             status: NuxStatus::InvalidArgument,
             stored: CommandOutcome {
-                reason: format!("{err:?}"),
+                reason: err.to_string(),
                 created: Vec::new(),
                 dropped: Vec::new(),
                 moved: Vec::new(),
@@ -1022,7 +1068,10 @@ pub(crate) fn run_engine_step(
         .swipes
         .iter()
         .filter_map(|s| {
-            let cid = occ.player.scene.tree.command_id(s.node)?;
+            let obj = match s.object? {
+                EngineObjectRef::Loaded(idx) => LegacyObjectRef::Loaded(idx),
+                EngineObjectRef::Id(id) => LegacyObjectRef::Id(id),
+            };
             let dir = match s.direction {
                 EngineSwipe::Right => LegacySwipe::Right,
                 EngineSwipe::Left => LegacySwipe::Left,
@@ -1031,7 +1080,7 @@ pub(crate) fn run_engine_step(
             };
             Some(OwnedPlayerSwipe::from_report(SwipeReport {
                 direction: dir,
-                object: LegacyObjectRef::Id(cid),
+                object: obj,
                 path: Vec::new(),
                 rows: Vec::new(),
             }))
@@ -1043,7 +1092,6 @@ pub(crate) fn run_engine_step(
         || out.advance.transforms_updated > 0
         || out.advance.layout.rects_changed > 0
         || out.advance.motion.writes_emitted > 0
-        || out.rounds_run > 0
         || out.owes_time;
 
     if runtime_dirty {

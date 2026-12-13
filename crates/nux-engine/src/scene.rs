@@ -2740,7 +2740,9 @@ impl Scene {
                 }
             }
         }
-        if let Some(swipe) = outcome.swipe {
+        if let Some(mut swipe) = outcome.swipe {
+            swipe.object = self.object_ref_for_node(swipe.node);
+            outcome.swipe = Some(swipe);
             self.pending_swipes.push(swipe);
         }
         outcome
@@ -14606,5 +14608,82 @@ mod tests {
             !after_hold.model3d.needs_redraw,
             "stationary hold past recency window must not coast after release"
         );
+    }
+
+    #[test]
+    fn property_transition_end_event_dedups_across_distinct_targets() {
+        use crate::motion::{
+            PROP_PROP_TRANSITION_DELAY, PROP_PROP_TRANSITION_DURATION,
+            PROP_PROP_TRANSITION_END_EVENT, PROP_PROP_TRANSITION_KEY,
+            PROP_PROP_TRANSITION_REDUCIBLE, TYPE_PROPERTY_TRANSITION,
+        };
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 0.0)
+            .create(2, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_NODE_X, 0.0)
+            // Shorter reducible transition on node 1 sharing the same end_event
+            .create(3, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(
+                ObjectRef::Id(3),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .set_number(ObjectRef::Id(3), PROP_PROP_TRANSITION_DURATION, 0.2)
+            .set_number(ObjectRef::Id(3), PROP_PROP_TRANSITION_DELAY, 0.0)
+            .set_bool(ObjectRef::Id(3), PROP_PROP_TRANSITION_REDUCIBLE, true)
+            .set_text(
+                ObjectRef::Id(3),
+                PROP_PROP_TRANSITION_END_EVENT,
+                "#t 1 transitionend 1",
+            )
+            // Longer non-reducible transition on node 2 with the same end_event
+            .create(4, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(2)), None)
+            .set_unsigned(
+                ObjectRef::Id(4),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .set_number(ObjectRef::Id(4), PROP_PROP_TRANSITION_DURATION, 0.4)
+            .set_number(ObjectRef::Id(4), PROP_PROP_TRANSITION_DELAY, 0.0)
+            .set_bool(ObjectRef::Id(4), PROP_PROP_TRANSITION_REDUCIBLE, false)
+            .set_text(
+                ObjectRef::Id(4),
+                PROP_PROP_TRANSITION_END_EVENT,
+                "#t 1 transitionend 1",
+            );
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.step(0.0);
+
+        // Start transitions on both distinct target nodes simultaneously.
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 50.0));
+        assert!(scene.set_driver_number(ObjectRef::Id(2), PROP_NODE_X, 80.0));
+
+        // After 0.25s, node 1 has finished but node 2 is still running: must not fire yet.
+        let r1 = scene.step(0.25);
+        assert!(
+            r1.reported_events.is_empty(),
+            "event must not fire while another target with the same end_event is still active: {:?}",
+            r1.reported_events
+        );
+
+        // After another 0.20s (0.45s total), node 2 finishes and fires the event once.
+        let r2 = scene.step(0.20);
+        assert_eq!(r2.reported_events, vec!["#t 1 transitionend 1".to_string()]);
+
+        // Verify reduce-motion early drain also waits for non-reducible sibling target.
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 0.0));
+        assert!(scene.set_driver_number(ObjectRef::Id(2), PROP_NODE_X, 0.0));
+        scene.set_reduce_motion(true);
+        let r3 = scene.step(0.0);
+        assert!(
+            r3.reported_events.is_empty(),
+            "reducible drain must wait for active non-reducible sibling target: {:?}",
+            r3.reported_events
+        );
+        let r4 = scene.step(0.45);
+        assert_eq!(r4.reported_events, vec!["#t 1 transitionend 1".to_string()]);
     }
 }
