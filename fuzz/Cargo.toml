@@ -20,12 +20,17 @@ nuxie-runtime = { path = "../crates/nuxie-runtime" }
 nuxie-script-signature = { path = "../crates/nuxie-script-signature" }
 nuxie-scripting = { path = "../crates/nuxie-scripting" }
 
+[features]
+# Legacy `.riv` file fuzz targets that predate the slim runtime API removal.
+legacy-runtime = []
+
 [lib]
 path = "src/lib.rs"
 
 [[bin]]
 name = "fuzz_import"
 path = "fuzz_targets/fuzz_import.rs"
+required-features = ["legacy-runtime"]
 test = false
 doc = false
 bench = false
@@ -33,6 +38,7 @@ bench = false
 [[bin]]
 name = "fuzz_runtime"
 path = "fuzz_targets/fuzz_runtime.rs"
+required-features = ["legacy-runtime"]
 test = false
 doc = false
 bench = false
@@ -40,6 +46,7 @@ bench = false
 [[bin]]
 name = "fuzz_pointer"
 path = "fuzz_targets/fuzz_pointer.rs"
+required-features = ["legacy-runtime"]
 test = false
 doc = false
 bench = false

@@ -394,7 +394,7 @@ impl Table {
         loop {
             let node = self.nodes.get(i)?;
             if let Value::String(s) = node.key
-                && s.index == key.index
+                && s == key
                 && !node.dead
             {
                 return Some(i);
@@ -423,7 +423,7 @@ impl Table {
             let idx = usize::from(slot.load(Ordering::Relaxed));
             if let Some(node) = self.nodes.get(idx)
                 && let Value::String(s) = node.key
-                && s.index == key.index
+                && s == key
                 && !node.dead
             {
                 return node.val;
@@ -587,7 +587,7 @@ impl Table {
             let idx = usize::from(slot.load(Ordering::Relaxed));
             if let Some(node) = self.nodes.get(idx)
                 && let Value::String(s) = node.key
-                && s.index == key.index
+                && s == key
                 && !node.dead
                 && (!node.val.is_nil() || no_meta)
             {

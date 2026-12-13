@@ -1251,3 +1251,33 @@ fn forgloop_reserved_aux_bits_are_rejected() -> TestResult {
         "vm.load verifier must reject FORGLOOP reserved aux bits",
     )
 }
+
+#[test]
+fn weak_kv_table_string_slot_reuse_compares_full_str_id() -> TestResult {
+    let mut vm = Vm::new()?;
+    let t = vm.create_table()?;
+    let mt = vm.create_table()?;
+    mt.raw_set(&mut vm, "__mode", "kv")?;
+    t.set_metatable(&mut vm, Some(&mt))?;
+
+    // Insert a string key and collectable value, clear via GC so the string's
+    // arena slot is freed while the weak table retains a nil-valued node.
+    {
+        let old_key = vm.create_string(b"old_weak_key_alpha")?;
+        let old_val = vm.create_table()?;
+        t.raw_set(&mut vm, &old_key, &old_val)?;
+    }
+    vm.collect();
+
+    // Allocate fresh strings to reuse the freed string arena slot, then write
+    // into `t` and iterate with `next(t, new_key)` (which must not throw
+    // `invalid key to 'next'`).
+    let next_fn: Function = vm.globals()?.get(&mut vm, "next")?;
+    for i in 0..8u32 {
+        let new_key = vm.create_string(format!("new_weak_key_{i}").as_bytes())?;
+        let new_val = vm.create_table()?;
+        t.raw_set(&mut vm, &new_key, &new_val)?;
+        let _ = next_fn.call::<_, MultiValue>(&mut vm, (&t, &new_key))?;
+    }
+    Ok(())
+}
