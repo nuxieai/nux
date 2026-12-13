@@ -1,3 +1,20 @@
+#![allow(
+    dead_code,
+    non_camel_case_types,
+    non_snake_case,
+    non_upper_case_globals,
+    private_bounds,
+    static_mut_refs,
+    unreachable_code,
+    unreachable_patterns,
+    unused_assignments,
+    unused_imports,
+    unused_mut,
+    unused_parens,
+    unused_unsafe,
+    unused_variables
+)]
+
 extern crate alloc;
 
 #[cfg(test)]

@@ -84,7 +84,7 @@ impl Compiler {
             stat_ref.body as *mut luaur_ast::records::ast_node::AstNode,
             &var,
             1,
-            unsafe { &*self.builtins_fold },
+            &self.builtins,
             &self.constants,
         );
 

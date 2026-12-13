@@ -155,7 +155,10 @@ def bazel_command():
     sys.path.insert(0, str(ROOT / "tools" / "bazel"))
     import runtime  # noqa: E402  (repo-local module, same launcher as tools/bazel/runtime.py)
 
-    return runtime.bazel_command()
+    bazel = runtime.bazel_command()
+    if runtime.pool_router(bazel) is not None:
+        return [sys.executable, "-I", str(Path.home() / ".local/share/nuxie-homelab/rust/route.py"), *bazel]
+    return bazel
 
 
 # Platforms a variant row may name after `@`, with the flags of the artifact
