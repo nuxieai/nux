@@ -476,12 +476,15 @@ fn read_proto(
         }
     }
 
+    let mut ic: Vec<std::sync::atomic::AtomicU16> = reserve(vm, code.len())?;
+    ic.resize_with(code.len(), || std::sync::atomic::AtomicU16::new(0));
     let proto = Proto {
         maxstacksize,
         numparams,
         nups,
         is_vararg,
         code: code.into(),
+        ic: ic.into(),
         k: k.into(),
         children: children.into(),
         source: Some(source),
