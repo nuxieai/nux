@@ -1883,14 +1883,15 @@ impl Core {
                                 }
                                 _ => 0,
                             };
-                            let vars = aux as i32;
-                            if vars > 2 {
-                                for i in 2..vars.unsigned_abs() as usize {
+                            let is_inext = (aux as i32) < 0;
+                            let nvars = (aux & 0xff) as usize;
+                            if !is_inext && nvars > 2 {
+                                for i in 2..nvars {
                                     set_r!(a.wrapping_add(3).wrapping_add(i as u8), Value::Nil);
                                 }
                             }
                             let table = self.heap.table(t);
-                            if vars < 0 {
+                            if is_inext {
                                 if let Some(&value) = table.array().get(index)
                                     && !value.is_nil()
                                 {
@@ -1900,7 +1901,7 @@ impl Core {
                                         Value::LightUserdata(next as u64, LU_TAG_ITERATOR)
                                     );
                                     set_r!(a.wrapping_add(3), Value::Number(next as f64));
-                                    if (aux & 0xff) >= 2 {
+                                    if nvars >= 2 {
                                         set_r!(a.wrapping_add(4), value);
                                     }
                                     pc = jump(pc, insn_d(insn));
@@ -1916,7 +1917,7 @@ impl Core {
                                         Value::LightUserdata(next as u64, LU_TAG_ITERATOR)
                                     );
                                     set_r!(a.wrapping_add(3), key);
-                                    if (aux & 0xff) >= 2 {
+                                    if nvars >= 2 {
                                         set_r!(a.wrapping_add(4), value);
                                     }
                                     pc = jump(pc, insn_d(insn));

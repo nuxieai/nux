@@ -12,6 +12,7 @@
 //! - Curve25519 ladder (`impl/x25519.h`), based on Michael Hamburg's STROBE
 //!   reference implementation:
 //!   Copyright (c) 2015-2016 Cryptography Research, Inc., MIT License.
+//!
 //! See `THIRD_PARTY_NOTICES.md` for full license terms.
 
 #![forbid(unsafe_code)]

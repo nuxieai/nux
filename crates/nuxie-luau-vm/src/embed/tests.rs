@@ -1218,3 +1218,36 @@ fn backward_jump_opcode_triggers_interrupt_safepoint() -> TestResult {
         "interrupt hook must fire on each backward OP_JUMP iteration",
     )
 }
+
+#[test]
+fn forgloop_reserved_aux_bits_are_rejected() -> TestResult {
+    // Raw Luau v3 bytecode containing `FORGLOOP` with reserved aux bits (`0x0000_0102`).
+    let mut chunk = vec![
+        3u8, // version 3
+        0,   // string_count = 0
+        1,   // proto_count = 1
+        8,   // maxstacksize = 8
+        0,   // numparams = 0
+        0,   // nups = 0
+        0,   // is_vararg = 0
+        3,   // sizecode = 3
+    ];
+    let forgloop: u32 =
+        u32::from(crate::bytecode::op::FORGLOOP) | (u32::from((-1i16) as u16) << 16);
+    let aux_reserved: u32 = 0x0000_0102;
+    let ret0: u32 = u32::from(crate::bytecode::op::RETURN) | (1u32 << 16);
+    chunk.extend_from_slice(&forgloop.to_le_bytes());
+    chunk.extend_from_slice(&aux_reserved.to_le_bytes());
+    chunk.extend_from_slice(&ret0.to_le_bytes());
+    chunk.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+
+    check(
+        crate::validate_bytecode(&chunk).is_err(),
+        "validate_bytecode must reject FORGLOOP reserved aux bits",
+    )?;
+    let mut vm = Vm::new()?;
+    check(
+        vm.load(b"forgloop_reserved", &chunk).is_err(),
+        "vm.load verifier must reject FORGLOOP reserved aux bits",
+    )
+}
