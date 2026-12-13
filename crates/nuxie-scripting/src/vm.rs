@@ -78,6 +78,26 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+const NO_RANDOM_SEED: i64 = i64::MAX;
+static DEFAULT_RANDOM_SEED: AtomicI64 = AtomicI64::new(NO_RANDOM_SEED);
+
+/// The host's seed for newly initialized script VMs in this process or Wasm module.
+pub fn default_random_seed() -> Option<i32> {
+    match DEFAULT_RANDOM_SEED.load(Ordering::Relaxed) {
+        NO_RANDOM_SEED => None,
+        seed => Some(seed as i32),
+    }
+}
+
+/// Selects the initial `math.random` sequence of subsequently initialized VMs.
+/// Existing VMs keep their own sequence. Hosts rendering concurrent jobs must
+/// isolate their processes or Wasm modules rather than sharing this setting.
+/// `None` restores the VM's ordinary initialization.
+pub fn set_default_random_seed(seed: Option<i32>) {
+    DEFAULT_RANDOM_SEED.store(seed.map_or(NO_RANDOM_SEED, i64::from), Ordering::Relaxed);
+}
 
 use crate::luau::{
     AnyUserData, FromLuaMulti, Function, IntoLuaMulti, Lua, MultiValue, Table, Thread, Value,
@@ -2618,8 +2638,12 @@ impl ScriptVm {
             .create_function(|_, _: MultiValue| Ok(Value::Nil))?;
         self.lua.globals().set("late", late)?;
 
-        // The standard math library starts with a clock seed. Pin its sequence
-        // for deterministic runs before any imported script executes.
+        // Apply the host's initial sequence before sandboxing or importing scripts.
+        if let Some(seed) = default_random_seed() {
+            let math: Table = self.lua.globals().get("math")?;
+            let randomseed: Function = math.get("randomseed")?;
+            randomseed.call::<()>(seed)?;
+        }
 
         let cache = self.ensure_module_cache()?;
         self.install_require_global(cache)?;
