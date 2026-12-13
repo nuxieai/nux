@@ -68,7 +68,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // (60038 to 60043), DragSource its four (60044 to 60047), and
     // ScriptInputImage and ScriptInputVideo their two (60048, 60049).
     // TextValueRun's pressable (60050) is a Nuxie augmentation.
-    assert_eq!(runtime_property_count, 864);
+    // PropertyTransition's endEvent (60051) and StateMachineLayer's
+    // blendMode, mixValue, and mixInputId (60052 to 60054) add four more.
+    assert_eq!(runtime_property_count, 868);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -118,8 +120,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // PropertyTransition's five (60033 to 60037), AnimationFollow's six
     // (60038 to 60043), DragSource's four (60044 to 60047), and
     // ScriptInputImage and ScriptInputVideo's two (60048, 60049), and
-    // TextValueRun's pressable (60050).
-    assert_eq!(described_property_count, 620);
+    // TextValueRun's pressable (60050), PropertyTransition's endEvent (60051),
+    // and StateMachineLayer's blendMode, mixValue, and mixInputId (60052 to 60054).
+    assert_eq!(described_property_count, 624);
 }
 
 #[test]

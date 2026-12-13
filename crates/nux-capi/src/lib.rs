@@ -4329,7 +4329,27 @@ fn player_operation_body(
                         state_global_id: sc.state_index as u32,
                     })
                     .collect(),
-                events: Vec::new(),
+                events: converted
+                    .out
+                    .reported_events
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, name)| OwnedPlayerEvent {
+                        context: None,
+                        source_artboard_global_id: None,
+                        event_local_index: idx,
+                        event_core_type: 128,
+                        name: Some(name.into_bytes().into_boxed_slice()),
+                        url: None,
+                        target: None,
+                        seconds_delay: 0.0,
+                        properties: Vec::new(),
+                        view_model_instance_id: None,
+                        listener_target_local_id: None,
+                        field_text: None,
+                        motion_ended: None,
+                    })
+                    .collect(),
                 host_commands: Vec::new(),
                 host_values: Vec::new(),
             },
@@ -6121,5 +6141,273 @@ mod firewall_tests {
             NuxStatus::ImportError
         );
         assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+    }
+
+    #[test]
+    fn engine_reported_events_are_readable_via_step_result_event() {
+        use nuxie::engine::id::ObjectRef;
+        use nuxie::engine::motion::{
+            InterpolatorDef, PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP,
+            PROP_ANIM_STATE_ANIMATION_ID, PROP_EVENT_NAME, PROP_EVENT_TRIGGER, PROP_FIRE_EVENT_ID,
+            PROP_FIRE_EVENT_OCCURS, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_FRAME, PROP_PROP_TRANSITION_DELAY, PROP_PROP_TRANSITION_DURATION,
+            PROP_PROP_TRANSITION_END_EVENT, PROP_PROP_TRANSITION_KEY,
+            PROP_PROP_TRANSITION_REDUCIBLE, PROP_TRANSITION_EXIT_TIME, PROP_TRANSITION_FLAGS,
+            PROP_TRANSITION_STATE_TO_ID, TYPE_ANIMATION_STATE, TYPE_ENTRY_STATE, TYPE_EVENT,
+            TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_CALLBACK, TYPE_LINEAR_ANIMATION,
+            TYPE_PROPERTY_TRANSITION, TYPE_STATE_MACHINE, TYPE_STATE_MACHINE_FIRE_EVENT,
+            TYPE_STATE_MACHINE_LAYER, TYPE_STATE_TRANSITION,
+        };
+        use nuxie::engine::nxcb::NxcbBuilder;
+        use nuxie::engine::scene::{PROP_NODE_X, TYPE_LAYOUT_COMPONENT};
+
+        let callbacks = NuxRenderCallbacks::default();
+        let mut file = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty(400.0, 200.0, &callbacks, &mut file) },
+            NuxStatus::Ok
+        );
+
+        let mut artboard = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
+            NuxStatus::Ok
+        );
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &mut player) },
+            NuxStatus::Ok
+        );
+
+        // LayoutCssStyle keys (matching nux_kernels::css_layout::keys):
+        const TYPE_LAYOUT_CSS_STYLE: u16 = 61000;
+        const PROP_CSS_POSITION: u16 = 61002;
+        const PROP_CSS_WIDTH_KIND: u16 = 61021;
+        const PROP_CSS_HEIGHT_KIND: u16 = 61024;
+        const PROP_CSS_INSET_LEFT_KIND: u16 = 61060;
+        const PROP_CSS_FLIGHT_KEY: u16 = 61108;
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 0.0)
+            .create(2, TYPE_LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_CSS_POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), PROP_CSS_INSET_LEFT_KIND, 1)
+            .set_number(ObjectRef::Id(2), PROP_CSS_INSET_LEFT_KIND + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), PROP_CSS_WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), PROP_CSS_WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(2), PROP_CSS_HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), PROP_CSS_HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(2), PROP_CSS_FLIGHT_KEY, 55)
+            // PropertyTransition on X with endEvent = "#t 1 transitionend"
+            .create(3, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(
+                ObjectRef::Id(3),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .set_number(ObjectRef::Id(3), PROP_PROP_TRANSITION_DURATION, 0.2)
+            .set_number(ObjectRef::Id(3), PROP_PROP_TRANSITION_DELAY, 0.0)
+            .set_bool(ObjectRef::Id(3), PROP_PROP_TRANSITION_REDUCIBLE, true)
+            .set_text(
+                ObjectRef::Id(3),
+                PROP_PROP_TRANSITION_END_EVENT,
+                "#t 1 transitionend",
+            )
+            // Events: entered, animationcue, animationend
+            .create(5, TYPE_EVENT, None, None)
+            .set_text(ObjectRef::Id(5), PROP_EVENT_NAME, "#m 100 entered")
+            .create(6, TYPE_EVENT, None, None)
+            .set_text(ObjectRef::Id(6), PROP_EVENT_NAME, "#m 100 animationcue")
+            .create(7, TYPE_EVENT, None, None)
+            .set_text(ObjectRef::Id(7), PROP_EVENT_NAME, "#m 100 animationend")
+            // 0.2s OneShot animation (12 frames @ 60fps) with callback cue at frame 6 (0.1s)
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 12)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 1)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(
+                ObjectRef::Id(12),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_EVENT_TRIGGER),
+            )
+            .create(13, TYPE_KEYFRAME_CALLBACK, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 6)
+            // State machine: Entry -> Playing (fires entered) -> exitTime(200ms) -> Done (fires animationend)
+            .create(20, TYPE_STATE_MACHINE, None, None)
+            .create(21, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(20)), None)
+            .create(22, TYPE_ENTRY_STATE, Some(ObjectRef::Id(21)), None)
+            .create(23, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(21)), None)
+            .set_id(
+                ObjectRef::Id(23),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(10),
+            )
+            .create(
+                24,
+                TYPE_STATE_MACHINE_FIRE_EVENT,
+                Some(ObjectRef::Id(23)),
+                None,
+            )
+            .set_id(ObjectRef::Id(24), PROP_FIRE_EVENT_ID, ObjectRef::Id(5))
+            .set_unsigned(ObjectRef::Id(24), PROP_FIRE_EVENT_OCCURS, 0)
+            .create(25, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(21)), None)
+            .create(
+                26,
+                TYPE_STATE_MACHINE_FIRE_EVENT,
+                Some(ObjectRef::Id(25)),
+                None,
+            )
+            .set_id(ObjectRef::Id(26), PROP_FIRE_EVENT_ID, ObjectRef::Id(7))
+            .set_unsigned(ObjectRef::Id(26), PROP_FIRE_EVENT_OCCURS, 0)
+            .create(27, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(22)), None)
+            .set_id(
+                ObjectRef::Id(27),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(23),
+            )
+            .create(28, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(23)), None)
+            .set_id(
+                ObjectRef::Id(28),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(25),
+            )
+            .set_unsigned(ObjectRef::Id(28), PROP_TRANSITION_FLAGS, 1 << 2)
+            .set_unsigned(ObjectRef::Id(28), PROP_TRANSITION_EXIT_TIME, 200)
+            .play(
+                100,
+                ObjectRef::Id(20),
+                &[Some(ObjectRef::Id(1)), Some(ObjectRef::Id(6))],
+            );
+
+        {
+            let art = unsafe { &*artboard };
+            let mut engine = art.occurrence.engine.as_ref().expect("engine").borrow_mut();
+            engine
+                .player
+                .scene
+                .apply_command_buffer(&b.finish())
+                .expect("apply setup");
+        }
+
+        let read_step_events = |dt: f32| -> Vec<String> {
+            let step = NuxPlayerStep {
+                struct_size: std::mem::size_of::<NuxPlayerStep>() as u32,
+                elapsed_seconds: dt,
+                ..NuxPlayerStep::default()
+            };
+            let mut step_result = ptr::null_mut();
+            assert_eq!(
+                unsafe { nux_player_step(player, &step, &mut step_result) },
+                NuxStatus::Ok
+            );
+            let mut info = NuxPlayerStepInfo::default();
+            info.struct_size = std::mem::size_of::<NuxPlayerStepInfo>() as u32;
+            assert_eq!(
+                unsafe { nux_player_step_result_info(step_result, &mut info) },
+                NuxStatus::Ok
+            );
+            let mut names = Vec::with_capacity(info.event_count);
+            for i in 0..info.event_count {
+                let mut ev = NuxPlayerEventView::default();
+                ev.struct_size = std::mem::size_of::<NuxPlayerEventView>() as u32;
+                assert_eq!(
+                    unsafe { nux_player_step_result_event(step_result, i, &mut ev) },
+                    NuxStatus::Ok
+                );
+                assert_eq!(ev.event_core_type, 128);
+                assert_eq!(ev.property_count, 0);
+                assert!(ev.url.data.is_null());
+                assert!(ev.target.data.is_null());
+                let mut vm_id = 0u64;
+                assert_eq!(
+                    unsafe {
+                        nux_player_step_result_event_view_model_instance(step_result, i, &mut vm_id)
+                    },
+                    NuxStatus::NotFound
+                );
+                let slice =
+                    unsafe { std::slice::from_raw_parts(ev.name.data.cast::<u8>(), ev.name.len) };
+                names.push(String::from_utf8(slice.to_vec()).expect("utf8 event name"));
+            }
+            assert_eq!(
+                unsafe { nux_player_step_result_free(step_result) },
+                NuxStatus::Ok
+            );
+            names
+        };
+
+        // Step 0: enters state -> fires animator `entered` and establishes before-change style.
+        let ev0 = read_step_events(0.0);
+        assert_eq!(ev0, vec!["#m 100 entered".to_string()]);
+
+        // Start a 0.2s property transition on X and a 0.2s keyed spring flight on box 1.
+        {
+            let art = unsafe { &*artboard };
+            let mut engine = art.occurrence.engine.as_ref().expect("engine").borrow_mut();
+            let before = engine.player.scene.snapshot_flight_keys();
+            let mut mv = NxcbBuilder::new();
+            mv.set_number(ObjectRef::Id(2), PROP_CSS_INSET_LEFT_KIND + 1, 140.0);
+            engine
+                .player
+                .scene
+                .apply_command_buffer(&mv.finish())
+                .expect("move box");
+            engine.player.scene.advance(0.0);
+            let started = engine.player.scene.start_keyed_spring_flights(
+                &before,
+                InterpolatorDef::Spring {
+                    bounce: 0.0,
+                    stiffness: 0.0,
+                    damping: 10.0,
+                    mass: 1.0,
+                },
+                0.2,
+            );
+            assert_eq!(started, 1);
+            engine
+                .player
+                .scene
+                .set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 100.0);
+        }
+
+        // Step 1 (dt = 0.12s): crosses cue at 0.10s -> delivers `animationcue`.
+        let ev1 = read_step_events(0.12);
+        assert_eq!(ev1, vec!["#m 100 animationcue".to_string()]);
+
+        // Step 2 (dt = 0.15s): settles anim (0.2s), property transition (0.2s), and keyed flight (0.2s).
+        let ev2 = read_step_events(0.15);
+        assert!(
+            ev2.iter().any(|e| e == "#m 100 animationend"),
+            "missing animationend in {ev2:?}"
+        );
+        assert!(
+            ev2.iter().any(|e| e == "#t 1 transitionend"),
+            "missing transitionend in {ev2:?}"
+        );
+        assert!(
+            ev2.iter().any(|e| e == "#f 1 moveend"),
+            "missing moveend in {ev2:?}"
+        );
+        assert_eq!(ev2.len(), 3, "expected 3 settled events, got {ev2:?}");
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+    }
+
+    #[test]
+    fn nux_scene_command_schema_digest_matches_engine() {
+        assert_eq!(
+            format!("{:#018x}", player_driver::NUX_SCENE_COMMAND_SCHEMA_DIGEST),
+            format!("{:#018x}", nuxie::engine::SCHEMA_DIGEST),
+            "NUX_SCENE_COMMAND_SCHEMA_DIGEST must match nux_engine::SCHEMA_DIGEST"
+        );
     }
 }

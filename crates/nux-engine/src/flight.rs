@@ -231,6 +231,7 @@ pub struct FlightTable {
     free_units: Vec<u32>,
     active_surface: Vec<ActiveSurfaceFlight>,
     active_keyed: Vec<KeyedSpringFlight>,
+    completed_keyed: Vec<NodeIdx>,
     render_overrides: HashMap<NodeIdx, FlightRenderOverride>,
 }
 
@@ -245,6 +246,7 @@ impl FlightTable {
             free_units: Vec::new(),
             active_surface: Vec::new(),
             active_keyed: Vec::new(),
+            completed_keyed: Vec::new(),
             render_overrides: HashMap::new(),
         }
     }
@@ -262,6 +264,11 @@ impl FlightTable {
     #[inline]
     pub fn active_keyed_count(&self) -> usize {
         self.active_keyed.len()
+    }
+
+    /// Drain nodes whose keyed spring flight completed since the last step.
+    pub fn drain_completed_keyed(&mut self, out: &mut Vec<NodeIdx>) {
+        out.append(&mut self.completed_keyed);
     }
 
     /// Whether `node` is currently lifted by an active in-place surface flight.
@@ -707,6 +714,7 @@ impl FlightTable {
             }
         }
         self.active_keyed.retain(|k| k.node != node);
+        self.completed_keyed.retain(|&n| n != node);
     }
 
     /// Snapshot current world rectangles for all live boxes with a nonzero `flightKey` (61108).
@@ -1033,7 +1041,8 @@ impl FlightTable {
             };
 
             if done {
-                self.active_keyed.swap_remove(ki);
+                let finished = self.active_keyed.swap_remove(ki);
+                self.completed_keyed.push(finished.node);
             } else {
                 if let Some(to_rect) = sample_world_rect(kf.node, tree, layout, transforms) {
                     let cur_x = lerp(kf.from_rect.x, to_rect.x, eased);

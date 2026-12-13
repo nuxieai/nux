@@ -1,0 +1,25 @@
+{
+  "augments": "animation/state_machine_layer.json",
+  "properties": {
+    "blendMode": {
+      "type": "uint",
+      "key": { "int": 60052 },
+      "initialValue": "0",
+      "description": "Nuxie layer mix. How this layer combines with earlier layers: 0 overrides previous writes (lerped by layer weight), 1 adds weighted numeric deltas on top of previous writes."
+    },
+    "mixValue": {
+      "type": "double",
+      "key": { "int": 60053 },
+      "initialValue": "1",
+      "description": "Nuxie layer mix. Static blend weight for this layer in [0, 1] when mixInputId is unset."
+    },
+    "mixInputId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": { "int": 60054 },
+      "description": "Nuxie layer mix. Optional StateMachineNumber input driving this layer's dynamic blend weight in [0, 1]."
+    }
+  }
+}

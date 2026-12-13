@@ -8,7 +8,8 @@ Type keys and property keys are independent namespaces. Allocate both from
 60000–65535. The generator rejects upstream definitions that claim this band
 (including alternate keys), other than properties a Nuxie `augments` file adds
 to them (StateTransition.isHold, 60023; ArtboardComponentList.rowArtboardId,
-60024, and isPageRows, 60026; TextValueRun.pressable, 60050); it also rejects
+60024, and isPageRows, 60026; TextValueRun.pressable, 60050;
+StateMachineLayer.blendMode, 60052, mixValue, 60053, and mixInputId, 60054); it also rejects
 owned keys outside the band, and duplicate definitions and keys.
 Upstream has not reserved this band; a future overlap blocks adoption until
 resolved explicitly.
@@ -18,7 +19,7 @@ resolved explicitly.
 - TextStyleDecoration: type 60002; property 60022.
 - KeyedRowArtboard: type 60003; property 60025.
 - SpringInterpolator: type 60004; properties 60029–60032 (60027–60028, its retired kind and strength, are never reused).
-- PropertyTransition: type 60005; properties 60033–60037.
+- PropertyTransition: type 60005; properties 60033–60037 and 60051.
 - AnimationFollow: type 60006; properties 60038–60043.
 - DragSource: type 60007; properties 60044–60047.
 - ScriptInputImage: type 60008; property 60048.
@@ -26,6 +27,7 @@ resolved explicitly.
 - StateTransition (upstream type 65, augmented by `state_transition_hold.json`): property 60023.
 - ArtboardComponentList (upstream type 559, augmented by `artboard_component_list_rows.json`): properties 60024 and 60026.
 - TextValueRun (upstream type 135, augmented by `text_value_run_pressable.json`): property 60050.
+- StateMachineLayer (upstream type 57, augmented by `state_machine_layer_mix.json`): properties 60052–60054.
 - LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61113.
 - BoxBorder: type 61001; properties 61083 and 61103.
 - BoxGradient: type 61002; properties 61084–61095.
@@ -162,7 +164,7 @@ CSS record, a solid color). It names the parent's number or color property
 by `propertyKey` (60033), and gives a `duration` (60034) and a `delay`
 (60035) in seconds, a curve by `interpolatorId` (60036, a keyframe
 interpolator of the artboard as a key names one; unset or anything else is
-linear) and `reducible` (60037). A host driver's `set_number` or `set_color`
+linear), `reducible` (60037), and an optional `endEvent` (60051) reported when the transition settles (and no other running transition on the same target shares that `endEvent`). A host driver's `set_number` or `set_color`
 of that property then starts a CSS transition (CSS Transitions 1, section
 3) in place of writing at once; `docs/page-player.md`, Host driver, has the
 rules. A SpringInterpolator in its physics form runs for its own rest time,
