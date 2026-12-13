@@ -429,6 +429,14 @@ fn validate_instruction_stream(
         {
             validate_string_constant_key(*aux as usize, constants)?;
         }
+        if opcode.number() == op::FORGLOOP
+            && let [_, aux, ..] = instruction
+            && (*aux & 0x7fff_ff00) != 0
+        {
+            return Err(BytecodeValidationError::new(format!(
+                "FORGLOOP at instruction {pc} sets reserved auxiliary bits"
+            )));
+        }
 
         rest = after;
         pc = pc.saturating_add(op_len);

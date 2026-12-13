@@ -118,17 +118,24 @@ fn opt_f32_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f32, Host
         return Ok(0.0);
     }
     let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
-    if matches!(val, vm::Value::Nil) {
-        return Ok(0.0);
-    }
-    let Some(num) = ctx.coerce_number(&val)? else {
-        return Err(HostError::raw(format!(
+    match val {
+        vm::Value::Nil => Ok(0.0),
+        vm::Value::Number(num) => {
+            let num = if num == 0.0 { 0.0 } else { num };
+            Ok(num as f32)
+        }
+        vm::Value::Integer(i) => Ok(i as f32),
+        vm::Value::String(_) => {
+            let Some(num) = ctx.coerce_number(&val)? else {
+                return Err(HostError::raw("error converting Lua string to f32"));
+            };
+            Ok(num as f32)
+        }
+        other => Err(HostError::raw(format!(
             "error converting Lua {} to f32",
-            val.type_name()
-        )));
-    };
-    let num = if num == 0.0 { 0.0 } else { num };
-    Ok(num as f32)
+            other.type_name()
+        ))),
+    }
 }
 
 fn vec_distance(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -557,8 +564,12 @@ mod tests {
                  local w0 = buffer.readf32(buf, 12) \
                  local neg_ok = pcall(function() a:writeToBuffer(buf, -1) end) \
                  local nan_ok = pcall(function() a:writeToBuffer(buf, 0/0) end) \
+                 local neg_zero = Vector.xy('-0', 0) \
+                 neg_zero:writeToBuffer(buf, 0) \
+                 local neg_zero_bits = buffer.readu32(buf, 0) \
                  return added.x == 9 and subbed.x == -3 and lerped.z == 6 \
-                     and x0 == 1 and w0 == 4 and not neg_ok and not nan_ok"
+                     and x0 == 1 and w0 == 4 and not neg_ok and not nan_ok \
+                     and neg_zero_bits == 0x80000000"
             )
             .eval::<bool>()
             .unwrap()

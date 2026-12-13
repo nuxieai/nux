@@ -393,6 +393,63 @@ pub(super) fn browser_notify(id: u32) {
         owner.shared.notify();
     }
 }
+#[allow(clippy::too_many_arguments)]
+#[cfg(panic = "unwind")]
+fn init_processor_contained(
+    shared: Arc<Shared>,
+    name: String,
+    modules: BTreeMap<String, Arc<[u8]>>,
+    input: SharedValue,
+    sample_rate: u32,
+    channels: u32,
+    max_frames: u32,
+    hard_blocks: u32,
+    memory_limit: usize,
+) -> Result<Processor, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Processor::new(
+            shared,
+            name,
+            modules,
+            input,
+            sample_rate,
+            channels,
+            max_frames,
+            hard_blocks,
+            memory_limit,
+        )
+    })) {
+        Ok(result) => result,
+        Err(_) => Err("audio processor initialization panicked".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(panic = "unwind"))]
+fn init_processor_contained(
+    shared: Arc<Shared>,
+    name: String,
+    modules: BTreeMap<String, Arc<[u8]>>,
+    input: SharedValue,
+    sample_rate: u32,
+    channels: u32,
+    max_frames: u32,
+    hard_blocks: u32,
+    memory_limit: usize,
+) -> Result<Processor, String> {
+    Processor::new(
+        shared,
+        name,
+        modules,
+        input,
+        sample_rate,
+        channels,
+        max_frames,
+        hard_blocks,
+        memory_limit,
+    )
+}
+
 #[derive(Clone)]
 pub struct ProcessorHandle(Arc<Owner>);
 impl ProcessorHandle {
@@ -468,7 +525,7 @@ impl ProcessorHandle {
             if shared.cancelled.load(Ordering::Acquire) {
                 return;
             }
-            let result = Processor::new(
+            let result = init_processor_contained(
                 shared.clone(),
                 name,
                 modules,

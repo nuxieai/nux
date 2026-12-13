@@ -351,7 +351,11 @@ pub(crate) fn verify(proto: &Proto, child_nups: &[u8], heap: &Heap) -> Result<()
                 jump(&c, next, d)?;
             }
             op::FORGLOOP => {
-                let vars = (c.aux()? & 0xff) as usize;
+                let aux = c.aux()?;
+                if aux & 0x7fff_ff00 != 0 {
+                    return Err(c.fail("FORGLOOP sets reserved auxiliary bits"));
+                }
+                let vars = (aux & 0xff) as usize;
                 c.regs(a, 3usize.saturating_add(vars))?;
                 jump(&c, c.pc.saturating_add(1), d)?;
             }

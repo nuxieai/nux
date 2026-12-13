@@ -1213,6 +1213,23 @@ mod lifecycle_tests {
                 .is_err(),
             "new_with_trust_policy must enforce verification from the first module"
         );
+        let batch = RuntimeScriptingVm::register_script_assets(
+            &vm_ctor,
+            &[nuxie_runtime::ScriptAssetRegistration {
+                name: "batch_unsigned",
+                bytecode: &bytecode,
+                is_protocol: false,
+                missing_dependencies: Vec::new(),
+            }],
+        );
+        assert!(
+            !batch[0].completed && batch[0].error.is_some(),
+            "register_script_assets must reject raw unverified bytecode when RequireVerified is active"
+        );
+        assert!(
+            lua_audio_processors::module_bytecode(vm_ctor.lua(), "batch_unsigned").is_none(),
+            "rejected batch script must not be retained for audio processors"
+        );
         Ok(())
     }
 
@@ -2941,7 +2958,23 @@ impl ScriptVm {
     /// Structural bytecode errors are rejected before reaching `luau_load`.
     /// The pinned luaur loader mirrors C++ pointer-heavy deserialization, so
     /// hostile `.riv` payloads get a safe Rust preflight before the raw VM call.
+    /// Refuse raw (non-envelope) bytecode when `RequireVerified` is active.
+    pub(super) fn require_unsigned_bytecode_allowed(&self, kind: &str, name: &str) -> Result<()> {
+        let policy = crate::SafeRefCell::safe_borrow(&self.trust_policy)?.clone();
+        if matches!(policy, BytecodeTrustPolicy::RequireVerified(_)) {
+            return Err(Error::runtime(format!(
+                "{kind} '{name}': raw unsigned bytecode rejected by trust policy"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn load_bytecode(&self, chunk_name: &str, bytecode: &[u8]) -> Result<Function> {
+        self.require_unsigned_bytecode_allowed("ScriptAsset", chunk_name)?;
+        self.load_bytecode_after_policy(chunk_name, bytecode)
+    }
+
+    fn load_bytecode_after_policy(&self, chunk_name: &str, bytecode: &[u8]) -> Result<Function> {
         self.ensure_initialized()?;
         if let Err(error) = validate_luau_bytecode(bytecode) {
             return self.track_resource_result(Err(Error::runtime(format!(
@@ -3047,12 +3080,7 @@ impl ScriptVm {
     /// Ordinary ScriptAsset registration also retains validated module bytes.
     pub fn register_audio_processor_module(&self, name: &str, bytecode: &[u8]) -> Result<()> {
         self.install_rive_globals()?;
-        let policy = crate::SafeRefCell::safe_borrow(&self.trust_policy)?.clone();
-        if matches!(policy, BytecodeTrustPolicy::RequireVerified(_)) {
-            return Err(Error::runtime(format!(
-                "audio module '{name}': raw unsigned bytecode rejected by trust policy"
-            )));
-        }
+        self.require_unsigned_bytecode_allowed("audio module", name)?;
         validate_luau_bytecode(bytecode).map_err(|error| {
             Error::runtime(format!(
                 "audio module '{name}': malformed Luau bytecode: {error}"
@@ -3065,6 +3093,11 @@ impl ScriptVm {
     /// Load a sandboxed module thread without running its closure.
     pub fn load_module(&self, chunk_name: &str, bytecode: &[u8]) -> Result<Thread> {
         let chunk = self.load_bytecode(chunk_name, bytecode)?;
+        self.prepare_module(chunk_name, chunk)
+    }
+
+    fn load_module_after_policy(&self, chunk_name: &str, bytecode: &[u8]) -> Result<Thread> {
+        let chunk = self.load_bytecode_after_policy(chunk_name, bytecode)?;
         self.prepare_module(chunk_name, chunk)
     }
 
@@ -3134,7 +3167,7 @@ impl ScriptVm {
                 )));
             }
         }
-        self.load_module(name, envelope.content)
+        self.load_module_after_policy(name, envelope.content)
     }
 
     /// The registered-module cache table (stored in the Lua named registry,
