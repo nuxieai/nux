@@ -6471,4 +6471,624 @@ mod firewall_tests {
             "NUX_SCENE_COMMAND_SCHEMA_DIGEST must match nux_engine::SCHEMA_DIGEST"
         );
     }
+
+    #[test]
+    fn engine_c_driver_receives_reported_events_in_round_reports() {
+        use nuxie::engine::id::ObjectRef;
+        use nuxie::engine::motion::{
+            PROP_PROP_TRANSITION_DELAY, PROP_PROP_TRANSITION_DURATION,
+            PROP_PROP_TRANSITION_END_EVENT, PROP_PROP_TRANSITION_KEY,
+            PROP_PROP_TRANSITION_REDUCIBLE, TYPE_PROPERTY_TRANSITION,
+        };
+        use nuxie::engine::nxcb::NxcbBuilder;
+        use nuxie::engine::scene::{PROP_NODE_X, TYPE_LAYOUT_COMPONENT};
+
+        struct CaptureCtx {
+            rounds_seen: usize,
+            report_names: Vec<String>,
+            core_types: Vec<u32>,
+        }
+
+        unsafe extern "C" fn drive_cb(
+            ctx: *mut c_void,
+            round: *const player_driver::NuxPlayerDriverRound,
+            _writer: *mut player_driver::NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &mut *ctx.cast::<CaptureCtx>() };
+            let r = unsafe { &*round };
+            state.rounds_seen += 1;
+            for i in 0..r.report_count {
+                let rep = unsafe {
+                    &*r.reports
+                        .cast::<u8>()
+                        .add(i * r.report_stride)
+                        .cast::<player_driver::NuxPlayerDriverReport>()
+                };
+                assert!(
+                    rep.struct_size as usize
+                        >= std::mem::size_of::<player_driver::NuxPlayerDriverReport>()
+                );
+                let slice =
+                    unsafe { std::slice::from_raw_parts(rep.name.data.cast::<u8>(), rep.name.len) };
+                state
+                    .report_names
+                    .push(String::from_utf8_lossy(slice).into_owned());
+                state.core_types.push(rep.event_core_type);
+            }
+            NuxStatus::Ok
+        }
+
+        let callbacks = NuxRenderCallbacks::default();
+        let mut file = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty(200.0, 200.0, &callbacks, &mut file) },
+            NuxStatus::Ok
+        );
+        let mut artboard = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
+            NuxStatus::Ok
+        );
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &mut player) },
+            NuxStatus::Ok
+        );
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 0.0)
+            .create(2, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(
+                ObjectRef::Id(2),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .set_number(ObjectRef::Id(2), PROP_PROP_TRANSITION_DURATION, 0.2)
+            .set_number(ObjectRef::Id(2), PROP_PROP_TRANSITION_DELAY, 0.0)
+            .set_bool(ObjectRef::Id(2), PROP_PROP_TRANSITION_REDUCIBLE, true)
+            .set_text(
+                ObjectRef::Id(2),
+                PROP_PROP_TRANSITION_END_EVENT,
+                "#t 1 transitionend 1",
+            );
+        {
+            let art = unsafe { &*artboard };
+            let mut engine = art.occurrence.engine.as_ref().expect("engine").borrow_mut();
+            engine
+                .player
+                .scene
+                .apply_command_buffer(&b.finish())
+                .expect("apply");
+            engine.player.scene.step(0.0);
+            engine
+                .player
+                .scene
+                .set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 50.0);
+        }
+
+        let mut ctx = CaptureCtx {
+            rounds_seen: 0,
+            report_names: Vec::new(),
+            core_types: Vec::new(),
+        };
+        let driver = player_driver::NuxPlayerDriver {
+            struct_size: u32::try_from(std::mem::size_of::<player_driver::NuxPlayerDriver>())
+                .unwrap(),
+            context: (&raw mut ctx).cast(),
+            drive: Some(drive_cb),
+            release: None,
+        };
+        assert_eq!(
+            unsafe { player_driver::nux_player_driver_set(player, &driver) },
+            NuxStatus::Ok
+        );
+
+        let step = NuxPlayerStep {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerStep>()).unwrap(),
+            elapsed_seconds: 0.25,
+            ..NuxPlayerStep::default()
+        };
+        let mut res = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_step(player, &step, &mut res) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_player_step_result_free(res) }, NuxStatus::Ok);
+
+        assert_eq!(ctx.rounds_seen, 1);
+        assert_eq!(ctx.report_names, vec!["#t 1 transitionend 1".to_string()]);
+        assert_eq!(ctx.core_types, vec![128]);
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+    }
+
+    #[test]
+    fn engine_refused_batch_outcome_uses_display_format() {
+        use nuxie::engine::id::ObjectRef;
+        use nuxie::engine::nxcb::NxcbBuilder;
+        use nuxie::engine::scene::PROP_NODE_X;
+
+        struct RefusalCtx {
+            batch_bytes: Vec<u8>,
+            decode_bytes: Vec<u8>,
+            batch_reason: String,
+            decode_reason: String,
+        }
+
+        unsafe extern "C" fn drive_cb(
+            ctx: *mut c_void,
+            _round: *const player_driver::NuxPlayerDriverRound,
+            writer: *mut player_driver::NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &mut *ctx.cast::<RefusalCtx>() };
+            let target = player_driver::NuxSceneObject {
+                struct_size: u32::try_from(std::mem::size_of::<player_driver::NuxSceneObject>())
+                    .unwrap(),
+                local_id: 0,
+                path: ptr::null(),
+                path_len: 0,
+                row_keys: ptr::null(),
+                row_key_count: 0,
+                created_id: 0,
+                object_kind: 0,
+            };
+
+            let mut outcome =
+                unsafe { std::mem::zeroed::<player_driver::NuxSceneCommandOutcome>() };
+            outcome.struct_size =
+                u32::try_from(std::mem::size_of::<player_driver::NuxSceneCommandOutcome>())
+                    .unwrap();
+            let st = unsafe {
+                player_driver::nux_scene_writer_apply_commands(
+                    writer,
+                    &target,
+                    state.batch_bytes.as_ptr(),
+                    state.batch_bytes.len(),
+                    &mut outcome,
+                )
+            };
+            assert_eq!(st, NuxStatus::InvalidArgument);
+            let slice = unsafe {
+                std::slice::from_raw_parts(outcome.reason.data.cast::<u8>(), outcome.reason.len)
+            };
+            state.batch_reason = String::from_utf8_lossy(slice).into_owned();
+
+            let mut dec_outcome =
+                unsafe { std::mem::zeroed::<player_driver::NuxSceneCommandOutcome>() };
+            dec_outcome.struct_size =
+                u32::try_from(std::mem::size_of::<player_driver::NuxSceneCommandOutcome>())
+                    .unwrap();
+            let dec_st = unsafe {
+                player_driver::nux_scene_writer_apply_commands(
+                    writer,
+                    &target,
+                    state.decode_bytes.as_ptr(),
+                    state.decode_bytes.len(),
+                    &mut dec_outcome,
+                )
+            };
+            assert_eq!(dec_st, NuxStatus::InvalidArgument);
+            let dec_slice = unsafe {
+                std::slice::from_raw_parts(
+                    dec_outcome.reason.data.cast::<u8>(),
+                    dec_outcome.reason.len,
+                )
+            };
+            state.decode_reason = String::from_utf8_lossy(dec_slice).into_owned();
+            NuxStatus::Ok
+        }
+
+        let callbacks = NuxRenderCallbacks::default();
+        let mut file = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty(200.0, 200.0, &callbacks, &mut file) },
+            NuxStatus::Ok
+        );
+        let mut artboard = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
+            NuxStatus::Ok
+        );
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &mut player) },
+            NuxStatus::Ok
+        );
+
+        let mut bad_batch = NxcbBuilder::new();
+        bad_batch.set_number(ObjectRef::Id(999), PROP_NODE_X, 1.0);
+        let mut ctx = RefusalCtx {
+            batch_bytes: bad_batch.finish(),
+            decode_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            batch_reason: String::new(),
+            decode_reason: String::new(),
+        };
+        let driver = player_driver::NuxPlayerDriver {
+            struct_size: u32::try_from(std::mem::size_of::<player_driver::NuxPlayerDriver>())
+                .unwrap(),
+            context: (&raw mut ctx).cast(),
+            drive: Some(drive_cb),
+            release: None,
+        };
+        assert_eq!(
+            unsafe { player_driver::nux_player_driver_set(player, &driver) },
+            NuxStatus::Ok
+        );
+
+        let step = NuxPlayerStep {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerStep>()).unwrap(),
+            elapsed_seconds: 0.0,
+            ..NuxPlayerStep::default()
+        };
+        let mut res = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_step(player, &step, &mut res) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_player_step_result_free(res) }, NuxStatus::Ok);
+
+        assert!(
+            ctx.batch_reason.starts_with("command 0:"),
+            "expected Display-formatted batch error starting with `command 0:`, got {:?}",
+            ctx.batch_reason
+        );
+        assert!(
+            !ctx.batch_reason.contains("BatchError"),
+            "unexpected Debug struct wrapper in {:?}",
+            ctx.batch_reason
+        );
+        assert!(
+            ctx.decode_reason.starts_with("byte "),
+            "expected Display-formatted decode error starting with `byte `, got {:?}",
+            ctx.decode_reason
+        );
+        assert!(
+            !ctx.decode_reason.contains("DecodeError"),
+            "unexpected Debug struct wrapper in {:?}",
+            ctx.decode_reason
+        );
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+    }
+
+    #[test]
+    fn engine_idle_driver_round_is_not_dirty_while_writing_driver_is_dirty() {
+        use nuxie::engine::id::ObjectRef;
+        use nuxie::engine::nxcb::NxcbBuilder;
+        use nuxie::engine::scene::TYPE_LAYOUT_COMPONENT;
+
+        struct ToggleCtx {
+            should_write: std::cell::Cell<bool>,
+            next_id: std::cell::Cell<u64>,
+        }
+
+        unsafe extern "C" fn drive_cb(
+            ctx: *mut c_void,
+            round: *const player_driver::NuxPlayerDriverRound,
+            writer: *mut player_driver::NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &*ctx.cast::<ToggleCtx>() };
+            let r = unsafe { &*round };
+            if !state.should_write.get() || r.index > 0 {
+                return NuxStatus::Ok;
+            }
+            let target = player_driver::NuxSceneObject {
+                struct_size: u32::try_from(std::mem::size_of::<player_driver::NuxSceneObject>())
+                    .unwrap(),
+                local_id: 0,
+                path: ptr::null(),
+                path_len: 0,
+                row_keys: ptr::null(),
+                row_key_count: 0,
+                created_id: 0,
+                object_kind: 0,
+            };
+            let id = state.next_id.get();
+            state.next_id.set(id + 1);
+            let mut b = NxcbBuilder::new();
+            b.create(id, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+            let bytes = b.finish();
+            let mut outcome =
+                unsafe { std::mem::zeroed::<player_driver::NuxSceneCommandOutcome>() };
+            outcome.struct_size =
+                u32::try_from(std::mem::size_of::<player_driver::NuxSceneCommandOutcome>())
+                    .unwrap();
+            let st = unsafe {
+                player_driver::nux_scene_writer_apply_commands(
+                    writer,
+                    &target,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &mut outcome,
+                )
+            };
+            assert_eq!(st, NuxStatus::Ok);
+            NuxStatus::Ok
+        }
+
+        let callbacks = NuxRenderCallbacks::default();
+        let mut file = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty(200.0, 200.0, &callbacks, &mut file) },
+            NuxStatus::Ok
+        );
+        let mut artboard = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
+            NuxStatus::Ok
+        );
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &mut player) },
+            NuxStatus::Ok
+        );
+
+        let ctx = ToggleCtx {
+            should_write: std::cell::Cell::new(false),
+            next_id: std::cell::Cell::new(1),
+        };
+        let driver = player_driver::NuxPlayerDriver {
+            struct_size: u32::try_from(std::mem::size_of::<player_driver::NuxPlayerDriver>())
+                .unwrap(),
+            context: (&raw const ctx).cast_mut().cast(),
+            drive: Some(drive_cb),
+            release: None,
+        };
+        assert_eq!(
+            unsafe { player_driver::nux_player_driver_set(player, &driver) },
+            NuxStatus::Ok
+        );
+
+        let step_once = || -> NuxPlayerSchedulingInfo {
+            let step = NuxPlayerStep {
+                struct_size: u32::try_from(std::mem::size_of::<NuxPlayerStep>()).unwrap(),
+                elapsed_seconds: 0.0,
+                ..NuxPlayerStep::default()
+            };
+            let mut res = ptr::null_mut();
+            assert_eq!(
+                unsafe { nux_player_step(player, &step, &mut res) },
+                NuxStatus::Ok
+            );
+            let mut sched = NuxPlayerSchedulingInfo {
+                struct_size: u32::try_from(std::mem::size_of::<NuxPlayerSchedulingInfo>()).unwrap(),
+                ..NuxPlayerSchedulingInfo::default()
+            };
+            assert_eq!(
+                unsafe { nux_player_step_result_scheduling(res, &mut sched) },
+                NuxStatus::Ok
+            );
+            assert_eq!(unsafe { nux_player_step_result_free(res) }, NuxStatus::Ok);
+            sched
+        };
+
+        // Prime initial layout/transforms, then verify subsequent no-op driver step is settled & not dirty.
+        let _ = step_once();
+        let idle = step_once();
+        assert!(
+            !idle.dirty,
+            "idle driver round must not mark scheduling dirty"
+        );
+        assert!(idle.settled);
+
+        // Now let the driver write a command batch in round 0: must mark dirty.
+        ctx.should_write.set(true);
+        let written = step_once();
+        assert!(
+            written.dirty,
+            "writing driver round must mark scheduling dirty"
+        );
+
+        // Next no-op step settles back to dirty == false.
+        ctx.should_write.set(false);
+        let settled_again = step_once();
+        assert!(
+            !settled_again.dirty,
+            "subsequent idle driver round must return dirty == false"
+        );
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+    }
+
+    #[test]
+    fn engine_swipe_survives_same_step_driver_drop() {
+        use nuxie::engine::id::ObjectRef;
+        use nuxie::engine::nxcb::NxcbBuilder;
+        use nuxie::engine::scene::TYPE_LAYOUT_COMPONENT;
+        use nuxie::engine::scroll::{
+            PROP_DRAG_SOURCE_ARMED_POS, PROP_DRAG_SOURCE_AXIS, TYPE_DRAG_SOURCE,
+        };
+
+        struct DropCtx {
+            drop_id: std::cell::Cell<Option<u64>>,
+        }
+
+        unsafe extern "C" fn drive_cb(
+            ctx: *mut c_void,
+            round: *const player_driver::NuxPlayerDriverRound,
+            writer: *mut player_driver::NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &*ctx.cast::<DropCtx>() };
+            let r = unsafe { &*round };
+            if r.index > 0 {
+                return NuxStatus::Ok;
+            }
+            if let Some(id) = state.drop_id.take() {
+                let target = player_driver::NuxSceneObject {
+                    struct_size:
+                        u32::try_from(std::mem::size_of::<player_driver::NuxSceneObject>()).unwrap(),
+                    local_id: 0,
+                    path: ptr::null(),
+                    path_len: 0,
+                    row_keys: ptr::null(),
+                    row_key_count: 0,
+                    created_id: 0,
+                    object_kind: 0,
+                };
+                let mut b = NxcbBuilder::new();
+                b.drop_element(ObjectRef::Id(id));
+                let bytes = b.finish();
+                let mut outcome =
+                    unsafe { std::mem::zeroed::<player_driver::NuxSceneCommandOutcome>() };
+                outcome.struct_size =
+                    u32::try_from(std::mem::size_of::<player_driver::NuxSceneCommandOutcome>())
+                        .unwrap();
+                let st = unsafe {
+                    player_driver::nux_scene_writer_apply_commands(
+                        writer,
+                        &target,
+                        bytes.as_ptr(),
+                        bytes.len(),
+                        &mut outcome,
+                    )
+                };
+                assert_eq!(st, NuxStatus::Ok);
+            }
+            NuxStatus::Ok
+        }
+
+        let callbacks = NuxRenderCallbacks::default();
+        let mut file = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty(400.0, 200.0, &callbacks, &mut file) },
+            NuxStatus::Ok
+        );
+        let mut artboard = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
+            NuxStatus::Ok
+        );
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &mut player) },
+            NuxStatus::Ok
+        );
+
+        const TYPE_LAYOUT_CSS_STYLE: u16 = 61000;
+        const PROP_CSS_WIDTH_KIND: u16 = 61021;
+        const PROP_CSS_HEIGHT_KIND: u16 = 61024;
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_CSS_WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), PROP_CSS_WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), PROP_CSS_HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), PROP_CSS_HEIGHT_KIND + 1, 100.0)
+            .create(3, TYPE_DRAG_SOURCE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_SOURCE_AXIS, 1)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_POS, true);
+        {
+            let art = unsafe { &*artboard };
+            let mut engine = art.occurrence.engine.as_ref().expect("engine").borrow_mut();
+            engine
+                .player
+                .scene
+                .apply_command_buffer(&b.finish())
+                .expect("apply");
+            engine.player.scene.step(0.0);
+        }
+
+        let ctx = DropCtx {
+            drop_id: std::cell::Cell::new(None),
+        };
+        let driver = player_driver::NuxPlayerDriver {
+            struct_size: u32::try_from(std::mem::size_of::<player_driver::NuxPlayerDriver>())
+                .unwrap(),
+            context: (&raw const ctx).cast_mut().cast(),
+            drive: Some(drive_cb),
+            release: None,
+        };
+        assert_eq!(
+            unsafe { player_driver::nux_player_driver_set(player, &driver) },
+            NuxStatus::Ok
+        );
+
+        // Press and drag past 64pt in positive X, then drop box 1 during the release step's driver round.
+        ctx.drop_id.set(Some(1));
+        let pointers = [
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_DOWN,
+                x: 20.0,
+                y: 40.0,
+                pointer_id: 1,
+                timestamp_seconds: 0.0,
+            },
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_MOVE,
+                x: 110.0,
+                y: 40.0,
+                pointer_id: 1,
+                timestamp_seconds: 0.008,
+            },
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_UP,
+                x: 110.0,
+                y: 40.0,
+                pointer_id: 1,
+                timestamp_seconds: 0.016,
+            },
+        ];
+        let step = NuxPlayerStep {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerStep>()).unwrap(),
+            elapsed_seconds: 0.016,
+            pointers: pointers.as_ptr(),
+            pointer_count: pointers.len(),
+            ..NuxPlayerStep::default()
+        };
+        let mut res = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_step(player, &step, &mut res) },
+            NuxStatus::Ok
+        );
+
+        let mut info = NuxPlayerStepInfo {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerStepInfo>()).unwrap(),
+            ..NuxPlayerStepInfo::default()
+        };
+        assert_eq!(
+            unsafe { nux_player_step_result_info(res, &mut info) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            info.swipe_count, 1,
+            "swipe on node dropped in same-step driver round must not be dropped"
+        );
+        let mut swipe = unsafe { std::mem::zeroed::<NuxPlayerSwipe>() };
+        swipe.struct_size = u32::try_from(std::mem::size_of::<NuxPlayerSwipe>()).unwrap();
+        assert_eq!(
+            unsafe { nux_player_step_result_swipe(res, 0, &mut swipe) },
+            NuxStatus::Ok
+        );
+        assert_eq!(swipe.direction, NUX_PLAYER_SWIPE_DIRECTION_RIGHT);
+        assert_eq!(
+            swipe.object.kind,
+            player_driver::NUX_SCENE_COMMAND_OBJECT_ID
+        );
+        assert_eq!(swipe.object.value, 1);
+
+        assert_eq!(unsafe { nux_player_step_result_free(res) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+    }
 }

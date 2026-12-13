@@ -1373,9 +1373,10 @@ impl MotionTable {
                     value: tr.end.into_motion_value(),
                 });
                 if let Some(ev) = tr.end_event {
-                    let still_active = self.running_prop_transitions.iter().any(|r| {
-                        r.target == tr.target && r.end_event.as_deref() == Some(ev.as_str())
-                    });
+                    let still_active = self
+                        .running_prop_transitions
+                        .iter()
+                        .any(|r| r.end_event.as_deref() == Some(ev.as_str()));
                     if !still_active {
                         self.reported_events.push(ev);
                     }
@@ -3176,9 +3177,10 @@ impl MotionTable {
             if done {
                 let finished = self.running_prop_transitions.swap_remove(pti);
                 if let Some(ev) = finished.end_event {
-                    let still_active = self.running_prop_transitions.iter().any(|r| {
-                        r.target == finished.target && r.end_event.as_deref() == Some(ev.as_str())
-                    });
+                    let still_active = self
+                        .running_prop_transitions
+                        .iter()
+                        .any(|r| r.end_event.as_deref() == Some(ev.as_str()));
                     if !still_active {
                         self.reported_events.push(ev);
                     }
