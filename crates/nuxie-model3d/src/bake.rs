@@ -1,6 +1,7 @@
 //! Pure-Rust PBR mesh baking, unit-sphere framing, orbit camera matrices, and
 //! studio lighting uniform packing for native `<model3d>` rendering.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::error::ReadError;
@@ -17,10 +18,12 @@ pub const MAX_BAKED_INDICES: usize = 6_000_000;
 pub const MAX_BAKED_DRAWS: usize = 4_096;
 /// Hard ceiling on aggregate submitted index count across all draw instances.
 pub const MAX_SUBMITTED_INDICES: usize = 12_000_000;
+/// Hard ceiling on aggregate decoded straight-alpha RGBA8 texture bytes per model.
+pub const MAX_DECODED_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 /// Size in bytes of the packed `ModelGlobals` UBO (`model3d_pbr.wgsl`).
-pub const MODEL3D_UBO_BYTE_SIZE: usize = 304;
+pub const MODEL3D_UBO_BYTE_SIZE: usize = 368;
 
-/// Interleaved PBR vertex (48 bytes = 12 f32s) matching `model3d_pbr.wgsl`.
+/// Interleaved PBR vertex (56 bytes = 14 f32s) matching `model3d_pbr.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PbrVertex {
@@ -28,13 +31,14 @@ pub struct PbrVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub color: [f32; 4],
+    pub uv1: [f32; 2],
 }
 
 impl PbrVertex {
-    pub const STRIDE_BYTES: usize = 48;
+    pub const STRIDE_BYTES: usize = 56;
 
-    pub fn to_le_bytes(&self) -> [u8; 48] {
-        let mut out = [0u8; 48];
+    pub fn to_le_bytes(&self) -> [u8; 56] {
+        let mut out = [0u8; 56];
         let floats = [
             self.position[0],
             self.position[1],
@@ -48,12 +52,79 @@ impl PbrVertex {
             self.color[1],
             self.color[2],
             self.color[3],
+            self.uv1[0],
+            self.uv1[1],
         ];
         for (i, f) in floats.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
         }
         out
     }
+}
+
+/// Straight-alpha RGBA8 image decoded once per unique glTF image index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedTextureImage {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly-packed straight-alpha RGBA8 pixels (`width * height * 4` bytes).
+    pub pixels: Vec<u8>,
+}
+
+/// Decodes every unique image in `model.images` into straight-alpha RGBA8
+/// pixels under `max_total_bytes`.
+///
+/// Images are already deduplicated by glTF image index in `model.images`; this
+/// decodes each unique image once and rejects models whose aggregate decoded
+/// texture footprint exceeds `max_total_bytes` with [`ReadError::TooLarge`].
+pub fn decode_model_images(
+    model: &Model,
+    max_total_bytes: usize,
+) -> Result<Vec<Option<DecodedTextureImage>>, ReadError> {
+    let mut remaining = max_total_bytes;
+    let mut out = Vec::with_capacity(model.images.len());
+    for img in &model.images {
+        if img.bytes.is_empty() {
+            out.push(None);
+            continue;
+        }
+        if let Some(dims) = nuxie_image_codec::peek_png_or_jpeg_dimensions(&img.bytes) {
+            let needed = usize::try_from(dims.width)
+                .ok()
+                .and_then(|w| {
+                    usize::try_from(dims.height)
+                        .ok()
+                        .and_then(|h| w.checked_mul(h)?.checked_mul(4))
+                })
+                .ok_or(ReadError::TooLarge)?;
+            if dims.width == 0
+                || dims.height == 0
+                || dims.width > nuxie_image_codec::MAX_IMAGE_DIMENSION
+                || dims.height > nuxie_image_codec::MAX_IMAGE_DIMENSION
+                || needed > remaining
+            {
+                return Err(ReadError::TooLarge);
+            }
+        }
+        match nuxie_image_codec::decode_straight_rgba_with_limit(&img.bytes, remaining) {
+            Some(decoded) => {
+                remaining = remaining
+                    .checked_sub(decoded.pixels.len())
+                    .ok_or(ReadError::TooLarge)?;
+                out.push(Some(DecodedTextureImage {
+                    width: decoded.width,
+                    height: decoded.height,
+                    pixels: decoded.pixels,
+                }));
+            }
+            None => {
+                // Corrupt/truncated image bytes that did not violate size limits
+                // degrade gracefully to the slot's default fallback texture.
+                out.push(None);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// One unique baked primitive geometry stream (shared across all instanced draws).
@@ -98,6 +169,8 @@ pub struct BakedDraw {
     pub emissive: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
     /// `0` = Opaque, `1` = Mask, `2` = Blend.
     pub alpha_mode: u8,
     pub alpha_cutoff: f32,
@@ -106,31 +179,48 @@ pub struct BakedDraw {
     pub base_color_texture: Option<usize>,
     pub metallic_roughness_texture: Option<usize>,
     pub emissive_texture: Option<usize>,
+    pub normal_texture: Option<usize>,
+    pub occlusion_texture: Option<usize>,
     /// `[offset.x, offset.y, scale.x, scale.y]` for `baseColorTexture`.
     pub base_uv_xform: [f32; 4],
     /// `[offset.x, offset.y, scale.x, scale.y]` for `metallicRoughnessTexture`.
     pub mr_uv_xform: [f32; 4],
     /// `[offset.x, offset.y, scale.x, scale.y]` for `emissiveTexture`.
     pub emissive_uv_xform: [f32; 4],
-    /// `[base_rot, mr_rot, emissive_rot, 0.0]`.
+    /// `[offset.x, offset.y, scale.x, scale.y]` for `normalTexture`.
+    pub normal_uv_xform: [f32; 4],
+    /// `[offset.x, offset.y, scale.x, scale.y]` for `occlusionTexture`.
+    pub occlusion_uv_xform: [f32; 4],
+    /// `[base_rot, mr_rot, emissive_rot, normal_rot]`.
     pub uv_rotations: [f32; 4],
+    /// UV rotation (radians) for `occlusionTexture`.
+    pub occlusion_uv_rotation: f32,
+    /// UV set index (`0` = `TEXCOORD_0`, `1` = `TEXCOORD_1`) per texture slot.
+    pub base_tex_coord: u32,
+    pub mr_tex_coord: u32,
+    pub emissive_tex_coord: u32,
+    pub normal_tex_coord: u32,
+    pub occlusion_tex_coord: u32,
 }
 
-fn uv_xform_and_rot(tex: Option<TextureRef>) -> ([f32; 4], f32) {
+fn uv_xform_and_rot(tex: Option<TextureRef>) -> ([f32; 4], f32, u32) {
+    let tc = tex.map_or(0, |t| t.tex_coord);
     match tex.and_then(|t| t.transform) {
         Some(t) => (
             [t.offset[0], t.offset[1], t.scale[0], t.scale[1]],
             t.rotation,
+            tc,
         ),
-        None => ([0.0, 0.0, 1.0, 1.0], 0.0),
+        None => ([0.0, 0.0, 1.0, 1.0], 0.0, tc),
     }
 }
 
-/// Whole baked scene with shared unique meshes, per-node draws, and auto-framing
-/// center/radius normalization.
+/// Whole baked scene with shared unique meshes, deduplicated decoded images,
+/// per-node draws, and auto-framing center/radius normalization.
 #[derive(Clone, Debug)]
 pub struct BakedScene {
     pub meshes: Vec<BakedMesh>,
+    pub images: Vec<Option<DecodedTextureImage>>,
     pub draws: Vec<BakedDraw>,
     pub center: [f32; 3],
     pub radius: f32,
@@ -248,7 +338,7 @@ pub fn skin_matrices(model: &Model, skin_idx: usize, worlds: &[Matrix]) -> Vec<M
 }
 
 /// Bakes one primitive (optionally deformed by `skinning` joint matrices) into
-/// interleaved 48-byte `PbrVertex` + `u32` index streams, checking budgets
+/// interleaved 56-byte `PbrVertex` + `u32` index streams, checking budgets
 /// before allocating.
 pub fn bake_primitive_with_skin(
     prim: &Primitive,
@@ -258,6 +348,7 @@ pub fn bake_primitive_with_skin(
 ) -> Result<(Vec<PbrVertex>, Vec<u32>, [f32; 3]), ReadError> {
     let positions = &prim.positions;
     let uv0 = prim.tex_coords.first();
+    let uv1_set = prim.tex_coords.get(1);
     let colors = prim.colors.as_deref();
 
     let (need_verts, need_indices) = if prim.normals.is_some() {
@@ -286,6 +377,7 @@ pub fn bake_primitive_with_skin(
                 (pos, normal)
             };
             let uv = uv0.and_then(|u| u.get(i).copied()).unwrap_or([0.0, 0.0]);
+            let uv1 = uv1_set.and_then(|u| u.get(i).copied()).unwrap_or(uv);
             let color = colors
                 .and_then(|c| c.get(i).copied())
                 .unwrap_or([1.0, 1.0, 1.0, 1.0]);
@@ -294,6 +386,7 @@ pub fn bake_primitive_with_skin(
                 normal,
                 uv,
                 color,
+                uv1,
             });
         }
         (verts, prim.indices.to_vec())
@@ -338,6 +431,7 @@ pub fn bake_primitive_with_skin(
             };
             for (vi, pos) in [(i0, p0), (i1, p1), (i2, p2)] {
                 let uv = uv0.and_then(|u| u.get(vi).copied()).unwrap_or([0.0, 0.0]);
+                let uv1 = uv1_set.and_then(|u| u.get(vi).copied()).unwrap_or(uv);
                 let color = colors
                     .and_then(|c| c.get(vi).copied())
                     .unwrap_or([1.0, 1.0, 1.0, 1.0]);
@@ -347,6 +441,7 @@ pub fn bake_primitive_with_skin(
                     normal: n,
                     uv,
                     color,
+                    uv1,
                 });
             }
         }
@@ -375,9 +470,19 @@ pub fn bake_primitive_with_skin(
     Ok((vertices, indices, local_center))
 }
 
-/// Bakes all unique `(mesh, primitive, skin)` geometry streams once under hard
-/// vertex/index budgets and creates lightweight per-node [`BakedDraw`] records.
+/// Bakes all unique `(mesh, primitive, skin)` geometry streams and decodes all
+/// unique model images once under hard vertex/index/texture-memory budgets,
+/// producing lightweight per-node [`BakedDraw`] records.
 pub fn try_bake_model(model: &Model) -> Result<BakedScene, ReadError> {
+    try_bake_model_with_texture_budget(model, MAX_DECODED_TEXTURE_BYTES)
+}
+
+/// Same as [`try_bake_model`] with a caller-specified decoded texture byte budget.
+pub fn try_bake_model_with_texture_budget(
+    model: &Model,
+    max_decoded_texture_bytes: usize,
+) -> Result<BakedScene, ReadError> {
+    let images = decode_model_images(model, max_decoded_texture_bytes)?;
     let rest_worlds = if model.skins.is_empty() {
         Vec::new()
     } else {
@@ -450,9 +555,13 @@ pub fn try_bake_model(model: &Model) -> Result<BakedScene, ReadError> {
             AlphaMode::Mask { cutoff } => (1u8, cutoff, false),
             AlphaMode::Blend => (2u8, 0.0, true),
         };
-        let (base_uv_xform, base_rot) = uv_xform_and_rot(mat.base_color_texture);
-        let (mr_uv_xform, mr_rot) = uv_xform_and_rot(mat.metallic_roughness_texture);
-        let (emissive_uv_xform, em_rot) = uv_xform_and_rot(mat.emissive_texture);
+        let (base_uv_xform, base_rot, base_tex_coord) = uv_xform_and_rot(mat.base_color_texture);
+        let (mr_uv_xform, mr_rot, mr_tex_coord) = uv_xform_and_rot(mat.metallic_roughness_texture);
+        let (emissive_uv_xform, em_rot, emissive_tex_coord) =
+            uv_xform_and_rot(mat.emissive_texture);
+        let (normal_uv_xform, normal_rot, normal_tex_coord) = uv_xform_and_rot(mat.normal_texture);
+        let (occlusion_uv_xform, occlusion_uv_rotation, occlusion_tex_coord) =
+            uv_xform_and_rot(mat.occlusion_texture);
         draws.push(BakedDraw {
             mesh_index,
             node: draw.node,
@@ -463,6 +572,8 @@ pub fn try_bake_model(model: &Model) -> Result<BakedScene, ReadError> {
             emissive: mat.emissive_factor,
             metallic: mat.metallic_factor,
             roughness: mat.roughness_factor,
+            normal_scale: mat.normal_scale,
+            occlusion_strength: mat.occlusion_strength,
             alpha_mode,
             alpha_cutoff,
             alpha_blend,
@@ -470,10 +581,20 @@ pub fn try_bake_model(model: &Model) -> Result<BakedScene, ReadError> {
             base_color_texture: mat.base_color_texture.map(|t| t.texture),
             metallic_roughness_texture: mat.metallic_roughness_texture.map(|t| t.texture),
             emissive_texture: mat.emissive_texture.map(|t| t.texture),
+            normal_texture: mat.normal_texture.map(|t| t.texture),
+            occlusion_texture: mat.occlusion_texture.map(|t| t.texture),
             base_uv_xform,
             mr_uv_xform,
             emissive_uv_xform,
-            uv_rotations: [base_rot, mr_rot, em_rot, 0.0],
+            normal_uv_xform,
+            occlusion_uv_xform,
+            uv_rotations: [base_rot, mr_rot, em_rot, normal_rot],
+            occlusion_uv_rotation,
+            base_tex_coord,
+            mr_tex_coord,
+            emissive_tex_coord,
+            normal_tex_coord,
+            occlusion_tex_coord,
         });
     }
 
@@ -501,6 +622,7 @@ pub fn try_bake_model(model: &Model) -> Result<BakedScene, ReadError> {
 
     Ok(BakedScene {
         meshes,
+        images,
         draws,
         center,
         radius,
@@ -508,15 +630,15 @@ pub fn try_bake_model(model: &Model) -> Result<BakedScene, ReadError> {
     })
 }
 
-/// Computes right-handed perspective `view_proj` (WebGPU/Metal `[0, 1]` Z depth)
-/// and camera world eye position for an orbit camera targeting the origin.
-pub fn orbit_camera_view_proj(
+/// Computes right-handed `view`, perspective `view_proj` (WebGPU/Metal `[0, 1]`
+/// Z depth), and camera world eye position for an orbit camera targeting the origin.
+pub fn orbit_camera_matrices(
     yaw_deg: f32,
     pitch_deg: f32,
     distance: f32,
     fov_deg: f32,
     aspect: f32,
-) -> (Matrix, [f32; 3]) {
+) -> (Matrix, Matrix, [f32; 3]) {
     let yaw = yaw_deg.to_radians();
     let pitch = pitch_deg.clamp(-85.0, 85.0).to_radians();
     let dist = distance.clamp(0.25, 100.0);
@@ -533,7 +655,83 @@ pub fn orbit_camera_view_proj(
         (dist * 0.02).max(0.05),
         (dist * 10.0).max(20.0),
     );
-    (math::multiply(&proj, &view), eye)
+    (view, math::multiply(&proj, &view), eye)
+}
+
+/// Computes right-handed perspective `view_proj` (WebGPU/Metal `[0, 1]` Z depth)
+/// and camera world eye position for an orbit camera targeting the origin.
+pub fn orbit_camera_view_proj(
+    yaw_deg: f32,
+    pitch_deg: f32,
+    distance: f32,
+    fov_deg: f32,
+    aspect: f32,
+) -> (Matrix, [f32; 3]) {
+    let (_view, view_proj, eye) =
+        orbit_camera_matrices(yaw_deg, pitch_deg, distance, fov_deg, aspect);
+    (view_proj, eye)
+}
+
+/// Computes positive view-space Z depth (`-view_z`) of a world-space point
+/// under a right-handed view matrix (camera looks down `-Z`). Larger values
+/// are farther from the camera.
+pub fn view_space_depth(view: &Matrix, world_pos: [f32; 3]) -> f32 {
+    let view_z =
+        view[2] * world_pos[0] + view[6] * world_pos[1] + view[10] * world_pos[2] + view[14];
+    -view_z
+}
+
+/// One ordered draw entry produced by [`build_draw_list`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrderedDraw {
+    /// Index into [`BakedScene::draws`].
+    pub draw_index: usize,
+    /// Positive view-space Z depth (`-view_z`); larger values are farther from camera.
+    pub view_depth: f32,
+}
+
+/// Orders baked draws for rendering: all `Opaque` and `Mask` draws first
+/// (preserving scene order), followed by `AlphaMode::Blend` draws sorted
+/// back-to-front by view-space Z depth (largest `-view_z` first).
+pub fn build_draw_list(
+    scene: &BakedScene,
+    view: &Matrix,
+    world_overrides: Option<&[Matrix]>,
+) -> Vec<OrderedDraw> {
+    let norm_mat = scene.normalization_matrix();
+    let mut ordered: Vec<OrderedDraw> = scene
+        .draws
+        .iter()
+        .enumerate()
+        .map(|(draw_index, draw)| {
+            let raw_world = if draw.skin.is_some() {
+                math::IDENTITY
+            } else {
+                world_overrides
+                    .and_then(|worlds| worlds.get(draw.node).copied())
+                    .unwrap_or(draw.world)
+            };
+            let model_mat = math::multiply(&norm_mat, &raw_world);
+            let local_center = scene
+                .meshes
+                .get(draw.mesh_index)
+                .map_or([0.0, 0.0, 0.0], |m| m.local_center);
+            let world_center = math::transform_point(&model_mat, local_center);
+            OrderedDraw {
+                draw_index,
+                view_depth: view_space_depth(view, world_center),
+            }
+        })
+        .collect();
+    ordered.sort_by(|a, b| {
+        let da = &scene.draws[a.draw_index];
+        let db = &scene.draws[b.draw_index];
+        match da.alpha_blend.cmp(&db.alpha_blend) {
+            Ordering::Equal if da.alpha_blend => b.view_depth.total_cmp(&a.view_depth),
+            other => other,
+        }
+    });
+    ordered
 }
 
 fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Matrix {
@@ -615,7 +813,67 @@ pub fn environment_rig(preset: u8) -> ([f32; 4], [f32; 4], [f32; 4]) {
     }
 }
 
-/// Packs `ModelGlobals` (304 bytes = 76 f32s, 16-byte aligned) matching
+fn tex_coord_flag(tc: u32) -> f32 {
+    if tc == 1 { 1.0 } else { 0.0 }
+}
+
+/// Packs `ModelGlobals` (368 bytes = 92 f32s, 16-byte aligned) matching
+/// `model3d_pbr.wgsl` directly from a [`BakedDraw`].
+#[allow(clippy::too_many_arguments)]
+pub fn pack_draw_globals_ubo(
+    draw: &BakedDraw,
+    view_proj: &Matrix,
+    model: &Matrix,
+    camera_pos: [f32; 3],
+    exposure: f32,
+    tone_mapping: u8,
+    environment_preset: u8,
+) -> [u8; MODEL3D_UBO_BYTE_SIZE] {
+    let effective_normal_scale = if draw.normal_texture.is_some() {
+        draw.normal_scale
+    } else {
+        0.0
+    };
+    let effective_occlusion_strength = if draw.occlusion_texture.is_some() {
+        draw.occlusion_strength
+    } else {
+        0.0
+    };
+    pack_model_globals_ubo(
+        view_proj,
+        model,
+        camera_pos,
+        exposure,
+        draw.base_color,
+        draw.emissive,
+        draw.metallic,
+        draw.roughness,
+        draw.alpha_mode,
+        draw.alpha_cutoff,
+        tone_mapping,
+        environment_preset,
+        draw.base_uv_xform,
+        draw.mr_uv_xform,
+        draw.emissive_uv_xform,
+        draw.normal_uv_xform,
+        draw.occlusion_uv_xform,
+        draw.uv_rotations,
+        [
+            draw.occlusion_uv_rotation,
+            effective_normal_scale,
+            effective_occlusion_strength,
+            tex_coord_flag(draw.occlusion_tex_coord),
+        ],
+        [
+            tex_coord_flag(draw.base_tex_coord),
+            tex_coord_flag(draw.mr_tex_coord),
+            tex_coord_flag(draw.emissive_tex_coord),
+            tex_coord_flag(draw.normal_tex_coord),
+        ],
+    )
+}
+
+/// Packs `ModelGlobals` (368 bytes = 92 f32s, 16-byte aligned) matching
 /// `model3d_pbr.wgsl`.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_model_globals_ubo(
@@ -634,10 +892,14 @@ pub fn pack_model_globals_ubo(
     base_uv_xform: [f32; 4],
     mr_uv_xform: [f32; 4],
     emissive_uv_xform: [f32; 4],
+    normal_uv_xform: [f32; 4],
+    occlusion_uv_xform: [f32; 4],
     uv_rotations: [f32; 4],
+    pbr_extra: [f32; 4],
+    uv_sets: [f32; 4],
 ) -> [u8; MODEL3D_UBO_BYTE_SIZE] {
     let (key, fill, rim) = environment_rig(environment_preset);
-    let mut floats = [0.0f32; 76];
+    let mut floats = [0.0f32; 92];
     floats[0..16].copy_from_slice(view_proj);
     floats[16..32].copy_from_slice(model);
     floats[32..36].copy_from_slice(&[camera_pos[0], camera_pos[1], camera_pos[2], exposure]);
@@ -655,7 +917,11 @@ pub fn pack_model_globals_ubo(
     floats[60..64].copy_from_slice(&base_uv_xform);
     floats[64..68].copy_from_slice(&mr_uv_xform);
     floats[68..72].copy_from_slice(&emissive_uv_xform);
-    floats[72..76].copy_from_slice(&uv_rotations);
+    floats[72..76].copy_from_slice(&normal_uv_xform);
+    floats[76..80].copy_from_slice(&occlusion_uv_xform);
+    floats[80..84].copy_from_slice(&uv_rotations);
+    floats[84..88].copy_from_slice(&pbr_extra);
+    floats[88..92].copy_from_slice(&uv_sets);
 
     let mut bytes = [0u8; MODEL3D_UBO_BYTE_SIZE];
     for (i, f) in floats.iter().enumerate() {
@@ -709,24 +975,7 @@ mod tests {
 
         let (vp, eye) = orbit_camera_view_proj(0.0, 0.0, 2.5, 35.0, 1.0);
         assert!((eye[2] - 2.5).abs() < 1e-4);
-        let ubo = pack_model_globals_ubo(
-            &vp,
-            &baked.normalization_matrix(),
-            eye,
-            1.0,
-            d.base_color,
-            d.emissive,
-            d.metallic,
-            d.roughness,
-            d.alpha_mode,
-            d.alpha_cutoff,
-            0,
-            0,
-            d.base_uv_xform,
-            d.mr_uv_xform,
-            d.emissive_uv_xform,
-            d.uv_rotations,
-        );
+        let ubo = pack_draw_globals_ubo(d, &vp, &baked.normalization_matrix(), eye, 1.0, 0, 0);
         assert_eq!(ubo.len(), MODEL3D_UBO_BYTE_SIZE);
     }
 
@@ -840,5 +1089,388 @@ mod tests {
         let model = crate::read(&glb).expect("read glb");
         assert_eq!(model.bounds.min, [0.0, 0.0, 0.0]);
         assert_eq!(model.bounds.max, [2.0, 2.0, 0.0]);
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let mut crc_input = Vec::with_capacity(4 + payload.len());
+        crc_input.extend_from_slice(kind);
+        crc_input.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    /// Encodes a valid uncompressed-DEFLATE RGBA8 PNG (for small test textures).
+    fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
+        let mut raw = Vec::with_capacity((height as usize) * (1 + (width as usize) * 4));
+        let row_len = (width as usize) * 4;
+        for y in 0..height as usize {
+            raw.push(0); // filter = None
+            raw.extend_from_slice(&rgba[y * row_len..(y + 1) * row_len]);
+        }
+        assert!(raw.len() <= u16::MAX as usize);
+        let mut zlib = Vec::with_capacity(2 + 5 + raw.len() + 4);
+        zlib.extend_from_slice(&[0x78, 0x01]); // zlib header (no compression)
+        zlib.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        let len = raw.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&png_chunk(b"IDAT", &zlib));
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        png
+    }
+
+    fn wrap_glb(json_str: &str, bin: &[u8]) -> Vec<u8> {
+        let mut json = json_str.as_bytes().to_vec();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let mut bin_padded = bin.to_vec();
+        while !bin_padded.len().is_multiple_of(4) {
+            bin_padded.push(0);
+        }
+        let total = 12 + 8 + json.len() + 8 + bin_padded.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin_padded);
+        glb
+    }
+
+    fn read_ubo_f32(ubo: &[u8; MODEL3D_UBO_BYTE_SIZE], float_idx: usize) -> f32 {
+        let start = float_idx * 4;
+        f32::from_le_bytes([ubo[start], ubo[start + 1], ubo[start + 2], ubo[start + 3]])
+    }
+
+    #[test]
+    fn parses_normal_occlusion_texcoord1_and_packs_ubo() {
+        // Positions (3 * vec3 = 36 B), TEXCOORD_0 (3 * vec2 = 24 B), TEXCOORD_1 (3 * vec2 = 24 B)
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uv0_offset = bin.len();
+        for f in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uv1_offset = bin.len();
+        for f in [0.25f32, 0.5, 0.75, 0.5, 0.25, 0.75] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let img0 = encode_rgba_png(1, 1, &[128, 128, 255, 255]);
+        let img1 = encode_rgba_png(1, 1, &[200, 200, 200, 255]);
+        let img0_offset = bin.len();
+        bin.extend_from_slice(&img0);
+        let img1_offset = bin.len();
+        bin.extend_from_slice(&img1);
+
+        let json_str = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{uv0_offset},"byteLength":24}},
+                {{"buffer":0,"byteOffset":{uv1_offset},"byteLength":24}},
+                {{"buffer":0,"byteOffset":{img0_offset},"byteLength":{}}},
+                {{"buffer":0,"byteOffset":{img1_offset},"byteLength":{}}}
+              ],
+              "accessors":[
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}},
+                {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}}
+              ],
+              "images":[
+                {{"bufferView":3,"mimeType":"image/png"}},
+                {{"bufferView":4,"mimeType":"image/png"}}
+              ],
+              "textures":[{{"source":0}},{{"source":1}}],
+              "materials":[{{
+                "normalTexture":{{
+                  "index":0,
+                  "texCoord":1,
+                  "scale":1.75,
+                  "extensions":{{
+                    "KHR_texture_transform":{{"offset":[0.1,0.2],"scale":[2.0,3.0],"rotation":0.5}}
+                  }}
+                }},
+                "occlusionTexture":{{
+                  "index":1,
+                  "texCoord":1,
+                  "strength":0.65,
+                  "extensions":{{
+                    "KHR_texture_transform":{{"offset":[0.3,0.4],"scale":[0.5,0.5],"rotation":0.25}}
+                  }}
+                }}
+              }}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2}},"material":0}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len(),
+            img0.len(),
+            img1.len()
+        );
+        let glb = wrap_glb(&json_str, &bin);
+        let model = crate::read(&glb).expect("read glb");
+        let baked = try_bake_model(&model).expect("bake model");
+
+        assert_eq!(baked.meshes[0].vertices[0].uv, [0.0, 0.0]);
+        assert_eq!(baked.meshes[0].vertices[0].uv1, [0.25, 0.5]);
+        assert_eq!(baked.meshes[0].vertices[1].uv1, [0.75, 0.5]);
+        assert_eq!(baked.meshes[0].vertices[2].uv1, [0.25, 0.75]);
+        assert_eq!(
+            baked.meshes[0].vertex_bytes().len(),
+            3 * PbrVertex::STRIDE_BYTES
+        );
+
+        let d = &baked.draws[0];
+        assert_eq!(d.normal_texture, Some(0));
+        assert!((d.normal_scale - 1.75).abs() < 1e-6);
+        assert_eq!(d.normal_tex_coord, 1);
+        assert_eq!(d.normal_uv_xform, [0.1, 0.2, 2.0, 3.0]);
+        assert!((d.uv_rotations[3] - 0.5).abs() < 1e-6);
+
+        assert_eq!(d.occlusion_texture, Some(1));
+        assert!((d.occlusion_strength - 0.65).abs() < 1e-6);
+        assert_eq!(d.occlusion_tex_coord, 1);
+        assert_eq!(d.occlusion_uv_xform, [0.3, 0.4, 0.5, 0.5]);
+        assert!((d.occlusion_uv_rotation - 0.25).abs() < 1e-6);
+
+        let (vp, eye) = orbit_camera_view_proj(0.0, 0.0, 2.5, 35.0, 1.0);
+        let ubo = pack_draw_globals_ubo(d, &vp, &baked.normalization_matrix(), eye, 1.0, 0, 0);
+        // Verify packed UBO slots match model3d_pbr.wgsl ModelGlobals layout.
+        assert_eq!(read_ubo_f32(&ubo, 72), 0.1); // normal_uv_xform.x
+        assert_eq!(read_ubo_f32(&ubo, 75), 3.0); // normal_uv_xform.w
+        assert_eq!(read_ubo_f32(&ubo, 76), 0.3); // occlusion_uv_xform.x
+        assert_eq!(read_ubo_f32(&ubo, 83), 0.5); // uv_rotations.w (normal_rot)
+        assert_eq!(read_ubo_f32(&ubo, 84), 0.25); // pbr_extra.x (occlusion_rot)
+        assert_eq!(read_ubo_f32(&ubo, 85), 1.75); // pbr_extra.y (normal_scale)
+        assert_eq!(read_ubo_f32(&ubo, 86), 0.65); // pbr_extra.z (occlusion_strength)
+        assert_eq!(read_ubo_f32(&ubo, 87), 1.0); // pbr_extra.w (occlusion_tc)
+        assert_eq!(read_ubo_f32(&ubo, 88), 0.0); // uv_sets.x (base_tc)
+        assert_eq!(read_ubo_f32(&ubo, 91), 1.0); // uv_sets.w (normal_tc)
+    }
+
+    #[test]
+    fn uv1_falls_back_to_uv0_when_texcoord1_is_absent() {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uv0_offset = bin.len();
+        for f in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{uv0_offset},"byteLength":24}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let glb = wrap_glb(&json_str, &bin);
+        let model = crate::read(&glb).expect("read glb");
+        let baked = try_bake_model(&model).expect("bake model");
+        for v in &baked.meshes[0].vertices {
+            assert_eq!(
+                v.uv1, v.uv,
+                "uv1 must fall back to uv0 when TEXCOORD_1 is absent"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_straight_alpha_deduplicates_images_and_enforces_texture_budget() {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        // 2x1 straight-alpha PNG: pixel 0 has alpha=128, pixel 1 has alpha=0 with non-zero RGB.
+        let straight_pixels = [240u8, 120, 60, 128, 128, 128, 255, 0];
+        let png = encode_rgba_png(2, 1, &straight_pixels);
+        let png_offset = bin.len();
+        bin.extend_from_slice(&png);
+
+        // Two distinct glTF textures (different samplers) sharing the same glTF image index 0.
+        let json_str = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{png_offset},"byteLength":{}}}
+              ],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[{{"bufferView":1,"mimeType":"image/png"}}],
+              "samplers":[
+                {{"minFilter":9987,"magFilter":9729}},
+                {{"minFilter":9728,"magFilter":9728}}
+              ],
+              "textures":[
+                {{"source":0,"sampler":0}},
+                {{"source":0,"sampler":1}}
+              ],
+              "materials":[{{
+                "pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}},
+                "occlusionTexture":{{"index":1}}
+              }}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len(),
+            png.len()
+        );
+        let glb = wrap_glb(&json_str, &bin);
+        let model = crate::read(&glb).expect("read glb");
+        assert_eq!(model.textures.len(), 2);
+        assert_eq!(model.images.len(), 1, "shared image index deduplicated");
+        assert_eq!(model.textures[0].image, 0);
+        assert_eq!(model.textures[1].image, 0);
+
+        // Exact budget (8 bytes for one 2x1 RGBA image) succeeds because image is decoded ONCE.
+        let baked = try_bake_model_with_texture_budget(&model, 8)
+            .expect("deduplicated image fits in 8-byte budget");
+        assert_eq!(baked.images.len(), 1);
+        let decoded = baked.images[0].as_ref().expect("decoded image");
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(
+            decoded.pixels, straight_pixels,
+            "straight-alpha RGB must not be premultiplied"
+        );
+
+        // Tighter budget (7 bytes) rejects with ReadError::TooLarge.
+        assert_eq!(
+            try_bake_model_with_texture_budget(&model, 7).unwrap_err(),
+            ReadError::TooLarge
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_png_header_against_default_texture_budget_without_oom() {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        // Header-only PNG claiming 4097x4097 RGBA (~67.1 MiB > 64 MiB MAX_DECODED_TEXTURE_BYTES).
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&4097u32.to_be_bytes());
+        ihdr.extend_from_slice(&4097u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut huge_png = Vec::new();
+        huge_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        huge_png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        let png_offset = bin.len();
+        bin.extend_from_slice(&huge_png);
+
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{png_offset},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"images":[{{"bufferView":1,"mimeType":"image/png"}}],"textures":[{{"source":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len(),
+            huge_png.len()
+        );
+        let glb = wrap_glb(&json_str, &bin);
+        let model = crate::read(&glb).expect("read glb");
+        assert_eq!(try_bake_model(&model).unwrap_err(), ReadError::TooLarge);
+    }
+
+    #[test]
+    fn build_draw_list_places_opaque_and_mask_first_and_sorts_blend_back_to_front() {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        // 5 nodes:
+        // node 0: Blend at z = +2.0 (nearest to +Z camera)
+        // node 1: Opaque at z = 0.0
+        // node 2: Blend at z = -3.0 (farthest from +Z camera)
+        // node 3: Mask at z = +1.0
+        // node 4: Blend at z = -0.5 (middle depth)
+        let json_str = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "materials":[
+                {{"alphaMode":"OPAQUE"}},
+                {{"alphaMode":"MASK","alphaCutoff":0.5}},
+                {{"alphaMode":"BLEND"}}
+              ],
+              "meshes":[
+                {{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}},
+                {{"primitives":[{{"attributes":{{"POSITION":0}},"material":1}}]}},
+                {{"primitives":[{{"attributes":{{"POSITION":0}},"material":2}}]}}
+              ],
+              "nodes":[
+                {{"mesh":2,"translation":[0,0,2]}},
+                {{"mesh":0,"translation":[0,0,0]}},
+                {{"mesh":2,"translation":[0,0,-3]}},
+                {{"mesh":1,"translation":[0,0,1]}},
+                {{"mesh":2,"translation":[0,0,-0.5]}}
+              ],
+              "scenes":[{{"nodes":[0,1,2,3,4]}}],
+              "scene":0
+            }}"#,
+            bin.len()
+        );
+        let glb = wrap_glb(&json_str, &bin);
+        let model = crate::read(&glb).expect("read glb");
+        let baked = try_bake_model(&model).expect("bake model");
+
+        // Camera at +Z looking toward origin (yaw = 0 deg):
+        // Opaque (1) & Mask (3) come first in scene order, then Blend farthest-to-nearest: 2 (-3), 4 (-0.5), 0 (+2).
+        let (view_front, _, _) = orbit_camera_matrices(0.0, 0.0, 5.0, 35.0, 1.0);
+        let ordered_front = build_draw_list(&baked, &view_front, None);
+        let front_indices: Vec<usize> = ordered_front.iter().map(|o| o.draw_index).collect();
+        assert_eq!(front_indices, vec![1, 3, 2, 4, 0]);
+        assert!(ordered_front[2].view_depth > ordered_front[3].view_depth);
+        assert!(ordered_front[3].view_depth > ordered_front[4].view_depth);
+
+        // Orbit 180 deg to -Z looking toward origin: Blend order reverses to 0 (+2), 4 (-0.5), 2 (-3).
+        let (view_back, _, _) = orbit_camera_matrices(180.0, 0.0, 5.0, 35.0, 1.0);
+        let ordered_back = build_draw_list(&baked, &view_back, None);
+        let back_indices: Vec<usize> = ordered_back.iter().map(|o| o.draw_index).collect();
+        assert_eq!(back_indices, vec![1, 3, 0, 4, 2]);
     }
 }

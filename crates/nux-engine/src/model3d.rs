@@ -10,16 +10,16 @@ use std::sync::Arc;
 use nux_kernels::math::mat2d::Mat2D;
 use nuxie_model3d::bake::{
     BakedScene, MAX_BAKED_INDICES, MAX_BAKED_VERTICES, MODEL3D_UBO_BYTE_SIZE,
-    bake_primitive_with_skin, orbit_camera_view_proj, pack_model_globals_ubo, skin_matrices,
-    try_bake_model,
+    bake_primitive_with_skin, orbit_camera_matrices, pack_draw_globals_ubo, skin_matrices,
+    try_bake_model, view_space_depth,
 };
 use nuxie_model3d::{
     Filter as GlFilter, Model, PBR_SHADER_RSTB, Wrap as GlWrap, math as model_math, pose,
 };
 use nuxie_render_api::{
     BlendMode, Factory, ImageSampler, Mat2D as RenderMat2D, Model3dAddressMode, Model3dFilterMode,
-    Model3dGpuCache, Model3dMeshPrimitiveData, Model3dPassDraw, Model3dPassParams,
-    Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData, Renderer,
+    Model3dGpuCache, Model3dImageData, Model3dMeshPrimitiveData, Model3dPassDraw,
+    Model3dPassParams, Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData, Renderer,
 };
 
 use crate::id::{FastMap, Model3dId, NodeIdx};
@@ -759,8 +759,8 @@ impl Model3dTable {
         let pixel_w = (width.round() as u32).clamp(1, 4096);
         let pixel_h = (height.round() as u32).clamp(1, 4096);
         let aspect = (width / height).max(0.01);
-        let (view_proj, eye) =
-            orbit_camera_view_proj(entry.yaw, entry.pitch, entry.distance, entry.fov, aspect);
+        let (view, view_proj, eye) =
+            orbit_camera_matrices(entry.yaw, entry.pitch, entry.distance, entry.fov, aspect);
         let norm_mat = asset.baked.normalization_matrix();
 
         // Evaluate animated node world matrices if an active animation clip matches.
@@ -805,6 +805,8 @@ impl Model3dTable {
             base_color_texture: Option<usize>,
             metallic_roughness_texture: Option<usize>,
             emissive_texture: Option<usize>,
+            normal_texture: Option<usize>,
+            occlusion_texture: Option<usize>,
         }
         let mut draw_meta: Vec<DrawMeta> = Vec::with_capacity(asset.baked.draws.len());
         let mut dynamic_vertex_storage: Vec<Option<Vec<u8>>> =
@@ -853,28 +855,10 @@ impl Model3dTable {
                 .get(draw.mesh_index)
                 .map_or([0.0, 0.0, 0.0], |m| m.local_center);
             let world_center = model_math::transform_point(&model_mat, local_center);
-            let dx = world_center[0] - eye[0];
-            let dy = world_center[1] - eye[1];
-            let dz = world_center[2] - eye[2];
-            let sort_depth = dx * dx + dy * dy + dz * dz;
+            let sort_depth = view_space_depth(&view, world_center);
 
-            ubo_storage.push(pack_model_globals_ubo(
-                &view_proj,
-                &model_mat,
-                eye,
-                exposure,
-                draw.base_color,
-                draw.emissive,
-                draw.metallic,
-                draw.roughness,
-                draw.alpha_mode,
-                draw.alpha_cutoff,
-                tone_map,
-                env_preset,
-                draw.base_uv_xform,
-                draw.mr_uv_xform,
-                draw.emissive_uv_xform,
-                draw.uv_rotations,
+            ubo_storage.push(pack_draw_globals_ubo(
+                draw, &view_proj, &model_mat, eye, exposure, tone_map, env_preset,
             ));
             draw_meta.push(DrawMeta {
                 mesh_index: draw.mesh_index,
@@ -885,6 +869,8 @@ impl Model3dTable {
                 base_color_texture: draw.base_color_texture,
                 metallic_roughness_texture: draw.metallic_roughness_texture,
                 emissive_texture: draw.emissive_texture,
+                normal_texture: draw.normal_texture,
+                occlusion_texture: draw.occlusion_texture,
             });
             dynamic_vertex_storage.push(dyn_verts);
         }
@@ -908,26 +894,37 @@ impl Model3dTable {
             GlFilter::Nearest => Model3dFilterMode::Nearest,
             GlFilter::Linear => Model3dFilterMode::Linear,
         };
-        let texture_views: Vec<Model3dTextureData<'_>> = asset
+        let image_views: Vec<Model3dImageData<'_>> = asset
+            .baked
+            .images
+            .iter()
+            .map(|img| match img {
+                Some(decoded) => Model3dImageData {
+                    width: decoded.width,
+                    height: decoded.height,
+                    rgba_pixels: &decoded.pixels,
+                },
+                None => Model3dImageData {
+                    width: 0,
+                    height: 0,
+                    rgba_pixels: &[],
+                },
+            })
+            .collect();
+
+        let texture_views: Vec<Model3dTextureData> = asset
             .model
             .textures
             .iter()
-            .map(|tex| {
-                let image_bytes = asset
-                    .model
-                    .images
-                    .get(tex.image)
-                    .map(|img| img.bytes.as_slice())
-                    .unwrap_or(&[]);
-                Model3dTextureData {
-                    image_bytes,
-                    sampler: Model3dSamplerSpec {
-                        wrap_u: map_wrap(tex.sampler.wrap_s),
-                        wrap_v: map_wrap(tex.sampler.wrap_t),
-                        min_filter: map_filter(tex.sampler.min_filter),
-                        mag_filter: map_filter(tex.sampler.mag_filter),
-                    },
-                }
+            .map(|tex| Model3dTextureData {
+                image_index: tex.image,
+                sampler: Model3dSamplerSpec {
+                    wrap_u: map_wrap(tex.sampler.wrap_s),
+                    wrap_v: map_wrap(tex.sampler.wrap_t),
+                    min_filter: map_filter(tex.sampler.min_filter),
+                    mag_filter: map_filter(tex.sampler.mag_filter),
+                    mipmap_filter: tex.sampler.mipmap_filter.map(map_filter),
+                },
             })
             .collect();
 
@@ -945,6 +942,8 @@ impl Model3dTable {
                 base_color_texture: meta.base_color_texture,
                 metallic_roughness_texture: meta.metallic_roughness_texture,
                 emissive_texture: meta.emissive_texture,
+                normal_texture: meta.normal_texture,
+                occlusion_texture: meta.occlusion_texture,
             })
             .collect();
 
@@ -952,6 +951,7 @@ impl Model3dTable {
             asset_id: aid,
             pbr_shader_rstb: PBR_SHADER_RSTB,
             primitives: &prim_views,
+            images: &image_views,
             textures: &texture_views,
             draws: &draws,
             width: pixel_w,

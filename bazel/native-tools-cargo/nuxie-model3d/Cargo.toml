@@ -13,5 +13,6 @@ build = false
 path = "lib.rs"
 
 [dependencies]
+"nuxie-image-codec" = { "path" = "../nuxie-image-codec" }
 "serde" = { "version" = "1", "features" = ["derive"] }
 "serde_json" = { "version" = "1", "features" = ["raw_value"] }

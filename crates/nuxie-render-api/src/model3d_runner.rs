@@ -25,27 +25,24 @@ use nuxie_ore_metal::types::{
 use sha2::{Digest, Sha256};
 
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
-use crate::shader_hook_runner::{
-    RetainedTarget, decode_hook_artifact, ensure_retained_target, wrap_image_for_sampling,
-};
+use crate::shader_hook_runner::{RetainedTarget, decode_hook_artifact, ensure_retained_target};
 use crate::{
     Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile,
     GpuCanvasShaderProvenance, GpuCanvasShaderStage, OreContextHandle, RenderCanvasHandle,
-    RenderImage,
 };
 
 const MODEL3D_LABEL: &str = "nuxie.model3d.pbr";
 const MODEL3D_SHADER_ASSET_ID: u32 = u32::MAX - 1;
-const MODEL3D_VERTEX_STRIDE: u32 = 48;
-pub const MODEL3D_UBO_BYTE_SIZE: usize = 304;
+const MODEL3D_VERTEX_STRIDE: u32 = 56;
+pub const MODEL3D_UBO_BYTE_SIZE: usize = 368;
 const ROW_ALIGNMENT: u32 = 256;
 
 /// SHA-256 of the exact repository-embedded, unsigned-enveloped
 /// `crates/nuxie-model3d/shaders/model3d_pbr.rstb` binary. Only bytes matching
 /// this exact digest are granted built-in native Metal/Vulkan provenance.
 const BUILTIN_MODEL3D_PBR_SHA256: [u8; 32] = [
-    0x25, 0xf6, 0x3d, 0x83, 0xf2, 0x8a, 0xa5, 0xc1, 0xb9, 0xfe, 0x59, 0xa7, 0x13, 0x94, 0xb1, 0x22,
-    0x1d, 0xf5, 0x23, 0xb1, 0xa4, 0x52, 0xdf, 0x65, 0xa7, 0x52, 0x60, 0xdd, 0x22, 0x7c, 0xb2, 0xa0,
+    0xc3, 0xe9, 0xc2, 0xe6, 0x7c, 0xa4, 0x77, 0x26, 0x80, 0xfe, 0x36, 0x1a, 0xc5, 0x58, 0xbc, 0xdf,
+    0xdf, 0x54, 0x89, 0xcd, 0xc8, 0x61, 0x22, 0x18, 0x58, 0x40, 0x3c, 0xec, 0x96, 0x6c, 0xd3, 0xa6,
 ];
 
 /// glTF texture address mode mapped to ORE `WrapMode`.
@@ -66,17 +63,42 @@ pub enum Model3dFilterMode {
 }
 
 /// Sampler parameters for one glTF texture.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Model3dSamplerSpec {
     pub wrap_u: Model3dAddressMode,
     pub wrap_v: Model3dAddressMode,
     pub min_filter: Model3dFilterMode,
     pub mag_filter: Model3dFilterMode,
+    /// Mipmap filter mode (`None` disables mipmapping via `maxLod = 0.0`).
+    pub mipmap_filter: Option<Model3dFilterMode>,
 }
 
-/// Encoded glTF image bytes + sampler settings for one texture slot.
-pub struct Model3dTextureData<'a> {
-    pub image_bytes: &'a [u8],
+impl Default for Model3dSamplerSpec {
+    fn default() -> Self {
+        Self {
+            wrap_u: Model3dAddressMode::Repeat,
+            wrap_v: Model3dAddressMode::Repeat,
+            min_filter: Model3dFilterMode::Linear,
+            mag_filter: Model3dFilterMode::Linear,
+            mipmap_filter: Some(Model3dFilterMode::Linear),
+        }
+    }
+}
+
+/// Decoded straight-alpha RGBA8 pixels for one deduplicated glTF image.
+#[derive(Clone, Copy, Debug)]
+pub struct Model3dImageData<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly-packed straight-alpha RGBA8 pixels (`width * height * 4` bytes).
+    pub rgba_pixels: &'a [u8],
+}
+
+/// glTF texture slot referencing a deduplicated image index + sampler settings.
+#[derive(Clone, Copy, Debug)]
+pub struct Model3dTextureData {
+    /// Index into [`Model3dPassParams::images`].
+    pub image_index: usize,
     pub sampler: Model3dSamplerSpec,
 }
 
@@ -96,7 +118,7 @@ pub struct Model3dPassDraw<'a> {
     /// `true` when the draw's node transform has negative determinant (mirrors
     /// triangle winding, requiring clockwise front-face culling).
     pub mirrored: bool,
-    /// Squared distance from the camera to this draw's world-space centroid,
+    /// Positive view-space Z depth (`-view_z`; larger = farther from camera),
     /// used to sort alpha-blended draws back-to-front.
     pub sort_depth: f32,
     /// Optional per-frame dynamic vertex override (e.g. skinned mesh deformation).
@@ -107,6 +129,10 @@ pub struct Model3dPassDraw<'a> {
     pub metallic_roughness_texture: Option<usize>,
     /// Optional index into [`Model3dPassParams::textures`] for `emissiveTexture`.
     pub emissive_texture: Option<usize>,
+    /// Optional index into [`Model3dPassParams::textures`] for `normalTexture`.
+    pub normal_texture: Option<usize>,
+    /// Optional index into [`Model3dPassParams::textures`] for `occlusionTexture`.
+    pub occlusion_texture: Option<usize>,
 }
 
 /// Inputs for executing one `<model3d>` PBR pass on ORE.
@@ -114,7 +140,9 @@ pub struct Model3dPassParams<'a> {
     pub asset_id: u32,
     pub pbr_shader_rstb: &'a [u8],
     pub primitives: &'a [Model3dMeshPrimitiveData<'a>],
-    pub textures: &'a [Model3dTextureData<'a>],
+    /// Deduplicated straight-alpha RGBA8 images indexed by `Model3dTextureData::image_index`.
+    pub images: &'a [Model3dImageData<'a>],
+    pub textures: &'a [Model3dTextureData],
     pub draws: &'a [Model3dPassDraw<'a>],
     pub width: u32,
     pub height: u32,
@@ -126,14 +154,19 @@ struct UploadedPrimitive {
     index_count: u32,
 }
 
-struct UploadedModelTexture {
-    _image: Rc<dyn RenderImage>,
+struct UploadedModelImage {
+    _texture: AnyResourceHandle,
     view: AnyResourceHandle,
+}
+
+struct UploadedModelTexture {
+    image_index: usize,
     sampler: AnyResourceHandle,
 }
 
 struct UploadedModelAsset {
     primitives: Vec<Option<UploadedPrimitive>>,
+    images: Vec<Option<UploadedModelImage>>,
     textures: Vec<Option<UploadedModelTexture>>,
 }
 
@@ -200,6 +233,7 @@ pub struct Model3dGpuCache {
     pipelines: Option<CompiledPbrPipelines>,
     uploaded_assets: HashMap<u32, UploadedModelAsset>,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
+    fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_sampler: Option<AnyResourceHandle>,
 }
 
@@ -216,6 +250,7 @@ impl Model3dGpuCache {
         self.pipelines = None;
         self.uploaded_assets.clear();
         self.fallback_white_tex = None;
+        self.fallback_normal_tex = None;
         self.fallback_sampler = None;
     }
 
@@ -257,21 +292,9 @@ impl Model3dGpuCache {
             return Ok(None);
         };
 
-        // Upload mesh buffers and decode embedded glTF PBR textures for `asset_id`
-        // once (preserving 1:1 indices) and reuse across all frames and instances.
+        // Upload mesh buffers and deduplicated straight-alpha RGBA8 glTF images
+        // (with mipmap chains) for `asset_id` once and reuse across all frames.
         if !self.uploaded_assets.contains_key(&params.asset_id) {
-            let decoded_images: Vec<Option<Rc<dyn RenderImage>>> = params
-                .textures
-                .iter()
-                .map(|tex| {
-                    if tex.image_bytes.is_empty() {
-                        None
-                    } else {
-                        factory.decode_image(tex.image_bytes).ok().map(Rc::from)
-                    }
-                })
-                .collect();
-
             let mut ctx = ore.borrow_mut();
             let mut uploaded_prims = Vec::with_capacity(params.primitives.len());
             for prim in params.primitives {
@@ -309,17 +332,32 @@ impl Model3dGpuCache {
                 }));
             }
 
+            let mut uploaded_images = Vec::with_capacity(params.images.len());
+            for img in params.images {
+                let uploaded_img =
+                    if img.width == 0 || img.height == 0 || img.rgba_pixels.is_empty() {
+                        None
+                    } else {
+                        upload_rgba_texture_with_mipmaps(&mut *ctx, *img).ok()
+                    };
+                uploaded_images.push(uploaded_img);
+            }
+
             let mut uploaded_textures = Vec::with_capacity(params.textures.len());
-            for (tex, decoded) in params.textures.iter().zip(decoded_images) {
-                let uploaded_tex = decoded.and_then(|image| {
-                    let view = wrap_image_for_sampling(&mut *ctx, image.as_ref())?;
-                    let sampler = make_model3d_sampler(&mut *ctx, tex.sampler).ok()?;
-                    Some(UploadedModelTexture {
-                        _image: image,
-                        view,
-                        sampler,
-                    })
-                });
+            for tex in params.textures {
+                let uploaded_tex = if uploaded_images
+                    .get(tex.image_index)
+                    .is_some_and(Option::is_some)
+                {
+                    make_model3d_sampler(&mut *ctx, tex.sampler)
+                        .ok()
+                        .map(|sampler| UploadedModelTexture {
+                            image_index: tex.image_index,
+                            sampler,
+                        })
+                } else {
+                    None
+                };
                 uploaded_textures.push(uploaded_tex);
             }
 
@@ -327,6 +365,7 @@ impl Model3dGpuCache {
                 params.asset_id,
                 UploadedModelAsset {
                     primitives: uploaded_prims,
+                    images: uploaded_images,
                     textures: uploaded_textures,
                 },
             );
@@ -341,38 +380,45 @@ impl Model3dGpuCache {
         }
 
         // Order draws: opaque/masked first, then alpha-blended sorted back-to-front
-        // (descending `sort_depth` = farther from camera drawn first).
-        let mut ordered_indices: Vec<usize> = (0..params.draws.len()).collect();
-        ordered_indices.sort_by(|&a, &b| {
-            let da = &params.draws[a];
-            let db = &params.draws[b];
-            match da.alpha_blend.cmp(&db.alpha_blend) {
-                Ordering::Equal if da.alpha_blend => db
-                    .sort_depth
-                    .partial_cmp(&da.sort_depth)
-                    .unwrap_or(Ordering::Equal),
-                other => other,
-            }
-        });
+        // (descending view-space Z depth = farther from camera drawn first).
+        let ordered_indices = sort_pass_draw_indices(params.draws);
 
         let bind_groups: Vec<AnyResourceHandle> = {
             let mut ctx = ore.borrow_mut();
             ensure_depth_target(&mut *ctx, &mut state.depth, params.width, params.height)?;
             if self.fallback_white_tex.is_none() {
-                self.fallback_white_tex = Some(make_fallback_white_texture(&mut *ctx)?);
+                self.fallback_white_tex = Some(make_solid_1x1_texture(
+                    &mut *ctx,
+                    [255, 255, 255, 255],
+                    "nux.model3d.fallback_white",
+                )?);
+            }
+            if self.fallback_normal_tex.is_none() {
+                self.fallback_normal_tex = Some(make_solid_1x1_texture(
+                    &mut *ctx,
+                    [128, 128, 255, 255],
+                    "nux.model3d.fallback_normal",
+                )?);
             }
             if self.fallback_sampler.is_none() {
                 self.fallback_sampler = Some(make_model3d_sampler(
                     &mut *ctx,
-                    Model3dSamplerSpec::default(),
+                    Model3dSamplerSpec {
+                        mipmap_filter: None,
+                        ..Model3dSamplerSpec::default()
+                    },
                 )?);
             }
-            let Some((_, fallback_view)) = self.fallback_white_tex.as_ref() else {
+            let Some((_, fallback_white_view)) = self.fallback_white_tex.as_ref() else {
+                return Ok(None);
+            };
+            let Some((_, fallback_normal_view)) = self.fallback_normal_tex.as_ref() else {
                 return Ok(None);
             };
             let Some(fallback_sampler) = self.fallback_sampler.as_ref() else {
                 return Ok(None);
             };
+            let asset_images = &uploaded_asset.images;
             let asset_textures = &uploaded_asset.textures;
 
             while state.draw_ubos.len() < ordered_indices.len() {
@@ -432,19 +478,27 @@ impl Model3dGpuCache {
                     offset: 0,
                     size: 0,
                 }];
-                let resolve_tex = |idx: Option<usize>| -> (&AnyResourceHandle, &AnyResourceHandle) {
+                let resolve_tex = |idx: Option<usize>, use_normal_fallback: bool| {
                     if let Some(t) = idx
                         .and_then(|i| asset_textures.get(i))
                         .and_then(|o| o.as_ref())
+                        && let Some(img) = asset_images.get(t.image_index).and_then(|o| o.as_ref())
                     {
-                        (&t.view, &t.sampler)
+                        (&img.view, &t.sampler)
                     } else {
+                        let fallback_view = if use_normal_fallback {
+                            fallback_normal_view
+                        } else {
+                            fallback_white_view
+                        };
                         (fallback_view, fallback_sampler)
                     }
                 };
-                let (base_view, base_samp) = resolve_tex(draw.base_color_texture);
-                let (mr_view, mr_samp) = resolve_tex(draw.metallic_roughness_texture);
-                let (em_view, em_samp) = resolve_tex(draw.emissive_texture);
+                let (base_view, base_samp) = resolve_tex(draw.base_color_texture, false);
+                let (mr_view, mr_samp) = resolve_tex(draw.metallic_roughness_texture, false);
+                let (em_view, em_samp) = resolve_tex(draw.emissive_texture, false);
+                let (normal_view, normal_samp) = resolve_tex(draw.normal_texture, true);
+                let (occ_view, occ_samp) = resolve_tex(draw.occlusion_texture, false);
                 let tex_entries = [
                     TexEntry {
                         slot: 1,
@@ -458,19 +512,35 @@ impl Model3dGpuCache {
                         slot: 3,
                         view: Some(em_view),
                     },
+                    TexEntry {
+                        slot: 4,
+                        view: Some(normal_view),
+                    },
+                    TexEntry {
+                        slot: 5,
+                        view: Some(occ_view),
+                    },
                 ];
                 let samp_entries = [
                     SampEntry {
-                        slot: 4,
+                        slot: 6,
                         sampler: Some(base_samp),
                     },
                     SampEntry {
-                        slot: 5,
+                        slot: 7,
                         sampler: Some(mr_samp),
                     },
                     SampEntry {
-                        slot: 6,
+                        slot: 8,
                         sampler: Some(em_samp),
+                    },
+                    SampEntry {
+                        slot: 9,
+                        sampler: Some(normal_samp),
+                    },
+                    SampEntry {
+                        slot: 10,
+                        sampler: Some(occ_samp),
                     },
                 ];
                 ctx.clearLastError();
@@ -588,24 +658,173 @@ fn map_filter_mode(mode: Model3dFilterMode) -> Filter {
     }
 }
 
+fn sampler_desc_for_spec(spec: Model3dSamplerSpec) -> SamplerDesc<'static> {
+    let (mipmap_filter, max_lod) = match spec.mipmap_filter {
+        Some(filter) => (map_filter_mode(filter), 32.0),
+        None => (Filter::nearest, 0.0),
+    };
+    SamplerDesc {
+        minFilter: map_filter_mode(spec.min_filter),
+        magFilter: map_filter_mode(spec.mag_filter),
+        mipmapFilter: mipmap_filter,
+        wrapU: map_wrap_mode(spec.wrap_u),
+        wrapV: map_wrap_mode(spec.wrap_v),
+        maxLod: max_lod,
+        ..SamplerDesc::default()
+    }
+}
+
 fn make_model3d_sampler(
     ctx: &mut dyn ContextApi,
     spec: Model3dSamplerSpec,
 ) -> Result<AnyResourceHandle, String> {
     ctx.clearLastError();
-    ctx.makeSampler(&SamplerDesc {
-        minFilter: map_filter_mode(spec.min_filter),
-        magFilter: map_filter_mode(spec.mag_filter),
-        wrapU: map_wrap_mode(spec.wrap_u),
-        wrapV: map_wrap_mode(spec.wrap_v),
-        maxLod: 0.0,
-        ..SamplerDesc::default()
-    })
-    .ok_or_else(|| format!("model3d sampler failed: {}", ctx.lastError()))
+    let desc = sampler_desc_for_spec(spec);
+    ctx.makeSampler(&desc)
+        .ok_or_else(|| format!("model3d sampler failed: {}", ctx.lastError()))
 }
 
-fn make_fallback_white_texture(
+fn sort_pass_draw_indices(draws: &[Model3dPassDraw<'_>]) -> Vec<usize> {
+    let mut ordered: Vec<usize> = (0..draws.len()).collect();
+    ordered.sort_by(|&a, &b| {
+        let da = &draws[a];
+        let db = &draws[b];
+        match da.alpha_blend.cmp(&db.alpha_blend) {
+            Ordering::Equal if da.alpha_blend => db.sort_depth.total_cmp(&da.sort_depth),
+            other => other,
+        }
+    });
+    ordered
+}
+
+fn mip_level_count(width: u32, height: u32) -> u32 {
+    let max_dim = width.max(height);
+    if max_dim <= 1 { 1 } else { max_dim.ilog2() + 1 }
+}
+
+fn downsample_rgba_2x(src: &[u8], width: u32, height: u32) -> (u32, u32, Vec<u8>) {
+    let nw = (width / 2).max(1);
+    let nh = (height / 2).max(1);
+    let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for y in 0..nh {
+        let sy_start = y * 2;
+        let sy_end = if y + 1 == nh { height } else { (y + 1) * 2 };
+        for x in 0..nw {
+            let sx_start = x * 2;
+            let sx_end = if x + 1 == nw { width } else { (x + 1) * 2 };
+            let mut sums = [0u32; 4];
+            let mut count = 0u32;
+            for sy in sy_start..sy_end {
+                for sx in sx_start..sx_end {
+                    let i = ((sy * width + sx) * 4) as usize;
+                    for c in 0..4 {
+                        sums[c] += u32::from(src[i + c]);
+                    }
+                    count += 1;
+                }
+            }
+            let di = ((y * nw + x) * 4) as usize;
+            let half = count / 2;
+            for c in 0..4 {
+                dst[di + c] = ((sums[c] + half) / count) as u8;
+            }
+        }
+    }
+    (nw, nh, dst)
+}
+
+fn upload_rgba_mip(
+    tex: &AnyResourceHandle,
+    mip_level: u32,
+    width: u32,
+    height: u32,
+    rgba_pixels: &[u8],
+) -> Result<(), String> {
+    let unpadded_row = width
+        .checked_mul(4)
+        .ok_or_else(|| "model3d texture row byte overflow".to_owned())?;
+    let aligned_row = unpadded_row.div_ceil(ROW_ALIGNMENT) * ROW_ALIGNMENT;
+    let total_bytes = (aligned_row as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "model3d texture upload size overflow".to_owned())?;
+    let mut padded = vec![0u8; total_bytes];
+    for y in 0..height as usize {
+        let src_start = y * (unpadded_row as usize);
+        let dst_start = y * (aligned_row as usize);
+        padded[dst_start..dst_start + (unpadded_row as usize)]
+            .copy_from_slice(&rgba_pixels[src_start..src_start + (unpadded_row as usize)]);
+    }
+    tex.upload(&TextureDataDesc {
+        data: Some(&padded),
+        bytesPerRow: aligned_row,
+        rowsPerImage: height,
+        mipLevel: mip_level,
+        width,
+        height,
+        ..TextureDataDesc::default()
+    })
+    .map_err(|e| format!("model3d texture mip {mip_level} upload failed: {e:?}"))
+}
+
+fn upload_rgba_texture_with_mipmaps(
     ctx: &mut dyn ContextApi,
+    img: Model3dImageData<'_>,
+) -> Result<UploadedModelImage, String> {
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "model3d texture size overflow".to_owned())?;
+    if img.width == 0 || img.height == 0 || img.rgba_pixels.len() != expected {
+        return Err("model3d texture pixel buffer does not match dimensions".to_owned());
+    }
+    let mip_count = mip_level_count(img.width, img.height);
+    ctx.clearLastError();
+    let tex = ctx
+        .makeTexture(&TextureDesc {
+            width: img.width,
+            height: img.height,
+            format: TextureFormat::rgba8unorm,
+            numMipmaps: mip_count,
+            label: Some("nux.model3d.texture"),
+            ..TextureDesc::default()
+        })
+        .ok_or_else(|| format!("model3d texture create failed: {}", ctx.lastError()))?;
+
+    upload_rgba_mip(&tex, 0, img.width, img.height, img.rgba_pixels)?;
+    let mut cur_w = img.width;
+    let mut cur_h = img.height;
+    let mut cur_pixels: Vec<u8> = Vec::new();
+    for level in 1..mip_count {
+        let src: &[u8] = if level == 1 {
+            img.rgba_pixels
+        } else {
+            &cur_pixels
+        };
+        let (nw, nh, next_pixels) = downsample_rgba_2x(src, cur_w, cur_h);
+        upload_rgba_mip(&tex, level, nw, nh, &next_pixels)?;
+        cur_w = nw;
+        cur_h = nh;
+        cur_pixels = next_pixels;
+    }
+
+    ctx.clearLastError();
+    let view = ctx
+        .makeTextureView(&TextureViewDesc {
+            texture: Some(&tex),
+            mipCount: mip_count,
+            ..TextureViewDesc::default()
+        })
+        .ok_or_else(|| format!("model3d texture view failed: {}", ctx.lastError()))?;
+    Ok(UploadedModelImage {
+        _texture: tex,
+        view,
+    })
+}
+
+fn make_solid_1x1_texture(
+    ctx: &mut dyn ContextApi,
+    rgba: [u8; 4],
+    label: &str,
 ) -> Result<(AnyResourceHandle, AnyResourceHandle), String> {
     ctx.clearLastError();
     let tex = ctx
@@ -614,12 +833,12 @@ fn make_fallback_white_texture(
             height: 1,
             format: TextureFormat::rgba8unorm,
             numMipmaps: 1,
-            label: Some("nux.model3d.fallback_white"),
+            label: Some(label),
             ..TextureDesc::default()
         })
         .ok_or_else(|| format!("model3d fallback texture failed: {}", ctx.lastError()))?;
     let mut padded = vec![0u8; ROW_ALIGNMENT as usize];
-    padded[0..4].copy_from_slice(&[255, 255, 255, 255]);
+    padded[0..4].copy_from_slice(&rgba);
     tex.upload(&TextureDataDesc {
         data: Some(&padded),
         bytesPerRow: ROW_ALIGNMENT,
@@ -762,6 +981,12 @@ fn compile_pbr_pipelines(
             format: VertexFormat::float4,
             pad: [0; 3],
         },
+        VertexAttribute {
+            offset: 48,
+            shaderSlot: 4,
+            format: VertexFormat::float2,
+            pad: [0; 3],
+        },
     ];
     let buffers = [VertexBufferLayout {
         stride: MODEL3D_VERTEX_STRIDE,
@@ -878,5 +1103,108 @@ mod tests {
             decode_builtin_pbr_artifact(&tampered, GpuCanvasShaderProfile::TrustedVulkanSpirV)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ubo_and_vertex_stride_match_nuxie_model3d() {
+        assert_eq!(
+            MODEL3D_UBO_BYTE_SIZE,
+            nuxie_model3d::bake::MODEL3D_UBO_BYTE_SIZE
+        );
+        assert_eq!(
+            MODEL3D_VERTEX_STRIDE as usize,
+            nuxie_model3d::bake::PbrVertex::STRIDE_BYTES
+        );
+    }
+
+    #[test]
+    fn maps_all_gltf_mipmap_sampler_modes_accurately() {
+        let non_mip = sampler_desc_for_spec(Model3dSamplerSpec {
+            wrap_u: Model3dAddressMode::ClampToEdge,
+            wrap_v: Model3dAddressMode::MirroredRepeat,
+            min_filter: Model3dFilterMode::Nearest,
+            mag_filter: Model3dFilterMode::Linear,
+            mipmap_filter: None,
+        });
+        assert!(matches!(non_mip.minFilter, Filter::nearest));
+        assert!(matches!(non_mip.magFilter, Filter::linear));
+        assert!(matches!(non_mip.mipmapFilter, Filter::nearest));
+        assert_eq!(non_mip.maxLod, 0.0);
+        assert!(matches!(non_mip.wrapU, WrapMode::clampToEdge));
+        assert!(matches!(non_mip.wrapV, WrapMode::mirrorRepeat));
+
+        let trilinear = sampler_desc_for_spec(Model3dSamplerSpec {
+            wrap_u: Model3dAddressMode::Repeat,
+            wrap_v: Model3dAddressMode::Repeat,
+            min_filter: Model3dFilterMode::Linear,
+            mag_filter: Model3dFilterMode::Linear,
+            mipmap_filter: Some(Model3dFilterMode::Linear),
+        });
+        assert!(matches!(trilinear.minFilter, Filter::linear));
+        assert!(matches!(trilinear.mipmapFilter, Filter::linear));
+        assert_eq!(trilinear.maxLod, 32.0);
+
+        let nearest_mip_linear = sampler_desc_for_spec(Model3dSamplerSpec {
+            min_filter: Model3dFilterMode::Nearest,
+            mag_filter: Model3dFilterMode::Nearest,
+            mipmap_filter: Some(Model3dFilterMode::Linear),
+            ..Model3dSamplerSpec::default()
+        });
+        assert!(matches!(nearest_mip_linear.minFilter, Filter::nearest));
+        assert!(matches!(nearest_mip_linear.mipmapFilter, Filter::linear));
+        assert_eq!(nearest_mip_linear.maxLod, 32.0);
+
+        let linear_mip_nearest = sampler_desc_for_spec(Model3dSamplerSpec {
+            min_filter: Model3dFilterMode::Linear,
+            mag_filter: Model3dFilterMode::Linear,
+            mipmap_filter: Some(Model3dFilterMode::Nearest),
+            ..Model3dSamplerSpec::default()
+        });
+        assert!(matches!(linear_mip_nearest.minFilter, Filter::linear));
+        assert!(matches!(linear_mip_nearest.mipmapFilter, Filter::nearest));
+        assert_eq!(linear_mip_nearest.maxLod, 32.0);
+    }
+
+    #[test]
+    fn mip_level_count_and_straight_alpha_box_downsample() {
+        assert_eq!(mip_level_count(1, 1), 1);
+        assert_eq!(mip_level_count(2, 2), 2);
+        assert_eq!(mip_level_count(4, 2), 3);
+        assert_eq!(mip_level_count(256, 256), 9);
+
+        let pixels = [
+            100u8, 0, 0, 0, 200, 0, 0, 100, // row 0
+            100, 0, 0, 200, 200, 0, 0, 100, // row 1
+        ];
+        let (nw, nh, down) = downsample_rgba_2x(&pixels, 2, 2);
+        assert_eq!((nw, nh), (1, 1));
+        assert_eq!(down, vec![150, 0, 0, 100]);
+    }
+
+    #[test]
+    fn sort_pass_draw_indices_keeps_opaque_first_and_sorts_blend_back_to_front() {
+        let ubo = [0u8; MODEL3D_UBO_BYTE_SIZE];
+        let mk = |alpha_blend: bool, sort_depth: f32| Model3dPassDraw {
+            primitive_index: 0,
+            ubo_bytes: &ubo,
+            alpha_blend,
+            double_sided: false,
+            mirrored: false,
+            sort_depth,
+            dynamic_vertex_bytes: None,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+        };
+        let draws = [
+            mk(true, 2.0),  // 0: near blend
+            mk(false, 9.0), // 1: opaque
+            mk(true, 10.0), // 2: far blend
+            mk(false, 1.0), // 3: opaque/mask
+            mk(true, 5.5),  // 4: mid blend
+        ];
+        assert_eq!(sort_pass_draw_indices(&draws), vec![1, 3, 2, 4, 0]);
     }
 }

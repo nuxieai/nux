@@ -5,32 +5,41 @@
 struct ModelGlobals {
     view_proj: mat4x4<f32>,
     model: mat4x4<f32>,
-    camera_pos: vec4<f32>,      // xyz = eye, w = exposure
-    base_color: vec4<f32>,      // rgba factor
-    emissive_mr: vec4<f32>,     // xyz = emissive, w = metallic
-    surface: vec4<f32>,         // x = roughness, y = alpha_cutoff, z = tone_map (0=AgX,1=ACES,2=Linear), w = alpha_mode (0=Opaque,1=Mask,2=Blend)
-    key_color: vec4<f32>,       // xyz = key light rgb, w = key intensity
-    fill_color: vec4<f32>,      // xyz = fill light rgb, w = fill intensity
-    rim_color: vec4<f32>,       // xyz = rim/sky rgb, w = ambient intensity
-    base_uv_xform: vec4<f32>,   // xy = offset, zw = scale
-    mr_uv_xform: vec4<f32>,     // xy = offset, zw = scale
-    emissive_uv_xform: vec4<f32>, // xy = offset, zw = scale
-    uv_rotations: vec4<f32>,    // x = base_rot, y = mr_rot, z = emissive_rot, w = unused
+    camera_pos: vec4<f32>,         // xyz = eye, w = exposure
+    base_color: vec4<f32>,         // rgba factor
+    emissive_mr: vec4<f32>,        // xyz = emissive, w = metallic
+    surface: vec4<f32>,            // x = roughness, y = alpha_cutoff, z = tone_map (0=AgX,1=ACES,2=Linear), w = alpha_mode (0=Opaque,1=Mask,2=Blend)
+    key_color: vec4<f32>,          // xyz = key light rgb, w = key intensity
+    fill_color: vec4<f32>,         // xyz = fill light rgb, w = fill intensity
+    rim_color: vec4<f32>,          // xyz = rim/sky rgb, w = ambient intensity
+    base_uv_xform: vec4<f32>,      // xy = offset, zw = scale
+    mr_uv_xform: vec4<f32>,        // xy = offset, zw = scale
+    emissive_uv_xform: vec4<f32>,  // xy = offset, zw = scale
+    normal_uv_xform: vec4<f32>,    // xy = offset, zw = scale
+    occlusion_uv_xform: vec4<f32>, // xy = offset, zw = scale
+    uv_rotations: vec4<f32>,       // x = base_rot, y = mr_rot, z = emissive_rot, w = normal_rot
+    pbr_extra: vec4<f32>,          // x = occlusion_rot, y = normal_scale, z = occlusion_strength, w = occlusion_tex_coord (0 or 1)
+    uv_sets: vec4<f32>,            // x = base_tc, y = mr_tc, z = emissive_tc, w = normal_tc (0.0 or 1.0)
 };
 
 @group(0) @binding(0) var<uniform> u: ModelGlobals;
 @group(0) @binding(1) var base_color_tex: texture_2d<f32>;
 @group(0) @binding(2) var mr_tex: texture_2d<f32>;
 @group(0) @binding(3) var emissive_tex: texture_2d<f32>;
-@group(0) @binding(4) var base_color_sampler: sampler;
-@group(0) @binding(5) var mr_sampler: sampler;
-@group(0) @binding(6) var emissive_sampler: sampler;
+@group(0) @binding(4) var normal_tex: texture_2d<f32>;
+@group(0) @binding(5) var occlusion_tex: texture_2d<f32>;
+@group(0) @binding(6) var base_color_sampler: sampler;
+@group(0) @binding(7) var mr_sampler: sampler;
+@group(0) @binding(8) var emissive_sampler: sampler;
+@group(0) @binding(9) var normal_sampler: sampler;
+@group(0) @binding(10) var occlusion_sampler: sampler;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
+    @location(4) uv1: vec2<f32>,
 };
 
 struct VertexOut {
@@ -39,6 +48,7 @@ struct VertexOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
+    @location(4) uv1: vec2<f32>,
 };
 
 @vertex
@@ -67,7 +77,12 @@ fn vs_main(in: VertexIn) -> VertexOut {
     out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), wn / wn_len, wn_len > 1e-6);
     out.uv = in.uv;
     out.color = in.color;
+    out.uv1 = in.uv1;
     return out;
+}
+
+fn select_uv(uv0: vec2<f32>, uv1: vec2<f32>, set_idx: f32) -> vec2<f32> {
+    return select(uv0, uv1, set_idx > 0.5);
 }
 
 fn transform_uv(uv: vec2<f32>, xform: vec4<f32>, rot: f32) -> vec2<f32> {
@@ -80,6 +95,48 @@ fn transform_uv(uv: vec2<f32>, xform: vec4<f32>, rot: f32) -> vec2<f32> {
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+fn perturb_normal(
+    n: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    tex_sample: vec3<f32>,
+    scale: f32,
+) -> vec3<f32> {
+    if abs(scale) < 1e-6 {
+        return n;
+    }
+    let det = duv1.x * duv2.y - duv2.x * duv1.y;
+    if abs(det) <= 1e-20 {
+        return n;
+    }
+    let s = select(-1.0, 1.0, det > 0.0);
+    let t_raw = (dp1 * duv2.y - dp2 * duv1.y) * s;
+    let b_raw = (dp2 * duv1.x - dp1 * duv2.x) * s;
+    let t_ortho = t_raw - n * dot(n, t_raw);
+    let b_ortho = b_raw - n * dot(n, b_raw);
+    let t_len = length(t_ortho);
+    let b_len = length(b_ortho);
+    if t_len <= 1e-12 || b_len <= 1e-12 {
+        return n;
+    }
+    let t = t_ortho / t_len;
+    let b = b_ortho / b_len;
+    let map_n_raw = vec3<f32>(
+        (tex_sample.xy * 2.0 - vec2<f32>(1.0)) * scale,
+        tex_sample.z * 2.0 - 1.0,
+    );
+    let map_len = length(map_n_raw);
+    if map_len <= 1e-6 {
+        return n;
+    }
+    let map_n = map_n_raw / map_len;
+    let perturbed = t * map_n.x + b * map_n.y + n * map_n.z;
+    let plen = length(perturbed);
+    return select(n, perturbed / plen, plen > 1e-6);
 }
 
 fn ggx_distribution(ndoth: f32, roughness: f32) -> f32 {
@@ -159,8 +216,25 @@ fn tonemap_agx(color: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    let base_uv = transform_uv(in.uv, u.base_uv_xform, u.uv_rotations.x);
+    let base_uv = transform_uv(select_uv(in.uv, in.uv1, u.uv_sets.x), u.base_uv_xform, u.uv_rotations.x);
+    let mr_uv = transform_uv(select_uv(in.uv, in.uv1, u.uv_sets.y), u.mr_uv_xform, u.uv_rotations.y);
+    let em_uv = transform_uv(select_uv(in.uv, in.uv1, u.uv_sets.z), u.emissive_uv_xform, u.uv_rotations.z);
+    let normal_uv = transform_uv(select_uv(in.uv, in.uv1, u.uv_sets.w), u.normal_uv_xform, u.uv_rotations.w);
+    let occ_uv = transform_uv(select_uv(in.uv, in.uv1, u.pbr_extra.w), u.occlusion_uv_xform, u.pbr_extra.x);
+
+    // Sample all textures and compute screen-space derivatives in uniform control
+    // flow before any AlphaMode::Mask discard.
     let base_sample = textureSample(base_color_tex, base_color_sampler, base_uv);
+    let mr_sample = textureSample(mr_tex, mr_sampler, mr_uv);
+    let em_sample = textureSample(emissive_tex, emissive_sampler, em_uv);
+    let normal_sample = textureSample(normal_tex, normal_sampler, normal_uv);
+    let occ_sample = textureSample(occlusion_tex, occlusion_sampler, occ_uv);
+
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let duv1 = dpdx(normal_uv);
+    let duv2 = dpdy(normal_uv);
+
     let base = vec4<f32>(srgb_to_linear(base_sample.rgb), base_sample.a) * u.base_color * in.color;
 
     let cutoff = u.surface.y;
@@ -169,16 +243,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         discard;
     }
 
-    let mr_uv = transform_uv(in.uv, u.mr_uv_xform, u.uv_rotations.y);
-    let mr_sample = textureSample(mr_tex, mr_sampler, mr_uv);
-
-    let em_uv = transform_uv(in.uv, u.emissive_uv_xform, u.uv_rotations.z);
-    let em_sample = textureSample(emissive_tex, emissive_sampler, em_uv);
-
     var n = normalize(in.world_normal);
+    n = perturb_normal(n, dp1, dp2, duv1, duv2, normal_sample.rgb, u.pbr_extra.y);
     if !is_front {
         n = -n;
     }
+
     let v = normalize(u.camera_pos.xyz - in.world_pos);
     let metallic = clamp(u.emissive_mr.w * mr_sample.b, 0.0, 1.0);
     let roughness = clamp(u.surface.x * mr_sample.g, 0.06, 1.0);
@@ -195,14 +265,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
     color += eval_light(n, v, l_fill, u.fill_color.rgb * u.fill_color.w, albedo, metallic, roughness, f0);
     color += eval_light(n, v, l_rim, u.rim_color.rgb * u.rim_color.w, albedo, metallic, roughness, f0);
 
-    // Hemisphere studio ambient + Fresnel grazing reflection.
+    // Hemisphere studio ambient + Fresnel grazing reflection modulated by AO.
     let up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
     let hemi = mix(u.fill_color.rgb * 0.16, u.rim_color.rgb * 0.34, up);
     let fresnel = schlick_fresnel(max(dot(n, v), 0.0), f0);
     let env_spec = fresnel * hemi * (1.0 - roughness * 0.65);
     let env_diff = (1.0 - metallic) * albedo * hemi * 0.55;
+    let ao = mix(1.0, occ_sample.r, clamp(u.pbr_extra.z, 0.0, 1.0));
     let emissive = srgb_to_linear(em_sample.rgb) * u.emissive_mr.xyz;
-    color += env_diff + env_spec + emissive;
+    color += (env_diff + env_spec) * ao + emissive;
 
     let exposed = color * u.camera_pos.w;
     let tm = u.surface.z;
