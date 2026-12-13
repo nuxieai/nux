@@ -186,76 +186,128 @@ export const webGpuPlatform = Object.freeze({
 globalThis.__nuxieWebGpuPlatform = webGpuPlatform;
 
 export function createWebGpuImports(getWasm) {
-  const objects = new Map();
+  // Dense handle table indexed by `handle >>> 2` (handles remain 4-byte
+  // aligned, non-zero, matching the prior Map-based ABI with O(1) array lookup
+  // and slot reuse).
+  const entries = [undefined];
+  const freeSlots = [];
   const mappedRanges = new Map();
-  let nextHandle = 4;
   let nextFuture = 1n;
 
+  const textDecoder = new TextDecoder();
+  const textEncoder = new TextEncoder();
+
   const wasm = () => getWasm();
-  const memory = () => wasm().memory.buffer;
-  const u8 = () => new Uint8Array(memory());
-  const u16 = () => new Uint16Array(memory());
-  const u32 = () => new Uint32Array(memory());
-  const i32 = () => new Int32Array(memory());
-  const f32 = () => new Float32Array(memory());
-  const f64 = () => new Float64Array(memory());
+  let cachedBuffer = null;
+  let viewU8 = null;
+  let viewU16 = null;
+  let viewU32 = null;
+  let viewI32 = null;
+  let viewF32 = null;
+  let viewF64 = null;
+  const syncViews = () => {
+    const buffer = wasm().memory.buffer;
+    if (buffer !== cachedBuffer) {
+      cachedBuffer = buffer;
+      viewU8 = new Uint8Array(buffer);
+      viewU16 = new Uint16Array(buffer);
+      viewU32 = new Uint32Array(buffer);
+      viewI32 = new Int32Array(buffer);
+      viewF32 = new Float32Array(buffer);
+      viewF64 = new Float64Array(buffer);
+    }
+  };
+  const u8 = () => {
+    syncViews();
+    return viewU8;
+  };
+  const u16 = () => {
+    syncViews();
+    return viewU16;
+  };
+  const u32 = () => {
+    syncViews();
+    return viewU32;
+  };
+  const i32 = () => {
+    syncViews();
+    return viewI32;
+  };
+  const f32 = () => {
+    syncViews();
+    return viewF32;
+  };
+  const f64 = () => {
+    syncViews();
+    return viewF64;
+  };
 
   const addObject = (value, metadata = {}) => {
-    const handle = nextHandle;
-    nextHandle += 4;
-    objects.set(handle, { value, references: 1, ...metadata });
-    return handle;
+    const slot = freeSlots.length > 0 ? freeSlots.pop() : entries.length;
+    entries[slot] = { value, references: 1, ...metadata };
+    return (slot << 2) >>> 0;
   };
-  const entry = (handle) => (handle ? objects.get(handle) : undefined);
+  const entry = (handle) => (handle ? entries[handle >>> 2] : undefined);
   const object = (handle) => entry(handle)?.value;
   const addRef = (handle) => {
     const value = entry(handle);
     if (value) value.references += 1;
   };
   const release = (handle) => {
-    const value = entry(handle);
+    if (!handle) return;
+    const slot = handle >>> 2;
+    const value = entries[slot];
     if (!value) return;
     value.references -= 1;
-    if (value.references === 0) objects.delete(handle);
+    if (value.references === 0) {
+      entries[slot] = undefined;
+      freeSlots.push(slot);
+    }
   };
-  const readU64 = (pointer) =>
-    u32()[pointer >>> 2] + i32()[(pointer + 4) >>> 2] * 4294967296;
+  const readU64 = (pointer) => {
+    syncViews();
+    return viewU32[pointer >>> 2] + viewI32[(pointer + 4) >>> 2] * 4294967296;
+  };
   const writeU64 = (pointer, value) => {
-    u32()[pointer >>> 2] = value;
-    const lower = u32()[pointer >>> 2];
-    u32()[(pointer + 4) >>> 2] = (value - lower) / 4294967296;
+    syncViews();
+    viewU32[pointer >>> 2] = value;
+    const lower = viewU32[pointer >>> 2];
+    viewU32[(pointer + 4) >>> 2] = (value - lower) / 4294967296;
   };
   const readStringView = (pointer, optional = false) => {
-    const data = u32()[pointer >>> 2];
-    let length = u32()[(pointer + 4) >>> 2];
+    syncViews();
+    const data = viewU32[pointer >>> 2];
+    let length = viewU32[(pointer + 4) >>> 2];
     if (!data) return optional ? undefined : "";
     if (length === 0xffffffff) {
       length = 0;
-      while (u8()[data + length]) length += 1;
+      while (viewU8[data + length]) length += 1;
     }
-    return new TextDecoder().decode(u8().subarray(data, data + length));
+    return textDecoder.decode(viewU8.subarray(data, data + length));
   };
   const readShaderModuleCode = (chain) => {
-    const sType = i32()[(chain + 4) >>> 2];
+    syncViews();
+    const sType = viewI32[(chain + 4) >>> 2];
     if (sType === 393228) {
-      const length = u32()[(chain + 8) >>> 2];
-      const data = u32()[(chain + 12) >>> 2];
-      const language = i32()[(chain + 16) >>> 2];
+      const length = viewU32[(chain + 8) >>> 2];
+      const data = viewU32[(chain + 12) >>> 2];
+      const language = viewI32[(chain + 16) >>> 2];
       if (language !== 3) {
         throw new Error(
           `browser WebGPU host only accepts Wagyu WGSL modules; received language ${language}`,
         );
       }
-      return new TextDecoder().decode(u8().subarray(data, data + length));
+      return textDecoder.decode(viewU8.subarray(data, data + length));
     }
     return readStringView(chain + 8);
   };
   const writeStringView = (pointer, value) => {
-    const bytes = new TextEncoder().encode(value);
+    const bytes = textEncoder.encode(value);
     const data = wasm().__wbindgen_malloc(bytes.length, 1);
-    u8().set(bytes, data);
-    u32()[pointer >>> 2] = data;
-    u32()[(pointer + 4) >>> 2] = bytes.length;
+    syncViews();
+    viewU8.set(bytes, data);
+    viewU32[pointer >>> 2] = data;
+    viewU32[(pointer + 4) >>> 2] = bytes.length;
     return { data, length: bytes.length };
   };
   const emptyStringView = () => {

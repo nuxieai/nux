@@ -672,6 +672,7 @@ pub struct Scene {
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
     motion_writes_scratch: Vec<PropertyWrite>,
     completed_exits_scratch: Vec<NodeIdx>,
+    dropped_nodes_scratch: Vec<ObjectRef>,
     newly_created_stamp: Vec<u32>,
     newly_created_epoch: u32,
     pending_presses: Vec<PressReport>,
@@ -797,6 +798,7 @@ impl Scene {
             retire_scratch: Vec::new(),
             motion_writes_scratch: Vec::new(),
             completed_exits_scratch: Vec::new(),
+            dropped_nodes_scratch: Vec::new(),
             newly_created_stamp: Vec::new(),
             newly_created_epoch: 0,
             pending_presses: Vec::new(),
@@ -4645,8 +4647,10 @@ impl Scene {
         for i in 0..exits_len {
             let exit_node = self.completed_exits_scratch[i];
             if self.tree.is_idx_alive(exit_node) {
-                let mut dropped_tmp = Vec::new();
+                let mut dropped_tmp = std::mem::take(&mut self.dropped_nodes_scratch);
+                dropped_tmp.clear();
                 self.drop_node_subtree(exit_node, &mut dropped_tmp);
+                self.dropped_nodes_scratch = dropped_tmp;
                 self.revision = self.revision.saturating_add(1);
             }
         }
