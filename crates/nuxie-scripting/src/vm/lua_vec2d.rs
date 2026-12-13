@@ -532,10 +532,17 @@ mod tests {
     fn vector_accepts_luau_integers_and_truncates_negative_fraction_offsets() {
         let lua = Lua::new();
         install_vector_global(&lua).expect("Vector installs");
-        lua.globals().set("i0", Value::Integer(0)).unwrap();
-        lua.globals().set("i1", Value::Integer(1)).unwrap();
-        lua.globals().set("i2", Value::Integer(2)).unwrap();
-        lua.globals().set("i4", Value::Integer(4)).unwrap();
+        // Seed actual `vm::Value::Integer` values directly on the underlying VM
+        // (bypassing the facade's `to_vm` number conversion).
+        lua.with_vm(|vm| {
+            let g = vm.globals()?;
+            g.set(vm, "i0", nuxie_luau_vm::Value::Integer(0))?;
+            g.set(vm, "i1", nuxie_luau_vm::Value::Integer(1))?;
+            g.set(vm, "i2", nuxie_luau_vm::Value::Integer(2))?;
+            g.set(vm, "i4", nuxie_luau_vm::Value::Integer(4))?;
+            Ok(())
+        })
+        .unwrap();
         assert!(
             lua.load(
                 "local a = Vector.xyz(1, 2, 3) \

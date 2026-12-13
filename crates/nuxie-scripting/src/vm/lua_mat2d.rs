@@ -657,9 +657,16 @@ mod upstream_tests {
     #[test]
     fn mat2d_accepts_luau_integer_arguments() {
         let lua = mat2d_lua();
-        lua.globals().set("i0", Value::Integer(0)).unwrap();
-        lua.globals().set("i1", Value::Integer(1)).unwrap();
-        lua.globals().set("i5", Value::Integer(5)).unwrap();
+        // Seed actual `vm::Value::Integer` values directly on the underlying VM
+        // (bypassing the facade's `to_vm` number conversion).
+        lua.with_vm(|vm| {
+            let g = vm.globals()?;
+            g.set(vm, "i0", nuxie_luau_vm::Value::Integer(0))?;
+            g.set(vm, "i1", nuxie_luau_vm::Value::Integer(1))?;
+            g.set(vm, "i5", nuxie_luau_vm::Value::Integer(5))?;
+            Ok(())
+        })
+        .unwrap();
         assert!(
             lua.load(
                 "local m = Mat2D.values(i1, i0, i0, i1, i5, i0) \

@@ -61,9 +61,7 @@ fn pack(vm: &mut Core, args: Args) -> VmResult<usize> {
     let t = vm.new_table(n, 1)?;
     for i in 0..n {
         let v = vm.get(args.base.saturating_add(i));
-        if let Some(slot) = vm.heap.table_mut(t).array_mut().get_mut(i) {
-            *slot = v;
-        }
+        let _ = vm.heap.table_set_array_slot(t, i, v);
     }
     vm.raw_set_str(t, "n", Value::Number(n as f64))?;
     vm.ret(&[Value::Table(t)])
@@ -256,9 +254,7 @@ fn insert(vm: &mut Core, args: Args) -> VmResult<usize> {
         && let Ok(slot_idx) = usize::try_from(pos.saturating_sub(1))
         && slot_idx < vm.heap.table(t).array().len()
     {
-        if let Some(slot) = vm.heap.table_mut(t).array_mut().get_mut(slot_idx) {
-            *slot = v;
-        }
+        let _ = vm.heap.table_set_array_slot(t, slot_idx, v);
         return Ok(0);
     }
     rawseti(vm, t, pos, v)?;
@@ -280,9 +276,7 @@ pub(crate) fn fast_insert(
     }
     let n = vm.heap.table(t).len();
     if n < vm.heap.table(t).array().len() {
-        if let Some(slot) = vm.heap.table_mut(t).array_mut().get_mut(n) {
-            *slot = a1;
-        }
+        let _ = vm.heap.table_set_array_slot(t, n, a1);
         return Some(0);
     }
     let pos = i32::try_from(n).unwrap_or(i32::MAX).saturating_add(1);
@@ -304,9 +298,7 @@ fn remove(vm: &mut Core, args: Args) -> VmResult<usize> {
         && let Ok(slot_idx) = usize::try_from(n.saturating_sub(1))
         && slot_idx < vm.heap.table(t).array().len()
     {
-        if let Some(slot) = vm.heap.table_mut(t).array_mut().get_mut(slot_idx) {
-            *slot = Value::Nil;
-        }
+        let _ = vm.heap.table_set_array_slot(t, slot_idx, Value::Nil);
         return Ok(1);
     }
     rawseti(vm, t, n, Value::Nil)?;

@@ -28,6 +28,5 @@ safe(function() return f:withOptions({wght = math.huge, wdth = -math.huge}, {lig
 safe(function() return f:withOptions({[1] = 5, [true] = 1}, {[Path.new()] = 1}) end)
 safe(function() return f:withOptions("x", 5) end)
 local v = f:withOptions({wght = 0 / 0}, {})
-local t = Text.new()
-safe(function() t:append("abc", {font = v}) return t.lineCount end)
+safe(function() return v:glyphPath(1), v:lineHeight(12) end)
 return {}
