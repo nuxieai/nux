@@ -1184,15 +1184,33 @@ def validate_cross_host_report(
             raise ContractError(
                 f"artifact root {artifact_root} must be separate from trusted homelab receipts under {homelab_dir}"
             )
-    receipt_path = run_dir / "modal-result.json"
-    if not receipt_path.is_file() or receipt_path.is_symlink():
-        raise ContractError(f"homelab receipt modal-result.json is missing: {receipt_path}")
+    modal_receipt_path = run_dir / "modal-result.json"
+    beam_receipt_path = run_dir / "beam-result.json"
+    for candidate in (modal_receipt_path, beam_receipt_path):
+        if candidate.is_symlink():
+            raise ContractError(f"homelab receipt must not be a symlink: {candidate}")
+    has_modal = modal_receipt_path.is_file()
+    has_beam = beam_receipt_path.is_file()
+    if has_modal and has_beam:
+        raise ContractError(
+            f"homelab run directory contains both modal-result.json and beam-result.json: {run_dir}"
+        )
+    if has_modal:
+        receipt_path = modal_receipt_path
+        receipt_kind = "modal"
+    elif has_beam:
+        receipt_path = beam_receipt_path
+        receipt_kind = "beam"
+    else:
+        raise ContractError(
+            f"homelab receipt modal-result.json is missing (and beam-result.json is absent): {modal_receipt_path}"
+        )
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ContractError(f"homelab receipt modal-result.json is malformed: {receipt_path}") from error
+        raise ContractError(f"homelab receipt {receipt_path.name} is malformed: {receipt_path}") from error
     if not isinstance(receipt, dict):
-        raise ContractError(f"homelab receipt modal-result.json must be a JSON object: {receipt_path}")
+        raise ContractError(f"homelab receipt {receipt_path.name} must be a JSON object: {receipt_path}")
     if receipt.get("runId") != run_id:
         raise ContractError(
             f"homelab receipt runId {receipt.get('runId')!r} differs from report runId {run_id!r}"
@@ -1201,9 +1219,20 @@ def validate_cross_host_report(
         raise ContractError(
             f"homelab receipt recorded non-zero exitCode: {receipt.get('exitCode')!r}"
         )
-    call_id = receipt.get("callId")
-    if not isinstance(call_id, str) or not call_id.strip():
-        raise ContractError("homelab receipt missing non-empty callId")
+    if receipt_kind == "modal":
+        provider = receipt.get("provider")
+        if provider is not None and provider != "modal":
+            raise ContractError(f"modal homelab receipt has unexpected provider: {provider!r}")
+        call_id = receipt.get("callId")
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise ContractError("homelab receipt missing non-empty callId")
+    else:
+        provider = receipt.get("provider")
+        if provider != "beam":
+            raise ContractError(f"beam homelab receipt must record provider 'beam', found {provider!r}")
+        vm_id = receipt.get("vmId")
+        if not isinstance(vm_id, str) or not vm_id.strip():
+            raise ContractError("homelab receipt missing non-empty vmId")
     result_sha256 = receipt.get("resultSha256")
     require_sha256(result_sha256, "homelab receipt resultSha256")
 

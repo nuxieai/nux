@@ -1042,7 +1042,7 @@ where
 // unused font assets do not make otherwise usable scenes fail admission.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecodedImageError {
+pub(crate) enum DecodedImageError {
     InvalidStructSize,
     InvalidEncodedImage,
     DimensionMismatch,

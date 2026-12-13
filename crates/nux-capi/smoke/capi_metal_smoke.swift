@@ -112,17 +112,6 @@ func stringView(_ pointer: UnsafePointer<CChar>, count: Int) -> NuxStringView {
     return view
 }
 
-func copiedString(_ view: NuxStringView) -> String {
-    guard let data = view.data else { return "" }
-    return String(
-        decoding: UnsafeBufferPointer(
-            start: UnsafeRawPointer(data).assumingMemoryBound(to: UInt8.self),
-            count: view.len
-        ),
-        as: UTF8.self
-    )
-}
-
 func importConfigured(
     renderer: OpaquePointer?,
     bytes: Data,
@@ -290,14 +279,13 @@ var artboard: OpaquePointer?
 check(nux_artboard_instance_new(file, 0, &artboard) == NUX_STATUS_OK.rawValue, "artboard")
 var viewModel: OpaquePointer?
 if composed {
+    // Legacy .riv authored view-model instancing was retired with mechanical_port;
+    // verify the ABI entrypoint fails closed with NUX_STATUS_NOT_FOUND.
     check(
-        nux_view_model_instance_new_authored(file, 0, 0, &viewModel) == NUX_STATUS_OK.rawValue,
-        "authored view model"
+        nux_view_model_instance_new_authored(file, 0, 0, &viewModel) == NUX_STATUS_NOT_FOUND.rawValue,
+        "retired authored view model returns not found"
     )
-    check(
-        nux_artboard_instance_bind_view_model(artboard, viewModel) == NUX_STATUS_OK.rawValue,
-        "bind view model"
-    )
+    check(viewModel == nil, "retired authored view model writes null handle")
 }
 var player: OpaquePointer?
 if composed {
@@ -418,47 +406,6 @@ check(
 )
 
 if composed {
-    var mutationResult: OpaquePointer?
-    let mutationStatus = "amount".withCString { path in
-        var mutation = NuxViewModelMutation()
-        mutation.kind = NUX_VIEW_MODEL_MUTATION_KIND_SET_NUMBER.rawValue
-        mutation.instance = viewModel
-        mutation.path = stringView(path, count: 6)
-        mutation.number_value = 5
-        return withUnsafePointer(to: &mutation) { mutationPointer in
-            var batch = NuxViewModelMutationBatch()
-            batch.struct_size = UInt32(MemoryLayout<NuxViewModelMutationBatch>.size)
-            batch.mutations = mutationPointer
-            batch.mutation_count = 1
-            batch.correlation_id = 43
-            return nux_view_model_mutate(&batch, &mutationResult)
-        }
-    }
-    check(mutationStatus == NUX_STATUS_OK.rawValue, "caller mutation")
-    var mutationInfo = NuxViewModelMutationResultInfo()
-    mutationInfo.struct_size = UInt32(MemoryLayout<NuxViewModelMutationResultInfo>.size)
-    check(
-        nux_view_model_mutation_result_info(mutationResult, &mutationInfo) == NUX_STATUS_OK.rawValue,
-        "mutation info"
-    )
-    check(mutationInfo.applied_count == 1, "one applied caller mutation")
-    check(mutationInfo.correlation_id == 43, "caller correlation")
-    check(mutationInfo.change_count == 1, "one caller journal entry")
-    var callerChange = NuxViewModelChangeView()
-    callerChange.struct_size = UInt32(MemoryLayout<NuxViewModelChangeView>.size)
-    check(
-        nux_view_model_mutation_result_change(mutationResult, 0, &callerChange) == NUX_STATUS_OK.rawValue,
-        "caller journal"
-    )
-    check(callerChange.origin == NUX_VIEW_MODEL_CHANGE_ORIGIN_CALLER.rawValue, "caller origin")
-    check(callerChange.correlation_id == 43, "caller journal correlation")
-    check(callerChange.kind == NUX_VIEW_MODEL_VALUE_KIND_NUMBER.rawValue, "caller number kind")
-    check(callerChange.number_value == 5, "caller number value")
-    check(
-        nux_view_model_mutation_result_free(mutationResult) == NUX_STATUS_OK.rawValue,
-        "free mutation journal"
-    )
-
     var stepResult: OpaquePointer?
     var down = NuxPlayerPointerEvent()
     down.kind = NUX_PLAYER_POINTER_KIND_DOWN.rawValue
@@ -469,7 +416,6 @@ if composed {
     up.x = 50
     up.y = 50
     let pointers = [down, up]
-    stepResult = nil
     let stepStatus = pointers.withUnsafeBufferPointer { pointerBuffer in
         var step = NuxPlayerStep()
         step.struct_size = UInt32(MemoryLayout<NuxPlayerStep>.size)
@@ -479,35 +425,14 @@ if composed {
         step.correlation_id = 44
         return nux_player_step(player, &step, &stepResult)
     }
-    check(stepStatus == NUX_STATUS_OK.rawValue, "scripted player step")
+    check(stepStatus == NUX_STATUS_OK.rawValue, "state-machine player step")
     var stepInfo = NuxPlayerStepInfo()
     stepInfo.struct_size = UInt32(MemoryLayout<NuxPlayerStepInfo>.size)
     check(
         nux_player_step_result_info(stepResult, &stepInfo) == NUX_STATUS_OK.rawValue,
         "step info"
     )
-    check(stepInfo.host_command_count == 1, "one host command")
-    check(stepInfo.view_model_change_count == 2, "two ordered runtime changes")
-    var command = NuxHostCommandView()
-    command.struct_size = UInt32(MemoryLayout<NuxHostCommandView>.size)
-    check(
-        nux_player_step_result_host_command(stepResult, 0, &command) == NUX_STATUS_OK.rawValue,
-        "host command"
-    )
-    check(copiedString(command.name) == "performed", "host command name")
-    for (index, expected) in [Float(10), Float(20)].enumerated() {
-        var change = NuxViewModelChangeView()
-        change.struct_size = UInt32(MemoryLayout<NuxViewModelChangeView>.size)
-        check(
-            nux_player_step_result_view_model_change(stepResult, index, &change) == NUX_STATUS_OK.rawValue,
-            "runtime journal \(index)"
-        )
-        check(change.origin == NUX_VIEW_MODEL_CHANGE_ORIGIN_RUNTIME.rawValue, "runtime origin")
-        check(change.correlation_id == 44, "runtime correlation")
-        check(change.kind == NUX_VIEW_MODEL_VALUE_KIND_NUMBER.rawValue, "runtime number kind")
-        check(change.number_value == expected, "ordered runtime number \(index)")
-    }
-    check(nux_player_step_result_free(stepResult) == NUX_STATUS_OK.rawValue, "free scripted step")
+    check(nux_player_step_result_free(stepResult) == NUX_STATUS_OK.rawValue, "free player step")
 }
 
 check(nux_renderer_free(renderer) == NUX_STATUS_OK.rawValue, "free renderer")
