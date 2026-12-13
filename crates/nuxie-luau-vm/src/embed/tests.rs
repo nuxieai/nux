@@ -1144,13 +1144,77 @@ fn sandbox_traverses_already_readonly_tables_and_metatables() -> TestResult {
 #[test]
 fn sparse_table_len_after_clearing_first_element_finds_border() -> TestResult {
     let mut vm = Vm::new()?;
-    let t = vm.create_table_with_capacity(8, 0)?;
-    t.raw_set(&mut vm, 1i64, 10.0)?;
-    check(t.raw_len(&vm)? == 1, "initial border should be 1")?;
-    t.raw_set(&mut vm, 1i64, Value::Nil)?;
-    t.raw_set(&mut vm, 5i64, 50.0)?;
+    // Case 1: reading `#t` before writing a sparse element `t[5]` must not pin `#t` to 1.
+    let t1 = vm.create_table_with_capacity(8, 0)?;
+    t1.raw_set(&mut vm, 1i64, 10.0)?;
+    check(t1.raw_len(&vm)? == 1, "initial border should be 1")?;
+    t1.raw_set(&mut vm, 5i64, 50.0)?;
     check(
-        t.raw_len(&vm)? == 5,
+        t1.raw_len(&vm)? == 5,
+        "writing sparse t[5] after reading #t must match uncached border 5",
+    )?;
+
+    // Case 2: clearing `t[1]` and writing `t[5]` must also find border 5.
+    let t2 = vm.create_table_with_capacity(8, 0)?;
+    t2.raw_set(&mut vm, 1i64, 10.0)?;
+    check(t2.raw_len(&vm)? == 1, "initial border should be 1")?;
+    t2.raw_set(&mut vm, 1i64, Value::Nil)?;
+    t2.raw_set(&mut vm, 5i64, 50.0)?;
+    check(
+        t2.raw_len(&vm)? == 5,
         "clearing t[1] and setting t[5] in a preallocated table must find border 5",
+    )
+}
+
+#[test]
+fn backward_jump_opcode_triggers_interrupt_safepoint() -> TestResult {
+    // Raw Luau v3 bytecode containing a backward `OP_JUMP -1` self-loop (not `OP_JUMPBACK`).
+    let mut chunk = vec![
+        3u8, // version 3
+        0,   // string_count = 0
+        1,   // proto_count = 1
+        1,   // maxstacksize = 1
+        0,   // numparams = 0
+        0,   // nups = 0
+        0,   // is_vararg = 0
+        2,   // sizecode = 2
+    ];
+    // insn 0: OP_JUMP (23), D = -1 -> loops to pc 0
+    let jump_self: u32 = u32::from(crate::bytecode::op::JUMP) | (u32::from((-1i16) as u16) << 16);
+    // insn 1: OP_RETURN (22), A = 0, B = 1 (0 results)
+    let ret0: u32 = u32::from(crate::bytecode::op::RETURN) | (1u32 << 16);
+    chunk.extend_from_slice(&jump_self.to_le_bytes());
+    chunk.extend_from_slice(&ret0.to_le_bytes());
+    chunk.extend_from_slice(&[
+        0, // sizek = 0
+        0, // sizep = 0
+        0, // linedefined = 0
+        0, // debugname = 0
+        0, // has_lineinfo = 0
+        0, // has_debuginfo = 0
+        0, // mainid = 0
+    ]);
+
+    let mut vm = Vm::new()?;
+    let steps = Rc::new(Cell::new(0u32));
+    let steps_hook = Rc::clone(&steps);
+    vm.set_interrupt(move || {
+        let next = steps_hook.get().saturating_add(1);
+        steps_hook.set(next);
+        if next >= 5 {
+            Err(HostError::new("backward jump interrupted"))
+        } else {
+            Ok(())
+        }
+    });
+    let func = vm.load(b"jump_self", &chunk)?;
+    let err = func.call::<(), ()>(&mut vm, ());
+    check(
+        err.is_err(),
+        "crafted backward OP_JUMP must be terminated by interrupt hook",
+    )?;
+    check(
+        steps.get() == 5,
+        "interrupt hook must fire on each backward OP_JUMP iteration",
     )
 }

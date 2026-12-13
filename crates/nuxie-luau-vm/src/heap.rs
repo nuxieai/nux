@@ -1129,22 +1129,45 @@ impl Heap {
         tables.get_mut(id.0).set(key, value, budget)
     }
 
-    /// The slot of `key` in table `id` when it holds a value and the table
-    /// is writable, past the write barrier: a store there adds no key, so
-    /// it asks no `__newindex` and grows nothing
-    /// (docs/luau-safe-vm-register-window.md, 4.4). `None` otherwise; the
-    /// caller then takes the general store.
+    /// Store `val` into an existing slot of `key` in table `id` when writable
+    /// and either non-nil or metatable-free, past the write barrier.
     #[inline(always)]
-    pub(crate) fn table_slot_mut(&mut self, id: TableId, key: Value) -> Option<&mut Value> {
+    pub(crate) fn table_set_live_slot(&mut self, id: TableId, key: Value, val: Value) -> bool {
         self.barrier(GcRef::Table(id.0));
-        self.tables.get_mut(id.0).live_slot_mut(key)
+        self.tables.get_mut(id.0).set_live_slot(key, val)
     }
 
-    /// Direct 0-based array slot for an in-place store (`SETTABLE`/`SETTABLEN`).
+    /// Direct 0-based array in-place store (`SETTABLE`/`SETTABLEN`), past the
+    /// write barrier.
     #[inline(always)]
-    pub(crate) fn table_array_slot_mut(&mut self, id: TableId, idx0: usize) -> Option<&mut Value> {
+    pub(crate) fn table_set_live_array_slot(
+        &mut self,
+        id: TableId,
+        idx0: usize,
+        val: Value,
+    ) -> bool {
         self.barrier(GcRef::Table(id.0));
-        self.tables.get_mut(id.0).live_array_slot_mut(idx0)
+        self.tables.get_mut(id.0).set_live_array_slot(idx0, val)
+    }
+
+    /// Direct 0-based raw array slot write (`table.insert`, `table.remove`,
+    /// `table.pack`), past the write barrier and keeping `aboundary` exact.
+    #[inline(always)]
+    pub(crate) fn table_set_array_slot(&mut self, id: TableId, idx0: usize, val: Value) -> bool {
+        self.barrier(GcRef::Table(id.0));
+        self.tables.get_mut(id.0).set_array_slot(idx0, val)
+    }
+
+    /// Direct contiguous array slice write (`SETLIST`), past the write barrier
+    /// and preserving `aboundary` for dense fills.
+    pub(crate) fn table_set_array_range(
+        &mut self,
+        id: TableId,
+        start: usize,
+        src: &[Value],
+    ) -> bool {
+        self.barrier(GcRef::Table(id.0));
+        self.tables.get_mut(id.0).set_array_range(start, src)
     }
 
     /// [`Heap::table_slot_mut`] for a string key (`SETTABLEKS`), with a

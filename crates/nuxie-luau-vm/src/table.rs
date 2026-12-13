@@ -22,7 +22,6 @@
 //! The table library (`libs/table.rs`) builds on `new`, `resize_array`,
 //! `len`, `next_from`, `clear` and `max_number_key` here.
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use crate::budget::Budget;
@@ -60,6 +59,8 @@ fn is_collectable(key: Value) -> bool {
     )
 }
 
+const ABOUNDARY_INVALID: u32 = u32::MAX;
+
 #[derive(Clone, Default)]
 pub(crate) struct Table {
     /// Private, with `nodes`: the parts grow only through the methods that
@@ -70,9 +71,10 @@ pub(crate) struct Table {
     /// C++ `lastfree`: every node at or above it has been handed out.
     lastfree: usize,
     pub(crate) meta: Option<TableId>,
-    /// Cached array border hint (C++ `aboundary`), invalidated on `resize` and
-    /// `clear`. Fits in existing struct padding beside `readonly`/`safeenv`.
-    aboundary: Cell<u32>,
+    /// Exact dense-prefix length (`array[0..ab]` all non-nil and `array[ab..]`
+    /// all nil), or `ABOUNDARY_INVALID` once any hole or sparse element has
+    /// been written. Fits in existing struct padding beside `readonly`/`safeenv`.
+    aboundary: u32,
     pub(crate) readonly: bool,
     /// C++ `safeenv`: imports and builtin fast paths may assume the
     /// environment's library functions are the original ones.
@@ -271,9 +273,81 @@ impl Table {
     }
 
     /// The array part as a slice: its values may change, its size cannot.
+    /// Direct slice access can introduce holes or sparse elements, so it
+    /// invalidates the dense-prefix length cache.
     #[inline]
     pub(crate) fn array_mut(&mut self) -> &mut [Value] {
+        self.aboundary = ABOUNDARY_INVALID;
         &mut self.array
+    }
+
+    /// Maintain the dense-prefix invariant (`array[0..ab]` all non-nil and
+    /// `array[ab..len]` all nil) on a single array slot write. Any write that
+    /// creates a hole or populates a sparse index invalidates `aboundary` so
+    /// sparse tables always use the exact Khuong-Morin search.
+    #[inline(always)]
+    fn note_array_write(&mut self, idx0: usize, val: Value) {
+        if self.aboundary == ABOUNDARY_INVALID {
+            return;
+        }
+        let ab = self.aboundary as usize;
+        if val.is_nil() {
+            if idx0.saturating_add(1) == ab {
+                self.aboundary = ab.saturating_sub(1) as u32;
+            } else if idx0 < ab {
+                self.aboundary = ABOUNDARY_INVALID;
+            }
+        } else if idx0 == ab {
+            if let Ok(next) = u32::try_from(ab.saturating_add(1))
+                && next != ABOUNDARY_INVALID
+            {
+                self.aboundary = next;
+            } else {
+                self.aboundary = ABOUNDARY_INVALID;
+            }
+        } else if idx0 > ab {
+            self.aboundary = ABOUNDARY_INVALID;
+        }
+    }
+
+    /// Write a single array slot in bounds while keeping `aboundary` exact.
+    #[inline(always)]
+    pub(crate) fn set_array_slot(&mut self, idx0: usize, val: Value) -> bool {
+        if let Some(slot) = self.array.get_mut(idx0) {
+            *slot = val;
+            self.note_array_write(idx0, val);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Copy `src` into `array[start..start + src.len()]` while maintaining
+    /// `aboundary` for contiguous dense fills (`SETLIST`).
+    pub(crate) fn set_array_range(&mut self, start: usize, src: &[Value]) -> bool {
+        let Some(end) = start.checked_add(src.len()) else {
+            return false;
+        };
+        let Some(dst) = self.array.get_mut(start..end) else {
+            return false;
+        };
+        dst.copy_from_slice(src);
+        if self.aboundary != ABOUNDARY_INVALID {
+            let ab = self.aboundary as usize;
+            if start <= ab && src.iter().all(|v| !v.is_nil()) {
+                let new_ab = ab.max(end);
+                if let Ok(next) = u32::try_from(new_ab)
+                    && next != ABOUNDARY_INVALID
+                {
+                    self.aboundary = next;
+                } else {
+                    self.aboundary = ABOUNDARY_INVALID;
+                }
+            } else {
+                self.aboundary = ABOUNDARY_INVALID;
+            }
+        }
+        true
     }
 
     pub(crate) fn capacity_bytes(&self) -> usize {
@@ -413,7 +487,14 @@ impl Table {
         val: Value,
         budget: &mut Budget,
     ) -> Result<(), TableError> {
-        if let Some(slot) = self.slot_mut(key) {
+        if let Value::Number(_) = key
+            && let Some(i) = array_index(key)
+            && let Some(slot) = array_slot(i, self.array.len())
+            && self.set_array_slot(slot, val)
+        {
+            return Ok(());
+        }
+        if let Some(slot) = self.hash_slot_mut(key) {
             *slot = val;
             return Ok(());
         }
@@ -429,48 +510,65 @@ impl Table {
         result
     }
 
-    /// The slot `key` has: its array slot, or the node whose key it is,
-    /// a dead key's included (C++ `luaH_set` finds both).
+    /// Hash-part slot lookup for `key` (excluding array-part integers).
     #[inline]
-    fn slot_mut(&mut self, key: Value) -> Option<&mut Value> {
+    fn hash_slot_mut(&mut self, key: Value) -> Option<&mut Value> {
         let i = match key {
             Value::String(s) => self.find_str(s)?,
-            Value::Number(_) => {
-                if let Some(i) = array_index(key)
-                    && let Some(slot) = array_slot(i, self.array.len())
-                {
-                    return self.array.get_mut(slot);
-                }
-                self.find_node(key)?
-            }
             Value::Nil => return None,
             _ => self.find_node(key)?,
         };
         self.nodes.get_mut(i).map(|n| &mut n.val)
     }
 
-    /// The slot of `key` when a store there adds no key and cannot trigger
-    /// `__newindex`: writable table, slot exists, and either already holds a
-    /// non-nil value or the table has no metatable.
+    /// Store `val` into an existing slot of `key` when doing so adds no key and
+    /// cannot trigger `__newindex`: writable table, slot exists, and either
+    /// already holds a non-nil value or the table has no metatable.
     #[inline(always)]
-    pub(crate) fn live_slot_mut(&mut self, key: Value) -> Option<&mut Value> {
+    pub(crate) fn set_live_slot(&mut self, key: Value, val: Value) -> bool {
         if self.readonly {
-            return None;
+            return false;
         }
         let no_meta = self.meta.is_none();
-        self.slot_mut(key).filter(|v| !v.is_nil() || no_meta)
+        if let Value::Number(_) = key
+            && let Some(i) = array_index(key)
+            && let Some(slot) = array_slot(i, self.array.len())
+        {
+            if let Some(entry) = self.array.get_mut(slot)
+                && (!entry.is_nil() || no_meta)
+            {
+                *entry = val;
+                self.note_array_write(slot, val);
+                return true;
+            }
+            return false;
+        }
+        if let Some(entry) = self.hash_slot_mut(key)
+            && (!entry.is_nil() || no_meta)
+        {
+            *entry = val;
+            return true;
+        }
+        false
     }
 
-    /// Direct 0-based array slot for an in-place store (`SETTABLE` /
-    /// `SETTABLEN`) when the table is writable and either the slot is non-nil
-    /// or the table has no metatable.
+    /// Direct 0-based array in-place store (`SETTABLE` / `SETTABLEN`) when the
+    /// table is writable and either the slot is non-nil or the table has no
+    /// metatable.
     #[inline(always)]
-    pub(crate) fn live_array_slot_mut(&mut self, idx0: usize) -> Option<&mut Value> {
+    pub(crate) fn set_live_array_slot(&mut self, idx0: usize, val: Value) -> bool {
         if self.readonly {
-            return None;
+            return false;
         }
         let no_meta = self.meta.is_none();
-        self.array.get_mut(idx0).filter(|v| !v.is_nil() || no_meta)
+        if let Some(entry) = self.array.get_mut(idx0)
+            && (!entry.is_nil() || no_meta)
+        {
+            *entry = val;
+            self.note_array_write(idx0, val);
+            return true;
+        }
+        false
     }
 
     /// [`Table::live_slot_mut`] for a string key, accelerated by a
@@ -534,9 +632,9 @@ impl Table {
     /// part or a node (a rehash always leaves room for it).
     fn array_or_newkey(&mut self, key: Value, val: Value) -> Result<(), TableError> {
         if let Some(i) = array_index(key)
-            && let Some(slot) = array_slot(i, self.array.len()).and_then(|s| self.array.get_mut(s))
+            && let Some(slot) = array_slot(i, self.array.len())
+            && self.set_array_slot(slot, val)
         {
-            *slot = val;
             return Ok(());
         }
         if let Some(node) = self.find_node(key).and_then(|i| self.nodes.get_mut(i)) {
@@ -792,13 +890,14 @@ impl Table {
         if nasize > MAXSIZE || nhsize > MAXSIZE {
             return Err(TableError::Overflow);
         }
-        self.aboundary.set(0);
         let old = std::mem::take(&mut self.nodes);
         self.set_sizenode(next_pow2(nhsize));
         if nasize > self.array.len() {
+            // Appending Nil slots preserves an active dense-prefix `aboundary`.
             self.array.resize(nasize, Value::Nil);
         }
         if nasize < self.array.len() {
+            self.aboundary = ABOUNDARY_INVALID;
             let tail: Vec<Value> = self.array.split_off(nasize);
             for (i, v) in tail.into_iter().enumerate() {
                 if !v.is_nil() {
@@ -846,10 +945,15 @@ impl Table {
     /// array slot whose value is cleared, a node whose key or value is.
     /// A removed node with a collectable key becomes dead (`removeentry`).
     pub(crate) fn clear_entries(&mut self, mut cleared: impl FnMut(Value) -> bool) {
+        let mut array_changed = false;
         for v in &mut self.array {
             if cleared(*v) {
                 *v = Value::Nil;
+                array_changed = true;
             }
+        }
+        if array_changed {
+            self.aboundary = ABOUNDARY_INVALID;
         }
         for node in &mut self.nodes {
             if !node.val.is_nil() && (cleared(node.key) || cleared(node.val)) {
@@ -891,7 +995,7 @@ impl Table {
     /// C++ `luaH_clear`: every entry is removed and both parts keep their
     /// capacity.
     pub(crate) fn clear(&mut self) {
-        self.aboundary.set(0);
+        self.aboundary = 0;
         self.array.fill(Value::Nil);
         self.nodes.fill(Node::default());
         self.lastfree = self.nodes.len();
@@ -923,60 +1027,25 @@ impl Table {
         self.array.len().saturating_add(self.nodes.len().max(1))
     }
 
-    /// C++ `luaH_getn`, with the `aboundary` O(1) hint cache for sequential
-    /// appends (`t[#t + 1] = x`, `table.insert(t, x)`) and pops (`table.remove`).
+    /// C++ `luaH_getn`, with an O(1) dense-prefix cache (`aboundary`).
+    ///
+    /// When `aboundary != ABOUNDARY_INVALID`, `array[0..ab]` are all non-nil
+    /// and `array[ab..j]` are all nil, so `ab` is the unique border in the
+    /// array part. Any hole or sparse write invalidates `aboundary`, and sparse
+    /// tables always run the exact Khuong-Morin binary search without caching
+    /// so `#t` is completely independent of prior reads.
     pub(crate) fn len(&self) -> usize {
         let j = self.array.len();
+        if self.aboundary != ABOUNDARY_INVALID {
+            return (self.aboundary as usize).min(j);
+        }
         if j > 0
             && self
                 .array
                 .get(j.wrapping_sub(1))
                 .is_some_and(|v| v.is_nil())
         {
-            let ab = self.aboundary.get() as usize;
-            if ab > 0 && ab < j {
-                let prev_live = self
-                    .array
-                    .get(ab.wrapping_sub(1))
-                    .is_some_and(|v| !v.is_nil());
-                let cur_nil = self.array.get(ab).is_some_and(|v| v.is_nil());
-                if prev_live && cur_nil {
-                    return ab;
-                }
-                // Sequential append (`t[#t + 1] = x`): border moved +1.
-                if prev_live
-                    && !cur_nil
-                    && self
-                        .array
-                        .get(ab.wrapping_add(1))
-                        .is_none_or(|v| v.is_nil())
-                {
-                    let next = ab.wrapping_add(1);
-                    if let Ok(b) = u32::try_from(next) {
-                        self.aboundary.set(b);
-                    }
-                    return next;
-                }
-                // Sequential pop (`table.remove(t)`): border moved -1.
-                // Only valid when `ab > 1` and `t[ab - 1]` is non-nil; when
-                // `ab == 1`, clearing `t[1]` may leave higher array elements
-                // populated in a sparse table, so fall through to binary search.
-                if !prev_live
-                    && cur_nil
-                    && ab > 1
-                    && self
-                        .array
-                        .get(ab.wrapping_sub(2))
-                        .is_some_and(|v| !v.is_nil())
-                {
-                    let prev = ab.wrapping_sub(1);
-                    if let Ok(b) = u32::try_from(prev) {
-                        self.aboundary.set(b);
-                    }
-                    return prev;
-                }
-            }
-            // Binary search for a border in the array part.
+            // Binary search for a border in the array part (Khuong-Morin).
             let mut base = 0usize;
             let mut rest = j;
             loop {
@@ -990,12 +1059,7 @@ impl Table {
                 }
                 rest = rest.saturating_sub(half);
             }
-            let border =
-                usize::from(self.array.get(base).is_some_and(|v| !v.is_nil())).saturating_add(base);
-            if let Ok(b) = u32::try_from(border) {
-                self.aboundary.set(b);
-            }
-            border
+            usize::from(self.array.get(base).is_some_and(|v| !v.is_nil())).saturating_add(base)
         } else {
             // C++ asserts the array part is a border here: the rehash
             // trigger keeps `sizearray + 1` out of the hash part.

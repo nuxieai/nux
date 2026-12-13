@@ -653,9 +653,39 @@ impl Core {
                 ($insn:ident, $aux:expr) => {{
                     sync_pc!();
                     match self.compare_tail($insn, $aux, pc)? {
-                        Some(next) => pc = next,
+                        Some(next) => {
+                            if next < pc && self.interrupt_on {
+                                self.interrupt(host)?;
+                            }
+                            pc = next;
+                        }
                         None => continue 'frame,
                     }
+                }};
+            }
+            // Jump target calculation that also triggers the interrupt hook on
+            // any backward or self edge (`d < 0`), preventing crafted raw
+            // bytecode from looping via `OP_JUMP`/`OP_JUMPIF*` without hitting
+            // a safepoint.
+            macro_rules! jump_checked {
+                ($offset:expr) => {{
+                    let d = $offset;
+                    if d < 0 && self.interrupt_on {
+                        sync_pc!();
+                        self.interrupt(host)?;
+                        regs = window!();
+                    }
+                    jump(pc, d)
+                }};
+            }
+            macro_rules! jump_checked_tail {
+                ($offset:expr) => {{
+                    let d = $offset;
+                    if d < 0 && self.interrupt_on {
+                        sync_pc!();
+                        self.interrupt(host)?;
+                    }
+                    jump(pc, d)
                 }};
             }
 
@@ -753,11 +783,7 @@ impl Core {
                             {
                                 let n = self.heap.table(t).len();
                                 if n < self.heap.table(t).array().len() {
-                                    if let Some(slot) =
-                                        self.heap.table_mut(t).array_mut().get_mut(n)
-                                    {
-                                        *slot = a1;
-                                    }
+                                    let _ = self.heap.table_set_array_slot(t, n, a1);
                                     self.exec.top = if nres_byte == 0 {
                                         base.saturating_add(usize::from(insn_a(call)))
                                     } else {
@@ -1041,15 +1067,15 @@ impl Core {
                                 let i = n as i32;
                                 if f64::from(i) == n
                                     && i >= 1
-                                    && let Some(slot) = self
-                                        .heap
-                                        .table_array_slot_mut(t, i.wrapping_sub(1) as usize)
+                                    && self.heap.table_set_live_array_slot(
+                                        t,
+                                        i.wrapping_sub(1) as usize,
+                                        v,
+                                    )
                                 {
-                                    *slot = v;
                                     continue;
                                 }
-                            } else if let Some(slot) = self.heap.table_slot_mut(t, key) {
-                                *slot = v;
+                            } else if self.heap.table_set_live_slot(t, key, v) {
                                 continue;
                             }
                         }
@@ -1182,8 +1208,7 @@ impl Core {
                     op::SETTABLEN => {
                         if let Value::Table(t) = r!(b) {
                             let v = r!(a);
-                            if let Some(slot) = self.heap.table_array_slot_mut(t, usize::from(c)) {
-                                *slot = v;
+                            if self.heap.table_set_live_array_slot(t, usize::from(c), v) {
                                 continue;
                             }
                         }
@@ -1489,7 +1514,7 @@ impl Core {
                         }
                     }
                     op::JUMP => {
-                        pc = jump(pc, insn_d(insn));
+                        pc = jump_checked!(insn_d(insn));
                         continue;
                     }
                     // The interrupt is read by field; only when the host
@@ -1514,13 +1539,13 @@ impl Core {
                     }
                     op::JUMPIF => {
                         if r!(a).truthy() {
-                            pc = jump(pc, insn_d(insn));
+                            pc = jump_checked!(insn_d(insn));
                         }
                         continue;
                     }
                     op::JUMPIFNOT => {
                         if !r!(a).truthy() {
-                            pc = jump(pc, insn_d(insn));
+                            pc = jump_checked!(insn_d(insn));
                         }
                         continue;
                     }
@@ -1538,7 +1563,7 @@ impl Core {
                         };
                         if let Some(result) = result {
                             pc = if result == want {
-                                jump(pc, insn_d(insn))
+                                jump_checked!(insn_d(insn))
                             } else {
                                 pc.saturating_add(1)
                             };
@@ -1551,7 +1576,7 @@ impl Core {
                         let want = o == op::JUMPIFLE;
                         if let (Value::Number(x), Value::Number(y)) = (ra, rb) {
                             pc = if (x <= y) == want {
-                                jump(pc, insn_d(insn))
+                                jump_checked!(insn_d(insn))
                             } else {
                                 pc.saturating_add(1)
                             };
@@ -1564,7 +1589,7 @@ impl Core {
                         let want = o == op::JUMPIFLT;
                         if let (Value::Number(x), Value::Number(y)) = (ra, rb) {
                             pc = if (x < y) == want {
-                                jump(pc, insn_d(insn))
+                                jump_checked!(insn_d(insn))
                             } else {
                                 pc.saturating_add(1)
                             };
@@ -1745,22 +1770,19 @@ impl Core {
                             if last > self.heap.table(t).array().len() {
                                 self.resize_array(t, last)?;
                             }
-                            if let (Some(src), Some(dst)) = (
-                                self.exec.stack.get(first..first.saturating_add(count)),
-                                self.heap.table_mut(t).array_mut().get_mut(start..last),
-                            ) {
-                                dst.copy_from_slice(src);
-                            } else {
+                            let copied = self
+                                .exec
+                                .stack
+                                .get(first..first.saturating_add(count))
+                                .is_some_and(|src| self.heap.table_set_array_range(t, start, src));
+                            if !copied {
                                 for i in 0..count {
                                     let v = self.get(first.saturating_add(i));
-                                    if let Some(slot) = self
-                                        .heap
-                                        .table_mut(t)
-                                        .array_mut()
-                                        .get_mut(start.saturating_add(i))
-                                    {
-                                        *slot = v;
-                                    }
+                                    let _ = self.heap.table_set_array_slot(
+                                        t,
+                                        start.saturating_add(i),
+                                        v,
+                                    );
                                 }
                             }
                         }
@@ -1785,7 +1807,7 @@ impl Core {
                             limit <= idx
                         };
                         if !run {
-                            pc = jump(pc, insn_d(insn));
+                            pc = jump_checked!(insn_d(insn));
                         }
                         continue;
                     }
@@ -1845,7 +1867,7 @@ impl Core {
                                 return Err(self.type_error(ra, "iterate over"));
                             }
                         }
-                        pc = jump(pc, insn_d(insn));
+                        pc = jump_checked_tail!(insn_d(insn));
                     }
                     op::FORGLOOP => {
                         if self.interrupt_on {
@@ -1949,7 +1971,7 @@ impl Core {
                         } else if !matches!(reg!(ra), Value::Function(_)) {
                             return Err(self.type_error(reg!(ra), "iterate over"));
                         }
-                        pc = jump(pc, insn_d(insn));
+                        pc = jump_checked_tail!(insn_d(insn));
                     }
                     op::GETVARARGS => {
                         sync_pc!();
@@ -1977,7 +1999,7 @@ impl Core {
                         let aux = aux!();
                         let hit = r!(a).is_nil();
                         pc = if hit != (aux >> 31 != 0) {
-                            jump(pc, insn_d(insn))
+                            jump_checked!(insn_d(insn))
                         } else {
                             pc.saturating_add(1)
                         };
@@ -1987,7 +2009,7 @@ impl Core {
                         let aux = aux!();
                         let hit = matches!(r!(a), Value::Boolean(v) if v == (aux & 1 != 0));
                         pc = if hit != (aux >> 31 != 0) {
-                            jump(pc, insn_d(insn))
+                            jump_checked!(insn_d(insn))
                         } else {
                             pc.saturating_add(1)
                         };
@@ -1999,7 +2021,7 @@ impl Core {
                         let hit =
                             matches!((r!(a), kv), (Value::Number(x), Value::Number(y)) if x == y);
                         pc = if hit != (aux >> 31 != 0) {
-                            jump(pc, insn_d(insn))
+                            jump_checked!(insn_d(insn))
                         } else {
                             pc.saturating_add(1)
                         };
@@ -2011,7 +2033,7 @@ impl Core {
                         let hit =
                             matches!((r!(a), kv), (Value::String(x), Value::String(y)) if x == y);
                         pc = if hit != (aux >> 31 != 0) {
-                            jump(pc, insn_d(insn))
+                            jump_checked!(insn_d(insn))
                         } else {
                             pc.saturating_add(1)
                         };

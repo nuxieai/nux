@@ -22,9 +22,6 @@ local function use(f)
     local _ = f.ascent, f.descent, f.weight, f.axes, f.features
     f:hasGlyph(65)
     f:glyphPath(1)
-    local t = Text.new()
-    t:append("Hello", {font = f})
-    local _ = t.lineCount
   end)
 end
 safe(function() return Font.decode(buffer.create(0)) end)

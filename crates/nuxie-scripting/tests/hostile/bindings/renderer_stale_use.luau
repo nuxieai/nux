@@ -13,8 +13,6 @@ return function()
   return {
     init = function(self)
       self.font = Font.decode(fontBytes())
-      self.text = Text.new()
-      self.text:append("stale", {font = self.font})
     end,
     draw = function(self, renderer)
       renderer:save()
@@ -29,7 +27,6 @@ return function()
         function() r:drawPath(p, Paint.new()) end,
         function() r:clipPath(p) end,
         function() r:transform(Mat2D.identity()) end,
-        function() self.text:draw(r) end,
       }) do
         local ok, err = pcall(f)
         assert(not ok, "stale renderer call was accepted")

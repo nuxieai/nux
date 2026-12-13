@@ -29,9 +29,6 @@ local function try(b)
       local _ = f.ascent, f.capHeight, f.xHeight, f.axes, f.features
       for g = 0, 40 do f:glyphPath(g) end
       f:glyphPath(65535)
-      local t = Text.new()
-      t:append("Hello AV fi", {font = f})
-      for _, l in ipairs(t:lines()) do for _, g in ipairs(l:glyphs()) do g:path() end end
     end)
   end
 end

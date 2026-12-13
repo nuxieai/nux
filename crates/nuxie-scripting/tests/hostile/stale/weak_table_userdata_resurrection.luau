@@ -13,7 +13,7 @@ local function fill()
     weakV[i] = p
     weakV[100 + i] = paint
     weakV[200 + i] = g
-    weakV[300 + i] = Text.new()
+    weakV[300 + i] = Mat2D.identity()
     weakV[400 + i] = p:contours()
     weakK[p] = paint
     weakK[paint] = g
