@@ -6,11 +6,6 @@ use super::{
     with_platform_callback,
 };
 use nuxie::render_api::RawPath;
-#[cfg(feature = "legacy-runtime")]
-use nuxie::{
-    AudioAsset, CoreHandle, FileAssetLoader, FileAssetLoaderRef, FontAsset, ImageAsset,
-    RuntimeFactoryHandle,
-};
 use nuxie::{
     ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasPipelineShaders, GpuCanvasPlan,
     GpuCanvasShader, GpuCanvasShaderArtifact, GpuCanvasShaderLoad, GpuCanvasShaderProfile,
@@ -605,77 +600,8 @@ struct ExternalAssetBytes {
     bytes: Vec<u8>,
 }
 
-#[cfg(feature = "legacy-runtime")]
-struct HookAssetLoader {
-    external: Vec<ExternalAssetBytes>,
-}
-
-#[cfg(feature = "legacy-runtime")]
-impl FileAssetLoader for HookAssetLoader {
-    fn load_contents(
-        &mut self,
-        asset: CoreHandle,
-        in_band_bytes: &[u8],
-        factory: &RuntimeFactoryHandle,
-    ) -> bool {
-        if !in_band_bytes.is_empty() {
-            return false;
-        }
-        let identity = asset
-            .with_downcast::<ImageAsset, _>(|asset| {
-                let base = asset.base.file_asset();
-                (
-                    NUX_ASSET_KIND_IMAGE,
-                    base.asset_id(),
-                    base.name().to_owned(),
-                )
-            })
-            .or_else(|| {
-                asset.with_downcast::<FontAsset, _>(|asset| {
-                    let base = asset.base.file_asset();
-                    (NUX_ASSET_KIND_FONT, base.asset_id(), base.name().to_owned())
-                })
-            })
-            .or_else(|| {
-                asset.with_downcast::<AudioAsset, _>(|asset| {
-                    let base = asset.base.file_asset();
-                    (
-                        NUX_ASSET_KIND_AUDIO,
-                        base.asset_id(),
-                        base.name().to_owned(),
-                    )
-                })
-            });
-        let Some((kind, authored_id, name)) = identity else {
-            return false;
-        };
-        let Some(index) = self.external.iter().position(|entry| {
-            entry.kind == kind && entry.authored_id == authored_id && entry.name == name
-        }) else {
-            return false;
-        };
-        let mut entry = self.external.swap_remove(index);
-        if kind == NUX_ASSET_KIND_IMAGE {
-            return asset
-                .with_downcast_mut::<ImageAsset, _>(|asset| asset.decode(&entry.bytes, factory))
-                .unwrap_or(false);
-        }
-        if kind == NUX_ASSET_KIND_FONT {
-            return asset
-                .with_downcast_mut::<FontAsset, _>(|asset| asset.decode(&entry.bytes, factory))
-                .unwrap_or(false);
-        }
-        asset
-            .with_downcast_mut::<AudioAsset, _>(|asset| asset.decode(&mut entry.bytes, factory))
-            .unwrap_or(false)
-    }
-}
-
 pub(crate) struct PreparedAssets {
     pub(crate) catalog: Arc<AssetCatalog>,
-    #[cfg(feature = "legacy-runtime")]
-    pub(crate) loader: Option<FileAssetLoaderRef>,
-    #[cfg(not(feature = "legacy-runtime"))]
     pub(crate) external: Vec<ExternalAssetBytes>,
 }
 
@@ -779,17 +705,8 @@ pub(crate) fn prepare_assets(
     let mut catalog = AssetCatalog::default();
     let mut total = 0usize;
     let Some(decode_image) = hooks.decode_image else {
-        #[cfg(feature = "legacy-runtime")]
-        let loader = (!external_assets.is_empty()).then(|| {
-            FileAssetLoaderRef::new(Box::new(HookAssetLoader {
-                external: external_assets,
-            }))
-        });
         return Ok(PreparedAssets {
             catalog: Arc::new(catalog),
-            #[cfg(feature = "legacy-runtime")]
-            loader,
-            #[cfg(not(feature = "legacy-runtime"))]
             external: external_assets,
         });
     };
@@ -837,17 +754,8 @@ pub(crate) fn prepare_assets(
         debug_assert!(total <= hooks.maximum_total_decoded_image_bytes);
         catalog.decoded_images.insert(encoded, canonical);
     }
-    #[cfg(feature = "legacy-runtime")]
-    let loader = (!external_assets.is_empty()).then(|| {
-        FileAssetLoaderRef::new(Box::new(HookAssetLoader {
-            external: external_assets,
-        }))
-    });
     Ok(PreparedAssets {
         catalog: Arc::new(catalog),
-        #[cfg(feature = "legacy-runtime")]
-        loader,
-        #[cfg(not(feature = "legacy-runtime"))]
         external: external_assets,
     })
 }
@@ -1032,71 +940,6 @@ where
         if let Some(assets) = prepared_assets.as_ref() {
             factory.borrow_mut().install_catalog(&assets.catalog);
         }
-        #[cfg(feature = "legacy-runtime")]
-        {
-            let loader = prepared_assets
-                .as_ref()
-                .and_then(|assets| assets.loader.clone());
-            let mut import_factory = factory.clone();
-            let imported = match super::import_file_with_prepared_host_commands(
-                bytes,
-                &mut import_factory,
-                loader,
-                host_commands,
-                native_shader_authority,
-                program_adapter,
-                limits,
-            ) {
-                Ok(file) => file,
-                Err(error) => {
-                    publish_result(out_result, NuxStatus::ImportError, error.to_string());
-                    return NuxStatus::ImportError;
-                }
-            };
-            if prepared_assets.is_some() || validates_expected_assets {
-                if let Err(error) = validate_required_text_fonts(&imported.file) {
-                    publish_result(out_result, NuxStatus::ImportError, error);
-                    return NuxStatus::ImportError;
-                }
-            }
-            let metadata = match super::FileMetadataCatalog::from_file(&imported.file, bytes) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    publish_result(out_result, NuxStatus::ImportError, error);
-                    return NuxStatus::ImportError;
-                }
-            };
-            let view_model_catalog = match super::data_binding::build_catalog_from_bytes(bytes) {
-                Ok(catalog) => Arc::new(catalog),
-                Err(status) => {
-                    publish_result(out_result, status, "view-model metadata import failed");
-                    return status;
-                }
-            };
-            let pending = PendingHandlePublication::new(
-                NuxFile {
-                    file: super::LegacyFileSlot(Some(imported.file)),
-                    engine: None,
-                    metadata,
-                    view_model_catalog,
-                    #[cfg(feature = "scripting")]
-                    scripted: imported.scripted.map(std::rc::Rc::new),
-                    #[cfg(feature = "scripting")]
-                    pending_native_shader_payloads: std::collections::HashMap::new(),
-                    owner_thread: thread::current().id(),
-                    data_binding_provenance: Arc::new(()),
-                    renderer_domain,
-                    asset_hooks: prepared_assets.map(|assets| assets.catalog),
-                },
-                HandleKind::File,
-            );
-            register_handle(pending.handle, HandleKind::File, thread::current().id());
-            unsafe { *out_file = pending.handle };
-            let _ = pending.finish();
-            publish_result(out_result, NuxStatus::Ok, "");
-            NuxStatus::Ok
-        }
-        #[cfg(not(feature = "legacy-runtime"))]
         {
             let _ = (host_commands, native_shader_authority, program_adapter);
             let import_factory: Box<dyn Factory> = Box::new(factory.clone());
@@ -1188,30 +1031,6 @@ where
 // to load or decode.
 // Unbound styles (the sentinel asset id) remain available for data binding, and
 // unused font assets do not make otherwise usable scenes fail admission.
-#[cfg(feature = "legacy-runtime")]
-fn validate_required_text_fonts(file: &nuxie::RuntimeFileHandle) -> Result<(), String> {
-    for (artboard_index, artboard) in file.with_file(|file| file.artboards()).iter().enumerate() {
-        let objects = artboard
-            .with_downcast::<nuxie::Artboard, _>(|artboard| artboard.objects().to_vec())
-            .unwrap_or_default();
-        for (object_index, object) in objects.iter().enumerate() {
-            let Some(object) = object else { continue };
-            let missing_asset = object
-                .with_mut(|object| {
-                    let style = object.as_text_style_mut()?;
-                    let asset_id = style.asset_id();
-                    (asset_id != u32::MAX && style.font().is_none()).then_some(asset_id)
-                })
-                .flatten();
-            if let Some(asset_id) = missing_asset {
-                return Err(format!(
-                    "required text font is missing or invalid: artboard {artboard_index}, object {object_index}, font asset {asset_id}"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodedImageError {

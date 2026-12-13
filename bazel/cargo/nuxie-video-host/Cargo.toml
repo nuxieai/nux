@@ -13,12 +13,8 @@ build = "build.rs"
 path = "lib.rs"
 
 [dependencies]
-"nuxie-runtime" = { "path" = "../nuxie-runtime" }
+"nuxie-runtime" = { "path" = "../nuxie-runtime", "default-features" = false }
 "nuxie-render-api" = { "path" = "../nuxie-render-api" }
-
-[dev-dependencies]
-"nuxie-binary" = { "path" = "../nuxie-binary", "features" = ["test-support"] }
-"nuxie-schema" = { "path" = "../nuxie-schema" }
 
 [build-dependencies]
 "cc" = { "version" = "1" }

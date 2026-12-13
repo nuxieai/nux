@@ -13,8 +13,7 @@ build = false
 path = "lib.rs"
 
 [features]
-"default" = ["android-authored-wgsl", "js-host-seed", "legacy-runtime", "ore-metal-authored-msl", "renderer-metal", "renderer-vulkan", "scripting", "test-support"]
-"legacy-runtime" = ["nuxie-runtime/legacy-runtime", "nuxie-scripting?/legacy-runtime"]
+"default" = ["android-authored-wgsl", "js-host-seed", "ore-metal-authored-msl", "renderer-metal", "renderer-vulkan", "scripting"]
 "js-host-seed" = ["nuxie-runtime/js-host-seed", "nuxie-scripting?/js-host-seed"]
 "renderer-metal" = ["dep:nuxie-renderer", "nuxie-renderer/renderer-metal"]
 "renderer-vulkan" = ["dep:nuxie-renderer", "nuxie-renderer/renderer-vulkan"]
@@ -23,8 +22,6 @@ path = "lib.rs"
 "ore-metal-authored-msl" = ["scripting", "nuxie-scripting/apple-authored-msl", "dep:nuxie-ore-metal", "dep:objc2", "dep:objc2-metal"]
 "android-authored-wgsl" = ["scripting", "nuxie-scripting/android-authored-wgsl"]
 "threading" = ["nuxie-runtime/threading"]
-"scriptnet" = ["scripting", "legacy-runtime", "nuxie-scripting/scriptnet"]
-"test-support" = ["legacy-runtime", "nuxie-runtime/tools", "nuxie-scripting?/tools"]
 "scripting" = ["dep:nuxie-scripting", "nuxie-scripting?/luau"]
 
 [dependencies]
@@ -46,13 +43,12 @@ path = "lib.rs"
 "luaur-common" = { "version" = "=0.1.8", "path" = "../luaur-common", "default-features" = false, "features" = ["__bazel_dependency_default"] }
 "luaur-compiler" = { "version" = "=0.1.8", "path" = "../luaur-compiler", "default-features" = false, "features" = ["__bazel_dependency_default"] }
 "ed25519-dalek" = { "version" = "2", "default-features" = false, "features" = ["std"] }
-"nuxie" = { "path" = "../nuxie", "default-features" = false, "features" = ["scripting", "test-support"] }
-"nuxie-runtime" = { "path" = "../nuxie-runtime", "default-features" = false, "features" = ["test-support"] }
+"nuxie" = { "path" = "../nuxie", "default-features" = false, "features" = ["scripting"] }
+"nuxie-runtime" = { "path" = "../nuxie-runtime", "default-features" = false }
 "nuxie-binary" = { "path" = "../nuxie-binary", "features" = ["test-support"] }
 "nuxie-render-stream" = { "path" = "../nuxie-render-stream" }
 "nuxie-schema" = { "path" = "../nuxie-schema" }
 "serde_json" = { "version" = "1" }
-"silver-corpus" = { "path" = "../silver-corpus" }
 "runtime-test-support" = { "path" = "../runtime-test-support" }
 
 [target."cfg(any(target_os = \"ios\", target_os = \"macos\"))".dependencies]

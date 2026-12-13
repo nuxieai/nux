@@ -8,8 +8,6 @@ use crate::luau::{
 };
 use nuxie_render_api::{Factory as RenderFactory, FillRule, RawPath as RenderRawPath, RenderPath};
 use nuxie_runtime::ScriptNode;
-#[cfg(feature = "legacy-runtime")]
-use nuxie_runtime::mechanical_port::source::artboard::Artboard;
 use nuxie_runtime::source::{
     math::{
         contour_measure::{ContourMeasure, ContourMeasureIter, RefCntContourMeasureIter},
@@ -132,9 +130,6 @@ impl ScriptedPath {
             self.dirty = false;
             // Pinned lua_path.cpp replaces a path rebuilt in the same frame:
             // the renderer may retain the first backend path until submission.
-            #[cfg(feature = "legacy-runtime")]
-            let render_frame_id = Artboard::frame_id();
-            #[cfg(not(feature = "legacy-runtime"))]
             let render_frame_id = 0u64;
             let same_frame_rebuild =
                 self.render_path.is_some() && self.render_frame_id == render_frame_id;

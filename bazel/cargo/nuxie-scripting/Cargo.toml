@@ -13,16 +13,12 @@ build = "build.rs"
 path = "lib.rs"
 
 [features]
-"default" = ["android-authored-wgsl", "apple-authored-msl", "browser-audio-host", "compiler", "js-host-seed", "legacy-runtime", "luau", "luau-host", "tools", "upstream-test-seams"]
-"legacy-runtime" = ["nuxie-runtime/legacy-runtime"]
+"default" = ["android-authored-wgsl", "apple-authored-msl", "browser-audio-host", "compiler", "js-host-seed", "luau", "luau-host"]
 "strict-fp" = ["nuxie-runtime/strict-fp"]
-"scriptnet" = ["luau", "legacy-runtime", "nuxie-runtime/scriptnet"]
 "compiler" = ["luau", "dep:luaur-common", "dep:luaur-ast", "dep:luaur-bytecode", "dep:luaur-compiler"]
 "js-host-seed" = ["nuxie-runtime/js-host-seed"]
 "apple-authored-msl" = ["luau"]
 "android-authored-wgsl" = ["luau"]
-"upstream-test-seams" = ["luau", "legacy-runtime"]
-"tools" = ["legacy-runtime", "nuxie-runtime/tools"]
 "browser-audio-host" = []
 "luau" = ["luau-host", "dep:nuxie-luau-vm"]
 "luau-host" = ["dep:nuxie-image-codec", "dep:nuxie-render-api", "dep:nuxie-ore-metal"]

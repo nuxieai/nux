@@ -102,11 +102,7 @@ impl RendererBindings {
         super::lua_mesh::install_mesh_globals(lua)?;
         self.install_gradient_global(lua)?;
         self.install_paint_global(lua)?;
-        #[cfg(feature = "legacy-runtime")]
-        super::lua_transition::install(lua)?;
         super::lua_font::register(lua)?;
-        #[cfg(feature = "legacy-runtime")]
-        super::lua_text::register(lua)?;
         Ok(())
     }
 

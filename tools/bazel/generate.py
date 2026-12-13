@@ -34,7 +34,7 @@ def main():
     # graph and its probe on the browser graphs; both run beside the browser
     # audio host, so these graphs link its imports.
     authoring = {
-        "nuxie": ["legacy-runtime", "scripting"], "nuxie-scripting": ["luau", "browser-audio-host"],
+        "nuxie": ["scripting"], "nuxie-scripting": ["luau", "browser-audio-host"],
         "nuxie-binary": ["test-support"], "nuxie-ore-metal": ["with-rive-tools"],
         "nuxie-renderer": [], "nuxie-render-stream": [], "nuxie-sriv": [],
         "nuxie-project-data": [], "nuxie-project-data-scripting": [],
@@ -42,7 +42,7 @@ def main():
         "luaur-bytecode": ["default"], "luaur-common": ["default"],
     }
     browser = {
-        "nuxie": ["legacy-runtime", "scripting"], "nuxie-scripting": ["luau", "js-host-seed", "browser-audio-host"],
+        "nuxie": ["scripting"], "nuxie-scripting": ["luau", "js-host-seed", "browser-audio-host"],
         "nuxie-binary": ["test-support"], "nuxie-render-stream": [],
         "nuxie-project-data": [], "nuxie-project-data-scripting": [],
         "nuxie-video-host": [],

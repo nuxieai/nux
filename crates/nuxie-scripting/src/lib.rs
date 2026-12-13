@@ -18,10 +18,6 @@
 #![deny(unsafe_code)]
 
 pub mod envelope;
-#[cfg(feature = "legacy-runtime")]
-pub mod logging_scripting_context;
-#[cfg(feature = "legacy-runtime")]
-pub use logging_scripting_context::make_logging_scripting_context_factory;
 
 #[cfg(feature = "luau-host")]
 pub mod gpu_canvas;

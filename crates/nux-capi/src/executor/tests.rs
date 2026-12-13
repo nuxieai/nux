@@ -212,9 +212,9 @@ fn fail_worker(executor: *const NuxExecutor) -> (mpsc::Sender<()>, ThreadId) {
         .shared
         .lock()
         .queue
-        .as_mut()
+        .as_ref()
         .unwrap()
-        .run_once(Box::new(move |_| {
+        .send(Box::new(move || {
             let _ = entered.send(thread::current().id());
             let _ = blocked.recv();
             panic!("injected executor worker failure");

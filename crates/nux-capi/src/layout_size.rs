@@ -61,17 +61,6 @@ pub unsafe extern "C" fn nux_player_layout_size_set(
             }
             prev != (width, height)
         } else {
-            #[cfg(feature = "legacy-runtime")]
-            {
-                let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-                    return NuxStatus::RuntimeError;
-                };
-                let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-                    return NuxStatus::ReentrantCall;
-                };
-                artboard.set_artboard_dimensions(width, height)
-            }
-            #[cfg(not(feature = "legacy-runtime"))]
             {
                 return NuxStatus::RuntimeError;
             }
@@ -108,17 +97,6 @@ pub unsafe extern "C" fn nux_player_layout_size(
             };
             engine.player.layout_size()
         } else {
-            #[cfg(feature = "legacy-runtime")]
-            {
-                let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-                    return NuxStatus::RuntimeError;
-                };
-                let Ok(artboard) = artboard_cell.try_borrow() else {
-                    return NuxStatus::ReentrantCall;
-                };
-                artboard.artboard_dimensions()
-            }
-            #[cfg(not(feature = "legacy-runtime"))]
             {
                 return NuxStatus::RuntimeError;
             }
@@ -169,27 +147,6 @@ pub unsafe extern "C" fn nux_player_content_height(
                 None => NuxStatus::NotFound,
             };
         }
-        #[cfg(feature = "legacy-runtime")]
-        {
-            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-                return NuxStatus::RuntimeError;
-            };
-            let Ok(artboard) = artboard_cell.try_borrow() else {
-                return NuxStatus::ReentrantCall;
-            };
-            match player.page_player.content_height(&artboard) {
-                Ok(height) => {
-                    unsafe {
-                        *out_height = height;
-                    }
-                    NuxStatus::Ok
-                }
-                Err(error) => super::page_status(error.kind),
-            }
-        }
-        #[cfg(not(feature = "legacy-runtime"))]
-        {
-            NuxStatus::NotFound
-        }
+        { NuxStatus::NotFound }
     })
 }

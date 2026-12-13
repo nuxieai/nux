@@ -83,7 +83,7 @@ rust_test(
     name = "nuxie-video-host__unit_test",
     crate = ":nuxie-video-host__test",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-binary:nuxie-binary__test", "//crates/nuxie-schema:nuxie-schema__test"],
+    deps = [],
     data = _compile_data + [":nuxie-video-host__test__build_script"],
     env = {"OUT_DIR": "$(rootpath :nuxie-video-host__test__build_script)"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nuxie-video-host"),
@@ -100,7 +100,7 @@ rust_test(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = [":nuxie-video-host__test"] + select({"//bazel:android": ["//crates/nuxie-binary:nuxie-binary__test", "//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test", "//crates/nuxie-schema:nuxie-schema__test"] + crate_deps(["jni"], package_name = "bazel/cargo/nuxie-video-host"), "//bazel:ios": ["//crates/nuxie-binary:nuxie-binary__test", "//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test", "//crates/nuxie-schema:nuxie-schema__test"], "//bazel:linux": ["//crates/nuxie-binary:nuxie-binary__test", "//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test", "//crates/nuxie-schema:nuxie-schema__test"], "//bazel:macos": ["//crates/nuxie-binary:nuxie-binary__test", "//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test", "//crates/nuxie-schema:nuxie-schema__test"], "//bazel:windows": ["//crates/nuxie-binary:nuxie-binary__test", "//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test", "//crates/nuxie-schema:nuxie-schema__test"], "//conditions:default": []}) + [":nuxie-video-host__test__build_script"],
+    deps = [":nuxie-video-host__test"] + select({"//bazel:android": ["//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test"] + crate_deps(["jni"], package_name = "bazel/cargo/nuxie-video-host"), "//bazel:ios": ["//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test"], "//bazel:linux": ["//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test"], "//bazel:macos": ["//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test"], "//bazel:windows": ["//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-runtime:nuxie-runtime__test"], "//conditions:default": []}) + [":nuxie-video-host__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nuxie-video-host"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nuxie-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )

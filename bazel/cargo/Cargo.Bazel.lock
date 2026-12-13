@@ -1,5 +1,5 @@
 {
-  "checksum": "128554298a915f1e92ea19b9bd8ef839dab2f68fc54ae8c018fcb3fc73cef792",
+  "checksum": "5f4edb9afebf7c08a13f825b1e9e7a24cc28ac8760cafdb33ec89be171b7413f",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -165,10 +165,6 @@
       "x86_64-linux-android"
     ],
     "cfg(target_os = \"hermit\")": [],
-    "cfg(target_os = \"macos\")": [
-      "aarch64-apple-darwin",
-      "x86_64-apple-darwin"
-    ],
     "cfg(target_os = \"netbsd\")": [],
     "cfg(target_os = \"solaris\")": [],
     "cfg(target_os = \"vxworks\")": [],
@@ -2211,49 +2207,6 @@
       ],
       "version": "0.3.1"
     },
-    "displaydoc 0.2.7": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "proc-macro2 1.0.106",
-            "target": "proc_macro2"
-          },
-          {
-            "id": "quote 1.0.46",
-            "target": "quote"
-          },
-          {
-            "id": "syn 3.0.4",
-            "target": "syn"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "displaydoc",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "displaydoc",
-      "package_url": "https://github.com/yaahc/displaydoc",
-      "repository": {
-        "Http": {
-          "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8",
-          "url": "https://static.crates.io/crates/displaydoc/0.2.7/download"
-        }
-      },
-      "targets": [
-        {
-          "ProcMacro": {
-            "crate_name": "displaydoc",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.2.7"
-    },
     "ed25519 2.2.3": {
       "common_attrs": {
         "crate_features": [
@@ -2707,45 +2660,6 @@
       ],
       "version": "0.12.2"
     },
-    "form_urlencoded 1.2.2": {
-      "common_attrs": {
-        "crate_features": [
-          "alloc",
-          "std"
-        ],
-        "deps": [
-          {
-            "id": "percent-encoding 2.3.2",
-            "target": "percent_encoding"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "form_urlencoded",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "form_urlencoded",
-      "package_url": "https://github.com/servo/rust-url",
-      "repository": {
-        "Http": {
-          "sha256": "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf",
-          "url": "https://static.crates.io/crates/form_urlencoded/1.2.2/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "form_urlencoded",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "1.2.2"
-    },
     "futures-core 0.3.32": {
       "common_attrs": {
         "crate_features": [
@@ -3101,33 +3015,6 @@
       ],
       "version": "0.3.4"
     },
-    "golden-compare 0.1.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "anyhow 1.0.103",
-            "target": "anyhow"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "golden_compare",
-      "name": "golden-compare",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "golden_compare",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
     "harfrust 0.12.0": {
       "common_attrs": {
         "crate_features": [
@@ -3235,638 +3122,6 @@
         }
       ],
       "version": "0.5.0"
-    },
-    "i_float 4.1.0": {
-      "common_attrs": {
-        "crate_features": [
-          "core",
-          "default"
-        ],
-        "deps": [
-          {
-            "id": "libm 0.2.16",
-            "target": "libm"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "i_float",
-      "license": "MIT",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "MIT"
-      ],
-      "name": "i_float",
-      "package_url": "https://github.com/iShape-Rust/iFloat",
-      "repository": {
-        "Http": {
-          "sha256": "c614c2cfc06cfe8809ccc48cd445864502478e673721ca2a05931fc057ec33a0",
-          "url": "https://static.crates.io/crates/i_float/4.1.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "i_float",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "4.1.0"
-    },
-    "i_key_sort 0.11.0": {
-      "common_attrs": {
-        "crate_features": [
-          "default"
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "i_key_sort",
-      "license": "MIT",
-      "license_ids": [
-        "MIT"
-      ],
-      "name": "i_key_sort",
-      "package_url": "https://github.com/iShape-Rust/iKeySort",
-      "repository": {
-        "Http": {
-          "sha256": "7c6c58d0c60705e66264ce0f788a69a2f21472aeb8188559e7c8c619dbdc10fa",
-          "url": "https://static.crates.io/crates/i_key_sort/0.11.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "i_key_sort",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.11.0"
-    },
-    "i_overlay 8.1.1": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "i_float 4.1.0",
-            "target": "i_float"
-          },
-          {
-            "id": "i_key_sort 0.11.0",
-            "target": "i_key_sort"
-          },
-          {
-            "id": "i_shape 4.0.0",
-            "target": "i_shape"
-          },
-          {
-            "id": "i_tree 0.19.0",
-            "target": "i_tree"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "i_overlay",
-      "license": "MIT OR Apache-2.0",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "i_overlay",
-      "package_url": "https://github.com/iShape-Rust/iOverlay",
-      "repository": {
-        "Http": {
-          "sha256": "446147877ea388eba9face4812a16e040545c3bd275a59f22868c72f63f7c711",
-          "url": "https://static.crates.io/crates/i_overlay/8.1.1/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "i_overlay",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "8.1.1"
-    },
-    "i_shape 4.0.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "i_float 4.1.0",
-            "target": "i_float"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "i_shape",
-      "license": "MIT",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "MIT"
-      ],
-      "name": "i_shape",
-      "package_url": "https://github.com/iShape-Rust/i_shape",
-      "repository": {
-        "Http": {
-          "sha256": "67ec1fc3ad980a24e4761b763bf5bfbf58c1d88be1bffb14654d369d7f420258",
-          "url": "https://static.crates.io/crates/i_shape/4.0.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "i_shape",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "4.0.0"
-    },
-    "i_tree 0.19.0": {
-      "common_attrs": {
-        "edition": "2024"
-      },
-      "library_target_name": "i_tree",
-      "license": "MIT",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "MIT"
-      ],
-      "name": "i_tree",
-      "package_url": "https://github.com/iShape-Rust/iTree",
-      "repository": {
-        "Http": {
-          "sha256": "1e9d4a992a9fe83130f41ceacceac3bb116a4355dfc9c8d6ecea4f1e4b4c6caf",
-          "url": "https://static.crates.io/crates/i_tree/0.19.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "i_tree",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.19.0"
-    },
-    "icu_collections 2.3.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "potential_utf 0.1.6",
-            "target": "potential_utf"
-          },
-          {
-            "id": "utf8_iter 1.0.4",
-            "target": "utf8_iter"
-          },
-          {
-            "id": "yoke 0.8.3",
-            "target": "yoke"
-          },
-          {
-            "id": "zerofrom 0.1.8",
-            "target": "zerofrom"
-          },
-          {
-            "id": "zerovec 0.11.8",
-            "target": "zerovec"
-          }
-        ],
-        "edition": "2024",
-        "proc_macro_deps": [
-          {
-            "id": "displaydoc 0.2.7",
-            "target": "displaydoc"
-          }
-        ]
-      },
-      "library_target_name": "icu_collections",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "icu_collections",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "fa68d21081c4a05d5a901a1c62add574c77048b6a1c67be3b50ce0b60d4ca513",
-          "url": "https://static.crates.io/crates/icu_collections/2.3.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "icu_collections",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "2.3.0"
-    },
-    "icu_locale_core 2.3.0": {
-      "common_attrs": {
-        "crate_features": [
-          "zerovec"
-        ],
-        "deps": [
-          {
-            "id": "litemap 0.8.3",
-            "target": "litemap"
-          },
-          {
-            "id": "tinystr 0.8.4",
-            "target": "tinystr"
-          },
-          {
-            "id": "writeable 0.6.4",
-            "target": "writeable"
-          },
-          {
-            "id": "zerovec 0.11.8",
-            "target": "zerovec"
-          }
-        ],
-        "edition": "2024",
-        "proc_macro_deps": [
-          {
-            "id": "displaydoc 0.2.7",
-            "target": "displaydoc"
-          }
-        ]
-      },
-      "library_target_name": "icu_locale_core",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "icu_locale_core",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "d56e28588da92eee5c3201a6eff33fabdd49b62269c8938d4ff050ce4d900deb",
-          "url": "https://static.crates.io/crates/icu_locale_core/2.3.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "icu_locale_core",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "2.3.0"
-    },
-    "icu_normalizer 2.3.0": {
-      "common_attrs": {
-        "crate_features": [
-          "compiled_data"
-        ],
-        "deps": [
-          {
-            "id": "icu_collections 2.3.0",
-            "target": "icu_collections"
-          },
-          {
-            "id": "icu_normalizer_data 2.3.0",
-            "target": "icu_normalizer_data"
-          },
-          {
-            "id": "icu_provider 2.3.1",
-            "target": "icu_provider"
-          },
-          {
-            "id": "smallvec 1.15.2",
-            "target": "smallvec"
-          },
-          {
-            "id": "zerovec 0.11.8",
-            "target": "zerovec"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "icu_normalizer",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "icu_normalizer",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "12f9cf5f235641ed274641dd81c3f28d870e276763d0797aeeab72317b1c646f",
-          "url": "https://static.crates.io/crates/icu_normalizer/2.3.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "icu_normalizer",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "2.3.0"
-    },
-    "icu_normalizer_data 2.3.0": {
-      "build_script_attrs": {},
-      "common_attrs": {
-        "edition": "2024",
-        "extra_deps": [
-          ":build_script_build"
-        ]
-      },
-      "library_target_name": "icu_normalizer_data",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "icu_normalizer_data",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "1563da1ed3e0b3bf3d74c9b85917ac9c56464d2f57242270c09c9e752f8021a0",
-          "url": "https://static.crates.io/crates/icu_normalizer_data/2.3.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "icu_normalizer_data",
-            "crate_root": "src/lib.rs"
-          }
-        },
-        {
-          "BuildScript": {
-            "crate_name": "build_script_build",
-            "crate_root": "build.rs"
-          }
-        }
-      ],
-      "version": "2.3.0"
-    },
-    "icu_properties 2.3.0": {
-      "common_attrs": {
-        "crate_features": [
-          "compiled_data"
-        ],
-        "deps": [
-          {
-            "id": "icu_collections 2.3.0",
-            "target": "icu_collections"
-          },
-          {
-            "id": "icu_locale_core 2.3.0",
-            "target": "icu_locale_core"
-          },
-          {
-            "id": "icu_properties_data 2.3.0",
-            "target": "icu_properties_data"
-          },
-          {
-            "id": "icu_provider 2.3.1",
-            "target": "icu_provider"
-          },
-          {
-            "id": "zerotrie 0.2.5",
-            "target": "zerotrie"
-          },
-          {
-            "id": "zerovec 0.11.8",
-            "target": "zerovec"
-          }
-        ],
-        "edition": "2024",
-        "proc_macro_deps": [
-          {
-            "id": "displaydoc 0.2.7",
-            "target": "displaydoc"
-          }
-        ]
-      },
-      "library_target_name": "icu_properties",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "icu_properties",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "7e7ca276ad3145661a65914e6daf131ca5120cd3dcee8f8f3214b8875184a148",
-          "url": "https://static.crates.io/crates/icu_properties/2.3.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "icu_properties",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "2.3.0"
-    },
-    "icu_properties_data 2.3.0": {
-      "build_script_attrs": {},
-      "common_attrs": {
-        "edition": "2024",
-        "extra_deps": [
-          ":build_script_build"
-        ]
-      },
-      "library_target_name": "icu_properties_data",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "icu_properties_data",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "e590f038c1464a96894fd6d10127e90a8be4509f56ff7ecef851b15cee0b7caa",
-          "url": "https://static.crates.io/crates/icu_properties_data/2.3.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "icu_properties_data",
-            "crate_root": "src/lib.rs"
-          }
-        },
-        {
-          "BuildScript": {
-            "crate_name": "build_script_build",
-            "crate_root": "build.rs"
-          }
-        }
-      ],
-      "version": "2.3.0"
-    },
-    "icu_provider 2.3.1": {
-      "common_attrs": {
-        "crate_features": [
-          "baked"
-        ],
-        "deps": [
-          {
-            "id": "icu_locale_core 2.3.0",
-            "target": "icu_locale_core"
-          },
-          {
-            "id": "writeable 0.6.4",
-            "target": "writeable"
-          },
-          {
-            "id": "yoke 0.8.3",
-            "target": "yoke"
-          },
-          {
-            "id": "zerofrom 0.1.8",
-            "target": "zerofrom"
-          },
-          {
-            "id": "zerotrie 0.2.5",
-            "target": "zerotrie"
-          },
-          {
-            "id": "zerovec 0.11.8",
-            "target": "zerovec"
-          }
-        ],
-        "edition": "2024",
-        "proc_macro_deps": [
-          {
-            "id": "displaydoc 0.2.7",
-            "target": "displaydoc"
-          }
-        ]
-      },
-      "library_target_name": "icu_provider",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "icu_provider",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "d27bbb9d3abbefac45d55f647c9de1d44aafcd1186eb91879afef17c396c3e73",
-          "url": "https://static.crates.io/crates/icu_provider/2.3.1/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "icu_provider",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "2.3.1"
-    },
-    "idna 1.1.0": {
-      "common_attrs": {
-        "crate_features": [
-          "alloc",
-          "compiled_data",
-          "std"
-        ],
-        "deps": [
-          {
-            "id": "idna_adapter 1.2.2",
-            "target": "idna_adapter"
-          },
-          {
-            "id": "smallvec 1.15.2",
-            "target": "smallvec"
-          },
-          {
-            "id": "utf8_iter 1.0.4",
-            "target": "utf8_iter"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "idna",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "idna",
-      "package_url": "https://github.com/servo/rust-url/",
-      "repository": {
-        "Http": {
-          "sha256": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
-          "url": "https://static.crates.io/crates/idna/1.1.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "idna",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "1.1.0"
-    },
-    "idna_adapter 1.2.2": {
-      "common_attrs": {
-        "crate_features": [
-          "compiled_data"
-        ],
-        "deps": [
-          {
-            "id": "icu_normalizer 2.3.0",
-            "target": "icu_normalizer"
-          },
-          {
-            "id": "icu_properties 2.3.0",
-            "target": "icu_properties"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "idna_adapter",
-      "license": "Apache-2.0 OR MIT",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "idna_adapter",
-      "package_url": "https://github.com/hsivonen/idna_adapter",
-      "repository": {
-        "Http": {
-          "sha256": "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714",
-          "url": "https://static.crates.io/crates/idna_adapter/1.2.2/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "idna_adapter",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "1.2.2"
     },
     "image-webp 0.2.4": {
       "common_attrs": {
@@ -4518,48 +3773,6 @@
       ],
       "version": "0.8.9"
     },
-    "libm 0.2.16": {
-      "build_script_attrs": {},
-      "common_attrs": {
-        "crate_features": [
-          "arch",
-          "default"
-        ],
-        "edition": "2021",
-        "extra_deps": [
-          ":build_script_build"
-        ]
-      },
-      "library_target_name": "libm",
-      "license": "MIT",
-      "license_file": "LICENSE.txt",
-      "license_ids": [
-        "MIT"
-      ],
-      "name": "libm",
-      "package_url": "https://github.com/rust-lang/compiler-builtins",
-      "repository": {
-        "Http": {
-          "sha256": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",
-          "url": "https://static.crates.io/crates/libm/0.2.16/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "libm",
-            "crate_root": "src/lib.rs"
-          }
-        },
-        {
-          "BuildScript": {
-            "crate_name": "build_script_build",
-            "crate_root": "build.rs"
-          }
-        }
-      ],
-      "version": "0.2.16"
-    },
     "linux-raw-sys 0.12.1": {
       "common_attrs": {
         "crate_features": [
@@ -4596,34 +3809,6 @@
         }
       ],
       "version": "0.12.1"
-    },
-    "litemap 0.8.3": {
-      "common_attrs": {
-        "edition": "2021"
-      },
-      "library_target_name": "litemap",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "litemap",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae",
-          "url": "https://static.crates.io/crates/litemap/0.8.3/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "litemap",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.8.3"
     },
     "log 0.4.33": {
       "common_attrs": {
@@ -5121,8 +4306,7 @@
           "apple-authored-msl",
           "apple-metal",
           "default",
-          "scripting",
-          "test-support"
+          "scripting"
         ],
         "deps": {
           "common": [],
@@ -5359,8 +4543,7 @@
           "ore-metal-authored-msl",
           "renderer-metal",
           "renderer-vulkan",
-          "scripting",
-          "test-support"
+          "scripting"
         ],
         "deps": {
           "common": [
@@ -6067,12 +5250,8 @@
     "nuxie-runtime 0.1.0": {
       "common_attrs": {
         "crate_features": [
-          "artboard-replace",
           "default",
           "js-host-seed",
-          "policy-pass-counter",
-          "test-support",
-          "testing",
           "tools"
         ],
         "deps": {
@@ -6088,14 +5267,6 @@
             {
               "id": "harfrust 0.12.0",
               "target": "harfrust"
-            },
-            {
-              "id": "i_overlay 8.1.1",
-              "target": "i_overlay"
-            },
-            {
-              "id": "regress 0.12.0",
-              "target": "regress"
             },
             {
               "id": "serde 1.0.228",
@@ -6116,10 +5287,6 @@
             {
               "id": "unicode-script 0.5.8",
               "target": "unicode_script"
-            },
-            {
-              "id": "url 2.5.8",
-              "target": "url"
             }
           ],
           "selects": {
@@ -6265,9 +5432,7 @@
           "default",
           "js-host-seed",
           "luau",
-          "luau-host",
-          "tools",
-          "upstream-test-seams"
+          "luau-host"
         ],
         "deps": [
           {
@@ -6789,39 +5954,6 @@
       ],
       "version": "1.70.2"
     },
-    "percent-encoding 2.3.2": {
-      "common_attrs": {
-        "crate_features": [
-          "alloc",
-          "std"
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "percent_encoding",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "percent-encoding",
-      "package_url": "https://github.com/servo/rust-url/",
-      "repository": {
-        "Http": {
-          "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
-          "url": "https://static.crates.io/crates/percent-encoding/2.3.2/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "percent_encoding",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "2.3.2"
-    },
     "perf-compare 0.1.0": {
       "common_attrs": {
         "deps": [
@@ -7010,43 +6142,6 @@
         }
       ],
       "version": "0.18.1"
-    },
-    "potential_utf 0.1.6": {
-      "common_attrs": {
-        "crate_features": [
-          "zerovec"
-        ],
-        "deps": [
-          {
-            "id": "zerovec 0.11.8",
-            "target": "zerovec"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "potential_utf",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "potential_utf",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661",
-          "url": "https://static.crates.io/crates/potential_utf/0.1.6/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "potential_utf",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.6"
     },
     "prettyplease 0.2.37": {
       "build_script_attrs": {
@@ -7613,46 +6708,6 @@
       ],
       "version": "0.8.11"
     },
-    "regress 0.12.0": {
-      "common_attrs": {
-        "crate_features": [
-          "backend-pikevm",
-          "default",
-          "std"
-        ],
-        "deps": [
-          {
-            "id": "memchr 2.8.2",
-            "target": "memchr"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "regress",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "regress",
-      "package_url": "https://github.com/ridiculousfish/regress",
-      "repository": {
-        "Http": {
-          "sha256": "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1",
-          "url": "https://static.crates.io/crates/regress/0.12.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "regress",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.12.0"
-    },
     "renderer-replay 0.1.0": {
       "common_attrs": {
         "crate_features": [
@@ -7700,46 +6755,6 @@
         {
           "Library": {
             "crate_name": "runtime_test_support",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
-    "rust-golden-runner 0.1.0": {
-      "common_attrs": {
-        "crate_features": [
-          "default"
-        ],
-        "deps": {
-          "common": [
-            {
-              "id": "anyhow 1.0.103",
-              "target": "anyhow"
-            },
-            {
-              "id": "sha2 0.10.9",
-              "target": "sha2"
-            }
-          ],
-          "selects": {
-            "cfg(target_os = \"macos\")": [
-              {
-                "id": "libc 0.2.186",
-                "target": "libc"
-              }
-            ]
-          }
-        },
-        "edition": "2024"
-      },
-      "library_target_name": "rust_golden_runner",
-      "name": "rust-golden-runner",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "rust_golden_runner",
             "crate_root": "lib.rs"
           }
         }
@@ -8458,41 +7473,6 @@
       ],
       "version": "2.2.0"
     },
-    "silver-corpus 0.1.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "anyhow 1.0.103",
-            "target": "anyhow"
-          },
-          {
-            "id": "serde 1.0.228",
-            "target": "serde"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          },
-          {
-            "id": "toml 0.9.12+spec-1.1.0",
-            "target": "toml"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "silver_corpus",
-      "name": "silver-corpus",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "silver_corpus",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
     "simd-adler32 0.3.9": {
       "common_attrs": {
         "crate_features": [
@@ -8640,9 +7620,6 @@
     },
     "smallvec 1.15.2": {
       "common_attrs": {
-        "crate_features": [
-          "const_generics"
-        ],
         "edition": "2018"
       },
       "library_target_name": "smallvec",
@@ -8704,35 +7681,6 @@
         }
       ],
       "version": "0.7.3"
-    },
-    "stable_deref_trait 1.2.1": {
-      "common_attrs": {
-        "edition": "2015"
-      },
-      "library_target_name": "stable_deref_trait",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "stable_deref_trait",
-      "package_url": "https://github.com/storyyeller/stable_deref_trait",
-      "repository": {
-        "Http": {
-          "sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
-          "url": "https://static.crates.io/crates/stable_deref_trait/1.2.1/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "stable_deref_trait",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "1.2.1"
     },
     "strsim 0.11.1": {
       "common_attrs": {
@@ -9067,12 +8015,9 @@
           "clone-impls",
           "default",
           "derive",
-          "extra-traits",
-          "fold",
           "parsing",
           "printing",
-          "proc-macro",
-          "visit"
+          "proc-macro"
         ],
         "deps": [
           {
@@ -9114,52 +8059,6 @@
         }
       ],
       "version": "3.0.4"
-    },
-    "synstructure 0.14.0": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "proc-macro"
-        ],
-        "deps": [
-          {
-            "id": "proc-macro2 1.0.106",
-            "target": "proc_macro2"
-          },
-          {
-            "id": "quote 1.0.46",
-            "target": "quote"
-          },
-          {
-            "id": "syn 3.0.4",
-            "target": "syn"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "synstructure",
-      "license": "MIT",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "MIT"
-      ],
-      "name": "synstructure",
-      "package_url": "https://github.com/mystor/synstructure",
-      "repository": {
-        "Http": {
-          "sha256": "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02",
-          "url": "https://static.crates.io/crates/synstructure/0.14.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "synstructure",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.14.0"
     },
     "taffy 0.15.0": {
       "common_attrs": {
@@ -9440,49 +8339,6 @@
         }
       ],
       "version": "2.0.20"
-    },
-    "tinystr 0.8.4": {
-      "common_attrs": {
-        "crate_features": [
-          "zerovec"
-        ],
-        "deps": [
-          {
-            "id": "zerovec 0.11.8",
-            "target": "zerovec"
-          }
-        ],
-        "edition": "2021",
-        "proc_macro_deps": [
-          {
-            "id": "displaydoc 0.2.7",
-            "target": "displaydoc"
-          }
-        ]
-      },
-      "library_target_name": "tinystr",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "tinystr",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "b1e27c91459209c2986af3dcf603a5a74a4368754ce37414f59acc971167f643",
-          "url": "https://static.crates.io/crates/tinystr/0.8.4/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "tinystr",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.8.4"
     },
     "toml 0.9.12+spec-1.1.0": {
       "common_attrs": {
@@ -9812,82 +8668,6 @@
       ],
       "version": "0.5.8"
     },
-    "url 2.5.8": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "std"
-        ],
-        "deps": [
-          {
-            "id": "form_urlencoded 1.2.2",
-            "target": "form_urlencoded"
-          },
-          {
-            "id": "idna 1.1.0",
-            "target": "idna"
-          },
-          {
-            "id": "percent-encoding 2.3.2",
-            "target": "percent_encoding"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "url",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "url",
-      "package_url": "https://github.com/servo/rust-url",
-      "repository": {
-        "Http": {
-          "sha256": "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed",
-          "url": "https://static.crates.io/crates/url/2.5.8/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "url",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "2.5.8"
-    },
-    "utf8_iter 1.0.4": {
-      "common_attrs": {
-        "edition": "2021"
-      },
-      "library_target_name": "utf8_iter",
-      "license": "Apache-2.0 OR MIT",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "utf8_iter",
-      "package_url": "https://github.com/hsivonen/utf8_iter",
-      "repository": {
-        "Http": {
-          "sha256": "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be",
-          "url": "https://static.crates.io/crates/utf8_iter/1.0.4/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "utf8_iter",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "1.0.4"
-    },
     "utf8parse 0.2.2": {
       "common_attrs": {
         "crate_features": [
@@ -9948,48 +8728,6 @@
         }
       ],
       "version": "0.9.5"
-    },
-    "video-qualification 0.1.0": {
-      "common_attrs": {
-        "deps": {
-          "common": [],
-          "selects": {
-            "cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))": [
-              {
-                "id": "js-sys 0.3.103",
-                "target": "js_sys"
-              },
-              {
-                "id": "wasm-bindgen 0.2.126",
-                "target": "wasm_bindgen"
-              },
-              {
-                "id": "web-sys 0.3.103",
-                "target": "web_sys"
-              }
-            ],
-            "cfg(target_os = \"android\")": [
-              {
-                "id": "jni 0.21.1",
-                "target": "jni"
-              }
-            ]
-          }
-        },
-        "edition": "2024"
-      },
-      "library_target_name": "video_qualification",
-      "name": "video-qualification",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "video_qualification",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
     },
     "vk-mem 0.5.0": {
       "build_script_attrs": {
@@ -10705,9 +9443,6 @@
           "selects": {
             "x86_64-pc-windows-msvc": [
               "Win32_Globalization",
-              "Win32_Networking",
-              "Win32_Networking_WinHttp",
-              "Win32_Networking_WinSock",
               "Win32_System_Diagnostics",
               "Win32_System_Diagnostics_Debug",
               "Win32_System_LibraryLoader"
@@ -11621,211 +10356,6 @@
       ],
       "version": "1.0.3"
     },
-    "writeable 0.6.4": {
-      "common_attrs": {
-        "edition": "2021"
-      },
-      "library_target_name": "writeable",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "writeable",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc",
-          "url": "https://static.crates.io/crates/writeable/0.6.4/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "writeable",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.6.4"
-    },
-    "yoke 0.8.3": {
-      "common_attrs": {
-        "crate_features": [
-          "derive",
-          "zerofrom"
-        ],
-        "deps": [
-          {
-            "id": "stable_deref_trait 1.2.1",
-            "target": "stable_deref_trait"
-          },
-          {
-            "id": "zerofrom 0.1.8",
-            "target": "zerofrom"
-          }
-        ],
-        "edition": "2021",
-        "proc_macro_deps": [
-          {
-            "id": "yoke-derive 0.8.4",
-            "target": "yoke_derive"
-          }
-        ]
-      },
-      "library_target_name": "yoke",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "yoke",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "709fe23a0424b6a435d82152b1bd3fdfb0833487d5fa90d05d42762a9891fef5",
-          "url": "https://static.crates.io/crates/yoke/0.8.3/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "yoke",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.8.3"
-    },
-    "yoke-derive 0.8.4": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "proc-macro2 1.0.106",
-            "target": "proc_macro2"
-          },
-          {
-            "id": "quote 1.0.46",
-            "target": "quote"
-          },
-          {
-            "id": "syn 3.0.4",
-            "target": "syn"
-          },
-          {
-            "id": "synstructure 0.14.0",
-            "target": "synstructure"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "yoke_derive",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "yoke-derive",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71",
-          "url": "https://static.crates.io/crates/yoke-derive/0.8.4/download"
-        }
-      },
-      "targets": [
-        {
-          "ProcMacro": {
-            "crate_name": "yoke_derive",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.8.4"
-    },
-    "zerofrom 0.1.8": {
-      "common_attrs": {
-        "crate_features": [
-          "derive"
-        ],
-        "edition": "2021",
-        "proc_macro_deps": [
-          {
-            "id": "zerofrom-derive 0.1.8",
-            "target": "zerofrom_derive"
-          }
-        ]
-      },
-      "library_target_name": "zerofrom",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "zerofrom",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
-          "url": "https://static.crates.io/crates/zerofrom/0.1.8/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "zerofrom",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.8"
-    },
-    "zerofrom-derive 0.1.8": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "proc-macro2 1.0.106",
-            "target": "proc_macro2"
-          },
-          {
-            "id": "quote 1.0.46",
-            "target": "quote"
-          },
-          {
-            "id": "syn 3.0.4",
-            "target": "syn"
-          },
-          {
-            "id": "synstructure 0.14.0",
-            "target": "synstructure"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "zerofrom_derive",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "zerofrom-derive",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a",
-          "url": "https://static.crates.io/crates/zerofrom-derive/0.1.8/download"
-        }
-      },
-      "targets": [
-        {
-          "ProcMacro": {
-            "crate_name": "zerofrom_derive",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.8"
-    },
     "zeroize 1.9.0": {
       "common_attrs": {
         "crate_features": [
@@ -11857,144 +10387,6 @@
         }
       ],
       "version": "1.9.0"
-    },
-    "zerotrie 0.2.5": {
-      "common_attrs": {
-        "crate_features": [
-          "yoke",
-          "zerofrom"
-        ],
-        "deps": [
-          {
-            "id": "yoke 0.8.3",
-            "target": "yoke"
-          },
-          {
-            "id": "zerofrom 0.1.8",
-            "target": "zerofrom"
-          }
-        ],
-        "edition": "2021",
-        "proc_macro_deps": [
-          {
-            "id": "displaydoc 0.2.7",
-            "target": "displaydoc"
-          }
-        ]
-      },
-      "library_target_name": "zerotrie",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "zerotrie",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f",
-          "url": "https://static.crates.io/crates/zerotrie/0.2.5/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "zerotrie",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.2.5"
-    },
-    "zerovec 0.11.8": {
-      "common_attrs": {
-        "crate_features": [
-          "derive",
-          "yoke"
-        ],
-        "deps": [
-          {
-            "id": "yoke 0.8.3",
-            "target": "yoke"
-          },
-          {
-            "id": "zerofrom 0.1.8",
-            "target": "zerofrom"
-          }
-        ],
-        "edition": "2021",
-        "proc_macro_deps": [
-          {
-            "id": "zerovec-derive 0.11.6",
-            "target": "zerovec_derive"
-          }
-        ]
-      },
-      "library_target_name": "zerovec",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "zerovec",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "bb0464e17806c1d976d5cba29399c7f08e516e279e2ba493f63123b5fca67dd8",
-          "url": "https://static.crates.io/crates/zerovec/0.11.8/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "zerovec",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.11.8"
-    },
-    "zerovec-derive 0.11.6": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "proc-macro2 1.0.106",
-            "target": "proc_macro2"
-          },
-          {
-            "id": "quote 1.0.46",
-            "target": "quote"
-          },
-          {
-            "id": "syn 3.0.4",
-            "target": "syn"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "zerovec_derive",
-      "license": "Unicode-3.0",
-      "license_file": "LICENSE",
-      "license_ids": [
-        "Unicode-3.0"
-      ],
-      "name": "zerovec-derive",
-      "package_url": "https://github.com/unicode-org/icu4x",
-      "repository": {
-        "Http": {
-          "sha256": "34df6fc39dbd26ddc9c10e6a2984476e13acce22e64e4487636ef494369225da",
-          "url": "https://static.crates.io/crates/zerovec-derive/0.11.6/download"
-        }
-      },
-      "targets": [
-        {
-          "ProcMacro": {
-            "crate_name": "zerovec_derive",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.11.6"
     },
     "zmij 1.0.21": {
       "build_script_attrs": {},
@@ -12046,7 +10438,6 @@
     "dispatch2 0.3.1",
     "extended 0.1.0",
     "harfrust 0.12.0",
-    "i_overlay 8.1.1",
     "image-webp 0.2.4",
     "jni 0.21.1",
     "js-sys 0.3.103",
@@ -12064,7 +10455,6 @@
     "raw-window-handle 0.6.2",
     "read-fonts 0.42.1",
     "regex 1.13.1",
-    "regress 0.12.0",
     "serde 1.0.228",
     "serde_json 1.0.150",
     "sha2 0.10.9",
@@ -12076,7 +10466,6 @@
     "unicode-bidi 0.3.18",
     "unicode-properties 0.1.4",
     "unicode-script 0.5.8",
-    "url 2.5.8",
     "wasm-bindgen 0.2.126",
     "wasm-bindgen-futures 0.4.76",
     "web-sys 0.3.103",
@@ -12088,7 +10477,6 @@
     "objc2-core-foundation 0.3.2"
   ],
   "workspace_members": {
-    "golden-compare 0.1.0": "bazel/cargo/golden-compare",
     "jpeg-decoder 0.3.2": "bazel/cargo/jpeg-decoder",
     "luau-bench 0.1.0": "bazel/cargo/luau-bench",
     "luau-conformance 0.1.0": "bazel/cargo/luau-conformance",
@@ -12125,15 +10513,12 @@
     "pixel-compare 0.1.0": "bazel/cargo/pixel-compare",
     "renderer-replay 0.1.0": "bazel/cargo/renderer-replay",
     "runtime-test-support 0.1.0": "bazel/cargo/runtime-test-support",
-    "rust-golden-runner 0.1.0": "bazel/cargo/rust-golden-runner",
-    "silver-corpus 0.1.0": "bazel/cargo/silver-corpus",
     "skrifa 0.45.1": "bazel/cargo/skrifa",
     "symphonia-bundle-flac 0.5.5": "bazel/cargo/symphonia-bundle-flac",
     "symphonia-bundle-mp3 0.5.5": "bazel/cargo/symphonia-bundle-mp3",
     "symphonia-format-riff 0.5.5": "bazel/cargo/symphonia-format-riff",
     "symphonia-utils-xiph 0.5.5": "bazel/cargo/symphonia-utils-xiph",
     "taffy 0.15.0": "bazel/cargo/taffy",
-    "video-qualification 0.1.0": "bazel/cargo/video-qualification",
     "vk-mem 0.5.0": "bazel/cargo/vk-mem",
     "webgl2-renderer-replay 0.1.0": "bazel/cargo/webgl2-renderer-replay",
     "webgpu-renderer-replay 0.1.0": "bazel/cargo/webgpu-renderer-replay"

@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "tools/video-qualification",
     "crates/nuxie-video-host",
     "crates/nuxie-audio",
     "crates/nuxie-binary",
@@ -24,7 +23,6 @@ members = [
     "crates/nuxie-scripting",
     "crates/nuxie-luau-vm",
     "crates/nuxie-script-signature",
-    "tools/golden-compare",
     "tools/luau-bench",
     "tools/luau-conformance",
     "tools/luau-vm-diff",
@@ -34,9 +32,7 @@ members = [
     "tools/webgpu-renderer-replay",
     "tools/webgl2-renderer-replay",
     "tools/nuxie-codegen",
-    "tools/rust-golden-runner",
     "tools/runtime-test-support",
-    "tools/silver-corpus",
 ]
 exclude = [
     "vendor/luaur-ast-0.1.8",

@@ -390,12 +390,6 @@ pub(super) fn registry_has_pending_work(registry: &ImageDecodeRegistry) -> bool 
         .is_some_and(|pool| pool.has_pending_work_for_owner(registry.owner_id))
 }
 
-#[cfg(feature = "upstream-test-seams")]
-pub(super) fn upstream_test_owner_id(lua: &Lua) -> u64 {
-    install(lua);
-    installed_registry(lua).map_or(0, |registry| registry.owner_id)
-}
-
 pub(super) fn poll_completed(lua: &Lua) -> Result<bool> {
     poll_completed_limit(lua, usize::MAX)
 }

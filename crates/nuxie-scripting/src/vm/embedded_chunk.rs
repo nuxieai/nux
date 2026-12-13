@@ -10,7 +10,6 @@ use crate::luau::{FromLuaMulti, Function, IntoLuaMulti, Lua, Result, VmState};
 pub(super) enum EmbeddedChunk {
     PromiseLibrary,
     DataValueMetatable,
-    PropertyMetatable,
     HostDispatch,
     VectorConstructors,
 }
@@ -20,7 +19,6 @@ impl EmbeddedChunk {
         match self {
             Self::PromiseLibrary => "rive_promise",
             Self::DataValueMetatable => "rive_data_value_metatable",
-            Self::PropertyMetatable => "rive_property_metatable",
             Self::HostDispatch => "nuxie_host_dispatch",
             Self::VectorConstructors => "nuxie_vector_constructors",
         }
@@ -34,10 +32,6 @@ impl EmbeddedChunk {
             Self::DataValueMetatable => include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/data-value-metatable.luau-bytecode"
-            )),
-            Self::PropertyMetatable => include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/property-metatable.luau-bytecode"
             )),
             Self::HostDispatch => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/host-dispatch.luau-bytecode"))

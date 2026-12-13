@@ -364,31 +364,6 @@ fn init_time_properties_belong_to_scripted_object() {
     }
 }
 
-#[cfg(feature = "tools")]
-#[test]
-fn untagged_orphan_sweep_spares_claimed_properties() {
-    let models = Models::new();
-    let screen = models.screen();
-    let lua = Lua::new();
-    lua.load(CACHING_SCRIPT).exec().unwrap();
-    let context = ScriptViewModelFrameContext::for_lua(&lua);
-    let wrapper = create_scripted_view_model(&lua, models.facade(&screen.instance)).unwrap();
-    let wrapper_ref = lua.create_registry_value(wrapper).unwrap();
-    context.set_orphan_owner_tag(7);
-    lua.globals()
-        .get::<Function>("init")
-        .unwrap()
-        .call::<()>(lua.registry_value::<Table>(&wrapper_ref).unwrap())
-        .unwrap();
-    context.set_orphan_owner_tag(0);
-    assert_eq!(bump(&lua).0, 1.0);
-    context.dispose_orphan_scripted_properties(false);
-    assert_eq!(bump(&lua), (2.0, true));
-    assert_eq!(counter(&screen), 2.0);
-    context.dispose_orphan_scripted_properties_for_tag(7);
-    assert_eq!(bump(&lua).0, 0.0);
-    lua.remove_registry_value(wrapper_ref).unwrap();
-}
 
 #[test]
 fn scripted_objects_do_not_share_property_wrappers() {
@@ -427,40 +402,6 @@ fn scripted_objects_do_not_share_property_wrappers() {
     assert_eq!(counter(&screen), 4.0);
 }
 
-#[cfg(feature = "tools")]
-#[test]
-fn disposed_nested_view_model_property_is_reminted() {
-    let models = Models::new();
-    let screen = models.screen();
-    let (owner, value) = models.owner(&screen);
-    let lua = Lua::new();
-    lua.load("function resolve(owner: ViewModel) return owner:getViewModel('screen') end")
-        .exec()
-        .unwrap();
-    let wrapper = create_scripted_view_model(&lua, models.facade(&owner)).unwrap();
-    let owner_ref = lua.create_registry_value(wrapper).unwrap();
-    let resolve: Function = lua.globals().get("resolve").unwrap();
-    let first: AnyUserData = resolve
-        .call(lua.registry_value::<Table>(&owner_ref).unwrap())
-        .unwrap();
-    let state = scripted_property_state(&first).unwrap();
-    state.dispose();
-    assert!(state.disposed());
-    let second: AnyUserData = resolve
-        .call(lua.registry_value::<Table>(&owner_ref).unwrap())
-        .unwrap();
-    assert!(!scripted_property_state(&second).unwrap().disposed());
-    let property = second.borrow::<ScriptedPropertyViewModel>().unwrap();
-    let actual = property
-        .parent
-        .native_instance()
-        .unwrap()
-        .with_downcast::<ViewModelInstance, _>(|v| v.property_value_named(&property.name))
-        .flatten();
-    assert_eq!(actual, Some(value));
-    drop(property);
-    lua.remove_registry_value(owner_ref).unwrap();
-}
 
 #[test]
 fn failed_generator_properties_remain_owned_until_occurrence_teardown() {
