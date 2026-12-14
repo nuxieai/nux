@@ -2156,6 +2156,7 @@ pub struct RenderContext {
     pub(crate) m_ktx2_decoder: Option<Box<dyn Ktx2DecoderContract>>,
     #[cfg(feature = "rive-decoders")]
     pub(crate) m_bitmap_decoder: Option<Box<dyn BitmapDecoderContract>>,
+    pub(crate) m_stroke_preparation_scratch: crate::draw::StrokePreparationScratch,
     pub(crate) _pin: PhantomPinned,
     _owner_graph_seal: RenderContextOwnerGraphSeal,
 }
@@ -2308,6 +2309,7 @@ impl RenderContext {
             m_ktx2_decoder: None,
             #[cfg(feature = "rive-decoders")]
             m_bitmap_decoder: None,
+            m_stroke_preparation_scratch: crate::draw::StrokePreparationScratch::default(),
             _pin: PhantomPinned,
             _owner_graph_seal: RenderContextOwnerGraphSeal,
         })
@@ -2404,6 +2406,17 @@ impl RenderContext {
     }
     pub(crate) fn cubicBatch(&mut self) -> &mut CubicBatch {
         &mut self.m_cubic_batch
+    }
+
+    /// Returns disjoint mutable borrows of the per-context reusable stroke/feather
+    /// preparation scratch and SIMD cubic batch, avoiding per-draw heap churn.
+    pub(crate) fn strokePreparationScratchAndCubicBatch(
+        &mut self,
+    ) -> (&mut crate::draw::StrokePreparationScratch, &mut CubicBatch) {
+        (
+            &mut self.m_stroke_preparation_scratch,
+            &mut self.members.m_cubic_batch,
+        )
     }
 
     pub fn parametricSegmentCountsAllocator(&mut self) -> &mut TrivialArrayAllocator<u32, 16> {

@@ -1842,7 +1842,7 @@ fn split_cubic(curve: [Vec2D; 4], t: f32) -> ([Vec2D; 4], [Vec2D; 4]) {
     ([curve[0], ab, abc, split], [split, bcd, cd, curve[3]])
 }
 
-fn max_matrix_scale(transform: Mat2D) -> f32 {
+pub(crate) fn max_matrix_scale(transform: Mat2D) -> f32 {
     const MATH_EPSILON: f32 = 1.0 / 4096.0;
     let [xx, yx, xy, yy, _, _] = transform.0;
     if xy == 0.0 && yx == 0.0 {

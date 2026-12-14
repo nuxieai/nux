@@ -35,6 +35,8 @@ pub(crate) struct WebGl2ProductBackend {
     height: u32,
     frame_number: u64,
     active_frame: bool,
+    screen_suspended: bool,
+    last_frame_mode: RenderMode,
     adapter_name: String,
 }
 
@@ -79,6 +81,8 @@ impl WebGl2ProductBackend {
             height,
             frame_number: 0,
             active_frame: false,
+            screen_suspended: false,
+            last_frame_mode: RenderMode::RasterOrdering,
             adapter_name,
         })
     }
@@ -169,22 +173,25 @@ impl WebGl2ProductBackend {
                 "exact WebGL2 frame ownership mismatch".into(),
             ));
         }
-        let resources = FlushResources {
-            renderTarget: self.target.get().cast(),
-            externalCommandBuffer: std::ptr::null_mut(),
-            currentFrameNumber: frame_number,
-            safeFrameNumber: frame_number.saturating_sub(1),
-        };
-        unsafe {
-            Pin::get_unchecked_mut(self.context_pin()).flushExecutable(&resources);
+        if !self.screen_suspended {
+            let resources = FlushResources {
+                renderTarget: self.target.get().cast(),
+                externalCommandBuffer: std::ptr::null_mut(),
+                currentFrameNumber: frame_number,
+                safeFrameNumber: frame_number.saturating_sub(1),
+            };
+            unsafe {
+                Pin::get_unchecked_mut(self.context_pin()).flushExecutable(&resources);
+            }
+            self.implementation_mut().unbindGLInternalResources();
         }
-        self.implementation_mut().unbindGLInternalResources();
         if readback {
             unsafe { &mut *self.target.get() }.bindDestinationFramebuffer(GL_READ_FRAMEBUFFER);
         }
         let execution = self.execution_domain();
         let error = execution.withCurrent(|| execution.finishAndGetError());
         self.active_frame = false;
+        self.screen_suspended = false;
         if error != GL_NONE {
             return Err(RendererError::Device(format!(
                 "exact WebGL2 post-flush error: {error:#x}"
@@ -241,7 +248,61 @@ impl ExactSourceBackend for WebGl2ProductBackend {
         unsafe { Pin::get_unchecked_mut(self.context_pin()) }.beginFrameExecutable(&descriptor);
         self.frame_number = self.frame_number.wrapping_add(1);
         self.active_frame = true;
+        self.screen_suspended = false;
+        self.last_frame_mode = mode;
         Ok(self.frame_number)
+    }
+
+    fn suspend_screen_frame(&mut self) -> Result<bool, RendererError> {
+        if !self.active_frame || self.screen_suspended {
+            return Ok(false);
+        }
+        let resources = FlushResources {
+            renderTarget: self.target.get().cast(),
+            externalCommandBuffer: std::ptr::null_mut(),
+            currentFrameNumber: self.frame_number,
+            safeFrameNumber: self.frame_number.saturating_sub(1),
+        };
+        unsafe {
+            Pin::get_unchecked_mut(self.context_pin()).flushExecutable(&resources);
+        }
+        self.implementation_mut().unbindGLInternalResources();
+        self.screen_suspended = true;
+        Ok(true)
+    }
+
+    fn resume_screen_frame(&mut self) -> Result<(), RendererError> {
+        if !self.active_frame || !self.screen_suspended {
+            return Ok(());
+        }
+        self.implementation_mut().invalidateGLState();
+        let mut descriptor = FrameDescriptor {
+            renderTargetWidth: self.width,
+            renderTargetHeight: self.height,
+            clearColor: 0,
+            loadAction: crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::LoadAction::preserveRenderTarget,
+            ..FrameDescriptor::default()
+        };
+        match self.last_frame_mode {
+            RenderMode::RasterOrdering => {}
+            RenderMode::Msaa => descriptor.msaaSampleCount = 4,
+            RenderMode::ClockwiseMsaa1 => {
+                descriptor.msaaSampleCount = 1;
+                descriptor.clockwiseFillOverride = true;
+            }
+            RenderMode::ClockwiseAtomic => {
+                descriptor.disableRasterOrdering = true;
+                descriptor.clockwiseFillOverride = true;
+            }
+            RenderMode::ClockwiseInkbleed => {
+                descriptor.msaaSampleCount = 1;
+                descriptor.clockwiseFillOverride = true;
+                descriptor.inkbleedOverride = true;
+            }
+        }
+        unsafe { Pin::get_unchecked_mut(self.context_pin()) }.beginFrameExecutable(&descriptor);
+        self.screen_suspended = false;
+        Ok(())
     }
 
     fn finish_frame(&mut self, frame_number: u64) -> Result<Vec<u8>, RendererError> {
@@ -255,8 +316,11 @@ impl ExactSourceBackend for WebGl2ProductBackend {
 
     fn abort_frame(&mut self) {
         if self.active_frame {
-            unsafe { Pin::get_unchecked_mut(self.context_pin()) }.abortFrameExecutable();
+            if !self.screen_suspended {
+                unsafe { Pin::get_unchecked_mut(self.context_pin()) }.abortFrameExecutable();
+            }
             self.active_frame = false;
+            self.screen_suspended = false;
         }
     }
 

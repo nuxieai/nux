@@ -5,7 +5,8 @@
 
 use super::ore_context_wgpu_decl::ContextWGPU;
 use super::webgpu_cpp_decl::{
-    Buffer as WagyuBuffer, IndexFormat as WagyuIndexFormat, RenderPassEncoder,
+    Buffer as WagyuBuffer, CommandEncoder, IndexFormat as WagyuIndexFormat, Queue,
+    RenderPassEncoder,
 };
 use nux_ore_metal::context::ActiveRenderPass;
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
@@ -26,6 +27,8 @@ pub(crate) struct RenderPassWGPUState {
     pub(crate) m_wgpuIndexBuffer: ManuallyDrop<WagyuBuffer>,
     pub(crate) m_wgpuIndexFormat: WagyuIndexFormat,
     pub(crate) m_wgpuIndexOffset: u32,
+    pub(crate) ephemeral_encoder: Option<CommandEncoder>,
+    pub(crate) ephemeral_queue: Option<Queue>,
 }
 
 impl RenderPassWGPUState {
@@ -38,6 +41,8 @@ impl RenderPassWGPUState {
             m_wgpuIndexBuffer: ManuallyDrop::new(WagyuBuffer::default()),
             m_wgpuIndexFormat: WagyuIndexFormat::Uint16,
             m_wgpuIndexOffset: 0,
+            ephemeral_encoder: None,
+            ephemeral_queue: None,
         }
     }
 }

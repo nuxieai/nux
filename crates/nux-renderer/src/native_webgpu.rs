@@ -137,6 +137,14 @@ impl NativeWebGpuFactory {
             .begin_frame(clear_color, mode)
             .map(|core| NativeWebGpuFrame { core })
     }
+
+    pub fn suspend_screen_frame_for_canvas(&self) -> Result<bool, RendererError> {
+        self.core.suspend_screen_frame()
+    }
+
+    pub fn resume_screen_frame_after_canvas(&self) -> Result<(), RendererError> {
+        self.core.resume_screen_frame()
+    }
 }
 
 impl Factory for NativeWebGpuFactory {

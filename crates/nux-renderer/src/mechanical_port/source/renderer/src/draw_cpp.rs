@@ -18,13 +18,11 @@ use crate::mechanical_port::source::renderer::include::rive::renderer::draw_hpp:
 };
 use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp as gpu;
 use crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::{
-    AABBu16, IAABB, LogicalFlush, RenderContext,
+    AABBu16, LogicalFlush, RenderContext, IAABB,
 };
 use crate::mechanical_port::source::renderer::src::gpu_cpp;
 use crate::mechanical_port::source::renderer::src::rive_render_path_hpp::RiveRenderPath;
-use nux_render_api::{
-    BlendMode, FillRule, Mat2D, PathVerb, RawPath, StrokeCap, StrokeJoin, Vec2D,
-};
+use nux_render_api::{BlendMode, FillRule, Mat2D, PathVerb, RawPath, StrokeCap, StrokeJoin, Vec2D};
 
 pub fn resolve_path_pixel_bounds(
     path: &RiveRenderPath,
@@ -470,13 +468,14 @@ fn transformed_cubic_segment_count(points: [Vec2D; 4], matrix: Mat2D) -> u32 {
 /// `-0` and NaN payloads exactly like the `uint64_t` bit-cast in draw.cpp.
 fn build_source_fill_tessellation(path: &RawPath, matrix: Mat2D) -> Option<FillTessellation> {
     build_source_fill_tessellation_with_batch(path, matrix, &mut Default::default())
+        .map(|(fill, _)| fill)
 }
 
 fn build_source_fill_tessellation_with_batch(
     path: &RawPath,
     matrix: Mat2D,
     batch: &mut crate::draw::cubic_batch::CubicBatch,
-) -> Option<FillTessellation> {
+) -> Option<(FillTessellation, bool)> {
     let mut contours = Vec::<Vec<SourceFillCurve>>::new();
     let mut current_curves = Vec::new();
     let mut first = None;
@@ -659,13 +658,103 @@ fn build_source_fill_tessellation_with_batch(
         0,
     );
     spans.extend(geometry_spans);
-    Some(FillTessellation {
-        spans,
-        path: crate::gpu::PathData::new(matrix, 0.0, 0.0),
-        contours: contour_data,
-        base_instance: 1,
-        instance_count: (location - path_start) / patch_span,
-    })
+    Some((
+        FillTessellation {
+            spans,
+            path: crate::gpu::PathData::new(matrix, 0.0, 0.0),
+            contours: contour_data,
+            base_instance: 1,
+            instance_count: (location - path_start) / patch_span,
+        },
+        cubic_count > 0,
+    ))
+}
+
+#[inline]
+fn contour_directions_code(directions: gpu::ContourDirections) -> u8 {
+    match directions {
+        gpu::ContourDirections::forward => 0,
+        gpu::ContourDirections::reverse => 1,
+        gpu::ContourDirections::reverseThenForward => 2,
+        gpu::ContourDirections::forwardThenReverse => 3,
+    }
+}
+
+/// Builds or reuses a cached object-space midpoint-fan fill tessellation on `render_path`.
+///
+/// Generational 2nd-sighting admission matches `m_cachedTriangulator`:
+/// - Sighting 1 builds directly for `paint_matrix` without retaining cache memory (zero overhead
+///   for single-frame renders and paths that mutate every frame).
+/// - Sighting 2+ caches at the conservative quantized scale octave `2^ceil(log2(max_scale))`
+///   (or scale-invariant `None` for straight-line-only paths), stamping the live `paint_matrix`
+///   onto `fill.path` on every hit.
+fn build_or_reuse_fill_tessellation(
+    render_path: &RiveRenderPath,
+    path: &RawPath,
+    paint_matrix: Mat2D,
+    directions: gpu::ContourDirections,
+    batch: &mut crate::draw::cubic_batch::CubicBatch,
+) -> Option<FillTessellation> {
+    let mutation_id = render_path.getRawPathMutationID();
+    let dir_code = contour_directions_code(directions);
+    let max_scale = crate::draw::max_matrix_scale(paint_matrix);
+    let cacheable_scale = max_scale.is_finite() && max_scale > 0.0 && max_scale <= 65_536.0;
+    let octave = if cacheable_scale {
+        max_scale.log2().ceil().clamp(-16.0, 16.0) as i16
+    } else {
+        0
+    };
+
+    if cacheable_scale {
+        if let Some(entry) = render_path.m_cachedFillTessellation.borrow().as_ref() {
+            if entry.mutation_id == mutation_id
+                && entry.directions == dir_code
+                && (entry.scale_octave.is_none() || entry.scale_octave == Some(octave))
+            {
+                #[cfg(test)]
+                render_path
+                    .m_fillCacheHits
+                    .set(render_path.m_fillCacheHits.get().saturating_add(1));
+                let mut fill = entry.fill.clone();
+                fill.path = crate::gpu::PathData::new(paint_matrix, 0.0, 0.0);
+                return Some(fill);
+            }
+        }
+    }
+
+    if !cacheable_scale || render_path.m_fillFirstSightingMutationID.get() != mutation_id {
+        if render_path.m_fillFirstSightingMutationID.get() != mutation_id {
+            render_path.m_fillFirstSightingMutationID.set(mutation_id);
+            let mut slot = render_path.m_cachedFillTessellation.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.mutation_id != mutation_id)
+            {
+                slot.take();
+            }
+        }
+        let (mut fill, _) = build_source_fill_tessellation_with_batch(path, paint_matrix, batch)?;
+        apply_fill_directions(&mut fill, directions);
+        return Some(fill);
+    }
+
+    // Sighting 2+: tessellate at conservative isotropic octave scale `2^octave >= max_scale`,
+    // cache the object-space spans/contours, and stamp the live `paint_matrix` on `fill.path`.
+    let octave_scale = 2.0_f32.powi(i32::from(octave));
+    let octave_matrix = Mat2D([octave_scale, 0.0, 0.0, octave_scale, 0.0, 0.0]);
+    let (mut fill, has_cubics) =
+        build_source_fill_tessellation_with_batch(path, octave_matrix, batch)?;
+    apply_fill_directions(&mut fill, directions);
+    fill.path = crate::gpu::PathData::new(paint_matrix, 0.0, 0.0);
+    *render_path.m_cachedFillTessellation.borrow_mut() = Some(
+        crate::mechanical_port::source::renderer::src::rive_render_path_hpp::CachedFillTessellation {
+            mutation_id,
+            scale_octave: has_cubics.then_some(octave),
+            directions: dir_code,
+            fill: fill.clone(),
+        },
+    );
+    Some(fill)
 }
 
 fn make_fill_single_sided_reverse(fill: &mut FillTessellation, negate_coverage: bool) {
@@ -953,11 +1042,9 @@ unsafe fn allocate_path_resources(draw: *mut Draw, flush: *mut LogicalFlush) -> 
     debug_assert_eq!(owner.raw_path_mutation_id, unsafe {
         (&*owner.path_ref.get()).getRawPathMutationID()
     });
-    debug_assert!(
-        !unsafe { (&*owner.path_ref.get()).getRawPath() }
-            .verbs()
-            .is_empty()
-    );
+    debug_assert!(!unsafe { (&*owner.path_ref.get()).getRawPath() }
+        .verbs()
+        .is_empty());
     if !owner.gradient.get().is_null()
         && !unsafe {
             flush_ref.allocateGradientExecutable(
@@ -1805,7 +1892,6 @@ pub unsafe fn make_path_draw_from_source_with_clockwise_override(
             }
         }
     }
-    let mut preparation_scratch = crate::draw::StrokePreparationScratch::default();
     let mut geometry = if let Some(triangulator) = triangulator {
         PreparedPathGeometry::Interior(crate::draw::build_interior_tessellation(
             path,
@@ -1826,6 +1912,7 @@ pub unsafe fn make_path_draw_from_source_with_clockwise_override(
                 crate::draw::FeatherFillDirection::ForwardThenReverse
             }
         };
+        let (preparation_scratch, cubic_batch) = context.strokePreparationScratchAndCubicBatch();
         PreparedPathGeometry::Stroke(crate::draw::build_prepared_feather_tessellation_with_batch(
             path,
             paint_matrix,
@@ -1835,10 +1922,11 @@ pub unsafe fn make_path_draw_from_source_with_clockwise_override(
                 .then_some((paint.getThickness(), paint.getJoin(), paint.getCap())),
             direction,
             paint.getForceClosed(),
-            &mut preparation_scratch,
-            context.cubicBatch(),
+            preparation_scratch,
+            cubic_batch,
         )?)
     } else if paint.getIsStroked() {
+        let (preparation_scratch, cubic_batch) = context.strokePreparationScratchAndCubicBatch();
         PreparedPathGeometry::Stroke(
             crate::draw::build_stroke_or_feather_tessellation_with_batch(
                 path,
@@ -1848,14 +1936,18 @@ pub unsafe fn make_path_draw_from_source_with_clockwise_override(
                 false,
                 paint.getForceClosed(),
                 coverage_type == PathCoverageType::depthStencil,
-                &mut preparation_scratch,
-                context.cubicBatch(),
+                preparation_scratch,
+                cubic_batch,
             )?,
         )
     } else {
-        let mut fill =
-            build_source_fill_tessellation_with_batch(path, paint_matrix, context.cubicBatch())?;
-        apply_fill_directions(&mut fill, directions);
+        let fill = build_or_reuse_fill_tessellation(
+            render_path,
+            path,
+            paint_matrix,
+            directions,
+            context.cubicBatch(),
+        )?;
         PreparedPathGeometry::MidpointFan(fill)
     };
     if paint.getIsStroked() {
@@ -1992,12 +2084,12 @@ pub unsafe fn make_path_draw_from_source_with_clockwise_override(
 #[cfg(test)]
 mod transformed_area_consumer_tests {
     use super::{
-        Draw, PreparedPathGeometry, RiveRenderPath, build_source_fill_tessellation,
-        count_path_subpasses, make_path_draw, release_path_draw,
+        build_source_fill_tessellation, count_path_subpasses, make_path_draw, release_path_draw,
+        Draw, PreparedPathGeometry, RiveRenderPath,
     };
     use super::{
-        FillRule, Mat2D, PathCoverageType, RawPath, contour_directions_for_path, gpu,
-        transformed_cubic_segment_count,
+        contour_directions_for_path, gpu, transformed_cubic_segment_count, FillRule, Mat2D,
+        PathCoverageType, RawPath,
     };
     use crate::mechanical_port::source::include::rive::refcnt_hpp::{make_rcp, rcp};
     use nux_render_api::Vec2D;
@@ -2047,7 +2139,7 @@ mod transformed_area_consumer_tests {
 
     #[test]
     fn single_pass_draws_push_their_combined_contents() {
-        use super::{ClipResetAction, gpu_cpp, make_clip_reset};
+        use super::{gpu_cpp, make_clip_reset, ClipResetAction};
         // Clip resets, image rects and image meshes push the contents of
         // their one pass. depthStencil decides from them whether a reset
         // intersects a nested clip with the clip before it or clears the
@@ -2085,7 +2177,7 @@ mod transformed_area_consumer_tests {
         }
 
         // Image rects and image meshes count through the same default.
-        use super::{BlendMode, make_image_mesh_draw, make_image_rect_draw};
+        use super::{make_image_mesh_draw, make_image_rect_draw, BlendMode};
         use crate::mechanical_port::source::include::rive::shapes::paint::image_sampler_hpp::ImageSampler;
         let contents = gpu::DrawContents::opaquePaint;
         let mut rect = unsafe {
@@ -2734,4 +2826,171 @@ pub fn make_clip_reset_from_source(
         previous_clip_draw_contents,
         reset_action,
     )
+}
+
+#[cfg(test)]
+mod fill_tessellation_cache_tests {
+    use super::*;
+
+    fn make_rect_path(w: f32, h: f32) -> RiveRenderPath {
+        let mut path = RiveRenderPath::default();
+        path.move_to(0.0, 0.0);
+        path.line_to(w, 0.0);
+        path.line_to(w, h);
+        path.line_to(0.0, h);
+        path.close();
+        path
+    }
+
+    fn make_cubic_path() -> RiveRenderPath {
+        let mut path = RiveRenderPath::default();
+        path.move_to(0.0, 0.0);
+        path.cubic_to(40.0, 0.0, 100.0, 60.0, 100.0, 100.0);
+        path.line_to(0.0, 100.0);
+        path.close();
+        path
+    }
+
+    #[test]
+    fn straight_line_path_hits_fill_cache_across_pan_and_all_zoom_scales() {
+        let mut render_path = make_rect_path(120.0, 80.0);
+        let mut batch = crate::draw::cubic_batch::CubicBatch::default();
+
+        // Sighting 1 builds without retaining cache entry.
+        let m1 = Mat2D([1.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
+        let f1 = build_or_reuse_fill_tessellation(
+            &render_path,
+            render_path.getRawPath(),
+            m1,
+            gpu::ContourDirections::forward,
+            &mut batch,
+        )
+        .expect("sighting 1");
+        assert_eq!(render_path.m_fillCacheHits.get(), 0);
+        assert!(render_path.m_cachedFillTessellation.borrow().is_none());
+        assert_eq!(f1.path.matrix_translate, [10.0, 20.0]);
+
+        // Sighting 2 populates scale-invariant cache entry (`scale_octave == None`).
+        let m2 = Mat2D([1.0, 0.0, 0.0, 1.0, 45.0, -15.0]);
+        let f2 = build_or_reuse_fill_tessellation(
+            &render_path,
+            render_path.getRawPath(),
+            m2,
+            gpu::ContourDirections::forward,
+            &mut batch,
+        )
+        .expect("sighting 2");
+        assert_eq!(render_path.m_fillCacheHits.get(), 0);
+        assert!(render_path
+            .m_cachedFillTessellation
+            .borrow()
+            .as_ref()
+            .expect("cached entry")
+            .scale_octave
+            .is_none());
+        assert_eq!(f2.path.matrix_translate, [45.0, -15.0]);
+
+        // Sighting 3+ hits cache across pan AND extreme zoom scales, stamping live matrix.
+        for (scale, tx, ty) in [(0.25, 100.0, 50.0), (1.0, -30.0, 12.0), (8.0, 420.0, -80.0)] {
+            let m = Mat2D([scale, 0.0, 0.0, scale, tx, ty]);
+            let f = build_or_reuse_fill_tessellation(
+                &render_path,
+                render_path.getRawPath(),
+                m,
+                gpu::ContourDirections::forward,
+                &mut batch,
+            )
+            .expect("cached hit");
+            assert_eq!(f.path.matrix_translate, [tx, ty]);
+            assert_eq!(f.path.matrix_2x2, [scale, 0.0, 0.0, scale]);
+            assert_eq!(f.spans.len(), f2.spans.len());
+        }
+        assert_eq!(render_path.m_fillCacheHits.get(), 3);
+
+        // Mutating the path clears cache immediately.
+        render_path.rewind();
+        assert!(render_path.m_cachedFillTessellation.borrow().is_none());
+    }
+
+    #[test]
+    fn cubic_path_hits_within_scale_octave_and_rebuilds_on_octave_change() {
+        let render_path = make_cubic_path();
+        let mut batch = crate::draw::cubic_batch::CubicBatch::default();
+
+        // Sighting 1 + Sighting 2 at scale 1.2 (octave 1 -> conservative scale 2.0).
+        let _ = build_or_reuse_fill_tessellation(
+            &render_path,
+            render_path.getRawPath(),
+            Mat2D([1.2, 0.0, 0.0, 1.2, 0.0, 0.0]),
+            gpu::ContourDirections::forward,
+            &mut batch,
+        )
+        .unwrap();
+        let _ = build_or_reuse_fill_tessellation(
+            &render_path,
+            render_path.getRawPath(),
+            Mat2D([1.2, 0.0, 0.0, 1.2, 0.0, 0.0]),
+            gpu::ContourDirections::forward,
+            &mut batch,
+        )
+        .unwrap();
+        assert_eq!(
+            render_path
+                .m_cachedFillTessellation
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .scale_octave,
+            Some(1)
+        );
+
+        // Panning and zooming inside (1.0, 2.0] hits the cached octave 1 entry.
+        let hit_a = build_or_reuse_fill_tessellation(
+            &render_path,
+            render_path.getRawPath(),
+            Mat2D([1.5, 0.0, 0.0, 1.5, 300.0, -40.0]),
+            gpu::ContourDirections::forward,
+            &mut batch,
+        )
+        .unwrap();
+        assert_eq!(hit_a.path.matrix_translate, [300.0, -40.0]);
+        let _ = build_or_reuse_fill_tessellation(
+            &render_path,
+            render_path.getRawPath(),
+            Mat2D([1.95, 0.0, 0.0, 1.95, -10.0, 5.0]),
+            gpu::ContourDirections::forward,
+            &mut batch,
+        )
+        .unwrap();
+        assert_eq!(render_path.m_fillCacheHits.get(), 2);
+
+        // Crossing into octave 2 (scale 2.5 -> octave 2, conservative scale 4.0) refreshes cache.
+        let _ = build_or_reuse_fill_tessellation(
+            &render_path,
+            render_path.getRawPath(),
+            Mat2D([2.5, 0.0, 0.0, 2.5, 0.0, 0.0]),
+            gpu::ContourDirections::forward,
+            &mut batch,
+        )
+        .unwrap();
+        assert_eq!(
+            render_path
+                .m_cachedFillTessellation
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .scale_octave,
+            Some(2)
+        );
+        // Subsequent zoom within (2.0, 4.0] hits octave 2 cache.
+        let _ = build_or_reuse_fill_tessellation(
+            &render_path,
+            render_path.getRawPath(),
+            Mat2D([3.7, 0.0, 0.0, 3.7, 0.0, 0.0]),
+            gpu::ContourDirections::forward,
+            &mut batch,
+        )
+        .unwrap();
+        assert_eq!(render_path.m_fillCacheHits.get(), 3);
+    }
 }
