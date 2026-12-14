@@ -23,6 +23,8 @@ pub(super) mod staged_modules {
     pub(in super::super) const MAX_STAGED_MODULE_BYTES: usize = 64 << 20;
     const MAX_STAGED_MODULES: usize = 4_096;
     pub(in super::super) const CHUNK_SLOT_BYTES: usize = std::mem::size_of::<Box<[u8]>>();
+    #[cfg(target_arch = "wasm32")]
+    const _: () = assert!(CHUNK_SLOT_BYTES == 8);
 
     struct StagedModule {
         chunks: Vec<Box<[u8]>>,
@@ -108,6 +110,28 @@ pub(super) mod staged_modules {
             Ok((out, payload_bytes))
         }
 
+        fn shrink_unused_slots(&mut self, keep_one_spare: Option<&str>) {
+            let mut reclaimed = 0usize;
+            for (key, module) in &mut self.modules {
+                let target_cap = if keep_one_spare == Some(key.as_str()) {
+                    module.chunks.len().saturating_add(1)
+                } else {
+                    module.chunks.len()
+                };
+                let before = module.chunks.capacity();
+                if before > target_cap {
+                    module.chunks.shrink_to(target_cap);
+                    let after = module.chunks.capacity();
+                    reclaimed = reclaimed.saturating_add(
+                        before
+                            .saturating_sub(after)
+                            .saturating_mul(CHUNK_SLOT_BYTES),
+                    );
+                }
+            }
+            self.total_bytes = self.total_bytes.saturating_sub(reclaimed);
+        }
+
         pub(in super::super) fn stage(
             &mut self,
             name: &str,
@@ -118,11 +142,39 @@ pub(super) mod staged_modules {
             if is_new && self.modules.len() >= MAX_STAGED_MODULES {
                 return Err("too many staged processor modules".into());
             }
+            let chunk_len = chunk.len();
+            let name_charge = if is_new { name.len() } else { 0 };
+            let min_required = |staged: &Self| -> Option<usize> {
+                let existing = staged.modules.get(name);
+                let existing_alloc = existing.map_or(0, StagedModule::allocated_bytes);
+                let base_total = if reset {
+                    staged.total_bytes.saturating_sub(existing_alloc)
+                } else {
+                    staged.total_bytes
+                };
+                let base_with_name = base_total.checked_add(name_charge)?;
+                if chunk_len == 0 {
+                    return Some(base_with_name);
+                }
+                let extra_slots = if reset || is_new {
+                    1usize
+                } else {
+                    usize::from(existing.is_some_and(|m| m.chunks.len() == m.chunks.capacity()))
+                };
+                let min_extra =
+                    chunk_len.checked_add(extra_slots.saturating_mul(CHUNK_SLOT_BYTES))?;
+                base_with_name.checked_add(min_extra)
+            };
+            // Reclaim geometric spare slots from staged modules before rejecting
+            // a registry that fits within the byte ceiling once trimmed.
+            if min_required(self).is_none_or(|needed| needed > self.limit) {
+                let keep_spare = (!reset && !is_new && chunk_len > 0).then_some(name);
+                self.shrink_unused_slots(keep_spare);
+            }
             let existing_alloc = self
                 .modules
                 .get(name)
                 .map_or(0, StagedModule::allocated_bytes);
-            let name_charge = if is_new { name.len() } else { 0 };
             let base_total = if reset {
                 self.total_bytes.saturating_sub(existing_alloc)
             } else {
@@ -151,7 +203,6 @@ pub(super) mod staged_modules {
                 return Ok(());
             }
 
-            let chunk_len = chunk.len();
             if reset || is_new {
                 let needed = chunk_len
                     .checked_add(CHUNK_SLOT_BYTES)
@@ -1664,16 +1715,31 @@ mod tests {
                 staged.total_bytes()
             );
         }
+        assert_eq!(staged.total_bytes(), limit);
 
         // 6th chunk must be rejected because payload + chunk-table capacity exceeds limit.
         assert!(staged.stage("m", vec![6], false).is_err());
+        assert_eq!(staged.total_bytes(), limit);
         assert_eq!(staged.total_bytes(), staged.measured_bytes());
 
         // Rejected reset must preserve the previously staged 5 bytes intact.
         assert!(staged.stage("m", vec![0u8; limit + 1], true).is_err());
+        assert_eq!(staged.total_bytes(), limit);
         assert_eq!(staged.total_bytes(), staged.measured_bytes());
 
-        // Valid reset refunds the old chunk-table capacity and replaces cleanly.
+        let (arcs, payload_bytes) = staged.take_as_arcs().unwrap();
+        assert_eq!(payload_bytes, 5);
+        assert_eq!(
+            arcs.get("m").map(|b| b.as_ref()),
+            Some(&[1, 2, 3, 4, 5][..])
+        );
+        assert_eq!(staged.total_bytes(), 0);
+
+        // Separately verify that a valid reset refunds prior chunk-table capacity
+        // and replaces the module contents cleanly.
+        for byte in 1u8..=5 {
+            staged.stage("m", vec![byte], byte == 1).unwrap();
+        }
         staged.stage("m", vec![9, 8], true).unwrap();
         assert_eq!(staged.total_bytes(), staged.measured_bytes());
         assert_eq!(staged.total_bytes(), 1 + 2 + CHUNK_SLOT_BYTES);
@@ -1682,5 +1748,30 @@ mod tests {
         assert_eq!(payload_bytes, 2);
         assert_eq!(arcs.get("m").map(|b| b.as_ref()), Some(&[9, 8][..]));
         assert_eq!(staged.total_bytes(), 0);
+    }
+
+    #[test]
+    fn staged_modules_reclaims_unused_chunk_slots_before_rejecting() {
+        use super::staged_modules::{CHUNK_SLOT_BYTES, StagedModules};
+
+        // Budget fits module "a" (3 chunks + 3 slots) plus module "b" (1 chunk + 1 slot)
+        // with zero spare capacity left over. Staging "a" first grows its chunk Vec to
+        // capacity 4 via geometric doubling, so "b" only fits once unused slots are reclaimed.
+        let limit = (1 + 3 + 3 * CHUNK_SLOT_BYTES) + (1 + 1 + CHUNK_SLOT_BYTES);
+        let mut staged = StagedModules::with_limit(limit);
+
+        staged.stage("a", vec![1], true).unwrap();
+        staged.stage("a", vec![2], false).unwrap();
+        staged.stage("a", vec![3], false).unwrap();
+        assert_eq!(staged.total_bytes(), staged.measured_bytes());
+
+        staged.stage("b", vec![4], true).unwrap();
+        assert_eq!(staged.total_bytes(), limit);
+        assert_eq!(staged.total_bytes(), staged.measured_bytes());
+
+        let (arcs, payload_bytes) = staged.take_as_arcs().unwrap();
+        assert_eq!(payload_bytes, 4);
+        assert_eq!(arcs.get("a").map(|b| b.as_ref()), Some(&[1, 2, 3][..]));
+        assert_eq!(arcs.get("b").map(|b| b.as_ref()), Some(&[4][..]));
     }
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {LuauAudioMixer,stageModules} from './worklet.mjs';
+import {LuauAudioMixer,STAGED_CHUNK_SLOT_BYTES,stageModules} from './worklet.mjs';
 import {SharedStore} from './shared.mjs';
 
 function kernel(throwOnStop=false) {
@@ -68,9 +68,16 @@ test('stageModules rejects oversized registries before allocating on the audio t
         nuxie_audio_request:()=>{throw Error('should not be reached');},
         nuxie_audio_response_len:()=>0,
     };
+    // Names (2 B) + payloads (6 B) = 8 B, but 4 chunks add 4 * STAGED_CHUNK_SLOT_BYTES,
+    // exceeding a 20-byte budget before the first wasm allocation.
+    const rawLimit=2+6+4*STAGED_CHUNK_SLOT_BYTES-1;
     assert.throws(
-        ()=>stageModules(exports,{a:[1,2,3],b:[4,5,6]},2,6),
+        ()=>stageModules(exports,{a:[1,2,3],b:[4,5,6]},2,rawLimit),
         /64 MiB limit/,
+    );
+    assert.throws(
+        ()=>stageModules(exports,{a:[1],b:[2],c:[3]},2,1024,2),
+        /too many staged processor modules/,
     );
     assert.equal(allocCalls,0);
 });
