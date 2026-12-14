@@ -258,24 +258,40 @@ pub(crate) fn run_in_script_boundary<R>(
 
 /// Temporarily parks `vm` in its owning `Lua` facade slot while `f` runs, so
 /// host callbacks invoked from direct `HostCtx` bindings (such as warning
-/// sinks) can inspect the `Lua` state without hitting "the Lua VM is in use".
-pub(crate) fn with_lent_vm(
+/// sinks or render factories) can inspect the `Lua` state without hitting
+/// "the Lua VM is in use", while keeping Rust panics inside the script error
+/// boundary in unwind builds.
+pub(crate) fn with_lent_vm_result<R>(
     vm: &mut vm::Vm,
-    f: impl FnOnce(),
-) -> std::result::Result<(), vm::HostError> {
+    f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
+) -> std::result::Result<R, vm::HostError> {
     let shared = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade());
     run_in_script_boundary(|| {
         let mut f = Some(f);
         if let Some(shared) = shared {
-            let _ = lend(&shared, vm, || {
-                if let Some(f) = f.take() {
-                    f();
+            match lend(&shared, vm, || f.take().map(|f| f())) {
+                Ok(Some(result)) => return result,
+                Ok(None) => {}
+                Err(err) => {
+                    if f.is_none() {
+                        return Err(err.into_host());
+                    }
                 }
-            });
+            }
         }
-        if let Some(f) = f.take() {
-            f();
+        match f.take() {
+            Some(f) => f(),
+            None => Err(vm::HostError::raw("host callback did not run")),
         }
+    })
+}
+
+pub(crate) fn with_lent_vm(
+    vm: &mut vm::Vm,
+    f: impl FnOnce(),
+) -> std::result::Result<(), vm::HostError> {
+    with_lent_vm_result(vm, || {
+        f();
         Ok(())
     })
 }
