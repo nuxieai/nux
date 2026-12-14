@@ -348,6 +348,7 @@ pub struct RiveRenderer {
     pub m_context: *mut RenderContext,
     pub m_internalDrawBatch: ManuallyDrop<Vec<DrawUniquePtr>>,
     pub m_unitRectPath: ManuallyDrop<Option<rcp<RiveRenderPath>>>,
+    pub m_allocatorEpoch: u64,
 }
 impl Drop for RiveRenderer {
     fn drop(&mut self) {
@@ -366,12 +367,18 @@ impl RiveRenderer {
     /// `context` must remain live, pinned, and exclusively frame-managed for
     /// the entire lifetime of the returned renderer.
     pub unsafe fn new(context: *mut RenderContext) -> Self {
+        let epoch = if context.is_null() {
+            0
+        } else {
+            unsafe { (&*context).perFrameAllocatorEpoch() }
+        };
         Self {
             m_renderStateStack: ManuallyDrop::new(vec![RenderState::default()]),
             m_clipStack: ManuallyDrop::new(Vec::new()),
             m_context: context,
             m_internalDrawBatch: ManuallyDrop::new(Vec::new()),
             m_unitRectPath: ManuallyDrop::new(None),
+            m_allocatorEpoch: epoch,
         }
     }
     /// # Safety

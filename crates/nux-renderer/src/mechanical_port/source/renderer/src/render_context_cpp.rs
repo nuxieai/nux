@@ -5413,6 +5413,7 @@ impl RenderContext {
     }
 
     pub fn beginFrameExecutable(&mut self, frame_descriptor: &FrameDescriptor) {
+        self.m_per_frame_allocator_epoch = self.m_per_frame_allocator_epoch.wrapping_add(1);
         let this = self as *mut RenderContext;
         unsafe { self.m_impl.contract_mut().preBeginFrame(this) };
         #[cfg(debug_assertions)]
@@ -5495,6 +5496,7 @@ impl RenderContext {
         if let Some(allocator) = self.m_per_frame_allocator.as_mut() {
             allocator.reset();
         }
+        self.m_per_frame_allocator_epoch = self.m_per_frame_allocator_epoch.wrapping_add(1);
         self.m_num_chops_allocator.reset();
         self.m_chop_vertices_allocator.reset();
         self.m_tangent_pairs_allocator.reset();
@@ -5791,6 +5793,7 @@ impl RenderContext {
             .recyclePerFrameAllocator(resources, allocator);
         // Box encodes the source non-null return invariant.
         self.m_per_frame_allocator = Some(allocator);
+        self.m_per_frame_allocator_epoch = self.m_per_frame_allocator_epoch.wrapping_add(1);
         debug_assert!(self.m_per_frame_allocator.as_ref().unwrap().empty());
         self.m_num_chops_allocator.reset();
         self.m_chop_vertices_allocator.reset();
