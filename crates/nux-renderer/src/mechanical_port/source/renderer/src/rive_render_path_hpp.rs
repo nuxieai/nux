@@ -152,6 +152,20 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Cached object-space midpoint-fan fill tessellation retained on a static `RiveRenderPath`.
+///
+/// Keyed by `(mutation_id, scale_octave, directions)` so panning, rotating, and zooming within
+/// a 2x scale octave reuse the object-space spans and contour table without re-running curve
+/// extraction or Wang subdivision. Straight-line-only paths store `scale_octave: None` and stay
+/// valid across all zoom scales.
+#[derive(Clone)]
+pub(crate) struct CachedFillTessellation {
+    pub(crate) mutation_id: u64,
+    pub(crate) scale_octave: Option<i16>,
+    pub(crate) directions: u8,
+    pub(crate) fill: crate::draw::FillTessellation,
+}
+
 #[repr(C)]
 pub struct RiveRenderPath {
     pub(crate) base: RenderPath,
@@ -164,6 +178,10 @@ pub struct RiveRenderPath {
         RefCell<Option<Rc<crate::gr_triangulator::InnerFanTriangulator>>>,
     pub(crate) m_cachedTriangulatorMutationID: Cell<u64>,
     pub(crate) m_triangulatorFirstSightingMutationID: Cell<u64>,
+    pub(crate) m_cachedFillTessellation: RefCell<Option<CachedFillTessellation>>,
+    pub(crate) m_fillFirstSightingMutationID: Cell<u64>,
+    #[cfg(test)]
+    pub(crate) m_fillCacheHits: Cell<u32>,
     pub m_dirt: Cell<u32>,
     #[cfg(debug_assertions)]
     pub m_rawPathMutationLockCount: Cell<i32>,
@@ -180,6 +198,10 @@ impl Default for RiveRenderPath {
             m_cachedTriangulator: RefCell::new(None),
             m_cachedTriangulatorMutationID: Cell::new(0),
             m_triangulatorFirstSightingMutationID: Cell::new(0),
+            m_cachedFillTessellation: RefCell::new(None),
+            m_fillFirstSightingMutationID: Cell::new(0),
+            #[cfg(test)]
+            m_fillCacheHits: Cell::new(0),
             m_dirt: Cell::new(u32::MAX),
             #[cfg(debug_assertions)]
             m_rawPathMutationLockCount: Cell::new(0),
@@ -271,6 +293,8 @@ impl RiveRenderPath {
     pub fn rewind(&mut self) {
         self.assertRawPathMutationsUnlocked();
         self.m_rawPath.rewind();
+        self.m_cachedFillTessellation.borrow_mut().take();
+        self.m_fillFirstSightingMutationID.set(0);
         self.m_dirt.set(u32::MAX);
     }
     pub fn move_to(&mut self, x: f32, y: f32) {
@@ -674,8 +698,13 @@ mod mat2d_caller_tests {
             }
             let path = RiveRenderPath::new_with_raw_path(FillRule::NonZero, &mut raw_path);
             for matrix in matrices {
-                let expected = matrix.map_bounding_box(path.getRawPath().points()).round_out();
-                assert_eq!(path.calculatePixelBounds(matrix, None, 0.0, false), expected);
+                let expected = matrix
+                    .map_bounding_box(path.getRawPath().points())
+                    .round_out();
+                assert_eq!(
+                    path.calculatePixelBounds(matrix, None, 0.0, false),
+                    expected
+                );
             }
         }
     }

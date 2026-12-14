@@ -986,10 +986,6 @@ pub(crate) fn beginRenderPass(
     desc: &RenderPassDesc<'_>,
     _outError: Option<&mut String>,
 ) -> Option<Box<dyn nux_ore_metal::render_pass::RenderPassApi>> {
-    assert!(
-        !context.m_wgpuCommandEncoder.Get().is_null(),
-        "beginFrame must be called before beginRenderPass"
-    );
     assert!(desc.colorCount <= 4);
 
     let pass = RenderPassWGPU::new(context);
@@ -1101,7 +1097,22 @@ pub(crate) fn beginRenderPass(
     } else {
         std::ptr::null()
     };
-    *state.m_wgpuPassEncoder = unsafe { context.m_wgpuCommandEncoder.BeginRenderPass(&passDesc) };
+    if !context.m_wgpuCommandEncoder.Get().is_null() {
+        *state.m_wgpuPassEncoder =
+            unsafe { context.m_wgpuCommandEncoder.BeginRenderPass(&passDesc) };
+    } else {
+        let ephemeral = unsafe { context.m_wgpuDevice.CreateCommandEncoder(std::ptr::null()) };
+        if ephemeral.Get().is_null() {
+            return None;
+        }
+        let pass_encoder = unsafe { ephemeral.BeginRenderPass(&passDesc) };
+        if pass_encoder.Get().is_null() {
+            return None;
+        }
+        *state.m_wgpuPassEncoder = pass_encoder;
+        state.ephemeral_encoder = Some(ephemeral);
+        state.ephemeral_queue = Some((*context.m_wgpuQueue).clone());
+    }
     drop(state);
     Some(Box::new(pass))
 }

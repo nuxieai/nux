@@ -24,10 +24,10 @@ use super::webgpu_cpp_decl::{
     SurfaceConfiguration, SurfaceTexture, TextureViewDimension,
 };
 use super::webgpu_decl::{
-    WGPU_LIMIT_U32_UNDEFINED, WGPU_STRLEN, WGPUBufferDescriptor, WGPUExtent3D,
-    WGPUFeatureLevel_Undefined, WGPUFuture, WGPUFutureWaitInfo, WGPULimits, WGPUOrigin3D,
-    WGPURequestAdapterOptions, WGPUStringView, WGPUTexelCopyBufferInfo, WGPUTexelCopyBufferLayout,
-    WGPUTexelCopyTextureInfo, WGPUTextureAspect_All, WGPUTextureDescriptor,
+    WGPUBufferDescriptor, WGPUExtent3D, WGPUFeatureLevel_Undefined, WGPUFuture, WGPUFutureWaitInfo,
+    WGPULimits, WGPUOrigin3D, WGPURequestAdapterOptions, WGPUStringView, WGPUTexelCopyBufferInfo,
+    WGPUTexelCopyBufferLayout, WGPUTexelCopyTextureInfo, WGPUTextureAspect_All,
+    WGPUTextureDescriptor, WGPU_LIMIT_U32_UNDEFINED, WGPU_STRLEN,
 };
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use super::webgpu_decl::{WGPUSurfaceDescriptor, WGPUTextureViewDescriptor};
@@ -45,8 +45,8 @@ use crate::mechanical_port::source::renderer::include::rive::renderer::rive_rend
 use crate::mechanical_port::source::renderer::include::rive::renderer::texture_hpp::Texture as RiveTexture;
 use crate::{RenderMode, RendererError};
 use nux_render_api::{
-    GUARANTEED_TEXTURE_SIZE, GpuCanvasError, GpuCanvasPipelineShaders, GpuCanvasPlan,
-    GpuCanvasShaderArtifact, GpuCanvasShaderProfile, RenderGpuCanvasShader,
+    GpuCanvasError, GpuCanvasPipelineShaders, GpuCanvasPlan, GpuCanvasShaderArtifact,
+    GpuCanvasShaderProfile, RenderGpuCanvasShader, GUARANTEED_TEXTURE_SIZE,
 };
 
 const WAIT_FOREVER: u64 = u64::MAX;
@@ -81,6 +81,8 @@ pub(crate) struct WebGpuProductBackend {
     height: u32,
     frame_number: u64,
     active_frame: bool,
+    screen_suspended: bool,
+    last_frame_mode: RenderMode,
     target_preserved: bool,
     adapter_name: String,
 }
@@ -332,6 +334,8 @@ impl WebGpuProductBackend {
             height,
             frame_number: 0,
             active_frame: false,
+            screen_suspended: false,
+            last_frame_mode: RenderMode::RasterOrdering,
             target_preserved: false,
             adapter_name,
         })
@@ -355,6 +359,8 @@ impl WebGpuProductBackend {
             height: 1,
             frame_number: 0,
             active_frame: false,
+            screen_suspended: false,
+            last_frame_mode: RenderMode::RasterOrdering,
             target_preserved: false,
             adapter_name: String::new(),
         }
@@ -725,7 +731,97 @@ impl ExactSourceBackend for WebGpuProductBackend {
             .beginFrameExternal(encoder.clone());
         self.command_encoder = Some(encoder);
         self.active_frame = true;
+        self.screen_suspended = false;
+        self.last_frame_mode = mode;
         Ok(self.frame_number)
+    }
+
+    fn suspend_screen_frame(&mut self) -> Result<bool, RendererError> {
+        if !self.active_frame || self.screen_suspended {
+            return Ok(false);
+        }
+        self.gpu_canvas
+            .as_mut()
+            .expect("active ORE frame")
+            .end_frame();
+        let encoder = self
+            .command_encoder
+            .as_ref()
+            .ok_or_else(|| RendererError::Device("missing WebGPU command encoder".into()))?;
+        let resources = FlushResources {
+            renderTarget: self.target.get().cast(),
+            externalCommandBuffer: encoder.Get().cast(),
+            currentFrameNumber: self.frame_number,
+            safeFrameNumber: self.frame_number.saturating_sub(1),
+        };
+        unsafe {
+            Pin::get_unchecked_mut(self.context_pin()).flushExecutable(&resources);
+        }
+        let encoder = self.command_encoder.take().expect("live WebGPU encoder");
+        let command_buffer = unsafe { encoder.Finish(std::ptr::null()) };
+        if command_buffer.Get().is_null() {
+            self.active_frame = false;
+            self.screen_suspended = false;
+            return Err(RendererError::Device(
+                "finish suspended WebGPU screen pass".into(),
+            ));
+        }
+        if let Err(error) = self.submit_and_wait(&command_buffer) {
+            self.active_frame = false;
+            self.screen_suspended = false;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                self.target_texture = Texture::default();
+            }
+            return Err(error);
+        }
+        self.screen_suspended = true;
+        Ok(true)
+    }
+
+    fn resume_screen_frame(&mut self) -> Result<(), RendererError> {
+        if !self.active_frame || !self.screen_suspended {
+            return Ok(());
+        }
+        let encoder = unsafe { self.device.CreateCommandEncoder(std::ptr::null()) };
+        if encoder.Get().is_null() {
+            return Err(RendererError::Device(
+                "create WebGPU command encoder for resumed screen pass".into(),
+            ));
+        }
+        let mut descriptor = FrameDescriptor {
+            renderTargetWidth: self.width,
+            renderTargetHeight: self.height,
+            clearColor: 0,
+            loadAction: crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::LoadAction::preserveRenderTarget,
+            ..FrameDescriptor::default()
+        };
+        match self.last_frame_mode {
+            RenderMode::RasterOrdering => {}
+            RenderMode::Msaa => descriptor.msaaSampleCount = 4,
+            RenderMode::ClockwiseMsaa1 => {
+                descriptor.msaaSampleCount = 1;
+                descriptor.clockwiseFillOverride = true;
+            }
+            RenderMode::ClockwiseAtomic => {
+                descriptor.disableRasterOrdering = true;
+                descriptor.clockwiseFillOverride = true;
+            }
+            RenderMode::ClockwiseInkbleed => {
+                descriptor.msaaSampleCount = 1;
+                descriptor.clockwiseFillOverride = true;
+                descriptor.inkbleedOverride = true;
+            }
+        }
+        unsafe { Pin::get_unchecked_mut(self.context_pin()) }.beginFrameExecutable(&descriptor);
+        self.gpu_canvas
+            .as_mut()
+            .expect("initialized ORE context")
+            .context_mut()
+            .beginFrameExternal(encoder.clone());
+        self.command_encoder = Some(encoder);
+        self.screen_suspended = false;
+        Ok(())
     }
 
     fn finish_frame(&mut self, frame_number: u64) -> Result<Vec<u8>, RendererError> {
@@ -750,13 +846,20 @@ impl ExactSourceBackend for WebGpuProductBackend {
 
     fn abort_frame(&mut self) {
         if self.active_frame {
-            self.gpu_canvas
-                .as_mut()
-                .expect("active ORE frame")
-                .end_frame();
-            unsafe { Pin::get_unchecked_mut(self.context_pin()) }.abortFrameExecutable();
-            self.command_encoder.take();
+            if !self.screen_suspended {
+                self.gpu_canvas
+                    .as_mut()
+                    .expect("active ORE frame")
+                    .end_frame();
+                unsafe { Pin::get_unchecked_mut(self.context_pin()) }.abortFrameExecutable();
+                self.command_encoder.take();
+            }
             self.active_frame = false;
+            self.screen_suspended = false;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                self.target_texture = Texture::default();
+            }
         }
     }
 
@@ -801,7 +904,7 @@ impl ExactSourceBackend for WebGpuProductBackend {
                 "exact WebGPU failed to create a GPU-canvas render target",
             ));
         }
-        if self.active_frame {
+        if self.active_frame && !self.screen_suspended {
             return self.gpu_canvas_mut()?.execute_current_frame(
                 &canvas,
                 pipelines,
@@ -843,6 +946,15 @@ impl WebGpuProductBackend {
             return Err(RendererError::Device(
                 "exact WebGPU frame ownership mismatch".into(),
             ));
+        }
+        if self.screen_suspended {
+            self.active_frame = false;
+            self.screen_suspended = false;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                self.target_texture = Texture::default();
+            }
+            return Ok(());
         }
         self.gpu_canvas
             .as_mut()

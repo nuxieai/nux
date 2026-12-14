@@ -223,6 +223,16 @@ pub(crate) fn finish(pass: &mut RenderPassWGPUState) {
         unsafe { pass.m_wgpuPassEncoder.End() };
         *pass.m_wgpuPassEncoder = Default::default();
     }
+    if let (Some(encoder), Some(queue)) = (
+        pass.ephemeral_encoder.take(),
+        pass.ephemeral_queue.take(),
+    ) {
+        let command_buffer = unsafe { encoder.Finish(std::ptr::null()) };
+        let raw = command_buffer.Get();
+        if !raw.is_null() {
+            unsafe { queue.Submit(1, &raw) };
+        }
+    }
     pass.m_wgpuContext = std::ptr::null_mut();
     *pass.m_currentPipeline = None;
     pass.base.releaseBoundResources();

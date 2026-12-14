@@ -494,6 +494,18 @@ pub(crate) trait ExactSourceBackend: 'static {
     }
     fn abort_frame(&mut self);
 
+    /// Flushes and suspends an active screen pass while keeping the acquired surface target
+    /// alive so an immediate offscreen `RenderCanvas` pass can execute on the same context.
+    /// Returns `Ok(true)` if an active screen pass was suspended, or `Ok(false)` when idle.
+    fn suspend_screen_frame(&mut self) -> Result<bool, RendererError> {
+        Ok(false)
+    }
+
+    /// Reopens a suspended screen pass onto the same surface target preserving prior pixels.
+    fn resume_screen_frame(&mut self) -> Result<(), RendererError> {
+        Ok(())
+    }
+
     /// Restore backend state after a deferred ORE stream has executed inside
     /// an otherwise active presentation frame.
     fn after_deferred_ore_frame(&mut self) {}
@@ -607,6 +619,14 @@ impl<B: ExactSourceBackend> ExactSourceFactoryCore<B> {
 
     pub(crate) fn set_target_preserved(&self, preserved: bool) {
         self.backend.borrow_mut().set_target_preserved(preserved);
+    }
+
+    pub(crate) fn suspend_screen_frame(&self) -> Result<bool, RendererError> {
+        self.backend.borrow_mut().suspend_screen_frame()
+    }
+
+    pub(crate) fn resume_screen_frame(&self) -> Result<(), RendererError> {
+        self.backend.borrow_mut().resume_screen_frame()
     }
 
     pub(crate) fn upload_rgba8_premul_srgb(
