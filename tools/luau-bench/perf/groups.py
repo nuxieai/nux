@@ -87,35 +87,33 @@ def load(path):
 NUXIE_ONLY_GROUPS = {"audio processor block kernels"}
 
 nuxie, luaur = load(sys.argv[1]), load(sys.argv[2])
-assigned = [b for members in GROUPS.values() for b in members]
-missing = sorted(set(nuxie) - set(assigned))
-extra = sorted(set(assigned) - set(nuxie))
-dupes = sorted({b for b in assigned if assigned.count(b) > 1})
+all_assigned = [b for members in GROUPS.values() for b in members]
+paired_assigned = [
+    b
+    for name, members in GROUPS.items()
+    if name not in NUXIE_ONLY_GROUPS
+    for b in members
+]
+missing = sorted(set(nuxie) - set(all_assigned))
+extra = sorted(set(paired_assigned) - set(nuxie))
+dupes = sorted({b for b in all_assigned if all_assigned.count(b) > 1})
 if missing or extra or dupes:
     sys.exit(f"grouping out of date: unassigned {missing}, unknown {extra}, twice {dupes}")
-unpaired = sorted(
-    b
-    for name, members in GROUPS.items()
-    if name not in NUXIE_ONLY_GROUPS
-    for b in members
-    if b not in luaur
-)
+unpaired = sorted(b for b in paired_assigned if b not in luaur)
 if unpaired:
     sys.exit(f"missing luaur results for paired benchmarks: {unpaired}")
-common = sorted(
-    b
-    for name, members in GROUPS.items()
-    if name not in NUXIE_ONLY_GROUPS
-    for b in members
-)
+common = sorted(paired_assigned)
 print("| group | benches | geomean nuxie/luaur | range | share of suite log-gap |")
 print("| --- | ---: | ---: | --- | ---: |")
 total_log = sum(math.log(nuxie[b] / luaur[b]) for b in common)
 for name, members in GROUPS.items():
     if name in NUXIE_ONLY_GROUPS:
-        print(f"| {name} | {len(members)} | n/a (nuxie-only) | - | - |")
+        present = [b for b in members if b in nuxie]
+        if present:
+            print(f"| {name} | {len(present)} | n/a (nuxie-only) | - | - |")
         continue
     ratios = [nuxie[b] / luaur[b] for b in members]
     logs = sum(math.log(r) for r in ratios)
+    share = f"{logs / total_log * 100:.0f}%" if total_log else "0%"
     print(f"| {name} | {len(members)} | {math.exp(logs / len(ratios)):.2f}x | "
-          f"{min(ratios):.2f}x to {max(ratios):.2f}x | {logs / total_log * 100:.0f}% |")
+          f"{min(ratios):.2f}x to {max(ratios):.2f}x | {share} |")

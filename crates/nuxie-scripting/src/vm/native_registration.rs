@@ -23,9 +23,51 @@ impl Drop for RegistrationScope {
     }
 }
 
+struct RegistrationEntry<'a> {
+    name: &'a str,
+    bytecode: &'a [u8],
+    signature: Option<&'a [u8; crate::envelope::SIGNATURE_SIZE]>,
+    is_protocol: bool,
+    missing_dependencies: &'a [String],
+}
+
 pub(super) fn register(
     vm: &ScriptVm,
     scripts: &[ScriptAssetRegistration<'_>],
+) -> Vec<ScriptAssetRegistrationResult> {
+    let entries: Vec<_> = scripts
+        .iter()
+        .map(|script| RegistrationEntry {
+            name: script.name,
+            bytecode: script.bytecode,
+            signature: None,
+            is_protocol: script.is_protocol,
+            missing_dependencies: &script.missing_dependencies,
+        })
+        .collect();
+    register_entries(vm, &entries)
+}
+
+pub(super) fn register_signed(
+    vm: &ScriptVm,
+    scripts: &[SignedScriptAssetRegistration<'_>],
+) -> Vec<ScriptAssetRegistrationResult> {
+    let entries: Vec<_> = scripts
+        .iter()
+        .map(|script| RegistrationEntry {
+            name: script.name,
+            bytecode: script.bytecode,
+            signature: script.signature,
+            is_protocol: script.is_protocol,
+            missing_dependencies: &script.missing_dependencies,
+        })
+        .collect();
+    register_entries(vm, &entries)
+}
+
+fn register_entries(
+    vm: &ScriptVm,
+    scripts: &[RegistrationEntry<'_>],
 ) -> Vec<ScriptAssetRegistrationResult> {
     let mut results: Vec<_> = scripts
         .iter()
@@ -41,7 +83,7 @@ pub(super) fn register(
             .collect();
         for script in scripts {
             let values = vm.lua.create_table();
-            for dependency in &script.missing_dependencies {
+            for dependency in script.missing_dependencies {
                 values.raw_set(dependency.as_str(), true)?;
             }
             dependencies.raw_set(script.name, values)?;
@@ -280,7 +322,7 @@ fn walk(
 
 fn attempt(
     vm: &ScriptVm,
-    scripts: &[ScriptAssetRegistration<'_>],
+    scripts: &[RegistrationEntry<'_>],
     index: usize,
     results: &mut [ScriptAssetRegistrationResult],
     dependencies: &Table,

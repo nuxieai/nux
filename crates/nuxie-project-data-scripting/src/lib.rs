@@ -278,7 +278,6 @@ mod tests {
                 .register_script_asset(&ScriptAssetRegistration {
                     name: "ordinary",
                     bytecode: b"ordinary luau bytecode",
-                    signature: None,
                     is_protocol: true,
                     missing_dependencies: Vec::new(),
                 })
@@ -293,7 +292,6 @@ mod tests {
             .register_script_asset(&ScriptAssetRegistration {
                 name: "converter",
                 bytecode: &bytes,
-                signature: None,
                 is_protocol: true,
                 missing_dependencies: Vec::new(),
             })
