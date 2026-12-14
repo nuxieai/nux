@@ -202,6 +202,7 @@ pub(crate) struct RenderContextWebGPUImpl {
     pub(crate) m_gaussianIntegralTexture: ManuallyDrop<WagyuTexture>,
     pub(crate) m_gaussianIntegralTextureView: ManuallyDrop<TextureView>,
     pub(crate) m_atomicPLSBackingBufferSize: u64,
+    pub(crate) m_atomicPLSAllocatedBufferSize: u64,
     pub(crate) m_atomicPLSColorBuffer: ManuallyDrop<Buffer>,
     pub(crate) m_atomicPLSClipBuffer: ManuallyDrop<Buffer>,
     pub(crate) m_atomicPLSCoverageBuffer: ManuallyDrop<Buffer>,
@@ -212,6 +213,21 @@ pub(crate) struct RenderContextWebGPUImpl {
     /// `(layout_ptr, sampler_key)` so vector batches do not recreate and drop a
     /// `WGPUBindGroup` on every switch back from an image batch.
     pub(crate) m_nullImageBindGroups: ManuallyDrop<std::cell::RefCell<Vec<(usize, u8, BindGroup)>>>,
+    /// Persistent per-flush bind groups keyed by `(layout_ptr, entry_count, entries)`
+    /// for context-owned ring buffers, textures, and atomic PLS backing buffers.
+    /// Cleared whenever any ring buffer, sampled pass texture, or atomic backing
+    /// buffer is replaced or freed.
+    pub(crate) m_cachedFlushBindGroups: ManuallyDrop<
+        std::cell::RefCell<
+            Vec<(
+                (usize, u8, [(u32, usize, u64, u64, usize, usize); 9]),
+                BindGroup,
+            )>,
+        >,
+    >,
+    /// Last ring-buffer pointer tuple seen in `flush()`, used to drop cached
+    /// per-flush bind groups if a ring was shrunk to 0 without recreating.
+    pub(crate) m_lastFlushRingPtrs: std::cell::Cell<[usize; 4]>,
 }
 
 impl RenderContextWebGPUImpl {
@@ -343,6 +359,7 @@ pub(crate) fn MakeContext(
 impl Drop for RenderContextWebGPUImpl {
     fn drop(&mut self) {
         unsafe {
+            ManuallyDrop::drop(&mut self.m_cachedFlushBindGroups);
             ManuallyDrop::drop(&mut self.m_nullImageBindGroups);
             ManuallyDrop::drop(&mut self.m_nullStorageBuffer);
             ManuallyDrop::drop(&mut self.m_nullTextureView);
