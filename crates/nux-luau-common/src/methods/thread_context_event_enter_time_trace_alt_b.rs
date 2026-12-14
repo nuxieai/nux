@@ -6,7 +6,7 @@ impl ThreadContext {
         self.events.push(crate::records::event::Event {
             r#type: EventType::Enter,
             token,
-            data: crate::records::event::EventData { microsec },
+            data: crate::records::event::EventData::Microsec(microsec),
         });
     }
 }

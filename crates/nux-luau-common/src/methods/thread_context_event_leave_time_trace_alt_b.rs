@@ -8,7 +8,7 @@ impl ThreadContext {
         self.events.push(Event {
             r#type: EventType::Leave,
             token: 0,
-            data: EventData { microsec },
+            data: EventData::Microsec(microsec),
         });
 
         if self.events.len() > Self::kEventFlushLimit {

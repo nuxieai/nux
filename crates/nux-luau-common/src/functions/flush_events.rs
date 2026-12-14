@@ -7,14 +7,23 @@ use crate::macros::luau_assert::LUAU_ASSERT;
 use crate::records::event::Event;
 use crate::records::global_context::GlobalContext;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
 use std::io::Write;
 
-/// Reads the NUL-terminated C string at byte offset `pos` in the data buffer
-/// (`rawData + ev.data.dataPos`). Returns it as a UTF-8-lossy owned string.
-fn data_str(data: &[c_char], pos: u32) -> alloc::borrow::Cow<'_, str> {
-    let ptr = unsafe { data.as_ptr().add(pos as usize) };
-    unsafe { CStr::from_ptr(ptr) }.to_string_lossy()
+/// Reads the NUL-terminated string at byte offset `pos` in the data buffer.
+fn data_str(data: &[c_char], pos: u32) -> String {
+    let Some(tail) = data.get(pos as usize..) else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    for &c in tail {
+        if c == 0 {
+            break;
+        }
+        bytes.push(c as u8);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 pub fn flush_events(context: &GlobalContext, thread_id: u32, events: &[Event], data: &[c_char]) {
@@ -55,19 +64,20 @@ pub fn flush_events(context: &GlobalContext, thread_id: u32, events: &[Event], d
                     unfinished_enter = false;
                 }
 
-                let token = state.tokens[ev.token as usize];
-                let name = unsafe { CStr::from_ptr(token.name) }.to_string_lossy();
-                let category = unsafe { CStr::from_ptr(token.category) }.to_string_lossy();
-                let microsec = unsafe { ev.data.microsec };
+                if let Some(&token) = state.tokens.get(ev.token as usize) {
+                    let name = unsafe { CStr::from_ptr(token.name) }.to_string_lossy();
+                    let category = unsafe { CStr::from_ptr(token.category) }.to_string_lossy();
+                    let microsec = ev.data.microsec();
 
-                formatAppend(
-                    &mut temp,
-                    format_args!(
-                        r#"{{"name": "{}", "cat": "{}", "ph": "B", "ts": {}, "pid": 0, "tid": {}"#,
-                        name, category, microsec, thread_id
-                    ),
-                );
-                unfinished_enter = true;
+                    formatAppend(
+                        &mut temp,
+                        format_args!(
+                            r#"{{"name": "{}", "cat": "{}", "ph": "B", "ts": {}, "pid": 0, "tid": {}"#,
+                            name, category, microsec, thread_id
+                        ),
+                    );
+                    unfinished_enter = true;
+                }
             }
             EventType::Leave => {
                 if unfinished_args {
@@ -79,7 +89,7 @@ pub fn flush_events(context: &GlobalContext, thread_id: u32, events: &[Event], d
                     unfinished_enter = false;
                 }
 
-                let microsec = unsafe { ev.data.microsec };
+                let microsec = ev.data.microsec();
                 formatAppend(
                     &mut temp,
                     format_args!(
@@ -91,7 +101,7 @@ pub fn flush_events(context: &GlobalContext, thread_id: u32, events: &[Event], d
             EventType::ArgName => {
                 LUAU_ASSERT!(unfinished_enter);
 
-                let pos = unsafe { ev.data.dataPos };
+                let pos = ev.data.data_pos();
                 let arg = data_str(data, pos);
                 if !unfinished_args {
                     formatAppend(&mut temp, format_args!(r#", "args": {{ "{}": "#, arg));
@@ -102,14 +112,14 @@ pub fn flush_events(context: &GlobalContext, thread_id: u32, events: &[Event], d
             }
             EventType::ArgValue => {
                 LUAU_ASSERT!(unfinished_args);
-                let pos = unsafe { ev.data.dataPos };
+                let pos = ev.data.data_pos();
                 let value = data_str(data, pos);
                 formatAppend(&mut temp, format_args!(r#""{}""#, value));
             }
         }
 
         // Don't want to hit the string capacity and reallocate
-        if temp.len() > TEMP_RESERVE - 1024 {
+        if temp.len() > TEMP_RESERVE.saturating_sub(1024) {
             if let Some(file) = state.trace_file.as_mut() {
                 let _ = file.write_all(temp.as_bytes());
             }

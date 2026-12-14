@@ -1,7 +1,7 @@
-use crate::records::f_value::FValue;
+use crate::records::f_value::{FValue, FValueAtomic};
 
-impl<T: Copy> FValue<T> {
+impl<T: FValueAtomic> FValue<T> {
     pub fn get_global(&self) -> T {
-        unsafe { *self.value.get() }
+        T::load_atomic(&self.value)
     }
 }

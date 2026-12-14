@@ -28,7 +28,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default", "std"],
-    deps = select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
+    deps = crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common") + select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -42,7 +42,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default", "std"],
-    deps = select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
+    deps = crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common") + select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -66,7 +66,7 @@ rust_test(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default", "std"],
-    deps = [":nux-luau-common__test"] + select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
+    deps = [":nux-luau-common__test"] + crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common") + select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -80,7 +80,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
+    deps = crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common") + select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -94,7 +94,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default", "std"],
-    deps = select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
+    deps = crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common") + select({"//bazel:android": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:ios": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:linux": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:macos": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//bazel:windows": crate_deps(["windows-sys"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -108,7 +108,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default", "std"],
-    deps = [],
+    deps = crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -122,7 +122,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = [],
+    deps = crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -136,7 +136,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = [],
+    deps = crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -150,7 +150,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = select({"//bazel:unix": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
+    deps = crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common") + select({"//bazel:unix": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -164,7 +164,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = select({"//bazel:unix": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
+    deps = crate_deps(["smallvec"], package_name = "bazel/cargo/nux-luau-common") + select({"//bazel:unix": crate_deps(["libc"], package_name = "bazel/cargo/nux-luau-common"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-luau-common"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-luau-common"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

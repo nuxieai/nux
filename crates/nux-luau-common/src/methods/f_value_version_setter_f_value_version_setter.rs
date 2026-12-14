@@ -4,37 +4,39 @@
 //! at least one did (the `LUAU_FLAGVERSION` "must appear after the flag
 //! definition" guard).
 
-use core::ffi::{c_char, c_uint};
-use core::sync::atomic::Ordering;
+use core::ffi::c_uint;
 
-use crate::records::f_value::{FValue, FValueList};
+use crate::records::f_value::FValueList;
 use crate::records::f_value_version_setter::FValueVersionSetter;
 
 impl FValueVersionSetter {
-    /// # Safety
-    /// Walks the global flag lists via raw pointers; call after the named flag's
-    /// `register()` (the C++ macro guarantees this ordering within a source file).
-    pub unsafe fn new(name: *const c_char, version: c_uint) -> Self {
+    pub fn new(name: &str, version: c_uint) -> Self {
         debug_assert!(version != 0, "LUAU_FLAGVERSION version cannot be 0");
         let mut found = false;
 
-        let mut p = <bool as FValueList>::head().load(Ordering::Relaxed) as *const FValue<bool>;
-        while !p.is_null() {
-            if cstr_eq((*p).name, name) {
-                (*p).set_version(version);
+        let bool_flags = match <bool as FValueList>::list().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for flag in bool_flags.iter() {
+            if flag.name == name {
+                flag.set_version(version);
                 found = true;
             }
-            p = *(*p).next.get();
         }
+        drop(bool_flags);
 
-        let mut q = <i32 as FValueList>::head().load(Ordering::Relaxed) as *const FValue<i32>;
-        while !q.is_null() {
-            if cstr_eq((*q).name, name) {
-                (*q).set_version(version);
+        let int_flags = match <i32 as FValueList>::list().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for flag in int_flags.iter() {
+            if flag.name == name {
+                flag.set_version(version);
                 found = true;
             }
-            q = *(*q).next.get();
         }
+        drop(int_flags);
 
         debug_assert!(
             found,
@@ -42,21 +44,5 @@ impl FValueVersionSetter {
         );
 
         FValueVersionSetter
-    }
-}
-
-/// `strcmp(a, b) == 0` on nul-terminated C strings.
-unsafe fn cstr_eq(a: *const c_char, b: *const c_char) -> bool {
-    let mut i = 0isize;
-    loop {
-        let ca = *a.offset(i);
-        let cb = *b.offset(i);
-        if ca != cb {
-            return false;
-        }
-        if ca == 0 {
-            return true;
-        }
-        i += 1;
     }
 }

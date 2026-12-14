@@ -1,6 +1,5 @@
 #![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::uninit_vec,
     dead_code,
     non_camel_case_types,
     non_snake_case,

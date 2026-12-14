@@ -1286,6 +1286,7 @@ name = "nux-luau-common"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "smallvec",
  "wasm-bindgen",
  "windows-sys 0.52.0",
 ]

@@ -36,9 +36,7 @@ impl ThreadContext {
         self.events.push(Event {
             r#type: EventType::Enter,
             token: flush_token,
-            data: EventData {
-                microsec: get_clock_microseconds(),
-            },
+            data: EventData::Microsec(get_clock_microseconds()),
         });
 
         // TimeTrace::flushEvents(*globalContext, threadId, events, data);
@@ -52,9 +50,7 @@ impl ThreadContext {
         self.events.push(Event {
             r#type: EventType::Leave,
             token: 0,
-            data: EventData {
-                microsec: get_clock_microseconds(),
-            },
+            data: EventData::Microsec(get_clock_microseconds()),
         });
     }
 }
