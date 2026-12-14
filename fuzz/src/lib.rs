@@ -1,11 +1,91 @@
-//! Shared drivers for the Luau negative-input fuzz targets.
+//! Shared drivers for the negative-input fuzz targets.
 //!
 //! Every target deliberately swallows recoverable `Result`/`Option` errors.
 //! The *only* invariant a fuzz target enforces is panic-freedom and bounded
 //! resource/step consumption: the runtime ships inside customer apps under
 //! `panic = "abort"`, so a reachable panic or hang is a host-app kill.
 
+use nux_engine::{EnginePointerEvent, EngineStepInput};
+use nux_riv_convert::{convert_riv_to_engine_file, ConvertOptions};
+use nuxie_binary::read_runtime_file;
 use nuxie_render_api::{NullFactory, PersistentFactory};
+
+/// Parser-hardening target: raw bytes -> `nuxie_binary::read_runtime_file`.
+#[inline]
+pub fn run_import(data: &[u8]) {
+    let _ = read_runtime_file(data);
+}
+
+/// Runtime target: if `.riv` import/conversion accepts, instantiate the
+/// default artboard in `nux-engine`, step twice (`dt = 0.0` and `0.016`), and
+/// draw through the null renderer.
+#[inline]
+pub fn run_runtime(data: &[u8]) {
+    let _ = drive_riv(data, &[]);
+}
+
+/// Pointer target: same as [`run_runtime`], plus derived pointer events
+/// replayed against the engine player between the two draws.
+#[inline]
+pub fn run_pointer(data: &[u8]) {
+    let events = derive_pointer_events(data);
+    let _ = drive_riv(data, &events);
+}
+
+fn drive_riv(data: &[u8], pointer_events: &[EnginePointerEvent]) -> Option<()> {
+    let (engine_file, _converted) =
+        convert_riv_to_engine_file(data, &ConvertOptions::default()).ok()?;
+    let mut player = engine_file.instantiate(0).ok()?;
+    let mut factory = NullFactory::new();
+    let mut renderer = factory.make_renderer();
+
+    let _ = player.step(&EngineStepInput {
+        dt: 0.0,
+        ..Default::default()
+    });
+    let _ = player.draw(&mut renderer, &mut factory);
+
+    let _ = player.step(&EngineStepInput {
+        dt: 0.016,
+        pointer_events: pointer_events.to_vec(),
+        ..Default::default()
+    });
+    let _ = player.draw(&mut renderer, &mut factory);
+
+    Some(())
+}
+
+/// Derive up to four pointer events from the tail of the input so that
+/// libFuzzer's mutations steer both the `.riv` body and the pointer stream.
+fn derive_pointer_events(data: &[u8]) -> Vec<EnginePointerEvent> {
+    let tail = if data.len() > 16 {
+        &data[data.len() - 16..]
+    } else {
+        data
+    };
+    let mut events = Vec::new();
+    for chunk in tail.chunks(4) {
+        if chunk.len() < 4 {
+            break;
+        }
+        let x = f32::from(chunk[1]) * 4.0 - 128.0;
+        let y = f32::from(chunk[2]) * 4.0 - 128.0;
+        let pointer_id = i32::from(chunk[3] & 0b11);
+        let event = match chunk[0] & 0b11 {
+            0 => EnginePointerEvent::Down { x, y, pointer_id },
+            1 => EnginePointerEvent::Move {
+                x,
+                y,
+                dt: 0.016,
+                pointer_id,
+            },
+            2 => EnginePointerEvent::Up { x, y, pointer_id },
+            _ => EnginePointerEvent::Cancel { pointer_id },
+        };
+        events.push(event);
+    }
+    events
+}
 
 /// Bytecode validator + safe VM execution target: raw bytes -> validate -> load -> run
 /// with strict memory and instruction budgets. Must never panic or hang.
@@ -77,5 +157,57 @@ pub fn run_luau_compile(data: &[u8]) {
     }
     if let Ok(bytecode) = nuxie_scripting::luau::compile(data) {
         run_luau_bytecode(&bytecode);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn replay_dir(dir: &Path, runner: fn(&[u8])) -> usize {
+        let mut count = 0usize;
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", dir.display()));
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+                runner(&bytes);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn committed_runtime_and_pointer_regressions_replay_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("regressions");
+        let runtime_count = replay_dir(&root.join("fuzz_runtime"), run_runtime);
+        let pointer_count = replay_dir(&root.join("fuzz_pointer"), run_pointer);
+        assert!(
+            runtime_count > 0 && pointer_count > 0,
+            "expected committed fuzz regressions (runtime={runtime_count}, pointer={pointer_count})"
+        );
+    }
+
+    #[test]
+    fn committed_luau_seeds_replay_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
+        assert!(replay_dir(&root.join("fuzz_luau_bytecode_run"), run_luau_bytecode) > 0);
+        assert!(
+            replay_dir(
+                &root.join("fuzz_luau_envelope_and_verify"),
+                run_luau_envelope_and_verify
+            ) > 0
+        );
+        assert!(
+            replay_dir(
+                &root.join("fuzz_luau_scriptvm_hostile"),
+                run_luau_scriptvm_hostile
+            ) > 0
+        );
+        assert!(replay_dir(&root.join("fuzz_luau_compile"), run_luau_compile) > 0);
     }
 }

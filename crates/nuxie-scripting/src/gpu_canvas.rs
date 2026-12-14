@@ -254,10 +254,28 @@ impl GpuTextureView {
         })
     }
 
-    fn to_attachment_view(&self) -> Result<GpuCanvasAttachmentView> {
+    fn upload_bytes(&self) -> Result<u64> {
+        let Some(texture) = self.texture.as_ref() else {
+            return Ok(0);
+        };
+        let uploads = crate::SafeRefCell::safe_borrow(&*texture.uploads)?;
+        Ok(uploads.iter().fold(0u64, |acc, upload| {
+            acc.saturating_add(upload.bytes.len() as u64)
+        }))
+    }
+
+    fn to_attachment_view_charged(
+        &self,
+        lua: &crate::luau::Lua,
+        charges: &mut Vec<ore::GpuCharge>,
+    ) -> Result<GpuCanvasAttachmentView> {
         if self.canvas.is_some() {
             Ok(GpuCanvasAttachmentView::Canvas)
         } else {
+            let upload_bytes = self.upload_bytes()?;
+            if upload_bytes > 0 {
+                charges.push(ore::charge_gpu_bytes(lua, upload_bytes)?);
+            }
             self.to_binding(0, 0).map(GpuCanvasAttachmentView::Texture)
         }
     }
@@ -770,19 +788,6 @@ impl std::fmt::Debug for CompletedGpuCanvasPass {
     }
 }
 
-fn binding_upload_bytes(binding: &GpuCanvasTextureBinding) -> u64 {
-    binding.uploads.iter().fold(0u64, |acc, upload| {
-        acc.saturating_add(upload.bytes.len() as u64)
-    })
-}
-
-fn attachment_upload_bytes(view: &GpuCanvasAttachmentView) -> u64 {
-    match view {
-        GpuCanvasAttachmentView::Canvas => 0,
-        GpuCanvasAttachmentView::Texture(binding) => binding_upload_bytes(binding),
-    }
-}
-
 #[derive(Debug)]
 struct CompletedGpuCanvasPipeline {
     vertex_shader: GpuShader,
@@ -883,6 +888,7 @@ impl UserData for GpuCanvas {
             let label = ore::string(&descriptor, &mut None, "label")?;
             let mut sample_count = None;
             let mut color_attachments = Vec::new();
+            let mut attachment_charges = Vec::new();
             if let Some(colors) = descriptor.get::<Option<Table>>("color")? {
                 if colors.raw_len() > 4 {
                     return Err(Error::runtime(
@@ -930,7 +936,7 @@ impl UserData for GpuCanvas {
                                     "GPU color resolveTarget format must match its source view",
                                 ));
                             }
-                            target.to_attachment_view()
+                            target.to_attachment_view_charged(lua, &mut attachment_charges)
                         })
                         .transpose()?;
                     let load_op = optional_enum(&color, "loadOp", "clear", &["clear", "load"])?;
@@ -938,7 +944,7 @@ impl UserData for GpuCanvas {
                     let clear_color =
                         decode_clear_color(color.get::<Option<Table>>("clearColor")?)?;
                     color_attachments.push(GpuCanvasColorAttachment {
-                        view: view.to_attachment_view()?,
+                        view: view.to_attachment_view_charged(lua, &mut attachment_charges)?,
                         resolve_target,
                         load_op,
                         store_op,
@@ -963,23 +969,17 @@ impl UserData for GpuCanvas {
                         ));
                     }
                     record_attachment_sample_count(&mut sample_count, view.sample_count())?;
+                    let depth_load_op =
+                        optional_enum(&depth, "depthLoadOp", "clear", &["clear", "load"])?;
+                    let depth_store_op =
+                        optional_enum(&depth, "depthStoreOp", "", &["store", "discard"])?;
+                    let depth_clear_value =
+                        depth.get::<Option<f32>>("depthClearValue")?.unwrap_or(1.0);
                     Ok(GpuCanvasDepthStencilAttachment {
-                        view: view.to_attachment_view()?,
-                        depth_load_op: optional_enum(
-                            &depth,
-                            "depthLoadOp",
-                            "clear",
-                            &["clear", "load"],
-                        )?,
-                        depth_store_op: optional_enum(
-                            &depth,
-                            "depthStoreOp",
-                            "",
-                            &["store", "discard"],
-                        )?,
-                        depth_clear_value: depth
-                            .get::<Option<f32>>("depthClearValue")?
-                            .unwrap_or(1.0),
+                        view: view.to_attachment_view_charged(lua, &mut attachment_charges)?,
+                        depth_load_op,
+                        depth_store_op,
+                        depth_clear_value,
                     })
                 })
                 .transpose()?;
@@ -987,23 +987,6 @@ impl UserData for GpuCanvas {
                 return Err(Error::runtime(
                     "GPU render pass requires at least one color or depth/stencil attachment",
                 ));
-            }
-            let mut attachment_upload_total = 0u64;
-            for attachment in &color_attachments {
-                attachment_upload_total = attachment_upload_total
-                    .saturating_add(attachment_upload_bytes(&attachment.view));
-                if let Some(target) = &attachment.resolve_target {
-                    attachment_upload_total =
-                        attachment_upload_total.saturating_add(attachment_upload_bytes(target));
-                }
-            }
-            if let Some(depth) = &depth_stencil_attachment {
-                attachment_upload_total =
-                    attachment_upload_total.saturating_add(attachment_upload_bytes(&depth.view));
-            }
-            let mut attachment_charges = Vec::new();
-            if attachment_upload_total > 0 {
-                attachment_charges.push(ore::charge_gpu_bytes(lua, attachment_upload_total)?);
             }
             {
                 let mut state = crate::SafeRefCell::safe_borrow_mut(&*this.state)?;
@@ -2002,9 +1985,11 @@ impl UserData for GpuRenderPass {
                     "GPU canvas must be resized before its first render pass",
                 ));
             }
-            let mut uniform_buffers = Vec::new();
-            let mut texture_bindings = Vec::new();
-            let mut sampler_bindings = Vec::new();
+            // Validate uniform ranges and charge every retained copy of texture
+            // uploads and bound buffers *before* cloning any payload into the
+            // draw plan, so an over-budget pass fails without spiking host RAM.
+            let mut validated_uniforms = Vec::new();
+            let mut per_copy_bytes = 0u64;
             for bind_group in this.bind_groups.values() {
                 let dynamic_offsets = this
                     .dynamic_offsets
@@ -2027,19 +2012,67 @@ impl UserData for GpuRenderPass {
                         .checked_add(uniform.size)
                         .ok_or_else(|| Error::runtime("GPU uniform range overflow"))?;
                     let bytes = crate::SafeRefCell::safe_borrow(&*uniform.buffer.bytes)?;
-                    let Some(range) = bytes.get(start..end) else {
+                    if bytes.get(start..end).is_none() {
                         return Err(Error::runtime(format!(
                             "GPU uniform binding {} range {start}..{end} exceeds {} bytes",
                             uniform.binding,
                             bytes.len()
                         )));
-                    };
-                    uniform_buffers.push(GpuCanvasUniformBuffer {
-                        group: bind_group.group,
-                        binding: uniform.binding,
-                        bytes: range.to_vec(),
-                    });
+                    }
+                    per_copy_bytes = per_copy_bytes.saturating_add(uniform.size as u64);
+                    validated_uniforms.push((
+                        bind_group.group,
+                        uniform.binding,
+                        &uniform.buffer,
+                        start,
+                        end,
+                    ));
                 }
+                for texture in &bind_group.textures {
+                    per_copy_bytes = per_copy_bytes.saturating_add(texture.view.upload_bytes()?);
+                }
+            }
+            for buffer in this.vertex_buffers.values() {
+                per_copy_bytes = per_copy_bytes
+                    .saturating_add(crate::SafeRefCell::safe_borrow(&*buffer.bytes)?.len() as u64);
+            }
+            if let Some((buffer, _)) = &this.index_buffer {
+                per_copy_bytes = per_copy_bytes
+                    .saturating_add(crate::SafeRefCell::safe_borrow(&*buffer.bytes)?.len() as u64);
+            }
+            let max_copies: usize = if state
+                .completed
+                .as_ref()
+                .is_none_or(|completed| completed.pipelines.is_empty())
+            {
+                3
+            } else {
+                2
+            };
+            let mut copy_charges = Vec::with_capacity(max_copies);
+            if per_copy_bytes > 0 {
+                for _ in 0..max_copies {
+                    copy_charges.push(ore::charge_gpu_bytes(lua, per_copy_bytes)?);
+                }
+            }
+            let mut uniform_buffers = Vec::with_capacity(validated_uniforms.len());
+            for (group, binding, buffer, start, end) in validated_uniforms {
+                let bytes = crate::SafeRefCell::safe_borrow(&*buffer.bytes)?;
+                let Some(range) = bytes.get(start..end) else {
+                    return Err(Error::runtime(format!(
+                        "GPU uniform binding {binding} range {start}..{end} exceeds {} bytes",
+                        bytes.len()
+                    )));
+                };
+                uniform_buffers.push(GpuCanvasUniformBuffer {
+                    group,
+                    binding,
+                    bytes: range.to_vec(),
+                });
+            }
+            let mut texture_bindings = Vec::new();
+            let mut sampler_bindings = Vec::new();
+            for bind_group in this.bind_groups.values() {
                 for texture in &bind_group.textures {
                     texture_bindings
                         .push(texture.view.to_binding(bind_group.group, texture.binding)?);
@@ -2062,7 +2095,7 @@ impl UserData for GpuRenderPass {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let draws = this
+            let mut draws = this
                 .draws
                 .iter()
                 .map(|(draw, pass_state)| match *draw {
@@ -2124,127 +2157,104 @@ impl UserData for GpuRenderPass {
             let pipeline_plan = GpuCanvasPipelinePlan {
                 vertex_entry: Some(pipeline.vertex_entry.clone()),
                 fragment_entry: pipeline.fragment_entry.clone(),
-                uniform_buffers: uniform_buffers.clone(),
-                vertex_layouts: pipeline.vertex_layouts.clone(),
-                vertex_buffers: vertex_buffers.clone(),
-                index_buffer: index_buffer.clone(),
-                texture_bindings: texture_bindings.clone(),
-                sampler_bindings: sampler_bindings.clone(),
-                pipeline_state: pipeline.state.clone(),
-            };
-            // Charge every retained copy of texture upload bytes that the
-            // completed draw plan will own after `GpuTexture` is released.
-            let per_copy_upload_bytes = texture_bindings.iter().fold(0u64, |acc, binding| {
-                acc.saturating_add(binding_upload_bytes(binding))
-            });
-            let retained_copies: u64 = match state.completed.as_ref() {
-                None => 3,
-                Some(completed) => {
-                    let top_copy = u64::from(completed.pipelines.is_empty());
-                    let existing = completed.pipelines.iter().any(|candidate| {
-                        same_shader(&candidate.vertex_shader, &pipeline.vertex_shader)
-                            && same_optional_shader(
-                                candidate.fragment_shader.as_ref(),
-                                pipeline.fragment_shader.as_ref(),
-                            )
-                            && candidate.plan == pipeline_plan
-                    });
-                    top_copy.saturating_add(if existing { 0 } else { 2 })
-                }
-            };
-            let retained_upload_bytes = per_copy_upload_bytes.saturating_mul(retained_copies);
-            let upload_plan_charge = if retained_upload_bytes > 0 {
-                Some(ore::charge_gpu_bytes(lua, retained_upload_bytes)?)
-            } else {
-                None
-            };
-            let render_pass = GpuCanvasRenderPass {
-                label: this.label.clone(),
-                color_attachments: std::mem::take(&mut this.color_attachments),
-                depth_stencil_attachment: this.depth_stencil_attachment.take(),
-                draws,
-            };
-            let mut retained_charges = std::mem::take(&mut this.attachment_charges);
-            if let Some(charge) = upload_plan_charge {
-                retained_charges.push(charge);
-            }
-            let plan = GpuCanvasDrawPlan {
-                vertex_entry: Some(pipeline.vertex_entry.clone()),
-                fragment_entry: pipeline.fragment_entry.clone(),
-                width: state.width,
-                height: state.height,
-                clear_color,
-                vertex_count: first_draw.vertex_count,
-                instance_count: first_draw.instance_count,
-                first_vertex: first_draw.first_vertex,
-                first_instance: first_draw.first_instance,
                 uniform_buffers,
                 vertex_layouts: pipeline.vertex_layouts.clone(),
                 vertex_buffers,
                 index_buffer,
-                indexed_draw: first_draw.indexed_draw.clone(),
                 texture_bindings,
                 sampler_bindings,
                 pipeline_state: pipeline.state.clone(),
-                pass_state: first_draw.pass_state.clone(),
-                pipelines: vec![pipeline_plan.clone()],
-                render_passes: vec![render_pass],
             };
             if let Some(completed) = state.completed.as_mut() {
+                let existing_index = completed.pipelines.iter().position(|candidate| {
+                    same_shader(&candidate.vertex_shader, &pipeline.vertex_shader)
+                        && same_optional_shader(
+                            candidate.fragment_shader.as_ref(),
+                            pipeline.fragment_shader.as_ref(),
+                        )
+                        && candidate.plan == pipeline_plan
+                });
+                let target_index = existing_index.unwrap_or(completed.pipelines.len());
+                let pipeline_index = u32::try_from(target_index)
+                    .map_err(|_| Error::runtime("GPU pipeline index overflow"))?;
+                for draw in &mut draws {
+                    draw.pipeline_index = pipeline_index;
+                }
+                let render_pass = GpuCanvasRenderPass {
+                    label: this.label.clone(),
+                    color_attachments: std::mem::take(&mut this.color_attachments),
+                    depth_stencil_attachment: this.depth_stencil_attachment.take(),
+                    draws,
+                };
                 if completed.pipelines.is_empty() {
                     completed.vertex_shader = Some(pipeline.vertex_shader.clone());
                     completed.fragment_shader = pipeline.fragment_shader.clone();
-                    completed.plan.vertex_entry = plan.vertex_entry.clone();
-                    completed.plan.fragment_entry = plan.fragment_entry.clone();
-                    completed.plan.clear_color = plan.clear_color;
-                    completed.plan.vertex_count = plan.vertex_count;
-                    completed.plan.instance_count = plan.instance_count;
-                    completed.plan.first_vertex = plan.first_vertex;
-                    completed.plan.first_instance = plan.first_instance;
-                    completed.plan.uniform_buffers = plan.uniform_buffers.clone();
-                    completed.plan.vertex_layouts = plan.vertex_layouts.clone();
-                    completed.plan.vertex_buffers = plan.vertex_buffers.clone();
-                    completed.plan.index_buffer = plan.index_buffer.clone();
-                    completed.plan.indexed_draw = plan.indexed_draw.clone();
-                    completed.plan.texture_bindings = plan.texture_bindings.clone();
-                    completed.plan.sampler_bindings = plan.sampler_bindings.clone();
-                    completed.plan.pipeline_state = plan.pipeline_state.clone();
-                    completed.plan.pass_state = plan.pass_state.clone();
+                    completed.plan.vertex_entry = pipeline_plan.vertex_entry.clone();
+                    completed.plan.fragment_entry = pipeline_plan.fragment_entry.clone();
+                    completed.plan.clear_color = clear_color;
+                    completed.plan.vertex_count = first_draw.vertex_count;
+                    completed.plan.instance_count = first_draw.instance_count;
+                    completed.plan.first_vertex = first_draw.first_vertex;
+                    completed.plan.first_instance = first_draw.first_instance;
+                    completed.plan.uniform_buffers = pipeline_plan.uniform_buffers.clone();
+                    completed.plan.vertex_layouts = pipeline_plan.vertex_layouts.clone();
+                    completed.plan.vertex_buffers = pipeline_plan.vertex_buffers.clone();
+                    completed.plan.index_buffer = pipeline_plan.index_buffer.clone();
+                    completed.plan.indexed_draw = first_draw.indexed_draw.clone();
+                    completed.plan.texture_bindings = pipeline_plan.texture_bindings.clone();
+                    completed.plan.sampler_bindings = pipeline_plan.sampler_bindings.clone();
+                    completed.plan.pipeline_state = pipeline_plan.pipeline_state.clone();
+                    completed.plan.pass_state = first_draw.pass_state.clone();
                 }
-                let pipeline_index = completed
-                    .pipelines
-                    .iter()
-                    .position(|candidate| {
-                        same_shader(&candidate.vertex_shader, &pipeline.vertex_shader)
-                            && same_optional_shader(
-                                candidate.fragment_shader.as_ref(),
-                                pipeline.fragment_shader.as_ref(),
-                            )
-                            && candidate.plan == pipeline_plan
-                    })
-                    .unwrap_or_else(|| {
-                        let index = completed.pipelines.len();
-                        completed.pipelines.push(CompletedGpuCanvasPipeline {
-                            vertex_shader: pipeline.vertex_shader.clone(),
-                            fragment_shader: pipeline.fragment_shader.clone(),
-                            plan: pipeline_plan.clone(),
-                        });
-                        completed.plan.pipelines.push(pipeline_plan);
-                        index
+                if existing_index.is_some() {
+                    // Deduplicated pipeline retains zero new payload copies;
+                    // drop the upfront reservations so the budget reflects live
+                    // allocations accurately.
+                    copy_charges.clear();
+                } else {
+                    completed.pipelines.push(CompletedGpuCanvasPipeline {
+                        vertex_shader: pipeline.vertex_shader.clone(),
+                        fragment_shader: pipeline.fragment_shader.clone(),
+                        plan: pipeline_plan.clone(),
                     });
-                let pipeline_index = u32::try_from(pipeline_index)
-                    .map_err(|_| Error::runtime("GPU pipeline index overflow"))?;
-                // `plan` holds exactly the one pass built above.
-                let mut render_passes = plan.render_passes;
-                for draw in render_passes
-                    .iter_mut()
-                    .flat_map(|pass| pass.draws.iter_mut())
-                {
-                    draw.pipeline_index = pipeline_index;
+                    completed.plan.pipelines.push(pipeline_plan);
                 }
-                completed.plan.render_passes.extend(render_passes);
-                completed.retained_charges.extend(retained_charges);
+                completed.plan.render_passes.push(render_pass);
+                completed
+                    .retained_charges
+                    .extend(std::mem::take(&mut this.attachment_charges));
+                completed.retained_charges.extend(copy_charges);
             } else {
+                let render_pass = GpuCanvasRenderPass {
+                    label: this.label.clone(),
+                    color_attachments: std::mem::take(&mut this.color_attachments),
+                    depth_stencil_attachment: this.depth_stencil_attachment.take(),
+                    draws,
+                };
+                let mut retained_charges = std::mem::take(&mut this.attachment_charges);
+                retained_charges.extend(copy_charges);
+                let plan = GpuCanvasDrawPlan {
+                    vertex_entry: pipeline_plan.vertex_entry.clone(),
+                    fragment_entry: pipeline_plan.fragment_entry.clone(),
+                    width: state.width,
+                    height: state.height,
+                    clear_color,
+                    vertex_count: first_draw.vertex_count,
+                    instance_count: first_draw.instance_count,
+                    first_vertex: first_draw.first_vertex,
+                    first_instance: first_draw.first_instance,
+                    uniform_buffers: pipeline_plan.uniform_buffers.clone(),
+                    vertex_layouts: pipeline_plan.vertex_layouts.clone(),
+                    vertex_buffers: pipeline_plan.vertex_buffers.clone(),
+                    index_buffer: pipeline_plan.index_buffer.clone(),
+                    indexed_draw: first_draw.indexed_draw.clone(),
+                    texture_bindings: pipeline_plan.texture_bindings.clone(),
+                    sampler_bindings: pipeline_plan.sampler_bindings.clone(),
+                    pipeline_state: pipeline_plan.pipeline_state.clone(),
+                    pass_state: first_draw.pass_state.clone(),
+                    pipelines: vec![pipeline_plan.clone()],
+                    render_passes: vec![render_pass],
+                };
                 state.completed = Some(CompletedGpuCanvasPass {
                     vertex_shader: Some(pipeline.vertex_shader.clone()),
                     fragment_shader: pipeline.fragment_shader.clone(),
@@ -3605,6 +3615,159 @@ mod tests {
         let error = checked_gpu_buffer_write_range(1, usize::MAX, usize::MAX)
             .expect_err("range arithmetic must be checked before to_vec");
         assert!(error.to_string().contains("range overflow"), "{error}");
+    }
+
+    #[test]
+    #[cfg(feature = "compiler")]
+    fn render_pass_charges_texture_uploads_before_cloning_and_refunds_on_dedup() {
+        use super::{
+            GpuCanvas, GpuCanvasResourceBudget, GpuCanvasState,
+            install_gpu_canvas_globals_with_budget,
+        };
+        use crate::vm::ScriptExecutionLimits;
+        use crate::vm::host_memory_budget::HostMemoryBudget;
+
+        let make_vm = |host_limit: usize| {
+            let vm = ScriptVm::new_with_execution_limits(
+                ScriptExecutionLimits::new().with_max_host_memory_bytes(host_limit),
+            )
+            .expect("script vm");
+            install_gpu_canvas_globals_with_budget(
+                &vm,
+                Rc::new(RefCell::new(GpuCanvasResourceBudget::default())),
+            )
+            .expect("install gpu globals");
+            let state = Rc::new(RefCell::new(GpuCanvasState {
+                width: 64,
+                height: 64,
+                ..GpuCanvasState::default()
+            }));
+            let canvas = vm
+                .lua()
+                .create_userdata(GpuCanvas { state })
+                .expect("gpu canvas");
+            vm.lua()
+                .globals()
+                .set("canvas", canvas)
+                .expect("set canvas");
+            let shader = vm
+                .lua()
+                .create_userdata(GpuShader {
+                    name: "scene".into(),
+                    entries: vec![
+                        GpuCanvasShaderEntry {
+                            stage: GpuCanvasShaderStage::Vertex,
+                            logical_entry_point: "vs".into(),
+                            physical_entry_point: "vs".into(),
+                        },
+                        GpuCanvasShaderEntry {
+                            stage: GpuCanvasShaderStage::Fragment,
+                            logical_entry_point: "fs".into(),
+                            physical_entry_point: "fs".into(),
+                        },
+                    ],
+                    module: None,
+                })
+                .expect("shader");
+            vm.lua()
+                .globals()
+                .set("shader", shader)
+                .expect("set shader");
+            vm
+        };
+
+        let used_bytes =
+            |vm: &ScriptVm| HostMemoryBudget::for_lua(vm.lua()).expect("budget").used();
+
+        // Upload is 16 * 16 * 4 = 1024 bytes. Limit = 1536 allows the initial
+        // GPUTexture:upload (1024 bytes), but must reject beginRenderPass's
+        // attachment copy (+1024 bytes) before cloning and leave budget intact.
+        let vm = make_vm(1536);
+        let setup = r#"
+            tex = GPUTexture.new({ width = 16, height = 16, renderTarget = true })
+            tex:upload({ data = buffer.create(1024) })
+        "#;
+        vm.eval_bytecode::<()>("setup_attach", &compile_source(setup))
+            .expect("upload fits within 1536-byte host budget");
+        let used_after_upload = used_bytes(&vm);
+        assert_eq!(used_after_upload, 1024);
+
+        let err = vm
+            .eval_bytecode::<()>(
+                "over_budget_attach",
+                &compile_source(
+                    "canvas:beginRenderPass({ color = { { view = tex:view(), storeOp = 'store' } } })",
+                ),
+            )
+            .expect_err("over-budget attachment upload copy must fail");
+        assert!(err.to_string().contains("budget"), "{err}");
+        assert_eq!(
+            used_bytes(&vm),
+            used_after_upload,
+            "failed beginRenderPass must not leak budget charges"
+        );
+
+        // Now test `finish()`: upload = 1024 bytes; first draw pass retains 3
+        // copies (3072 bytes) -> needs 4096 total. With a 3584-byte limit,
+        // `finish()` must fail upfront before cloning and leave budget intact.
+        let vm = make_vm(3584);
+        let build_pass = r#"
+            tex = GPUTexture.new({ width = 16, height = 16 })
+            tex:upload({ data = buffer.create(1024) })
+            layout = GPUBindGroupLayout.new({ groupIndex = 0, shader = shader })
+            bg = GPUBindGroup.new({ layout = layout, textures = { { slot = 0, view = tex:view() } } })
+            pipe = GPUPipeline.new({
+                vertex = { module = shader, entryPoint = "vs" },
+                fragment = { module = shader, entryPoint = "fs" },
+                vertexLayout = {},
+                colorTargets = { { format = "rgba8unorm" } },
+                bindGroupLayouts = { layout },
+            })
+            pass = canvas:beginRenderPass({ color = { { storeOp = "store" } } })
+            pass:setPipeline(pipe)
+            pass:setBindGroup(0, bg)
+            pass:draw(3)
+        "#;
+        vm.eval_bytecode::<()>("setup_finish", &compile_source(build_pass))
+            .expect("setup fits within 3584-byte host budget");
+        let used_before_finish = used_bytes(&vm);
+        assert_eq!(used_before_finish, 1024);
+
+        let err = vm
+            .eval_bytecode::<()>("over_budget_finish", &compile_source("pass:finish()"))
+            .expect_err("over-budget finish must reject before cloning retained copies");
+        assert!(err.to_string().contains("budget"), "{err}");
+        assert_eq!(
+            used_bytes(&vm),
+            used_before_finish,
+            "failed finish must roll back upfront copy reservations"
+        );
+
+        // With 6144 bytes (1024 texture + 3072 retained first pass + 2048 peak
+        // check on second pass), first pass succeeds and retains 3 * 1024 = 3072
+        // bytes, while an identical second pass deduplicates and refunds all
+        // upfront copy reservations back to 4096 bytes total.
+        let vm = make_vm(6144);
+        vm.eval_bytecode::<()>("setup_dedup", &compile_source(build_pass))
+            .expect("setup fits");
+        vm.eval_bytecode::<()>("finish_first", &compile_source("pass:finish()"))
+            .expect("first pass fits within 6144-byte budget");
+        assert_eq!(used_bytes(&vm), 4096);
+
+        let second_pass = r#"
+            local p2 = canvas:beginRenderPass({ color = { { storeOp = "store" } } })
+            p2:setPipeline(pipe)
+            p2:setBindGroup(0, bg)
+            p2:draw(3)
+            p2:finish()
+        "#;
+        vm.eval_bytecode::<()>("finish_dedup", &compile_source(second_pass))
+            .expect("deduplicated second pass fits and refunds reservations");
+        assert_eq!(
+            used_bytes(&vm),
+            4096,
+            "deduplicated pipeline must refund upfront reservations"
+        );
     }
 
     #[test]
