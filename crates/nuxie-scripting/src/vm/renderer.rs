@@ -157,7 +157,10 @@ pub(super) fn ensure_gradient_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm
     if vm.app_data::<GradientTagInstalled>().is_some() {
         return Ok(());
     }
+    let index = vm.create_table()?;
+    index.set_readonly(vm, true)?;
     let metatable = vm.create_table()?;
+    metatable.set(vm, "__index", index)?;
     metatable.set_readonly(vm, true)?;
     vm.set_tag_metatable(GRADIENT_USERDATA_TAG, Some(&metatable))?;
     vm.set_app_data(GradientTagInstalled);

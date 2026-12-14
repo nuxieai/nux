@@ -231,20 +231,24 @@ impl ScriptedPaint {
         self
     }
 
-    fn copy_from(factory: &mut dyn RenderFactory, source: &Self) -> Self {
-        let mut copy = Self::new(factory).with_context(source.context.clone());
-        copy.set_style(source.style);
-        copy.set_color(source.color);
-        copy.set_thickness(source.thickness);
-        copy.set_join(source.join);
-        copy.set_cap(source.cap);
-        copy.set_feather(source.feather);
-        copy.set_blend_mode(source.blend_mode);
-        if let Ok(gradient) = source.gradient.try_borrow() {
-            copy.set_gradient(gradient.clone());
-        }
-        copy.set_gradient_transform(source.gradient_transform);
+    fn copy_from_snapshot(factory: &mut dyn RenderFactory, snapshot: &PaintSnapshot) -> Self {
+        let mut copy = Self::new(factory).with_context(snapshot.context.clone());
+        copy.set_style(snapshot.style);
+        copy.set_color(snapshot.color);
+        copy.set_thickness(snapshot.thickness);
+        copy.set_join(snapshot.join);
+        copy.set_cap(snapshot.cap);
+        copy.set_feather(snapshot.feather);
+        copy.set_blend_mode(snapshot.blend_mode);
+        copy.set_gradient(snapshot.gradient.clone());
+        copy.set_gradient_transform(snapshot.gradient_transform);
         copy
+    }
+
+    #[cfg(test)]
+    fn copy_from(factory: &mut dyn RenderFactory, source: &Self) -> Self {
+        let snapshot = PaintSnapshot::from_paint(source);
+        Self::copy_from_snapshot(factory, &snapshot)
     }
 
     fn apply_definition_vm(
@@ -252,9 +256,27 @@ impl ScriptedPaint {
         ctx: &mut HostCtx<'_>,
         definition: &vm::Table,
     ) -> std::result::Result<(), HostError> {
-        let pairs = definition.pairs::<String, vm::Value>(ctx)?;
+        let pairs = definition.pairs::<vm::Value, vm::Value>(ctx)?;
         for (key, value) in pairs {
-            self.apply_value_vm(ctx, &key, &value)?;
+            match key {
+                vm::Value::String(s) => {
+                    let bytes = s.as_bytes(ctx)?;
+                    let key_str = String::from_utf8(bytes)
+                        .map_err(|_| HostError::raw("error converting Lua string to UTF-8"))?;
+                    crate::luau::run_in_script_boundary(|| {
+                        self.apply_value_vm(ctx, &key_str, &value)
+                    })?;
+                }
+                // Match facade `String::from_lua`: numbers coerce to strings and
+                // do not match any Paint field name, so ignore them cleanly.
+                vm::Value::Integer(_) | vm::Value::Number(_) => {}
+                other => {
+                    return Err(HostError::raw(format!(
+                        "error converting Lua {} to String",
+                        other.type_name()
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -416,6 +438,36 @@ impl ScriptedPaint {
     }
 }
 
+struct PaintSnapshot {
+    context: RendererBindings,
+    style: RenderPaintStyle,
+    color: ColorInt,
+    thickness: f32,
+    join: StrokeJoin,
+    cap: StrokeCap,
+    feather: f32,
+    blend_mode: BlendMode,
+    gradient: Option<ScriptedGradient>,
+    gradient_transform: Mat2D,
+}
+
+impl PaintSnapshot {
+    fn from_paint(source: &ScriptedPaint) -> Self {
+        Self {
+            context: source.context.clone(),
+            style: source.style,
+            color: source.color,
+            thickness: source.thickness,
+            join: source.join,
+            cap: source.cap,
+            feather: source.feather,
+            blend_mode: source.blend_mode,
+            gradient: source.gradient.try_borrow().ok().and_then(|g| g.clone()),
+            gradient_transform: source.gradient_transform,
+        }
+    }
+}
+
 fn check_paint(
     ctx: &mut HostCtx<'_>,
     n: usize,
@@ -460,7 +512,7 @@ fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         .app_data::<RendererBindings>()
         .map(|b| (*b).clone())
         .unwrap_or_default();
-    let paint = crate::luau::run_in_script_boundary(|| {
+    let paint = crate::luau::with_lent_vm_result(ctx, || {
         bindings
             .with_factory_borrowed(|factory| Ok(ScriptedPaint::new(factory)))
             .map_err(|e| HostError::raw(e.to_string()))
@@ -480,7 +532,7 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         .app_data::<RendererBindings>()
         .map(|b| (*b).clone())
         .unwrap_or_default();
-    let mut paint = crate::luau::run_in_script_boundary(|| {
+    let mut paint = crate::luau::with_lent_vm_result(ctx, || {
         bindings
             .with_factory_borrowed(|factory| Ok(ScriptedPaint::new(factory)))
             .map_err(|e| HostError::raw(e.to_string()))
@@ -503,12 +555,18 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     } else {
         None
     };
-    let mut copy = crate::luau::run_in_script_boundary(|| {
+    let snapshot = {
         let this = cell
             .try_borrow()
             .map_err(|_| HostError::new("Paint is in use"))?;
-        this.context
-            .with_factory_borrowed(|factory| Ok(ScriptedPaint::copy_from(factory, &this)))
+        PaintSnapshot::from_paint(&this)
+    };
+    let mut copy = crate::luau::with_lent_vm_result(ctx, || {
+        snapshot
+            .context
+            .with_factory_borrowed(|factory| {
+                Ok(ScriptedPaint::copy_from_snapshot(factory, &snapshot))
+            })
             .map_err(|e| HostError::raw(e.to_string()))
     })?;
     if let Some(definition) = definition {
@@ -627,6 +685,10 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
 }
 
 fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    crate::luau::run_in_script_boundary(|| paint_newindex_inner(ctx))
+}
+
+fn paint_newindex_inner(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_paint(ctx, 1)?;
     let key = ctx.value(2)?;
     let value = ctx.value(3)?;
@@ -1114,5 +1176,244 @@ mod host_ctx_regression_tests {
                 "warning sink failed to inspect Lua VM on warning: {message}"
             );
         }
+    }
+
+    #[test]
+    fn paint_definition_ignores_integer_and_numeric_keys() {
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(NullFactory::new());
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        let (thickness, feather, bad_key_ok): (f32, f32, bool) = vm
+            .eval(
+                r#"
+                local a = Paint.with({ [1] = "ignored", [2.5] = "also-ignored", thickness = 4 })
+                local b = a:copy({ [1] = "ignored", feather = 2 })
+                local ok = pcall(Paint.with, { [true] = "invalid" })
+                return a.thickness, b.feather, ok
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(thickness, 4.0);
+        assert_eq!(feather, 2.0);
+        assert!(!bad_key_ok);
+    }
+
+    #[test]
+    fn gradient_unknown_fields_return_nil() {
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(NullFactory::new());
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        let (direct_nil, via_paint_nil, write_ok): (bool, bool, bool) = vm
+            .eval(
+                r#"
+                local g = Gradient.linear(Vector.xy(0, 0), Vector.xy(10, 0), {
+                    { position = 0, color = 0xff000000 },
+                    { position = 1, color = 0xffffffff },
+                })
+                local p = Paint.with({ gradient = g })
+                local ok = pcall(function() g.unknown = 1 end)
+                return g.unknown == nil, p.gradient.unknown == nil, ok
+                "#,
+            )
+            .unwrap();
+
+        assert!(direct_nil);
+        assert!(via_paint_nil);
+        assert!(!write_ok);
+    }
+
+    #[test]
+    fn paint_factory_can_inspect_lua_vm_during_make_render_paint() {
+        use nuxie_render_api::*;
+
+        struct InspectingFactory {
+            inner: NullFactory,
+            lua: crate::luau::Lua,
+            seen: Rc<RefCell<Vec<Result<String, String>>>>,
+        }
+
+        impl Factory for InspectingFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                let tag = self
+                    .lua
+                    .globals()
+                    .get::<String>("factory_tag")
+                    .map_err(|e| e.to_string());
+                self.seen.borrow_mut().push(tag);
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        vm.lua().globals().set("factory_tag", "ok-tag").unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut factory = PersistentFactory::new(InspectingFactory {
+            inner: NullFactory::new(),
+            lua: vm.lua().clone(),
+            seen: Rc::clone(&seen),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        vm.eval::<()>(
+            r#"
+            local a = Paint.new()
+            local b = Paint.with({ thickness = 3 })
+            local _ = b:copy({ feather = 1 })
+            "#,
+        )
+        .unwrap();
+
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 3);
+        for entry in seen.iter() {
+            assert_eq!(entry.as_deref(), Ok("ok-tag"));
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn panicking_render_paint_setter_is_caught_inside_script_boundary() {
+        use nuxie_render_api::*;
+        use std::any::Any;
+
+        struct PanickingPaint;
+        impl RenderPaint for PanickingPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, _: ColorInt) {}
+            fn thickness(&mut self, value: f32) {
+                if value > 2.0 {
+                    panic!("custom paint thickness rejected");
+                }
+            }
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, _: Option<&dyn RenderShader>) {}
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+
+        struct PanickingFactory(NullFactory);
+        impl Factory for PanickingFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.0.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.0.make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.0.make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.0.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.0.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                Box::new(PanickingPaint)
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.0.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(PanickingFactory(NullFactory::new()));
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        let (ok_set, ok_with, ok_copy, after): (bool, bool, bool, i32) = vm
+            .eval(
+                r#"
+                local p = Paint.new()
+                local ok1 = pcall(function() p.thickness = 5 end)
+                local ok2 = pcall(Paint.with, { thickness = 5 })
+                local ok3 = pcall(function() return p:copy({ thickness = 5 }) end)
+                return ok1, ok2, ok3, 1 + 2
+                "#,
+            )
+            .unwrap();
+
+        assert!(!ok_set);
+        assert!(!ok_with);
+        assert!(!ok_copy);
+        assert_eq!(after, 3);
     }
 }

@@ -63,7 +63,7 @@ pub use state::{
     AppDataRef, AppDataRefMut, Debug, DebugWhat, InterruptGuard, Lua, RegistryKey, Scope, VmState,
     WeakLua, luau_direct_field_get, set_luau_direct_field_get,
 };
-pub(crate) use state::{run_in_script_boundary, with_lent_vm};
+pub(crate) use state::{run_in_script_boundary, with_lent_vm, with_lent_vm_result};
 pub use userdata::{
     AnyUserData, MetaMethod, UserData, UserDataFields, UserDataMethods, UserDataRef, UserDataRefMut,
 };
