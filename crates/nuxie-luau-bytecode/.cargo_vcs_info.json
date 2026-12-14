@@ -1,6 +1,0 @@
-{
-  "git": {
-    "sha1": "f0eac7f7cce691d0cdb0b93c3eef9d599f71d739"
-  },
-  "path_in_vcs": "crates/luaur-bytecode"
-}

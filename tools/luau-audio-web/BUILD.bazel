@@ -15,14 +15,14 @@ _probe_deps = select({
     "//bazel:wasm": [
         "//crates/nuxie-scripting:nuxie-scripting__webgl2",
         "//crates/nuxie-runtime:nuxie-runtime__webgl2",
-        "//vendor/luaur-common-0.1.8:luaur-common__webgl2",
-        "//vendor/luaur-compiler-0.1.8:luaur-compiler__webgl2",
+        "//crates/nuxie-luau-common:nuxie-luau-common__webgl2",
+        "//crates/nuxie-luau-compiler:nuxie-luau-compiler__webgl2",
     ],
     "//conditions:default": [
         "//crates/nuxie-scripting:nuxie-scripting",
         "//crates/nuxie-runtime:nuxie-runtime",
-        "//vendor/luaur-common-0.1.8:luaur-common",
-        "//vendor/luaur-compiler-0.1.8:luaur-compiler",
+        "//crates/nuxie-luau-common:nuxie-luau-common",
+        "//crates/nuxie-luau-compiler:nuxie-luau-compiler",
     ],
 }) + ["@runtime_crates//:serde_json", "@runtime_crates//:wasm-bindgen"]
 
