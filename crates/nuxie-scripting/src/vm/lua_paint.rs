@@ -605,6 +605,16 @@ fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     Ok(1)
 }
 
+fn drop_paint_in_script_boundary(
+    ctx: &mut HostCtx<'_>,
+    paint: ScriptedPaint,
+) -> std::result::Result<(), HostError> {
+    crate::luau::with_lent_vm_result(ctx, move || {
+        drop(paint);
+        Ok(())
+    })
+}
+
 fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let definition = match ctx.value(1)? {
         vm::Value::Table(table) => table,
@@ -620,7 +630,10 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             .map_err(|e| HostError::raw(e.to_string()))
     })?;
     let mut paint = ScriptedPaint::from_render_paint(render_paint).with_context(bindings);
-    paint.apply_definition_vm(ctx, &definition)?;
+    if let Err(err) = paint.apply_definition_vm(ctx, &definition) {
+        drop_paint_in_script_boundary(ctx, paint)?;
+        return Err(err);
+    }
     let ud = ctx.create_userdata_tagged(paint, PAINT_USERDATA_TAG)?;
     ctx.push(ud)?;
     Ok(1)
@@ -655,8 +668,11 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             snapshot,
         ))
     })?;
-    if let Some(definition) = definition {
-        copy.apply_definition_vm(ctx, &definition)?;
+    if let Some(definition) = definition
+        && let Err(err) = copy.apply_definition_vm(ctx, &definition)
+    {
+        drop_paint_in_script_boundary(ctx, copy)?;
+        return Err(err);
     }
     let ud = ctx.create_userdata_tagged(copy, PAINT_USERDATA_TAG)?;
     ctx.push(ud)?;
@@ -1950,6 +1966,246 @@ mod host_ctx_regression_tests {
             )
             .unwrap();
         assert!(!ok, "shader drop panic must be caught by pcall");
+        assert_eq!(after, 42);
+    }
+
+    #[test]
+    fn failed_paint_with_and_copy_drop_paint_inside_lent_vm() {
+        use nuxie_render_api::*;
+        use std::any::Any;
+
+        struct InspectingDropPaint {
+            lua: crate::luau::Lua,
+            seen: Rc<RefCell<Vec<Result<String, String>>>>,
+        }
+        impl RenderPaint for InspectingDropPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, _: ColorInt) {}
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, _: Option<&dyn RenderShader>) {}
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+        impl Drop for InspectingDropPaint {
+            fn drop(&mut self) {
+                let tag = self
+                    .lua
+                    .globals()
+                    .get::<String>("drop_tag")
+                    .map_err(|e| e.to_string());
+                self.seen.borrow_mut().push(tag);
+            }
+        }
+
+        struct InspectingDropFactory {
+            inner: NullFactory,
+            lua: crate::luau::Lua,
+            seen: Rc<RefCell<Vec<Result<String, String>>>>,
+        }
+        impl Factory for InspectingDropFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                Box::new(InspectingDropPaint {
+                    lua: self.lua.clone(),
+                    seen: Rc::clone(&self.seen),
+                })
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        vm.lua().globals().set("drop_tag", "drop-ok").unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut factory = PersistentFactory::new(InspectingDropFactory {
+            inner: NullFactory::new(),
+            lua: vm.lua().clone(),
+            seen: Rc::clone(&seen),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        let (ok_with, ok_copy): (bool, bool) = vm
+            .eval(
+                r#"
+                base_paint = Paint.new()
+                local ok1 = pcall(Paint.with, { style = "not-a-style" })
+                local ok2 = pcall(function() return base_paint:copy({ style = "not-a-style" }) end)
+                return ok1, ok2
+                "#,
+            )
+            .unwrap();
+        assert!(!ok_with);
+        assert!(!ok_copy);
+        let seen = seen.borrow();
+        assert_eq!(
+            seen.len(),
+            2,
+            "expected 2 dropped failed paints, got: {seen:?}"
+        );
+        for entry in seen.iter() {
+            assert_eq!(entry.as_deref(), Ok("drop-ok"));
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn failed_paint_construction_drop_panic_is_caught_inside_script_boundary() {
+        use nuxie_render_api::*;
+        use std::any::Any;
+        use std::cell::Cell;
+
+        struct PanickingDropPaint {
+            armed: Rc<Cell<bool>>,
+        }
+        impl RenderPaint for PanickingDropPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, _: ColorInt) {}
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, _: Option<&dyn RenderShader>) {}
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+        impl Drop for PanickingDropPaint {
+            fn drop(&mut self) {
+                if self.armed.get() {
+                    panic!("custom paint drop panic");
+                }
+            }
+        }
+
+        struct PanickingDropFactory {
+            inner: NullFactory,
+            armed: Rc<Cell<bool>>,
+        }
+        impl Factory for PanickingDropFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                Box::new(PanickingDropPaint {
+                    armed: Rc::clone(&self.armed),
+                })
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let armed = Rc::new(Cell::new(false));
+        let mut factory = PersistentFactory::new(PanickingDropFactory {
+            inner: NullFactory::new(),
+            armed: Rc::clone(&armed),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        vm.eval::<()>("base_paint = Paint.new()").unwrap();
+        armed.set(true);
+        let (ok_with, ok_copy, after): (bool, bool, i32) = vm
+            .eval(
+                r#"
+                local ok1 = pcall(Paint.with, { style = "not-a-style" })
+                local ok2 = pcall(function() return base_paint:copy({ style = "not-a-style" }) end)
+                return ok1, ok2, 30 + 12
+                "#,
+            )
+            .unwrap();
+        armed.set(false);
+        assert!(!ok_with);
+        assert!(!ok_copy);
         assert_eq!(after, 42);
     }
 }

@@ -1,4 +1,5 @@
 #![allow(
+    clippy::not_unsafe_ptr_arg_deref,
     dead_code,
     improper_ctypes_definitions,
     irrefutable_let_patterns,

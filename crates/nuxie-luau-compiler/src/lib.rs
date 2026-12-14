@@ -1,4 +1,6 @@
 #![allow(
+    clippy::approx_constant,
+    clippy::not_unsafe_ptr_arg_deref,
     dead_code,
     irrefutable_let_patterns,
     non_camel_case_types,
