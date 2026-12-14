@@ -1314,6 +1314,50 @@ mod lifecycle_tests {
             signed_batch[1].error
         );
 
+        // Resubmitting an already-cached module name with an unsigned or
+        // invalidly signed payload must still fail under RequireVerified rather
+        // than returning a silent cache hit.
+        vm_ctor.register_module("cached_mod", &signed_payload)?;
+        assert!(
+            vm_ctor
+                .register_module("cached_mod", &unsigned_payload)
+                .is_err(),
+            "register_module must verify submitted payload before returning a cache hit"
+        );
+        assert!(
+            vm_ctor
+                .register_module("cached_mod", &bad_signed_payload)
+                .is_err(),
+            "register_module must reject forged signatures even when module name is cached"
+        );
+        vm_ctor.register_module("cached_mod", &signed_payload)?;
+
+        let cached_unsigned_batch = RuntimeScriptingVm::register_script_assets(
+            &vm_ctor,
+            &[nuxie_runtime::ScriptAssetRegistration {
+                name: "batch_signed_util",
+                bytecode: &bytecode,
+                is_protocol: false,
+                missing_dependencies: Vec::new(),
+            }],
+        );
+        assert!(
+            !cached_unsigned_batch[0].completed && cached_unsigned_batch[0].error.is_some(),
+            "register_script_assets must reject unsigned resubmission of a cached name under RequireVerified"
+        );
+        let cached_bad_batch =
+            vm_ctor.register_signed_script_assets(&[SignedScriptAssetRegistration {
+                name: "batch_signed_util",
+                bytecode: &bytecode,
+                signature: Some(&bad_sig),
+                is_protocol: false,
+                missing_dependencies: Vec::new(),
+            }]);
+        assert!(
+            !cached_bad_batch[0].completed && cached_bad_batch[0].error.is_some(),
+            "register_signed_script_assets must reject forged resubmission of a cached name under RequireVerified"
+        );
+
         // Oversized payloads must be rejected by `max_bytecode_bytes` before
         // hashing/verifying their signature.
         let verifier_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3276,12 +3320,19 @@ impl ScriptVm {
         self.load_verified_module(name, envelope.content, envelope.signature)
     }
 
-    pub(super) fn load_verified_module(
+    pub(super) fn requires_verified_bytecode(&self) -> Result<bool> {
+        Ok(matches!(
+            *crate::SafeRefCell::safe_borrow(&self.trust_policy)?,
+            BytecodeTrustPolicy::RequireVerified(_)
+        ))
+    }
+
+    pub(super) fn verify_module_trust_policy(
         &self,
         name: &str,
         bytecode: &[u8],
         signature: Option<&[u8; crate::envelope::SIGNATURE_SIZE]>,
-    ) -> Result<Thread> {
+    ) -> Result<()> {
         let max_bytecode_bytes = self.lua.with_vm(|vm| Ok(vm.limits().max_bytecode_bytes))?;
         if bytecode.len() > max_bytecode_bytes {
             return self.track_resource_result(Err(Error::runtime(format!(
@@ -3302,6 +3353,16 @@ impl ScriptVm {
                 )));
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn load_verified_module(
+        &self,
+        name: &str,
+        bytecode: &[u8],
+        signature: Option<&[u8; crate::envelope::SIGNATURE_SIZE]>,
+    ) -> Result<Thread> {
+        self.verify_module_trust_policy(name, bytecode, signature)?;
         self.load_module_after_policy(name, bytecode)
     }
 
@@ -3389,6 +3450,11 @@ impl ScriptVm {
         if let value @ (Value::Table(_) | Value::Function(_)) =
             self.module_cache()?.raw_get::<Value>(name)?
         {
+            if self.requires_verified_bytecode()? {
+                let envelope = SignedContent::parse(payload)
+                    .map_err(|error| Error::runtime(format!("ScriptAsset '{name}': {error}")))?;
+                self.verify_module_trust_policy(name, envelope.content, envelope.signature)?;
+            }
             return Ok(value);
         }
         let chunk = self.load_script_asset_payload(name, payload)?;

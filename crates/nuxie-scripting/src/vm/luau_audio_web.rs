@@ -81,6 +81,11 @@ impl Instant {
 use super::luau_audio_processor_engine::BrowserKernel;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+/// Aggregate byte ceiling for all modules staged into one browser audio
+/// worklet instance before `BrowserKernel::start` builds its processor VM.
+pub(super) const MAX_STAGED_MODULE_BYTES: usize = 64 << 20;
+
 thread_local! {
     static KERNEL: RefCell<Option<BrowserKernel>> = const { RefCell::new(None) };
     static STAGED_MODULES: RefCell<BTreeMap<String, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
@@ -123,6 +128,20 @@ fn run_kernel_request(bytes: &[u8]) -> *const u8 {
                         let mut staged = staged
                             .try_borrow_mut()
                             .map_err(|_| "processor module staging is busy")?;
+                        let total_staged = staged
+                            .values()
+                            .fold(0usize, |acc, buf| acc.saturating_add(buf.len()));
+                        let existing_len = if reset {
+                            staged.get(name).map_or(0, Vec::len)
+                        } else {
+                            0
+                        };
+                        let projected = total_staged
+                            .saturating_sub(existing_len)
+                            .checked_add(chunk.len())
+                            .filter(|&bytes| bytes <= MAX_STAGED_MODULE_BYTES)
+                            .ok_or("staged processor modules exceed 64 MiB limit")?;
+                        let _ = projected;
                         let entry = staged.entry(name.to_owned()).or_default();
                         if reset {
                             entry.clear();

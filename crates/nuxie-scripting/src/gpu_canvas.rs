@@ -969,6 +969,8 @@ impl UserData for GpuCanvas {
                         ));
                     }
                     record_attachment_sample_count(&mut sample_count, view.sample_count())?;
+                    let attachment_view =
+                        view.to_attachment_view_charged(lua, &mut attachment_charges)?;
                     let depth_load_op =
                         optional_enum(&depth, "depthLoadOp", "clear", &["clear", "load"])?;
                     let depth_store_op =
@@ -976,7 +978,7 @@ impl UserData for GpuCanvas {
                     let depth_clear_value =
                         depth.get::<Option<f32>>("depthClearValue")?.unwrap_or(1.0);
                     Ok(GpuCanvasDepthStencilAttachment {
-                        view: view.to_attachment_view_charged(lua, &mut attachment_charges)?,
+                        view: attachment_view,
                         depth_load_op,
                         depth_store_op,
                         depth_clear_value,
