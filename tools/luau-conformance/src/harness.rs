@@ -177,8 +177,7 @@ fn compile(source: &[u8], optimization_level: core::ffi::c_int) -> Result<Vec<u8
         &options,
         &ParseOptions::default(),
         &mut encoder as *mut dyn BytecodeEncoder,
-    )
-    .into_bytes();
+    );
     match bytes.split_first() {
         Some((0, message)) => Err(String::from_utf8_lossy(message).into_owned()),
         Some(_) => Ok(bytes),

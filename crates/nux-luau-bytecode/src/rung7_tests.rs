@@ -15,11 +15,11 @@ fn float_and_double_vector_constants_do_not_alias() {
     assert_eq!(vectord, vectord_again);
     assert_ne!(vectorf, vectord);
     assert_eq!(
-        unsafe { builder.constants[vectorf as usize].value.valueVectorf },
+        builder.constants[vectorf as usize].value.as_vectorf(),
         [1.0, 2.0, 3.0, 4.0]
     );
     assert_eq!(
-        unsafe { builder.constants[vectord as usize].value.valueVectord },
+        builder.constants[vectord as usize].value.as_vectord(),
         [1.0, 2.0, 3.0, 4.0]
     );
 }
@@ -28,15 +28,11 @@ fn float_and_double_vector_constants_do_not_alias() {
 fn graph_vector_constants_compare_with_matching_precision_only() {
     let vectorf = BcVmConst {
         kind: BcVmConstKind::Vectorf,
-        value: BcVmConstValue {
-            valueVectorf: [1.0, 2.0, 3.0, 4.0],
-        },
+        value: BcVmConstValue::Vectorf([1.0, 2.0, 3.0, 4.0]),
     };
     let vectord = BcVmConst {
         kind: BcVmConstKind::Vectord,
-        value: BcVmConstValue {
-            valueVectord: [1.0, 2.0, 3.0, 4.0],
-        },
+        value: BcVmConstValue::Vectord([1.0, 2.0, 3.0, 4.0]),
     };
 
     assert_eq!(vectorf, vectorf);

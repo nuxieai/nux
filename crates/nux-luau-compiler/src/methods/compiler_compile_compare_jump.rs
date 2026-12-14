@@ -39,7 +39,7 @@ impl Compiler {
 
                 let (opc, cid_val) = match cv.r#type {
                     Type::Type_Nil => (LuauOpcode::LOP_JUMPXEQKNIL, 0),
-                    Type::Type_Boolean => (LuauOpcode::LOP_JUMPXEQKB, cv.data.value_boolean as i32),
+                    Type::Type_Boolean => (LuauOpcode::LOP_JUMPXEQKB, cv.data.as_bool() as i32),
                     Type::Type_Number => {
                         (LuauOpcode::LOP_JUMPXEQKN, self.get_constant_index(right))
                     }

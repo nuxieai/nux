@@ -11,7 +11,7 @@ use crate::functions::cvectord::cvectord;
 use crate::functions::cvectorf::cvectorf;
 use crate::records::constant::Constant;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
-use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction::{self, *};
+use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction::*;
 
 // C++ BuiltinFolding.cpp:17 `const double kRadDeg = kPi / 180.0;` (~0.0174533).
 // The previous value was the inverse (180/pi), which swapped math.deg/math.rad folding.
@@ -37,19 +37,19 @@ pub fn fold_builtin(
     match bfid {
         bfid if bfid == LBF_MATH_ABS as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.abs());
+                return cnum(args[0].data.as_number().abs());
             }
         }
 
         bfid if bfid == LBF_MATH_ACOS as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.acos());
+                return cnum(args[0].data.as_number().acos());
             }
         }
 
         bfid if bfid == LBF_MATH_ASIN as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.asin());
+                return cnum(args[0].data.as_number().asin());
             }
         }
 
@@ -58,52 +58,49 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                return cnum(
-                    unsafe { args[0].data.value_number }
-                        .atan2(unsafe { args[1].data.value_number }),
-                );
+                return cnum(args[0].data.as_number().atan2(args[1].data.as_number()));
             }
         }
 
         bfid if bfid == LBF_MATH_ATAN as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.atan());
+                return cnum(args[0].data.as_number().atan());
             }
         }
 
         bfid if bfid == LBF_MATH_CEIL as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.ceil());
+                return cnum(args[0].data.as_number().ceil());
             }
         }
 
         bfid if bfid == LBF_MATH_COSH as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.cosh());
+                return cnum(args[0].data.as_number().cosh());
             }
         }
 
         bfid if bfid == LBF_MATH_COS as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.cos());
+                return cnum(args[0].data.as_number().cos());
             }
         }
 
         bfid if bfid == LBF_MATH_DEG as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number } / K_RAD_DEG);
+                return cnum(args[0].data.as_number() / K_RAD_DEG);
             }
         }
 
         bfid if bfid == LBF_MATH_EXP as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.exp());
+                return cnum(args[0].data.as_number().exp());
             }
         }
 
         bfid if bfid == LBF_MATH_FLOOR as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.floor());
+                return cnum(args[0].data.as_number().floor());
             }
         }
 
@@ -112,9 +109,7 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                return cnum(
-                    unsafe { args[0].data.value_number } % unsafe { args[1].data.value_number },
-                );
+                return cnum(args[0].data.as_number() % args[1].data.as_number());
             }
         }
 
@@ -123,44 +118,44 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                let n = unsafe { args[0].data.value_number };
-                let exp = unsafe { args[1].data.value_number } as i32;
+                let n = args[0].data.as_number();
+                let exp = args[1].data.as_number() as i32;
                 return cnum(n * (2.0f64.powi(exp)));
             }
         }
 
         bfid if bfid == LBF_MATH_LOG10 as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.log10());
+                return cnum(args[0].data.as_number().log10());
             }
         }
 
         bfid if bfid == LBF_MATH_LOG as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.ln());
+                return cnum(args[0].data.as_number().ln());
             } else if count == 2
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                let base = unsafe { args[1].data.value_number };
+                let base = args[1].data.as_number();
                 if base == 2.0 {
-                    return cnum(unsafe { args[0].data.value_number }.log2());
+                    return cnum(args[0].data.as_number().log2());
                 } else if base == 10.0 {
-                    return cnum(unsafe { args[0].data.value_number }.log10());
+                    return cnum(args[0].data.as_number().log10());
                 } else {
-                    return cnum(unsafe { args[0].data.value_number }.ln() / base.ln());
+                    return cnum(args[0].data.as_number().ln() / base.ln());
                 }
             }
         }
 
         bfid if bfid == LBF_MATH_MAX as i32 => {
             if count >= 1 && args[0].r#type == Type::Type_Number {
-                let mut r = unsafe { args[0].data.value_number };
-                for i in 1..count {
-                    if args[i].r#type != Type::Type_Number {
+                let mut r = args[0].data.as_number();
+                for arg in args.iter().skip(1) {
+                    if arg.r#type != Type::Type_Number {
                         return cvar();
                     }
-                    let a = unsafe { args[i].data.value_number };
+                    let a = arg.data.as_number();
                     r = if a > r { a } else { r };
                 }
                 return cnum(r);
@@ -169,12 +164,12 @@ pub fn fold_builtin(
 
         bfid if bfid == LBF_MATH_MIN as i32 => {
             if count >= 1 && args[0].r#type == Type::Type_Number {
-                let mut r = unsafe { args[0].data.value_number };
-                for i in 1..count {
-                    if args[i].r#type != Type::Type_Number {
+                let mut r = args[0].data.as_number();
+                for arg in args.iter().skip(1) {
+                    if arg.r#type != Type::Type_Number {
                         return cvar();
                     }
-                    let a = unsafe { args[i].data.value_number };
+                    let a = arg.data.as_number();
                     r = if a < r { a } else { r };
                 }
                 return cnum(r);
@@ -186,45 +181,43 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                return cnum(
-                    unsafe { args[0].data.value_number }.powf(unsafe { args[1].data.value_number }),
-                );
+                return cnum(args[0].data.as_number().powf(args[1].data.as_number()));
             }
         }
 
         bfid if bfid == LBF_MATH_RAD as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number } * K_RAD_DEG);
+                return cnum(args[0].data.as_number() * K_RAD_DEG);
             }
         }
 
         bfid if bfid == LBF_MATH_SINH as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.sinh());
+                return cnum(args[0].data.as_number().sinh());
             }
         }
 
         bfid if bfid == LBF_MATH_SIN as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.sin());
+                return cnum(args[0].data.as_number().sin());
             }
         }
 
         bfid if bfid == LBF_MATH_SQRT as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.sqrt());
+                return cnum(args[0].data.as_number().sqrt());
             }
         }
 
         bfid if bfid == LBF_MATH_TANH as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.tanh());
+                return cnum(args[0].data.as_number().tanh());
             }
         }
 
         bfid if bfid == LBF_MATH_TAN as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.tan());
+                return cnum(args[0].data.as_number().tan());
             }
         }
 
@@ -233,8 +226,8 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                let u = bit32(unsafe { args[0].data.value_number });
-                let s = unsafe { args[1].data.value_number } as i32;
+                let u = bit32(args[0].data.as_number());
+                let s = args[1].data.as_number() as i32;
                 if (s as u32) < 32 {
                     return cnum((u as i32 >> s) as u32 as f64);
                 }
@@ -243,12 +236,12 @@ pub fn fold_builtin(
 
         bfid if bfid == LBF_BIT32_BAND as i32 => {
             if count >= 1 && args[0].r#type == Type::Type_Number {
-                let mut r = bit32(unsafe { args[0].data.value_number });
-                for i in 1..count {
-                    if args[i].r#type != Type::Type_Number {
+                let mut r = bit32(args[0].data.as_number());
+                for arg in args.iter().skip(1) {
+                    if arg.r#type != Type::Type_Number {
                         return cvar();
                     }
-                    r &= bit32(unsafe { args[i].data.value_number });
+                    r &= bit32(arg.data.as_number());
                 }
                 return cnum(r as f64);
             }
@@ -256,18 +249,18 @@ pub fn fold_builtin(
 
         bfid if bfid == LBF_BIT32_BNOT as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum((!bit32(unsafe { args[0].data.value_number })) as f64);
+                return cnum((!bit32(args[0].data.as_number())) as f64);
             }
         }
 
         bfid if bfid == LBF_BIT32_BOR as i32 => {
             if count >= 1 && args[0].r#type == Type::Type_Number {
-                let mut r = bit32(unsafe { args[0].data.value_number });
-                for i in 1..count {
-                    if args[i].r#type != Type::Type_Number {
+                let mut r = bit32(args[0].data.as_number());
+                for arg in args.iter().skip(1) {
+                    if arg.r#type != Type::Type_Number {
                         return cvar();
                     }
-                    r |= bit32(unsafe { args[i].data.value_number });
+                    r |= bit32(arg.data.as_number());
                 }
                 return cnum(r as f64);
             }
@@ -275,12 +268,12 @@ pub fn fold_builtin(
 
         bfid if bfid == LBF_BIT32_BXOR as i32 => {
             if count >= 1 && args[0].r#type == Type::Type_Number {
-                let mut r = bit32(unsafe { args[0].data.value_number });
-                for i in 1..count {
-                    if args[i].r#type != Type::Type_Number {
+                let mut r = bit32(args[0].data.as_number());
+                for arg in args.iter().skip(1) {
+                    if arg.r#type != Type::Type_Number {
                         return cvar();
                     }
-                    r ^= bit32(unsafe { args[i].data.value_number });
+                    r ^= bit32(arg.data.as_number());
                 }
                 return cnum(r as f64);
             }
@@ -288,12 +281,12 @@ pub fn fold_builtin(
 
         bfid if bfid == LBF_BIT32_BTEST as i32 => {
             if count >= 1 && args[0].r#type == Type::Type_Number {
-                let mut r = bit32(unsafe { args[0].data.value_number });
-                for i in 1..count {
-                    if args[i].r#type != Type::Type_Number {
+                let mut r = bit32(args[0].data.as_number());
+                for arg in args.iter().skip(1) {
+                    if arg.r#type != Type::Type_Number {
                         return cvar();
                     }
-                    r &= bit32(unsafe { args[i].data.value_number });
+                    r &= bit32(arg.data.as_number());
                 }
                 return cbool(r != 0);
             }
@@ -305,14 +298,14 @@ pub fn fold_builtin(
                 && args[1].r#type == Type::Type_Number
                 && (count == 2 || args[2].r#type == Type::Type_Number)
             {
-                let u = bit32(unsafe { args[0].data.value_number });
-                let f = unsafe { args[1].data.value_number } as i32;
+                let u = bit32(args[0].data.as_number());
+                let f = args[1].data.as_number() as i32;
                 let w = if count == 2 {
                     1
                 } else {
-                    (unsafe { args[2].data.value_number }) as i32
+                    args[2].data.as_number() as i32
                 };
-                if f >= 0 && w > 0 && f + w <= 32 {
+                if f >= 0 && w > 0 && f.checked_add(w).is_some_and(|end| end <= 32) {
                     let m = !(0xfffffffeu32 << (w - 1));
                     return cnum(((u >> f) & m) as f64);
                 }
@@ -324,8 +317,8 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                let u = bit32(unsafe { args[0].data.value_number });
-                let s = unsafe { args[1].data.value_number } as i32;
+                let u = bit32(args[0].data.as_number());
+                let s = args[1].data.as_number() as i32;
                 return cnum(u.rotate_left((s & 31) as u32) as f64);
             }
         }
@@ -335,8 +328,8 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                let u = bit32(unsafe { args[0].data.value_number });
-                let s = unsafe { args[1].data.value_number } as i32;
+                let u = bit32(args[0].data.as_number());
+                let s = args[1].data.as_number() as i32;
                 if (s as u32) < 32 {
                     return cnum((u << s) as f64);
                 }
@@ -350,15 +343,15 @@ pub fn fold_builtin(
                 && args[2].r#type == Type::Type_Number
                 && (count == 3 || args[3].r#type == Type::Type_Number)
             {
-                let n = bit32(unsafe { args[0].data.value_number });
-                let v = bit32(unsafe { args[1].data.value_number });
-                let f = unsafe { args[2].data.value_number } as i32;
+                let n = bit32(args[0].data.as_number());
+                let v = bit32(args[1].data.as_number());
+                let f = args[2].data.as_number() as i32;
                 let w = if count == 3 {
                     1
                 } else {
-                    (unsafe { args[3].data.value_number }) as i32
+                    args[3].data.as_number() as i32
                 };
-                if f >= 0 && w > 0 && f + w <= 32 {
+                if f >= 0 && w > 0 && f.checked_add(w).is_some_and(|end| end <= 32) {
                     let m = !(0xfffffffeu32 << (w - 1));
                     return cnum(((n & !(m << f)) | ((v & m) << f)) as f64);
                 }
@@ -370,8 +363,8 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                let u = bit32(unsafe { args[0].data.value_number });
-                let s = unsafe { args[1].data.value_number } as i32;
+                let u = bit32(args[0].data.as_number());
+                let s = args[1].data.as_number() as i32;
                 return cnum(u.rotate_right((s & 31) as u32) as f64);
             }
         }
@@ -381,8 +374,8 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                let u = bit32(unsafe { args[0].data.value_number });
-                let s = unsafe { args[1].data.value_number } as i32;
+                let u = bit32(args[0].data.as_number());
+                let s = args[1].data.as_number() as i32;
                 if (s as u32) < 32 {
                     return cnum((u >> s) as f64);
                 }
@@ -398,16 +391,16 @@ pub fn fold_builtin(
         bfid if bfid == LBF_STRING_BYTE as i32 => {
             if count == 1 && args[0].r#type == Type::Type_String {
                 if args[0].string_length > 0 {
-                    let s = unsafe { args[0].data.value_string };
+                    let s = args[0].data.as_string();
                     return cnum(unsafe { *s as u8 } as f64);
                 }
             } else if count == 2
                 && args[0].r#type == Type::Type_String
                 && args[1].r#type == Type::Type_Number
             {
-                let i = unsafe { args[1].data.value_number } as i32;
+                let i = args[1].data.as_number() as i32;
                 if i > 0 && (i as u32) <= args[0].string_length {
-                    let s = unsafe { args[0].data.value_string };
+                    let s = args[0].data.as_string();
                     return cnum(unsafe { *s.add((i - 1) as usize) as u8 } as f64);
                 }
             }
@@ -420,7 +413,7 @@ pub fn fold_builtin(
                     if args[i].r#type != Type::Type_Number {
                         return cvar();
                     }
-                    let ch = unsafe { args[i].data.value_number } as i32;
+                    let ch = args[i].data.as_number() as i32;
                     if (ch as u8 as i32) != ch {
                         return cvar();
                     }
@@ -454,20 +447,20 @@ pub fn fold_builtin(
                 if count >= 3 && args[2].r#type != Type::Type_Number {
                     return cvar();
                 }
-                let str_ptr = unsafe { args[0].data.value_string };
+                let str_ptr = args[0].data.as_string();
                 let len = args[0].string_length;
-                let mut start = unsafe { args[1].data.value_number } as i32;
+                let mut start = args[1].data.as_number() as i32;
                 let mut end = if count >= 3 {
-                    (unsafe { args[2].data.value_number }) as i32
+                    args[2].data.as_number() as i32
                 } else {
                     len as i32
                 };
 
                 if start < 0 {
-                    start += len as i32 + 1;
+                    start = start.saturating_add((len as i32).saturating_add(1));
                 }
                 if end < 0 {
-                    end += len as i32 + 1;
+                    end = end.saturating_add((len as i32).saturating_add(1));
                 }
                 if end < 1 {
                     return cstring_c_char(c"".as_ptr());
@@ -492,10 +485,10 @@ pub fn fold_builtin(
                 && args[1].r#type == Type::Type_Number
                 && args[2].r#type == Type::Type_Number
             {
-                let min = unsafe { args[1].data.value_number };
-                let max = unsafe { args[2].data.value_number };
+                let min = args[1].data.as_number();
+                let max = args[2].data.as_number();
                 if min <= max {
-                    let mut v = unsafe { args[0].data.value_number };
+                    let mut v = args[0].data.as_number();
                     v = if v < min { min } else { v };
                     v = if v > max { max } else { v };
                     return cnum(v);
@@ -505,7 +498,7 @@ pub fn fold_builtin(
 
         bfid if bfid == LBF_MATH_SIGN as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                let v = unsafe { args[0].data.value_number };
+                let v = args[0].data.as_number();
                 return cnum(if v > 0.0 {
                     1.0
                 } else if v < 0.0 {
@@ -518,7 +511,7 @@ pub fn fold_builtin(
 
         bfid if bfid == LBF_MATH_ROUND as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cnum(unsafe { args[0].data.value_number }.round());
+                return cnum(args[0].data.as_number().round());
             }
         }
 
@@ -527,19 +520,17 @@ pub fn fold_builtin(
                 && args[0].r#type == Type::Type_Number
                 && args[1].r#type == Type::Type_Number
             {
-                let x = unsafe { args[0].data.value_number };
-                let y = unsafe { args[1].data.value_number };
+                let x = args[0].data.as_number();
+                let y = args[1].data.as_number();
                 let components = if count == 2 {
                     Some((x, y, 0.0, 0.0))
                 } else if count == 3 && args[2].r#type == Type::Type_Number {
-                    Some((x, y, unsafe { args[2].data.value_number }, 0.0))
+                    Some((x, y, args[2].data.as_number(), 0.0))
                 } else if count == 4
                     && args[2].r#type == Type::Type_Number
                     && args[3].r#type == Type::Type_Number
                 {
-                    Some((x, y, unsafe { args[2].data.value_number }, unsafe {
-                        args[3].data.value_number
-                    }))
+                    Some((x, y, args[2].data.as_number(), args[3].data.as_number()))
                 } else {
                     None
                 };
@@ -560,9 +551,9 @@ pub fn fold_builtin(
                 && args[1].r#type == Type::Type_Number
                 && args[2].r#type == Type::Type_Number
             {
-                let a = unsafe { args[0].data.value_number };
-                let b = unsafe { args[1].data.value_number };
-                let t = unsafe { args[2].data.value_number };
+                let a = args[0].data.as_number();
+                let b = args[1].data.as_number();
+                let t = args[2].data.as_number();
                 let v = if t == 1.0 { b } else { a + (b - a) * t };
                 return cnum(v);
             }
@@ -570,19 +561,19 @@ pub fn fold_builtin(
 
         bfid if bfid == LBF_MATH_ISNAN as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cbool(unsafe { args[0].data.value_number }.is_nan());
+                return cbool(args[0].data.as_number().is_nan());
             }
         }
 
         bfid if bfid == LBF_MATH_ISINF as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cbool(unsafe { args[0].data.value_number }.is_infinite());
+                return cbool(args[0].data.as_number().is_infinite());
             }
         }
 
         bfid if bfid == LBF_MATH_ISFINITE as i32 => {
             if count == 1 && args[0].r#type == Type::Type_Number {
-                return cbool(unsafe { args[0].data.value_number }.is_finite());
+                return cbool(args[0].data.as_number().is_finite());
             }
         }
 

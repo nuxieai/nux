@@ -30,3 +30,11 @@ mod rung8_tests;
 #[cfg(test)]
 mod rung9_tests;
 pub mod type_aliases;
+
+#[cfg(panic = "unwind")]
+pub use functions::compile::{
+    compile_source, compile_source_bytes, compile_source_bytes_checked, CompileSourceError,
+    SafeCompileOptions,
+};
+pub use nux_luau_ast::records::parse_options::ParseOptions;
+pub use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;

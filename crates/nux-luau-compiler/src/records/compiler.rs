@@ -38,7 +38,7 @@ pub struct Compiler {
     pub table_shapes: DenseHashMap<*mut AstExprTable, TableShape>,
     pub builtins: DenseHashMap<*mut AstExprCall, i32>,
     pub userdata_types: DenseHashMap<AstName, u8>,
-    pub function_types: DenseHashMap<*mut AstExprFunction, String>,
+    pub function_types: DenseHashMap<*mut AstExprFunction, Vec<u8>>,
     pub local_types: DenseHashMap<*mut AstLocal, LuauBytecodeType>,
     pub expr_types: DenseHashMap<*mut AstExpr, LuauBytecodeType>,
     pub class_locals: DenseHashMap<AstName, *mut AstLocal>,

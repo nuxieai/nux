@@ -1,27 +1,19 @@
 use crate::enums::bc_vm_const_kind::BcVmConstKind;
 use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::comp_time_bytecode_graph_serializer::CompTimeBytecodeGraphSerializer;
-use crate::records::string_ref::StringRef;
 use crate::type_aliases::comp_time_bc_function::CompTimeBcFunction;
-use alloc::string::String;
 use alloc::vec::Vec;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
-
-fn string_ref(value: &str) -> StringRef {
-    StringRef {
-        data: value.as_ptr() as *const i8,
-        length: value.len(),
-    }
-}
 
 pub fn to_function_bytecode_bytecode_builder_comp_time_bc_function(
     bcb: &mut BytecodeBuilder,
     fn_: &mut CompTimeBcFunction,
-) -> String {
+) -> Vec<u8> {
     let function_id = bcb.begin_function(fn_.numparams, fn_.is_vararg);
 
     if !fn_.debugname.is_empty() {
-        bcb.set_debug_function_name(string_ref(&fn_.debugname));
+        let name = bcb.intern_owned_arc(&fn_.debugname);
+        bcb.set_debug_function_name(name);
     }
 
     bcb.set_debug_function_line_defined(fn_.linedefined as i32);
@@ -32,7 +24,8 @@ pub fn to_function_bytecode_bytecode_builder_comp_time_bc_function(
     }
 
     for upval in &fn_.upvalue_names {
-        bcb.push_debug_upval(string_ref(upval));
+        let upval_ref = bcb.intern_owned_arc(upval);
+        bcb.push_debug_upval(upval_ref);
     }
 
     let mut consts: Vec<u16> = Vec::with_capacity(fn_.constants.len());
@@ -41,40 +34,43 @@ pub fn to_function_bytecode_bytecode_builder_comp_time_bc_function(
         match c.kind {
             BcVmConstKind::Nil => consts.push(bcb.add_constant_nil() as u16),
             BcVmConstKind::Boolean => {
-                consts.push(bcb.add_constant_boolean(unsafe { c.value.valueBoolean }) as u16)
+                consts.push(bcb.add_constant_boolean(c.value.as_bool()) as u16)
             }
             BcVmConstKind::Number => {
-                consts.push(bcb.add_constant_number(unsafe { c.value.valueNumber }) as u16)
+                consts.push(bcb.add_constant_number(c.value.as_number()) as u16)
             }
             BcVmConstKind::Vectorf => {
-                let value = unsafe { c.value.valueVectorf };
+                let value = c.value.as_vectorf();
                 consts
                     .push(bcb.add_constant_vectorf(value[0], value[1], value[2], value[3]) as u16);
             }
             BcVmConstKind::Vectord => {
-                let value = unsafe { c.value.valueVectord };
+                let value = c.value.as_vectord();
                 consts
                     .push(bcb.add_constant_vectord(value[0], value[1], value[2], value[3]) as u16);
             }
-            BcVmConstKind::String => consts
-                .push(bcb.add_constant_string(string_ref(unsafe { c.value.valueString })) as u16),
-            BcVmConstKind::Import => {
-                consts.push(bcb.add_import(unsafe { c.value.valueImport }) as u16)
+            BcVmConstKind::String => {
+                let sref = match c.value.as_arc_bytes() {
+                    Some(bytes) => bcb.intern_owned_arc(bytes),
+                    None => bcb.intern_owned_bytes(c.value.as_bytes()),
+                };
+                consts.push(bcb.add_constant_string(sref) as u16)
             }
+            BcVmConstKind::Import => consts.push(bcb.add_import(c.value.as_import()) as u16),
             BcVmConstKind::Table => {
-                let value_table = unsafe { c.value.valueTable };
+                let value_table = c.value.as_table();
                 LUAU_ASSERT!(value_table < fn_.table_shapes.len() as u32);
                 consts.push(bcb.add_constant_table(&fn_.table_shapes[value_table as usize]) as u16);
             }
             BcVmConstKind::Closure => {
-                consts.push(bcb.add_constant_closure(unsafe { c.value.valueClosure }) as u16)
+                consts.push(bcb.add_constant_closure(c.value.as_closure()) as u16)
             }
             BcVmConstKind::Integer => {
-                consts.push(bcb.add_constant_integer(unsafe { c.value.valueInteger }) as u16)
+                consts.push(bcb.add_constant_integer(c.value.as_integer()) as u16)
             }
             BcVmConstKind::ClassShape => {
                 LUAU_ASSERT!(nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get());
-                let value_class_shape = unsafe { c.value.valueClassShape };
+                let value_class_shape = c.value.as_class_shape();
                 LUAU_ASSERT!(value_class_shape < fn_.class_shapes.len() as u32);
                 consts.push(
                     bcb.add_class_shape(fn_.class_shapes[value_class_shape as usize].clone())
@@ -116,7 +112,8 @@ pub fn to_function_bytecode_bytecode_builder_comp_time_bc_function(
         } else {
             bcb.get_debug_pc()
         };
-        bcb.push_debug_local(string_ref(local.varname), local.reg, startpc, endpc);
+        let varname = bcb.intern_owned_arc(&local.varname);
+        bcb.push_debug_local(varname, local.reg, startpc, endpc);
     }
 
     bcb.fold_jumps();
@@ -124,7 +121,7 @@ pub fn to_function_bytecode_bytecode_builder_comp_time_bc_function(
     bcb.end_function(fn_.maxstacksize, fn_.nups, fn_.flags, 0);
 
     if serializer.error() {
-        return String::new();
+        return Vec::new();
     }
 
     bcb.get_function_data(function_id)

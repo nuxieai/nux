@@ -5,6 +5,6 @@ impl crate::records::constant::Constant {
     pub fn is_truthful(&self) -> bool {
         LUAU_ASSERT!(self.r#type != Type::Type_Unknown);
         self.r#type != Type::Type_Nil
-            && !(self.r#type == Type::Type_Boolean && unsafe { self.data.value_boolean } == false)
+            && !(self.r#type == Type::Type_Boolean && !self.data.as_bool())
     }
 }

@@ -109,13 +109,12 @@ pub fn compile(source: &str, profile: Profile) -> Result<Vec<u8>, String> {
         ..CompileOptions::default()
     };
     let mut encoder = NoopEncoder;
-    let blob = compiler_compile(
+    let bytes = compiler_compile(
         &source.to_owned(),
         &options,
         &ParseOptions::default(),
         &mut encoder as *mut dyn BytecodeEncoder,
     );
-    let bytes = blob.into_bytes();
     match bytes.split_first() {
         Some((0, message)) => Err(String::from_utf8_lossy(message).into_owned()),
         Some(_) => Ok(bytes),

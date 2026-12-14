@@ -19,7 +19,7 @@ impl Default for BlockProducers {
         Self {
             own: HashMap::default(),
             cached: HashMap::default(),
-            multiReturn: unsafe { std::mem::zeroed() },
+            multiReturn: BcOp::new(),
             multiReturnStart: 0,
             invalidAfter: 255,
             sealed: false,

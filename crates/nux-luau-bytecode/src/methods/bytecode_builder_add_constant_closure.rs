@@ -7,7 +7,7 @@ impl BytecodeBuilder {
     pub fn add_constant_closure(&mut self, fid: u32) -> i32 {
         let c = Constant {
             r#type: crate::enums::r#type::Type::Type_Closure,
-            value: ConstantValue { valueClosure: fid },
+            value: ConstantValue::Closure(fid),
         };
 
         let k = ConstantKey {

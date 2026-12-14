@@ -78,13 +78,11 @@ impl<'a> SccpInterpreter<'a> {
             let lhs_imm = lhs_const.imm_const.expect("immediate lattice");
             let rhs_imm = rhs_const.imm_const.expect("immediate lattice");
             let cmp = if lhs_imm.kind == BcImmKind::Int && rhs_imm.kind == BcImmKind::Int {
-                let lv = unsafe { lhs_imm.value.valueInt };
-                let rv = unsafe { rhs_imm.value.valueInt };
+                let lv = lhs_imm.value.as_int();
+                let rv = rhs_imm.value.as_int();
                 i32::from(lv > rv) - i32::from(lv < rv)
             } else if lhs_imm.kind == BcImmKind::Boolean && rhs_imm.kind == BcImmKind::Boolean {
-                i32::from(
-                    unsafe { lhs_imm.value.valueBoolean } != unsafe { rhs_imm.value.valueBoolean },
-                )
+                i32::from(lhs_imm.value.as_bool() != rhs_imm.value.as_bool())
             } else {
                 return ConditionState::Unknown;
             };

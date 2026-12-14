@@ -156,8 +156,7 @@ fn nuxie_compile(source: &str) -> Result<Vec<u8>, String> {
         &options,
         &nux_luau_ast::records::parse_options::ParseOptions::default(),
         &mut encoder as *mut dyn BytecodeEncoder,
-    )
-    .into_bytes();
+    );
     match bytes.split_first() {
         Some((0, message)) => Err(String::from_utf8_lossy(message).into_owned()),
         Some(_) => Ok(bytes),

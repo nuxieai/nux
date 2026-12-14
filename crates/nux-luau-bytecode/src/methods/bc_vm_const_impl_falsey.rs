@@ -8,14 +8,13 @@ impl BcVmConstImpl {
     pub fn falsey(&self, falsey_op: &BcOp) -> bool {
         let func = unsafe { &mut *self.func };
         if falsey_op.kind == BcOpKind::VmConst {
-            let vm_const = *func.const_op(*falsey_op);
+            let vm_const = func.const_op_ref(*falsey_op);
             return vm_const.kind == BcVmConstKind::Nil
-                || (vm_const.kind == BcVmConstKind::Boolean
-                    && !unsafe { vm_const.value.valueBoolean });
+                || (vm_const.kind == BcVmConstKind::Boolean && !vm_const.value.as_bool());
         }
         if falsey_op.kind == BcOpKind::Imm {
             let imm = *func.imm_op(*falsey_op);
-            return imm.kind == BcImmKind::Boolean && !unsafe { imm.value.valueBoolean };
+            return imm.kind == BcImmKind::Boolean && !imm.value.as_bool();
         }
         false
     }

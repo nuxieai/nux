@@ -8,6 +8,6 @@ impl<'a> BytecodeGraphSerializer<'a> {
     pub fn get_imm_int(&mut self, insn: &mut BcInst, index: u8) -> i32 {
         let imm: &mut BcImm = self.get_imm(insn, index);
         LUAU_ASSERT!(imm.kind == BcImmKind::Int);
-        unsafe { imm.value.valueInt }
+        imm.value.as_int()
     }
 }

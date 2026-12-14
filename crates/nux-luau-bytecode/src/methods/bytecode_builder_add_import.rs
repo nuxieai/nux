@@ -7,7 +7,7 @@ impl BytecodeBuilder {
     pub fn add_import(&mut self, iid: u32) -> i32 {
         let c = Constant {
             r#type: Type::Type_Import,
-            value: ConstantValue { valueImport: iid },
+            value: ConstantValue::Import(iid),
         };
 
         let k = ConstantKey {

@@ -1,5 +1,6 @@
 use crate::enums::bc_imm_kind::BcImmKind;
 use crate::enums::bc_op_kind::BcOpKind;
+use crate::records::bc_imm::BcImmValue;
 use crate::records::bc_inst_helper::BcInstHelper;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
@@ -14,8 +15,6 @@ impl BcInstHelper<'_> {
         let imm = self.graph.imm_op(op);
 
         LUAU_ASSERT!(imm.kind == BcImmKind::Int);
-        unsafe {
-            imm.value.valueInt = value;
-        }
+        imm.value = BcImmValue::Int(value);
     }
 }

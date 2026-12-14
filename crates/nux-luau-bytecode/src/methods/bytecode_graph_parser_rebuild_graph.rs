@@ -1,8 +1,10 @@
 use crate::enums::bc_op_kind::BcOpKind;
+use crate::methods::bytecode_graph_parser_rebuild_blocks::{
+    decode_opcode, is_trampoline_branch_op, validate_instructions,
+};
 use crate::records::bc_op::BcOp;
 use crate::records::bytecode_graph_parser::BytecodeGraphParser;
 use crate::type_aliases::instruction::Instruction;
-use crate::type_aliases::reg::Reg;
 use alloc::vec::Vec;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::functions::get_jump_target::get_jump_target;
@@ -15,16 +17,22 @@ use nux_luau_common::macros::luau_insn_b::LUAU_INSN_B;
 use nux_luau_common::macros::luau_insn_c::LUAU_INSN_C;
 use nux_luau_common::macros::luau_insn_d::LUAU_INSN_D;
 use nux_luau_common::macros::luau_insn_e::LUAU_INSN_E;
-use nux_luau_common::macros::luau_insn_op::LUAU_INSN_OP;
 impl<'a> BytecodeGraphParser<'a> {
     pub fn rebuild_graph(
         &mut self,
-        code: *const Instruction,
-        codesize: u32,
+        code: &[Instruction],
         lines: &mut Vec<u32>,
         pcs: &mut Vec<u32>,
     ) -> bool {
-        let instructions_count = self.rebuild_blocks(code, codesize);
+        if validate_instructions(code).is_none() {
+            return false;
+        }
+        let Ok(codesize) = u32::try_from(code.len()) else {
+            return false;
+        };
+        let Some(instructions_count) = self.rebuild_blocks(code) else {
+            return false;
+        };
         if self.block_by_pc.size() > Self::K_MAX_CFG_BLOCKS as usize {
             return false;
         }
@@ -58,11 +66,23 @@ impl<'a> BytecodeGraphParser<'a> {
 
         let mut i: u32 = 0;
         while i < codesize {
-            let insn = unsafe { *code.add(i as usize) };
-            let op: LuauOpcode = unsafe { core::mem::transmute((LUAU_INSN_OP(insn) & 0xff) as u8) };
-            let op_length = get_op_length(op) as u32;
-            let aux = if op_length > 1 && i + 1 < codesize {
-                unsafe { *code.add((i + 1) as usize) }
+            let Some(&insn) = code.get(i as usize) else {
+                return false;
+            };
+            let Some(op) = decode_opcode(insn) else {
+                return false;
+            };
+            let Ok(mut op_length) = u32::try_from(get_op_length(op)) else {
+                return false;
+            };
+            let aux = if op_length > 1 {
+                let Some(next_idx) = (i as usize).checked_add(1) else {
+                    return false;
+                };
+                match code.get(next_idx) {
+                    Some(&word) => word,
+                    None => return false,
+                }
             } else {
                 0
             };
@@ -309,14 +329,16 @@ impl<'a> BytecodeGraphParser<'a> {
                         }
                     }
 
-                    let block_producers: *mut _ =
-                        &mut self.producers[self.current_block.index as usize];
-                    self.apply_call(
-                        unsafe { &mut *block_producers },
-                        node_op,
-                        LUAU_INSN_A(insn) as u8,
-                        nresults,
-                    );
+                    if let Some(block_producers) =
+                        self.producers.get_mut(self.current_block.index as usize)
+                    {
+                        BytecodeGraphParser::apply_call(
+                            block_producers,
+                            node_op,
+                            LUAU_INSN_A(insn) as u8,
+                            nresults,
+                        );
+                    }
 
                     self.func.regs.insert(node_op, LUAU_INSN_A(insn) as u8);
                     let mut j = 0i32;
@@ -351,28 +373,56 @@ impl<'a> BytecodeGraphParser<'a> {
                 }
 
                 LuauOpcode::LOP_JUMP => {
-                    if self.is_jump_trampoline(i, code, codesize) {
+                    if self.is_jump_trampoline(i as usize, code) {
                         // it is long jump trampoline
-                        let long_offset = LUAU_INSN_E(unsafe { *code.add((i + 1) as usize) });
-                        i += get_op_length(LuauOpcode::LOP_JUMP) as u32
-                            + get_op_length(LuauOpcode::LOP_JUMPX) as u32;
-                        let next_insn = unsafe { *code.add(i as usize) };
-                        let next_op: LuauOpcode =
-                            unsafe { core::mem::transmute((LUAU_INSN_OP(next_insn) & 0xff) as u8) };
-                        let next_op_length = get_op_length(next_op) as u32;
-                        let next_aux = if next_op_length > 1 && i + 1 < codesize {
-                            unsafe { *code.add((i + 1) as usize) }
+                        let Some(jumpx_idx) = (i as usize).checked_add(1) else {
+                            return false;
+                        };
+                        let Some(&jumpx_insn) = code.get(jumpx_idx) else {
+                            return false;
+                        };
+                        let long_offset = LUAU_INSN_E(jumpx_insn);
+                        let Some(next_i) = i.checked_add(2) else {
+                            return false;
+                        };
+                        i = next_i;
+                        let Some(&next_insn) = code.get(i as usize) else {
+                            return false;
+                        };
+                        let Some(next_op) = decode_opcode(next_insn) else {
+                            return false;
+                        };
+                        if !is_trampoline_branch_op(next_op) {
+                            return false;
+                        }
+                        let Ok(next_op_length) = u32::try_from(get_op_length(next_op)) else {
+                            return false;
+                        };
+                        op_length = next_op_length;
+                        let next_aux = if next_op_length > 1 {
+                            let Some(aux_idx) = (i as usize).checked_add(1) else {
+                                return false;
+                            };
+                            match code.get(aux_idx) {
+                                Some(&word) => word,
+                                None => return false,
+                            }
                         } else {
                             0
                         };
-                        parse_jump(
-                            self,
-                            next_op,
-                            (i as i32) + long_offset,
-                            next_insn,
-                            next_aux,
-                            node_op,
-                        );
+                        let Some(long_target) = i32::try_from(i)
+                            .ok()
+                            .and_then(|pc| pc.checked_add(long_offset))
+                        else {
+                            return false;
+                        };
+                        let Ok(long_target_u32) = u32::try_from(long_target) else {
+                            return false;
+                        };
+                        if !self.block_by_pc.contains_key(&long_target_u32) {
+                            return false;
+                        }
+                        parse_jump(self, next_op, long_target, next_insn, next_aux, node_op);
                     } else {
                         self.add_jump_input(node, get_jump_target(insn, i));
                     }
@@ -479,14 +529,22 @@ impl<'a> BytecodeGraphParser<'a> {
                     self.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 2) as u8);
                     let loop_insn_pc = get_jump_target(insn, i);
                     self.add_jump_input(node, loop_insn_pc);
-                    let loop_insn = unsafe { *code.add(loop_insn_pc as usize) };
-                    let loop_insn_op: LuauOpcode =
-                        unsafe { core::mem::transmute((LUAU_INSN_OP(loop_insn) & 0xff) as u8) };
-                    LUAU_ASSERT!(
-                        loop_insn_pc + 1 < codesize as i32
-                            && loop_insn_op == LuauOpcode::LOP_FORGLOOP
-                    );
-                    let vars = unsafe { *code.add((loop_insn_pc + 1) as usize) } as i32 & 0xFF;
+                    let Ok(loop_pc_usize) = usize::try_from(loop_insn_pc) else {
+                        return false;
+                    };
+                    let Some(&loop_insn) = code.get(loop_pc_usize) else {
+                        return false;
+                    };
+                    if decode_opcode(loop_insn) != Some(LuauOpcode::LOP_FORGLOOP) {
+                        return false;
+                    }
+                    let Some(loop_aux_idx) = loop_pc_usize.checked_add(1) else {
+                        return false;
+                    };
+                    let Some(&loop_aux) = code.get(loop_aux_idx) else {
+                        return false;
+                    };
+                    let vars = (loop_aux & 0xFF) as i32;
                     self.func.regs.insert(node_op, LUAU_INSN_A(insn) as u8);
                     let mut idx = 0i32;
                     while idx <= core::cmp::max(vars, 2) {
@@ -584,7 +642,6 @@ impl<'a> BytecodeGraphParser<'a> {
                 }
 
                 LuauOpcode::LOP_JUMPX => {
-                    LUAU_ASSERT!(false);
                     self.add_jump_input(node, get_jump_target(insn, i));
                 }
 
@@ -654,10 +711,13 @@ impl<'a> BytecodeGraphParser<'a> {
                 _ => {}
             }
 
-            i += op_length;
-            if self.block_by_pc.contains_key(&i) {
+            let Some(next_pc) = i.checked_add(op_length) else {
+                return false;
+            };
+            i = next_pc;
+            if let Some(&next_block) = self.block_by_pc.get(&i) {
                 self.finalize_block(self.current_block);
-                self.current_block = *self.block_by_pc.get(&i).unwrap();
+                self.current_block = next_block;
             }
         }
 

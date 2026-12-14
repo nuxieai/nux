@@ -9,4 +9,9 @@ impl BcFunction {
         LUAU_ASSERT!(op.kind == BcOpKind::VmConst);
         &mut self.constants[op.index as usize]
     }
+
+    pub fn const_op_ref(&self, op: BcOp) -> &BcVmConst {
+        LUAU_ASSERT!(op.kind == BcOpKind::VmConst);
+        &self.constants[op.index as usize]
+    }
 }

@@ -7,9 +7,7 @@ impl BytecodeBuilder {
     pub fn add_constant_nil(&mut self) -> i32 {
         let c = Constant {
             r#type: crate::enums::r#type::Type::Type_Nil,
-            value: ConstantValue {
-                valueBoolean: false,
-            },
+            value: ConstantValue::Nil,
         };
 
         let k = ConstantKey {

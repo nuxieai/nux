@@ -15,12 +15,12 @@ impl Compiler {
     ) -> LValue {
         let cv = self.get_constant(index);
         if cv.r#type == Type::Type_Number && {
-            let value_number = unsafe { cv.data.value_number };
+            let value_number = cv.data.as_number();
             value_number >= 1.0
                 && value_number <= 256.0
                 && (value_number as i32) as f64 == value_number
         } {
-            let value_number = unsafe { cv.data.value_number };
+            let value_number = cv.data.as_number();
             LValue {
                 kind: Kind::Kind_IndexNumber,
                 reg,

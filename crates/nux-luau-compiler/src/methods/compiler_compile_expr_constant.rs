@@ -15,13 +15,13 @@ impl Compiler {
                 (*self.bytecode).emit_abc(LuauOpcode::LOP_LOADNIL, target, 0, 0);
             },
             Type::Type_Boolean => {
-                let b = unsafe { cv.data.value_boolean };
+                let b = cv.data.as_bool();
                 unsafe {
                     (*self.bytecode).emit_abc(LuauOpcode::LOP_LOADB, target, b as u8, 0);
                 }
             }
             Type::Type_Number => {
-                let d = unsafe { cv.data.value_number };
+                let d = cv.data.as_number();
 
                 let fits_i16 = d >= (i16::MIN as f64)
                     && d <= (i16::MAX as f64)
@@ -45,7 +45,7 @@ impl Compiler {
                 }
             }
             Type::Type_Integer => {
-                let l = unsafe { cv.data.value_integer64 };
+                let l = cv.data.as_integer64();
                 let cid = unsafe { (*self.bytecode).add_constant_integer(l) };
                 if cid < 0 {
                     let location = unsafe { (*node).base.location };
@@ -57,10 +57,7 @@ impl Compiler {
                 self.emit_load_k(target, cid);
             }
             Type::Type_Vectorf => {
-                let x = unsafe { cv.data.value_vectorf[0] };
-                let y = unsafe { cv.data.value_vectorf[1] };
-                let z = unsafe { cv.data.value_vectorf[2] };
-                let w = unsafe { cv.data.value_vectorf[3] };
+                let [x, y, z, w] = cv.data.as_vectorf();
 
                 let cid = unsafe { (*self.bytecode).add_constant_vectorf(x, y, z, w) };
                 if cid < 0 {
@@ -73,10 +70,7 @@ impl Compiler {
                 self.emit_load_k(target, cid);
             }
             Type::Type_Vectord => {
-                let x = unsafe { cv.data.value_vectord[0] };
-                let y = unsafe { cv.data.value_vectord[1] };
-                let z = unsafe { cv.data.value_vectord[2] };
-                let w = unsafe { cv.data.value_vectord[3] };
+                let [x, y, z, w] = cv.data.as_vectord();
 
                 let cid = unsafe { (*self.bytecode).add_constant_vectord(x, y, z, w) };
                 if cid < 0 {

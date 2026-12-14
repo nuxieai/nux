@@ -23,7 +23,7 @@ impl<'a> CallInliner<'a> {
         };
         let table = helper.get_bc_op(0);
         let hint_op = helper.get_bc_op(1);
-        let hint = unsafe { helper.graph.imm_op(hint_op).value.valueInt as u32 };
+        let hint = helper.graph.imm_op(hint_op).value.as_int() as u32;
         let key = helper.get_bc_op(2).index;
         helper.prepend_to(self.call.base.operator_deref().block);
         prev_block.operator_deref_mut().ops.pop_back();

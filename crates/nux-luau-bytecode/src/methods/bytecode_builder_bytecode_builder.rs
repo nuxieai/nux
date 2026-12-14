@@ -52,14 +52,15 @@ impl BytecodeBuilder {
             userdata_types: Vec::new(),
             string_table,
             debug_strings: Vec::new(),
+            owned_strings: alloc::collections::BTreeSet::new(),
             debug_remarks: Vec::new(),
             debug_remark_buffer: String::new(),
             encoder,
-            bytecode: String::new(),
+            bytecode: Vec::new(),
             dump_flags: 0,
             dump_source: Vec::new(),
             dump_remarks: Vec::new(),
-            temp_type_info: String::new(),
+            temp_type_info: Vec::new(),
             dump_function_ptr: None,
         };
 

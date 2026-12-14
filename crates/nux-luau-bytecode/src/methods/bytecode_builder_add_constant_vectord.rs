@@ -7,9 +7,7 @@ impl BytecodeBuilder {
     pub fn add_constant_vectord(&mut self, x: f64, y: f64, z: f64, w: f64) -> i32 {
         let c = Constant {
             r#type: Type::Type_Vectord,
-            value: ConstantValue {
-                valueVectord: [x, y, z, w],
-            },
+            value: ConstantValue::Vectord([x, y, z, w]),
         };
 
         let k = ConstantKey {

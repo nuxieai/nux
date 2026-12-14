@@ -35,8 +35,8 @@ fn vector_builtin_folding_respects_component_precision() {
 
     assert_eq!(vectorf.r#type, Type::Type_Vectorf);
     assert_eq!(vectord.r#type, Type::Type_Vectord);
-    assert_eq!(unsafe { vectorf.data.value_vectorf[0] }, (1.0 / 3.0) as f32);
-    assert_eq!(unsafe { vectord.data.value_vectord[0] }, 1.0 / 3.0);
+    assert_eq!(vectorf.data.as_vectorf()[0], (1.0 / 3.0) as f32);
+    assert_eq!(vectord.data.as_vectord()[0], 1.0 / 3.0);
     assert_eq!(CompileOptions::default().vector_precision, 0);
 }
 
@@ -47,23 +47,19 @@ fn double_vector_arithmetic_preserves_double_components() {
     let lhs = Constant {
         r#type: Type::Type_Vectord,
         string_length: 0,
-        data: ConstantData {
-            value_vectord: [1.0 / 3.0, 4.0, 9.0, 0.0],
-        },
+        data: ConstantData::Vectord([1.0 / 3.0, 4.0, 9.0, 0.0]),
     };
     let rhs = Constant {
         r#type: Type::Type_Vectord,
         string_length: 0,
-        data: ConstantData {
-            value_vectord: [3.0, 2.0, 3.0, 0.0],
-        },
+        data: ConstantData::Vectord([3.0, 2.0, 3.0, 0.0]),
     };
     let mut result = Constant::default();
 
     fold_binary(&mut result, AstExprBinaryOp::Mul, &lhs, &rhs, &mut names);
 
     assert_eq!(result.r#type, Type::Type_Vectord);
-    assert_eq!(unsafe { result.data.value_vectord }, [1.0, 8.0, 27.0, 0.0]);
+    assert_eq!(result.data.as_vectord(), [1.0, 8.0, 27.0, 0.0]);
 }
 
 #[test]
@@ -84,10 +80,10 @@ fn class_declarations_are_hoisted_for_forward_references() {
             &CompileOptions::default(),
             &ParseOptions::default(),
         );
-        bytecode.get_bytecode().clone()
+        bytecode.get_bytecode().to_vec()
     }));
 
     nux_luau_common::FFlag::DebugLuauUserDefinedClasses.set(old);
     let bytecode = result.expect("class hoisting compilation should succeed");
-    assert!(!bytecode.starts_with('\0'));
+    assert!(!bytecode.starts_with(b"\0"));
 }

@@ -1,12 +1,12 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
-use alloc::string::String;
+use alloc::vec::Vec;
 
 impl BytecodeBuilder {
-    pub fn get_error(message: &str) -> String {
+    pub fn get_error(message: &str) -> Vec<u8> {
         // 0 acts as a special marker for error bytecode (it's equal to LBC_VERSION_TARGET for valid bytecode blobs)
-        let mut result = String::with_capacity(message.len() + 1);
-        result.push('\0');
-        result.push_str(message);
+        let mut result = Vec::with_capacity(message.len().saturating_add(1));
+        result.push(0);
+        result.extend_from_slice(message.as_bytes());
 
         result
     }

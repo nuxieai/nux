@@ -56,9 +56,7 @@ impl BytecodeBuilder {
                 || version == LBC_VERSION_CLASSES.0 as u8
         );
 
-        unsafe {
-            bytecode.as_mut_vec().push(version);
-        }
+        bytecode.push(version);
 
         let typesversion = self.get_type_encoding_version();
         LUAU_ASSERT!(
@@ -89,11 +87,7 @@ impl BytecodeBuilder {
             {
                 write_var_int(&mut bytecode, func.data.len() as u64);
             }
-            unsafe {
-                bytecode
-                    .as_mut_vec()
-                    .extend_from_slice(func.data.as_bytes());
-            }
+            bytecode.extend_from_slice(&func.data);
         }
 
         LUAU_ASSERT!((self.main_function as usize) < self.functions.len());

@@ -1,68 +1,49 @@
 use crate::enums::bc_imm_kind::BcImmKind;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BcImm {
     pub kind: BcImmKind,
     pub value: BcImmValue,
 }
 
-impl PartialEq for BcImm {
-    fn eq(&self, rhs: &Self) -> bool {
-        unsafe {
-            if self.kind == BcImmKind::Boolean && rhs.kind == BcImmKind::Boolean {
-                self.value.valueBoolean == rhs.value.valueBoolean
-            } else if self.kind == BcImmKind::Int && rhs.kind == BcImmKind::Int {
-                self.value.valueInt == rhs.value.valueInt
-            } else if self.kind == BcImmKind::Import && rhs.kind == BcImmKind::Import {
-                self.value.valueImport == rhs.value.valueImport
-            } else {
-                false
-            }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BcImmValue {
+    Boolean(bool),
+    Int(i32),
+    Import(u32),
+}
+
+impl BcImmValue {
+    #[inline]
+    pub fn default_for_kind(kind: BcImmKind) -> Self {
+        match kind {
+            BcImmKind::Boolean => Self::Boolean(false),
+            BcImmKind::Int => Self::Int(0),
+            BcImmKind::Import => Self::Import(0),
         }
     }
-}
 
-impl Eq for BcImm {}
-
-impl core::hash::Hash for BcImm {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        core::hash::Hash::hash(&self.kind, state);
-        unsafe {
-            match self.kind {
-                BcImmKind::Boolean => core::hash::Hash::hash(&self.value.valueBoolean, state),
-                BcImmKind::Int => core::hash::Hash::hash(&self.value.valueInt, state),
-                BcImmKind::Import => core::hash::Hash::hash(&self.value.valueImport, state),
-            }
+    #[inline]
+    pub fn as_bool(self) -> bool {
+        match self {
+            Self::Boolean(v) => v,
+            _ => false,
         }
     }
-}
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union BcImmValue {
-    pub valueBoolean: bool,
-    pub valueInt: i32,
-    pub valueImport: u32,
-}
-
-impl std::fmt::Debug for BcImmValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BcImmValue").finish_non_exhaustive()
+    #[inline]
+    pub fn as_int(self) -> i32 {
+        match self {
+            Self::Int(v) => v,
+            _ => 0,
+        }
     }
-}
 
-impl PartialEq for BcImmValue {
-    fn eq(&self, _other: &Self) -> bool {
-        // Safety: Union equality is context-dependent on BcImm.kind
-        unsafe { self.valueImport == _other.valueImport }
-    }
-}
-
-impl Eq for BcImmValue {}
-
-impl std::hash::Hash for BcImmValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        unsafe { self.valueImport.hash(state) }
+    #[inline]
+    pub fn as_import(self) -> u32 {
+        match self {
+            Self::Import(v) => v,
+            _ => 0,
+        }
     }
 }

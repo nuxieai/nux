@@ -1,7 +1,7 @@
 use crate::enums::r#type::Type;
 use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::class_shape::ClassShape;
-use crate::records::constant::Constant;
+use crate::records::constant::{Constant, ConstantValue};
 
 impl BytecodeBuilder {
     pub fn add_class_shape(&mut self, shape: ClassShape) -> i32 {
@@ -12,14 +12,10 @@ impl BytecodeBuilder {
             return -1;
         }
 
-        let mut c = Constant {
+        let c = Constant {
             r#type: Type::Type_ClassShape,
-            value: unsafe { core::mem::zeroed() },
+            value: ConstantValue::ClassShape(self.class_shapes.len() as u32),
         };
-
-        unsafe {
-            c.value.valueClassShape = self.class_shapes.len() as u32;
-        }
 
         self.class_shapes.push(shape);
         self.constants.push(c);

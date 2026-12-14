@@ -11,7 +11,7 @@ impl Compiler {
 
             if let Some(constant) = c {
                 if (*constant).r#type == Type::Type_Number {
-                    let cid = (*self.bytecode).add_constant_number((*constant).data.value_number);
+                    let cid = (*self.bytecode).add_constant_number((*constant).data.as_number());
                     if cid < 0 {
                         CompileError::raise(
                             &(*node).base.location,

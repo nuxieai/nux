@@ -1,8 +1,7 @@
 extern crate alloc;
 use crate::enums::bc_vm_const_kind::BcVmConstKind;
-use crate::functions::read_string::read_string;
 use crate::records::bc_function::BcFunction;
-use crate::records::bc_vm_const::BcVmConst;
+use crate::records::bc_vm_const::{BcVmConst, BcVmConstValue};
 use crate::records::bytecode_graph_parser::BytecodeGraphParser;
 use crate::records::class_shape::ClassShape;
 use crate::records::debug_local_bytecode_graph::DebugLocal;
@@ -10,7 +9,7 @@ use crate::records::table_shape::TableShape;
 use crate::records::typed_local_bytecode_graph::TypedLocal;
 use crate::type_aliases::comp_time_bc_function::CompTimeBcFunction;
 use crate::type_aliases::instruction::Instruction;
-use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::option::Option;
 use nux_luau_common::enums::luau_bytecode_tag::LuauBytecodeTag;
@@ -48,11 +47,29 @@ const LBC_CONSTANT_VECTORD: u8 = LuauBytecodeTag::LBC_CONSTANT_VECTORD.0 as u8;
 const LBC_CONSTANT_CLASS_SHAPE: u8 = LuauBytecodeTag::LBC_CONSTANT_CLASS_SHAPE.0 as u8;
 
 pub fn from_function_bytecode(
-    bytecode: String,
+    bytecode: Vec<u8>,
     strings: &mut Vec<&[u8]>,
 ) -> Option<CompTimeBcFunction> {
-    let mut data = bytecode.as_bytes();
+    let data = bytecode.as_slice();
     let mut offset = 0usize;
+
+    let empty_string: Arc<[u8]> = Arc::default();
+    let mut string_cache: alloc::collections::BTreeMap<usize, Arc<[u8]>> =
+        alloc::collections::BTreeMap::new();
+    let mut read_shared_string = |offset: &mut usize| -> Option<Arc<[u8]>> {
+        let string_id = read_var_int(data, offset) as usize;
+        if string_id == 0 {
+            return Some(Arc::clone(&empty_string));
+        }
+        let idx = string_id.checked_sub(1)?;
+        if let Some(existing) = string_cache.get(&idx) {
+            return Some(Arc::clone(existing));
+        }
+        let bytes = *strings.get(idx)?;
+        let owned: Arc<[u8]> = Arc::from(bytes);
+        string_cache.insert(idx, Arc::clone(&owned));
+        Some(owned)
+    };
 
     let mut fn_ = BcFunction::default();
 
@@ -68,8 +85,10 @@ pub fn from_function_bytecode(
         let typed_upval_size = read_var_int(&data, &mut offset);
         let typed_local_size = read_var_int(&data, &mut offset);
 
-        fn_.type_info = bytecode[offset..offset + type_info_size as usize].to_string();
-        offset += type_info_size as usize;
+        let end = offset.checked_add(type_info_size as usize)?;
+        let type_info = data.get(offset..end)?;
+        fn_.type_info = type_info.to_vec();
+        offset = end;
 
         fn_.upvalue_types
             .resize(typed_upval_size as usize, LBC_TYPE_NIL);
@@ -95,6 +114,10 @@ pub fn from_function_bytecode(
     }
 
     let codesize = read_var_int(&data, &mut offset) as usize;
+    let code_bytes = codesize.checked_mul(core::mem::size_of::<Instruction>())?;
+    if offset.checked_add(code_bytes)? > data.len() {
+        return None;
+    }
     let mut code: Vec<Instruction> = Vec::with_capacity(codesize);
     for _ in 0..codesize {
         code.push(read::<Instruction>(&data, &mut offset));
@@ -107,57 +130,47 @@ pub fn from_function_bytecode(
         match const_type {
             LBC_CONSTANT_NIL => {
                 fn_.constants[i].kind = BcVmConstKind::Nil;
+                fn_.constants[i].value = BcVmConstValue::Nil;
             }
             LBC_CONSTANT_BOOLEAN => {
                 fn_.constants[i].kind = BcVmConstKind::Boolean;
-                unsafe {
-                    fn_.constants[i].value.valueBoolean = read::<u8>(&data, &mut offset) != 0;
-                }
+                fn_.constants[i].value =
+                    BcVmConstValue::Boolean(read::<u8>(&data, &mut offset) != 0);
             }
             LBC_CONSTANT_NUMBER => {
                 fn_.constants[i].kind = BcVmConstKind::Number;
-                unsafe {
-                    fn_.constants[i].value.valueNumber = read::<f64>(&data, &mut offset);
-                }
+                fn_.constants[i].value = BcVmConstValue::Number(read::<f64>(&data, &mut offset));
             }
             LBC_CONSTANT_VECTOR => {
                 fn_.constants[i].kind = BcVmConstKind::Vectorf;
-                unsafe {
-                    fn_.constants[i].value.valueVectorf = [
-                        read::<f32>(&data, &mut offset),
-                        read::<f32>(&data, &mut offset),
-                        read::<f32>(&data, &mut offset),
-                        read::<f32>(&data, &mut offset),
-                    ];
-                }
+                fn_.constants[i].value = BcVmConstValue::Vectorf([
+                    read::<f32>(&data, &mut offset),
+                    read::<f32>(&data, &mut offset),
+                    read::<f32>(&data, &mut offset),
+                    read::<f32>(&data, &mut offset),
+                ]);
             }
             LBC_CONSTANT_VECTORD => {
                 fn_.constants[i].kind = BcVmConstKind::Vectord;
-                fn_.constants[i].value.valueVectord = [
+                fn_.constants[i].value = BcVmConstValue::Vectord([
                     read::<f64>(&data, &mut offset),
                     read::<f64>(&data, &mut offset),
                     read::<f64>(&data, &mut offset),
                     read::<f64>(&data, &mut offset),
-                ];
+                ]);
             }
             LBC_CONSTANT_STRING => {
                 fn_.constants[i].kind = BcVmConstKind::String;
-                let s = read_string(strings, &data, &mut offset);
-                unsafe {
-                    let value = core::str::from_utf8_unchecked(s);
-                    fn_.constants[i].value.valueString =
-                        core::mem::transmute::<&str, &'static str>(value);
-                }
+                let s = read_shared_string(&mut offset)?;
+                fn_.constants[i].value = BcVmConstValue::String(s);
             }
             LBC_CONSTANT_IMPORT => {
                 fn_.constants[i].kind = BcVmConstKind::Import;
-                unsafe {
-                    fn_.constants[i].value.valueImport = read::<u32>(&data, &mut offset);
-                }
+                fn_.constants[i].value = BcVmConstValue::Import(read::<u32>(&data, &mut offset));
             }
             LBC_CONSTANT_TABLE | LBC_CONSTANT_TABLE_WITH_CONSTANTS => {
                 fn_.constants[i].kind = BcVmConstKind::Table;
-                fn_.constants[i].value.valueTable = fn_.table_shapes.len() as u32;
+                fn_.constants[i].value = BcVmConstValue::Table(fn_.table_shapes.len() as u32);
 
                 let mut shape = TableShape::default();
                 shape.length = read_var_int(&data, &mut offset);
@@ -175,23 +188,23 @@ pub fn from_function_bytecode(
             }
             LBC_CONSTANT_CLOSURE => {
                 fn_.constants[i].kind = BcVmConstKind::Closure;
-                fn_.constants[i].value.valueClosure = read_var_int(&data, &mut offset);
+                fn_.constants[i].value = BcVmConstValue::Closure(read_var_int(&data, &mut offset));
             }
             LBC_CONSTANT_INTEGER => {
                 fn_.constants[i].kind = BcVmConstKind::Integer;
                 let is_negative = read::<u8>(&data, &mut offset) != 0;
                 let magnitude = read_var_int_64(&data, &mut offset);
-                fn_.constants[i].value.valueInteger = if is_negative {
+                fn_.constants[i].value = BcVmConstValue::Integer(if is_negative {
                     !(magnitude - 1) as i64
                 } else {
                     magnitude as i64
-                };
+                });
             }
             LBC_CONSTANT_CLASS_SHAPE => {
                 LUAU_ASSERT!(nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get());
 
                 fn_.constants[i].kind = BcVmConstKind::ClassShape;
-                fn_.constants[i].value.valueClassShape = fn_.class_shapes.len() as u32;
+                fn_.constants[i].value = BcVmConstValue::ClassShape(fn_.class_shapes.len() as u32);
 
                 let class_name = read_var_int(&data, &mut offset) as i32;
                 let num_props = read_var_int(&data, &mut offset) as usize;
@@ -226,21 +239,23 @@ pub fn from_function_bytecode(
     }
 
     let psize = read_var_int(&data, &mut offset) as usize;
-    fn_.protos.resize(psize, 0);
-    for i in 0..psize {
-        fn_.protos[i] = read_var_int(&data, &mut offset);
+    fn_.protos.clear();
+    fn_.protos.reserve(psize);
+    for _ in 0..psize {
+        fn_.protos.push(read_var_int(&data, &mut offset));
     }
 
     fn_.linedefined = read_var_int(&data, &mut offset);
-    fn_.debugname =
-        unsafe { core::str::from_utf8_unchecked(read_string(strings, &data, &mut offset)) }
-            .to_string();
+    fn_.debugname = read_shared_string(&mut offset)?;
 
     let lineinfo = read::<u8>(&data, &mut offset);
     let mut lines: Vec<u32> = Vec::new();
 
     if lineinfo != 0 {
         let linegaplog2 = read::<u8>(&data, &mut offset) as usize;
+        if codesize == 0 || linegaplog2 >= usize::BITS as usize {
+            return None;
+        }
 
         let intervals = ((codesize - 1) >> linegaplog2) + 1;
         let absoffset = (codesize + 3) & !3;
@@ -273,32 +288,29 @@ pub fn from_function_bytecode(
 
     if debuginfo != 0 {
         let sizelocvars = read_var_int(&data, &mut offset) as usize;
-        fn_.locals.resize(sizelocvars, DebugLocal::default());
+        fn_.locals.clear();
+        fn_.locals.reserve(sizelocvars);
 
-        for i in 0..sizelocvars {
-            let varname = read_string(strings, &data, &mut offset);
+        for _ in 0..sizelocvars {
+            let varname = read_shared_string(&mut offset)?;
             let startpc = read_var_int(&data, &mut offset);
             let endpc = read_var_int(&data, &mut offset);
             let reg = read::<u8>(&data, &mut offset);
-            fn_.locals[i] = DebugLocal {
-                varname: unsafe {
-                    core::str::from_utf8_unchecked(core::slice::from_raw_parts(
-                        varname.as_ptr() as *const u8,
-                        varname.len(),
-                    ))
-                },
+            fn_.locals.push(DebugLocal {
+                varname,
                 reg,
                 startpc,
                 endpc,
-            };
+            });
         }
 
         let sizeupvalues = read_var_int(&data, &mut offset) as usize;
-        fn_.upvalue_names.resize(sizeupvalues, String::new());
+        fn_.upvalue_names.clear();
+        fn_.upvalue_names.reserve(sizeupvalues);
 
-        for i in 0..sizeupvalues {
-            let name = read_string(strings, &data, &mut offset);
-            fn_.upvalue_names[i] = unsafe { core::str::from_utf8_unchecked(name) }.to_string();
+        for _ in 0..sizeupvalues {
+            let name = read_shared_string(&mut offset)?;
+            fn_.upvalue_names.push(name);
         }
     }
 
@@ -317,7 +329,7 @@ pub fn from_function_bytecode(
 
     let mut insns_pc: Vec<u32> = Vec::new();
     let mut graph_parser = BytecodeGraphParser::new(&mut fn_);
-    if !graph_parser.rebuild_graph(code.as_ptr(), codesize as u32, &mut lines, &mut insns_pc) {
+    if !graph_parser.rebuild_graph(&code, &mut lines, &mut insns_pc) {
         return None;
     }
 

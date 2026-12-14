@@ -1,22 +1,23 @@
 use crate::enums::bc_vm_const_kind::BcVmConstKind;
 use crate::functions::find_or_add_const::find_or_add_const;
 use crate::records::bc_op::BcOp;
-use crate::records::bc_vm_const::BcVmConst;
+use crate::records::bc_vm_const::{BcVmConst, BcVmConstValue};
 use crate::records::bc_vm_const_impl::BcVmConstImpl;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 impl BcVmConstImpl {
     pub fn evaluate(&self, lhs_op: &BcOp, rhs_op: &BcOp, op: LuauOpcode) -> Option<BcOp> {
         let func = unsafe { &mut *self.func };
-        let lhs = *func.const_op(*lhs_op);
-        let rhs = *func.const_op(*rhs_op);
+        let (a, b) = {
+            let lhs = func.const_op_ref(*lhs_op);
+            let rhs = func.const_op_ref(*rhs_op);
 
-        if lhs.kind != rhs.kind || lhs.kind != BcVmConstKind::Number {
-            return None;
-        }
+            if lhs.kind != rhs.kind || lhs.kind != BcVmConstKind::Number {
+                return None;
+            }
 
-        let a = unsafe { lhs.value.valueNumber };
-        let b = unsafe { rhs.value.valueNumber };
+            (lhs.value.as_number(), rhs.value.as_number())
+        };
         let r = match op {
             LuauOpcode::LOP_ADD => a + b,
             LuauOpcode::LOP_SUB => a - b,
@@ -28,9 +29,10 @@ impl BcVmConstImpl {
             _ => return None,
         };
 
-        let mut result = BcVmConst::new();
-        result.kind = BcVmConstKind::Number;
-        result.value.valueNumber = r;
+        let result = BcVmConst {
+            kind: BcVmConstKind::Number,
+            value: BcVmConstValue::Number(r),
+        };
         Some(find_or_add_const(func, &result))
     }
 }

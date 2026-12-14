@@ -1765,8 +1765,7 @@ mod tests {
             &CompileOptions::default(),
             &ParseOptions::default(),
             &mut encoder as *mut dyn BytecodeEncoder,
-        )
-        .into_bytes();
+        );
         let mut envelope = Vec::with_capacity(bc.len() + 1);
         envelope.push(0);
         envelope.extend_from_slice(&bc);
