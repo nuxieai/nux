@@ -462,22 +462,24 @@ mod tests {
     use crate::luau::Table;
     use nux_runtime::{ScriptInstance, ScriptingVm as RuntimeScriptingVm};
 
-    use crate::vm::view_model::ScriptedContext;
+    use crate::vm::view_model::{ScriptedContext, create_scripted_context};
     use crate::vm::{LuaScriptInstance, ScriptVm};
 
     fn lua_with_context() -> Lua {
         let lua = Lua::new();
         lua_promise::install_promise_globals(&lua).unwrap();
         install(&lua);
-        let context = lua
-            .create_userdata(ScriptedContext::new(
+        let context = create_scripted_context(
+            &lua,
+            ScriptedContext::new(
                 &lua,
                 Rc::new(RefCell::new(None)),
                 Vec::new(),
                 Rc::new(Cell::new(false)),
                 None,
-            ))
-            .unwrap();
+            ),
+        )
+        .unwrap();
         lua.globals().set("context", context).unwrap();
         lua
     }
@@ -748,15 +750,17 @@ mod tests {
         let vm = ScriptVm::new();
         vm.install_rive_globals().unwrap();
         let lua = vm.lua();
-        let context = lua
-            .create_userdata(ScriptedContext::new(
-                &lua,
+        let context = create_scripted_context(
+            lua,
+            ScriptedContext::new(
+                lua,
                 Rc::new(RefCell::new(None)),
                 Vec::new(),
                 Rc::new(Cell::new(false)),
                 None,
-            ))
-            .unwrap();
+            ),
+        )
+        .unwrap();
         lua.globals().set("context", context).unwrap();
         let mut encoded = Vec::new();
         image_webp::WebPEncoder::new(&mut encoded)

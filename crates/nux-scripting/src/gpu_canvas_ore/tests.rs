@@ -63,9 +63,9 @@ fn pass_closed_by_enclosing_pass_expires_for_script() {
         stream,
         &RenderPassDesc::default(),
     );
-    let rp = vm
-        .lua()
-        .create_userdata(pass::Pass {
+    let rp = create_ore_userdata(
+        vm.lua(),
+        pass::Pass {
             pass: Some(Box::new(inner)),
             deferred_bind_groups: None,
             draw_bindings: Default::default(),
@@ -75,8 +75,10 @@ fn pass_closed_by_enclosing_pass_expires_for_script() {
             draw_call_count: 0,
             label: String::new(),
             held: Default::default(),
-        })
-        .unwrap();
+        },
+        userdata_tags::ORE_PASS,
+    )
+    .unwrap();
     vm.lua().globals().set("rp", rp.clone()).unwrap();
     outer.finish();
     assert!(
@@ -138,8 +140,9 @@ fn recording_vm_on(recorder: Rc<RefCell<DeferredOreContext>>) -> (ScriptVm, Test
         .globals()
         .set(
             "shader",
-            vm.lua()
-                .create_userdata(Shader {
+            create_ore_userdata(
+                vm.lua(),
+                Shader {
                     entries: vec![
                         ShaderEntry {
                             stage: 0,
@@ -154,8 +157,10 @@ fn recording_vm_on(recorder: Rc<RefCell<DeferredOreContext>>) -> (ScriptVm, Test
                             module,
                         },
                     ],
-                })
-                .unwrap(),
+                },
+                userdata_tags::ORE_SHADER,
+            )
+            .unwrap(),
         )
         .unwrap();
     let canvas =
@@ -185,9 +190,9 @@ fn bind_groups_wait_for_first_pipeline() {
             ..RenderPassDesc::default()
         },
     );
-    let rp = vm
-        .lua()
-        .create_userdata(pass::Pass {
+    let rp = create_ore_userdata(
+        vm.lua(),
+        pass::Pass {
             pass: Some(Box::new(inner)),
             deferred_bind_groups: None,
             draw_bindings: Default::default(),
@@ -197,8 +202,10 @@ fn bind_groups_wait_for_first_pipeline() {
             draw_call_count: 0,
             label: String::new(),
             held: Default::default(),
-        })
-        .unwrap();
+        },
+        userdata_tags::ORE_PASS,
+    )
+    .unwrap();
     vm.lua().globals().set("rp", rp.clone()).unwrap();
     vm.lua()
         .load(
@@ -247,7 +254,10 @@ fn bind_group_layout_fragment_requires_an_actual_fragment_entry() {
     vertex_only.entries.retain(|entry| entry.stage == 0);
     vm.lua()
         .globals()
-        .set("vertexOnly", vm.lua().create_userdata(vertex_only).unwrap())
+        .set(
+            "vertexOnly",
+            create_ore_userdata(vm.lua(), vertex_only, userdata_tags::ORE_SHADER).unwrap(),
+        )
         .unwrap();
     vm.lua().load(r#"
         for _, fragment in {false, {}, vertexOnly} do
@@ -282,16 +292,19 @@ fn split_stage_fragment_bindings_reach_explicit_and_auto_layouts() {
         .globals()
         .set(
             "fragment",
-            vm.lua()
-                .create_userdata(Shader {
+            create_ore_userdata(
+                vm.lua(),
+                Shader {
                     entries: vec![ShaderEntry {
                         stage: 1,
                         logical: "fragment".into(),
                         physical: "fragment".into(),
                         module,
                     }],
-                })
-                .unwrap(),
+                },
+                userdata_tags::ORE_SHADER,
+            )
+            .unwrap(),
         )
         .unwrap();
     vm.lua()
@@ -774,17 +787,19 @@ fn install_ubo_shader(vm: &ScriptVm) {
             ..ShaderModuleDesc::default()
         })
         .unwrap();
-    let ubo_shader = vm
-        .lua()
-        .create_userdata(Shader {
+    let ubo_shader = create_ore_userdata(
+        vm.lua(),
+        Shader {
             entries: vec![ShaderEntry {
                 stage: 0,
                 logical: "vertex".into(),
                 physical: "vertex".into(),
                 module,
             }],
-        })
-        .unwrap();
+        },
+        userdata_tags::ORE_SHADER,
+    )
+    .unwrap();
     vm.lua().globals().set("uboShader", ubo_shader).unwrap();
 }
 
@@ -807,9 +822,9 @@ fn a_pass_keeps_the_charges_of_what_it_binds() {
             ..RenderPassDesc::default()
         },
     );
-    let rp = vm
-        .lua()
-        .create_userdata(pass::Pass {
+    let rp = create_ore_userdata(
+        vm.lua(),
+        pass::Pass {
             pass: Some(Box::new(recording)),
             deferred_bind_groups: None,
             draw_bindings: Default::default(),
@@ -819,8 +834,10 @@ fn a_pass_keeps_the_charges_of_what_it_binds() {
             draw_call_count: 0,
             label: String::new(),
             held: Default::default(),
-        })
-        .unwrap();
+        },
+        userdata_tags::ORE_PASS,
+    )
+    .unwrap();
     vm.lua().globals().set("rp", rp).unwrap();
     vm.lua()
         .load(
@@ -962,4 +979,180 @@ fn a_retained_pass_keeps_the_charges_of_what_it_still_holds_after_reset() {
     vm.lua().load("rp = nil").exec().unwrap();
     vm.lua().gc_collect().unwrap();
     assert_eq!(host_bytes_used(&vm), base);
+}
+
+#[test]
+fn begin_render_pass_rejects_canvas_resize_from_descriptor_metamethod() {
+    let (vm, _recorder) = recording_vm_and_recorder();
+    let (ok, err): (bool, String) = vm
+        .lua()
+        .load(
+            r#"
+            canvas:resize(16, 16)
+            local desc = setmetatable({}, {
+                __index = function(_, key)
+                    if key == 'color' then
+                        canvas:resize(32, 32)
+                        return {{ storeOp = 'store' }}
+                    end
+                    return nil
+                end,
+            })
+            local ok, message = pcall(function()
+                return canvas:beginRenderPass(desc)
+            end)
+            return ok, tostring(message)
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(
+        !ok,
+        "resizing canvas inside beginRenderPass descriptor __index must fail, got ok"
+    );
+    assert!(
+        err.contains("borrow") || err.contains("busy"),
+        "expected borrow rejection error, got: {err}"
+    );
+    let (w, h): (u32, u32) = vm
+        .lua()
+        .load("return canvas.width, canvas.height")
+        .eval()
+        .unwrap();
+    assert_eq!(
+        (w, h),
+        (16, 16),
+        "canvas backing must remain unchanged after refused re-entrant resize"
+    );
+}
+
+#[test]
+fn set_bind_group_keeps_pass_exclusive_across_ore_factory_reentrancy() {
+    struct ReentrantOreFactory {
+        inner: nux_render_api::RecordingFactory,
+        ore: OreContextHandle,
+        lua: Lua,
+        armed: Rc<std::cell::Cell<bool>>,
+        reentrant_error: Rc<RefCell<Option<String>>>,
+    }
+    impl nux_render_api::Factory for ReentrantOreFactory {
+        fn is_render_context(&self) -> bool {
+            true
+        }
+        fn ore(&mut self) -> Option<OreContextHandle> {
+            if self.armed.replace(false) {
+                let err = self
+                    .lua
+                    .load("rp:finish()")
+                    .exec()
+                    .err()
+                    .map(|e| e.to_string());
+                *self.reentrant_error.borrow_mut() = err;
+            }
+            Some(Rc::clone(&self.ore))
+        }
+        fn make_render_buffer(
+            &mut self,
+            buffer_type: nux_render_api::RenderBufferType,
+            flags: nux_render_api::RenderBufferFlags,
+            size_in_bytes: usize,
+        ) -> Box<dyn nux_render_api::RenderBuffer> {
+            self.inner
+                .make_render_buffer(buffer_type, flags, size_in_bytes)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[nux_render_api::ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn nux_render_api::RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[nux_render_api::ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn nux_render_api::RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(
+            &mut self,
+            path: nux_render_api::RawPath,
+            fill_rule: nux_render_api::FillRule,
+        ) -> Box<dyn nux_render_api::RenderPath> {
+            self.inner.make_render_path(path, fill_rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(
+            &mut self,
+            data: &[u8],
+        ) -> std::result::Result<
+            Box<dyn nux_render_api::RenderImage>,
+            nux_render_api::ImageDecodeError,
+        > {
+            self.inner.decode_image(data)
+        }
+    }
+
+    let vm = ScriptVm::new();
+    let recorder = Rc::new(RefCell::new(DeferredOreContext::fromReal(None)));
+    let ore: OreContextHandle = recorder;
+    let armed = Rc::new(std::cell::Cell::new(false));
+    let reentrant_error = Rc::new(RefCell::new(None));
+    let mut factory = nux_render_api::PersistentFactory::new(ReentrantOreFactory {
+        inner: nux_render_api::RecordingFactory::new(),
+        ore,
+        lua: vm.lua().clone(),
+        armed: Rc::clone(&armed),
+        reentrant_error: Rc::clone(&reentrant_error),
+    });
+    vm.install_render_factory(&mut factory).unwrap();
+    vm.install_rive_globals().unwrap();
+    install_ubo_shader(&vm);
+    let canvas =
+        Canvas::create(vm.lua(), RendererBindings::for_lua(vm.lua()).unwrap(), 0, 0).unwrap();
+    vm.lua().globals().set("canvas", canvas).unwrap();
+    vm.lua()
+        .load(
+            r#"
+            local b = GPUBuffer.new { size = 16, usage = 'uniform' }
+            local layout = GPUBindGroupLayout.new { shader = uboShader }
+            g = GPUBindGroup.new { layout = layout, ubos = {{ slot = 0, buffer = b }} }
+            local tex = GPUTexture.new { width = 4, height = 4, renderTarget = true }
+            rp = canvas:beginRenderPass { color = {{ view = tex:view(), storeOp = 'store' }} }
+            "#,
+        )
+        .exec()
+        .unwrap();
+    armed.set(true);
+    vm.lua()
+        .load(
+            r#"
+            rp:setBindGroup(0, g)
+            rp:finish()
+            "#,
+        )
+        .exec()
+        .unwrap();
+    let err = reentrant_error
+        .borrow()
+        .clone()
+        .expect("re-entrant rp:finish() during setBindGroup must fail");
+    assert!(
+        err.contains("borrow") || err.contains("in use") || err.contains("busy"),
+        "expected exclusive-borrow error, got: {err}"
+    );
 }

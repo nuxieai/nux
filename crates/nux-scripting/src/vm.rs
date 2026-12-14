@@ -68,6 +68,7 @@ mod luau_audio_shared;
 #[cfg(target_arch = "wasm32")]
 pub mod luau_audio_web;
 mod resource_limits;
+pub(crate) mod userdata_tags;
 #[path = "vm/view_model_slim.rs"]
 mod view_model;
 
@@ -989,9 +990,11 @@ fn count_script_safepoint(
 }
 
 /// Device pixels per artboard unit for `context:pixelRatio()`; see
-/// [`ScriptVm::set_pixel_ratio`].
-#[derive(Clone, Copy)]
-struct ScriptPixelRatio(f32);
+/// [`ScriptVm::set_pixel_ratio`]. Stored in one shared `Rc<Cell<f32>>` so
+/// updates take effect immediately even while an unrelated host `app_data_mut`
+/// borrow is active and never revert when that borrow ends.
+#[derive(Clone)]
+struct ScriptPixelRatio(Rc<Cell<f32>>);
 
 /// Value globals (`Color`, `Mat2D`) for a direct host that has no renderer
 /// library, so scripts that build transforms and colors run unchanged.
@@ -1000,9 +1003,8 @@ pub(crate) fn install_value_globals(lua: &Lua) -> Result<()> {
     lua_mat2d::install_mat2d_global(lua)
 }
 
-pub(crate) fn script_pixel_ratio(lua: &Lua) -> f32 {
-    lua.app_data_ref::<ScriptPixelRatio>()
-        .map_or(1.0, |ratio| ratio.0)
+pub(crate) fn script_pixel_ratio_vm(vm: &crate::luau::vm::Vm) -> f32 {
+    crate::luau::facade_app_data::<ScriptPixelRatio>(vm).map_or(1.0, |ratio| ratio.0.get())
 }
 
 /// Module lifecycle hooks corresponding to ScriptingContext's default no-ops.
@@ -1083,6 +1085,7 @@ impl BytecodeTrustPolicy {
 /// [`ScriptVm::lua`] exposes the full mlua-style API for binding work.
 pub struct ScriptVm {
     display_scale: Cell<f32>,
+    pixel_ratio: ScriptPixelRatio,
     runtime_identity: Rc<()>,
     initializes_data_global_externally: Cell<bool>,
     lua: Lua,
@@ -1578,11 +1581,7 @@ impl ProtectedScriptCall for Function {
 fn exit_script_call_gpu_scope(lua: &Lua, scope: &crate::gpu_canvas::ScriptCallGpuScope) {
     if let Some(bindings) = RendererBindings::for_lua(lua) {
         // The logging context is read only when there is something to report.
-        let logging = || {
-            lua.app_data_ref::<LoggingScriptingContext>()
-                .map(|logging| logging.clone())
-                .unwrap_or_default()
-        };
+        let logging = || LoggingScriptingContext::for_lua(lua).unwrap_or_default();
         let report = |closed: Result<bool>, warning: &str| match closed {
             Ok(true) => logging().print_error(Some(warning.as_bytes())),
             Ok(false) => {}
@@ -2063,8 +2062,9 @@ impl LuaScriptInstance {
         let context_alive = Rc::new(Cell::new(true));
         let recreate = || {
             let missing_requested_data = Rc::new(Cell::new(false));
-            let context = lua
-                .create_userdata(ScriptedContext::new_with_lifetime_and_source(
+            let context = view_model::create_scripted_context(
+                &lua,
+                ScriptedContext::new_with_lifetime_and_source(
                     &lua,
                     context_view_model,
                     context_present,
@@ -2073,8 +2073,9 @@ impl LuaScriptInstance {
                     Rc::clone(&missing_requested_data),
                     self.gpu_canvas_context.clone(),
                     Rc::clone(&context_alive),
-                ))
-                .map_err(|error| self.script_error(error))?;
+                ),
+            )
+            .map_err(|error| self.script_error(error))?;
             self.reset_execution_budget();
             let _property_owner = ScriptViewModelFrameContext::for_lua(&lua).enter_owner(
                 context
@@ -2391,9 +2392,9 @@ impl ScriptVm {
             .prepare_imported_shaders_async()
             .await
             .map_err(|error| self.script_error(error))?;
-        let context = self
-            .lua
-            .create_userdata(ScriptedContext::new_with_lifetime(
+        let context = view_model::create_scripted_context(
+            &self.lua,
+            ScriptedContext::new_with_lifetime(
                 &self.lua,
                 Rc::clone(&context_view_model),
                 Rc::clone(&context_present),
@@ -2401,8 +2402,9 @@ impl ScriptVm {
                 Rc::clone(&context_missing_requested_data),
                 Some(gpu_canvas_context.clone()),
                 Rc::clone(&context_alive),
-            ))
-            .map_err(|error| self.script_error(error))?;
+            ),
+        )
+        .map_err(|error| self.script_error(error))?;
         self.reset_execution_budget();
         let _property_owner = ScriptViewModelFrameContext::for_lua(&self.lua).enter_owner(
             context
@@ -2514,9 +2516,9 @@ impl ScriptVm {
                 Rc::clone(&self.gpu_canvas_shaders),
                 self.renderer_bindings.clone(),
             );
-            let context = self
-                .lua
-                .create_userdata(ScriptedContext::new_with_lifetime_and_source(
+            let context = view_model::create_scripted_context(
+                &self.lua,
+                ScriptedContext::new_with_lifetime_and_source(
                     &self.lua,
                     Rc::clone(&context_view_model),
                     Rc::clone(&context_present),
@@ -2525,8 +2527,9 @@ impl ScriptVm {
                     Rc::clone(&context_missing_requested_data),
                     Some(gpu_canvas_context.clone()),
                     Rc::clone(&context_alive),
-                ))
-                .map_err(|error| self.script_error(error))?;
+                ),
+            )
+            .map_err(|error| self.script_error(error))?;
             self.reset_execution_budget();
             let _property_owner = ScriptViewModelFrameContext::for_lua(&self.lua).enter_owner(
                 context
@@ -2588,6 +2591,12 @@ impl ScriptVm {
         lua_audio_processors::set_memory_limit(&lua, SCRIPT_VM_MEMORY_LIMIT_BYTES);
         let view_model_frame_context = ScriptViewModelFrameContext::default();
         lua.set_app_data(view_model_frame_context.clone());
+        let pixel_ratio = ScriptPixelRatio(Rc::new(Cell::new(1.0)));
+        lua.set_app_data(pixel_ratio.clone());
+        let _ = lua.with_vm(|vm| {
+            vm.set_app_data(pixel_ratio.clone());
+            Ok(())
+        });
         let host_memory_error =
             host_memory_budget::HostMemoryBudget::install(&lua, DEFAULT_SCRIPT_HOST_MEMORY_BYTES)
                 .err()
@@ -2616,6 +2625,7 @@ impl ScriptVm {
         Self {
             lua,
             display_scale: Cell::new(1.0),
+            pixel_ratio,
             runtime_identity: Rc::new(()),
             initializes_data_global_externally: Cell::new(false),
             initialization_error,
@@ -3043,7 +3053,7 @@ impl ScriptVm {
         } else {
             1.0
         };
-        self.lua.set_app_data(ScriptPixelRatio(ratio));
+        self.pixel_ratio.0.set(ratio);
     }
 
     /// Install proof for exact original bytes before native File import.
@@ -3786,9 +3796,9 @@ impl RuntimeScriptingVm for ScriptVm {
             Rc::clone(&self.gpu_canvas_shaders),
             self.renderer_bindings.clone(),
         );
-        let context = self
-            .lua
-            .create_userdata(ScriptedContext::new_with_lifetime(
+        let context = view_model::create_scripted_context(
+            &self.lua,
+            ScriptedContext::new_with_lifetime(
                 &self.lua,
                 Rc::clone(&context_view_model),
                 Rc::clone(&context_present),
@@ -3796,8 +3806,9 @@ impl RuntimeScriptingVm for ScriptVm {
                 Rc::clone(&context_missing_requested_data),
                 Some(gpu_canvas_context.clone()),
                 Rc::clone(&context_alive),
-            ))
-            .map_err(|error| self.script_error(error))?;
+            ),
+        )
+        .map_err(|error| self.script_error(error))?;
         self.reset_execution_budget();
         let _property_owner = ScriptViewModelFrameContext::for_lua(&self.lua).enter_owner(
             context
@@ -4663,8 +4674,11 @@ impl ScriptInstance for LuaScriptInstance {
         let lua = table.lua();
         let value = match image {
             Some(image) => Value::UserData(
-                lua.create_userdata(lua_image::ScriptedImage::from_render_image_rc(image))
-                    .map_err(|error| self.script_error(error))?,
+                lua_image::create_scripted_image(
+                    &lua,
+                    lua_image::ScriptedImage::from_render_image_rc(image),
+                )
+                .map_err(|error| self.script_error(error))?,
             ),
             None => Value::Nil,
         };
@@ -4687,8 +4701,11 @@ impl ScriptInstance for LuaScriptInstance {
         let key = lua.create_string(name.as_c_str_bytes());
         let value = match image {
             Some(image) => Value::UserData(
-                lua.create_userdata(lua_image::ScriptedImage::from_render_image_rc(image))
-                    .map_err(|error| self.script_error(error))?,
+                lua_image::create_scripted_image(
+                    &lua,
+                    lua_image::ScriptedImage::from_render_image_rc(image),
+                )
+                .map_err(|error| self.script_error(error))?,
             ),
             None => Value::Nil,
         };
@@ -4714,11 +4731,14 @@ impl ScriptInstance for LuaScriptInstance {
             .unwrap_or_else(|| Rc::new(Cell::new(true)));
         let value = match video {
             Some(controller) => Value::UserData(
-                lua.create_userdata(lua_video::ScriptVideoControllerUserData::new(
-                    controller,
-                    alive,
-                    Rc::clone(&self.context_mark_needs_update_requested),
-                ))
+                lua_video::create_video_controller_userdata(
+                    &lua,
+                    lua_video::ScriptVideoControllerUserData::new(
+                        controller,
+                        alive,
+                        Rc::clone(&self.context_mark_needs_update_requested),
+                    ),
+                )
                 .map_err(|error| self.script_error(error))?,
             ),
             None => Value::Nil,
@@ -4782,14 +4802,11 @@ fn script_value_from_lua(value: Value) -> Result<ScriptValue> {
 #[cfg(all(test, feature = "compiler"))]
 mod context_init_tests {
     use super::*;
-    use crate::luau::UserData;
     use nux_render_api::{NullFactory, PersistentFactory};
     use nux_runtime::NoopScriptHost;
 
     #[derive(Debug)]
     struct TruthyUserData;
-
-    impl UserData for TruthyUserData {}
 
     #[test]
     fn has_method_checks_field_function_type_including_index_lookup() {
@@ -4902,7 +4919,7 @@ mod context_init_tests {
         }
 
         let userdata = lua
-            .create_userdata(TruthyUserData)
+            .create_tagged_userdata(TruthyUserData, 0)
             .expect("truthy userdata");
         let advance = lua
             .create_function(move |_, (_self, _seconds): (Table, f64)| Ok(userdata.clone()))
@@ -5368,8 +5385,9 @@ mod context_init_tests {
         let context_present = Rc::new(Cell::new(false));
         let missing_requested_data = Rc::new(Cell::new(false));
         let first_context_alive = Rc::new(Cell::new(true));
-        let first_context = lua
-            .create_userdata(ScriptedContext::new_with_lifetime(
+        let first_context = view_model::create_scripted_context(
+            &lua,
+            ScriptedContext::new_with_lifetime(
                 &lua,
                 Rc::clone(&context_view_model),
                 Rc::clone(&context_present),
@@ -5377,8 +5395,9 @@ mod context_init_tests {
                 Rc::clone(&missing_requested_data),
                 None,
                 Rc::clone(&first_context_alive),
-            ))
-            .expect("first context");
+            ),
+        )
+        .expect("first context");
         let first_table: Table = generator
             .call(first_context.clone())
             .expect("first script table");
@@ -5486,8 +5505,9 @@ mod context_init_tests {
         let context_present = Rc::new(Cell::new(false));
         let missing_requested_data = Rc::new(Cell::new(false));
         let first_context_alive = Rc::new(Cell::new(true));
-        let first_context = lua
-            .create_userdata(ScriptedContext::new_with_lifetime(
+        let first_context = view_model::create_scripted_context(
+            &lua,
+            ScriptedContext::new_with_lifetime(
                 &lua,
                 Rc::clone(&context_view_model),
                 Rc::clone(&context_present),
@@ -5495,8 +5515,9 @@ mod context_init_tests {
                 Rc::clone(&missing_requested_data),
                 None,
                 Rc::clone(&first_context_alive),
-            ))
-            .expect("first context");
+            ),
+        )
+        .expect("first context");
         let first_table: Table = generator
             .call(first_context.clone())
             .expect("first script table");
@@ -6054,8 +6075,9 @@ mod context_init_tests {
         let context_alive = Rc::new(Cell::new(true));
         let context_view_model = Rc::new(RefCell::new(None));
         let context_present = Rc::new(Cell::new(false));
-        let context = lua
-            .create_userdata(ScriptedContext::new_with_lifetime(
+        let context = view_model::create_scripted_context(
+            &lua,
+            ScriptedContext::new_with_lifetime(
                 &lua,
                 Rc::clone(&context_view_model),
                 Rc::clone(&context_present),
@@ -6063,8 +6085,9 @@ mod context_init_tests {
                 Rc::clone(&missing_requested_data),
                 None,
                 Rc::clone(&context_alive),
-            ))
-            .expect("scripted context");
+            ),
+        )
+        .expect("scripted context");
         let table: Table = generator.call(context.clone()).expect("script table");
         let bindings = RendererBindings::new(frame_context);
         let mut factory = PersistentFactory::new(NullFactory::new());

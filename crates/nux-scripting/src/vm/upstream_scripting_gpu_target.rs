@@ -22,7 +22,10 @@ fn vm_with_target(ore: Option<Rc<RefCell<DeferredOreContext>>>) -> ScriptVm {
     );
     vm.lua()
         .globals()
-        .set("context", vm.lua().create_userdata(context).unwrap())
+        .set(
+            "context",
+            view_model::create_scripted_context(vm.lua(), context).unwrap(),
+        )
         .unwrap();
     vm
 }

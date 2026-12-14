@@ -11,7 +11,7 @@ pub(crate) struct Canvas {
     canvas: Option<RenderCanvasHandle>,
     render_context: Option<PersistentFactoryContext>,
     color_view: Option<AnyResourceHandle>,
-    image: Option<AnyUserData>,
+    image: Option<vm::AnyUserData>,
     /// [`canvas_bytes`] of the backing, shared with its image and views.
     charge: Option<GpuCharge>,
     pending_width: u32,
@@ -53,7 +53,7 @@ impl Canvas {
                 value.replace_backing(lua, width, height, "context:gpuCanvas()")?;
             }
         }
-        lua.create_userdata(value)
+        create_ore_userdata(lua, value, userdata_tags::ORE_CANVAS)
     }
     fn replace_backing(&mut self, lua: &Lua, width: u32, height: u32, caller: &str) -> Result<()> {
         let context = self
@@ -74,10 +74,12 @@ impl Canvas {
                 .ok_or_else(|| Error::runtime(format!("{caller} failed to wrap canvas texture")))?;
         // The recorder registers the canvas with its frame when it wraps it.
         keep_with_recording(&*crate::SafeRefCell::safe_borrow(&*ore)?, &charge);
-        let image = lua.create_userdata(ScriptedImage::from_render_canvas(
-            Rc::clone(&canvas),
-            Some(Rc::clone(&charge)),
-        )?)?;
+        let image = crate::vm::lua_image::create_scripted_image(
+            lua,
+            ScriptedImage::from_render_canvas(Rc::clone(&canvas), Some(Rc::clone(&charge)))?,
+        )?
+        .raw()
+        .clone();
         self.canvas = Some(canvas);
         self.charge = Some(charge);
         self.color_view = Some(color_view);
@@ -119,100 +121,228 @@ impl Canvas {
         })
     }
 }
-impl UserData for Canvas {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_function_get("width", |lua, data| {
-            let mut this = data.borrow_mut::<Self>()?;
-            this.satisfy_pending(lua)?;
-            Ok(this.width())
-        });
-        fields.add_field_function_get("height", |lua, data| {
-            let mut this = data.borrow_mut::<Self>()?;
-            this.satisfy_pending(lua)?;
-            Ok(this.height())
-        });
-        fields.add_field_function_get("image", |lua, data| {
-            let mut this = data.borrow_mut::<Self>()?;
-            this.satisfy_pending(lua)?;
-            Ok(this.image.clone())
-        });
-        fields.add_field_function_get("format", |lua, data| {
-            let mut this = data.borrow_mut::<Self>()?;
-            this.satisfy_pending(lua)?;
-            Ok(this
-                .color_view
-                .as_ref()
-                .map(view_format)
-                .transpose()?
-                .map_or("rgba8unorm", format_string))
-        });
-        fields.add_field_function_get("sampleCount", |lua, data| {
-            let mut this = data.borrow_mut::<Self>()?;
-            this.satisfy_pending(lua)?;
-            Ok(this
-                .color_view
-                .as_ref()
-                .map(viewed_texture)
-                .transpose()?
-                .and_then(|texture| texture.sampleCount())
-                .unwrap_or(1))
-        });
-        fields.add_field_function_get("view", |lua, data| {
-            let mut this = data.borrow_mut::<Self>()?;
-            this.satisfy_pending(lua)?;
-            this.color_view
-                .clone()
-                .map(|resource| {
-                    lua.create_userdata(TextureView {
-                        resource,
-                        retained_image: None,
-                        follows: None,
-                        charge: this.charge.clone(),
-                    })
-                })
-                .transpose()
-        });
-    }
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method_mut("resize", |lua, this, (width, height): (u32, u32)| {
-            if width == 0 || height == 0 {
-                this.canvas = None;
-                this.color_view = None;
-                this.image = None;
-                this.charge = None;
-                this.pending_width = 0;
-                this.pending_height = 0;
-                return Ok(());
+const ORE_CANVAS_METHODS_KEY: &str = "nuxie.ore.canvas.methods";
+
+pub(super) fn install_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::ORE_CANVAS,
+        ORE_CANVAS_METHODS_KEY,
+        &[
+            ("resize", ore_canvas_resize as HostFn),
+            ("colorView", ore_canvas_color_view),
+            ("beginRenderPass", ore_canvas_begin_render_pass),
+        ],
+        &[
+            ("__index", ore_canvas_index as HostFn),
+            ("__namecall", ore_canvas_namecall),
+        ],
+    )
+}
+
+fn check_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<Rc<RefCell<Canvas>>, HostError> {
+    check_tagged_userdata::<Canvas>(ctx, 1, userdata_tags::ORE_CANVAS, "GPUCanvas")
+}
+
+fn ore_canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_canvas(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"sampleCount".len())? else {
+        return push_cached_method(ctx, ORE_CANVAS_METHODS_KEY, key);
+    };
+    match key_bytes.as_slice() {
+        b"width" => {
+            let width = with_lent_lua_result(ctx, |lua| {
+                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
+                this.satisfy_pending(lua)?;
+                Ok(this.width())
+            })?;
+            ctx.push(f64::from(width))?;
+            Ok(1)
+        }
+        b"height" => {
+            let height = with_lent_lua_result(ctx, |lua| {
+                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
+                this.satisfy_pending(lua)?;
+                Ok(this.height())
+            })?;
+            ctx.push(f64::from(height))?;
+            Ok(1)
+        }
+        b"image" => {
+            let image = with_lent_lua_result(ctx, |lua| {
+                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
+                this.satisfy_pending(lua)?;
+                Ok(this.image.clone())
+            })?;
+            match image {
+                Some(image) => ctx.push(image)?,
+                None => ctx.push(vm::Value::Nil)?,
             }
-            if this.canvas.as_ref().is_some_and(|canvas| {
-                canvas
-                    .try_borrow()
-                    .is_ok_and(|canvas| canvas.width() == width && canvas.height() == height)
-            }) {
-                return Ok(());
-            }
-            check_gpu_size("GPUCanvas:resize()", width, height, 1)?;
-            this.pending_width = width;
-            this.pending_height = height;
-            this.satisfy_pending(lua)
-        });
-        methods.add_method_mut("colorView",|lua,this,()| {
-            this.satisfy_pending(lua)?;let resource=this.color_view.clone().ok_or_else(||Error::runtime("GPUCanvas:colorView() has no backing texture. Call resize(w, h) with non-zero dimensions first."))?;
-            lua.create_userdata(TextureView {resource, retained_image:None, follows:None, charge: this.charge.clone()})
-        });
-        methods.add_method_lent(
-            "beginRenderPass",
-            |lua, this, mut loan, descriptor: Value| {
-                check_begin_pass(lua, "GPUCanvas")?;
-                let table = Table::from_lua(descriptor, lua)?;
-                let target = this
+            Ok(1)
+        }
+        b"format" => {
+            let format = with_lent_lua_result(ctx, |lua| {
+                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
+                this.satisfy_pending(lua)?;
+                Ok(this
                     .color_view
                     .as_ref()
-                    .map(|view| (view, this.charge.as_ref()));
-                begin_pass(lua, &mut loan, "GPUCanvas", target, false, &table)
-            },
-        );
+                    .map(view_format)
+                    .transpose()?
+                    .map_or("rgba8unorm", format_string))
+            })?;
+            let s = ctx.create_string(format.as_bytes())?;
+            ctx.push(s)?;
+            Ok(1)
+        }
+        b"sampleCount" => {
+            let sample_count = with_lent_lua_result(ctx, |lua| {
+                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
+                this.satisfy_pending(lua)?;
+                Ok(this
+                    .color_view
+                    .as_ref()
+                    .map(viewed_texture)
+                    .transpose()?
+                    .and_then(|texture| texture.sampleCount())
+                    .unwrap_or(1))
+            })?;
+            ctx.push(f64::from(sample_count))?;
+            Ok(1)
+        }
+        b"view" => {
+            let view = with_lent_lua_result(ctx, |lua| {
+                let (resource, charge) = {
+                    let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
+                    this.satisfy_pending(lua)?;
+                    (this.color_view.clone(), this.charge.clone())
+                };
+                match resource {
+                    Some(resource) => Ok(Some(
+                        create_texture_view(
+                            lua,
+                            TextureView {
+                                resource,
+                                retained_image: None,
+                                follows: None,
+                                charge,
+                            },
+                        )?
+                        .raw()
+                        .clone(),
+                    )),
+                    None => Ok(None),
+                }
+            })?;
+            match view {
+                Some(view) => ctx.push(view)?,
+                None => ctx.push(vm::Value::Nil)?,
+            }
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, ORE_CANVAS_METHODS_KEY, key),
     }
+}
+
+fn ore_canvas_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"resize" => ore_canvas_resize(ctx),
+        b"colorView" => ore_canvas_color_view(ctx),
+        b"beginRenderPass" => ore_canvas_begin_render_pass(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of GPUCanvas",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+fn ore_canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_canvas(ctx)?;
+    let width = get_arg::<u32>(ctx, 2)?;
+    let height = get_arg::<u32>(ctx, 3)?;
+    with_lent_lua_result(ctx, |lua| {
+        let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
+        if width == 0 || height == 0 {
+            this.canvas = None;
+            this.color_view = None;
+            this.image = None;
+            this.charge = None;
+            this.pending_width = 0;
+            this.pending_height = 0;
+            return Ok(());
+        }
+        if this.canvas.as_ref().is_some_and(|canvas| {
+            canvas
+                .try_borrow()
+                .is_ok_and(|canvas| canvas.width() == width && canvas.height() == height)
+        }) {
+            return Ok(());
+        }
+        check_gpu_size("GPUCanvas:resize()", width, height, 1)?;
+        this.pending_width = width;
+        this.pending_height = height;
+        this.satisfy_pending(lua)
+    })?;
+    Ok(0)
+}
+
+fn ore_canvas_color_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_canvas(ctx)?;
+    let view = with_lent_lua_result(ctx, |lua| {
+        let (resource, charge) = {
+            let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
+            this.satisfy_pending(lua)?;
+            let resource = this.color_view.clone().ok_or_else(|| {
+                Error::runtime(
+                    "GPUCanvas:colorView() has no backing texture. Call resize(w, h) with non-zero dimensions first.",
+                )
+            })?;
+            (resource, this.charge.clone())
+        };
+        Ok(create_texture_view(
+            lua,
+            TextureView {
+                resource,
+                retained_image: None,
+                follows: None,
+                charge,
+            },
+        )?
+        .raw()
+        .clone())
+    })?;
+    ctx.push(view)?;
+    Ok(1)
+}
+
+fn ore_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_canvas(ctx)?;
+    let descriptor = ctx.value(2)?;
+    let (vm, mut loan) = ctx.vm_and_loan();
+    let pass = with_lent_lua_result(vm, |lua| {
+        // Hold a shared borrow of the canvas while evaluating the pass
+        // descriptor so a re-entrant `__index` cannot resize or replace its
+        // backing before the pass binds the implicit color attachment.
+        let this = crate::SafeRefCell::safe_borrow(&*cell)?;
+        check_begin_pass(lua, "GPUCanvas")?;
+        let descriptor = lua.from_vm_value(descriptor)?;
+        let table = Table::from_lua(descriptor, lua)?;
+        let target = this
+            .color_view
+            .as_ref()
+            .map(|view| (view, this.charge.as_ref()));
+        Ok(
+            begin_pass(lua, &mut loan, "GPUCanvas", target, false, &table)?
+                .raw()
+                .clone(),
+        )
+    })?;
+    ctx.push(pass)?;
+    Ok(1)
 }
 fn load_op(value: Option<String>) -> LoadOp {
     if value.as_deref() == Some("load") {
@@ -369,17 +499,21 @@ pub(super) fn begin_pass(
         ));
     }
     if dropped {
-        return lua.create_userdata(Pass {
-            pass: None,
-            deferred_bind_groups: None,
-            draw_bindings: Default::default(),
-            finished: false,
-            sample_count: 1,
-            pipeline_set: false,
-            draw_call_count: 0,
-            label: String::new(),
-            held: Default::default(),
-        });
+        return create_ore_userdata(
+            lua,
+            Pass {
+                pass: None,
+                deferred_bind_groups: None,
+                draw_bindings: Default::default(),
+                finished: false,
+                sample_count: 1,
+                pipeline_set: false,
+                draw_call_count: 0,
+                label: String::new(),
+                held: Default::default(),
+            },
+            userdata_tags::ORE_PASS,
+        );
     }
     depth_desc.view = depth.as_ref().map(|view| &view.resource);
     let mut desc = RenderPassDesc {
@@ -431,5 +565,5 @@ pub(super) fn begin_pass(
     for charge in attachments.filter_map(|view| view.charge.as_ref()) {
         pass.hold(charge);
     }
-    lua.create_userdata(pass)
+    create_ore_userdata(lua, pass, userdata_tags::ORE_PASS)
 }

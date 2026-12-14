@@ -5,73 +5,292 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{
-    Lua, MultiValue, Result, Table, UserData, UserDataFields, UserDataMethods, Value,
+    AnyUserData, Error, Lua, MultiValue, Result, Table, Value, with_lent_lua_result,
 };
 use nux_runtime::{AudioEngine, AudioSound, AudioSource, RuntimeAudioAssetOwners};
 
+use super::userdata_tags::{
+    self, HostFn, borrow_tagged, check_tagged_userdata, get_arg, install_methods_and_meta_tag,
+    push_cached_method,
+};
+
+struct AudioTagsInstalled;
+
+const AUDIO_SOURCE_METHODS_KEY: &str = "nuxie.audio_source.methods";
+const AUDIO_SOUND_METHODS_KEY: &str = "nuxie.audio_sound.methods";
+
+fn ensure_audio_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<AudioTagsInstalled>().is_some() {
+        return Ok(());
+    }
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::AUDIO_SOURCE,
+        AUDIO_SOURCE_METHODS_KEY,
+        &[
+            ("toBlob", audio_source_to_blob as HostFn),
+            ("stream", audio_source_stream),
+        ],
+        &[
+            ("__index", audio_source_index as HostFn),
+            ("__namecall", audio_source_namecall),
+        ],
+    )?;
+    vm.register_direct_fields::<ScriptedAudioSource>(
+        userdata_tags::AUDIO_SOURCE,
+        &[
+            ("sampleRate", |source| f64::from(source.0.sample_rate())),
+            ("channels", |source| f64::from(source.0.channels())),
+        ],
+    )?;
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::AUDIO_SOUND,
+        AUDIO_SOUND_METHODS_KEY,
+        &[
+            ("play", audio_sound_play as HostFn),
+            ("pause", audio_sound_pause),
+            ("resume", audio_sound_resume),
+            ("stop", audio_sound_stop),
+            ("seek", audio_sound_seek),
+            ("seekFrame", audio_sound_seek_frame),
+            ("completed", audio_sound_completed),
+            ("time", audio_sound_time),
+            ("timeFrame", audio_sound_time_frame),
+        ],
+        &[
+            ("__index", audio_sound_index as HostFn),
+            ("__newindex", audio_sound_newindex),
+            ("__namecall", audio_sound_namecall),
+        ],
+    )?;
+    vm.register_direct_fields::<ScriptedAudioSound>(
+        userdata_tags::AUDIO_SOUND,
+        &[("volume", |sound| f64::from(sound.0.volume()))],
+    )?;
+    vm.set_app_data(AudioTagsInstalled);
+    Ok(())
+}
+
+fn create_audio_source(lua: &Lua, source: Arc<AudioSource>) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_audio_tags(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(ScriptedAudioSource(source), userdata_tags::AUDIO_SOURCE)
+}
+
+fn create_audio_sound(lua: &Lua, sound: AudioSound) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_audio_tags(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(ScriptedAudioSound(sound), userdata_tags::AUDIO_SOUND)
+}
+
 struct ScriptedAudioSource(Arc<AudioSource>);
 
-impl UserData for ScriptedAudioSource {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("duration", |_, this| Ok(this.0.duration()));
-        fields.add_field_method_get("sampleRate", |_, this| Ok(this.0.sample_rate()));
-        fields.add_field_method_get("channels", |_, this| Ok(this.0.channels()));
+fn check_audio_source(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedAudioSource>>, HostError> {
+    check_tagged_userdata::<ScriptedAudioSource>(ctx, 1, userdata_tags::AUDIO_SOURCE, "AudioSource")
+}
+
+fn audio_source_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_source(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"sampleRate".len())? else {
+        return push_cached_method(ctx, AUDIO_SOURCE_METHODS_KEY, key);
+    };
+    match key_bytes.as_slice() {
+        b"duration" => {
+            let v = borrow_tagged(&cell, "AudioSource")?.0.duration();
+            ctx.push(f64::from(v))?;
+            Ok(1)
+        }
+        b"sampleRate" => {
+            let v = borrow_tagged(&cell, "AudioSource")?.0.sample_rate();
+            ctx.push(f64::from(v))?;
+            Ok(1)
+        }
+        b"channels" => {
+            let v = borrow_tagged(&cell, "AudioSource")?.0.channels();
+            ctx.push(f64::from(v))?;
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, AUDIO_SOURCE_METHODS_KEY, key),
     }
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("toBlob", |lua, this, (rate, channels): (u32, u32)| {
-            super::lua_audio_samples::to_blob(lua, &this.0, rate, channels)
-        });
-        methods.add_method(
-            "stream",
-            |lua, this, (rate, channels, chunk, capacity): (u32, u32, u32, u32)| {
-                super::lua_audio_samples::stream(lua, &this.0, rate, channels, chunk, capacity)
-            },
-        );
+}
+
+fn audio_source_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"toBlob" => audio_source_to_blob(ctx),
+        b"stream" => audio_source_stream(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of AudioSource",
+            String::from_utf8_lossy(&method)
+        ))),
     }
+}
+
+fn audio_source_to_blob(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_source(ctx)?;
+    let rate = get_arg::<u32>(ctx, 2)?;
+    let channels = get_arg::<u32>(ctx, 3)?;
+    let source = Arc::clone(&borrow_tagged(&cell, "AudioSource")?.0);
+    let promise = with_lent_lua_result(ctx, |lua| {
+        Ok(
+            super::lua_audio_samples::to_blob(lua, &source, rate, channels)?
+                .raw()
+                .clone(),
+        )
+    })?;
+    ctx.push(promise)?;
+    Ok(1)
+}
+
+fn audio_source_stream(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_source(ctx)?;
+    let rate = get_arg::<u32>(ctx, 2)?;
+    let channels = get_arg::<u32>(ctx, 3)?;
+    let chunk = get_arg::<u32>(ctx, 4)?;
+    let capacity = get_arg::<u32>(ctx, 5)?;
+    let source = Arc::clone(&borrow_tagged(&cell, "AudioSource")?.0);
+    let promise = with_lent_lua_result(ctx, |lua| {
+        Ok(
+            super::lua_audio_samples::stream(lua, &source, rate, channels, chunk, capacity)?
+                .raw()
+                .clone(),
+        )
+    })?;
+    ctx.push(promise)?;
+    Ok(1)
 }
 
 struct ScriptedAudioSound(AudioSound);
 
-impl UserData for ScriptedAudioSound {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("volume", |_, this| Ok(this.0.volume()));
-        fields.add_field_method_set("volume", |_, this, value: f32| {
-            this.0.set_volume(value);
-            Ok(())
-        });
-    }
+fn check_audio_sound(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedAudioSound>>, HostError> {
+    check_tagged_userdata::<ScriptedAudioSound>(ctx, 1, userdata_tags::AUDIO_SOUND, "AudioSound")
+}
 
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("play", |_, this, ()| {
-            this.0.play();
-            Ok(())
-        });
-        methods.add_method("pause", |_, this, ()| {
-            this.0.pause();
-            Ok(())
-        });
-        methods.add_method("resume", |_, this, ()| {
-            this.0.resume();
-            Ok(())
-        });
-        methods.add_method("stop", |_, this, fade_frames: Option<f64>| {
-            this.0.stop(number_to_frame(fade_frames.unwrap_or(0.0)));
-            Ok(())
-        });
-        methods.add_method("seek", |_, this, seconds: f32| {
-            Ok(this.0.seek_seconds(seconds))
-        });
-        methods.add_method("seekFrame", |_, this, frame: f64| {
-            Ok(this.0.seek(number_to_frame(frame)))
-        });
-        methods.add_method("completed", |_, this, ()| Ok(this.0.completed()));
-        methods.add_method("time", |_, this, ()| Ok(this.0.time_in_seconds()));
-        methods.add_method(
-            "timeFrame",
-            |_, this, ()| Ok(this.0.time_in_frames() as f64),
-        );
+fn audio_sound_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"volume".len())? else {
+        return push_cached_method(ctx, AUDIO_SOUND_METHODS_KEY, key);
+    };
+    match key_bytes.as_slice() {
+        b"volume" => {
+            let v = borrow_tagged(&cell, "AudioSound")?.0.volume();
+            ctx.push(f64::from(v))?;
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, AUDIO_SOUND_METHODS_KEY, key),
     }
+}
+
+fn audio_sound_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    let key_bytes = get_arg::<Vec<u8>>(ctx, 2)?;
+    match key_bytes.as_slice() {
+        b"volume" => {
+            let value = get_arg::<f32>(ctx, 3)?;
+            borrow_tagged(&cell, "AudioSound")?.0.set_volume(value);
+            Ok(0)
+        }
+        _ => Err(HostError::new(format!(
+            "cannot assign to property '{}' of AudioSound",
+            String::from_utf8_lossy(&key_bytes)
+        ))),
+    }
+}
+
+fn audio_sound_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"play" => audio_sound_play(ctx),
+        b"pause" => audio_sound_pause(ctx),
+        b"resume" => audio_sound_resume(ctx),
+        b"stop" => audio_sound_stop(ctx),
+        b"seek" => audio_sound_seek(ctx),
+        b"seekFrame" => audio_sound_seek_frame(ctx),
+        b"completed" => audio_sound_completed(ctx),
+        b"time" => audio_sound_time(ctx),
+        b"timeFrame" => audio_sound_time_frame(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of AudioSound",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+fn audio_sound_play(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    borrow_tagged(&cell, "AudioSound")?.0.play();
+    Ok(0)
+}
+
+fn audio_sound_pause(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    borrow_tagged(&cell, "AudioSound")?.0.pause();
+    Ok(0)
+}
+
+fn audio_sound_resume(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    borrow_tagged(&cell, "AudioSound")?.0.resume();
+    Ok(0)
+}
+
+fn audio_sound_stop(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    let fade_frames = get_arg::<Option<f64>>(ctx, 2)?;
+    borrow_tagged(&cell, "AudioSound")?
+        .0
+        .stop(number_to_frame(fade_frames.unwrap_or(0.0)));
+    Ok(0)
+}
+
+fn audio_sound_seek(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    let seconds = get_arg::<f32>(ctx, 2)?;
+    let ok = borrow_tagged(&cell, "AudioSound")?.0.seek_seconds(seconds);
+    ctx.push(ok)?;
+    Ok(1)
+}
+
+fn audio_sound_seek_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    let frame = get_arg::<f64>(ctx, 2)?;
+    let ok = borrow_tagged(&cell, "AudioSound")?
+        .0
+        .seek(number_to_frame(frame));
+    ctx.push(ok)?;
+    Ok(1)
+}
+
+fn audio_sound_completed(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    let completed = borrow_tagged(&cell, "AudioSound")?.0.completed();
+    ctx.push(completed)?;
+    Ok(1)
+}
+
+fn audio_sound_time(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    let seconds = borrow_tagged(&cell, "AudioSound")?.0.time_in_seconds();
+    ctx.push(f64::from(seconds))?;
+    Ok(1)
+}
+
+fn audio_sound_time_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_sound(ctx)?;
+    let frames = borrow_tagged(&cell, "AudioSound")?.0.time_in_frames();
+    ctx.push(frames as f64)?;
+    Ok(1)
 }
 
 #[derive(Clone, Default)]
@@ -130,9 +349,7 @@ impl ScriptedAudioAssets {
             })
         });
         match source {
-            Some(source) => lua
-                .create_userdata(ScriptedAudioSource(source))
-                .map(Value::UserData),
+            Some(source) => create_audio_source(lua, source).map(Value::UserData),
             None => Ok(Value::Nil),
         }
     }
@@ -268,8 +485,7 @@ fn play_source(
         engine.play_seconds(source, start, 0, 0, None)
     };
     match sound {
-        Some(sound) => lua
-            .create_userdata(ScriptedAudioSound(sound))
+        Some(sound) => create_audio_sound(lua, sound)
             .map(|sound| MultiValue::from_vec(vec![Value::UserData(sound)])),
         None => Ok(MultiValue::new()),
     }

@@ -13,6 +13,16 @@ pub(super) struct LoggingScriptingContext {
 }
 
 impl LoggingScriptingContext {
+    pub(super) fn for_lua(lua: &crate::luau::Lua) -> Option<Self> {
+        lua.app_data_ref::<Self>()
+            .map(|logging| logging.clone())
+            .or_else(|| {
+                lua.with_vm(|vm| Ok(vm.app_data::<Self>().map(|logging| (*logging).clone())))
+                    .ok()
+                    .flatten()
+            })
+    }
+
     pub(super) fn set_sink(&self, sink: LocalLogSink) {
         if let Ok(mut slot) = self.sink.try_borrow_mut() {
             *slot = Some(sink);

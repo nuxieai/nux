@@ -16,8 +16,21 @@ use nux_ore_metal::{
 use nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext;
 use std::ffi::c_void;
 
-fn idle_canvas(vm: &ScriptVm) -> AnyUserData {
-    lua_canvas::ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 0, 0).unwrap()
+fn idle_canvas(vm: &ScriptVm) -> Rc<RefCell<lua_canvas::ScriptedCanvas>> {
+    lua_canvas::ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 0, 0)
+        .unwrap()
+        .shared_cell::<lua_canvas::ScriptedCanvas>()
+        .unwrap()
+}
+
+fn assert_same_canvases(
+    actual: &[Rc<RefCell<lua_canvas::ScriptedCanvas>>],
+    expected: &[Rc<RefCell<lua_canvas::ScriptedCanvas>>],
+) {
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        assert!(Rc::ptr_eq(a, b));
+    }
 }
 
 #[test]
@@ -29,9 +42,9 @@ fn open_canvas_frames_are_reclaimed_per_call_not_wholesale() {
     context.register_open_canvas_frame(outer.clone());
     let token = context.next_open_canvas_frame_token();
     context.register_open_canvas_frame(inner.clone());
-    assert_eq!(context.take_open_canvas_frames_from(token), vec![inner]);
+    assert_same_canvases(&context.take_open_canvas_frames_from(token), &[inner]);
     assert_eq!(context.open_canvas_frame_count(), 1);
-    assert_eq!(context.take_open_canvas_frames_from(0), vec![outer]);
+    assert_same_canvases(&context.take_open_canvas_frames_from(0), &[outer]);
 }
 
 #[test]
@@ -45,7 +58,7 @@ fn nested_call_swapping_inherited_frame_still_reclaims_its_own() {
     context.unregister_open_canvas_frame(&outer);
     context.register_open_canvas_frame(inner.clone());
     assert_eq!(context.open_canvas_frame_count(), 1);
-    assert_eq!(context.take_open_canvas_frames_from(token), vec![inner]);
+    assert_same_canvases(&context.take_open_canvas_frames_from(token), &[inner]);
     assert_eq!(context.open_canvas_frame_count(), 0);
 }
 
@@ -63,12 +76,12 @@ fn reclaiming_nested_frames_leaves_interleaved_outer_ones() {
     context.unregister_open_canvas_frame(&outer11);
     context.register_open_canvas_frame(inner22.clone());
     context.register_open_canvas_frame(inner23.clone());
-    assert_eq!(
-        context.take_open_canvas_frames_from(token),
-        vec![inner22, inner23]
+    assert_same_canvases(
+        &context.take_open_canvas_frames_from(token),
+        &[inner22, inner23],
     );
     assert_eq!(context.open_canvas_frame_count(), 1);
-    assert_eq!(context.take_open_canvas_frames_from(0), vec![outer12]);
+    assert_same_canvases(&context.take_open_canvas_frames_from(0), &[outer12]);
 }
 
 #[test]
@@ -321,7 +334,8 @@ fn protected_call_reclaims_only_nested_calls_work() {
                 stream.clone(),
                 &RenderPassDesc::default(),
             ));
-            let canvas = lua_canvas::ScriptedCanvas::create(lua, bindings.clone(), 0, 0)?;
+            let canvas = lua_canvas::ScriptedCanvas::create(lua, bindings.clone(), 0, 0)?
+                .shared_cell::<lua_canvas::ScriptedCanvas>()?;
             bindings.register_open_canvas_frame(canvas);
             Ok(())
         })
@@ -342,5 +356,31 @@ fn protected_call_reclaims_only_nested_calls_work() {
             CommandType::beginRenderPass,
             CommandType::finish
         ]
+    );
+}
+
+#[test]
+fn protected_call_reclaims_canvas_frame_and_logs_while_unrelated_app_data_is_borrowed() {
+    let fixture = Fixture::new();
+    let lua = fixture.vm.lua();
+    lua.set_app_data(1_u32);
+    let bindings = fixture.vm.renderer_bindings.clone();
+    let inner = lua
+        .create_function(move |lua, ()| {
+            let canvas = lua_canvas::ScriptedCanvas::create(lua, bindings.clone(), 0, 0)?
+                .shared_cell::<lua_canvas::ScriptedCanvas>()?;
+            bindings.register_open_canvas_frame(canvas);
+            Ok(())
+        })
+        .unwrap();
+
+    let _borrow = lua.app_data_mut::<u32>().unwrap();
+    inner.protected_call::<()>(()).unwrap();
+    drop(_borrow);
+
+    assert_eq!(fixture.vm.renderer_bindings.open_canvas_frame_count(), 0);
+    assert_eq!(
+        &*fixture.errors.borrow(),
+        &["Canvas frame left open at script return. Call canvas:endFrame() before returning."]
     );
 }

@@ -5,11 +5,68 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::luau::{AnyUserData, Error, Lua, Result, UserData, UserDataFields, UserDataMethods};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, Result, with_lent_lua_result, with_lent_vm_result};
 use nux_render_api::{ImageFilter, ImageSampler, ImageWrap, RenderCanvasHandle, RenderImage};
 use nux_runtime::{RuntimeImageAssetOwners, ScriptImage, ScriptImageAssets};
 
 use super::logging_scripting_context::LoggingScriptingContext;
+use super::userdata_tags::{
+    self, HostFn, borrow_tagged, check_tagged_userdata, create_tagged_userdata_vm, get_string_arg,
+    install_marker_tag, install_methods_and_meta_tag, push_cached_method, push_tagged_userdata,
+};
+
+struct ImageTagInstalled;
+
+const IMAGE_METHODS_KEY: &str = "nuxie.image.methods";
+
+fn ensure_image_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<ImageTagInstalled>().is_some() {
+        return Ok(());
+    }
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::IMAGE,
+        IMAGE_METHODS_KEY,
+        &[("view", image_view as HostFn)],
+        &[
+            ("__index", image_index as HostFn),
+            ("__namecall", image_namecall),
+        ],
+    )?;
+    vm.set_app_data(ImageTagInstalled);
+    Ok(())
+}
+
+struct ImageSamplerTagInstalled;
+
+fn ensure_image_sampler_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<ImageSamplerTagInstalled>().is_some() {
+        return Ok(());
+    }
+    install_marker_tag(vm, userdata_tags::IMAGE_SAMPLER)?;
+    vm.set_app_data(ImageSamplerTagInstalled);
+    Ok(())
+}
+
+pub(crate) fn create_scripted_image(lua: &Lua, image: ScriptedImage) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_image_tag(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(image, userdata_tags::IMAGE)
+}
+
+pub(crate) fn create_scripted_image_vm(
+    vm: &mut vm::Vm,
+    image: ScriptedImage,
+) -> std::result::Result<vm::AnyUserData, HostError> {
+    if let Err(error) = ensure_image_tag(vm) {
+        let _ = with_lent_vm_result(vm, || {
+            drop(image);
+            Ok(())
+        });
+        return Err(error.into());
+    }
+    create_tagged_userdata_vm(vm, image, userdata_tags::IMAGE)
+}
 
 #[derive(Clone, Default)]
 struct ScriptedImageAssetOwners(Option<Arc<RuntimeImageAssetOwners>>);
@@ -36,7 +93,6 @@ impl ScriptedImageAssetOwners {
 
 /// One Lua Image wrapper, whether sourced from a File ImageAsset identity,
 /// an already-created render-factory image, or a video's current frame.
-///
 pub(crate) struct ScriptedImage {
     source: ImageSource,
     // Set when this image is a canvas's backing, so Image:view() imports
@@ -149,77 +205,133 @@ impl ScriptedImage {
     }
 }
 
-impl UserData for ScriptedImage {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        // A video with no frame yet is a picture with no size.
-        fields.add_field_method_get("width", |_, this| {
-            Ok(this.current().map_or(0, |image| image.width()))
-        });
-        fields.add_field_method_get("height", |_, this| {
-            Ok(this.current().map_or(0, |image| image.height()))
-        });
-    }
+fn check_image(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedImage>>, HostError> {
+    check_tagged_userdata::<ScriptedImage>(ctx, 1, userdata_tags::IMAGE, "Image")
+}
 
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        // Upstream `image_index` returns `riveImageViewImpl` as a function, so
-        // scripts call `image:view()`.
-        methods.add_function("view", |lua, userdata: AnyUserData| {
-            let this = userdata.borrow::<Self>()?;
+fn image_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_image(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"height".len())? else {
+        return push_cached_method(ctx, IMAGE_METHODS_KEY, key);
+    };
+    match key_bytes.as_slice() {
+        b"width" => {
+            // A video with no frame yet is a picture with no size.
+            // Call host trait methods and drop any temporary `Rc<dyn RenderImage>`
+            // inside the script panic boundary.
+            let width = with_lent_vm_result(ctx, || {
+                let this = borrow_tagged(&cell, "Image")?;
+                Ok(this.current().map_or(0, |image| image.width()))
+            })?;
+            ctx.push(f64::from(width))?;
+            Ok(1)
+        }
+        b"height" => {
+            let height = with_lent_vm_result(ctx, || {
+                let this = borrow_tagged(&cell, "Image")?;
+                Ok(this.current().map_or(0, |image| image.height()))
+            })?;
+            ctx.push(f64::from(height))?;
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, IMAGE_METHODS_KEY, key),
+    }
+}
+
+fn image_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"view" => image_view(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of Image",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+// Upstream `image_index` returns `riveImageViewImpl` as a function, so
+// scripts call `image:view()`.
+fn image_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_image(ctx)?;
+    let view = with_lent_lua_result(ctx, |lua| {
+        let view = {
+            let this = crate::SafeRefCell::safe_borrow(&*cell)?;
             if let Some((mut view, frame)) = this.video_texture_view(lua)? {
                 // The view follows this picture, so a shader set up with it
                 // once keeps sampling the frame on show.
-                view.follows = Some((userdata.clone(), frame));
-                return lua.create_userdata(view);
+                view.follows = Some((Rc::clone(&cell), frame));
+                view
+            } else {
+                let mut view = crate::gpu_canvas::ore::image_texture_view(
+                    lua,
+                    this.render_image()?,
+                    this.source_canvas.as_ref(),
+                    &this.cached_gpu_view,
+                )?;
+                view.charge = this.canvas_charge.clone();
+                view
             }
-            crate::gpu_canvas::ore::image_view(
-                lua,
-                this.render_image()?,
-                this.source_canvas.as_ref(),
-                &this.cached_gpu_view,
-                this.canvas_charge.clone(),
-            )
-        });
-    }
+        };
+        Ok(crate::gpu_canvas::ore::create_texture_view(lua, view)?
+            .raw()
+            .clone())
+    })?;
+    ctx.push(view)?;
+    Ok(1)
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScriptedImageSampler(pub(crate) ImageSampler);
 
-impl UserData for ScriptedImageSampler {}
+fn image_sampler_constructor(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let wrap_x = get_string_arg(ctx, 1)?;
+    let wrap_y = get_string_arg(ctx, 2)?;
+    let filter = get_string_arg(ctx, 3)?;
+    let parse_wrap = |value: &str| match value {
+        "clamp" => Ok(ImageWrap::Clamp),
+        "repeat" => Ok(ImageWrap::Repeat),
+        "mirror" => Ok(ImageWrap::Mirror),
+        other => Err(HostError::new(format!(
+            "'{other}' is not a valid ImageWrap"
+        ))),
+    };
+    let filter = match filter.as_str() {
+        "bilinear" => ImageFilter::Bilinear,
+        "nearest" => ImageFilter::Nearest,
+        other => {
+            return Err(HostError::new(format!(
+                "'{other}' is not a valid ImageFilter"
+            )));
+        }
+    };
+    let sampler = ScriptedImageSampler(ImageSampler {
+        wrap_x: parse_wrap(&wrap_x)?,
+        wrap_y: parse_wrap(&wrap_y)?,
+        filter,
+    });
+    ensure_image_sampler_tag(ctx)?;
+    push_tagged_userdata(ctx, sampler, userdata_tags::IMAGE_SAMPLER)
+}
 
 pub(crate) fn install_image_globals(lua: &Lua) -> Result<()> {
     ScriptedImageAssetOwners::install(lua);
     if lua.app_data_ref::<ScriptedImageAssets>().is_none() {
         lua.set_app_data(ScriptedImageAssets::default());
     }
-    lua.globals().set(
-        "ImageSampler",
-        lua.create_function(|lua, (wrap_x, wrap_y, filter): (String, String, String)| {
-            let parse_wrap = |value: &str| match value {
-                "clamp" => Ok(ImageWrap::Clamp),
-                "repeat" => Ok(ImageWrap::Repeat),
-                "mirror" => Ok(ImageWrap::Mirror),
-                other => Err(Error::runtime(format!(
-                    "'{other}' is not a valid ImageWrap"
-                ))),
-            };
-            let filter = match filter.as_str() {
-                "bilinear" => ImageFilter::Bilinear,
-                "nearest" => ImageFilter::Nearest,
-                other => {
-                    return Err(Error::runtime(format!(
-                        "'{other}' is not a valid ImageFilter"
-                    )));
-                }
-            };
-            lua.create_userdata(ScriptedImageSampler(ImageSampler {
-                wrap_x: parse_wrap(&wrap_x)?,
-                wrap_y: parse_wrap(&wrap_y)?,
-                filter,
-            }))
-        })?,
-    )?;
-    Ok(())
+    lua.with_vm(|vm| {
+        let ctor = userdata_tags::create_guarded_host_function(
+            vm,
+            "ImageSampler",
+            image_sampler_constructor,
+        )?;
+        vm.globals()?.raw_set(vm, "ImageSampler", ctor)?;
+        Ok(())
+    })
 }
 
 pub(super) fn set_image_asset_owners(lua: &Lua, owners: Arc<RuntimeImageAssetOwners>) {
@@ -259,10 +371,7 @@ pub(super) fn report_image_lookup_miss(lua: &Lua, name: &str, undecoded: bool) {
     {
         return;
     }
-    let Some(logging) = lua
-        .app_data_ref::<LoggingScriptingContext>()
-        .map(|logging| logging.clone())
-    else {
+    let Some(logging) = LoggingScriptingContext::for_lua(lua) else {
         return;
     };
     if undecoded {
@@ -319,10 +428,7 @@ pub(crate) fn report_shader_lookup_miss(lua: &Lua, name: &str, reason: &str) {
     {
         return;
     }
-    let Some(logging) = lua
-        .app_data_ref::<LoggingScriptingContext>()
-        .map(|logging| logging.clone())
-    else {
+    let Some(logging) = LoggingScriptingContext::for_lua(lua) else {
         return;
     };
     logging.print_warning(format!("context:shader(\"{name}\") is nil: {reason}").as_bytes());
@@ -330,7 +436,7 @@ pub(crate) fn report_shader_lookup_miss(lua: &Lua, name: &str, reason: &str) {
 
 pub(super) fn create_asset_image(lua: &Lua, image: ScriptImage) -> Result<Option<AnyUserData>> {
     ScriptedImage::from_asset(lua, image)
-        .map(|image| lua.create_userdata(image))
+        .map(|image| create_scripted_image(lua, image))
         .transpose()
 }
 
@@ -454,11 +560,11 @@ mod tests {
         vm.install_render_factory(&mut factory).unwrap();
         vm.install_rive_globals().unwrap();
         let lua = vm.lua();
-        let image = lua
-            .create_userdata(ScriptedImage::from_render_image_rc(Rc::new(
-                TestImage::default(),
-            )))
-            .unwrap();
+        let image = create_scripted_image(
+            lua,
+            ScriptedImage::from_render_image_rc(Rc::new(TestImage::default())),
+        )
+        .unwrap();
         lua.globals().set("image", image).unwrap();
 
         assert_eq!(lua.load("return image.width").eval::<u32>().unwrap(), 7);
@@ -493,9 +599,10 @@ mod tests {
         lua.globals()
             .set(
                 "image",
-                lua.create_userdata(ScriptedImage::from_render_image(Box::new(
-                    TestImage::default(),
-                )))
+                create_scripted_image(
+                    &lua,
+                    ScriptedImage::from_render_image(Box::new(TestImage::default())),
+                )
                 .unwrap(),
             )
             .unwrap();

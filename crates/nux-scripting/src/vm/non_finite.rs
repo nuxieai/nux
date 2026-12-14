@@ -46,8 +46,18 @@ struct NonFiniteReports(Rc<RefCell<BTreeSet<(String, &'static str)>>>);
 
 /// Logs, once per script line and call, that `call` was skipped
 /// because `what` holds a number that is not finite.
+#[allow(dead_code)]
 pub(super) fn report_skipped_call(lua: &Lua, call: &'static str, what: &str) {
     report_non_finite(lua, call, "drew nothing", what);
+}
+
+/// Direct `vm::Vm` counterpart of [`report_skipped_call`] for `HostCtx` bindings.
+pub(super) fn report_skipped_call_vm(
+    vm: &mut crate::luau::vm::Vm,
+    call: &'static str,
+    what: &str,
+) -> std::result::Result<(), crate::luau::vm::HostError> {
+    report_non_finite_vm(vm, call, "drew nothing", what)
 }
 
 /// Logs, once per script line and call, what became of `call` because
@@ -87,6 +97,10 @@ fn prepare_non_finite_warning(
     outcome: &str,
     what: &str,
 ) -> Option<(LoggingScriptingContext, String)> {
+    // Resolve the logging sink before marking this call site as reported so a
+    // call made without an available sink never permanently silences later
+    // warnings at the same site.
+    let logging = crate::luau::facade_app_data::<LoggingScriptingContext>(vm)?;
     let location = caller_location_vm(vm);
     let reports = match vm.app_data::<NonFiniteReports>() {
         Some(reports) => (*reports).clone(),
@@ -104,7 +118,6 @@ fn prepare_non_finite_warning(
             return None;
         }
     }
-    let logging = (*vm.app_data::<LoggingScriptingContext>()?).clone();
     let message = format!(
         "{location}: {call} {outcome}: {what} is not a finite number. \
          A division by a time of 0, such as advance's seconds or the time between two \

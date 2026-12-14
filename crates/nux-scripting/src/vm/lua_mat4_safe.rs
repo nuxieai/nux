@@ -14,10 +14,7 @@ use super::{
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{Lua, Result};
 
-/// `LUA_T_COUNT + 62`, as upstream computes it (`LUA_T_COUNT`
-/// is `LUA_TDEADKEY`, 14). Keep in step with `ScriptedMat4::luaTag` in
-/// `rive_lua_libs.hpp`.
-const MAT4_USERDATA_TAG: u8 = 14 + 62;
+const MAT4_USERDATA_TAG: u8 = crate::vm::userdata_tags::MAT4;
 
 /// The debug name the vendored binding's functions carried (its
 /// `create_c_function`), which argument errors print; kept so they print
@@ -30,7 +27,12 @@ pub(in crate::vm) fn install_mat4_global(lua: &Lua) -> Result<()> {
     lua.with_vm(|vm| install(vm).map_err(crate::luau::Error::from))
 }
 
-fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+struct Mat4TagInstalled;
+
+fn ensure_mat4_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<Mat4TagInstalled>().is_some() {
+        return Ok(());
+    }
     // One metatable for the tag; every result carries only its 64 bytes.
     let metatable = vm.create_table()?;
     for (name, function) in [
@@ -44,8 +46,14 @@ fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         metatable.set(vm, name, f)?;
     }
     metatable.set_readonly(vm, true)?;
-    vm.set_tag_metatable(MAT4_USERDATA_TAG, Some(&metatable))?;
+    crate::vm::userdata_tags::install_builtin_tag_metatable(vm, MAT4_USERDATA_TAG, &metatable)?;
     register_direct_fields(vm)?;
+    vm.set_app_data(Mat4TagInstalled);
+    Ok(())
+}
+
+fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    ensure_mat4_tag(vm)?;
 
     let table = vm.create_table()?;
     for (name, function) in [

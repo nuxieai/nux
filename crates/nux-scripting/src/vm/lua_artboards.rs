@@ -3,20 +3,116 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::luau::{
-    AnyUserData, Error, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value,
-    Vector as LuaVector,
-};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, Result, with_lent_lua_result, with_lent_vm_result};
 use nux_runtime::{ScriptAnimation, ScriptAnimationTime, ScriptArtboard, ScriptMethod, ScriptNode};
 
 use nux_runtime::source::math::raw_path::RawPath;
 
-use super::lua_mat2d::{ScriptedMat2D, create_mat2d_userdata};
-use super::lua_paint::create_scripted_paint_data;
-use super::lua_path::{ScriptedPath, create_scripted_path};
+use super::lua_input::ScriptedScrollEvent;
+use super::lua_mat2d::{ScriptedMat2D, ensure_mat2d_tag, push_mat2d};
+use super::lua_paint::create_scripted_paint_data_vm;
+use super::lua_path::{ScriptedPath, create_scripted_path_vm};
 use super::lua_renderer::ScriptedRenderer;
 use super::lua_renderer_library::RendererBindings;
-use super::view_model::{create_scripted_view_model, model_from_table};
+use super::userdata_tags::{
+    self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata,
+    create_tagged_userdata_vm, get_arg, get_string_arg, install_methods_and_meta_tag,
+    push_cached_method, push_tagged_userdata,
+};
+use super::view_model::create_scripted_view_model;
+
+const ANIMATION_METHODS_KEY: &str = "nuxie.animation.methods";
+const ARTBOARD_METHODS_KEY: &str = "nuxie.artboard.methods";
+const NODE_METHODS_KEY: &str = "nuxie.node.methods";
+
+struct ArtboardTagsInstalled;
+
+fn ensure_artboard_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<ArtboardTagsInstalled>().is_some() {
+        return Ok(());
+    }
+    ensure_mat2d_tag(vm)?;
+
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::ANIMATION,
+        ANIMATION_METHODS_KEY,
+        &[
+            ("advance", animation_advance as HostFn),
+            ("setTime", animation_set_time),
+            ("setTimeFrames", animation_set_time_frames),
+            ("setTimePercentage", animation_set_time_percentage),
+        ],
+        &[
+            ("__index", animation_index as HostFn),
+            ("__namecall", animation_namecall),
+        ],
+    )?;
+    vm.register_direct_fields::<ScriptedAnimation>(
+        userdata_tags::ANIMATION,
+        &[("duration", |a| f64::from(a.animation.duration()))],
+    )?;
+
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::ARTBOARD,
+        ARTBOARD_METHODS_KEY,
+        &[
+            ("bounds", artboard_bounds as HostFn),
+            ("addToPath", artboard_add_to_path),
+            ("pointerDown", artboard_pointer_down),
+            ("pointerMove", artboard_pointer_move),
+            ("pointerUp", artboard_pointer_up),
+            ("pointerExit", artboard_pointer_exit),
+            ("gamepadConnected", artboard_gamepad_connected),
+            ("gamepadEvent", artboard_gamepad_event),
+            ("gamepadDisconnected", artboard_gamepad_disconnected),
+            ("pointerScroll", artboard_pointer_scroll),
+            ("instance", artboard_instance),
+            ("advance", artboard_advance),
+            ("animation", artboard_animation),
+            ("node", artboard_node),
+            ("propertyKey", artboard_property_key),
+            ("drawModulated", artboard_draw_modulated),
+            ("draw", artboard_draw),
+        ],
+        &[
+            ("__index", artboard_index as HostFn),
+            ("__newindex", artboard_newindex),
+            ("__namecall", artboard_namecall),
+        ],
+    )?;
+
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::NODE,
+        NODE_METHODS_KEY,
+        &[
+            ("decompose", node_decompose as HostFn),
+            ("asPath", node_as_path),
+            ("asPaint", node_as_paint),
+        ],
+        &[
+            ("__index", node_index as HostFn),
+            ("__newindex", node_newindex),
+            ("__namecall", node_namecall),
+        ],
+    )?;
+    vm.register_direct_fields::<ScriptedNode>(
+        userdata_tags::NODE,
+        &[
+            ("x", |n| f64::from(n.node.x())),
+            ("y", |n| f64::from(n.node.y())),
+            ("rotation", |n| f64::from(n.node.rotation())),
+            ("scaleX", |n| f64::from(n.node.scale_x())),
+            ("scaleY", |n| f64::from(n.node.scale_y())),
+        ],
+    )?;
+
+    vm.set_app_data(ArtboardTagsInstalled);
+    Ok(())
+}
 
 impl RendererBindings {
     pub(crate) fn create_scripted_artboard(
@@ -24,8 +120,17 @@ impl RendererBindings {
         lua: &Lua,
         artboard: Box<dyn ScriptArtboard>,
     ) -> Result<AnyUserData> {
-        lua.create_userdata(ScriptedArtboard::new(artboard, self.clone()))
+        lua.with_vm(|vm| ensure_artboard_tags(vm).map_err(Error::from))?;
+        lua.create_tagged_userdata(
+            ScriptedArtboard::new(artboard, self.clone()),
+            userdata_tags::ARTBOARD,
+        )
     }
+}
+
+pub(super) fn create_scripted_node_userdata(lua: &Lua, node: ScriptedNode) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_artboard_tags(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(node, userdata_tags::NODE)
 }
 
 struct ScriptedArtboardOwner {
@@ -49,12 +154,12 @@ struct LiveArtboardInstances(Rc<Cell<usize>>);
 struct ArtboardInstanceSlot(Rc<Cell<usize>>);
 
 impl ArtboardInstanceSlot {
-    fn admit(lua: &Lua) -> Result<Self> {
-        let live = match lua.try_app_data_ref::<LiveArtboardInstances>()? {
-            Some(live) => live.clone(),
+    fn admit_vm(vm: &mut vm::Vm) -> std::result::Result<Self, HostError> {
+        let live = match vm.app_data::<LiveArtboardInstances>() {
+            Some(live) => (*live).clone(),
             None => {
                 let live = LiveArtboardInstances::default();
-                lua.try_set_app_data(live.clone())?;
+                vm.set_app_data(live.clone());
                 live
             }
         };
@@ -62,7 +167,8 @@ impl ArtboardInstanceSlot {
         if count >= MAX_ARTBOARD_INSTANCES {
             return Err(Error::runtime(format!(
                 "script VM may hold at most {MAX_ARTBOARD_INSTANCES} artboard instances"
-            )));
+            ))
+            .into_host());
         }
         live.0.set(count.saturating_add(1));
         Ok(Self(live.0))
@@ -78,43 +184,12 @@ impl Drop for ArtboardInstanceSlot {
 struct ScriptedArtboard {
     owner: Rc<ScriptedArtboardOwner>,
     bindings: RendererBindings,
-    data: RefCell<Option<Value>>,
+    data: RefCell<Option<vm::Value>>,
 }
 
 struct ScriptedAnimation {
     owner: Rc<ScriptedArtboardOwner>,
     animation: ScriptAnimation,
-}
-
-impl UserData for ScriptedAnimation {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("duration", |_, this| Ok(this.animation.duration()));
-    }
-
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("advance", |_, this, seconds: f32| {
-            let mut animation = this.animation.clone();
-            this.owner
-                .artboard
-                .retained_handle()
-                .advance_animation(&mut animation, seconds)
-                .map_err(|error| Error::runtime(error.to_string()))
-        });
-        for (name, mode) in [
-            ("setTime", ScriptAnimationTime::Seconds),
-            ("setTimeFrames", ScriptAnimationTime::Frames),
-            ("setTimePercentage", ScriptAnimationTime::Percentage),
-        ] {
-            methods.add_method(name, move |_, this, value: f32| {
-                let mut animation = this.animation.clone();
-                this.owner
-                    .artboard
-                    .retained_handle()
-                    .set_animation_time(&mut animation, value, mode)
-                    .map_err(|error| Error::runtime(error.to_string()))
-            });
-        }
-    }
 }
 
 impl ScriptedArtboard {
@@ -137,202 +212,556 @@ impl ScriptedArtboard {
     }
 }
 
-impl UserData for ScriptedArtboard {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("width", |_, this| Ok(this.owner.artboard.width()));
-        fields.add_field_method_set("width", |_, this, value: f32| {
-            this.owner.artboard.retained_handle().set_width(value);
-            Ok(())
-        });
-        fields.add_field_method_get("height", |_, this| Ok(this.owner.artboard.height()));
-        fields.add_field_method_set("height", |_, this, value: f32| {
-            this.owner.artboard.retained_handle().set_height(value);
-            Ok(())
-        });
-        fields.add_field_method_get("frameOrigin", |_, this| {
-            Ok(this.owner.artboard.frame_origin())
-        });
-        fields.add_field_method_set("frameOrigin", |_, this, value: bool| {
-            this.owner
-                .artboard
-                .retained_handle()
-                .set_frame_origin(value);
-            Ok(())
-        });
-        fields.add_field_method_get("data", |lua, this| {
-            if let Some(data) = crate::SafeRefCell::safe_borrow(&this.data)?.as_ref() {
-                return Ok(data.clone());
-            }
-            let data = match this.owner.artboard.data() {
-                Some(model) => Value::Table(create_scripted_view_model(lua, model)?),
-                None => Value::Nil,
-            };
-            *crate::SafeRefCell::safe_borrow_mut(&this.data)? = Some(data.clone());
-            Ok(data)
-        });
-    }
+// ---- ScriptedAnimation -----------------------------------------------------
 
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("bounds", |_, this, ()| {
-            let bounds = this.owner.artboard.bounds();
-            Ok((
-                LuaVector::new(bounds.min_x, bounds.min_y, 0.0),
-                LuaVector::new(bounds.max_x, bounds.max_y, 0.0),
-            ))
-        });
-        methods.add_method(
-            "addToPath",
-            |lua, this, (path, transform): (AnyUserData, Option<AnyUserData>)| {
-                let transform = transform
-                    .as_ref()
-                    .map(|transform| transform.borrow::<ScriptedMat2D>().map(|value| value.0))
-                    .transpose()?;
-                let mut path = path.borrow_mut::<ScriptedPath>()?;
-                // What the artboard adds, measured on an empty path: the
-                // grown path must fit the budget before it grows.
-                let mut added = nux_render_api::RawPath::default();
-                this.owner
-                    .artboard
-                    .retained_handle()
-                    .add_to_path(&mut added, transform)
-                    .map_err(|error| Error::runtime(error.to_string()))?;
-                // Charged and reserved before the path grows, as every path
-                // command is (one more move, which a command after a closed
-                // contour injects); the measured commands are then appended
-                // as commands, without rebuilding the path.
-                path.reserve(
-                    lua,
-                    added.verbs().len().saturating_add(1),
-                    added.points().len().saturating_add(1),
-                )?;
-                append_commands(&mut path.raw_path, &added);
-                path.mark_dirty();
-                Ok(())
-            },
-        );
-        for method in [
-            ScriptMethod::PointerDown,
-            ScriptMethod::PointerMove,
-            ScriptMethod::PointerUp,
-            ScriptMethod::PointerExit,
-            ScriptMethod::GamepadConnected,
-            ScriptMethod::GamepadEvent,
-            ScriptMethod::GamepadDisconnected,
-        ] {
-            methods.add_method(method.as_str(), move |_, this, event: AnyUserData| {
-                let invocation =
-                    super::listener_invocation::artboard_input_invocation(method, &event)?;
-                this.owner
-                    .artboard
-                    .retained_handle()
-                    .dispatch_input(method, &invocation)
-                    .map_err(|error| Error::runtime(error.to_string()))
-            });
+fn check_animation(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedAnimation>>, HostError> {
+    check_tagged_userdata::<ScriptedAnimation>(ctx, 1, userdata_tags::ANIMATION, "Animation")
+}
+
+fn animation_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_animation(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(bytes) = userdata_tags::short_key_bytes(ctx, &key, b"duration".len())? else {
+        return push_cached_method(ctx, ANIMATION_METHODS_KEY, key);
+    };
+    match bytes.as_slice() {
+        b"duration" => {
+            let duration = borrow_tagged(&cell, "Animation")?.animation.duration();
+            ctx.push(f64::from(duration))?;
+            Ok(1)
         }
-        methods.add_method("pointerScroll", |_, this, event: AnyUserData| {
-            let event = event.borrow::<super::lua_input::ScriptedScrollEvent>()?;
-            this.owner
-                .artboard
-                .retained_handle()
-                .dispatch_scroll(
-                    event.id,
-                    event.position.x,
-                    event.position.y,
-                    event.event,
-                    event.timestamp,
-                )
-                .map_err(|error| Error::runtime(error.to_string()))
-        });
-        methods.add_method("instance", |lua, this, view_model: Option<Table>| {
-            let view_model = view_model.as_ref().map(model_from_table).transpose()?;
-            let slot = ArtboardInstanceSlot::admit(lua)?;
-            let instance = this.bindings.with_factory(|factory| {
-                this.owner
+        _ => push_cached_method(ctx, ANIMATION_METHODS_KEY, key),
+    }
+}
+
+fn animation_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"advance" => animation_advance(ctx),
+        b"setTime" => animation_set_time(ctx),
+        b"setTimeFrames" => animation_set_time_frames(ctx),
+        b"setTimePercentage" => animation_set_time_percentage(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of Animation",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+fn animation_advance(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_animation(ctx)?;
+    let seconds = get_arg::<f32>(ctx, 2)?;
+    let (owner, mut animation) = {
+        let this = borrow_tagged(&cell, "Animation")?;
+        (Rc::clone(&this.owner), this.animation.clone())
+    };
+    let advanced = with_lent_vm_result(ctx, || {
+        owner
+            .artboard
+            .retained_handle()
+            .advance_animation(&mut animation, seconds)
+            .map_err(|error| Error::runtime(error.to_string()).into_host())
+    })?;
+    ctx.push(advanced)?;
+    Ok(1)
+}
+
+fn animation_set_time_mode(
+    ctx: &mut HostCtx<'_>,
+    mode: ScriptAnimationTime,
+) -> std::result::Result<usize, HostError> {
+    let cell = check_animation(ctx)?;
+    let value = get_arg::<f32>(ctx, 2)?;
+    let (owner, mut animation) = {
+        let this = borrow_tagged(&cell, "Animation")?;
+        (Rc::clone(&this.owner), this.animation.clone())
+    };
+    with_lent_vm_result(ctx, || {
+        owner
+            .artboard
+            .retained_handle()
+            .set_animation_time(&mut animation, value, mode)
+            .map_err(|error| Error::runtime(error.to_string()).into_host())
+    })?;
+    Ok(0)
+}
+
+fn animation_set_time(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    animation_set_time_mode(ctx, ScriptAnimationTime::Seconds)
+}
+
+fn animation_set_time_frames(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    animation_set_time_mode(ctx, ScriptAnimationTime::Frames)
+}
+
+fn animation_set_time_percentage(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    animation_set_time_mode(ctx, ScriptAnimationTime::Percentage)
+}
+
+// ---- ScriptedArtboard ------------------------------------------------------
+
+fn check_artboard(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedArtboard>>, HostError> {
+    check_tagged_userdata::<ScriptedArtboard>(ctx, 1, userdata_tags::ARTBOARD, "Artboard")
+}
+
+fn artboard_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(bytes) = userdata_tags::short_key_bytes(ctx, &key, b"frameOrigin".len())? else {
+        return push_cached_method(ctx, ARTBOARD_METHODS_KEY, key);
+    };
+    match bytes.as_slice() {
+        b"width" => {
+            let this = borrow_tagged(&cell, "Artboard")?;
+            let owner = Rc::clone(&this.owner);
+            let width = with_lent_vm_result(ctx, || Ok(owner.artboard.width()))?;
+            drop(this);
+            ctx.push(f64::from(width))?;
+            Ok(1)
+        }
+        b"height" => {
+            let this = borrow_tagged(&cell, "Artboard")?;
+            let owner = Rc::clone(&this.owner);
+            let height = with_lent_vm_result(ctx, || Ok(owner.artboard.height()))?;
+            drop(this);
+            ctx.push(f64::from(height))?;
+            Ok(1)
+        }
+        b"frameOrigin" => {
+            let this = borrow_tagged(&cell, "Artboard")?;
+            let owner = Rc::clone(&this.owner);
+            let origin = with_lent_vm_result(ctx, || Ok(owner.artboard.frame_origin()))?;
+            drop(this);
+            ctx.push(origin)?;
+            Ok(1)
+        }
+        b"data" => {
+            let this = borrow_tagged(&cell, "Artboard")?;
+            let cached = {
+                let slot = crate::SafeRefCell::safe_borrow(&this.data).map_err(Error::into_host)?;
+                slot.clone()
+            };
+            if let Some(cloned) = cached {
+                drop(this);
+                ctx.push(cloned)?;
+                return Ok(1);
+            }
+            let owner = Rc::clone(&this.owner);
+            let model = with_lent_vm_result(ctx, || Ok(owner.artboard.data()))?;
+            let data = match model {
+                Some(model) => with_lent_lua_result(ctx, |lua| {
+                    Ok(vm::Value::Table(
+                        create_scripted_view_model(lua, model)?.raw()?.clone(),
+                    ))
+                })?,
+                None => vm::Value::Nil,
+            };
+            *crate::SafeRefCell::safe_borrow_mut(&this.data).map_err(Error::into_host)? =
+                Some(data.clone());
+            drop(this);
+            ctx.push(data)?;
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, ARTBOARD_METHODS_KEY, key),
+    }
+}
+
+fn artboard_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let key = ctx.value(2)?;
+    let vm::Value::String(s) = key else {
+        return Err(HostError::new(
+            "attempt to assign to invalid field of Artboard",
+        ));
+    };
+    let bytes = s.as_bytes(ctx)?;
+    match bytes.as_slice() {
+        b"width" => {
+            let value = get_arg::<f32>(ctx, 3)?;
+            let this = borrow_tagged_mut(&cell, "Artboard")?;
+            let owner = Rc::clone(&this.owner);
+            with_lent_vm_result(ctx, || {
+                owner.artboard.retained_handle().set_width(value);
+                Ok(())
+            })?;
+            Ok(0)
+        }
+        b"height" => {
+            let value = get_arg::<f32>(ctx, 3)?;
+            let this = borrow_tagged_mut(&cell, "Artboard")?;
+            let owner = Rc::clone(&this.owner);
+            with_lent_vm_result(ctx, || {
+                owner.artboard.retained_handle().set_height(value);
+                Ok(())
+            })?;
+            Ok(0)
+        }
+        b"frameOrigin" => {
+            let value = get_arg::<bool>(ctx, 3)?;
+            let this = borrow_tagged_mut(&cell, "Artboard")?;
+            let owner = Rc::clone(&this.owner);
+            with_lent_vm_result(ctx, || {
+                owner.artboard.retained_handle().set_frame_origin(value);
+                Ok(())
+            })?;
+            Ok(0)
+        }
+        _ => Err(HostError::new(format!(
+            "cannot assign to field '{}' of Artboard",
+            String::from_utf8_lossy(&bytes)
+        ))),
+    }
+}
+
+fn artboard_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"bounds" => artboard_bounds(ctx),
+        b"addToPath" => artboard_add_to_path(ctx),
+        b"pointerDown" => artboard_pointer_down(ctx),
+        b"pointerMove" => artboard_pointer_move(ctx),
+        b"pointerUp" => artboard_pointer_up(ctx),
+        b"pointerExit" => artboard_pointer_exit(ctx),
+        b"gamepadConnected" => artboard_gamepad_connected(ctx),
+        b"gamepadEvent" => artboard_gamepad_event(ctx),
+        b"gamepadDisconnected" => artboard_gamepad_disconnected(ctx),
+        b"pointerScroll" => artboard_pointer_scroll(ctx),
+        b"instance" => artboard_instance(ctx),
+        b"advance" => artboard_advance(ctx),
+        b"animation" => artboard_animation(ctx),
+        b"node" => artboard_node(ctx),
+        b"propertyKey" => artboard_property_key(ctx),
+        b"drawModulated" => artboard_draw_modulated(ctx),
+        b"draw" => artboard_draw(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of Artboard",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+fn artboard_bounds(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let bounds = with_lent_vm_result(ctx, || Ok(owner.artboard.bounds()))?;
+    drop(this);
+    ctx.push([bounds.min_x, bounds.min_y, 0.0_f32])?;
+    ctx.push([bounds.max_x, bounds.max_y, 0.0_f32])?;
+    Ok(2)
+}
+
+fn artboard_add_to_path(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let path_cell = check_tagged_userdata::<ScriptedPath>(ctx, 2, userdata_tags::PATH, "Path")?;
+    let transform = match ctx.value(3)? {
+        vm::Value::Nil => None,
+        vm::Value::UserData(ud) => {
+            let mat_cell = ud.cell::<ScriptedMat2D>(ctx)?;
+            Some(borrow_tagged(&mat_cell, "Mat2D")?.0)
+        }
+        _ => return Err(ctx.type_error(3, "Mat2D")),
+    };
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    // Hold the destination Path's exclusive borrow across the host call so a
+    // re-entrant `ScriptArtboard::add_to_path` callback cannot reset or mutate
+    // the path before the measured geometry is appended.
+    let mut path = borrow_tagged_mut(&path_cell, "Path")?;
+    // What the artboard adds, measured on an empty path: the grown path must
+    // fit the budget before it grows.
+    let mut added = nux_render_api::RawPath::default();
+    with_lent_vm_result(ctx, || {
+        owner
+            .artboard
+            .retained_handle()
+            .add_to_path(&mut added, transform)
+            .map_err(|error| Error::runtime(error.to_string()).into_host())
+    })?;
+    // Charged and reserved before the path grows, as every path command is
+    // (one more move, which a command after a closed contour injects); the
+    // measured commands are then appended as commands, without rebuilding
+    // the path.
+    path.reserve_vm(
+        ctx,
+        added.verbs().len().saturating_add(1),
+        added.points().len().saturating_add(1),
+    )
+    .map_err(Error::into_host)?;
+    append_commands(&mut path.raw_path, &added);
+    path.mark_dirty();
+    Ok(0)
+}
+
+fn artboard_dispatch_input(
+    ctx: &mut HostCtx<'_>,
+    method: ScriptMethod,
+) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let event = match ctx.value(2)? {
+        vm::Value::UserData(ud) => ud,
+        _ => return Err(ctx.type_error(2, "userdata")),
+    };
+    let invocation = super::listener_invocation::artboard_input_invocation_vm(method, &event)
+        .map_err(Error::into_host)?;
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let result = with_lent_vm_result(ctx, || {
+        owner
+            .artboard
+            .retained_handle()
+            .dispatch_input(method, &invocation)
+            .map_err(|error| Error::runtime(error.to_string()).into_host())
+    })?;
+    drop(this);
+    ctx.push(f64::from(result))?;
+    Ok(1)
+}
+
+fn artboard_pointer_down(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    artboard_dispatch_input(ctx, ScriptMethod::PointerDown)
+}
+
+fn artboard_pointer_move(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    artboard_dispatch_input(ctx, ScriptMethod::PointerMove)
+}
+
+fn artboard_pointer_up(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    artboard_dispatch_input(ctx, ScriptMethod::PointerUp)
+}
+
+fn artboard_pointer_exit(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    artboard_dispatch_input(ctx, ScriptMethod::PointerExit)
+}
+
+fn artboard_gamepad_connected(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    artboard_dispatch_input(ctx, ScriptMethod::GamepadConnected)
+}
+
+fn artboard_gamepad_event(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    artboard_dispatch_input(ctx, ScriptMethod::GamepadEvent)
+}
+
+fn artboard_gamepad_disconnected(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    artboard_dispatch_input(ctx, ScriptMethod::GamepadDisconnected)
+}
+
+fn artboard_pointer_scroll(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let event_cell = check_tagged_userdata::<ScriptedScrollEvent>(
+        ctx,
+        2,
+        userdata_tags::SCROLL_EVENT,
+        "ScrollEvent",
+    )?;
+    let (id, x, y, scroll_event, timestamp) = {
+        let event = borrow_tagged(&event_cell, "ScrollEvent")?;
+        (
+            event.id,
+            event.position.x,
+            event.position.y,
+            event.event,
+            event.timestamp,
+        )
+    };
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let result = with_lent_vm_result(ctx, || {
+        owner
+            .artboard
+            .retained_handle()
+            .dispatch_scroll(id, x, y, scroll_event, timestamp)
+            .map_err(|error| Error::runtime(error.to_string()).into_host())
+    })?;
+    drop(this);
+    ctx.push(f64::from(result))?;
+    Ok(1)
+}
+
+fn artboard_instance(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let view_model = match ctx.value(2)? {
+        vm::Value::Nil => None,
+        vm::Value::Table(table) => Some(table),
+        _ => return Err(ctx.type_error(2, "table")),
+    };
+    let view_model = if view_model.is_some() {
+        return Err(Error::runtime("ViewModel scripting is retired in nux-engine").into_host());
+    } else {
+        None
+    };
+    let slot = ArtboardInstanceSlot::admit_vm(ctx)?;
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let (owner, bindings) = (Rc::clone(&this.owner), this.bindings.clone());
+    let instance = with_lent_vm_result(ctx, || {
+        bindings
+            .with_factory(|factory| {
+                owner
                     .artboard
                     .instance_with_factory(view_model, factory)
                     .map_err(|error| Error::runtime(error.to_string()))
-            })?;
-            lua.create_userdata(ScriptedArtboard::owned(
-                ScriptedArtboardOwner {
-                    artboard: instance,
-                    _slot: Some(slot),
-                },
-                this.bindings.clone(),
-            ))
-        });
-        methods.add_method("advance", |_, this, seconds: f32| {
-            this.owner
-                .artboard
-                .retained_handle()
-                .advance(seconds)
-                .map_err(|error| Error::runtime(error.to_string()))
-        });
-        methods.add_method("animation", |lua, this, name: String| {
-            let animation = this
-                .owner
-                .artboard
-                .animation(&name)
-                .map_err(|error| Error::runtime(error.to_string()))?;
-            Ok(match animation {
-                Some(animation) => Value::UserData(lua.create_userdata(ScriptedAnimation {
-                    owner: Rc::clone(&this.owner),
-                    animation,
-                })?),
-                None => Value::Nil,
             })
-        });
-        methods.add_method("node", |lua, this, name: String| {
-            let node = this
-                .owner
-                .artboard
-                .node(&name)
-                .map_err(|error| Error::runtime(error.to_string()))?;
-            Ok(match node {
-                Some(node) => Value::UserData(lua.create_userdata(ScriptedNode {
-                    node,
-                    owner: Some(this.owner.clone()),
-                })?),
-                None => Value::Nil,
-            })
-        });
-        methods.add_method("propertyKey", |_, this, name: crate::luau::LuaString| {
-            Ok(this.owner.artboard.property_key(&name.as_bytes()))
-        });
-        methods.add_method_lent(
-            "drawModulated",
-            |_, this, loan, (renderer, key): (AnyUserData, u32)| {
-                let scripted_renderer = renderer.borrow::<ScriptedRenderer>()?;
-                scripted_renderer.bindings.with_factory(|factory| {
-                    scripted_renderer.with_renderer_mut(loan, |renderer| {
-                        this.owner
-                            .artboard
-                            .retained_handle()
-                            .draw_modulated(factory, renderer, key)
-                            .map_err(|error| Error::runtime(error.to_string()))
-                    })
-                })
+            .map_err(Error::into_host)
+    })?;
+    drop(this);
+    let scripted = ScriptedArtboard::owned(
+        ScriptedArtboardOwner {
+            artboard: instance,
+            _slot: Some(slot),
+        },
+        bindings,
+    );
+    push_tagged_userdata(ctx, scripted, userdata_tags::ARTBOARD)
+}
+
+fn artboard_advance(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let seconds = get_arg::<f32>(ctx, 2)?;
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let advanced = with_lent_vm_result(ctx, || {
+        owner
+            .artboard
+            .retained_handle()
+            .advance(seconds)
+            .map_err(|error| Error::runtime(error.to_string()).into_host())
+    })?;
+    drop(this);
+    ctx.push(advanced)?;
+    Ok(1)
+}
+
+fn artboard_animation(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let name = get_string_arg(ctx, 2)?;
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let animation = with_lent_vm_result(ctx, || {
+        owner
+            .artboard
+            .animation(&name)
+            .map_err(|error| Error::runtime(error.to_string()).into_host())
+    })?;
+    drop(this);
+    match animation {
+        Some(animation) => push_tagged_userdata(
+            ctx,
+            ScriptedAnimation { owner, animation },
+            userdata_tags::ANIMATION,
+        ),
+        None => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
+        }
+    }
+}
+
+fn artboard_node(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let name = get_string_arg(ctx, 2)?;
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let node = with_lent_vm_result(ctx, || {
+        owner
+            .artboard
+            .node(&name)
+            .map_err(|error| Error::runtime(error.to_string()).into_host())
+    })?;
+    drop(this);
+    match node {
+        Some(node) => push_tagged_userdata(
+            ctx,
+            ScriptedNode {
+                node,
+                owner: Some(owner),
             },
-        );
-        methods.add_method_lent("draw", |lua, this, loan, (renderer, visitor, context): (AnyUserData, Option<crate::luau::Function>, Value)| {
-            let scripted_renderer = renderer.borrow::<ScriptedRenderer>()?;
-            if let Some(visitor) = visitor {
-                {
-                    let _ = (lua, visitor, context);
-                    return Err(Error::runtime("artboard draw visitor is not supported"));
-                }
-            }
-            scripted_renderer.bindings.with_factory(|factory| {
+            userdata_tags::NODE,
+        ),
+        None => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
+        }
+    }
+}
+
+fn artboard_property_key(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let bytes = get_arg::<Vec<u8>>(ctx, 2)?;
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let key = with_lent_vm_result(ctx, || Ok(owner.artboard.property_key(&bytes)))?;
+    drop(this);
+    ctx.push(f64::from(key))?;
+    Ok(1)
+}
+
+fn artboard_draw_modulated(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let renderer_cell =
+        check_tagged_userdata::<ScriptedRenderer>(ctx, 2, userdata_tags::RENDERER, "Renderer")?;
+    let key = get_arg::<u32>(ctx, 3)?;
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let (vm, loan) = ctx.vm_and_loan();
+    with_lent_vm_result(vm, || {
+        let scripted_renderer = borrow_tagged(&renderer_cell, "Renderer")?;
+        scripted_renderer
+            .bindings
+            .with_factory(|factory| {
                 scripted_renderer.with_renderer_mut(loan, |renderer| {
-                    this.owner
+                    owner
+                        .artboard
+                        .retained_handle()
+                        .draw_modulated(factory, renderer, key)
+                        .map_err(|error| Error::runtime(error.to_string()))
+                })
+            })
+            .map_err(Error::into_host)
+    })?;
+    Ok(0)
+}
+
+fn artboard_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_artboard(ctx)?;
+    let renderer_cell =
+        check_tagged_userdata::<ScriptedRenderer>(ctx, 2, userdata_tags::RENDERER, "Renderer")?;
+    match ctx.value(3)? {
+        vm::Value::Nil => {}
+        vm::Value::Function(_) => {
+            return Err(Error::runtime("artboard draw visitor is not supported").into_host());
+        }
+        _ => return Err(ctx.type_error(3, "function")),
+    }
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let (vm, loan) = ctx.vm_and_loan();
+    with_lent_vm_result(vm, || {
+        let scripted_renderer = borrow_tagged(&renderer_cell, "Renderer")?;
+        scripted_renderer
+            .bindings
+            .with_factory(|factory| {
+                scripted_renderer.with_renderer_mut(loan, |renderer| {
+                    owner
                         .artboard
                         .retained_handle()
                         .draw(factory, renderer)
                         .map_err(|error| Error::runtime(error.to_string()))
                 })
             })
-        });
-    }
+            .map_err(Error::into_host)
+    })?;
+    Ok(0)
 }
+
+// ---- ScriptedNode ----------------------------------------------------------
 
 pub(super) struct ScriptedNode {
     node: ScriptNode,
@@ -345,119 +774,237 @@ impl ScriptedNode {
     }
 }
 
-impl UserData for ScriptedNode {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("x", |_, this| Ok(this.node.x()));
-        fields.add_field_method_set("x", |_, this, value: f32| {
-            this.node.set_x(value);
-            Ok(())
-        });
-        fields.add_field_method_get("y", |_, this| Ok(this.node.y()));
-        fields.add_field_method_set("y", |_, this, value: f32| {
-            this.node.set_y(value);
-            Ok(())
-        });
-        fields.add_field_method_get("position", |_, this| {
-            Ok(LuaVector::new(this.node.x(), this.node.y(), 0.0))
-        });
-        fields.add_field_method_set("position", |_, this, value: LuaVector| {
-            this.node.set_x(value.x());
-            this.node.set_y(value.y());
-            Ok(())
-        });
-        fields.add_field_method_get("rotation", |_, this| Ok(this.node.rotation()));
-        fields.add_field_method_set("rotation", |_, this, value: f32| {
-            this.node.set_rotation(value);
-            Ok(())
-        });
-        fields.add_field_method_get("scale", |_, this| {
-            Ok(LuaVector::new(
-                this.node.scale_x(),
-                this.node.scale_y(),
-                0.0,
-            ))
-        });
-        fields.add_field_method_set("scale", |_, this, value: LuaVector| {
-            this.node.set_scale_x(value.x());
-            this.node.set_scale_y(value.y());
-            Ok(())
-        });
-        fields.add_field_method_get("scaleX", |_, this| Ok(this.node.scale_x()));
-        fields.add_field_method_set("scaleX", |_, this, value: f32| {
-            this.node.set_scale_x(value);
-            Ok(())
-        });
-        fields.add_field_method_get("scaleY", |_, this| Ok(this.node.scale_y()));
-        fields.add_field_method_set("scaleY", |_, this, value: f32| {
-            this.node.set_scale_y(value);
-            Ok(())
-        });
-        fields.add_field_method_get("worldTransform", |lua, this| {
-            create_mat2d_userdata(lua, this.node.world_transform())
-        });
-        fields.add_field_method_set("worldTransform", |_, this, value: AnyUserData| {
-            this.node
-                .set_world_transform(value.borrow::<ScriptedMat2D>()?.0);
-            Ok(())
-        });
-        fields.add_field_method_get("children", |lua, this| {
-            let children = this.node.children();
-            let table = lua.create_table();
-            for (index, child) in (1_usize..).zip(children) {
-                table.raw_set(
-                    index,
-                    lua.create_userdata(Self {
-                        node: child,
-                        owner: this.owner.clone(),
-                    })?,
-                )?;
-            }
-            Ok(table)
-        });
-        fields.add_field_method_get("parent", |lua, this| {
-            Ok(match this.node.parent() {
-                Some(parent) => Value::UserData(lua.create_userdata(Self {
-                    node: parent,
-                    owner: this.owner.clone(),
-                })?),
-                None => Value::Nil,
-            })
-        });
-        fields.add_field_method_get("paint", |lua, this| {
-            Ok(match this.node.paint() {
-                Some(paint) => Value::UserData(create_scripted_paint_data(lua, paint)?),
-                None => Value::Nil,
-            })
-        });
-    }
+fn check_node(ctx: &mut HostCtx<'_>) -> std::result::Result<Rc<RefCell<ScriptedNode>>, HostError> {
+    check_tagged_userdata::<ScriptedNode>(ctx, 1, userdata_tags::NODE, "Node")
+}
 
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method_mut("decompose", |_, this, transform: AnyUserData| {
-            this.node.decompose(transform.borrow::<ScriptedMat2D>()?.0);
-            Ok(())
-        });
-        methods.add_method("asPath", |lua, this, ()| {
-            Ok(match this.node.path() {
-                Some(path) => Value::UserData(create_scripted_path(
-                    lua,
-                    ScriptedPath::from_render_raw_path(path),
-                )?),
-                None => Value::Nil,
-            })
-        });
-        methods.add_method("asPaint", |lua, this, ()| {
-            Ok(match this.node.paint() {
-                Some(paint) => Value::UserData(create_scripted_paint_data(lua, paint)?),
-                None => Value::Nil,
-            })
-        });
+fn node_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_node(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(bytes) = userdata_tags::short_key_bytes(ctx, &key, b"worldTransform".len())? else {
+        return push_cached_method(ctx, NODE_METHODS_KEY, key);
+    };
+    match bytes.as_slice() {
+        b"x" => {
+            let value = borrow_tagged(&cell, "Node")?.node.x();
+            ctx.push(f64::from(value))?;
+            Ok(1)
+        }
+        b"y" => {
+            let value = borrow_tagged(&cell, "Node")?.node.y();
+            ctx.push(f64::from(value))?;
+            Ok(1)
+        }
+        b"position" => {
+            let this = borrow_tagged(&cell, "Node")?;
+            let vec = [this.node.x(), this.node.y(), 0.0_f32];
+            drop(this);
+            ctx.push(vec)?;
+            Ok(1)
+        }
+        b"rotation" => {
+            let value = borrow_tagged(&cell, "Node")?.node.rotation();
+            ctx.push(f64::from(value))?;
+            Ok(1)
+        }
+        b"scale" => {
+            let this = borrow_tagged(&cell, "Node")?;
+            let vec = [this.node.scale_x(), this.node.scale_y(), 0.0_f32];
+            drop(this);
+            ctx.push(vec)?;
+            Ok(1)
+        }
+        b"scaleX" => {
+            let value = borrow_tagged(&cell, "Node")?.node.scale_x();
+            ctx.push(f64::from(value))?;
+            Ok(1)
+        }
+        b"scaleY" => {
+            let value = borrow_tagged(&cell, "Node")?.node.scale_y();
+            ctx.push(f64::from(value))?;
+            Ok(1)
+        }
+        b"worldTransform" => {
+            let transform = borrow_tagged(&cell, "Node")?.node.world_transform();
+            push_mat2d(ctx, transform)?;
+            Ok(1)
+        }
+        b"children" => {
+            let (children, owner) = {
+                let this = borrow_tagged(&cell, "Node")?;
+                (this.node.children(), this.owner.clone())
+            };
+            let table = ctx.create_table()?;
+            for (index, child) in (1_i64..).zip(children) {
+                let ud = create_tagged_userdata_vm(
+                    ctx,
+                    ScriptedNode {
+                        node: child,
+                        owner: owner.clone(),
+                    },
+                    userdata_tags::NODE,
+                )?;
+                table.raw_set(ctx, index, ud)?;
+            }
+            ctx.push(table)?;
+            Ok(1)
+        }
+        b"parent" => {
+            let (parent, owner) = {
+                let this = borrow_tagged(&cell, "Node")?;
+                (this.node.parent(), this.owner.clone())
+            };
+            match parent {
+                Some(parent) => push_tagged_userdata(
+                    ctx,
+                    ScriptedNode {
+                        node: parent,
+                        owner,
+                    },
+                    userdata_tags::NODE,
+                ),
+                None => {
+                    ctx.push(vm::Value::Nil)?;
+                    Ok(1)
+                }
+            }
+        }
+        b"paint" => {
+            let paint = borrow_tagged(&cell, "Node")?.node.paint();
+            match paint {
+                Some(paint) => {
+                    let ud = create_scripted_paint_data_vm(ctx, paint)?;
+                    ctx.push(ud)?;
+                    Ok(1)
+                }
+                None => {
+                    ctx.push(vm::Value::Nil)?;
+                    Ok(1)
+                }
+            }
+        }
+        _ => push_cached_method(ctx, NODE_METHODS_KEY, key),
     }
 }
 
-/// Literal external-test entry point for scripting_artboard_test.cpp's render
-/// producer. Source compilation stays in the test tool; normal builds omit it.
-/// `bytecode` is loaded through the VM's own bytecode validation, so it needs
-/// no trust marker.
+fn node_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_node(ctx)?;
+    let key = ctx.value(2)?;
+    let vm::Value::String(s) = key else {
+        return Err(HostError::new("attempt to assign to invalid field of Node"));
+    };
+    let bytes = s.as_bytes(ctx)?;
+    match bytes.as_slice() {
+        b"x" => {
+            let value = get_arg::<f32>(ctx, 3)?;
+            borrow_tagged_mut(&cell, "Node")?.node.set_x(value);
+            Ok(0)
+        }
+        b"y" => {
+            let value = get_arg::<f32>(ctx, 3)?;
+            borrow_tagged_mut(&cell, "Node")?.node.set_y(value);
+            Ok(0)
+        }
+        b"position" => {
+            let value = ctx.get::<[f32; 3]>(3)?;
+            let this = borrow_tagged_mut(&cell, "Node")?;
+            this.node.set_x(value[0]);
+            this.node.set_y(value[1]);
+            Ok(0)
+        }
+        b"rotation" => {
+            let value = get_arg::<f32>(ctx, 3)?;
+            borrow_tagged_mut(&cell, "Node")?.node.set_rotation(value);
+            Ok(0)
+        }
+        b"scale" => {
+            let value = ctx.get::<[f32; 3]>(3)?;
+            let this = borrow_tagged_mut(&cell, "Node")?;
+            this.node.set_scale_x(value[0]);
+            this.node.set_scale_y(value[1]);
+            Ok(0)
+        }
+        b"scaleX" => {
+            let value = get_arg::<f32>(ctx, 3)?;
+            borrow_tagged_mut(&cell, "Node")?.node.set_scale_x(value);
+            Ok(0)
+        }
+        b"scaleY" => {
+            let value = get_arg::<f32>(ctx, 3)?;
+            borrow_tagged_mut(&cell, "Node")?.node.set_scale_y(value);
+            Ok(0)
+        }
+        b"worldTransform" => {
+            let mat_cell =
+                check_tagged_userdata::<ScriptedMat2D>(ctx, 3, userdata_tags::MAT2D, "Mat2D")?;
+            let mat = borrow_tagged(&mat_cell, "Mat2D")?.0;
+            borrow_tagged_mut(&cell, "Node")?
+                .node
+                .set_world_transform(mat);
+            Ok(0)
+        }
+        _ => Err(HostError::new(format!(
+            "cannot assign to field '{}' of Node",
+            String::from_utf8_lossy(&bytes)
+        ))),
+    }
+}
+
+fn node_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"decompose" => node_decompose(ctx),
+        b"asPath" => node_as_path(ctx),
+        b"asPaint" => node_as_paint(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of Node",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+fn node_decompose(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_node(ctx)?;
+    let mat_cell = check_tagged_userdata::<ScriptedMat2D>(ctx, 2, userdata_tags::MAT2D, "Mat2D")?;
+    let mat = borrow_tagged(&mat_cell, "Mat2D")?.0;
+    borrow_tagged_mut(&cell, "Node")?.node.decompose(mat);
+    Ok(0)
+}
+
+fn node_as_path(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_node(ctx)?;
+    let path = borrow_tagged(&cell, "Node")?.node.path();
+    match path {
+        Some(path) => {
+            let ud = create_scripted_path_vm(ctx, ScriptedPath::from_render_raw_path(path))?;
+            ctx.push(ud)?;
+            Ok(1)
+        }
+        None => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
+        }
+    }
+}
+
+fn node_as_paint(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_node(ctx)?;
+    let paint = borrow_tagged(&cell, "Node")?.node.paint();
+    match paint {
+        Some(paint) => {
+            let ud = create_scripted_paint_data_vm(ctx, paint)?;
+            ctx.push(ud)?;
+            Ok(1)
+        }
+        None => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
+        }
+    }
+}
+
 /// Appends `added`'s commands to `path` as commands, the way a script's own
 /// would be (and as rebuilding the path from its render copy did): the
 /// path's contour state follows them, so a later command after a closed
@@ -491,5 +1038,241 @@ fn append_commands(path: &mut RawPath, added: &nux_render_api::RawPath) {
             }
             PathVerb::Close => path.close(),
         }
+    }
+}
+
+#[cfg(all(test, feature = "compiler"))]
+mod tests {
+    use super::*;
+    use crate::luau::Table;
+    use crate::vm::{LuaScriptInstance, ScriptVm};
+    use nux_render_api::{Aabb, Factory, Mat2D, Renderer};
+    use nux_runtime::{ScriptError, ScriptInstance, ScriptListenerInvocation, ScriptViewModel};
+    use std::cell::Cell;
+
+    #[test]
+    fn add_to_path_holds_destination_path_borrow_across_host_call() {
+        #[derive(Clone)]
+        struct ReentrantArtboard {
+            lua: Lua,
+            reentrant_error: Rc<RefCell<Option<String>>>,
+            reentrant_succeeded: Rc<Cell<bool>>,
+        }
+        impl ScriptArtboard for ReentrantArtboard {
+            fn retained_handle(&self) -> Box<dyn ScriptArtboard> {
+                Box::new(self.clone())
+            }
+            fn width(&self) -> f32 {
+                1.0
+            }
+            fn height(&self) -> f32 {
+                1.0
+            }
+            fn frame_origin(&self) -> bool {
+                false
+            }
+            fn set_width(&mut self, _: f32) {}
+            fn set_height(&mut self, _: f32) {}
+            fn set_frame_origin(&mut self, _: bool) {}
+            fn bounds(&self) -> Aabb {
+                Aabb::new(0.0, 0.0, 1.0, 1.0)
+            }
+            fn add_to_path(
+                &mut self,
+                path: &mut nux_render_api::RawPath,
+                _: Option<Mat2D>,
+            ) -> std::result::Result<(), ScriptError> {
+                match self.lua.load("p:reset()").exec() {
+                    Ok(()) => self.reentrant_succeeded.set(true),
+                    Err(err) => *self.reentrant_error.borrow_mut() = Some(err.to_string()),
+                }
+                path.move_to(0.0, 0.0);
+                path.line_to(0.0, 1.0);
+                Ok(())
+            }
+            fn dispatch_input(
+                &mut self,
+                _: ScriptMethod,
+                _: &ScriptListenerInvocation,
+            ) -> std::result::Result<u32, ScriptError> {
+                Ok(0)
+            }
+            fn dispatch_scroll(
+                &mut self,
+                _: i32,
+                _: f32,
+                _: f32,
+                _: nux_runtime::source::scroll_event::ScrollEvent,
+                _: f32,
+            ) -> std::result::Result<u32, ScriptError> {
+                Ok(0)
+            }
+            fn instance(
+                &self,
+                _: Option<ScriptViewModel>,
+            ) -> std::result::Result<Box<dyn ScriptArtboard>, ScriptError> {
+                Ok(Box::new(self.clone()))
+            }
+            fn draw(
+                &mut self,
+                _: &mut dyn Factory,
+                _: &mut dyn Renderer,
+            ) -> std::result::Result<(), ScriptError> {
+                Ok(())
+            }
+        }
+
+        let vm = ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        let table: Table = vm.lua().load("return {}").eval().unwrap();
+        vm.lua().globals().set("t", table.clone()).unwrap();
+        let reentrant_error = Rc::new(RefCell::new(None));
+        let reentrant_succeeded = Rc::new(Cell::new(false));
+        let mut instance = LuaScriptInstance::new(table);
+        instance
+            .set_artboard_input(
+                "board",
+                Box::new(ReentrantArtboard {
+                    lua: vm.lua().clone(),
+                    reentrant_error: Rc::clone(&reentrant_error),
+                    reentrant_succeeded: Rc::clone(&reentrant_succeeded),
+                }),
+            )
+            .unwrap();
+        let command_count: usize = vm
+            .lua()
+            .load(
+                r#"
+                p = Path.new()
+                p:moveTo(Vector.xy(10, 10))
+                p:lineTo(Vector.xy(20, 20))
+                t.board:addToPath(p)
+                return #p
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(
+            !reentrant_succeeded.get(),
+            "re-entrant p:reset() during addToPath must fail"
+        );
+        let err = reentrant_error
+            .borrow()
+            .clone()
+            .expect("expected re-entrant Path borrow error");
+        assert!(
+            err.contains("in use") || err.contains("borrow"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            command_count, 4,
+            "original 2 commands plus appended 2 commands must both remain on p"
+        );
+    }
+
+    #[test]
+    fn artboard_setters_hold_exclusive_borrow_across_host_callbacks() {
+        #[derive(Clone)]
+        struct ReentrantSetterArtboard {
+            lua: Lua,
+            width: Rc<Cell<f32>>,
+            reentrant_error: Rc<RefCell<Option<String>>>,
+        }
+        impl ScriptArtboard for ReentrantSetterArtboard {
+            fn retained_handle(&self) -> Box<dyn ScriptArtboard> {
+                Box::new(self.clone())
+            }
+            fn width(&self) -> f32 {
+                self.width.get()
+            }
+            fn height(&self) -> f32 {
+                1.0
+            }
+            fn frame_origin(&self) -> bool {
+                false
+            }
+            fn set_width(&mut self, value: f32) {
+                if self.reentrant_error.borrow().is_none() {
+                    let err = self
+                        .lua
+                        .load("t.board.width = 999")
+                        .exec()
+                        .err()
+                        .map(|e| e.to_string());
+                    *self.reentrant_error.borrow_mut() = err;
+                }
+                self.width.set(value);
+            }
+            fn set_height(&mut self, _: f32) {}
+            fn set_frame_origin(&mut self, _: bool) {}
+            fn bounds(&self) -> Aabb {
+                Aabb::new(0.0, 0.0, 1.0, 1.0)
+            }
+            fn add_to_path(
+                &mut self,
+                _: &mut nux_render_api::RawPath,
+                _: Option<Mat2D>,
+            ) -> std::result::Result<(), ScriptError> {
+                Ok(())
+            }
+            fn dispatch_input(
+                &mut self,
+                _: ScriptMethod,
+                _: &ScriptListenerInvocation,
+            ) -> std::result::Result<u32, ScriptError> {
+                Ok(0)
+            }
+            fn dispatch_scroll(
+                &mut self,
+                _: i32,
+                _: f32,
+                _: f32,
+                _: nux_runtime::source::scroll_event::ScrollEvent,
+                _: f32,
+            ) -> std::result::Result<u32, ScriptError> {
+                Ok(0)
+            }
+            fn instance(
+                &self,
+                _: Option<ScriptViewModel>,
+            ) -> std::result::Result<Box<dyn ScriptArtboard>, ScriptError> {
+                Ok(Box::new(self.clone()))
+            }
+            fn draw(
+                &mut self,
+                _: &mut dyn Factory,
+                _: &mut dyn Renderer,
+            ) -> std::result::Result<(), ScriptError> {
+                Ok(())
+            }
+        }
+
+        let vm = ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        let table: Table = vm.lua().load("return {}").eval().unwrap();
+        vm.lua().globals().set("t", table.clone()).unwrap();
+        let width = Rc::new(Cell::new(1.0));
+        let reentrant_error = Rc::new(RefCell::new(None));
+        let mut instance = LuaScriptInstance::new(table);
+        instance
+            .set_artboard_input(
+                "board",
+                Box::new(ReentrantSetterArtboard {
+                    lua: vm.lua().clone(),
+                    width: Rc::clone(&width),
+                    reentrant_error: Rc::clone(&reentrant_error),
+                }),
+            )
+            .unwrap();
+        vm.lua().load("t.board.width = 42").exec().unwrap();
+        assert_eq!(width.get(), 42.0);
+        let err = reentrant_error
+            .borrow()
+            .clone()
+            .expect("re-entrant artboard.width write during set_width must fail");
+        assert!(
+            err.contains("in use") || err.contains("borrow"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -19,7 +19,12 @@ pub(super) struct ShaderEntry {
 pub(super) struct Shader {
     pub entries: Vec<ShaderEntry>,
 }
-impl UserData for Shader {}
+
+pub(super) fn install_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    install_marker_tag(vm, userdata_tags::ORE_SHADER)?;
+    install_marker_tag(vm, userdata_tags::ORE_LAYOUT)?;
+    Ok(())
+}
 
 impl Shader {
     pub fn first_of_stage(&self, stage: ShaderStage) -> Option<&ShaderEntry> {
@@ -139,7 +144,6 @@ pub(super) fn resolve_stage_entry(
 pub(super) struct Layout {
     pub resource: AnyResourceHandle,
 }
-impl UserData for Layout {}
 
 pub(super) fn auto_layouts(
     context: &mut dyn ContextApi,
@@ -265,6 +269,6 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         // Release the context before allocating in the VM: a collection step there
         // can drop other GPU userdata, which must find the context free.
         drop(context);
-        lua.create_userdata(Layout { resource })
+        create_ore_userdata(lua, Layout { resource }, userdata_tags::ORE_LAYOUT)
     })
 }

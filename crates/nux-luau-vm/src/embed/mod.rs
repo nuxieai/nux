@@ -530,6 +530,14 @@ impl<L: LoanFamily> Vm<L> {
         self.new_userdata_handle(Payload::new(value), std::mem::size_of::<T>(), tag, meta)
     }
 
+    fn mark_tag_used(&mut self, tag: u8) {
+        if tag != 0
+            && let Some(bit) = 1u128.checked_shl(u32::from(tag))
+        {
+            self.host.used_userdata_tags |= bit;
+        }
+    }
+
     fn new_userdata_handle(
         &mut self,
         payload: Payload,
@@ -541,6 +549,7 @@ impl<L: LoanFamily> Vm<L> {
             vm.new_userdata(payload, size, tag, meta)
                 .map(RawValue::Userdata)
         })?;
+        self.mark_tag_used(tag);
         let out = self.new_handle(raw).map(AnyUserData);
         self.settle();
         out
@@ -575,7 +584,26 @@ impl<L: LoanFamily> Vm<L> {
         if let Some(slot) = self.tag_metas.get_mut(index) {
             *slot = id;
         }
+        if id.is_some() {
+            self.mark_tag_used(tag);
+        }
         Ok(())
+    }
+
+    /// Whether `tag` has already been claimed on this VM by a tag metatable,
+    /// direct-field registration, or tagged userdata creation.
+    pub fn is_tag_in_use(&self, tag: u8) -> bool {
+        let index = usize::from(tag);
+        let marked = 1u128
+            .checked_shl(u32::from(tag))
+            .is_some_and(|bit| (self.host.used_userdata_tags & bit) != 0);
+        marked
+            || self.tag_metas.get(index).is_some_and(Option::is_some)
+            || self
+                .host
+                .direct_fields
+                .get(index)
+                .is_some_and(Option::is_some)
     }
 
     /// C++ `lua_registeruserdatadirectfieldget` for every field: `GETTABLEKS`
@@ -610,6 +638,7 @@ impl<L: LoanFamily> Vm<L> {
             *slot = Some(Rc::new(DirectFields { getters }));
         }
         self.mark_direct_field_tag(tag);
+        self.mark_tag_used(tag);
         Ok(())
     }
 

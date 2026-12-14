@@ -163,9 +163,7 @@ fn handles_made_in_callbacks_do_not_keep_the_vm_alive() {
             self.dropped.set(true);
         }
     }
-    impl super::UserData for Holder {}
     struct Leaf;
-    impl super::UserData for Leaf {}
 
     let dropped = Rc::new(Cell::new(false));
     let lua = Lua::new();
@@ -173,11 +171,11 @@ fn handles_made_in_callbacks_do_not_keep_the_vm_alive() {
     let make = lua
         .create_function(move |lua, ()| {
             let holder = Holder {
-                _kept: lua.create_userdata(Leaf)?,
+                _kept: lua.create_tagged_userdata(Leaf, 0)?,
                 _table: lua.create_table(),
                 dropped: Rc::clone(&flag),
             };
-            lua.create_userdata(holder)
+            lua.create_tagged_userdata(holder, 0)
         })
         .unwrap();
     lua.globals().set("make", make).unwrap();
@@ -424,27 +422,104 @@ fn an_ordinary_failed_resume_consumes_the_thread_error() {
     let body = lua.load("error('boom', 0)").into_function().unwrap();
     let thread = lua.create_thread(body).unwrap();
     assert!(thread.resume::<()>(()).is_err());
-    assert_eq!(thread.status(), super::ThreadStatus::Error);
+    assert!(thread.is_error());
     for index in [-1, 1] {
         assert!(matches!(thread.stack_value(index), Ok(super::Value::Nil)));
     }
 }
 
-/// `try_app_data_ref` reads absent data as `None`, present data by type, and
-/// refuses while the store is mutably borrowed instead of reading `None`.
+/// `app_data` lives in one shared store visible to facade handles, interrupt
+/// callbacks, and direct `HostCtx` callbacks (via `facade_app_data`).
 #[test]
-fn try_app_data_ref_reports_a_mutable_borrow() {
+fn app_data_is_unified_with_vm_and_reports_busy_vm() {
     let lua = Lua::new();
     assert!(lua.try_app_data_ref::<u32>().unwrap().is_none());
     lua.set_app_data(7_u32);
     assert_eq!(lua.try_app_data_ref::<u32>().unwrap().as_deref(), Some(&7));
     assert!(lua.try_app_data_ref::<u64>().unwrap().is_none());
 
-    let held = lua.app_data_mut::<u32>().unwrap();
-    let error = lua.try_app_data_ref::<u32>().unwrap_err();
-    assert!(error.to_string().contains("mutably borrowed"), "{error}");
+    // Visible directly from `&vm::Vm` via `facade_app_data`, and untouched by
+    // independent raw `vm.set_app_data` entries of the same type.
+    let from_vm = lua
+        .with_vm(|vm| {
+            let val = super::facade_app_data::<u32>(vm);
+            vm.set_app_data(99_u32);
+            assert_eq!(super::facade_app_data::<u32>(vm), Some(7));
+            assert_eq!(lua.try_app_data_ref::<u32>().unwrap().as_deref(), Some(&7));
+            Ok(val)
+        })
+        .unwrap();
+    assert_eq!(from_vm, Some(7));
+
+    // Mutable access via `app_data_mut` / `AppDataRefMut` updates the shared
+    // store in place, blocks conflicting facade borrows while held (falling
+    // back to VM-side app_data so unrelated bindings like `RendererBindings`
+    // stay available), and is visible to `facade_app_data` once dropped.
+    {
+        let mut guard: super::AppDataRefMut<'_, u32> = lua.app_data_mut::<u32>().unwrap();
+        *guard += 5;
+        assert!(lua.app_data_ref::<u32>().is_none());
+        assert!(lua.try_app_data_ref::<u32>().is_err());
+        assert!(lua.app_data_mut::<u32>().is_none());
+        assert!(lua.try_set_app_data(0_u32).is_err());
+        assert_eq!(lua.remove_app_data::<u32>(), None);
+        lua.with_vm(|vm| {
+            assert_eq!(super::facade_app_data::<u32>(vm), Some(99));
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(lua.app_data_ref::<u32>().as_deref(), Some(&12));
+    lua.with_vm(|vm| {
+        assert_eq!(super::facade_app_data::<u32>(vm), Some(12));
+        Ok(())
+    })
+    .unwrap();
+    lua.set_app_data(7_u32);
+
+    // While an `AppDataRef<T>` is held, replacing or removing `T` refuses
+    // before mutating the store even if `vm.set_app_data` also wrote `T`.
+    let held = lua.app_data_ref::<u32>().unwrap();
+    assert!(lua.try_set_app_data(123_u32).is_err());
+    assert_eq!(lua.remove_app_data::<u32>(), None);
+    assert_eq!(*held, 7);
+    assert_eq!(lua.try_app_data_ref::<u32>().unwrap().as_deref(), Some(&7));
     drop(held);
-    assert!(lua.try_app_data_ref::<u32>().unwrap().is_some());
+    assert_eq!(lua.try_set_app_data(123_u32).unwrap(), Some(7));
+    assert_eq!(lua.remove_app_data::<u32>(), Some(123));
+    assert!(lua.try_app_data_ref::<u32>().unwrap().is_none());
+
+    // Dropping a rejected replacement happens after `with_vm` returns the VM
+    // to its slot, so a destructor that touches `Lua` succeeds.
+    struct DropTouchesLua {
+        lua: Lua,
+        saw_vm_available: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl Drop for DropTouchesLua {
+        fn drop(&mut self) {
+            if self.lua.with_vm(|_| Ok(())).is_ok() {
+                self.saw_vm_available.set(true);
+            }
+        }
+    }
+    let first_flag = std::rc::Rc::new(std::cell::Cell::new(false));
+    lua.set_app_data(DropTouchesLua {
+        lua: lua.clone(),
+        saw_vm_available: first_flag,
+    });
+    let held_drop = lua.app_data_ref::<DropTouchesLua>().unwrap();
+    let rejected_flag = std::rc::Rc::new(std::cell::Cell::new(false));
+    let rejected = lua.try_set_app_data(DropTouchesLua {
+        lua: lua.clone(),
+        saw_vm_available: rejected_flag.clone(),
+    });
+    assert!(rejected.is_err());
+    assert!(
+        rejected_flag.get(),
+        "rejected app_data replacement must drop after returning VM to slot"
+    );
+    drop(held_drop);
+    let _ = lua.remove_app_data::<DropTouchesLua>();
 }
 
 /// A string's length is read in place: the same as its bytes, NULs included.
@@ -457,4 +532,136 @@ fn string_length_matches_its_bytes() {
         assert_eq!(string.len(), string.as_bytes().len());
         assert_eq!(string.is_empty(), bytes.is_empty());
     }
+}
+
+#[test]
+fn public_facade_helpers_variadic_and_external_result_work() {
+    use super::{DebugWhat, ExternalResult, LightUserData, Variadic};
+
+    let lua = Lua::new();
+    let sum = lua
+        .create_function(|_, args: Variadic<i64>| Ok(args.iter().sum::<i64>()))
+        .unwrap();
+    let fail = lua
+        .create_function(|_, (): ()| -> super::Result<()> {
+            Err(std::io::Error::other("io boom")).into_lua_err()
+        })
+        .unwrap();
+    let inspect = lua
+        .create_function(|lua, (): ()| Ok(lua.inspect_stack(0).map(|d| d.what() == DebugWhat::C)))
+        .unwrap();
+    lua.globals().set("sum", sum).unwrap();
+    lua.globals().set("fail", fail).unwrap();
+    lua.globals().set("inspect", inspect).unwrap();
+    let total: i64 = lua.load("return sum(1, 2, 3, 4)").eval().unwrap();
+    assert_eq!(total, 10);
+    let err = lua.load("fail()").exec().unwrap_err();
+    assert!(err.to_string().contains("io boom"), "{err}");
+    let is_c: Option<bool> = lua.load("return inspect()").eval().unwrap();
+    assert_eq!(is_c, Some(true));
+    let _ = LightUserData(std::ptr::null_mut());
+}
+
+#[test]
+fn interrupt_callbacks_can_read_installed_app_data() {
+    use super::VmState;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let lua = Lua::new();
+    lua.set_app_data(42u64);
+
+    let observed_set = Rc::new(Cell::new(None::<Option<u64>>));
+    let observed_set_cb = Rc::clone(&observed_set);
+    lua.set_interrupt(move |lua| {
+        if observed_set_cb.get().is_none() {
+            observed_set_cb.set(Some(lua.app_data_ref::<u64>().map(|v| *v)));
+        }
+        Ok(VmState::Continue)
+    });
+    lua.load("local s = 0; for i = 1, 200 do s += i end")
+        .exec()
+        .unwrap();
+    assert_eq!(observed_set.get(), Some(Some(42)));
+    lua.remove_interrupt();
+
+    let observed_scoped = Rc::new(Cell::new(None::<Option<u64>>));
+    let observed_scoped_cb = Rc::clone(&observed_scoped);
+    {
+        let _guard = lua.scoped_interrupt(move |lua| {
+            if observed_scoped_cb.get().is_none() {
+                observed_scoped_cb.set(Some(lua.try_app_data_ref::<u64>()?.map(|v| *v)));
+            }
+            Ok(VmState::Continue)
+        });
+        lua.load("local s = 0; for i = 1, 200 do s += i end")
+            .exec()
+            .unwrap();
+    }
+    assert_eq!(observed_scoped.get(), Some(Some(42)));
+
+    assert_eq!(lua.remove_app_data::<u64>(), Some(42));
+    let observed_after_remove = Rc::new(Cell::new(None::<Option<u64>>));
+    let observed_after_remove_cb = Rc::clone(&observed_after_remove);
+    {
+        let _guard = lua.scoped_interrupt(move |lua| {
+            if observed_after_remove_cb.get().is_none() {
+                observed_after_remove_cb.set(Some(lua.app_data_ref::<u64>().map(|v| *v)));
+            }
+            Ok(VmState::Continue)
+        });
+        lua.load("local s = 0; for i = 1, 200 do s += i end")
+            .exec()
+            .unwrap();
+    }
+    assert_eq!(observed_after_remove.get(), Some(None));
+}
+
+#[test]
+fn reserve_userdata_tag_allocates_disjoint_host_tags_below_builtins() {
+    use super::{FIRST_BUILTIN_USERDATA_TAG, FIRST_RESERVED_HOST_USERDATA_TAG};
+    use std::collections::HashSet;
+
+    let lua = Lua::new();
+    // Claim several tags manually — in the manual low range (1) and inside the
+    // automatic range via metatable (32, 63), direct fields (33), and a bare
+    // tagged userdata with neither metatable nor direct fields (34).
+    let manual_in_auto = [
+        FIRST_RESERVED_HOST_USERDATA_TAG,
+        FIRST_RESERVED_HOST_USERDATA_TAG + 1,
+        FIRST_RESERVED_HOST_USERDATA_TAG + 2,
+        FIRST_BUILTIN_USERDATA_TAG - 1,
+    ];
+    let _bare_tagged = lua
+        .with_vm(|vm| {
+            let mt = vm.create_table()?;
+            vm.set_tag_metatable(1, Some(&mt))?;
+            vm.set_tag_metatable(manual_in_auto[0], Some(&mt))?;
+            vm.register_direct_fields::<u32>(manual_in_auto[1], &[("x", |v| f64::from(*v))])?;
+            let bare = vm.create_userdata_tagged(7_u32, manual_in_auto[2])?;
+            vm.set_tag_metatable(manual_in_auto[3], Some(&mt))?;
+            Ok(bare)
+        })
+        .unwrap();
+
+    let mut seen = HashSet::new();
+    let total_auto = usize::from(FIRST_BUILTIN_USERDATA_TAG - FIRST_RESERVED_HOST_USERDATA_TAG);
+    let expected_count = total_auto - manual_in_auto.len();
+    for _ in 0..expected_count {
+        let tag = lua.reserve_userdata_tag().unwrap();
+        assert!(
+            tag >= FIRST_RESERVED_HOST_USERDATA_TAG && tag < FIRST_BUILTIN_USERDATA_TAG,
+            "reserved tag {tag} out of automatic range"
+        );
+        assert!(
+            !manual_in_auto.contains(&tag),
+            "reserved tag {tag} collided with manually claimed tag"
+        );
+        assert!(seen.insert(tag), "duplicate reserved tag {tag}");
+    }
+    assert_eq!(seen.len(), expected_count);
+    assert!(
+        lua.reserve_userdata_tag().is_err(),
+        "exhausting host userdata tags must return an error"
+    );
 }
