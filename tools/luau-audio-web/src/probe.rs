@@ -14,29 +14,36 @@ struct Probe {
     table: Table,
 }
 thread_local! { static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) }; }
+#[cfg(panic = "unwind")]
 fn compile(source: &str) -> Result<Vec<u8>, String> {
     nux_luau_common::set_all_flags(true);
-    let mut length = 0;
-    let pointer = nux_luau_compiler::functions::luau_compile::luau_compile(
-        source.as_ptr().cast(),
-        source.len(),
-        std::ptr::null_mut(),
-        &mut length,
+    nux_luau_compiler::compile_source(source, &nux_luau_compiler::SafeCompileOptions::default())
+}
+
+#[cfg(not(panic = "unwind"))]
+fn compile(source: &str) -> Result<Vec<u8>, String> {
+    use nux_luau_compiler::functions::compile::compile_bytes;
+    use nux_luau_compiler::records::compile_options::CompileOptions;
+    use nux_luau_compiler::{BytecodeEncoder, ParseOptions};
+
+    struct NoopEncoder;
+    impl BytecodeEncoder for NoopEncoder {
+        fn encode(&mut self, _data: &mut [u32]) {}
+    }
+
+    nux_luau_common::set_all_flags(true);
+    let mut encoder = NoopEncoder;
+    let bytes = compile_bytes(
+        source.as_bytes(),
+        &CompileOptions::default(),
+        &ParseOptions::default(),
+        &mut encoder as *mut dyn BytecodeEncoder,
     );
-    if pointer.is_null() {
-        return Err("qualification compilation failed".into());
+    match bytes.split_first() {
+        Some((0, message)) => Err(String::from_utf8_lossy(message).into_owned()),
+        Some(_) => Ok(bytes),
+        None => Err("qualification compilation failed".into()),
     }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) }.to_vec();
-    unsafe extern "C" {
-        fn free(pointer: *mut std::ffi::c_void);
-    }
-    unsafe {
-        free(pointer.cast());
-    }
-    if bytes.first() == Some(&0) {
-        return Err(String::from_utf8_lossy(&bytes[1..]).into_owned());
-    }
-    Ok(bytes)
 }
 impl Probe {
     fn new() -> Result<Self, String> {
@@ -57,8 +64,9 @@ impl Probe {
                 .map_err(|e| e.to_string())?;
         }
         let main = compile(include_str!("qualification_main.lua"))?;
-        // SAFETY: these bytes were just produced by the matching pinned Luau compiler.
-        let function = unsafe { vm.lua().load_bytecode("qualification_main", &main) }
+        let function = vm
+            .lua()
+            .load_bytecode("qualification_main", &main)
             .map_err(|e| e.to_string())?;
         let table: Table = function.call(()).map_err(|e| e.to_string())?;
         let mut instance = vm.script_instance_from_table(table.clone());

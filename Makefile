@@ -748,6 +748,9 @@ FUZZ_RSS_LIMIT_MB ?= 4096
 # Per-input wall clock. A libFuzzer -timeout is what turns a hang into a
 # reported finding; keep it modest so the smoke gate cannot wedge.
 FUZZ_TIMEOUT ?= 25
+# Wall-clock deadline for the deterministic `fuzz/` library tests (regression
+# replay + deterministic Luau mutation smoke) run by `fuzz-smoke`.
+FUZZ_LIB_TEST_TIMEOUT ?= 120
 
 # Build every libfuzzer target (also the CI "build-only" gate).
 fuzz-build: fixtures
@@ -773,6 +776,20 @@ fuzz-build: fixtures
 # timed mutation. The -timeout guard still turns any residual hang into a hard
 # failure.
 fuzz-smoke: fuzz-build
+	$(FUZZ_CARGO) test --manifest-path $(FUZZ_DIR)/Cargo.toml --locked --lib --no-run
+	@printf '%s\n' \
+		'import os, shlex, signal, subprocess, sys' \
+		'timeout = int(sys.argv[1])' \
+		'cmd = shlex.split(sys.argv[2]) + sys.argv[3:]' \
+		'proc = subprocess.Popen(cmd, start_new_session=True)' \
+		'try:' \
+		'    sys.exit(proc.wait(timeout=timeout))' \
+		'except subprocess.TimeoutExpired:' \
+		'    os.killpg(proc.pid, signal.SIGKILL)' \
+		'    proc.wait()' \
+		'    sys.stderr.write(f"fuzz-smoke: deterministic lib tests timed out after {timeout}s\n")' \
+		'    sys.exit(124)' \
+	| python3 - "$(FUZZ_LIB_TEST_TIMEOUT)" "$(FUZZ_CARGO)" test --manifest-path "$(FUZZ_DIR)/Cargo.toml" --locked --lib
 	@set -e; for target in $(FUZZ_TARGETS); do \
 		echo "== fuzz-smoke: $$target (timed $(FUZZ_SMOKE_SECONDS)s) =="; \
 		( cd $(FUZZ_DIR) && mkdir -p corpus/$$target seeds/$$target && $(FUZZ_CARGO) fuzz run \

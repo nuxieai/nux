@@ -3,33 +3,39 @@
 use nux_scripting::luau::{Error, FromLuaMulti, Function, Result, Value};
 use nux_scripting::vm::ScriptVm;
 
+#[cfg(panic = "unwind")]
 pub(crate) fn compile_source(source: &str) -> Result<Vec<u8>> {
-    use nux_luau_compiler::functions::luau_compile::luau_compile;
+    nux_luau_common::set_all_flags(true);
+    nux_luau_compiler::compile_source(source, &nux_luau_compiler::SafeCompileOptions::default())
+        .map_err(Error::runtime)
+}
+
+#[cfg(not(panic = "unwind"))]
+pub(crate) fn compile_source(source: &str) -> Result<Vec<u8>> {
+    use nux_luau_compiler::functions::compile::compile_bytes;
+    use nux_luau_compiler::records::compile_options::CompileOptions;
+    use nux_luau_compiler::{BytecodeEncoder, ParseOptions};
+
+    struct NoopEncoder;
+    impl BytecodeEncoder for NoopEncoder {
+        fn encode(&mut self, _data: &mut [u32]) {}
+    }
 
     nux_luau_common::set_all_flags(true);
-    let mut output_size = 0;
-    let output = luau_compile(
-        source.as_ptr().cast(),
-        source.len(),
-        std::ptr::null_mut(),
-        &mut output_size,
+    let mut encoder = NoopEncoder;
+    let bytecode = compile_bytes(
+        source.as_bytes(),
+        &CompileOptions::default(),
+        &ParseOptions::default(),
+        &mut encoder as *mut dyn BytecodeEncoder,
     );
-    if output.is_null() || output_size == 0 {
-        return Err(Error::runtime("pinned Luau compiler returned no bytecode"));
+    match bytecode.split_first() {
+        Some((0, message)) => Err(Error::runtime(
+            String::from_utf8_lossy(message).into_owned(),
+        )),
+        Some(_) => Ok(bytecode),
+        None => Err(Error::runtime("pinned Luau compiler returned no bytecode")),
     }
-    // SAFETY: luau_compile returns a malloc allocation of output_size bytes.
-    let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) }.to_vec();
-    unsafe extern "C" {
-        fn free(pointer: *mut std::ffi::c_void);
-    }
-    // SAFETY: output is the allocation returned by luau_compile above.
-    unsafe { free(output.cast()) };
-    if bytecode.first() == Some(&0) {
-        return Err(Error::runtime(
-            String::from_utf8_lossy(&bytecode[1..]).into_owned(),
-        ));
-    }
-    Ok(bytecode)
 }
 
 /// Source helpers used only by baseline conformance tests.

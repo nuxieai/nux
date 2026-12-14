@@ -2,26 +2,46 @@ use nux_render_api::{PersistentFactory, RecordingFactory};
 use nux_runtime::{NoopScriptHost, ScriptInterpolatorMethod, ScriptOptionalNumberResult};
 use nux_scripting::vm::ScriptVm;
 
+#[cfg(panic = "unwind")]
 fn compile_protocol(source: &str) -> Vec<u8> {
-    use nux_luau_compiler::functions::luau_compile::luau_compile;
+    nux_luau_common::set_all_flags(true);
+    let bytecode = nux_luau_compiler::compile_source(
+        source,
+        &nux_luau_compiler::SafeCompileOptions::default(),
+    )
+    .unwrap_or_else(|error| panic!("pinned Luau compiler failed: {error}"));
+    let mut payload = vec![0];
+    payload.extend(bytecode);
+    payload
+}
+
+#[cfg(not(panic = "unwind"))]
+fn compile_protocol(source: &str) -> Vec<u8> {
+    use nux_luau_compiler::functions::compile::compile_bytes;
+    use nux_luau_compiler::records::compile_options::CompileOptions;
+    use nux_luau_compiler::{BytecodeEncoder, ParseOptions};
+
+    struct NoopEncoder;
+    impl BytecodeEncoder for NoopEncoder {
+        fn encode(&mut self, _data: &mut [u32]) {}
+    }
 
     nux_luau_common::set_all_flags(true);
-    let mut output_size = 0;
-    let output = luau_compile(
-        source.as_ptr().cast(),
-        source.len(),
-        std::ptr::null_mut(),
-        &mut output_size,
+    let mut encoder = NoopEncoder;
+    let bytecode = compile_bytes(
+        source.as_bytes(),
+        &CompileOptions::default(),
+        &ParseOptions::default(),
+        &mut encoder as *mut dyn BytecodeEncoder,
     );
-    assert!(!output.is_null(), "pinned Luau compiler returned null");
-    // SAFETY: luau_compile returns a malloc allocation of output_size bytes.
-    let bytecode: Vec<u8> =
-        unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) }.to_vec();
-    unsafe extern "C" {
-        fn free(pointer: *mut std::ffi::c_void);
+    match bytecode.split_first() {
+        Some((0, message)) => panic!(
+            "pinned Luau compiler failed: {}",
+            String::from_utf8_lossy(message)
+        ),
+        Some(_) => {}
+        None => panic!("pinned Luau compiler returned no bytecode"),
     }
-    // SAFETY: output is the allocation returned by luau_compile above.
-    unsafe { free(output.cast()) };
     let mut payload = vec![0];
     payload.extend(bytecode);
     payload
