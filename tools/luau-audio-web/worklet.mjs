@@ -18,14 +18,27 @@ function request(exports,value) {
 // never exceeds the kernel's single-request allocation ceiling.
 export const MODULE_STAGE_CHUNK_BYTES = 512 * 1024;
 export const MAX_STAGED_MODULE_BYTES = 64 * 1024 * 1024;
+export const MAX_STAGED_MODULES = 4096;
+// On wasm32, each staged chunk slot stores one `Box<[u8]>` (ptr + len = 8 bytes).
+export const STAGED_CHUNK_SLOT_BYTES = 8;
 
-export function stageModules(exports,modules,chunkBytes=MODULE_STAGE_CHUNK_BYTES,maxTotalBytes=MAX_STAGED_MODULE_BYTES) {
+export function stageModules(
+    exports,
+    modules,
+    chunkBytes=MODULE_STAGE_CHUNK_BYTES,
+    maxTotalBytes=MAX_STAGED_MODULE_BYTES,
+    maxModules=MAX_STAGED_MODULES,
+) {
     const entries=Object.entries(modules??{});
-    // Preflight aggregate bytes before allocating or serializing any chunks on
-    // the audio thread so oversized registries fail immediately.
+    if(entries.length>maxModules)throw Error('too many staged processor modules');
+    // Preflight aggregate bytes (names + payloads + minimum wasm32 chunk-table
+    // overhead) before allocating or serializing any chunks on the audio thread
+    // so oversized registries fail immediately.
     let totalBytes=0;
     for(const [name,raw] of entries) {
-        totalBytes+=utf8Encode(name).length+(raw?.length??0);
+        const payloadLen=raw?.length??0;
+        const chunkSlots=payloadLen===0?0:Math.ceil(payloadLen/chunkBytes);
+        totalBytes+=utf8Encode(name).length+payloadLen+chunkSlots*STAGED_CHUNK_SLOT_BYTES;
         if(totalBytes>maxTotalBytes)throw Error('staged processor modules exceed 64 MiB limit');
     }
     for(const [name,raw] of entries) {
