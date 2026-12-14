@@ -20,7 +20,7 @@ if [[ -z "$host_target" ]]; then
   exit 1
 fi
 
-cargo tree --locked -p nuxie --no-default-features \
+cargo tree --locked -p nux --no-default-features \
   --features ore-metal-authored-msl --target "$host_target" \
   -e normal,build >"$tree_file"
 if grep -Eiq '(^|[[:space:]│├└─])(wgpu($|[-_ @v])|naga($|[ @v])|nux-renderer($|[ @v])|apple-msl-catalog($|[ @v]))' "$tree_file"; then
@@ -33,7 +33,7 @@ fi
 # The test uses that recorder from nux-renderer; the ORE-only product above must
 # still remain independent of the renderer. Neither graph may resolve a compiler
 # or a fallback backend.
-cargo tree --locked -p nuxie --no-default-features \
+cargo tree --locked -p nux --no-default-features \
   --features ore-metal-authored-msl --target "$host_target" \
   -e normal,build,dev >"$tree_file"
 if grep -Eiq '(^|[[:space:]│├└─])(wgpu($|[-_ @v])|naga($|[ @v])|apple-msl-catalog($|[ @v]))' "$tree_file"; then
@@ -43,7 +43,7 @@ if grep -Eiq '(^|[[:space:]│├└─])(wgpu($|[-_ @v])|naga($|[ @v])|apple-ms
 fi
 
 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 "$repo_root/tools/bazel/runtime.py" test --locked \
-  -p nuxie --no-default-features --features ore-metal-authored-msl \
+  -p nux --no-default-features --features ore-metal-authored-msl \
   --test ore_metal_authored_gpu_canvas --target "$host_target" --no-run \
   --message-format=json-render-diagnostics >"$artifacts_file"
 artifact="$({

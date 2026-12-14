@@ -55,7 +55,7 @@ def main() -> None:
         raise SystemExit(f"upstream checkout is {actual_pin}; expected {pin}")
 
     rust_shader = repo / (
-        "crates/nuxie-renderer/src/mechanical_port/shader-build-authority/source/"
+        "crates/nux-renderer/src/mechanical_port/shader-build-authority/source/"
         "renderer_src_shaders_bezier_utils_glsl__generated_input.source"
     )
     cpp_shader = upstream / "renderer/src/shaders/bezier_utils.glsl"

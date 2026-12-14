@@ -36,7 +36,7 @@ count = 2403906
 
 [[case]]
 name = "BuildRawPath"
-crate = "nuxie-runtime"
+crate = "nux-runtime"
 source = "tests/bench/build_raw_path.cpp"
 source_sha256 = "e0239234e13551dcec9dc6d9f73c35d654a481116c2436c8b0962f60a149d382"
 comparison = "ratio"
@@ -44,7 +44,7 @@ equivalence = "same input construction, operation boundary, repetition count, an
 
 [[case]]
 name = "DrawCustomFeathers"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -52,7 +52,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "DrawFeatheredPaths_paper"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -60,7 +60,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "DrawOneChopStrokes"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -68,7 +68,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "DrawOneCuspStrokes"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -76,7 +76,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "DrawRiveRenderPaths"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -84,7 +84,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "DrawRiveRenderPathsAsRoundJoinStrokes"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -92,7 +92,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "DrawRiveRenderPathsAsStrokes"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -100,7 +100,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "DrawTwoChopStrokes"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -108,7 +108,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "DrawTwoCuspStrokes"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -116,7 +116,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "DrawZeroChopStrokes"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/draw_pls_path.cpp"
 source_sha256 = "2382167eca5310d8af7d25f39cec3c2446f89a6253760bf2db2599e7a438520f"
 comparison = "ratio"
@@ -124,7 +124,7 @@ equivalence = "same RasterOrdering logical mode, captured inputs, ten-frame begi
 
 [[case]]
 name = "IntersectionBoardBench_marty"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/intersection_board_bench.cpp"
 source_sha256 = "637709c071f3e6eea0baaa0124e5c86d8e47570f42c3d4bab830c904a7133112"
 comparison = "ratio"
@@ -132,7 +132,7 @@ equivalence = "same input construction, operation boundary, repetition count, an
 
 [[case]]
 name = "IntersectionBoardBench_paper"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/intersection_board_bench.cpp"
 source_sha256 = "637709c071f3e6eea0baaa0124e5c86d8e47570f42c3d4bab830c904a7133112"
 comparison = "ratio"
@@ -140,7 +140,7 @@ equivalence = "same input construction, operation boundary, repetition count, an
 
 [[case]]
 name = "IntersectionTileBench"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/intersection_board_bench.cpp"
 source_sha256 = "637709c071f3e6eea0baaa0124e5c86d8e47570f42c3d4bab830c904a7133112"
 comparison = "ratio"
@@ -148,7 +148,7 @@ equivalence = "same input construction, operation boundary, repetition count, an
 
 [[case]]
 name = "IntersectionTileBenchWithOverlap"
-crate = "nuxie-renderer"
+crate = "nux-renderer"
 source = "tests/bench/intersection_board_bench.cpp"
 source_sha256 = "637709c071f3e6eea0baaa0124e5c86d8e47570f42c3d4bab830c904a7133112"
 comparison = "ratio"
@@ -156,7 +156,7 @@ equivalence = "same input construction, operation boundary, repetition count, an
 
 [[case]]
 name = "IterateRawPath"
-crate = "nuxie-runtime"
+crate = "nux-runtime"
 source = "tests/bench/iterate_raw_path.cpp"
 source_sha256 = "b5fe8e6cb300ec853756f650f532a110608c43fd6e9f7b5217d085a5ccd06a22"
 comparison = "ratio"
@@ -164,7 +164,7 @@ equivalence = "same input construction, operation boundary, repetition count, an
 
 [[case]]
 name = "MapPointsAffine"
-crate = "nuxie-runtime"
+crate = "nux-runtime"
 source = "tests/bench/map_points.cpp"
 source_sha256 = "c4dfb829e0473ee5c66510d331585b44b7b5c7f5293b67de6ec0b71f6fadf36d"
 comparison = "ratio"
@@ -172,7 +172,7 @@ equivalence = "same bulk 4096-point buffers, affine specialization, 4096 mapping
 
 [[case]]
 name = "MapPointsScaleTrans"
-crate = "nuxie-runtime"
+crate = "nux-runtime"
 source = "tests/bench/map_points.cpp"
 source_sha256 = "c4dfb829e0473ee5c66510d331585b44b7b5c7f5293b67de6ec0b71f6fadf36d"
 comparison = "ratio"
@@ -180,7 +180,7 @@ equivalence = "same bulk 4096-point buffers, scale-translate specialization, 409
 
 [[case]]
 name = "MeasurePath"
-crate = "nuxie-runtime"
+crate = "nux-runtime"
 source = "tests/bench/measure_path.cpp"
 source_sha256 = "9ab327ea2a1f0b27c0a13a8c6e4e5b85bacf39125afd06a27837d1b331365313"
 comparison = "ratio"
@@ -188,7 +188,7 @@ equivalence = "same generated RawPath, transform, contour measurement, and minim
 
 [[case]]
 name = "RawPathBounds"
-crate = "nuxie-runtime"
+crate = "nux-runtime"
 source = "tests/bench/raw_path_bounds.cpp"
 source_sha256 = "6507670c56674a3849fdfb4fd2a4c5b2d9bbcd62cfbbedd4d6e54414e16085b7"
 comparison = "ratio"
