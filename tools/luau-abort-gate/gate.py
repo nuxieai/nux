@@ -5,10 +5,10 @@ docs/luaur-client-path-safe.md section 8 (lane F); evidence:
 docs/evidence/luaur-client-path-lane-h4-2026-11-14.md.
 
 Three runs, each to its end whatever the others do:
-1. nuxie-luau-vm and nuxie-scripting test suites built with -Cpanic=abort
+1. nux-luau-vm and nux-scripting test suites built with -Cpanic=abort
    (NUX_RUNTIME_PANIC=abort, .bazelrc config panic-abort), minus the tests
    in excluded-tests.txt and the corpus test (run 2 prints its table).
-2. the hostile corpus (crates/nuxie-scripting/tests/hostile) under abort;
+2. the hostile corpus (crates/nux-scripting/tests/hostile) under abort;
 3. the hostile corpus under the default unwind strategy.
 Exit status is 1 when any run failed.
 """
@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 EXCLUDED = Path(__file__).resolve().parent / "excluded-tests.txt"
-PACKAGES = {"nuxie-luau-vm": ROOT / "crates/nuxie-luau-vm", "nuxie-scripting": ROOT / "crates/nuxie-scripting"}
+PACKAGES = {"nux-luau-vm": ROOT / "crates/nux-luau-vm", "nux-scripting": ROOT / "crates/nux-scripting"}
 
 
 def excluded_tests():
@@ -68,12 +68,12 @@ def main():
     for name in tests:
         skips += ["--skip", name]
     results = {
-        "abort suites": run("abort suites (nuxie-luau-vm, nuxie-scripting)",
-                            ["-p", "nuxie-luau-vm", "-p", "nuxie-scripting", "--", *skips], abort=True),
+        "abort suites": run("abort suites (nux-luau-vm, nux-scripting)",
+                            ["-p", "nux-luau-vm", "-p", "nux-scripting", "--", *skips], abort=True),
         "abort corpus": run("hostile corpus, panic=abort",
-                            ["-p", "nuxie-scripting", "--test", "hostile_corpus", "--", "--nocapture"], abort=True),
+                            ["-p", "nux-scripting", "--test", "hostile_corpus", "--", "--nocapture"], abort=True),
         "unwind corpus": run("hostile corpus, panic=unwind",
-                             ["-p", "nuxie-scripting", "--test", "hostile_corpus", "--", "--nocapture"], abort=False),
+                             ["-p", "nux-scripting", "--test", "hostile_corpus", "--", "--nocapture"], abort=False),
     }
     print("\nluau-abort-gate:", ", ".join(f"{name} {'PASS' if ok else 'FAIL'}" for name, ok in results.items()),
           f"; {len(tests)} tests excluded from abort" + (f"; {len(problems)} exclusion-list problems" if problems else ""))

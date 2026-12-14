@@ -74,8 +74,8 @@ fn counter_text(value: f64) -> String {
 }
 
 /// Installs the surface on `nuxie-luau-vm`.
-pub fn install_nuxie(vm: &mut nuxie_luau_vm::Vm) -> Result<(), nuxie_luau_vm::Error> {
-    use nuxie_luau_vm::{Function, HostError, MultiValue, UserDataType};
+pub fn install_nuxie(vm: &mut nux_luau_vm::Vm) -> Result<(), nux_luau_vm::Error> {
+    use nux_luau_vm::{Function, HostError, MultiValue, UserDataType};
 
     let globals = vm.globals()?;
     let add = vm.create_function("hostadd", |_, (a, b): (f64, f64)| Ok(a + b))?;
@@ -154,9 +154,9 @@ pub fn install_nuxie(vm: &mut nuxie_luau_vm::Vm) -> Result<(), nuxie_luau_vm::Er
     })?;
     globals.raw_set(vm, "hosttable", make)?;
     let keys = vm.create_host_function("hostkeys", |ctx| {
-        let table: nuxie_luau_vm::Table = ctx.get(1)?;
+        let table: nux_luau_vm::Table = ctx.get(1)?;
         let pairs = table
-            .pairs::<nuxie_luau_vm::Value, nuxie_luau_vm::Value>(ctx)
+            .pairs::<nux_luau_vm::Value, nux_luau_vm::Value>(ctx)
             .map_err(HostError::from)?;
         let keys = ctx
             .create_sequence_from(pairs.into_iter().map(|(k, _)| k))

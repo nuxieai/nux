@@ -8,9 +8,9 @@ description = "Runs the upstream Luau bench suite in-process and checks results 
 
 [dependencies]
 serde_json = "1"
-# The `nuxie` VM: compile with the vendored compiler, run on nuxie-luau-vm.
-nuxie-luau-ast = { path = "../../crates/nuxie-luau-ast" }
-nuxie-luau-bytecode = { path = "../../crates/nuxie-luau-bytecode" }
-nuxie-luau-common = { path = "../../crates/nuxie-luau-common" }
-nuxie-luau-compiler = { path = "../../crates/nuxie-luau-compiler" }
-nuxie-luau-vm = { path = "../../crates/nuxie-luau-vm" }
+# The `nuxie` VM: compile with the vendored compiler, run on nux-luau-vm.
+nux-luau-ast = { path = "../../crates/nux-luau-ast" }
+nux-luau-bytecode = { path = "../../crates/nux-luau-bytecode" }
+nux-luau-common = { path = "../../crates/nux-luau-common" }
+nux-luau-compiler = { path = "../../crates/nux-luau-compiler" }
+nux-luau-vm = { path = "../../crates/nux-luau-vm" }

@@ -1,0 +1,12 @@
+[package]
+name = "nux-luau-vm"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Memory-safe, panic-free Luau VM for the Nuxie runtime."
+publish = false
+
+# No dependencies: the VM loads bytecode only. The compiler, the vendored VM
+# (the differential oracle) and the conformance corpus live in the tools.
+[dependencies]

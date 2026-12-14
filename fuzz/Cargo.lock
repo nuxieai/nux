@@ -343,44 +343,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nux-engine"
-version = "0.1.0"
-dependencies = [
- "nux-kernels",
- "nuxie-luau-vm",
- "nuxie-model3d",
- "nuxie-render-api",
- "nuxie-schema",
- "taffy",
-]
-
-[[package]]
-name = "nux-kernels"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "harfrust",
- "libc",
- "nuxie-render-api",
- "skrifa",
- "taffy",
- "unicode-bidi",
- "unicode-properties",
- "unicode-script",
-]
-
-[[package]]
-name = "nux-riv-convert"
-version = "0.1.0"
-dependencies = [
- "nux-engine",
- "nux-kernels",
- "nuxie-binary",
- "nuxie-schema",
-]
-
-[[package]]
-name = "nuxie-audio"
+name = "nux-audio"
 version = "0.1.0"
 dependencies = [
  "symphonia-bundle-flac",
@@ -391,31 +354,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-binary"
+name = "nux-binary"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "nuxie-schema",
- "nuxie-script-signature",
+ "nux-schema",
+ "nux-script-signature",
  "serde",
 ]
 
 [[package]]
-name = "nuxie-fuzz"
-version = "0.0.0"
+name = "nux-engine"
+version = "0.1.0"
 dependencies = [
- "libfuzzer-sys",
- "nux-engine",
- "nux-riv-convert",
- "nuxie-binary",
- "nuxie-luau-vm",
- "nuxie-render-api",
- "nuxie-script-signature",
- "nuxie-scripting",
+ "nux-kernels",
+ "nux-luau-vm",
+ "nux-model3d",
+ "nux-render-api",
+ "nux-schema",
+ "taffy",
 ]
 
 [[package]]
-name = "nuxie-image-codec"
+name = "nux-image-codec"
 version = "0.1.0"
 dependencies = [
  "image-webp",
@@ -425,21 +386,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-luau-ast"
+name = "nux-kernels"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-common",
+ "bytemuck",
+ "harfrust",
+ "libc",
+ "nux-render-api",
+ "skrifa",
+ "taffy",
+ "unicode-bidi",
+ "unicode-properties",
+ "unicode-script",
 ]
 
 [[package]]
-name = "nuxie-luau-bytecode"
+name = "nux-luau-ast"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-common",
+ "nux-luau-common",
 ]
 
 [[package]]
-name = "nuxie-luau-common"
+name = "nux-luau-bytecode"
+version = "0.1.0"
+dependencies = [
+ "nux-luau-common",
+]
+
+[[package]]
+name = "nux-luau-common"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -447,45 +423,55 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-luau-compiler"
+name = "nux-luau-compiler"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-ast",
- "nuxie-luau-bytecode",
- "nuxie-luau-common",
+ "nux-luau-ast",
+ "nux-luau-bytecode",
+ "nux-luau-common",
 ]
 
 [[package]]
-name = "nuxie-luau-vm"
+name = "nux-luau-vm"
 version = "0.1.0"
 
 [[package]]
-name = "nuxie-model3d"
+name = "nux-model3d"
 version = "0.1.0"
 dependencies = [
- "nuxie-image-codec",
+ "nux-image-codec",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "nuxie-ore-metal"
+name = "nux-ore-metal"
 version = "0.1.0"
 
 [[package]]
-name = "nuxie-render-api"
+name = "nux-render-api"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
  "harfrust",
- "nuxie-audio",
- "nuxie-binary",
- "nuxie-ore-metal",
+ "nux-audio",
+ "nux-binary",
+ "nux-ore-metal",
  "sha2",
 ]
 
 [[package]]
-name = "nuxie-runtime"
+name = "nux-riv-convert"
+version = "0.1.0"
+dependencies = [
+ "nux-binary",
+ "nux-engine",
+ "nux-kernels",
+ "nux-schema",
+]
+
+[[package]]
+name = "nux-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -493,13 +479,13 @@ dependencies = [
  "harfrust",
  "js-sys",
  "libc",
+ "nux-audio",
+ "nux-binary",
+ "nux-image-codec",
  "nux-kernels",
- "nuxie-audio",
- "nuxie-binary",
- "nuxie-image-codec",
- "nuxie-render-api",
- "nuxie-schema",
- "nuxie-script-signature",
+ "nux-render-api",
+ "nux-schema",
+ "nux-script-signature",
  "serde",
  "serde_json",
  "skrifa",
@@ -512,28 +498,42 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-schema"
+name = "nux-schema"
 version = "0.1.0"
 
 [[package]]
-name = "nuxie-script-signature"
+name = "nux-script-signature"
 version = "0.1.0"
 
 [[package]]
-name = "nuxie-scripting"
+name = "nux-scripting"
 version = "0.1.0"
 dependencies = [
- "nuxie-image-codec",
- "nuxie-luau-ast",
- "nuxie-luau-bytecode",
- "nuxie-luau-common",
- "nuxie-luau-compiler",
- "nuxie-luau-vm",
- "nuxie-ore-metal",
- "nuxie-render-api",
- "nuxie-runtime",
- "nuxie-script-signature",
+ "nux-image-codec",
+ "nux-luau-ast",
+ "nux-luau-bytecode",
+ "nux-luau-common",
+ "nux-luau-compiler",
+ "nux-luau-vm",
+ "nux-ore-metal",
+ "nux-render-api",
+ "nux-runtime",
+ "nux-script-signature",
  "serde_json",
+]
+
+[[package]]
+name = "nuxie-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "nux-binary",
+ "nux-engine",
+ "nux-luau-vm",
+ "nux-render-api",
+ "nux-riv-convert",
+ "nux-script-signature",
+ "nux-scripting",
 ]
 
 [[package]]

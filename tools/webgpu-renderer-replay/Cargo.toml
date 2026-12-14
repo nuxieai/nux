@@ -12,10 +12,10 @@ crate-type = ["cdylib", "rlib"]
 # WebGPU port cannot link natively, so a native workspace build or test must
 # not pull renderer-webgpu into the feature union.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-nuxie-render-stream = { path = "../../crates/nuxie-render-stream" }
+nux-render-stream = { path = "../../crates/nux-render-stream" }
 wasm-bindgen = "0.2"
 
-[target.'cfg(target_arch = "wasm32")'.dependencies.nuxie-renderer]
-path = "../../crates/nuxie-renderer"
+[target.'cfg(target_arch = "wasm32")'.dependencies.nux-renderer]
+path = "../../crates/nux-renderer"
 default-features = false
 features = ["renderer-webgpu", "rive-decoders"]

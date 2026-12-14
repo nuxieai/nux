@@ -30,16 +30,16 @@ PROC_MACROS = {"serde_derive", "thiserror-impl", "bytemuck_derive", "enum_dispat
 # never compile. Tests that spawn the pinned C++ probe hash its build inputs to
 # reject stale binaries, so editing the probe reruns these tests without
 # recompiling; a new package spawning the probe must be listed here.
-TEST_DATA = {name: ["//:cpp_probe_sources"] for name in ("nuxie", "nuxie-binary", "nuxie-runtime")}
+TEST_DATA = {name: ["//:cpp_probe_sources"] for name in ("nux", "nux-binary", "nux-runtime")}
 # The runtime's tree-by-command oracle (UNIV-7604) replays the C API crate's
 # compiler-made fixtures.
-TEST_DATA["nuxie-runtime"] += [
+TEST_DATA["nux-runtime"] += [
     "//crates/nux-capi:tests/fixtures/duo-twobindrel.nux",
     "//crates/nux-capi:tests/fixtures/emit-values-scene.nux",
 ]
 # Packages whose unit tests share process-global native state and run on one
 # thread in every Bazel run.
-SERIAL_UNIT_TEST_PACKAGES = {"nuxie-renderer"}
+SERIAL_UNIT_TEST_PACKAGES = {"nux-renderer"}
 # Packages whose unit tests include oracle sweeps: tests over a corpus of
 # scenes, marked #[ignore = "oracle: ..."]. The unit test target leaves them
 # out, as it leaves out every ignored test; a second target over the same
@@ -47,7 +47,7 @@ SERIAL_UNIT_TEST_PACKAGES = {"nuxie-renderer"}
 # That target compiles with ORACLE_TEST_CFG set, so a test that is ignored
 # for another reason (an upstream hidden sweep, run only on request) writes
 # #[cfg_attr(not(nuxie_oracle_tests), ignore = "...")] and runs in neither.
-ORACLE_TEST_PACKAGES = {"nuxie-runtime"}
+ORACLE_TEST_PACKAGES = {"nux-runtime"}
 ORACLE_TEST_CFG = "nuxie_oracle_tests"
 
 
@@ -112,7 +112,7 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
     graphs maps suffixes to FeatureGraph instances; an empty suffix is Cargo's
     default product. label_for(package_name, suffix) supplies repository-aware
     local labels. source_owner can identify an external source-owning package
-    (for example @nuxie_runtime//crates/nuxie-runtime), letting a connected graph
+    (for example @nux//crates/nux-runtime), letting a connected graph
     compile those sources against its own registry dependencies. test_tags
     and product_tags declare the platforms needed by test and product rules.
     """
@@ -203,7 +203,7 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
                 f'    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = {quoted(registry_package)}),',
                 *(['    rundir = _source_dir,', '    build_script_env = {"CARGO_MANIFEST_DIR": _source_dir},'] if source_owner else []),
                 *(['    build_script_env_files = [provenance_env_file()],'] if provenance else []),
-                '    use_default_shell_env = True,' if package.name in ("nux-capi", "nux-apple-product-extension", "nuxie-renderer", "nuxie-renderer-ffi", "nuxie-video-host") else '    use_default_shell_env = False,',
+                '    use_default_shell_env = True,' if package.name in ("nux-capi", "nux-apple-product-extension", "nux-renderer", "nux-renderer-ffi", "nux-video-host") else '    use_default_shell_env = False,',
                 ')', '',
             ])
             deps += " + " + quoted([":" + target + "__build_script"])
@@ -274,7 +274,7 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
                     example_deps += " + " + quoted([":" + target])
                 rule = "rust_shared_library" if "cdylib" in example.get("crate-type", []) else "rust_binary"
                 example_tags = set(product_tags) | set(test_tags)
-                if package.name == "nuxie-runtime" and example_name == "text_input_clock_probe":
+                if package.name == "nux-runtime" and example_name == "text_input_clock_probe":
                     example_tags.add("manual")
                 lines.extend([
                     rule + '(', f'    name = {quoted(example_name + suffix)},',

@@ -1,5 +1,5 @@
 use audio_device_validation::Probe;
-use nuxie_audio::{AudioDeviceSink, AudioEngine};
+use nux_audio::{AudioDeviceSink, AudioEngine};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 

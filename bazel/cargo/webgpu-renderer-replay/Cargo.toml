@@ -13,6 +13,6 @@ build = false
 path = "lib.rs"
 
 [target."cfg(target_arch = \"wasm32\")".dependencies]
-"nuxie-render-stream" = { "path" = "../nuxie-render-stream" }
+"nux-render-stream" = { "path" = "../nux-render-stream" }
 "wasm-bindgen" = { "version" = "0.2" }
-"nuxie-renderer" = { "path" = "../nuxie-renderer", "default-features" = false, "features" = ["renderer-webgpu", "rive-decoders"] }
+"nux-renderer" = { "path" = "../nux-renderer", "default-features" = false, "features" = ["renderer-webgpu", "rive-decoders"] }

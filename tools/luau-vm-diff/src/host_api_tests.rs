@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::{Profile, compile};
-use nuxie_luau_vm::{
+use nux_luau_vm::{
     AnyUserData, CallStatus, Error, Function, HostError, HostValue, MultiValue, RunState, Table,
     UserDataType, Value, Vm,
 };
@@ -23,7 +23,7 @@ fn text(s: &str) -> HostValue {
     HostValue::String(s.as_bytes().to_vec())
 }
 
-fn set_global(vm: &mut Vm, name: &str, value: impl nuxie_luau_vm::IntoLua) {
+fn set_global(vm: &mut Vm, name: &str, value: impl nux_luau_vm::IntoLua) {
     let globals = vm.globals().expect("globals");
     globals.raw_set(vm, name, value).expect("set");
 }

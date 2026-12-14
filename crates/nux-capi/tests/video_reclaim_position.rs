@@ -10,7 +10,7 @@
 //! must not replace the kept position, so the runtime refuses the new
 //! decoder's pictures until its ready. A first open has no kept position: it
 //! shows a picture that arrives before ready, and seeks nowhere.
-use nuxie::video::playback::{DecoderAction, Playback, PlaybackSettings, SuspensionReason};
+use nux::video::playback::{DecoderAction, Playback, PlaybackSettings, SuspensionReason};
 
 const FPS: f64 = 30.0;
 
@@ -141,8 +141,8 @@ fn a_first_open_has_no_kept_position_and_does_not_seek() {
 #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
 mod through_the_c_api {
     use super::FPS;
+    use nux_binary::{FixtureProperty as P, FixtureRecord as R, FixtureValue as V};
     use nux_capi::*;
-    use nuxie_binary::{FixtureProperty as P, FixtureRecord as R, FixtureValue as V};
     use std::{ffi::c_void, ptr};
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -227,8 +227,8 @@ mod through_the_c_api {
             key,
             value: V::Double(value),
         };
-        nuxie_binary::encode_runtime_file(
-            &nuxie_binary::RuntimeFile::from_fixture_records(vec![
+        nux_binary::encode_runtime_file(
+            &nux_binary::RuntimeFile::from_fixture_records(vec![
                 R {
                     type_key: 23,
                     properties: vec![],

@@ -4,7 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 rive_runtime="${RIVE_RUNTIME_DIR:-/Users/levi/dev/oss/rive-runtime}"
 source_shader_dir="$rive_runtime/renderer/src/shaders"
-output_dir="${RENDERER_SHADER_OUTPUT_DIR:-$root/crates/nuxie-renderer/src/generated}"
+output_dir="${RENDERER_SHADER_OUTPUT_DIR:-$root/crates/nux-renderer/src/generated}"
 requested_upstream_out="${RENDERER_SHADER_UPSTREAM_OUT:-}"
 declared_manifest=""
 if [[ "$#" == 2 && "$1" == "--declared-inputs" ]]; then
@@ -75,7 +75,7 @@ fi
 # Nuxie's fix to upstream's atomic image shader (docs/PORTING.md's
 # image-rect-insets-each-axis), whose patch refuses any atomic_draw.glsl but
 # the pinned one.
-shader_work="$(mktemp -d "${TMPDIR:-/tmp}/nuxie-renderer-shader-inputs.XXXXXX")"
+shader_work="$(mktemp -d "${TMPDIR:-/tmp}/nux-renderer-shader-inputs.XXXXXX")"
 trap 'rm -rf "$shader_work"' EXIT
 mkdir -p "$shader_work/renderer/src"
 cp -R "$source_shader_dir" "$shader_work/renderer/src/shaders"

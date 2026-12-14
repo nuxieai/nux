@@ -13,10 +13,10 @@ fn push_var_uint(bytes: &mut Vec<u8>, mut value: u64) {
 }
 
 fn property_key(type_name: &str, property_name: &str) -> u16 {
-    let definition = nuxie_schema::definition_by_name(type_name).unwrap();
+    let definition = nux_schema::definition_by_name(type_name).unwrap();
     std::iter::once(definition.name)
         .chain(definition.ancestors.iter().copied())
-        .filter_map(nuxie_schema::definition_by_name)
+        .filter_map(nux_schema::definition_by_name)
         .flat_map(|owner| owner.properties)
         .find(|property| property.name == property_name)
         .unwrap()
@@ -28,7 +28,7 @@ fn object(bytes: &mut Vec<u8>, type_name: &str, properties: impl FnOnce(&mut Vec
     push_var_uint(
         bytes,
         u64::from(
-            nuxie_schema::definition_by_name(type_name)
+            nux_schema::definition_by_name(type_name)
                 .unwrap()
                 .type_key
                 .int,

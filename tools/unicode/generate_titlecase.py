@@ -15,7 +15,7 @@ import unicodedata
 UNICODE_VERSION = "16.0.0"
 OUTPUT = (
     Path(__file__).resolve().parents[2]
-    / "crates/nuxie-runtime/src/css_titlecase_data.rs"
+    / "crates/nux-runtime/src/css_titlecase_data.rs"
 )
 
 

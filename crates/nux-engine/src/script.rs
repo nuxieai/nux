@@ -3,13 +3,13 @@
 //! Supports `ScriptedDrawable` (603), `ScriptedLayout` (637), `ScriptedPathEffect` (640),
 //! `ScriptedTransitionCondition` (647), `ScriptedInterpolator` (972), and `ScriptInput*`
 //! (611/626/627/631):
-//! - Lazily initializes the safe pure-Rust `nuxie_luau_vm::Vm` ONLY when a script
+//! - Lazily initializes the safe pure-Rust `nux_luau_vm::Vm` ONLY when a script
 //!   asset is loaded (zero startup/per-frame cost for script-free scenes).
 //! - Pre-interns lifecycle method handles (`init`, `advance`, `draw`, `measure`,
 //!   `resize`, `evaluate`, `interpolate`) on instantiation — zero string lookup per frame.
 //! - Enforces a strict per-call instruction step budget via `Vm::set_interrupt` so
 //!   runaway scripts fail safely without hanging a frame.
-//! - Direct `nuxie_render_api` draw command bridge (`drawRect`, `drawCircle`) with
+//! - Direct `nux_render_api` draw command bridge (`drawRect`, `drawCircle`) with
 //!   zero `mechanical_port` dependency.
 
 #[cfg(feature = "scripting-luau")]
@@ -22,10 +22,10 @@ use nux_kernels::math::mat2d::Mat2D;
 #[cfg(feature = "scripting-luau")]
 use nux_kernels::math::{aabb::Aabb, path_types::PathDirection, raw_path::RawPath};
 #[cfg(feature = "scripting-luau")]
-use nuxie_luau_vm::{Function, HostError, Limits, Table, Value, Vm};
+use nux_luau_vm::{Function, HostError, Limits, Table, Value, Vm};
 #[cfg(feature = "scripting-luau")]
-use nuxie_render_api::{BlendMode, FillRule, RenderPaintStyle};
-use nuxie_render_api::{ColorInt, Factory, Mat2D as RenderMat2D, RenderImage, Renderer};
+use nux_render_api::{BlendMode, FillRule, RenderPaintStyle};
+use nux_render_api::{ColorInt, Factory, Mat2D as RenderMat2D, RenderImage, Renderer};
 
 use crate::id::{NodeIdx, ScriptId, VideoId};
 use crate::nxcb::BorrowedValue;
@@ -260,7 +260,7 @@ pub struct ScriptAdvanceStats {
     pub owes_time: bool,
 }
 
-/// Flat script runtime backed by a lazily created safe `nuxie_luau_vm::Vm`
+/// Flat script runtime backed by a lazily created safe `nux_luau_vm::Vm`
 /// (when built with the `scripting-luau` feature) or an optional host-supplied
 /// [`ExternalScriptBackend`].
 pub struct ScriptTable {
@@ -874,7 +874,7 @@ impl ScriptTable {
             let next = counter.get().saturating_add(1);
             counter.set(next);
             if next > budget.get() {
-                Err(HostError::from(nuxie_luau_vm::Error::Host(
+                Err(HostError::from(nux_luau_vm::Error::Host(
                     "script step budget exceeded".to_owned(),
                 )))
             } else {
@@ -1171,7 +1171,7 @@ impl ScriptTable {
     }
 
     #[cfg(feature = "scripting-luau")]
-    fn map_vm_err(&self, err: nuxie_luau_vm::Error) -> ScriptError {
+    fn map_vm_err(&self, err: nux_luau_vm::Error) -> ScriptError {
         if self.step_counter.get() > self.step_budget.get() {
             ScriptError::BudgetExceeded
         } else {
@@ -1304,7 +1304,7 @@ impl ScriptTable {
             let templates = Rc::clone(&self.artboard_templates);
             let instances = Rc::clone(&self.artboard_instances);
             let draw_cmds = Rc::clone(&self.draw_cmds);
-            let map_err = |err: nuxie_luau_vm::Error| -> ScriptError {
+            let map_err = |err: nux_luau_vm::Error| -> ScriptError {
                 if step_counter.get() > step_budget.get() {
                     ScriptError::BudgetExceeded
                 } else {
@@ -1814,7 +1814,7 @@ fn set_table_input(
     templates: &Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
     instances: &Rc<RefCell<Vec<crate::scene::Scene>>>,
     draw_cmds: &Rc<RefCell<Vec<ScriptDrawCmd>>>,
-) -> Result<(), nuxie_luau_vm::Error> {
+) -> Result<(), nux_luau_vm::Error> {
     match value {
         ScriptInputValue::Number(n) => table.set(vm, name, *n),
         ScriptInputValue::Bool(b) => table.set(vm, name, *b),
@@ -1890,9 +1890,9 @@ fn set_table_input(
 }
 
 #[cfg(feature = "scripting-luau")]
-fn arg_f64(ctx: &nuxie_luau_vm::HostCtx<'_>, index: usize) -> f64 {
+fn arg_f64(ctx: &nux_luau_vm::HostCtx<'_>, index: usize) -> f64 {
     match ctx.arg(index) {
-        Some(nuxie_luau_vm::HostValue::Number(n)) => n,
+        Some(nux_luau_vm::HostValue::Number(n)) => n,
         _ => 0.0,
     }
 }

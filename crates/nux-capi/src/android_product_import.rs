@@ -40,7 +40,7 @@ pub unsafe extern "C" fn nux_file_import_android_vulkan_with_trusted_wgsl(
             out_file,
             out_result,
             super::NativeShaderImportAuthority::TrustedExporter,
-            Some(nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),
+            Some(nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),
         )
     }
 }
@@ -80,16 +80,16 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use nuxie::render_api::RawPath;
-    use nuxie::{
+    use nux::render_api::RawPath;
+    use nux::{
         ArtboardInstance, ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasShader,
         ImageDecodeError, PersistentFactory, RenderBuffer, RenderBufferFlags, RenderBufferType,
         RenderGpuCanvasShader, RenderImage, RenderPaint, RenderPath, RenderShader,
         ScriptedDrawable,
     };
-    use nuxie_luau_compiler::functions::luau_compile::luau_compile;
-    use nuxie_render_api::RecordingFactory;
-    use nuxie_schema::definition_by_name;
+    use nux_luau_compiler::functions::luau_compile::luau_compile;
+    use nux_render_api::RecordingFactory;
+    use nux_schema::definition_by_name;
     use sha2::{Digest, Sha256};
 
     use super::*;
@@ -118,7 +118,7 @@ end
     ];
 
     fn compile_luau(source: &[u8]) -> Vec<u8> {
-        nuxie_luau_common::set_all_flags(true);
+        nux_luau_common::set_all_flags(true);
         let mut output_size = 0;
         let output = luau_compile(
             source.as_ptr().cast(),
@@ -259,14 +259,14 @@ end
         bytes
     }
 
-    struct ShaderOccurrence(nuxie_ore_metal::gpu_resource::AnyResourceHandle);
+    struct ShaderOccurrence(nux_ore_metal::gpu_resource::AnyResourceHandle);
 
     impl RenderGpuCanvasShader for ShaderOccurrence {
         fn ore_shader_entry(
             &self,
-            _stage: nuxie_render_api::GpuCanvasShaderStage,
+            _stage: nux_render_api::GpuCanvasShaderStage,
             _physical_entry: &str,
-        ) -> Option<nuxie_ore_metal::gpu_resource::AnyResourceHandle> {
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
             Some(self.0.clone())
         }
         fn as_any(&self) -> &dyn Any {
@@ -285,7 +285,7 @@ end
             true
         }
 
-        fn ore(&mut self) -> Option<nuxie_render_api::OreContextHandle> {
+        fn ore(&mut self) -> Option<nux_render_api::OreContextHandle> {
             Some(self.gpu.context.clone())
         }
 
@@ -386,7 +386,7 @@ end
             prepared,
             authority,
             None,
-            nuxie::FileImportLimits::default(),
+            nux::FileImportLimits::default(),
         ) {
             Ok(imported) => imported,
             Err(error) => return (Err(error), shader_count.get()),
@@ -544,8 +544,8 @@ end
     }
 
     fn run_empty_surface_shader_probe(mode: EmptySurfaceShaderMode) -> (bool, usize) {
-        use nuxie_runtime::page_player::command_buffer::encode_commands;
-        use nuxie_runtime::page_player::{Command, CommandValue, ObjectRef};
+        use nux_runtime::page_player::command_buffer::encode_commands;
+        use nux_runtime::page_player::{Command, CommandValue, ObjectRef};
 
         let shader = shader_payload();
         let mut script = vec![0];

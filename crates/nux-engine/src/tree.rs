@@ -6,7 +6,7 @@
 
 use crate::id::{CommandId, NodeId, NodeIdx, StackingCtxId};
 
-/// Compact node kind classification derived from `nuxie_schema`.
+/// Compact node kind classification derived from `nux_schema`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum NodeKind {
@@ -145,7 +145,7 @@ impl NodeKind {
             63014 => return Some(Self::Model3d),
             _ => {}
         }
-        let def = nuxie_schema::definition_by_type_key(type_key)?;
+        let def = nux_schema::definition_by_type_key(type_key)?;
         if def.is_a("Artboard") {
             return Some(Self::Root);
         }

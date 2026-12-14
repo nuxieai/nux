@@ -12,10 +12,10 @@ build_inputs_hash="$3"
 size_report_path="$4"
 script_dir="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd -P "${script_dir}/.." && pwd -P)"
-full_framework="${distribution_root}/full/NuxieRuntime.xcframework"
-ios_framework="${distribution_root}/ios/NuxieRuntime.xcframework"
-full_archive="${distribution_root}/NuxieRuntime.xcframework.zip"
-ios_archive="${distribution_root}/NuxieRuntime-iOS.xcframework.zip"
+full_framework="${distribution_root}/full/NuxRuntime.xcframework"
+ios_framework="${distribution_root}/ios/NuxRuntime.xcframework"
+full_archive="${distribution_root}/NuxRuntime.xcframework.zip"
+ios_archive="${distribution_root}/NuxRuntime-iOS.xcframework.zip"
 rust_toolchain="${NUX_APPLE_RUST_TOOLCHAIN:-1.94.1}"
 rust_compiler="$(rustup which --toolchain "${rust_toolchain}" rustc)"
 rust_host="$("${rust_compiler}" -vV | sed -n 's/^host: //p')"
@@ -48,8 +48,8 @@ test "$(swift package compute-checksum "${ios_archive}")" = "$(expected_checksum
 mkdir -p "${verification_root}/full" "${verification_root}/ios"
 ditto -x -k "${full_archive}" "${verification_root}/full"
 ditto -x -k "${ios_archive}" "${verification_root}/ios"
-diff -rq "${full_framework}" "${verification_root}/full/NuxieRuntime.xcframework" >/dev/null
-diff -rq "${ios_framework}" "${verification_root}/ios/NuxieRuntime.xcframework" >/dev/null
+diff -rq "${full_framework}" "${verification_root}/full/NuxRuntime.xcframework" >/dev/null
+diff -rq "${ios_framework}" "${verification_root}/ios/NuxRuntime.xcframework" >/dev/null
 
 platform_directories() {
     find "$1" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | LC_ALL=C sort

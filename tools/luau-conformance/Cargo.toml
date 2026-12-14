@@ -4,13 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Runs the upstream Luau conformance corpus against nuxie-luau-vm, scored by a scope file."
+description = "Runs the upstream Luau conformance corpus against nux-luau-vm, scored by a scope file."
 publish = false
 
 [dependencies]
-# Compile with the vendored compiler, run on nuxie-luau-vm.
-nuxie-luau-ast = { path = "../../crates/nuxie-luau-ast" }
-nuxie-luau-bytecode = { path = "../../crates/nuxie-luau-bytecode" }
-nuxie-luau-common = { path = "../../crates/nuxie-luau-common" }
-nuxie-luau-compiler = { path = "../../crates/nuxie-luau-compiler" }
-nuxie-luau-vm = { path = "../../crates/nuxie-luau-vm" }
+# Compile with the vendored compiler, run on nux-luau-vm.
+nux-luau-ast = { path = "../../crates/nux-luau-ast" }
+nux-luau-bytecode = { path = "../../crates/nux-luau-bytecode" }
+nux-luau-common = { path = "../../crates/nux-luau-common" }
+nux-luau-compiler = { path = "../../crates/nux-luau-compiler" }
+nux-luau-vm = { path = "../../crates/nux-luau-vm" }

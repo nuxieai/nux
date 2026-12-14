@@ -1,4 +1,4 @@
-import NuxieRuntimeC
+import NuxRuntimeC
 
 @main
 enum DistributionConsumer {

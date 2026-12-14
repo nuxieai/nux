@@ -8,17 +8,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nux_kernels::math::mat2d::Mat2D;
-use nuxie_model3d::bake::{
+use nux_model3d::bake::{
     BakedScene, DecodedTextureImage, MAX_BAKED_INDICES, MAX_BAKED_VERTICES, MODEL3D_UBO_BYTE_SIZE,
     bake_primitive_deformed, contact_shadow_quad, contact_shadow_texture_rgba,
     orbit_camera_matrices, pack_contact_shadow_ubo, pack_draw_globals_ubo, skin_matrices,
     try_bake_model, view_space_depth,
 };
-use nuxie_model3d::{
+use nux_model3d::{
     AnimationPath, Filter as GlFilter, Model, PBR_SHADER_RSTB, Wrap as GlWrap, math as model_math,
     pose,
 };
-use nuxie_render_api::{
+use nux_render_api::{
     BlendMode, Factory, ImageSampler, Mat2D as RenderMat2D, Model3dAddressMode, Model3dFilterMode,
     Model3dGpuCache, Model3dImageData, Model3dMeshPrimitiveData, Model3dPassDraw,
     Model3dPassParams, Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData, Renderer,
@@ -194,7 +194,7 @@ impl Model3dTable {
 
     /// Validates that `glb_bytes` parses and bakes cleanly as a binary glTF asset.
     pub fn validate_glb(glb_bytes: &[u8]) -> Result<(), String> {
-        let model = nuxie_model3d::read(glb_bytes).map_err(|e| e.to_string())?;
+        let model = nux_model3d::read(glb_bytes).map_err(|e| e.to_string())?;
         let _ = try_bake_model(&model).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -238,7 +238,7 @@ impl Model3dTable {
             }
             return Ok(Arc::clone(&existing.model));
         }
-        let model = Arc::new(nuxie_model3d::read(glb_bytes).map_err(|e| e.to_string())?);
+        let model = Arc::new(nux_model3d::read(glb_bytes).map_err(|e| e.to_string())?);
         let baked = Arc::new(try_bake_model(&model).map_err(|e| e.to_string())?);
         let baked_bytes = Arc::new(
             baked
@@ -254,7 +254,7 @@ impl Model3dTable {
         let (shadow_verts, shadow_idxs, shadow_center) =
             contact_shadow_quad(baked.norm_min, baked.norm_max);
         let mut shadow_vbytes =
-            Vec::with_capacity(shadow_verts.len() * nuxie_model3d::bake::PbrVertex::STRIDE_BYTES);
+            Vec::with_capacity(shadow_verts.len() * nux_model3d::bake::PbrVertex::STRIDE_BYTES);
         for v in &shadow_verts {
             shadow_vbytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -1056,7 +1056,7 @@ impl Model3dTable {
                         remaining_dynamic_vertices =
                             remaining_dynamic_vertices.saturating_sub(verts.len());
                         let mut bytes = Vec::with_capacity(
-                            verts.len() * nuxie_model3d::bake::PbrVertex::STRIDE_BYTES,
+                            verts.len() * nux_model3d::bake::PbrVertex::STRIDE_BYTES,
                         );
                         for v in &verts {
                             bytes.extend_from_slice(&v.to_le_bytes());
@@ -1108,7 +1108,7 @@ impl Model3dTable {
                             remaining_dynamic_vertices =
                                 remaining_dynamic_vertices.saturating_sub(verts.len());
                             let mut bytes = Vec::with_capacity(
-                                verts.len() * nuxie_model3d::bake::PbrVertex::STRIDE_BYTES,
+                                verts.len() * nux_model3d::bake::PbrVertex::STRIDE_BYTES,
                             );
                             for v in &verts {
                                 bytes.extend_from_slice(&v.to_le_bytes());

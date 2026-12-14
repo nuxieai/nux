@@ -3,7 +3,7 @@
 //! sizes, so these are checks of this VM alone, not differential cases.
 
 use super::{Profile, compile};
-use nuxie_luau_vm::{GcTune, HostError, HostValue, Vm};
+use nux_luau_vm::{GcTune, HostError, HostValue, Vm};
 
 /// A VM with upstream's conformance `collectgarbage` (the options the
 /// scripts below use).
@@ -404,9 +404,9 @@ fn memory_pressure_wins_over_an_incremental_step() {
     // About 28 KB over a fresh VM (22.9 KB with lane 5's libraries; it was
     // 40_000 over 12.5 KB before them). The loop's garbage is far larger,
     // so it still runs only if pressure collects.
-    let mut vm = Vm::with_limits(nuxie_luau_vm::Limits {
+    let mut vm = Vm::with_limits(nux_luau_vm::Limits {
         max_memory_bytes: Some(51_000),
-        ..nuxie_luau_vm::Limits::default()
+        ..nux_luau_vm::Limits::default()
     })
     .expect("vm");
     let returned = run(

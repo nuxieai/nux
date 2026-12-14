@@ -2,8 +2,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod wasm {
-    use nuxie_render_stream::RenderStream;
-    use nuxie_renderer::{NativeWebGpuFactory, RenderMode};
+    use nux_render_stream::RenderStream;
+    use nux_renderer::{NativeWebGpuFactory, RenderMode};
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]

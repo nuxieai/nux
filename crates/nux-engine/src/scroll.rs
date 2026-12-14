@@ -84,7 +84,7 @@ impl Default for ScrollPhysicsKind {
     }
 }
 
-/// Direction a committed `DragSource` swipe ended in (matches `nuxie_runtime::drag_source::SwipeDirection`).
+/// Direction a committed `DragSource` swipe ended in (matches `nux_runtime::drag_source::SwipeDirection`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum SwipeDirection {

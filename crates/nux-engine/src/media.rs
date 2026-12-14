@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use nux_kernels::css_layout::replaced::resolve_replaced_size;
 use nux_kernels::math::mat2d::Mat2D;
-use nuxie_render_api::{BlendMode, ImageFilter, ImageSampler, ImageWrap, RenderImage};
+use nux_render_api::{BlendMode, ImageFilter, ImageSampler, ImageWrap, RenderImage};
 use taffy::prelude::{Size, Style};
 use taffy::tree::LayoutInput;
 

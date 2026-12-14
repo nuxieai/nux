@@ -56,7 +56,7 @@ esac
             self.command('git', 'checkout', '--detach', source, cwd=root)
             artifacts = root / 'target/release'
             artifacts.mkdir(parents=True)
-            names = ['NuxieRuntime.xcframework.zip', 'NuxieRuntime-iOS.xcframework.zip', 'artifact-set.json', 'SIZE_REPORT.json'] if platform == 'apple' else ['NuxieRuntimeAndroid.zip', 'NuxieRuntimeAndroid.json', 'NuxieRuntimeAndroid-BUILD_INPUTS.json', 'NuxieRuntimeAndroid-SIZE_REPORT.json']
+            names = ['NuxRuntime.xcframework.zip', 'NuxRuntime-iOS.xcframework.zip', 'artifact-set.json', 'SIZE_REPORT.json'] if platform == 'apple' else ['NuxRuntimeAndroid.zip', 'NuxRuntimeAndroid.json', 'NuxRuntimeAndroid-BUILD_INPUTS.json', 'NuxRuntimeAndroid-SIZE_REPORT.json']
             for asset in names:
                 (artifacts / asset).write_text('{}')
             if dirty:

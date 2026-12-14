@@ -12,7 +12,7 @@ use nux_kernels::css_layout::paint::{
     BorderStyle, add_overflow_clip, border_marks, box_border, inner_radii,
 };
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath};
-use nuxie_render_api::{
+use nux_render_api::{
     BlendMode, DeferredCanvasHostHandle, Factory, FillRule, ImageSampler, Mat2D as RenderMat2D,
     RenderCanvasHandle, RenderPaint, RenderPaintStyle, RenderPath, Renderer,
 };

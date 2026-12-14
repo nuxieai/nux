@@ -56,7 +56,7 @@ unsafe extern "C" fn decode_apple_image(
     let probe = unsafe { &mut *context.cast::<AppleDecodeProbe>() };
     let request = unsafe { &*request };
     let encoded = unsafe { std::slice::from_raw_parts(request.encoded.data, request.encoded.len) };
-    let decoded = nuxie_image_codec::decode_image_rgba(encoded).expect("fixture image decodes");
+    let decoded = nux_image_codec::decode_image_rgba(encoded).expect("fixture image decodes");
     probe.calls += 1;
     probe.pixels = decoded.pixels;
     unsafe {

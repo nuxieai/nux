@@ -78,8 +78,8 @@
         "tools/bazel_runtime*",
         "Makefile",
         "crates/nux-capi/**",
-        "crates/nuxie/**",
-        "crates/{nuxie-runtime,nuxie-schema,nuxie-binary,nuxie-image-codec,nuxie-render-api,nuxie-renderer}/**",
+        "crates/nux/**",
+        "crates/{nux-runtime,nux-schema,nux-binary,nux-image-codec,nux-render-api,nux-renderer}/**",
         "fixtures/**",
         "tools/{apple_runtime_contract.py,apple_runtime_input_digest.py,build-nux-capi-xcframeworks.sh,check-nux-capi-apple.sh,check-nux-capi-exports.sh,check-nux-capi-layout.py,check-nux-capi-surface.py,publish-nux-capi-release.sh,report-all.sh,test_apple_runtime_contract.py,test_apple_runtime_input_digest.py,test_nux_capi_distribution.py,test_slim_runtime_distribution.py,verify-nux-capi-xcframeworks.sh}",
         ".buildkite/lanes.json",
@@ -114,7 +114,7 @@
         "tools/bazel/**",
         "tools/bazel_runtime*",
         "Makefile",
-        "crates/{nux-capi,nuxie,nuxie-audio,nuxie-image-codec,nuxie-render-api,nuxie-renderer,nuxie-scripting}/**",
+        "crates/{nux-capi,nux,nux-audio,nux-image-codec,nux-render-api,nux-renderer,nux-scripting}/**",
         "tools/{apple_runtime_contract.py,apple_runtime_input_digest.py,build-nux-capi-xcframeworks.sh,check-nux-capi-apple.sh,check-nux-capi-surface.py,verify-nux-capi-xcframeworks.sh}",
         ".buildkite/lanes.json",
         ".buildkite/hooks/**",
@@ -139,7 +139,7 @@
     {
       "label": ":linux: Nightly full runtime confidence",
       "if": "build.source == \"schedule\"",
-      "command": "set -euo pipefail\nsource tools/bazel/ci-cache.sh\ntools/bazel/install.sh\nsudo apt-get update -qq\nsudo apt-get install --no-install-recommends -y zlib1g-dev\nexport RIVE_RUNTIME_DIR=\"$(pwd)/rive-runtime\"\ngit clone --filter=blob:none https://github.com/rive-app/rive-runtime.git rive-runtime\ngit -C rive-runtime checkout \"$RIVE_RUNTIME_REF\"\nrustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update\nmake fixtures\n(\n  cd \"$RIVE_RUNTIME_DIR\"\n  RIVE_PREMAKE_ARGS=\"--file=premake5_v2.lua --with_rive_text --with_rive_layout\" \\\n    build/build_rive.sh nobuild\n)\nexport PATH=\"$RIVE_RUNTIME_DIR/build/dependencies/premake-core/bin/${RIVE_PREMAKE_TAG}_release:$PATH\"\n# Independent verdicts: a failing cheap check must not hide the test suite.\ntools/report-all.sh \"Nightly full runtime confidence\" \\\n  \"format and check\" \"make fmt-check check\" \\\n  \"port contracts\" \"make runtime-source-correspondence-check pure-runtime-boundary-gate\" \\\n  \"lint and feature gates\" \"make lint-gate feature-compile-gate-portable\" \\\n  \"scripted C++ probe\" \"make cpp-probe-scripted\" \\\n  \"workspace tests with the C++ oracle\" \"make test TEST_ARGS='--exclude nuxie-renderer'\"\n",
+      "command": "set -euo pipefail\nsource tools/bazel/ci-cache.sh\ntools/bazel/install.sh\nsudo apt-get update -qq\nsudo apt-get install --no-install-recommends -y zlib1g-dev\nexport RIVE_RUNTIME_DIR=\"$(pwd)/rive-runtime\"\ngit clone --filter=blob:none https://github.com/rive-app/rive-runtime.git rive-runtime\ngit -C rive-runtime checkout \"$RIVE_RUNTIME_REF\"\nrustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update\nmake fixtures\n(\n  cd \"$RIVE_RUNTIME_DIR\"\n  RIVE_PREMAKE_ARGS=\"--file=premake5_v2.lua --with_rive_text --with_rive_layout\" \\\n    build/build_rive.sh nobuild\n)\nexport PATH=\"$RIVE_RUNTIME_DIR/build/dependencies/premake-core/bin/${RIVE_PREMAKE_TAG}_release:$PATH\"\n# Independent verdicts: a failing cheap check must not hide the test suite.\ntools/report-all.sh \"Nightly full runtime confidence\" \\\n  \"format and check\" \"make fmt-check check\" \\\n  \"port contracts\" \"make runtime-source-correspondence-check pure-runtime-boundary-gate\" \\\n  \"lint and feature gates\" \"make lint-gate feature-compile-gate-portable\" \\\n  \"scripted C++ probe\" \"make cpp-probe-scripted\" \\\n  \"workspace tests with the C++ oracle\" \"make test TEST_ARGS='--exclude nux-renderer'\"\n",
       "agents": {
         "queue": "nuxie-pr",
         "nuxie-platform": "linux"
@@ -157,7 +157,7 @@
     {
       "label": ":mac: Nightly renderer and Apple confidence",
       "if": "build.source == \"schedule\"",
-      "command": "set -euo pipefail\nsource tools/bazel/ci-cache.sh\ntools/bazel/install.sh\nexport RIVE_RUNTIME_DIR=\"$(pwd)/rive-runtime\"\ngit clone --filter=blob:none https://github.com/rive-app/rive-runtime.git rive-runtime\ngit -C rive-runtime checkout \"$RIVE_RUNTIME_REF\"\nrustup toolchain install stable --profile minimal --component llvm-tools --no-self-update\nrustup target add --toolchain stable wasm32-unknown-unknown\nmake fixtures\nmake microbench-gate\nmake capi-smoke\nmake feature-compile-gate-apple\ntools/bazel/runtime.py test -p nuxie-renderer\nmake crate-seams-browser-check\n",
+      "command": "set -euo pipefail\nsource tools/bazel/ci-cache.sh\ntools/bazel/install.sh\nexport RIVE_RUNTIME_DIR=\"$(pwd)/rive-runtime\"\ngit clone --filter=blob:none https://github.com/rive-app/rive-runtime.git rive-runtime\ngit -C rive-runtime checkout \"$RIVE_RUNTIME_REF\"\nrustup toolchain install stable --profile minimal --component llvm-tools --no-self-update\nrustup target add --toolchain stable wasm32-unknown-unknown\nmake fixtures\nmake microbench-gate\nmake capi-smoke\nmake feature-compile-gate-apple\ntools/bazel/runtime.py test -p nux-renderer\nmake crate-seams-browser-check\n",
       "agents": {
         "queue": "nuxie-pr",
         "nuxie-platform": "macos"

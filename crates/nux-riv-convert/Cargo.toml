@@ -9,8 +9,8 @@ description = "Offline/import-time .riv to NXCB command-tree converter for nux-e
 [dependencies]
 nux-engine = { path = "../nux-engine", default-features = false }
 nux-kernels = { path = "../nux-kernels" }
-nuxie-binary = { path = "../nuxie-binary" }
-nuxie-schema = { path = "../nuxie-schema" }
+nux-binary = { path = "../nux-binary" }
+nux-schema = { path = "../nux-schema" }
 
 [dev-dependencies]
-nuxie-render-api = { path = "../nuxie-render-api" }
+nux-render-api = { path = "../nux-render-api" }

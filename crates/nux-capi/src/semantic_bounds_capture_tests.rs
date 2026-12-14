@@ -7,7 +7,7 @@
 //! (0, 0, 0, 0); a page where nothing moves keeps the tree version a host
 //! captured.
 use super::*;
-use nuxie_binary::{
+use nux_binary::{
     FixtureProperty, FixtureRecord, FixtureValue, RuntimeFile, encode_runtime_file,
 };
 
@@ -15,7 +15,7 @@ use nuxie_binary::{
 const STILL_FRAMES: usize = 120;
 
 fn record(owner: &str, values: Vec<(&str, FixtureValue)>) -> FixtureRecord {
-    let def = nuxie_schema::definition_by_name(owner).unwrap();
+    let def = nux_schema::definition_by_name(owner).unwrap();
     FixtureRecord {
         type_key: def.type_key.int,
         properties: values
@@ -23,7 +23,7 @@ fn record(owner: &str, values: Vec<(&str, FixtureValue)>) -> FixtureRecord {
             .map(|(name, value)| {
                 let key = std::iter::once(def.name)
                     .chain(def.ancestors.iter().copied())
-                    .filter_map(nuxie_schema::definition_by_name)
+                    .filter_map(nux_schema::definition_by_name)
                     .flat_map(|d| d.properties)
                     .find(|p| p.name == name)
                     .unwrap_or_else(|| panic!("{owner}.{name}"))

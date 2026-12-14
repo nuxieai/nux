@@ -23,7 +23,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_GLOBS = ["crates/nuxie-luau-*"]
+DEFAULT_GLOBS = ["crates/nux-luau-*"]
 
 UNSAFE_PATTERN = re.compile(r"unsafe (fn|\{|impl|extern)")
 
@@ -177,7 +177,7 @@ def lint_target(spec):
 
     A bare crate folder lints its default label `//CRATE_DIR:<package name>`.
     TARGET names another rust_library in the crate's package, for example a
-    feature variant such as `nuxie-scripting__publisher`; PLATFORM is a key of
+    feature variant such as `nux-scripting__publisher`; PLATFORM is a key of
     PLATFORMS and builds that target the way the artifact using it is built.
     """
     rest, _, platform = spec.rstrip("/").partition("@")
@@ -326,7 +326,7 @@ def main():
     parser.add_argument("ratchet", choices=["unsafe", "panic-lints"])
     parser.add_argument("--update", action="store_true", help="rewrite the baseline entries for the crates checked")
     parser.add_argument("--baseline", type=Path)
-    parser.add_argument("patterns", nargs="*", help="unsafe: extra crate globs; panic-lints: crate folders, or CRATE_DIR:TARGET@PLATFORM for a named variant (default: baseline rows and crates/nuxie-luau-*)")
+    parser.add_argument("patterns", nargs="*", help="unsafe: extra crate globs; panic-lints: crate folders, or CRATE_DIR:TARGET@PLATFORM for a named variant (default: baseline rows and crates/nux-luau-*)")
     args = parser.parse_args()
     if args.ratchet == "unsafe":
         args.baseline = (args.baseline or ROOT / "tests/ratchets/unsafe-baseline.txt").resolve()

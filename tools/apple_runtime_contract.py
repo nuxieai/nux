@@ -254,7 +254,7 @@ def _validate_artifact_record(artifact: object, archive_name: str, targets: set[
     kind = artifact["kind"]
     if artifact["archiveName"] != archive_name:
         raise ContractError(f"{kind} has a noncanonical archive name")
-    if artifact["bundleName"] != "NuxieRuntime.xcframework":
+    if artifact["bundleName"] != "NuxRuntime.xcframework":
         raise ContractError(f"{kind} has a noncanonical bundle name")
     checksum = artifact["swiftPackageChecksum"]
     if not isinstance(checksum, str) or SHA256.fullmatch(checksum) is None:
@@ -272,11 +272,11 @@ def validate_distribution_metadata(document: object) -> None:
         raise ContractError("distribution must describe exactly two artifacts")
     expected = {
         "full-apple": (
-            "NuxieRuntime.xcframework.zip",
+            "NuxRuntime.xcframework.zip",
             FULL_APPLE_TARGETS,
         ),
         "ios-only": (
-            "NuxieRuntime-iOS.xcframework.zip",
+            "NuxRuntime-iOS.xcframework.zip",
             IOS_TARGETS,
         ),
     }
@@ -312,7 +312,7 @@ def validate_simulator_only_metadata(document: object) -> None:
     ):
         raise ContractError("a simulator-only build describes exactly one simulator-only artifact")
     _validate_artifact_record(
-        artifacts[0], "NuxieRuntime-simulator.xcframework.zip", SIMULATOR_ONLY_TARGETS
+        artifacts[0], "NuxRuntime-simulator.xcframework.zip", SIMULATOR_ONLY_TARGETS
     )
 
 

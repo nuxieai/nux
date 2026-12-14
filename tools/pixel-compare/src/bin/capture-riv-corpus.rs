@@ -1,4 +1,4 @@
-use nuxie_render_stream::RenderStream;
+use nux_render_stream::RenderStream;
 use serde::Deserialize;
 use std::error::Error;
 use std::fs;

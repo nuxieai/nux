@@ -7,10 +7,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-nuxie-luau-common = { path = "../../crates/nuxie-luau-common" }
-nuxie-luau-compiler = { path = "../../crates/nuxie-luau-compiler" }
-nuxie-ore-metal = { path = "../../crates/nuxie-ore-metal", default-features = false }
-nuxie-render-api = { path = "../../crates/nuxie-render-api" }
-nuxie-renderer = { path = "../../crates/nuxie-renderer", default-features = false }
-nuxie-schema = { path = "../../crates/nuxie-schema" }
+nux-luau-common = { path = "../../crates/nux-luau-common" }
+nux-luau-compiler = { path = "../../crates/nux-luau-compiler" }
+nux-ore-metal = { path = "../../crates/nux-ore-metal", default-features = false }
+nux-render-api = { path = "../../crates/nux-render-api" }
+nux-renderer = { path = "../../crates/nux-renderer", default-features = false }
+nux-schema = { path = "../../crates/nux-schema" }
 sha2 = "0.10"

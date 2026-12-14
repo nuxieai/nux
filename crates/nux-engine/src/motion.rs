@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use nuxie_render_api::ColorInt;
+use nux_render_api::ColorInt;
 
 use crate::id::{CommandId, NodeIdx};
 use crate::nxcb::BorrowedValue;

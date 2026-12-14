@@ -3,7 +3,7 @@ import CoreGraphics
 import ImageIO
 import Metal
 import QuartzCore
-import NuxieRuntimeC
+import NuxRuntimeC
 
 final class CompletionBox {
     let semaphore = DispatchSemaphore(value: 0)

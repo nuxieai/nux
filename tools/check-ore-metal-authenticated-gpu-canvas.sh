@@ -23,14 +23,14 @@ fi
 cargo tree --locked -p nuxie --no-default-features \
   --features ore-metal-authored-msl --target "$host_target" \
   -e normal,build >"$tree_file"
-if grep -Eiq '(^|[[:space:]│├└─])(wgpu($|[-_ @v])|naga($|[ @v])|nuxie-renderer($|[ @v])|apple-msl-catalog($|[ @v]))' "$tree_file"; then
+if grep -Eiq '(^|[[:space:]│├└─])(wgpu($|[-_ @v])|naga($|[ @v])|nux-renderer($|[ @v])|apple-msl-catalog($|[ @v]))' "$tree_file"; then
   echo "error: authenticated ORE Metal resolves a forbidden renderer dependency" >&2
-  grep -Ei 'wgpu|naga|nuxie-renderer|apple-msl-catalog' "$tree_file" >&2
+  grep -Ei 'wgpu|naga|nux-renderer|apple-msl-catalog' "$tree_file" >&2
   exit 1
 fi
 
 # Imported GPUCanvas execution now records through upstream's DeferredOreContext.
-# The test uses that recorder from nuxie-renderer; the ORE-only product above must
+# The test uses that recorder from nux-renderer; the ORE-only product above must
 # still remain independent of the renderer. Neither graph may resolve a compiler
 # or a fallback backend.
 cargo tree --locked -p nuxie --no-default-features \

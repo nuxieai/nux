@@ -81,8 +81,8 @@ def valid_build_inputs() -> tuple[dict[str, object], bytes, str]:
             {
                 "checksum": None,
                 "lockEntryHash": None,
-                "manifestPath": "crates/nuxie-project-data/Cargo.toml",
-                "name": "nuxie-project-data",
+                "manifestPath": "crates/nux-project-data/Cargo.toml",
+                "name": "nux-project-data",
                 "resolvedSourceHash": None,
                 "source": None,
                 "targets": {target: [] for target in APPLE_TARGETS},
@@ -110,15 +110,15 @@ def valid_distribution_metadata() -> dict[str, object]:
         "artifacts": [
             {
                 "kind": "full-apple",
-                "archiveName": "NuxieRuntime.xcframework.zip",
-                "bundleName": "NuxieRuntime.xcframework",
+                "archiveName": "NuxRuntime.xcframework.zip",
+                "bundleName": "NuxRuntime.xcframework",
                 "swiftPackageChecksum": "d" * 64,
                 "targets": APPLE_TARGETS,
             },
             {
                 "kind": "ios-only",
-                "archiveName": "NuxieRuntime-iOS.xcframework.zip",
-                "bundleName": "NuxieRuntime.xcframework",
+                "archiveName": "NuxRuntime-iOS.xcframework.zip",
+                "bundleName": "NuxRuntime.xcframework",
                 "swiftPackageChecksum": "e" * 64,
                 "targets": IOS_TARGETS,
             },
@@ -131,8 +131,8 @@ def valid_simulator_only_metadata() -> dict[str, object]:
     metadata["artifacts"] = [
         {
             "kind": "simulator-only",
-            "archiveName": "NuxieRuntime-simulator.xcframework.zip",
-            "bundleName": "NuxieRuntime.xcframework",
+            "archiveName": "NuxRuntime-simulator.xcframework.zip",
+            "bundleName": "NuxRuntime.xcframework",
             "swiftPackageChecksum": "f" * 64,
             "targets": ["aarch64-apple-ios-sim"],
         }
@@ -199,7 +199,7 @@ class BuildInputManifestTests(unittest.TestCase):
             {
                 "nux-apple-product-extension",
                 "nux-capi",
-                "nuxie-project-data",
+                "nux-project-data",
             },
         )
 
@@ -349,7 +349,7 @@ class DistributionContractTests(unittest.TestCase):
         for field, value, message in (
             ("targets", ["aarch64-apple-ios", "aarch64-apple-ios-sim"], "exact target set"),
             ("targets", ["x86_64-apple-ios"], "exact target set"),
-            ("archiveName", "NuxieRuntime.xcframework.zip", "noncanonical archive name"),
+            ("archiveName", "NuxRuntime.xcframework.zip", "noncanonical archive name"),
             ("swiftPackageChecksum", "not-a-checksum", "malformed SwiftPM checksum"),
         ):
             with self.subTest(field=field, value=value):

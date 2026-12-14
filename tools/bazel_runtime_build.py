@@ -49,10 +49,10 @@ PROVENANCE_KEYS = (
 PROVENANCE_RECORD = re.compile(rb'\{"schemaVersion":6,"rootPackage":"nux-capi"[^{}\r\n]*\}')
 ANDROID_DISTRIBUTION_FALLBACK_EXIT = 10
 ANDROID_DISTRIBUTION_FILES = (
-    "NuxieRuntimeAndroid.zip",
-    "NuxieRuntimeAndroid.json",
-    "NuxieRuntimeAndroid-BUILD_INPUTS.json",
-    "NuxieRuntimeAndroid-SIZE_REPORT.json",
+    "NuxRuntimeAndroid.zip",
+    "NuxRuntimeAndroid.json",
+    "NuxRuntimeAndroid-BUILD_INPUTS.json",
+    "NuxRuntimeAndroid-SIZE_REPORT.json",
 )
 ANDROID_PREBUILT_FILES = (
     "include/nux_capi.generated.h",
@@ -911,7 +911,7 @@ def _publish_android_distribution_transaction(
             staged_build = Path(tempfile.mkdtemp(dir=output_root, prefix=".build-staged-"))
             os.chmod(staged_build, 0o755)
             _materialize_prebuilt_from_zip(
-                staged_files["NuxieRuntimeAndroid.zip"],
+                staged_files["NuxRuntimeAndroid.zip"],
                 staged_build / "prebuilt",
             )
             if report_path is not None:
@@ -923,10 +923,10 @@ def _publish_android_distribution_transaction(
                 )
                 os.replace(staged_report, staged_build / "cross-host-report.json")
             staged_inputs = _stage_file_copy(
-                staged_files["NuxieRuntimeAndroid-BUILD_INPUTS.json"],
+                staged_files["NuxRuntimeAndroid-BUILD_INPUTS.json"],
                 staged_build,
                 ".BUILD_INPUTS.json-",
-                expected_sha256=expected_hashes["NuxieRuntimeAndroid-BUILD_INPUTS.json"],
+                expected_sha256=expected_hashes["NuxRuntimeAndroid-BUILD_INPUTS.json"],
             )
             os.replace(staged_inputs, staged_build / "BUILD_INPUTS.json")
 
@@ -1094,10 +1094,10 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
                 after_publish_cleanup=_cleanup_local_staging,
             )
             print(
-                f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"
-                f"Metadata: {output_root / 'NuxieRuntimeAndroid.json'}\n"
-                f"Build inputs: {output_root / 'NuxieRuntimeAndroid-BUILD_INPUTS.json'}\n"
-                f"Sizes: {output_root / 'NuxieRuntimeAndroid-SIZE_REPORT.json'}"
+                f"Android archive: {output_root / 'NuxRuntimeAndroid.zip'}\n"
+                f"Metadata: {output_root / 'NuxRuntimeAndroid.json'}\n"
+                f"Build inputs: {output_root / 'NuxRuntimeAndroid-BUILD_INPUTS.json'}\n"
+                f"Sizes: {output_root / 'NuxRuntimeAndroid-SIZE_REPORT.json'}"
             )
             return 0
         if local_staging_root is not None and local_staging_root.exists():
@@ -1263,10 +1263,10 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
                 shutil.rmtree(verify_tmp)
 
         print(
-            f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"
-            f"Metadata: {output_root / 'NuxieRuntimeAndroid.json'}\n"
-            f"Build inputs: {output_root / 'NuxieRuntimeAndroid-BUILD_INPUTS.json'}\n"
-            f"Sizes: {output_root / 'NuxieRuntimeAndroid-SIZE_REPORT.json'}"
+            f"Android archive: {output_root / 'NuxRuntimeAndroid.zip'}\n"
+            f"Metadata: {output_root / 'NuxRuntimeAndroid.json'}\n"
+            f"Build inputs: {output_root / 'NuxRuntimeAndroid-BUILD_INPUTS.json'}\n"
+            f"Sizes: {output_root / 'NuxRuntimeAndroid-SIZE_REPORT.json'}"
         )
         return 0
     finally:

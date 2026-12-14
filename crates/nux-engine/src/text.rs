@@ -20,7 +20,7 @@ use nux_kernels::text::text_engine::{
     TextAlign, TextOrigin, TextOverflow, TextRun, TextSizing, TextWordBreak, TextWrap, Unichar,
     VerticalTextAlign,
 };
-use nuxie_render_api::{Factory, FillRule, PaintGlyphMeta, RenderPath};
+use nux_render_api::{Factory, FillRule, PaintGlyphMeta, RenderPath};
 use taffy::prelude::{AvailableSpace, Size};
 
 use crate::id::{NodeIdx, PaintId, TextId, TextRunId, TextStyleId};

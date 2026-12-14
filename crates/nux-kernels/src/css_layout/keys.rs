@@ -397,7 +397,7 @@ mod tests {
             ("nuxie/box_shadow.json", BOX_SHADOW),
             ("nuxie/box_paint.json", BOX_PAINT),
         ] {
-            let definition = nuxie_schema::definition_by_type_key(type_key).expect(file);
+            let definition = nux_schema::definition_by_type_key(type_key).expect(file);
             assert_eq!(definition.file, file, "{file}");
             for property in definition.properties {
                 let (name, key) = (property.name, property.key.int);

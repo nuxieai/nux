@@ -5,8 +5,8 @@ check_apple_dependency_tree() {
     local target="$1"
     local tree_output="$2"
     if ! grep -Eq '(^| )nux-capi v' <<< "$tree_output" \
-        || ! grep -Eq '(^| )nuxie-project-data v' <<< "$tree_output"; then
-        echo "authored-data distribution is missing nux-capi or nuxie-project-data for $target" >&2
+        || ! grep -Eq '(^| )nux-project-data v' <<< "$tree_output"; then
+        echo "authored-data distribution is missing nux-capi or nux-project-data for $target" >&2
         return 4
     fi
     if grep -Eq '(^| )(nux-apple-runtime|nux-container|nuxie-apple-adapter|nuxie-product|nuxie-product-scripting) v' <<< "$tree_output"; then
@@ -17,14 +17,14 @@ check_apple_dependency_tree() {
         echo "unused audio metadata/charset tables leaked into Apple runtime for $target" >&2
         return 4
     fi
-    if grep -Eq '(^| )(nuxie-luau-ast|nuxie-luau-bytecode|nuxie-luau-compiler) v' <<< "$tree_output"; then
+    if grep -Eq '(^| )(nux-luau-ast|nux-luau-bytecode|nux-luau-compiler) v' <<< "$tree_output"; then
         echo "Luau source compiler toolchain leaked into bytecode-only Apple runtime for $target" >&2
         return 4
     fi
-    # The device reads bytecode tables from nuxie-luau-vm; nuxie-luau-common (the
+    # The device reads bytecode tables from nux-luau-vm; nux-luau-common (the
     # compiler's flags and tables) is a host build dependency only.
-    if grep -Eq '(^| )nuxie-luau-common v' <<< "$tree_output"; then
-        echo "nuxie-luau-common leaked into the Apple device graph for $target" >&2
+    if grep -Eq '(^| )nux-luau-common v' <<< "$tree_output"; then
+        echo "nux-luau-common leaked into the Apple device graph for $target" >&2
         return 4
     fi
     if grep -Eq '(^| )libhydrogen(-sys)? v' <<< "$tree_output"; then

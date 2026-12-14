@@ -110,7 +110,7 @@ def render(repo: Path, upstream: Path) -> list[Output]:
     # The translated shader owners retain their own commits, source paths and
     # hashes. Reuse that executable provenance instead of a completed campaign
     # ledger: each owner's bytes are read at its own pinned commit.
-    target_dir = repo / "crates/nuxie-renderer/src/mechanical_port/shader-build-authority"
+    target_dir = repo / "crates/nux-renderer/src/mechanical_port/shader-build-authority"
     shader_owners = []
     for target in target_dir.glob("*__generated_input.rs"):
         text = target.read_text()
@@ -153,7 +153,7 @@ def render(repo: Path, upstream: Path) -> list[Output]:
             f'#[path = "shader-build-authority/{target.name}"]',
             f"mod shader_source_owner_{index:03d};", "",
         ])
-    inventory = repo / "crates/nuxie-renderer/src/mechanical_port/backend_shader_authority_inventory.rs"
+    inventory = repo / "crates/nux-renderer/src/mechanical_port/backend_shader_authority_inventory.rs"
     outputs.append(Output(inventory, ("\n".join(inventory_lines)).encode()))
     return outputs
 

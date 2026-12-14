@@ -40,11 +40,11 @@
 //! - **No `luaC_validate`** after the run and no `limitedstack` global (only
 //!   set upstream in ASAN/debug builds).
 
-use nuxie_luau_ast::records::parse_options::ParseOptions;
-use nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
-use nuxie_luau_compiler::functions::compile::compile_bytes as compiler_compile_bytes;
-use nuxie_luau_compiler::records::compile_options::CompileOptions;
-use nuxie_luau_vm::{GcTune, HostCtx, HostError, HostValue, RunState, Vm};
+use nux_luau_ast::records::parse_options::ParseOptions;
+use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+use nux_luau_compiler::functions::compile::compile_bytes as compiler_compile_bytes;
+use nux_luau_compiler::records::compile_options::CompileOptions;
+use nux_luau_vm::{GcTune, HostCtx, HostError, HostValue, RunState, Vm};
 
 /// What a script did.
 pub enum Outcome {
@@ -112,7 +112,7 @@ pub fn run_script(name: &str, source: &[u8], verbose: bool) -> Outcome {
 
 fn run(name: &str, source: &[u8], verbose: bool) -> Result<Outcome, String> {
     // Every Luau flag on, as upstream's conformance build has them.
-    nuxie_luau_common::set_all_flags(true);
+    nux_luau_common::set_all_flags(true);
     let mut vm = Vm::new().map_err(|e| e.message())?;
     install_globals(&mut vm, verbose).map_err(|e| e.message())?;
     if NATIVE_HELPER_SCRIPTS.contains(&name) {
@@ -191,7 +191,7 @@ fn push(ctx: &mut HostCtx<'_>, value: HostValue) -> Result<usize, HostError> {
     Ok(1)
 }
 
-fn install_globals(vm: &mut Vm, verbose: bool) -> Result<(), nuxie_luau_vm::Error> {
+fn install_globals(vm: &mut Vm, verbose: bool) -> Result<(), nux_luau_vm::Error> {
     vm.register("collectgarbage", collectgarbage)?;
     vm.register("setblockallocations", |ctx| {
         let blocked = matches!(ctx.arg(1), Some(HostValue::Boolean(true)));
@@ -282,7 +282,7 @@ fn describe(value: &HostValue) -> String {
     match value {
         HostValue::String(text) => format!("\"{}\"", String::from_utf8_lossy(text)),
         HostValue::Boolean(flag) => flag.to_string(),
-        HostValue::Number(number) => nuxie_luau_vm::format_number(*number),
+        HostValue::Number(number) => nux_luau_vm::format_number(*number),
         other => other.type_name().to_owned(),
     }
 }

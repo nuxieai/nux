@@ -13,7 +13,7 @@
 //! has to decide which it is, and add a case if it allocates.
 
 use super::{Profile, compile};
-use nuxie_luau_vm::{Error, ErrorKind, HostValue, Limits, Vm};
+use nux_luau_vm::{Error, ErrorKind, HostValue, Limits, Vm};
 
 /// A budget large enough for the libraries and the case's setup.
 const BUDGET: usize = 1 << 20;

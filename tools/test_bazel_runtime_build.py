@@ -1021,13 +1021,13 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
         products = run_dir / "products"
         products.mkdir(parents=True, exist_ok=True)
         outputs = {}
-        archive_path = products / "NuxieRuntimeAndroid.zip"
+        archive_path = products / "NuxRuntimeAndroid.zip"
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for rel in ANDROID_PREBUILT_FILES:
                 archive.writestr(rel, f"prebuilt-bytes-{rel}".encode("utf-8"))
-        outputs["products/NuxieRuntimeAndroid.zip"] = digest(archive_path)
+        outputs["products/NuxRuntimeAndroid.zip"] = digest(archive_path)
         for name in ANDROID_DISTRIBUTION_FILES:
-            if name == "NuxieRuntimeAndroid.zip":
+            if name == "NuxRuntimeAndroid.zip":
                 continue
             payload = f"payload-for-{name}".encode("utf-8")
             path = products / name
@@ -1137,7 +1137,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             retained_inputs = out / "build/BUILD_INPUTS.json"
             self.assertEqual(
                 retained_inputs.read_bytes(),
-                (run_dir / "products/NuxieRuntimeAndroid-BUILD_INPUTS.json").read_bytes(),
+                (run_dir / "products/NuxRuntimeAndroid-BUILD_INPUTS.json").read_bytes(),
             )
             self.assertEqual(stat.S_IMODE(retained_inputs.stat().st_mode), 0o644)
             # No leftover temp/backup files in output_root (only the 4 assets, build/, and publish lock).
@@ -1163,8 +1163,8 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             # Case 1: A later destination path is a directory -> rejected before modifying earlier files.
             out_dir_clash = root / "out-dir-clash"
             out_dir_clash.mkdir()
-            (out_dir_clash / "NuxieRuntimeAndroid.zip").write_bytes(b"original-zip")
-            (out_dir_clash / "NuxieRuntimeAndroid-SIZE_REPORT.json").mkdir()
+            (out_dir_clash / "NuxRuntimeAndroid.zip").write_bytes(b"original-zip")
+            (out_dir_clash / "NuxRuntimeAndroid-SIZE_REPORT.json").mkdir()
             with patch("tools.bazel_runtime_build.pool_router", return_value=router), \
                     patch("tools.bazel_runtime_build.subprocess.run", return_value=ok_subproc):
                 with self.assertRaisesRegex(ValueError, "non-regular destination path"):
@@ -1172,7 +1172,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                         repo_root=root, output_root=out_dir_clash, source_revision=rev,
                         source_date_epoch=epoch, ndk_root=ndk,
                     )
-            self.assertEqual((out_dir_clash / "NuxieRuntimeAndroid.zip").read_bytes(), b"original-zip")
+            self.assertEqual((out_dir_clash / "NuxRuntimeAndroid.zip").read_bytes(), b"original-zip")
 
             # Case 2: os.replace fails mid-promotion -> live unpromoted files were never deleted/moved,
             # and rollback atomically restores all 4 files and prior build/ tree with zero leftover temps.
@@ -1194,14 +1194,14 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
 
             def flaky_replace(src, dst):
                 nonlocal failed_once
-                if Path(dst) == out_rollback / "NuxieRuntimeAndroid-BUILD_INPUTS.json" and not failed_once:
+                if Path(dst) == out_rollback / "NuxRuntimeAndroid-BUILD_INPUTS.json" and not failed_once:
                     failed_once = True
                     # Unpromoted live files must still exist intact at their live paths!
                     live_intact_at_failure.append(
-                        (out_rollback / "NuxieRuntimeAndroid-BUILD_INPUTS.json").read_bytes()
+                        (out_rollback / "NuxRuntimeAndroid-BUILD_INPUTS.json").read_bytes()
                     )
                     live_intact_at_failure.append(
-                        (out_rollback / "NuxieRuntimeAndroid-SIZE_REPORT.json").read_bytes()
+                        (out_rollback / "NuxRuntimeAndroid-SIZE_REPORT.json").read_bytes()
                     )
                     raise OSError("simulated mid-commit replace failure")
                 return real_replace(src, dst)
@@ -1218,7 +1218,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             self.assertEqual(flock_ops, [fcntl.LOCK_EX, fcntl.LOCK_UN])
             self.assertEqual(
                 live_intact_at_failure,
-                [b"original-NuxieRuntimeAndroid-BUILD_INPUTS.json", b"original-NuxieRuntimeAndroid-SIZE_REPORT.json"],
+                [b"original-NuxRuntimeAndroid-BUILD_INPUTS.json", b"original-NuxRuntimeAndroid-SIZE_REPORT.json"],
             )
             for name in ANDROID_DISTRIBUTION_FILES:
                 self.assertEqual((out_rollback / name).read_bytes(), f"original-{name}".encode("utf-8"))
@@ -1284,7 +1284,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
 
             # Tampered artifact SHA-256 fails closed before caller-side verify or publish.
             run_dir, _ = self._make_delivered_run(root, rev, epoch)
-            (run_dir / "products/NuxieRuntimeAndroid.zip").write_bytes(b"tampered")
+            (run_dir / "products/NuxRuntimeAndroid.zip").write_bytes(b"tampered")
             tampered_router = SimpleNamespace(
                 runtime_android_distribution_supported=1,
                 android_distribution=lambda *args: (0, run_dir),
@@ -1295,7 +1295,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                         repo_root=root, output_root=out, source_revision=rev,
                         source_date_epoch=epoch, ndk_root=ndk,
                     )
-            self.assertFalse((out / "NuxieRuntimeAndroid.zip").exists())
+            self.assertFalse((out / "NuxRuntimeAndroid.zip").exists())
 
     def test_android_distribution_passes_local_command_and_handles_local_first_outcome(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1303,7 +1303,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             out = root / "out"
             (out / "build").mkdir(parents=True)
             (out / "build/cross-host-report.json").write_text('{"stale": true}')
-            (out / "NuxieRuntimeAndroid.zip").write_bytes(b"prior-live-zip")
+            (out / "NuxRuntimeAndroid.zip").write_bytes(b"prior-live-zip")
             ndk = root / "ndk"
             ndk.mkdir()
             rev = "a" * 40
@@ -1312,18 +1312,18 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             live_untouched_during_local_run = []
 
             def populate_local_stage(stage_dir):
-                archive_path = stage_dir / "NuxieRuntimeAndroid.zip"
+                archive_path = stage_dir / "NuxRuntimeAndroid.zip"
                 with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                     for rel in ANDROID_PREBUILT_FILES:
                         archive.writestr(rel, f"local-prebuilt-{rel}".encode("utf-8"))
                 for name in ANDROID_DISTRIBUTION_FILES:
-                    if name == "NuxieRuntimeAndroid.zip":
+                    if name == "NuxRuntimeAndroid.zip":
                         continue
                     (stage_dir / name).write_bytes(f"local-payload-{name}".encode("utf-8"))
 
             def local_first_ok(repo_root, source_revision, source_date_epoch, *, local_command=None):
                 seen.append((repo_root, source_revision, source_date_epoch, local_command))
-                live_untouched_during_local_run.append((out / "NuxieRuntimeAndroid.zip").read_bytes())
+                live_untouched_during_local_run.append((out / "NuxRuntimeAndroid.zip").read_bytes())
                 populate_local_stage(Path(local_command[-1]))
                 return (0, None)
 
@@ -1367,7 +1367,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                 self.assertEqual((out / "build/prebuilt" / rel).read_bytes(), f"local-prebuilt-{rel}".encode("utf-8"))
             self.assertEqual(
                 (out / "build/BUILD_INPUTS.json").read_bytes(),
-                b"local-payload-NuxieRuntimeAndroid-BUILD_INPUTS.json",
+                b"local-payload-NuxRuntimeAndroid-BUILD_INPUTS.json",
             )
             self.assertEqual(
                 sorted(p.name for p in out.iterdir()),
@@ -1460,7 +1460,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             for name in ANDROID_DISTRIBUTION_FILES:
                 path = out / name
                 path.write_bytes(f"original-{name}".encode("utf-8"))
-                if name in ("NuxieRuntimeAndroid.zip", "NuxieRuntimeAndroid-BUILD_INPUTS.json"):
+                if name in ("NuxRuntimeAndroid.zip", "NuxRuntimeAndroid-BUILD_INPUTS.json"):
                     os.chmod(path, 0o600)
 
             real_rename = os.rename
@@ -1476,7 +1476,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
 
             def failing_one_restore(src, dst):
                 if (
-                    Path(dst) == out / "NuxieRuntimeAndroid-BUILD_INPUTS.json"
+                    Path(dst) == out / "NuxRuntimeAndroid-BUILD_INPUTS.json"
                     and ".backup-" in Path(src).name
                 ):
                     raise OSError("simulated rollback restore failure")
@@ -1492,20 +1492,20 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                         source_date_epoch=epoch, ndk_root=ndk,
                     )
 
-            # build/ and the other 3 assets were restored; 0o600 mode on NuxieRuntimeAndroid.zip preserved.
+            # build/ and the other 3 assets were restored; 0o600 mode on NuxRuntimeAndroid.zip preserved.
             self.assertEqual((out / "build/prior.txt").read_bytes(), b"prior-build")
-            self.assertEqual((out / "NuxieRuntimeAndroid.zip").read_bytes(), b"original-NuxieRuntimeAndroid.zip")
-            self.assertEqual(stat.S_IMODE((out / "NuxieRuntimeAndroid.zip").stat().st_mode), 0o600)
-            self.assertEqual((out / "NuxieRuntimeAndroid.json").read_bytes(), b"original-NuxieRuntimeAndroid.json")
+            self.assertEqual((out / "NuxRuntimeAndroid.zip").read_bytes(), b"original-NuxRuntimeAndroid.zip")
+            self.assertEqual(stat.S_IMODE((out / "NuxRuntimeAndroid.zip").stat().st_mode), 0o600)
+            self.assertEqual((out / "NuxRuntimeAndroid.json").read_bytes(), b"original-NuxRuntimeAndroid.json")
             self.assertEqual(
-                (out / "NuxieRuntimeAndroid-SIZE_REPORT.json").read_bytes(),
-                b"original-NuxieRuntimeAndroid-SIZE_REPORT.json",
+                (out / "NuxRuntimeAndroid-SIZE_REPORT.json").read_bytes(),
+                b"original-NuxRuntimeAndroid-SIZE_REPORT.json",
             )
             # Failed rollback backup is retained on disk with original content and 0o600 mode,
             # and reported in the raised exception message!
-            retained = list(out.glob(".NuxieRuntimeAndroid-BUILD_INPUTS.json.backup-*"))
+            retained = list(out.glob(".NuxRuntimeAndroid-BUILD_INPUTS.json.backup-*"))
             self.assertEqual(len(retained), 1)
-            self.assertEqual(retained[0].read_bytes(), b"original-NuxieRuntimeAndroid-BUILD_INPUTS.json")
+            self.assertEqual(retained[0].read_bytes(), b"original-NuxRuntimeAndroid-BUILD_INPUTS.json")
             self.assertEqual(stat.S_IMODE(retained[0].stat().st_mode), 0o600)
             self.assertIn("simulated build swap failure", str(exc_ctx.exception))
             self.assertIn("incomplete rollback", str(exc_ctx.exception))
@@ -1557,7 +1557,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
 
             # Special files (FIFOs) at asset, build/, or lock paths are rejected before opening.
             for rel, pattern in (
-                ("NuxieRuntimeAndroid.zip", "non-regular destination path"),
+                ("NuxRuntimeAndroid.zip", "non-regular destination path"),
                 ("build", "non-directory build path"),
                 (".nux-capi-android.publish.lock", "publish lock path must be an ordinary file"),
             ):
@@ -1664,7 +1664,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             def trigger_sigterm_mid_promotion(src, dst):
                 nonlocal sent_signal
                 result = real_replace(src, dst)
-                if Path(dst) == out_sig / "NuxieRuntimeAndroid.json" and not sent_signal:
+                if Path(dst) == out_sig / "NuxRuntimeAndroid.json" and not sent_signal:
                     sent_signal = True
                     os.kill(os.getpid(), signal.SIGTERM)
                 return result
@@ -1699,12 +1699,12 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
 
             def local_stage_router(repo_root_arg, rev_arg, epoch_arg, *, local_command=None):
                 stage_dir = Path(local_command[-1])
-                archive_path = stage_dir / "NuxieRuntimeAndroid.zip"
+                archive_path = stage_dir / "NuxRuntimeAndroid.zip"
                 with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                     for rel in ANDROID_PREBUILT_FILES:
                         archive.writestr(rel, f"local-{rel}".encode("utf-8"))
                 for name in ANDROID_DISTRIBUTION_FILES:
-                    if name != "NuxieRuntimeAndroid.zip":
+                    if name != "NuxRuntimeAndroid.zip":
                         (stage_dir / name).write_bytes(f"local-{name}".encode("utf-8"))
                 return (0, None)
 
@@ -1714,7 +1714,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             def trigger_local_sigterm(src, dst):
                 nonlocal local_sent
                 result = real_replace(src, dst)
-                if Path(dst) == out_local_sig / "NuxieRuntimeAndroid.json" and not local_sent:
+                if Path(dst) == out_local_sig / "NuxRuntimeAndroid.json" and not local_sent:
                     local_sent = True
                     os.kill(os.getpid(), signal.SIGTERM)
                 return result

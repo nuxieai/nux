@@ -1,7 +1,7 @@
 //! Host-neutral media bridge. Platform decoders own A/V timing; this surface
 //! routes their commands and observations through the live scene occurrence.
 use super::*;
-use nuxie::video::playback::{Command, SuspensionReason};
+use nux::video::playback::{Command, SuspensionReason};
 
 /// Explicit assertion that the host has initialized a compatible decoder and
 /// renderer. A null capabilities pointer means video is unavailable. This does
@@ -97,7 +97,7 @@ pub type NuxVideoActionCallback = Option<unsafe extern "C" fn(*mut c_void, *cons
 pub(crate) enum VideoTarget<'a> {
     Engine(
         &'a RefCell<engine_backend::EngineOccurrence>,
-        nuxie::engine::VideoId,
+        nux::engine::VideoId,
     ),
 }
 
@@ -111,7 +111,7 @@ pub(crate) fn with_video_target<R>(
     let _occurrence = enter_occurrence(&player.artboard)?;
     if let Some(engine_cell) = player.artboard.engine.as_ref() {
         let vid = u32::try_from(component_id)
-            .map(nuxie::engine::VideoId)
+            .map(nux::engine::VideoId)
             .map_err(|_| NuxStatus::NotFound)?;
         let alive = engine_cell
             .try_borrow()
@@ -169,7 +169,7 @@ pub unsafe extern "C" fn nux_player_video_is_visible(
                         let engine = engine_cell
                             .try_borrow()
                             .map_err(|_| NuxStatus::ReentrantCall)?;
-                        let vp = nuxie::Aabb::new(min_x, min_y, max_x, max_y);
+                        let vp = nux::Aabb::new(min_x, min_y, max_x, max_y);
                         engine
                             .player
                             .scene
@@ -250,7 +250,7 @@ pub unsafe extern "C" fn nux_player_video_readiness(
     optional: u32,
     out_readiness: *mut u32,
 ) -> NuxStatus {
-    use nuxie::video::readiness::{FirstFrameGate, Readiness};
+    use nux::video::readiness::{FirstFrameGate, Readiness};
     ffi_guard(NuxStatus::RuntimeError, || {
         status(with_video_target(player, component_id, |target, _| {
             if out_readiness.is_null() {
@@ -281,8 +281,8 @@ pub unsafe extern "C" fn nux_player_video_readiness(
                     .ok_or(NuxStatus::InvalidArgument)?;
                     let failed = matches!(
                         v.state,
-                        nuxie::engine::VideoPlaybackState::Failed
-                            | nuxie::engine::VideoPlaybackState::Disposed
+                        nux::engine::VideoPlaybackState::Failed
+                            | nux::engine::VideoPlaybackState::Disposed
                     );
                     let has_frame = !failed && v.frame_image.is_some();
                     let has_poster = engine.player.scene.videos.has_poster_image(vid);
@@ -381,17 +381,17 @@ pub unsafe extern "C" fn nux_player_video_step(
                     };
                     for action in actions {
                         let action = match action {
-                            nuxie::engine::VideoDecoderAction::Play => NuxVideoAction {
+                            nux::engine::VideoDecoderAction::Play => NuxVideoAction {
                                 kind: 0,
                                 value: 0.0,
                                 generation: cur_gen,
                             },
-                            nuxie::engine::VideoDecoderAction::Pause => NuxVideoAction {
+                            nux::engine::VideoDecoderAction::Pause => NuxVideoAction {
                                 kind: 1,
                                 value: 0.0,
                                 generation: cur_gen,
                             },
-                            nuxie::engine::VideoDecoderAction::Seek {
+                            nux::engine::VideoDecoderAction::Seek {
                                 seconds,
                                 generation,
                             } => NuxVideoAction {
@@ -399,17 +399,17 @@ pub unsafe extern "C" fn nux_player_video_step(
                                 value: seconds,
                                 generation,
                             },
-                            nuxie::engine::VideoDecoderAction::Rate(rate) => NuxVideoAction {
+                            nux::engine::VideoDecoderAction::Rate(rate) => NuxVideoAction {
                                 kind: 3,
                                 value: f64::from(rate),
                                 generation: cur_gen,
                             },
-                            nuxie::engine::VideoDecoderAction::Volume(volume) => NuxVideoAction {
+                            nux::engine::VideoDecoderAction::Volume(volume) => NuxVideoAction {
                                 kind: 4,
                                 value: f64::from(volume),
                                 generation: cur_gen,
                             },
-                            nuxie::engine::VideoDecoderAction::Dispose => NuxVideoAction {
+                            nux::engine::VideoDecoderAction::Dispose => NuxVideoAction {
                                 kind: 5,
                                 value: 0.0,
                                 generation: cur_gen,
@@ -485,7 +485,7 @@ pub(crate) unsafe fn present_frame_target(
     target: VideoTarget<'_>,
     occurrence: &ArtboardOccurrence,
     frame: *const NuxVideoFrame,
-    upload: impl FnOnce(u32, u32, u32, &[u8]) -> Result<Box<dyn nuxie::RenderImage>, NuxStatus>,
+    upload: impl FnOnce(u32, u32, u32, &[u8]) -> Result<Box<dyn nux::RenderImage>, NuxStatus>,
 ) -> Result<(), NuxStatus> {
     let frame = unsafe { frame.as_ref() }.ok_or(NuxStatus::NullArgument)?;
     if frame.struct_size as usize != std::mem::size_of::<NuxVideoFrame>() {
@@ -529,7 +529,7 @@ pub(crate) fn present_image_target(
     occurrence: &ArtboardOccurrence,
     generation: u64,
     presentation_seconds: f64,
-    make_image: impl FnOnce() -> Result<Rc<dyn nuxie::RenderImage>, NuxStatus>,
+    make_image: impl FnOnce() -> Result<Rc<dyn nux::RenderImage>, NuxStatus>,
 ) -> Result<(), NuxStatus> {
     match target {
         VideoTarget::Engine(engine_cell, vid) => {
@@ -560,7 +560,7 @@ pub(crate) fn present_image_target(
                 if changed
                     && let Some(node) = engine.player.scene.videos.video(vid).map(|v| v.node)
                     && engine.player.scene.tree.kind(node)
-                        == nuxie::engine::tree::NodeKind::ShaderInput
+                        == nux::engine::tree::NodeKind::ShaderInput
                 {
                     let slot_id = engine.player.scene.tree.payload(node);
                     engine.player.scene.shaders.mark_input_owner_dirty(slot_id);
@@ -606,28 +606,24 @@ pub unsafe extern "C" fn nux_player_video_next_event(
                         .pop_event(vid)
                         .ok_or(NuxStatus::NotFound)?
                     {
-                        nuxie::engine::EngineVideoEvent::State(s) => NuxVideoEvent {
+                        nux::engine::EngineVideoEvent::State(s) => NuxVideoEvent {
                             kind: 0,
                             state: s as u32,
                         },
-                        nuxie::engine::EngineVideoEvent::FirstFrame => {
+                        nux::engine::EngineVideoEvent::FirstFrame => {
                             NuxVideoEvent { kind: 1, state: 0 }
                         }
-                        nuxie::engine::EngineVideoEvent::Looped => {
+                        nux::engine::EngineVideoEvent::Looped => {
                             NuxVideoEvent { kind: 2, state: 0 }
                         }
-                        nuxie::engine::EngineVideoEvent::PlayBlocked => {
+                        nux::engine::EngineVideoEvent::PlayBlocked => {
                             NuxVideoEvent { kind: 3, state: 0 }
                         }
-                        nuxie::engine::EngineVideoEvent::Error => {
-                            NuxVideoEvent { kind: 4, state: 0 }
-                        }
-                        nuxie::engine::EngineVideoEvent::ResourceLimited(limited) => {
-                            NuxVideoEvent {
-                                kind: 5,
-                                state: u32::from(limited),
-                            }
-                        }
+                        nux::engine::EngineVideoEvent::Error => NuxVideoEvent { kind: 4, state: 0 },
+                        nux::engine::EngineVideoEvent::ResourceLimited(limited) => NuxVideoEvent {
+                            kind: 5,
+                            state: u32::from(limited),
+                        },
                     }
                 }
             };
@@ -849,29 +845,29 @@ pub unsafe extern "C" fn nux_player_video_next_media_event(
                         .pop_media_event(vid)
                         .ok_or(NuxStatus::NotFound)?
                     {
-                        nuxie::engine::EngineVideoMediaEvent::Ended => NuxVideoMediaEvent {
+                        nux::engine::EngineVideoMediaEvent::Ended => NuxVideoMediaEvent {
                             struct_size: size_of::<NuxVideoMediaEvent>() as u32,
                             kind: 0,
                             value: 0.0,
                         },
-                        nuxie::engine::EngineVideoMediaEvent::Pause => NuxVideoMediaEvent {
+                        nux::engine::EngineVideoMediaEvent::Pause => NuxVideoMediaEvent {
                             struct_size: size_of::<NuxVideoMediaEvent>() as u32,
                             kind: 1,
                             value: 0.0,
                         },
-                        nuxie::engine::EngineVideoMediaEvent::Playing => NuxVideoMediaEvent {
+                        nux::engine::EngineVideoMediaEvent::Playing => NuxVideoMediaEvent {
                             struct_size: size_of::<NuxVideoMediaEvent>() as u32,
                             kind: 2,
                             value: 0.0,
                         },
-                        nuxie::engine::EngineVideoMediaEvent::TimeUpdate(seconds) => {
+                        nux::engine::EngineVideoMediaEvent::TimeUpdate(seconds) => {
                             NuxVideoMediaEvent {
                                 struct_size: size_of::<NuxVideoMediaEvent>() as u32,
                                 kind: 3,
                                 value: seconds,
                             }
                         }
-                        nuxie::engine::EngineVideoMediaEvent::DurationChange(seconds) => {
+                        nux::engine::EngineVideoMediaEvent::DurationChange(seconds) => {
                             NuxVideoMediaEvent {
                                 struct_size: size_of::<NuxVideoMediaEvent>() as u32,
                                 kind: 4,
@@ -913,7 +909,7 @@ pub unsafe extern "C" fn nux_player_video_set_captions(
             player,
             component_id,
             |target, occurrence| {
-                use nuxie::video::captions::{CaptionTrack, Cue};
+                use nux::video::captions::{CaptionTrack, Cue};
                 if count > 100_000 || language.len > 256 {
                     return Err(NuxStatus::LimitExceeded);
                 }
@@ -942,9 +938,9 @@ pub unsafe extern "C" fn nux_player_video_set_captions(
                             CaptionTrack::new(language.clone(), owned.clone())
                                 .map_err(|_| NuxStatus::InvalidArgument)?;
                         }
-                        let engine_cues: Vec<nuxie::engine::EngineCaptionCue> = owned
+                        let engine_cues: Vec<nux::engine::EngineCaptionCue> = owned
                             .into_iter()
-                            .map(|c| nuxie::engine::EngineCaptionCue {
+                            .map(|c| nux::engine::EngineCaptionCue {
                                 start: c.start,
                                 end: c.end,
                                 text: c.text,

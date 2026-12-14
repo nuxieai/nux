@@ -14,7 +14,7 @@ tools = []
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
 harfrust = "0.12"
-nuxie-render-api = { path = "../nuxie-render-api" }
+nux-render-api = { path = "../nux-render-api" }
 skrifa = "0.45.1"
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
 unicode-bidi = "0.3.18"
@@ -25,7 +25,7 @@ unicode-script = "0.5.8"
 libc = "0.2"
 
 [dev-dependencies]
-nuxie-schema = { path = "../nuxie-schema" }
+nux-schema = { path = "../nux-schema" }
 
 [lints]
 workspace = true

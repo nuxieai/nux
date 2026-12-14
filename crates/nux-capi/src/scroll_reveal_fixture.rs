@@ -15,7 +15,7 @@
 //! box filling it; artboard 2, "Used" (200 by 40), is the used component, a
 //! [`USED_BUTTON`] box filling it.
 #![allow(dead_code)]
-use nuxie_schema::definition_by_name;
+use nux_schema::definition_by_name;
 
 /// `DrawableFlag::OPAQUE`: a box whose hit blocks what is behind it.
 const OPAQUE: u64 = 1 << 3;

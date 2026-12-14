@@ -1,8 +1,8 @@
-use nuxie_luau_compiler::functions::luau_compile::luau_compile;
-use nuxie_schema::definition_by_name;
+use nux_luau_compiler::functions::luau_compile::luau_compile;
+use nux_schema::definition_by_name;
 
 fn compile_luau(source: &[u8]) -> Vec<u8> {
-    nuxie_luau_common::set_all_flags(true);
+    nux_luau_common::set_all_flags(true);
     let mut output_size = 0;
     let output = luau_compile(
         source.as_ptr().cast(),

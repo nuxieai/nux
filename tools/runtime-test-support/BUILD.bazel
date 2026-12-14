@@ -28,7 +28,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-luau-common:nuxie-luau-common", "//crates/nuxie-luau-compiler:nuxie-luau-compiler", "//crates/nuxie-ore-metal:nuxie-ore-metal", "//crates/nuxie-render-api:nuxie-render-api", "//crates/nuxie-renderer:nuxie-renderer", "//crates/nuxie-schema:nuxie-schema"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
+    deps = ["//crates/nux-luau-common:nux-luau-common", "//crates/nux-luau-compiler:nux-luau-compiler", "//crates/nux-ore-metal:nux-ore-metal", "//crates/nux-render-api:nux-render-api", "//crates/nux-renderer:nux-renderer", "//crates/nux-schema:nux-schema"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/runtime-test-support"),
     rustc_env = dict({"CARGO_PKG_NAME": "runtime-test-support"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -42,7 +42,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-luau-common:nuxie-luau-common__test", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__test", "//crates/nuxie-ore-metal:nuxie-ore-metal__test", "//crates/nuxie-render-api:nuxie-render-api__test", "//crates/nuxie-renderer:nuxie-renderer__test", "//crates/nuxie-schema:nuxie-schema__test"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
+    deps = ["//crates/nux-luau-common:nux-luau-common__test", "//crates/nux-luau-compiler:nux-luau-compiler__test", "//crates/nux-ore-metal:nux-ore-metal__test", "//crates/nux-render-api:nux-render-api__test", "//crates/nux-renderer:nux-renderer__test", "//crates/nux-schema:nux-schema__test"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/runtime-test-support"),
     rustc_env = dict({"CARGO_PKG_NAME": "runtime-test-support"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -65,7 +65,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-common:nuxie-luau-common__host", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__host", "//crates/nuxie-ore-metal:nuxie-ore-metal__host", "//crates/nuxie-render-api:nuxie-render-api__host", "//crates/nuxie-renderer:nuxie-renderer__host", "//crates/nuxie-schema:nuxie-schema__host"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
+    deps = ["//crates/nux-luau-common:nux-luau-common__host", "//crates/nux-luau-compiler:nux-luau-compiler__host", "//crates/nux-ore-metal:nux-ore-metal__host", "//crates/nux-render-api:nux-render-api__host", "//crates/nux-renderer:nux-renderer__host", "//crates/nux-schema:nux-schema__host"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/runtime-test-support"),
     rustc_env = dict({"CARGO_PKG_NAME": "runtime-test-support"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -79,7 +79,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-common:nuxie-luau-common__editor", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__editor", "//crates/nuxie-ore-metal:nuxie-ore-metal__editor", "//crates/nuxie-render-api:nuxie-render-api__editor", "//crates/nuxie-renderer:nuxie-renderer__editor", "//crates/nuxie-schema:nuxie-schema__editor"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
+    deps = ["//crates/nux-luau-common:nux-luau-common__editor", "//crates/nux-luau-compiler:nux-luau-compiler__editor", "//crates/nux-ore-metal:nux-ore-metal__editor", "//crates/nux-render-api:nux-render-api__editor", "//crates/nux-renderer:nux-renderer__editor", "//crates/nux-schema:nux-schema__editor"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/runtime-test-support"),
     rustc_env = dict({"CARGO_PKG_NAME": "runtime-test-support"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -93,7 +93,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-common:nuxie-luau-common__publisher", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__publisher", "//crates/nuxie-ore-metal:nuxie-ore-metal__publisher", "//crates/nuxie-render-api:nuxie-render-api__publisher", "//crates/nuxie-renderer:nuxie-renderer__publisher", "//crates/nuxie-schema:nuxie-schema__publisher"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
+    deps = ["//crates/nux-luau-common:nux-luau-common__publisher", "//crates/nux-luau-compiler:nux-luau-compiler__publisher", "//crates/nux-ore-metal:nux-ore-metal__publisher", "//crates/nux-render-api:nux-render-api__publisher", "//crates/nux-renderer:nux-renderer__publisher", "//crates/nux-schema:nux-schema__publisher"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/runtime-test-support"),
     rustc_env = dict({"CARGO_PKG_NAME": "runtime-test-support"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -107,7 +107,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-common:nuxie-luau-common__webgpu", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__webgpu", "//crates/nuxie-ore-metal:nuxie-ore-metal__webgpu", "//crates/nuxie-render-api:nuxie-render-api__webgpu", "//crates/nuxie-renderer:nuxie-renderer__webgpu", "//crates/nuxie-schema:nuxie-schema__webgpu"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
+    deps = ["//crates/nux-luau-common:nux-luau-common__webgpu", "//crates/nux-luau-compiler:nux-luau-compiler__webgpu", "//crates/nux-ore-metal:nux-ore-metal__webgpu", "//crates/nux-render-api:nux-render-api__webgpu", "//crates/nux-renderer:nux-renderer__webgpu", "//crates/nux-schema:nux-schema__webgpu"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/runtime-test-support"),
     rustc_env = dict({"CARGO_PKG_NAME": "runtime-test-support"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -121,7 +121,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-common:nuxie-luau-common__webgl2", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__webgl2", "//crates/nuxie-ore-metal:nuxie-ore-metal__webgl2", "//crates/nuxie-render-api:nuxie-render-api__webgl2", "//crates/nuxie-renderer:nuxie-renderer__webgl2", "//crates/nuxie-schema:nuxie-schema__webgl2"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
+    deps = ["//crates/nux-luau-common:nux-luau-common__webgl2", "//crates/nux-luau-compiler:nux-luau-compiler__webgl2", "//crates/nux-ore-metal:nux-ore-metal__webgl2", "//crates/nux-render-api:nux-render-api__webgl2", "//crates/nux-renderer:nux-renderer__webgl2", "//crates/nux-schema:nux-schema__webgl2"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/runtime-test-support"),
     rustc_env = dict({"CARGO_PKG_NAME": "runtime-test-support"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -135,7 +135,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-common:nuxie-luau-common__apple", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__apple", "//crates/nuxie-ore-metal:nuxie-ore-metal__apple", "//crates/nuxie-render-api:nuxie-render-api__apple", "//crates/nuxie-renderer:nuxie-renderer__apple", "//crates/nuxie-schema:nuxie-schema__apple"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
+    deps = ["//crates/nux-luau-common:nux-luau-common__apple", "//crates/nux-luau-compiler:nux-luau-compiler__apple", "//crates/nux-ore-metal:nux-ore-metal__apple", "//crates/nux-render-api:nux-render-api__apple", "//crates/nux-renderer:nux-renderer__apple", "//crates/nux-schema:nux-schema__apple"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/runtime-test-support"),
     rustc_env = dict({"CARGO_PKG_NAME": "runtime-test-support"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -149,7 +149,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-common:nuxie-luau-common__android", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__android", "//crates/nuxie-ore-metal:nuxie-ore-metal__android", "//crates/nuxie-render-api:nuxie-render-api__android", "//crates/nuxie-renderer:nuxie-renderer__android", "//crates/nuxie-schema:nuxie-schema__android"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
+    deps = ["//crates/nux-luau-common:nux-luau-common__android", "//crates/nux-luau-compiler:nux-luau-compiler__android", "//crates/nux-ore-metal:nux-ore-metal__android", "//crates/nux-render-api:nux-render-api__android", "//crates/nux-renderer:nux-renderer__android", "//crates/nux-schema:nux-schema__android"] + crate_deps(["sha2"], package_name = "bazel/cargo/runtime-test-support"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/runtime-test-support"),
     rustc_env = dict({"CARGO_PKG_NAME": "runtime-test-support"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

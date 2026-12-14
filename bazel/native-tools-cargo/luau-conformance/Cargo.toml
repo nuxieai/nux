@@ -13,8 +13,8 @@ build = false
 path = "lib.rs"
 
 [dependencies]
-"nuxie-luau-ast" = { "path" = "../nuxie-luau-ast" }
-"nuxie-luau-bytecode" = { "path" = "../nuxie-luau-bytecode" }
-"nuxie-luau-common" = { "path" = "../nuxie-luau-common" }
-"nuxie-luau-compiler" = { "path" = "../nuxie-luau-compiler" }
-"nuxie-luau-vm" = { "path" = "../nuxie-luau-vm" }
+"nux-luau-ast" = { "path" = "../nux-luau-ast" }
+"nux-luau-bytecode" = { "path" = "../nux-luau-bytecode" }
+"nux-luau-common" = { "path" = "../nux-luau-common" }
+"nux-luau-compiler" = { "path" = "../nux-luau-compiler" }
+"nux-luau-vm" = { "path" = "../nux-luau-vm" }

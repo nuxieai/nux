@@ -1,0 +1,83 @@
+[package]
+name = "nux-scripting"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Scripting for the Rive Rust runtime on the safe Luau VM (nux-luau-vm)."
+
+[features]
+# `luau` is the scripting host on the safe Luau VM (`crates/nux-luau-vm`,
+# docs/luau-safe-vm-plan.md, Phase 3). Default-on so `cargo test --workspace`
+# and the editor ProductHost exercise the same VM. Build with
+# `--no-default-features` for the envelope-parsing target/runtime subset.
+# Embedded Luau helpers are committed as precompiled bytecode under
+# `src/vm/embedded/` so builds without `compiler` never compile `nux-luau-{common,ast,bytecode,compiler}`.
+default = ["luau", "compiler", "js-host-seed"]
+# Explicit upstream --no_ffp_contract mode for shared native Color arithmetic.
+strict-fp = ["nux-runtime/strict-fp"]
+# Source compilation for tests and tooling: the in-workspace compiler (a
+# compiler, not a VM) compiles and the safe VM loads the bytecode. The
+# compiler crates and nux-luau-common (their flags and tables) stay out of
+# the device graph (tools/check-nux-capi-apple.sh rejects them there).
+compiler = [
+    "luau",
+    "dep:nux-luau-common",
+    "dep:nux-luau-ast",
+    "dep:nux-luau-bytecode",
+    "dep:nux-luau-compiler",
+]
+js-host-seed = ["nux-runtime/js-host-seed"]
+apple-authored-msl = ["luau"]
+android-authored-wgsl = ["luau"]
+# Link the browser AudioWorklet host's `nux_audio` imports into wasm32
+# builds. Without it, wasm32 audio requests fail and the module imports
+# nothing, so server-side wasm stays self-contained.
+browser-audio-host = []
+# The scripting host on the safe VM behind the `crate::luau` facade. This is
+# what every other crate's feature graph selects.
+luau = ["luau-host", "dep:nux-luau-vm"]
+# The host around the VM. It selects no VM; `luau` turns it on.
+luau-host = [
+    "dep:nux-image-codec",
+    "dep:nux-render-api",
+    "dep:nux-ore-metal",
+]
+
+[dependencies]
+serde_json = "1"
+nux-ore-metal = { path = "../nux-ore-metal", default-features = false, optional = true }
+nux-render-api = { path = "../nux-render-api", optional = true }
+nux-runtime = { path = "../nux-runtime", default-features = false }
+nux-script-signature = { path = "../nux-script-signature" }
+# In-workspace Luau compiler flags and tables, under `compiler` only.
+# The bytecode validator takes its tables from nux-luau-vm.
+nux-luau-common = { path = "../nux-luau-common", optional = true }
+nux-luau-vm = { path = "../nux-luau-vm", optional = true }
+# The source compiler behind `compiler` on the safe VM (tests and tooling).
+nux-luau-ast = { path = "../nux-luau-ast", optional = true }
+nux-luau-bytecode = { path = "../nux-luau-bytecode", optional = true }
+nux-luau-compiler = { path = "../nux-luau-compiler", optional = true }
+nux-image-codec = { path = "../nux-image-codec", optional = true }
+
+[dev-dependencies]
+nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
+nux-renderer = { path = "../nux-renderer", default-features = false }
+# Read-only use of the corpus reader to pull ScriptAsset payloads out of
+# real .riv files in tests. dev-dependency only: nux-binary never becomes
+# part of nux-scripting's public dependency surface.
+nux-binary = { path = "../nux-binary", features = ["test-support"] }
+nux-schema = { path = "../nux-schema" }
+nux-sriv = { path = "../nux-sriv" }
+libhydrogen = "=0.4.6"
+nux-luau-common = { path = "../nux-luau-common" }
+nux-luau-compiler = { path = "../nux-luau-compiler" }
+image-webp = "0.2.4"
+sha2 = "0.10"
+runtime-test-support = { path = "../../tools/runtime-test-support" }
+
+# The abort-profile probe on the safe VM; run it with and without
+# -Cpanic=abort (see the example's header).
+[[example]]
+name = "safe_vm_abort_probe"
+required-features = ["luau", "compiler"]

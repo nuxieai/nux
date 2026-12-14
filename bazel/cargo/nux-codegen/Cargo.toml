@@ -1,0 +1,20 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nux-codegen"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+"anyhow" = { "version" = "1" }
+"nux-binary" = { "path" = "../nux-binary", "features" = ["test-support"] }
+"nux-schema" = { "path" = "../nux-schema" }
+"serde" = { "version" = "1", "features" = ["derive"] }
+"serde_json" = { "version" = "1" }

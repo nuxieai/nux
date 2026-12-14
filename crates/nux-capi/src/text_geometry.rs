@@ -137,10 +137,8 @@ pub unsafe extern "C" fn nux_player_text_input_content_offset_set(
                     .err()
                     .unwrap_or(NuxStatus::Ok),
                 Ok(false) => NuxStatus::Ok,
-                Err(nuxie::engine::EngineTextGeometryError::NotFound) => NuxStatus::NotFound,
-                Err(nuxie::engine::EngineTextGeometryError::Ambiguous) => {
-                    NuxStatus::InvalidArgument
-                }
+                Err(nux::engine::EngineTextGeometryError::NotFound) => NuxStatus::NotFound,
+                Err(nux::engine::EngineTextGeometryError::Ambiguous) => NuxStatus::InvalidArgument,
             };
         }
         {
@@ -195,10 +193,10 @@ pub unsafe extern "C" fn nux_player_text_input_geometry(
             };
             let geom = match engine.player.scene.text_input_geometry(node_id, &name) {
                 Ok(g) => g,
-                Err(nuxie::engine::EngineTextGeometryError::NotFound) => {
+                Err(nux::engine::EngineTextGeometryError::NotFound) => {
                     return NuxStatus::NotFound;
                 }
-                Err(nuxie::engine::EngineTextGeometryError::Ambiguous) => {
+                Err(nux::engine::EngineTextGeometryError::Ambiguous) => {
                     return NuxStatus::InvalidArgument;
                 }
             };
@@ -290,10 +288,10 @@ pub unsafe extern "C" fn nux_player_text_run_geometry(
             };
             let geom = match engine.player.scene.text_run_geometry(&name) {
                 Ok(g) => g,
-                Err(nuxie::engine::EngineTextGeometryError::NotFound) => {
+                Err(nux::engine::EngineTextGeometryError::NotFound) => {
                     return NuxStatus::NotFound;
                 }
-                Err(nuxie::engine::EngineTextGeometryError::Ambiguous) => {
+                Err(nux::engine::EngineTextGeometryError::Ambiguous) => {
                     return NuxStatus::InvalidArgument;
                 }
             };

@@ -2,10 +2,10 @@
 //! Run on the main thread: cargo run -p nux-capi --features apple-metal --example video_apple
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod proof {
+    use nux_binary::{FixtureProperty as P, FixtureRecord as R, FixtureValue as V};
     use nux_capi::*;
-    use nuxie_binary::{FixtureProperty as P, FixtureRecord as R, FixtureValue as V};
-    use nuxie_runtime::video::playback::DecoderAction;
-    use nuxie_video_host::apple::{
+    use nux_runtime::video::playback::DecoderAction;
+    use nux_video_host::apple::{
         ApplePlayer, Frame, FramePixels, Observation, PixelBuffer, pump_run_loop,
     };
     use objc2::{
@@ -145,8 +145,8 @@ mod proof {
                 vec![(586, V::Uint(*key)), (588, V::Bytes(vec![0, index as u8]))],
             ));
         }
-        nuxie_binary::encode_runtime_file(
-            &nuxie_binary::RuntimeFile::from_fixture_records(records).unwrap(),
+        nux_binary::encode_runtime_file(
+            &nux_binary::RuntimeFile::from_fixture_records(records).unwrap(),
         )
         .unwrap()
     }

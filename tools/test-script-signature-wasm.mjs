@@ -12,8 +12,8 @@ const cargoEnv = { ...process.env, RUSTC: rustTool("rustc"), RUSTDOC: rustTool("
 const cargo = (args, encoding = "utf8") => execFileSync("rustup", ["run", "stable", "cargo", ...args], {
   cwd: root, env: cargoEnv, encoding, stdio: ["ignore", "pipe", "inherit"],
 });
-const vectors = JSON.parse(cargo(["run", "--quiet", "-p", "nuxie-script-signature", "--example", "native_vectors"]));
-cargo(["build", "--release", "-p", "nuxie-script-signature", "--example", "wasm_probe", "--target", "wasm32-unknown-unknown"]);
+const vectors = JSON.parse(cargo(["run", "--quiet", "-p", "nux-script-signature", "--example", "native_vectors"]));
+cargo(["build", "--release", "-p", "nux-script-signature", "--example", "wasm_probe", "--target", "wasm32-unknown-unknown"]);
 const wasm = readFileSync(path.join(target, "wasm32-unknown-unknown/release/examples/wasm_probe.wasm"));
 const module = new WebAssembly.Module(wasm);
 assert.deepEqual(WebAssembly.Module.imports(module), [], "verifier must have zero host/WASI/RNG imports");

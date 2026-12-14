@@ -6,8 +6,8 @@ use std::sync::Arc;
 use crate::math::raw_path::RawPath;
 use crate::math::vec2d::Vec2D;
 use crate::text::glyph_lookup::GlyphLookup;
-pub use nuxie_render_api::ColorInt;
-use nuxie_render_api::line_break::{
+pub use nux_render_api::ColorInt;
+use nux_render_api::line_break::{
     LineBreak, LineBreakClass, compute_line_breaks, line_break_props,
 };
 

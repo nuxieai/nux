@@ -8,12 +8,12 @@ use super::{
     publish_result, register_handle, remove_handle,
 };
 use crate::asset_hooks::AssetUploadFactory;
-use nuxie::PersistentFactory;
-use nuxie::render_api::Mat2D;
+use nux::PersistentFactory;
+use nux::render_api::Mat2D;
 #[cfg(test)]
-use nuxie_renderer::RenderMode;
-use nuxie_renderer::deferred::cmd::deferred_replayer::take_frame;
-use nuxie_renderer::{NativeVulkanFactory, RendererError, VideoFrameGeometry};
+use nux_renderer::RenderMode;
+use nux_renderer::deferred::cmd::deferred_replayer::take_frame;
+use nux_renderer::{NativeVulkanFactory, RendererError, VideoFrameGeometry};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
@@ -140,7 +140,7 @@ pub(crate) unsafe fn import_android_vulkan_file_with_authority(
     out_file: *mut *mut NuxFile,
     out_result: *mut *mut NuxCapiResult,
     authority: super::NativeShaderImportAuthority,
-    program_adapter: Option<Arc<dyn nuxie::ScriptProgramAdapter>>,
+    program_adapter: Option<Arc<dyn nux::ScriptProgramAdapter>>,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
         let _renderer_call = match enter_handle(renderer, HandleKind::AndroidVulkanRenderer) {
@@ -828,22 +828,22 @@ pub unsafe extern "C" fn nux_renderer_android_vulkan_present_player(
                         .prepare_surface_frame()
                         .map_err(renderer_failure)?;
                     Ok(match admission {
-                        nuxie_renderer::NativeVulkanSurfaceAdmission::Ready => None,
-                        nuxie_renderer::NativeVulkanSurfaceAdmission::Submitted => {
+                        nux_renderer::NativeVulkanSurfaceAdmission::Ready => None,
+                        nux_renderer::NativeVulkanSurfaceAdmission::Submitted => {
                             Some(NUX_ANDROID_VULKAN_PRESENTATION_SUBMITTED)
                         }
-                        nuxie_renderer::NativeVulkanSurfaceAdmission::Presented => {
+                        nux_renderer::NativeVulkanSurfaceAdmission::Presented => {
                             state.complete_pending(player)?;
                             Some(NUX_ANDROID_VULKAN_PRESENTATION_PRESENTED)
                         }
-                        nuxie_renderer::NativeVulkanSurfaceAdmission::Suboptimal => {
+                        nux_renderer::NativeVulkanSurfaceAdmission::Suboptimal => {
                             state.complete_pending(player)?;
                             Some(NUX_ANDROID_VULKAN_PRESENTATION_SUBOPTIMAL)
                         }
-                        nuxie_renderer::NativeVulkanSurfaceAdmission::Unavailable => {
+                        nux_renderer::NativeVulkanSurfaceAdmission::Unavailable => {
                             Some(NUX_ANDROID_VULKAN_PRESENTATION_UNAVAILABLE)
                         }
-                        nuxie_renderer::NativeVulkanSurfaceAdmission::Reattach => {
+                        nux_renderer::NativeVulkanSurfaceAdmission::Reattach => {
                             state.pending.borrow_mut().take();
                             Some(NUX_ANDROID_VULKAN_PRESENTATION_REATTACH)
                         }
@@ -851,23 +851,23 @@ pub unsafe extern "C" fn nux_renderer_android_vulkan_present_player(
                 },
                 |sink, _state| {
                     let (outcome, delivered) = match sink.finish_and_present()? {
-                        nuxie_renderer::NativeVulkanPresentation::Submitted => (
+                        nux_renderer::NativeVulkanPresentation::Submitted => (
                             NUX_ANDROID_VULKAN_PRESENTATION_SUBMITTED,
                             RenderDelivery::Submitted,
                         ),
-                        nuxie_renderer::NativeVulkanPresentation::Presented => (
+                        nux_renderer::NativeVulkanPresentation::Presented => (
                             NUX_ANDROID_VULKAN_PRESENTATION_PRESENTED,
                             RenderDelivery::Completed,
                         ),
-                        nuxie_renderer::NativeVulkanPresentation::Suboptimal => (
+                        nux_renderer::NativeVulkanPresentation::Suboptimal => (
                             NUX_ANDROID_VULKAN_PRESENTATION_SUBOPTIMAL,
                             RenderDelivery::Completed,
                         ),
-                        nuxie_renderer::NativeVulkanPresentation::Reattach => (
+                        nux_renderer::NativeVulkanPresentation::Reattach => (
                             NUX_ANDROID_VULKAN_PRESENTATION_REATTACH,
                             RenderDelivery::Undelivered,
                         ),
-                        nuxie_renderer::NativeVulkanPresentation::Unavailable => (
+                        nux_renderer::NativeVulkanPresentation::Unavailable => (
                             NUX_ANDROID_VULKAN_PRESENTATION_UNAVAILABLE,
                             RenderDelivery::Undelivered,
                         ),
@@ -1126,7 +1126,7 @@ mod tests {
         for name in ["Backboard", "Artboard"] {
             varint(
                 &mut bytes,
-                nuxie_schema::definition_by_name(name)
+                nux_schema::definition_by_name(name)
                     .unwrap()
                     .type_key
                     .int
@@ -1623,8 +1623,8 @@ fn import_hardware_buffer(
     buffer: std::ptr::NonNull<c_void>,
     geometry: VideoFrameGeometry,
     color: Option<(u32, u32)>,
-) -> Result<Rc<dyn nuxie::RenderImage>, NuxStatus> {
-    use nuxie_renderer::{VideoColor, VideoMatrix};
+) -> Result<Rc<dyn nux::RenderImage>, NuxStatus> {
+    use nux_renderer::{VideoColor, VideoMatrix};
     let color = color.map(|(matrix, range)| VideoColor {
         matrix: match matrix {
             1 => VideoMatrix::Bt601,
@@ -1634,7 +1634,7 @@ fn import_hardware_buffer(
         full_range: range == 2,
     });
     let buffer_size =
-        unsafe { nuxie_renderer::hardware_buffer_size(buffer) }.ok_or(NuxStatus::RuntimeError)?;
+        unsafe { nux_renderer::hardware_buffer_size(buffer) }.ok_or(NuxStatus::RuntimeError)?;
     let (width, height) = geometry
         .display_size(buffer_size)
         .ok_or(NuxStatus::InvalidArgument)?;
@@ -1663,6 +1663,6 @@ fn import_hardware_buffer(
     _buffer: std::ptr::NonNull<c_void>,
     _geometry: VideoFrameGeometry,
     _color: Option<(u32, u32)>,
-) -> Result<Rc<dyn nuxie::RenderImage>, NuxStatus> {
+) -> Result<Rc<dyn nux::RenderImage>, NuxStatus> {
     Err(NuxStatus::RuntimeError)
 }

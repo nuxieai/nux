@@ -1,0 +1,28 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nux-luau-compiler"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+name = "nux_luau_compiler"
+
+[features]
+"cli" = ["native"]
+"default" = ["std"]
+"native" = ["std"]
+"native-codegen" = ["native"]
+"std" = []
+"wasm" = ["dep:wasm-bindgen"]
+
+[dependencies]
+"nux-luau-ast" = { "path" = "../nux-luau-ast" }
+"nux-luau-bytecode" = { "path" = "../nux-luau-bytecode" }
+"nux-luau-common" = { "path" = "../nux-luau-common" }
+"wasm-bindgen" = { "version" = "0.2", "optional" = true }

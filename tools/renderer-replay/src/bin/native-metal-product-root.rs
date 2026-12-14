@@ -1,10 +1,10 @@
 #[cfg(any(target_os = "ios", target_os = "macos"))]
-use nuxie_render_api::{
+use nux_render_api::{
     BlendMode, Factory, FillRule, ImageSampler, RawPath, RenderBufferFlags, RenderBufferType,
     Renderer,
 };
 #[cfg(any(target_os = "ios", target_os = "macos"))]
-use nuxie_renderer::{
+use nux_renderer::{
     NativeMetalContextOptions, NativeMetalFactory, RenderMode, ShaderCompilationMode,
 };
 #[cfg(any(target_os = "ios", target_os = "macos"))]

@@ -1,8 +1,8 @@
 //! Author-defined Luau DSP on shipping device outputs.
 //! VM ownership stays on the creating thread; callbacks see only `Probe`.
-use nuxie_scripting::luau::{Function, Table};
-use nuxie_runtime::{AudioEngine, NoopScriptHost, ScriptInstance};
-use nuxie_scripting::vm::{LuaScriptInstance, ScriptVm};
+use nux_scripting::luau::{Function, Table};
+use nux_runtime::{AudioEngine, NoopScriptHost, ScriptInstance};
+use nux_scripting::vm::{LuaScriptInstance, ScriptVm};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_char};
@@ -44,7 +44,7 @@ thread_local! { static CONTROLS: RefCell<BTreeMap<usize, Control>> = RefCell::ne
 
 // Test-host compilation exercises the same bytecode registration used by assets.
 fn compile_processor(source: &str) -> Result<Vec<u8>, String> {
-    use nuxie_luau_compiler::functions::luau_compile::luau_compile;
+    use nux_luau_compiler::functions::luau_compile::luau_compile;
     let mut size = 0;
     let pointer = luau_compile(
         source.as_ptr().cast(),

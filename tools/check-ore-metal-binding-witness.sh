@@ -20,16 +20,16 @@ if [[ -z "$host_target" ]]; then
   exit 1
 fi
 
-cargo tree --locked -p nuxie-ore-metal --target "$host_target" \
+cargo tree --locked -p nux-ore-metal --target "$host_target" \
   -e normal,build,dev >"$tree_file"
-if grep -Eiq '(^|[[:space:]│├└─])(wgpu($|[-_ @v])|naga($|[ @v])|nuxie-renderer($|[ @v])|apple-msl-catalog($|[ @v]))' "$tree_file"; then
+if grep -Eiq '(^|[[:space:]│├└─])(wgpu($|[-_ @v])|naga($|[ @v])|nux-renderer($|[ @v])|apple-msl-catalog($|[ @v]))' "$tree_file"; then
   echo "error: the ORE Metal witness resolves a forbidden renderer dependency" >&2
-  grep -Ei 'wgpu|naga|nuxie-renderer|apple-msl-catalog' "$tree_file" >&2
+  grep -Ei 'wgpu|naga|nux-renderer|apple-msl-catalog' "$tree_file" >&2
   exit 1
 fi
 
 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 "$repo_root/tools/bazel/runtime.py" test --locked \
-  -p nuxie-ore-metal --test ore_binding_witness --target "$host_target" --no-run \
+  -p nux-ore-metal --test ore_binding_witness --target "$host_target" --no-run \
   --message-format=json-render-diagnostics >"$artifacts_file"
 artifact="$({
   jq -r 'select(.reason == "compiler-artifact" and .target.name == "ore_binding_witness" and .profile.test == true) | .executable // empty' "$artifacts_file"

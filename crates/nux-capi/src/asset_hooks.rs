@@ -5,8 +5,8 @@ use super::{
     ffi_guard_with_handle_result, publish_result, register_handle, struct_size_supports,
     with_platform_callback,
 };
-use nuxie::render_api::RawPath;
-use nuxie::{
+use nux::render_api::RawPath;
+use nux::{
     ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasPipelineShaders, GpuCanvasPlan,
     GpuCanvasShader, GpuCanvasShaderArtifact, GpuCanvasShaderLoad, GpuCanvasShaderProfile,
     ImageDecodeError, PersistentFactory, RenderBuffer, RenderBufferFlags, RenderBufferType,
@@ -178,7 +178,7 @@ pub(crate) trait AssetUploadFactory: Factory + 'static {
 // as production without depending on a host GPU being available. The null
 // factory is test-only; no factory-free C entry point is exported.
 #[cfg(test)]
-impl AssetUploadFactory for nuxie::render_api::NullFactory {
+impl AssetUploadFactory for nux::render_api::NullFactory {
     fn upload_rgba8_premul_srgb(
         &mut self,
         _width: u32,
@@ -239,30 +239,29 @@ impl<F: AssetUploadFactory> Factory for AssetFactory<F> {
     fn make_image_mesh_instances(
         &mut self,
         count: usize,
-    ) -> nuxie::render_api::ImageMeshInstancesHandle {
+    ) -> nux::render_api::ImageMeshInstancesHandle {
         self.inner.make_image_mesh_instances(count)
     }
     fn is_render_context(&self) -> bool {
         self.inner.is_render_context()
     }
-    fn ore(&mut self) -> Option<nuxie::render_api::OreContextHandle> {
+    fn ore(&mut self) -> Option<nux::render_api::OreContextHandle> {
         self.inner.ore()
     }
-    fn render_context(&mut self) -> Option<nuxie::render_api::PersistentFactoryContext> {
+    fn render_context(&mut self) -> Option<nux::render_api::PersistentFactoryContext> {
         self.inner.render_context()
     }
-    fn deferred_canvas_host(&mut self) -> Option<nuxie::render_api::DeferredCanvasHostHandle> {
+    fn deferred_canvas_host(&mut self) -> Option<nux::render_api::DeferredCanvasHostHandle> {
         self.inner.deferred_canvas_host()
     }
-    fn canvas_content_host(&mut self) -> Option<nuxie::render_api::DeferredCanvasHostHandle> {
+    fn canvas_content_host(&mut self) -> Option<nux::render_api::DeferredCanvasHostHandle> {
         self.inner.canvas_content_host()
     }
     fn make_deferred_render_canvas(
         &mut self,
         width: u32,
         height: u32,
-    ) -> Result<Box<dyn nuxie::render_api::RenderCanvas>, nuxie::render_api::RenderCanvasError>
-    {
+    ) -> Result<Box<dyn nux::render_api::RenderCanvas>, nux::render_api::RenderCanvasError> {
         self.inner.make_deferred_render_canvas(width, height)
     }
     fn make_render_buffer(
@@ -614,7 +613,7 @@ pub(crate) fn prepare_assets(
     hooks: NuxAssetHooks,
 ) -> Result<PreparedAssets, AssetImportError> {
     debug_assert!(validate_asset_hook_policy(hooks).is_ok());
-    let parsed = nuxie_binary::read_runtime_file_with_scripting(bytes)
+    let parsed = nux_binary::read_runtime_file_with_scripting(bytes)
         .map_err(|_| AssetImportError::InvalidExternalAsset)?;
     let assets = parsed.scripting_file_assets_with_contents();
     let mut image_sources = Vec::new();
@@ -832,7 +831,7 @@ pub(super) unsafe fn nux_file_import_configured_with_factory<F>(
     factory: PersistentFactory<AssetFactory<F>>,
     renderer_domain: super::RendererDomainBinding,
     native_shader_authority: super::NativeShaderImportAuthority,
-    program_adapter: Option<Arc<dyn nuxie::ScriptProgramAdapter>>,
+    program_adapter: Option<Arc<dyn nux::ScriptProgramAdapter>>,
 ) -> NuxStatus
 where
     F: AssetUploadFactory,
@@ -1075,7 +1074,7 @@ fn preflight_encoded_image(
     maximum_dimension: u32,
     maximum_decoded_bytes: usize,
 ) -> Result<(u32, u32, usize), DecodedImageError> {
-    let dimensions = nuxie_image_codec::preflight_encoded_image(encoded)
+    let dimensions = nux_image_codec::preflight_encoded_image(encoded)
         .ok_or(DecodedImageError::InvalidEncodedImage)?;
     if dimensions.width == 0
         || dimensions.height == 0
@@ -1189,7 +1188,7 @@ pub(crate) unsafe fn nux_file_import_configured(
     let callbacks = super::NuxRenderCallbacks::default();
     let table = Arc::new(callbacks);
     let callback_factory = PersistentFactory::new(super::CallbackFactory::new(callbacks));
-    let factory = PersistentFactory::new(AssetFactory::new(nuxie::render_api::NullFactory::new()));
+    let factory = PersistentFactory::new(AssetFactory::new(nux::render_api::NullFactory::new()));
     unsafe {
         nux_file_import_configured_with_factory(
             bytes,
@@ -1401,7 +1400,7 @@ mod tests {
     #[test]
     fn decoded_image_contract_copies_tight_premultiplied_srgb_pixels() {
         let encoded = include_bytes!("../tests/fixtures/external-image.png");
-        let dimensions = nuxie_image_codec::preflight_encoded_image(encoded)
+        let dimensions = nux_image_codec::preflight_encoded_image(encoded)
             .expect("checked-in external image is valid");
         let tight_row = dimensions.width.checked_mul(4).expect("row bytes");
         let padded_row = tight_row.checked_add(8).expect("padded row bytes");
@@ -1444,7 +1443,7 @@ mod tests {
     #[test]
     fn decoded_image_rejects_dimension_format_row_and_byte_limits_after_balancing_owner() {
         let encoded = include_bytes!("../tests/fixtures/external-image.png");
-        let dimensions = nuxie_image_codec::preflight_encoded_image(encoded).expect("dimensions");
+        let dimensions = nux_image_codec::preflight_encoded_image(encoded).expect("dimensions");
         let row = dimensions.width * 4;
         let pixels = vec![0x55; row as usize * dimensions.height as usize];
         for (expected, mutate) in [
@@ -1553,7 +1552,7 @@ mod tests {
         probe.maximum_decoded_bytes = request.maximum_decoded_bytes;
         let encoded =
             unsafe { std::slice::from_raw_parts(request.encoded.data, request.encoded.len) };
-        let decoded = nuxie_image_codec::decode_image_rgba(encoded).expect("fixture decodes");
+        let decoded = nux_image_codec::decode_image_rgba(encoded).expect("fixture decodes");
         let mut pixels = probe.pixels.borrow_mut();
         *pixels = decoded.pixels;
         unsafe {
@@ -1869,15 +1868,15 @@ mod tests {
         );
         let bytes = std::fs::read(root.join("tests/unit_tests/assets/in_band_asset.riv"))
             .expect("asset fixture");
-        let imported = nuxie_binary::read_runtime_file_with_scripting(&bytes)
-            .expect("fixture metadata imports");
+        let imported =
+            nux_binary::read_runtime_file_with_scripting(&bytes).expect("fixture metadata imports");
         let encoded = imported
             .scripting_file_assets_with_contents()
             .into_iter()
             .find(|asset| asset.asset.type_name == "ImageAsset")
             .and_then(|asset| asset.contents)
             .expect("fixture image bytes");
-        let dimensions = nuxie_image_codec::preflight_encoded_image(encoded).expect("dimensions");
+        let dimensions = nux_image_codec::preflight_encoded_image(encoded).expect("dimensions");
         let packed_len = usize::try_from(dimensions.width)
             .expect("width")
             .checked_mul(4)
@@ -2063,12 +2062,12 @@ mod tests {
     }
 
     fn property_key(type_name: &str, property_name: &str) -> u16 {
-        let definition = nuxie_schema::definition_by_name(type_name).expect("fixture type");
+        let definition = nux_schema::definition_by_name(type_name).expect("fixture type");
         definition
             .properties
             .iter()
             .chain(definition.ancestors.iter().flat_map(|ancestor| {
-                nuxie_schema::definition_by_name(ancestor)
+                nux_schema::definition_by_name(ancestor)
                     .expect("fixture ancestor")
                     .properties
                     .iter()
@@ -2083,7 +2082,7 @@ mod tests {
         push_var_uint(
             bytes,
             u64::from(
-                nuxie_schema::definition_by_name(type_name)
+                nux_schema::definition_by_name(type_name)
                     .expect("fixture type")
                     .type_key
                     .int,
@@ -2283,7 +2282,7 @@ mod tests {
         let png = include_bytes!("../tests/fixtures/external-image.png").to_vec();
         let font = std::fs::read(root.join("fonts/Inter_18pt-Regular.ttf")).expect("font fixture");
         let sound_bytes = std::fs::read(root.join("sound.riv")).expect("sound fixture");
-        let sound = nuxie_binary::read_runtime_file_with_scripting(&sound_bytes)
+        let sound = nux_binary::read_runtime_file_with_scripting(&sound_bytes)
             .expect("sound metadata imports");
         let audio = sound
             .scripting_file_assets_with_contents()

@@ -1,6 +1,6 @@
 //! Repository-owned authenticated MSL/RSTB/Luau fixture shared by ORE and CAPI probes.
-use nuxie_luau_compiler::functions::luau_compile::luau_compile;
-use nuxie_schema::definition_by_name;
+use nux_luau_compiler::functions::luau_compile::luau_compile;
+use nux_schema::definition_by_name;
 use sha2::{Digest as _, Sha256};
 
 pub const WIDTH: u32 = 16;
@@ -106,7 +106,7 @@ end
 "#;
 
 fn compile_luau(source: &[u8]) -> Vec<u8> {
-    nuxie_luau_common::set_all_flags(true);
+    nux_luau_common::set_all_flags(true);
     let mut output_size = 0;
     let output = luau_compile(
         source.as_ptr().cast(),

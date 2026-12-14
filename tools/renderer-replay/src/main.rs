@@ -1,4 +1,4 @@
-use nuxie_render_stream::RenderStream;
+use nux_render_stream::RenderStream;
 use pixel_compare::RgbaImage;
 use std::error::Error;
 use std::fs;
@@ -158,16 +158,16 @@ fn replay_native_webgpu(
     #[cfg(feature = "native-webgpu-exact")]
     {
         // Link-host only: this does not create or invoke the C++ Dawn renderer.
-        nuxie_renderer_ffi::dawn_link_anchor();
+        nux_renderer_ffi::dawn_link_anchor();
     }
     let mode = match mode {
-        "msaa" => nuxie_renderer::RenderMode::Msaa,
-        "clockwise-msaa1" => nuxie_renderer::RenderMode::ClockwiseMsaa1,
-        "clockwise-inkbleed" => nuxie_renderer::RenderMode::ClockwiseInkbleed,
-        "clockwise-atomic" => nuxie_renderer::RenderMode::ClockwiseAtomic,
+        "msaa" => nux_renderer::RenderMode::Msaa,
+        "clockwise-msaa1" => nux_renderer::RenderMode::ClockwiseMsaa1,
+        "clockwise-inkbleed" => nux_renderer::RenderMode::ClockwiseInkbleed,
+        "clockwise-atomic" => nux_renderer::RenderMode::ClockwiseAtomic,
         value => return Err(format!("unsupported exact WebGPU mode `{value}`").into()),
     };
-    let mut factory = nuxie_renderer::NativeWebGpuFactory::new(width, height)?;
+    let mut factory = nux_renderer::NativeWebGpuFactory::new(width, height)?;
     let adapter = factory.adapter_name().to_owned();
     let mut frame = factory.begin_frame(clear, mode)?;
     stream.replay_frame(frame_index, &mut factory, &mut frame)?;
@@ -184,13 +184,13 @@ fn replay_native_vulkan(
     mode: &str,
 ) -> Result<(Vec<u8>, Option<String>), Box<dyn Error>> {
     let mode = match mode {
-        "msaa" => nuxie_renderer::RenderMode::Msaa,
-        "clockwise-msaa1" => nuxie_renderer::RenderMode::ClockwiseMsaa1,
-        "clockwise-inkbleed" => nuxie_renderer::RenderMode::ClockwiseInkbleed,
-        "clockwise-atomic" => nuxie_renderer::RenderMode::ClockwiseAtomic,
+        "msaa" => nux_renderer::RenderMode::Msaa,
+        "clockwise-msaa1" => nux_renderer::RenderMode::ClockwiseMsaa1,
+        "clockwise-inkbleed" => nux_renderer::RenderMode::ClockwiseInkbleed,
+        "clockwise-atomic" => nux_renderer::RenderMode::ClockwiseAtomic,
         value => return Err(format!("unsupported exact Vulkan mode `{value}`").into()),
     };
-    let mut factory = nuxie_renderer::NativeVulkanFactory::new(width, height)?;
+    let mut factory = nux_renderer::NativeVulkanFactory::new(width, height)?;
     let adapter = factory.adapter_name().to_owned();
     let mut frame = factory.begin_frame(clear, mode)?;
     stream.replay_frame(frame_index, &mut factory, &mut frame)?;
@@ -225,11 +225,11 @@ fn replay_native_metal(
     if matches!(mode, "clockwise-msaa1" | "clockwise-inkbleed") {
         return replay_native_metal_atomic(stream, frame_index, width, height, clear, mode);
     }
-    let mut factory = nuxie_renderer::NativeMetalFactory::new_with_context_options(
+    let mut factory = nux_renderer::NativeMetalFactory::new_with_context_options(
         width,
         height,
-        nuxie_renderer::NativeMetalContextOptions {
-            shader_compilation_mode: nuxie_renderer::ShaderCompilationMode::AlwaysSynchronous,
+        nux_renderer::NativeMetalContextOptions {
+            shader_compilation_mode: nux_renderer::ShaderCompilationMode::AlwaysSynchronous,
             disable_framebuffer_reads: false,
             ..Default::default()
         },
@@ -250,17 +250,17 @@ fn replay_native_metal_atomic(
     mode: &str,
 ) -> Result<(Vec<u8>, Option<String>), Box<dyn Error>> {
     let mode = match mode {
-        "clockwise-atomic" => nuxie_renderer::RenderMode::ClockwiseAtomic,
-        "clockwise-msaa1" => nuxie_renderer::RenderMode::ClockwiseMsaa1,
-        "clockwise-inkbleed" => nuxie_renderer::RenderMode::ClockwiseInkbleed,
+        "clockwise-atomic" => nux_renderer::RenderMode::ClockwiseAtomic,
+        "clockwise-msaa1" => nux_renderer::RenderMode::ClockwiseMsaa1,
+        "clockwise-inkbleed" => nux_renderer::RenderMode::ClockwiseInkbleed,
         value => return Err(format!("unsupported native Metal mode `{value}`").into()),
     };
-    let mut factory = nuxie_renderer::NativeMetalFactory::new_with_mode_and_context_options(
+    let mut factory = nux_renderer::NativeMetalFactory::new_with_mode_and_context_options(
         width,
         height,
         mode,
-        nuxie_renderer::NativeMetalContextOptions {
-            shader_compilation_mode: nuxie_renderer::ShaderCompilationMode::AlwaysSynchronous,
+        nux_renderer::NativeMetalContextOptions {
+            shader_compilation_mode: nux_renderer::ShaderCompilationMode::AlwaysSynchronous,
             disable_framebuffer_reads: false,
             ..Default::default()
         },
@@ -280,7 +280,7 @@ fn replay_ffi_metal(
     clear: u32,
     mode: &str,
 ) -> Result<(Vec<u8>, Option<String>), Box<dyn Error>> {
-    let factory = nuxie_renderer_ffi::FfiFactory::new_metal(width, height)?;
+    let factory = nux_renderer_ffi::FfiFactory::new_metal(width, height)?;
     let adapter = factory.adapter_name()?;
     let mut pixels = replay_ffi(stream, frame_index, factory, clear, mode)?;
     flip_rows(&mut pixels, width, height);
@@ -299,7 +299,7 @@ fn replay_ffi_dawn(
     clear: u32,
     mode: &str,
 ) -> Result<(Vec<u8>, Option<String>), Box<dyn Error>> {
-    let factory = nuxie_renderer_ffi::FfiFactory::new_dawn(width, height)?;
+    let factory = nux_renderer_ffi::FfiFactory::new_dawn(width, height)?;
     let adapter = factory.adapter_name()?;
     let mut pixels = replay_ffi(stream, frame_index, factory, clear, mode)?;
     #[cfg(target_os = "emscripten")]
@@ -320,7 +320,7 @@ fn replay_ffi_vulkan(
     clear: u32,
     mode: &str,
 ) -> Result<(Vec<u8>, Option<String>), Box<dyn Error>> {
-    let factory = nuxie_renderer_ffi::FfiFactory::new_vulkan(width, height)?;
+    let factory = nux_renderer_ffi::FfiFactory::new_vulkan(width, height)?;
     let adapter = factory.adapter_name()?;
     Ok((
         replay_ffi(stream, frame_index, factory, clear, mode)?,
@@ -337,7 +337,7 @@ fn replay_ffi_webgl2(
     clear: u32,
     mode: &str,
 ) -> Result<(Vec<u8>, Option<String>), Box<dyn Error>> {
-    let factory = nuxie_renderer_ffi::FfiFactory::new_webgl2(width, height)?;
+    let factory = nux_renderer_ffi::FfiFactory::new_webgl2(width, height)?;
     let adapter = factory.adapter_name()?;
     let mut pixels = replay_ffi(stream, frame_index, factory, clear, mode)?;
     flip_rows(&mut pixels, width, height);
@@ -352,11 +352,11 @@ fn replay_ffi_webgl2(
 fn replay_ffi(
     stream: &RenderStream,
     frame_index: usize,
-    mut factory: nuxie_renderer_ffi::FfiFactory,
+    mut factory: nux_renderer_ffi::FfiFactory,
     clear: u32,
     mode: &str,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    use nuxie_renderer_ffi::FfiRenderMode;
+    use nux_renderer_ffi::FfiRenderMode;
     let mode = match mode {
         "msaa" => FfiRenderMode::Msaa,
         "clockwise-msaa1" => FfiRenderMode::ClockwiseMsaa1,
@@ -447,7 +447,7 @@ fn usage() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{apply_command_limit, clear_pixels, flip_rows, validate_backend_mode};
-    use nuxie_render_stream::RenderStream;
+    use nux_render_stream::RenderStream;
 
     #[test]
     fn stub_uses_requested_rgba_clear_color() {

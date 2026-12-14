@@ -1,3 +1,3 @@
 # Tests left out of the panic=abort run of `make luau-abort-gate`, one per line:
 #   package | full libtest name | reason
-# Every test of nuxie-luau-vm and nuxie-scripting runs under -Cpanic=abort (0 exclusions).
+# Every test of nux-luau-vm and nux-scripting runs under -Cpanic=abort (0 exclusions).

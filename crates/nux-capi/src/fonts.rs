@@ -1,7 +1,7 @@
 //! C access to the engine's fonts and process-wide fallback hook.
 use super::*;
-use nuxie::runtime::text::font_hb::{FileProbe, HbFont, HostGlyphPicture, HostPictureScope};
-use nuxie::runtime::text::text_engine::{Coord, Font, FontRef, set_fallback_proc};
+use nux::runtime::text::font_hb::{FileProbe, HbFont, HostGlyphPicture, HostPictureScope};
+use nux::runtime::text::text_engine::{Coord, Font, FontRef, set_fallback_proc};
 
 pub const NUX_FONT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
@@ -277,7 +277,7 @@ impl Drop for HostOutline {
 }
 
 struct OutlineBuilder {
-    path: nuxie::runtime::math::raw_path::RawPath,
+    path: nux::runtime::math::raw_path::RawPath,
     count: usize,
     valid: bool,
     started: bool,
@@ -418,7 +418,7 @@ impl HostOutline {
         builder.picture
     }
 
-    fn path(&self, glyph: u16, coords: &[Coord]) -> nuxie::runtime::math::raw_path::RawPath {
+    fn path(&self, glyph: u16, coords: &[Coord]) -> nux::runtime::math::raw_path::RawPath {
         let coords: Vec<_> = coords
             .iter()
             .map(|coord| NuxFontAxisCoord {
@@ -799,7 +799,7 @@ pub unsafe extern "C" fn nux_font_set_fallback_proc(
 #[cfg(test)]
 mod outline_tests {
     use super::*;
-    use nuxie::runtime::text::text_engine::TextRun;
+    use nux::runtime::text::text_engine::TextRun;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -959,7 +959,7 @@ mod outline_tests {
 
     #[test]
     fn host_picture_is_copied_cached_and_exposed_as_one_image_layer() {
-        use nuxie::runtime::text::text_engine::ColorGlyphPaintType;
+        use nux::runtime::text::text_engine::ColorGlyphPaintType;
         let mut context = PictureContext::default();
         let handle =
             create_picture_font(&mut context, std::mem::size_of::<NuxFontOutlineCallbacks>());

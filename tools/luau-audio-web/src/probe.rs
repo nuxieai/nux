@@ -1,8 +1,8 @@
 //! Browser qualification host. Compilation belongs to this test host only;
 //! production processor modules remain precompiled ScriptAssets.
-use nuxie_runtime::{NoopScriptHost, ScriptInstance, ScriptingVm};
-use nuxie_scripting::luau::{Function, Table};
-use nuxie_scripting::vm::{AudioProcessorFormat, LuaScriptInstance, ScriptVm};
+use nux_runtime::{NoopScriptHost, ScriptInstance, ScriptingVm};
+use nux_scripting::luau::{Function, Table};
+use nux_scripting::vm::{AudioProcessorFormat, LuaScriptInstance, ScriptVm};
 use std::cell::RefCell;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -15,9 +15,9 @@ struct Probe {
 }
 thread_local! { static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) }; }
 fn compile(source: &str) -> Result<Vec<u8>, String> {
-    nuxie_luau_common::set_all_flags(true);
+    nux_luau_common::set_all_flags(true);
     let mut length = 0;
-    let pointer = nuxie_luau_compiler::functions::luau_compile::luau_compile(
+    let pointer = nux_luau_compiler::functions::luau_compile::luau_compile(
         source.as_ptr().cast(),
         source.len(),
         std::ptr::null_mut(),
@@ -185,7 +185,7 @@ pub fn probe_dispose() {
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nuxie_audio_notify(id: u32) {
-    nuxie_scripting::vm::luau_audio_web::notify(id);
+    nux_scripting::vm::luau_audio_web::notify(id);
 }
 
 fn offline_reference() -> Result<Vec<f32>, String> {

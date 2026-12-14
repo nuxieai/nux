@@ -9,7 +9,7 @@ rust_library(
     crate_root = "src/lib.rs",
     srcs = glob(["src/*.rs"], exclude = ["src/main.rs", "src/luau_main.rs", "src/luau_lib.rs"]),
     edition = "2024",
-    deps = ["//crates/nuxie-audio:nuxie-audio"] + select({"//bazel:android": ["@runtime_crates//:jni"], "//conditions:default": []}),
+    deps = ["//crates/nux-audio:nux-audio"] + select({"//bazel:android": ["@runtime_crates//:jni"], "//conditions:default": []}),
 )
 
 rust_static_library(
@@ -18,7 +18,7 @@ rust_static_library(
     crate_root = "src/lib.rs",
     srcs = glob(["src/*.rs"], exclude = ["src/main.rs", "src/luau_main.rs", "src/luau_lib.rs"]),
     edition = "2024",
-    deps = ["//crates/nuxie-audio:nuxie-audio"] + select({"//bazel:android": ["@runtime_crates//:jni"], "//conditions:default": []}),
+    deps = ["//crates/nux-audio:nux-audio"] + select({"//bazel:android": ["@runtime_crates//:jni"], "//conditions:default": []}),
 )
 
 rust_shared_library(
@@ -27,7 +27,7 @@ rust_shared_library(
     crate_root = "src/lib.rs",
     srcs = glob(["src/*.rs"], exclude = ["src/main.rs", "src/luau_main.rs", "src/luau_lib.rs"]),
     edition = "2024",
-    deps = ["//crates/nuxie-audio:nuxie-audio"] + select({"//bazel:android": ["@runtime_crates//:jni"], "//conditions:default": []}),
+    deps = ["//crates/nux-audio:nux-audio"] + select({"//bazel:android": ["@runtime_crates//:jni"], "//conditions:default": []}),
 )
 
 rust_test(name = "probe_test", crate = ":probe")
@@ -37,10 +37,10 @@ rust_test(name = "probe_test", crate = ":probe")
 # the same universe as the shipping Symphonia owners.
 rust_library(
     name = "audio_with_device",
-    crate_name = "nuxie_audio",
-    crate_root = "//crates/nuxie-audio:src/lib.rs",
-    srcs = ["//crates/nuxie-audio:rust_sources"],
-    compile_data = ["//crates/nuxie-audio:source_inputs"],
+    crate_name = "nux_audio",
+    crate_root = "//crates/nux-audio:src/lib.rs",
+    srcs = ["//crates/nux-audio:rust_sources"],
+    compile_data = ["//crates/nux-audio:source_inputs"],
     crate_features = ["audio-device"],
     edition = "2024",
     deps = [
@@ -75,9 +75,9 @@ rust_binary(
 # A separate host exercises the real ScriptVm and Luau API. It keeps the earlier
 # raw-renderer qualification intact and uses the shipping audio crate identity.
 _luau_deps = [
-    "//crates/nuxie-runtime:nuxie-runtime",
-    "//crates/nuxie-scripting:nuxie-scripting",
-    "//crates/nuxie-luau-compiler:nuxie-luau-compiler",
+    "//crates/nux-runtime:nux-runtime",
+    "//crates/nux-scripting:nux-scripting",
+    "//crates/nux-luau-compiler:nux-luau-compiler",
 ] + select({"//bazel:android": ["@runtime_crates//:jni"], "//conditions:default": []})
 
 rust_library(

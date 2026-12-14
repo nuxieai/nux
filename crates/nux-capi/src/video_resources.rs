@@ -1,6 +1,6 @@
 //! Shared decoder admission and safe reclamation for platform SDK hosts.
 use super::*;
-use nuxie::video::resources::{Allocation, DecoderBudget, DecoderRequest, allocate};
+use nux::video::resources::{Allocation, DecoderBudget, DecoderRequest, allocate};
 
 #[repr(C)]
 #[derive(Clone, Copy)]

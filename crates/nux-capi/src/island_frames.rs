@@ -229,8 +229,8 @@ pub unsafe extern "C" fn nux_player_island_frames(
                 };
                 let island = match engine.player.scene.island_frame(obj_ref) {
                     Ok(island) => island,
-                    Err(nuxie::engine::EngineIslandError::NotFound) => return NuxStatus::NotFound,
-                    Err(nuxie::engine::EngineIslandError::NotABox) => {
+                    Err(nux::engine::EngineIslandError::NotFound) => return NuxStatus::NotFound,
+                    Err(nux::engine::EngineIslandError::NotABox) => {
                         return NuxStatus::InvalidArgument;
                     }
                 };
@@ -373,8 +373,8 @@ pub unsafe extern "C" fn nux_player_island_natural_size_set(
             };
             match engine.player.scene.set_island_natural_size(obj_ref, size) {
                 Ok(changed) => changed,
-                Err(nuxie::engine::EngineIslandError::NotFound) => return NuxStatus::NotFound,
-                Err(nuxie::engine::EngineIslandError::NotABox) => {
+                Err(nux::engine::EngineIslandError::NotFound) => return NuxStatus::NotFound,
+                Err(nux::engine::EngineIslandError::NotABox) => {
                     return NuxStatus::InvalidArgument;
                 }
             }

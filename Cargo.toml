@@ -1,33 +1,33 @@
 [workspace]
 members = [
-    "crates/nuxie-video-host",
-    "crates/nuxie-audio",
-    "crates/nuxie-binary",
-    "crates/nuxie-image-codec",
-    "crates/nuxie-model3d",
-    "crates/nuxie-ore-metal",
-    "crates/nuxie-render-api",
-    "crates/nuxie-render-stream",
-    "crates/nuxie-renderer",
-    "crates/nuxie-renderer-ffi",
-    "crates/nuxie",
-    "crates/nuxie-project-data",
-    "crates/nuxie-project-data-scripting",
+    "crates/nux-video-host",
+    "crates/nux-audio",
+    "crates/nux-binary",
+    "crates/nux-image-codec",
+    "crates/nux-model3d",
+    "crates/nux-ore-metal",
+    "crates/nux-render-api",
+    "crates/nux-render-stream",
+    "crates/nux-renderer",
+    "crates/nux-renderer-ffi",
+    "crates/nux",
+    "crates/nux-project-data",
+    "crates/nux-project-data-scripting",
     "crates/nux-apple-product-extension",
     "crates/nux-capi",
     "crates/nux-engine",
     "crates/nux-kernels",
     "crates/nux-riv-convert",
-    "crates/nuxie-runtime",
-    "crates/nuxie-schema",
-    "crates/nuxie-sriv",
-    "crates/nuxie-scripting",
-    "crates/nuxie-luau-ast",
-    "crates/nuxie-luau-bytecode",
-    "crates/nuxie-luau-common",
-    "crates/nuxie-luau-compiler",
-    "crates/nuxie-luau-vm",
-    "crates/nuxie-script-signature",
+    "crates/nux-runtime",
+    "crates/nux-schema",
+    "crates/nux-sriv",
+    "crates/nux-scripting",
+    "crates/nux-luau-ast",
+    "crates/nux-luau-bytecode",
+    "crates/nux-luau-common",
+    "crates/nux-luau-compiler",
+    "crates/nux-luau-vm",
+    "crates/nux-script-signature",
     "tools/luau-bench",
     "tools/luau-conformance",
     "tools/luau-vm-diff",
@@ -36,7 +36,7 @@ members = [
     "tools/renderer-replay",
     "tools/webgpu-renderer-replay",
     "tools/webgl2-renderer-replay",
-    "tools/nuxie-codegen",
+    "tools/nux-codegen",
     "tools/runtime-test-support",
 ]
 exclude = [
@@ -53,7 +53,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/nuxieai/nuxie-runtime"
+repository = "https://github.com/nuxieai/nux"
 
 [patch.crates-io]
 # In-house Taffy fork (docs/taffy-fork.md): include in-flow flex and grid
@@ -83,14 +83,14 @@ vk-mem = { path = "vendor/vk-mem-0.5.0" }
 
 # Panic-freedom lint discipline for the runtime crates.
 # Opted into per-crate via `lints.workspace = true` by the SDK runtime crates
-# only (nuxie-audio, nuxie-runtime, nuxie-binary, nuxie-ore-metal,
-# nuxie-schema, nuxie, nux-capi) --
-# NOT the tools/ crates and NOT nuxie-scripting (active external work area).
+# only (nux-audio, nux-runtime, nux-binary, nux-ore-metal,
+# nux-schema, nux, nux-capi) --
+# NOT the tools/ crates and NOT nux-scripting (active external work area).
 # These are `[lints.clippy]` entries, so they fire only under `cargo clippy`
 # (no cargo build/check noise). All three sit at WARN because the pre-existing
 # site counts are far above one lane's fix budget (hundreds of indexing and
 # arithmetic sites, ~170 unwraps; see `make lint-gate`); `make lint-gate`
-# DENIES them per-crate wherever a crate is already clean (nuxie, nuxie-schema
+# DENIES them per-crate wherever a crate is already clean (nux, nux-schema
 # today) and reports the counts for the rest so the ratchet direction is
 # visible. Escalate a lint to "deny" here once its last runtime-crate sites
 # are cleared.

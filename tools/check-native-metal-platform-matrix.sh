@@ -30,7 +30,7 @@ build_std_targets=(
 for target in "${stable_targets[@]}"; do
     echo "checking native Metal platform configuration: $target"
     RUSTFLAGS="$matrix_rustflags" \
-        python3 tools/bazel/runtime.py check -q -p nuxie-renderer \
+        python3 tools/bazel/runtime.py check -q -p nux-renderer \
         --target "$target" --no-default-features --features "$features" --lib \
         2>&1 | tee "$evidence_dir/$target.log"
 done

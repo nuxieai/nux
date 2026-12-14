@@ -94,7 +94,7 @@ done
 
 if [[ "${plan_only}" -eq 1 ]]; then
     printf '%s\n' \
-        'artifact: NuxieRuntimeAndroid.zip' \
+        'artifact: NuxRuntimeAndroid.zip' \
         "release-tag: $(python3 "${script_dir}/android_runtime_contract.py" release-tag)" \
         'root-package: nux-capi' \
         'rust-toolchain: 1.94.1' \
@@ -285,10 +285,10 @@ rustc_version="$(python3 "${script_dir}/bazel_runtime_build.py" toolchain \
 build_root="${output_root}/build"
 prebuilt_root="${build_root}/prebuilt"
 build_inputs="${build_root}/BUILD_INPUTS.json"
-archive="${output_root}/NuxieRuntimeAndroid.zip"
-metadata="${output_root}/NuxieRuntimeAndroid.json"
-published_inputs="${output_root}/NuxieRuntimeAndroid-BUILD_INPUTS.json"
-size_report="${output_root}/NuxieRuntimeAndroid-SIZE_REPORT.json"
+archive="${output_root}/NuxRuntimeAndroid.zip"
+metadata="${output_root}/NuxRuntimeAndroid.json"
+published_inputs="${output_root}/NuxRuntimeAndroid-BUILD_INPUTS.json"
+size_report="${output_root}/NuxRuntimeAndroid-SIZE_REPORT.json"
 
 rm -rf "${build_root}"
 rm -f "${archive}" "${metadata}" "${published_inputs}" "${size_report}"

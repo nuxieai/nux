@@ -113,7 +113,7 @@ HASH = re.compile(r"::h[0-9a-f]{16}$")
 
 
 def short(name):
-    return HASH.sub("", name.replace("nuxie_luau_vm::", ""))
+    return HASH.sub("", name.replace("nux_luau_vm::", ""))
 
 
 def other_name(f):

@@ -9,7 +9,7 @@
 //! the writer is valid only until `drive` returns.
 use std::ffi::c_void;
 
-use nuxie::page_player::{
+use nux::page_player::{
     CommandRefusal, MAX_DRIVER_ROUNDS, ObjectRef, RuntimeGeometryHitPathSegment, RuntimeListRowKey,
     SceneObject, SceneWriteError,
 };
@@ -297,7 +297,7 @@ pub(crate) type NuxPlayerDriverDriveFn = unsafe extern "C" fn(
 pub(crate) type NuxPlayerDriverReleaseFn = unsafe extern "C" fn(*mut c_void);
 
 pub(crate) enum WriterBackend {
-    Engine(*mut nuxie::engine::EngineWriter<'static>),
+    Engine(*mut nux::engine::EngineWriter<'static>),
 }
 
 /// Writes into the player's artboard, valid for one `drive` call.
@@ -545,8 +545,8 @@ fn with_writer(
     object: *const NuxSceneObject,
     out_changed: *mut bool,
     engine_body: impl FnOnce(
-        &mut nuxie::engine::EngineWriter<'static>,
-        nuxie::engine::ObjectRef,
+        &mut nux::engine::EngineWriter<'static>,
+        nux::engine::ObjectRef,
     ) -> Result<bool, NuxStatus>,
     legacy_body: impl FnOnce(&mut SceneWriter<'static>, &SceneObject) -> Result<bool, SceneWriteError>,
 ) -> NuxStatus {
@@ -593,10 +593,10 @@ fn with_writer(
 }
 
 fn engine_require_property_kind(
-    engine: &nuxie::engine::EngineWriter<'_>,
-    target: nuxie::engine::ObjectRef,
+    engine: &nux::engine::EngineWriter<'_>,
+    target: nux::engine::ObjectRef,
     property_key: u16,
-    expected: nuxie::engine::DriverPropertyKind,
+    expected: nux::engine::DriverPropertyKind,
 ) -> Result<(), NuxStatus> {
     match engine
         .scene()
@@ -637,7 +637,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_number(
                     engine,
                     target,
                     property_key,
-                    nuxie::engine::DriverPropertyKind::Number,
+                    nux::engine::DriverPropertyKind::Number,
                 )?;
                 Ok(engine.set_number(target, property_key, value))
             },
@@ -666,7 +666,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_unsigned(
                     engine,
                     target,
                     property_key,
-                    nuxie::engine::DriverPropertyKind::Unsigned,
+                    nux::engine::DriverPropertyKind::Unsigned,
                 )?;
                 Ok(engine.set_unsigned(target, property_key, value))
             },
@@ -694,7 +694,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_bool(
                     engine,
                     target,
                     property_key,
-                    nuxie::engine::DriverPropertyKind::Bool,
+                    nux::engine::DriverPropertyKind::Bool,
                 )?;
                 Ok(engine.set_bool(target, property_key, value))
             },
@@ -724,7 +724,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_color(
                     engine,
                     target,
                     property_key,
-                    nuxie::engine::DriverPropertyKind::Color,
+                    nux::engine::DriverPropertyKind::Color,
                 )?;
                 Ok(engine.set_color(target, property_key, value))
             },
@@ -757,7 +757,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_text(
                     engine,
                     target,
                     property_key,
-                    nuxie::engine::DriverPropertyKind::Text,
+                    nux::engine::DriverPropertyKind::Text,
                 )?;
                 Ok(engine.set_text(target, property_key, &text))
             },

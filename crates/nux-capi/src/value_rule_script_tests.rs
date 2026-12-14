@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, reason = "handwritten checked script assertions")]
 use super::*;
-use nuxie::ScriptHostExtension;
-use nuxie_runtime::{
+use nux::ScriptHostExtension;
+use nux_runtime::{
     RuntimeRuleGroup, RuntimeRuleGroupMember, RuntimeValueRule, RuntimeValueRuleKind,
     RuntimeValueRuleMode,
 };
@@ -33,7 +33,7 @@ fn script_set_returns_synchronously_and_preserves_ordered_reports() {
     let root = RuntimeOwnedViewModelHandle::new(
         RuntimeOwnedViewModelInstance::new(native.clone(), 0).unwrap(),
     );
-    let mut policy = nuxie::RuntimeValuePolicy::new(native.clone());
+    let mut policy = nux::RuntimeValuePolicy::new(native.clone());
     policy
         .set_rules(&[
             RuntimeValueRule {
@@ -59,7 +59,7 @@ fn script_set_returns_synchronously_and_preserves_ordered_reports() {
     let operation = Rc::new(RefCell::new(policy.begin_rules(roots).unwrap()));
     let capture = RuntimeViewModelChangeCapture::begin().unwrap();
     policy.prepare_capture(&capture);
-    let vm = nuxie::ScriptVm::new();
+    let vm = nux::ScriptVm::new();
     vm.install_rive_globals().unwrap();
     let command = HostCommandImportConfig::new(
         "bridge",
@@ -77,11 +77,11 @@ fn script_set_returns_synchronously_and_preserves_ordered_reports() {
         operation: Some(Rc::clone(&operation)),
     });
     let _guard = Guard(ACTIVE.with(|slot| slot.replace(Some(Rc::clone(&context)))));
-    let _flags = nuxie_luau_common::ScopedAllFlags::enter(true);
+    let _flags = nux_luau_common::ScopedAllFlags::enter(true);
     let source =
         b"return function(root, path, value) return require('bridge').set(root, path, value) end";
     let mut size = 0;
-    let code = nuxie_luau_compiler::functions::luau_compile::luau_compile(
+    let code = nux_luau_compiler::functions::luau_compile::luau_compile(
         source.as_ptr().cast(),
         source.len(),
         std::ptr::null_mut(),
@@ -127,9 +127,9 @@ fn script_set_returns_synchronously_and_preserves_ordered_reports() {
 
 #[test]
 fn no_command_module_leaves_file_module_names_available() {
-    let vm = nuxie::ScriptVm::new();
+    let vm = nux::ScriptVm::new();
     vm.install_rive_globals().unwrap();
-    let (extension, _) = Extension::wrap(Arc::new(nuxie::NoopScriptHostExtension), None);
+    let (extension, _) = Extension::wrap(Arc::new(nux::NoopScriptHostExtension), None);
     let _installed = extension.install(&vm).unwrap();
     assert!(vm.registered_module("value_rules").unwrap().is_nil());
 }
@@ -139,8 +139,8 @@ fn no_command_module_leaves_file_module_names_available() {
 /// operation (all absent without an operation), plus the installed module.
 struct Step {
     _guard: Guard,
-    _extension: Box<dyn nuxie::ScriptHostExtensionInstance>,
-    vm: nuxie::ScriptVm,
+    _extension: Box<dyn nux::ScriptHostExtensionInstance>,
+    vm: nux::ScriptVm,
     context: Rc<Context>,
     capture: Option<RuntimeViewModelChangeCapture>,
     checkpoint: Option<RuntimeOwnedViewModelGraphTransaction>,
@@ -177,7 +177,7 @@ impl Step {
         let root = RuntimeOwnedViewModelHandle::new(
             RuntimeOwnedViewModelInstance::from_instance(native.clone(), 2, 0).unwrap(),
         );
-        let mut policy = nuxie::RuntimeValuePolicy::new(native.clone());
+        let mut policy = nux::RuntimeValuePolicy::new(native.clone());
         policy
             .set_rules(&[RuntimeValueRule {
                 model: "Root".into(),
@@ -215,7 +215,7 @@ impl Step {
             policy.prepare_capture(&capture);
             capture
         });
-        let vm = nuxie::ScriptVm::new();
+        let vm = nux::ScriptVm::new();
         vm.install_rive_globals().unwrap();
         let command = HostCommandImportConfig::new(
             "bridge",
@@ -247,9 +247,9 @@ impl Step {
 
     fn compile(&self, body: &str) -> Vec<u8> {
         let source = format!("local bridge = require('bridge')\nreturn function()\n{body}\nend");
-        let _flags = nuxie_luau_common::ScopedAllFlags::enter(true);
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
         let mut size = 0;
-        let code = nuxie_luau_compiler::functions::luau_compile::luau_compile(
+        let code = nux_luau_compiler::functions::luau_compile::luau_compile(
             source.as_ptr().cast(),
             source.len(),
             std::ptr::null_mut(),
@@ -301,7 +301,7 @@ impl Step {
         })
     }
 
-    fn operation(&self) -> std::cell::RefMut<'_, nuxie::RuntimeValuePolicyOperation> {
+    fn operation(&self) -> std::cell::RefMut<'_, nux::RuntimeValuePolicyOperation> {
         self.context.operation.as_ref().unwrap().borrow_mut()
     }
 

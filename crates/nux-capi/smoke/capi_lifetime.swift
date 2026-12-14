@@ -1,5 +1,5 @@
 import Foundation
-import NuxieRuntimeC
+import NuxRuntimeC
 
 func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     guard condition() else {
