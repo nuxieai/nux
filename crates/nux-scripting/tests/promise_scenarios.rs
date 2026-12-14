@@ -1,6 +1,5 @@
 #![cfg(feature = "luau-host")]
 
-use nux_luau_compiler::functions::luau_compile::luau_compile;
 use nux_scripting::luau::{Function, Table, Value};
 use nux_scripting::vm::{ScriptVm, ScriptingLogLevel};
 use std::cell::RefCell;
@@ -43,24 +42,40 @@ fn assert_scenario(scenario: &Scenario, actual: &str) {
     }
 }
 
+#[cfg(panic = "unwind")]
 fn compile_luau(source: &str) -> Vec<u8> {
     nux_luau_common::set_all_flags(true);
-    let mut output_size = 0;
-    let output = luau_compile(
-        source.as_ptr().cast(),
-        source.len(),
-        std::ptr::null_mut(),
-        &mut output_size,
-    );
-    assert!(!output.is_null(), "pinned Luau compiler returned null");
-    // SAFETY: luau_compile returns a malloc allocation of output_size bytes.
-    let bytecode = unsafe { std::slice::from_raw_parts(output.cast(), output_size) }.to_vec();
-    unsafe extern "C" {
-        fn free(pointer: *mut std::ffi::c_void);
+    nux_luau_compiler::compile_source(source, &nux_luau_compiler::SafeCompileOptions::default())
+        .unwrap_or_else(|error| panic!("pinned Luau compiler failed: {error}"))
+}
+
+#[cfg(not(panic = "unwind"))]
+fn compile_luau(source: &str) -> Vec<u8> {
+    use nux_luau_compiler::functions::compile::compile_bytes;
+    use nux_luau_compiler::records::compile_options::CompileOptions;
+    use nux_luau_compiler::{BytecodeEncoder, ParseOptions};
+
+    struct NoopEncoder;
+    impl BytecodeEncoder for NoopEncoder {
+        fn encode(&mut self, _data: &mut [u32]) {}
     }
-    // SAFETY: output is the allocation returned by luau_compile above.
-    unsafe { free(output.cast()) };
-    bytecode
+
+    nux_luau_common::set_all_flags(true);
+    let mut encoder = NoopEncoder;
+    let bytecode = compile_bytes(
+        source.as_bytes(),
+        &CompileOptions::default(),
+        &ParseOptions::default(),
+        &mut encoder as *mut dyn BytecodeEncoder,
+    );
+    match bytecode.split_first() {
+        Some((0, message)) => panic!(
+            "pinned Luau compiler failed: {}",
+            String::from_utf8_lossy(message)
+        ),
+        Some(_) => bytecode,
+        None => panic!("pinned Luau compiler returned no bytecode"),
+    }
 }
 
 fn run_rust_scenario(vm: &ScriptVm, scenario: &Scenario) -> String {

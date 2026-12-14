@@ -200,8 +200,10 @@ pub fn run_luau_compile(data: &[u8]) {
     if data.len() > 16 * 1024 {
         return;
     }
-    if let Ok(bytecode) = nux_scripting::luau::compile(data) {
-        run_luau_bytecode(&bytecode);
+    match nux_scripting::luau::compile(data) {
+        Ok(bytecode) => run_luau_bytecode(&bytecode),
+        Err(nux_scripting::luau::Error::SyntaxError { .. }) => {}
+        Err(err) => panic!("unexpected internal Luau compiler failure: {err}"),
     }
 }
 
@@ -254,5 +256,183 @@ mod tests {
             ) > 0
         );
         assert!(replay_dir(&root.join("fuzz_luau_compile"), run_luau_compile) > 0);
+    }
+
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn next_usize(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next_u64() as usize) % bound
+            }
+        }
+
+        fn mutate(&mut self, seed: &[u8], max_len: usize) -> Vec<u8> {
+            let mut buf = seed.to_vec();
+            let ops = 1 + self.next_usize(4);
+            for _ in 0..ops {
+                match self.next_usize(6) {
+                    0 if !buf.is_empty() => {
+                        let idx = self.next_usize(buf.len());
+                        let bit = 1u8 << (self.next_u64() & 7);
+                        buf[idx] ^= bit;
+                    }
+                    1 if !buf.is_empty() => {
+                        let idx = self.next_usize(buf.len());
+                        buf[idx] = self.next_u64() as u8;
+                    }
+                    2 if buf.len() < max_len => {
+                        let idx = self.next_usize(buf.len() + 1);
+                        buf.insert(idx, self.next_u64() as u8);
+                    }
+                    3 if !buf.is_empty() => {
+                        let idx = self.next_usize(buf.len());
+                        buf.remove(idx);
+                    }
+                    4 if !buf.is_empty() => {
+                        let new_len = self.next_usize(buf.len() + 1);
+                        buf.truncate(new_len);
+                    }
+                    _ if !buf.is_empty() && buf.len() < max_len => {
+                        let start = self.next_usize(buf.len());
+                        let len = 1 + self.next_usize((buf.len() - start).min(16));
+                        let end = (start + len).min(buf.len());
+                        let splice = buf[start..end].to_vec();
+                        let dst = self.next_usize(buf.len() + 1);
+                        let avail = max_len.saturating_sub(buf.len());
+                        let take = splice.len().min(avail);
+                        buf.splice(dst..dst, splice[..take].iter().copied());
+                    }
+                    _ => {
+                        if buf.len() < max_len {
+                            buf.push(self.next_u64() as u8);
+                        }
+                    }
+                }
+            }
+            buf
+        }
+    }
+
+    fn read_seed_dir(dir: &Path) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", dir.display()));
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.is_file() {
+                out.push(
+                    std::fs::read(&path)
+                        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display())),
+                );
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn luau_fuzz_targets_survive_deterministic_mutation_smoke() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
+        let iters: usize = std::env::var("NUXIE_LUAU_FUZZ_SMOKE_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128);
+        let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+
+        // 1. Luau compiler -> bytecode validator -> VM
+        let mut compile_seeds = read_seed_dir(&root.join("fuzz_luau_compile"));
+        for snippet in [
+            b"" as &[u8],
+            b"\0",
+            b"\xff\xfe\xfd",
+            b"return 1/0, 0/0, -0, 2^1024, -math.huge",
+            b"local a = `hi {1 + 2} {true} {nil} {\"x\"}`\nreturn a, #a",
+            b"local v = vector.create(1, 2, 3)\nreturn v + v * 2 - vector.create(0/0, 1/0, -1/0)",
+            b"local s = 0; for i = 1, 8 do s += bit32.bxor(i, 0xff) end; return s",
+            b"local t: { [string]: number } = { a = 1, b = 2 }; return if t.a == 1 then t.b else 0",
+            b"local function f(x) return function(y) return x + y end end; return f(3)(4)",
+            b"repeat local x = 1 until x == 1; while false do break end",
+            b"local a = ((((((((((((((((((((1)))))))))))))))))))) return a",
+            b"return \"\xff\x00\\u{10ffff}\\x41\\z  abc\"",
+            b"local = ; end if then else elseif function(",
+        ] {
+            compile_seeds.push(snippet.to_vec());
+        }
+        for seed in &compile_seeds {
+            run_luau_compile(seed);
+        }
+        for _ in 0..iters {
+            let base = &compile_seeds[rng.next_usize(compile_seeds.len())];
+            let mutated = rng.mutate(base, 1024);
+            run_luau_compile(&mutated);
+        }
+
+        // 2. Luau bytecode validator + VM
+        let mut bytecode_seeds = read_seed_dir(&root.join("fuzz_luau_bytecode_run"));
+        for snippet in &compile_seeds {
+            if let Ok(bc) = nux_scripting::luau::compile(snippet) {
+                bytecode_seeds.push(bc);
+            }
+        }
+        run_luau_bytecode(&[]);
+        for b in 0u8..=16 {
+            run_luau_bytecode(&[b]);
+        }
+        for _ in 0..iters {
+            let base = &bytecode_seeds[rng.next_usize(bytecode_seeds.len())];
+            let mutated = rng.mutate(base, 2048);
+            run_luau_bytecode(&mutated);
+        }
+
+        // 3. Signed envelope parser + signature verification
+        let env_seeds = read_seed_dir(&root.join("fuzz_luau_envelope_and_verify"));
+        run_luau_envelope_and_verify(&[]);
+        for len in 1..=96 {
+            let buf = vec![len as u8; len];
+            run_luau_envelope_and_verify(&buf);
+        }
+        for _ in 0..iters {
+            let base = &env_seeds[rng.next_usize(env_seeds.len())];
+            let mutated = rng.mutate(base, 2048);
+            run_luau_envelope_and_verify(&mutated);
+        }
+
+        // 4. Hostile ScriptVm target
+        let mut hostile_seeds = read_seed_dir(&root.join("fuzz_luau_scriptvm_hostile"));
+        for src in [
+            b"while true do end" as &[u8],
+            b"local function f() return f() end return f()",
+            b"local t = {}; for i = 1, 100000 do t[i] = string.rep('x', 1024) end",
+            b"return { init = function() return true end }",
+        ] {
+            if let Ok(bc) = nux_scripting::luau::compile(src) {
+                let mut unsigned = vec![0u8];
+                unsigned.extend_from_slice(&bc);
+                hostile_seeds.push(unsigned);
+                hostile_seeds.push(bc);
+            }
+        }
+        run_luau_scriptvm_hostile(&[]);
+        for seed in &hostile_seeds {
+            run_luau_scriptvm_hostile(seed);
+        }
+        let hostile_iters = (iters / 2).max(32);
+        for _ in 0..hostile_iters {
+            let base = &hostile_seeds[rng.next_usize(hostile_seeds.len())];
+            let mutated = rng.mutate(base, 2048);
+            run_luau_scriptvm_hostile(&mutated);
+        }
     }
 }

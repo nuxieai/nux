@@ -1375,7 +1375,24 @@ impl Chunk {
 /// Compiles Luau source into raw bytecode bytes (including leading `0`
 /// diagnostic blobs on syntax errors) without calling the C `luau_compile`
 /// entry point.
-#[cfg(feature = "compiler")]
+#[cfg(all(feature = "compiler", panic = "unwind"))]
+pub fn compile_raw(source: &[u8]) -> Vec<u8> {
+    nux_luau_common::set_all_flags(true);
+    match nux_luau_compiler::compile_source_bytes(
+        source,
+        &nux_luau_compiler::SafeCompileOptions::default(),
+    ) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            let mut out = Vec::with_capacity(message.len().saturating_add(1));
+            out.push(0);
+            out.extend_from_slice(message.as_bytes());
+            out
+        }
+    }
+}
+
+#[cfg(all(feature = "compiler", not(panic = "unwind")))]
 pub fn compile_raw(source: &[u8]) -> Vec<u8> {
     use nux_luau_ast::records::parse_options::ParseOptions;
     use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
@@ -1389,19 +1406,39 @@ pub fn compile_raw(source: &[u8]) -> Vec<u8> {
 
     nux_luau_common::set_all_flags(true);
     let mut encoder = NoopEncoder;
-    let blob = compile_bytes(
+    compile_bytes(
         source,
         &CompileOptions::default(),
         &ParseOptions::default(),
         &mut encoder as *mut dyn BytecodeEncoder,
-    );
-    blob.into_bytes()
+    )
 }
 
 /// Compiles Luau source with the vendored compiler under the product flag
 /// profile and the old binding crate's default options (optimization 1, debug
 /// 1).
-#[cfg(feature = "compiler")]
+#[cfg(all(feature = "compiler", panic = "unwind"))]
+pub fn compile(source: &[u8]) -> Result<Vec<u8>> {
+    nux_luau_common::set_all_flags(true);
+    nux_luau_compiler::compile_source_bytes_checked(
+        source,
+        &nux_luau_compiler::SafeCompileOptions::default(),
+    )
+    .map_err(|err| match err {
+        nux_luau_compiler::CompileSourceError::Diagnostic(message) => {
+            let incomplete_input = message.contains("<eof>");
+            Error::SyntaxError {
+                message,
+                incomplete_input,
+            }
+        }
+        nux_luau_compiler::CompileSourceError::InternalPanic => {
+            Error::runtime(":0: compilation failed")
+        }
+    })
+}
+
+#[cfg(all(feature = "compiler", not(panic = "unwind")))]
 pub fn compile(source: &[u8]) -> Result<Vec<u8>> {
     let bytes = compile_raw(source);
     match bytes.split_first() {
