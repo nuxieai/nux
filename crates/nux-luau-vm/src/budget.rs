@@ -83,6 +83,17 @@ impl Budget {
         }
     }
 
+    /// Pure read-only check whether `bytes` more would fit the budget without
+    /// tripping `exhausted`, for speculative fast paths that fall back to the
+    /// general path on `false`.
+    #[inline]
+    pub(crate) fn would_fit(&self, bytes: usize) -> bool {
+        if self.blocked && bytes > 0 {
+            return false;
+        }
+        !matches!(self.limit, Some(limit) if self.used.saturating_add(bytes) > limit)
+    }
+
     /// Fails if `bytes` more would pass the limit; charges nothing.
     #[inline]
     pub(crate) fn check(&self, bytes: usize) -> Result<(), OutOfMemory> {
@@ -149,6 +160,17 @@ impl Budget {
     #[inline(always)]
     pub(crate) fn alloc_epoch(&self) -> u64 {
         self.alloc_epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_limit(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    /// Whether either a memory limit or `blocked` allocation guard is active.
+    #[inline(always)]
+    pub(crate) fn is_constrained(&self) -> bool {
+        self.blocked || self.limit.is_some()
     }
 
     pub(crate) fn external(&self) -> usize {

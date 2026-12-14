@@ -50,7 +50,6 @@
 //! loop holds the table (`reap_protos`: a load, a full collection from the
 //! host), always before the id is handed out again.
 
-use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
@@ -61,7 +60,7 @@ use crate::bytecode::Proto;
 use crate::error::{ErrorKind, Throw, VmResult};
 use crate::native::{HostFnId, NativeFn};
 use crate::table::{Table, TableError};
-use crate::thread::Thread;
+use crate::thread::{Exec, Thread};
 use crate::userdata::Userdata;
 use crate::value::{BufId, FnId, ProtoId, StrId, TableId, ThreadId, UdId, UpvalId, Value};
 
@@ -240,77 +239,105 @@ impl<T: Default> Arena<T> {
     }
 }
 
-/// Inline 2-slot upvalue storage for Lua and native closures, avoiding a heap
-/// allocation for the common 0/1/2-upvalue case.
+/// Inline upvalue storage for 0, 1, or 2 captures; 3+ captures spill to a
+/// boxed slice, and `Preload*` marks an unpopulated load-time `DUPCLOSURE`
+/// template (`nups > 0`, all slots `Nil`) whose backing slice (for 3+
+/// captures) is already allocated at load time so `DUPCLOSURE` never
+/// allocates when instantiating the template. Uses `Value`'s enum niches so
+/// `Upvals` is 32 bytes, `LuaClosure` is 40 bytes, and `Function` stays 48
+/// bytes with an unboxed `NativeClosure`.
+#[derive(Default)]
 pub(crate) enum Upvals {
-    Inline { len: u8, vals: [Value; 2] },
+    #[default]
+    Empty,
+    One(Value),
+    Two([Value; 2]),
     Heap(Box<[Value]>),
-}
-
-impl Default for Upvals {
-    #[inline]
-    fn default() -> Upvals {
-        Upvals::Inline {
-            len: 0,
-            vals: [Value::Nil; 2],
-        }
-    }
+    /// Unpopulated `DUPCLOSURE` constant template with 1 nil slot.
+    PreloadOne,
+    /// Unpopulated `DUPCLOSURE` constant template with 2 nil slots.
+    PreloadTwo,
+    /// Unpopulated `DUPCLOSURE` constant template with 3+ pre-allocated nil slots.
+    PreloadHeap(Box<[Value]>),
 }
 
 impl Upvals {
     #[inline]
     pub(crate) fn nil(n: usize) -> Upvals {
-        if n <= 2 {
-            Upvals::Inline {
-                len: n as u8,
-                vals: [Value::Nil; 2],
-            }
-        } else {
-            Upvals::Heap(vec![Value::Nil; n].into_boxed_slice())
+        match n {
+            0 => Upvals::Empty,
+            1 => Upvals::One(Value::Nil),
+            2 => Upvals::Two([Value::Nil; 2]),
+            _ => Upvals::Heap(vec![Value::Nil; n].into_boxed_slice()),
         }
     }
 
     #[inline]
-    pub(crate) fn from_slice(src: &[Value]) -> Upvals {
-        match src {
-            [] => Upvals::default(),
-            [a] => Upvals::Inline {
-                len: 1,
-                vals: [*a, Value::Nil],
-            },
-            [a, b] => Upvals::Inline {
-                len: 2,
-                vals: [*a, *b],
-            },
-            _ => Upvals::Heap(Box::from(src)),
+    pub(crate) fn preload(nups: u8) -> Upvals {
+        match nups {
+            0 => Upvals::Empty,
+            1 => Upvals::PreloadOne,
+            2 => Upvals::PreloadTwo,
+            n => Upvals::PreloadHeap(vec![Value::Nil; usize::from(n)].into_boxed_slice()),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_preload(&self) -> bool {
+        matches!(
+            self,
+            Upvals::PreloadOne | Upvals::PreloadTwo | Upvals::PreloadHeap(_)
+        )
+    }
+
+    /// Converts a `Preload*` variant into its live equivalent without
+    /// allocating (moving any pre-allocated `Box<[Value]>` in place).
+    #[inline(always)]
+    pub(crate) fn materialize_preload(&mut self) {
+        match self {
+            Upvals::PreloadOne => *self = Upvals::One(Value::Nil),
+            Upvals::PreloadTwo => *self = Upvals::Two([Value::Nil; 2]),
+            Upvals::PreloadHeap(b) => *self = Upvals::Heap(std::mem::take(b)),
+            _ => {}
         }
     }
 
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
         match self {
-            Upvals::Inline { len, .. } => usize::from(*len),
-            Upvals::Heap(b) => b.len(),
+            Upvals::Empty => 0,
+            Upvals::One(_) | Upvals::PreloadOne => 1,
+            Upvals::Two(_) | Upvals::PreloadTwo => 2,
+            Upvals::Heap(b) | Upvals::PreloadHeap(b) => b.len(),
         }
     }
 
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
+        matches!(self, Upvals::Empty)
     }
 
     #[inline(always)]
     pub(crate) fn as_slice(&self) -> &[Value] {
         match self {
-            Upvals::Inline { len, vals } => vals.get(..usize::from(*len)).unwrap_or(&[]),
+            Upvals::Empty | Upvals::PreloadOne | Upvals::PreloadTwo | Upvals::PreloadHeap(_) => &[],
+            Upvals::One(v) => std::slice::from_ref(v),
+            Upvals::Two(vals) => vals,
             Upvals::Heap(b) => b,
         }
     }
 
     #[inline(always)]
     pub(crate) fn as_mut_slice(&mut self) -> &mut [Value] {
+        if self.is_preload() {
+            self.materialize_preload();
+        }
         match self {
-            Upvals::Inline { len, vals } => vals.get_mut(..usize::from(*len)).unwrap_or(&mut []),
+            Upvals::Empty | Upvals::PreloadOne | Upvals::PreloadTwo | Upvals::PreloadHeap(_) => {
+                &mut []
+            }
+            Upvals::One(v) => std::slice::from_mut(v),
+            Upvals::Two(vals) => vals,
             Upvals::Heap(b) => b,
         }
     }
@@ -334,24 +361,27 @@ pub(crate) struct LuaClosure {
     pub(crate) proto_id: ProtoId,
     pub(crate) env: TableId,
     pub(crate) upvals: Upvals,
-    /// Set on closures created at load time for `DUPCLOSURE` constants until
-    /// their upvalues are first filled (C++ `preload`).
-    pub(crate) preload: bool,
 }
 
 /// A host or builtin function.
 pub(crate) struct NativeClosure {
     pub(crate) func: NativeFn,
     /// The debug name used in argument errors (C++ `debugname`).
-    pub(crate) name: Cow<'static, str>,
+    pub(crate) name: Box<str>,
     /// A builtin's upvalues (C++ `lua_pushcclosure` with `nup > 0`).
-    pub(crate) upvals: Upvals,
+    pub(crate) upvals: Box<[Value]>,
 }
 
 pub(crate) enum Function {
     Lua(LuaClosure),
     Native(NativeClosure),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<LuaClosure>() == 40);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<NativeClosure>() == 48);
+const _: () = assert!(core::mem::size_of::<Function>() <= 48);
 
 impl Default for Function {
     fn default() -> Function {
@@ -465,130 +495,72 @@ impl InternSlot {
     }
 }
 
-const HASH_S0: u64 = 0x2d35_8dcc_aa6c_78a5;
-const HASH_S1: u64 = 0x8bb8_4b93_962e_acc9;
-const HASH_S2: u64 = 0x4b33_a62e_d433_d4a3;
-const HASH_S3: u64 = 0xe703_7ed1_a0b4_28db;
+const SIP_K0: u64 = 0x736f_6d65_7073_6575;
+const SIP_K1: u64 = 0x646f_7261_6e64_6f6d;
+const SIP_K2: u64 = 0x6c79_6765_6e65_7261;
+const SIP_K3: u64 = 0x7465_6462_7974_6573;
 
 #[inline(always)]
-const fn wymix(a: u64, b: u64) -> u64 {
-    let r = (a as u128).wrapping_mul(b as u128);
-    (r as u64) ^ ((r >> 64) as u64)
+fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13) ^ *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16) ^ *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21) ^ *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17) ^ *v2;
+    *v2 = v2.rotate_left(32);
 }
 
 #[inline(always)]
-fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
-    bytes
-        .get(offset..offset.wrapping_add(4))
-        .and_then(|s| <[u8; 4]>::try_from(s).ok())
-        .map_or(0, u32::from_le_bytes)
-}
-
-#[inline(always)]
-fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
-    bytes
-        .get(offset..offset.wrapping_add(8))
-        .and_then(|s| <[u8; 8]>::try_from(s).ok())
-        .map_or(0, u64::from_le_bytes)
-}
-
-#[inline(always)]
-fn mix_block32(s0: &mut u64, s1: &mut u64, s2: &mut u64, s3: &mut u64, block: &[u8; 32]) {
-    let (words, _) = block.as_chunks::<8>();
-    if let [b0, b1, b2, b3] = words {
-        let w0 = u64::from_le_bytes(*b0);
-        let w1 = u64::from_le_bytes(*b1);
-        let w2 = u64::from_le_bytes(*b2);
-        let w3 = u64::from_le_bytes(*b3);
-        *s0 = wymix(*s0 ^ w0, HASH_S0 ^ w1);
-        *s1 = wymix(*s1 ^ w1, HASH_S1 ^ w2);
-        *s2 = wymix(*s2 ^ w2, HASH_S2 ^ w3);
-        *s3 = wymix(*s3 ^ w3, HASH_S3 ^ w0);
+fn sip_finalize(mut v0: u64, mut v1: u64, mut v2: u64, mut v3: u64, rem: &[u8], len: usize) -> u64 {
+    let mut b = (len as u64) << 56;
+    for (i, &byte) in rem.iter().enumerate() {
+        b |= u64::from(byte) << i.wrapping_mul(8);
     }
+    v3 ^= b;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= b;
+    v2 ^= 0xff;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^ v1 ^ v2 ^ v3
 }
 
-#[inline(always)]
-fn hash_short(bytes: &[u8], k0: u64, k1: u64) -> u64 {
-    let len = bytes.len();
-    let len64 = len as u64;
-    if len == 0 {
-        return wymix(k0 ^ HASH_S0, k1 ^ HASH_S1);
-    }
-    if len <= 3 {
-        let a = bytes.first().copied().unwrap_or(0);
-        let b = bytes.get(len >> 1).copied().unwrap_or(0);
-        let c = bytes.last().copied().unwrap_or(0);
-        let v = (u64::from(a) << 16) | (u64::from(b) << 8) | u64::from(c);
-        return wymix(v ^ k0 ^ len64, k1 ^ HASH_S0);
-    }
-    if len <= 7 {
-        let a = u64::from(read_u32_le(bytes, 0));
-        let b = u64::from(read_u32_le(bytes, len.wrapping_sub(4)));
-        return wymix(a ^ k0 ^ HASH_S0, b ^ k1 ^ len64);
-    }
-    if len <= 16 {
-        let a = read_u64_le(bytes, 0);
-        let b = read_u64_le(bytes, len.wrapping_sub(8));
-        return wymix(wymix(a ^ k0 ^ HASH_S0, b ^ k1 ^ len64), HASH_S1 ^ len64);
-    }
-    let w0 = read_u64_le(bytes, 0);
-    let w1 = read_u64_le(bytes, 8);
-    let w2 = read_u64_le(bytes, len.wrapping_sub(16));
-    let w3 = read_u64_le(bytes, len.wrapping_sub(8));
-    let h0 = wymix(w0 ^ k0 ^ HASH_S0, w1 ^ k1 ^ HASH_S1);
-    let h1 = wymix(w2 ^ k1 ^ HASH_S2, w3 ^ k0 ^ HASH_S3);
-    wymix(h0 ^ len64, h1 ^ HASH_S0)
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn finalize_long(
-    s0: u64,
-    s1: u64,
-    s2: u64,
-    s3: u64,
-    rem: &[u8],
-    total_len: u64,
-    k0: u64,
-    k1: u64,
-) -> u64 {
-    let folded = wymix(s0 ^ s2, s1 ^ s3);
-    let tail = hash_short(rem, folded ^ k0, total_len ^ k1);
-    wymix(folded ^ total_len, tail ^ HASH_S3)
-}
-
-/// Per-VM secret-seeded 4-lane `u128` multiply-xor-fold hash over `bytes`
-/// (`wyhash`/`rapidhash` style). Protects the internal string intern table
-/// without altering observable Luau `pairs` ordering (`StrId::hash` remains
-/// `luau_string_hash`).
+/// Per-VM secret-seeded SipHash-1-3 over `bytes`. Preserves cryptographic
+/// hash-flood resistance for guest-controlled strings in the internal intern
+/// table without altering observable Luau `pairs` ordering (`StrId::hash`
+/// remains `luau_string_hash`).
 #[inline]
 fn intern_hash_bytes(bytes: &[u8], k0: u64, k1: u64) -> u64 {
-    if bytes.len() < 32 {
-        return hash_short(bytes, k0, k1);
-    }
-    let mut s0 = k0 ^ HASH_S0;
-    let mut s1 = k1 ^ HASH_S1;
-    let mut s2 = k0.wrapping_add(HASH_S2) ^ k1.rotate_left(17);
-    let mut s3 = k1.wrapping_add(HASH_S3) ^ k0.rotate_left(29);
-    let (blocks, rem) = bytes.as_chunks::<32>();
+    let mut v0 = k0 ^ SIP_K0;
+    let mut v1 = k1 ^ SIP_K1;
+    let mut v2 = k0 ^ SIP_K2;
+    let mut v3 = k1 ^ SIP_K3;
+    let (blocks, rem) = bytes.as_chunks::<8>();
     for block in blocks {
-        mix_block32(&mut s0, &mut s1, &mut s2, &mut s3, block);
+        let m = u64::from_le_bytes(*block);
+        v3 ^= m;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
     }
-    finalize_long(s0, s1, s2, s3, rem, bytes.len() as u64, k0, k1)
+    sip_finalize(v0, v1, v2, v3, rem, bytes.len())
 }
 
-/// Streaming equivalent of [`intern_hash_bytes`], guaranteed bit-for-bit
-/// identical across arbitrary chunk boundaries (used by `string.rep` to probe
-/// large intern hits without allocating the repeated buffer).
+/// Streaming SipHash-1-3 equivalent of [`intern_hash_bytes`], guaranteed
+/// bit-for-bit identical across arbitrary chunk boundaries (used by
+/// `string.rep` to probe large intern hits without allocating the repeated
+/// buffer).
 struct InternHasher {
-    k0: u64,
-    k1: u64,
-    s0: u64,
-    s1: u64,
-    s2: u64,
-    s3: u64,
-    total_len: u64,
-    buf: [u8; 32],
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    total_len: usize,
+    buf: [u8; 8],
     buf_len: usize,
 }
 
@@ -596,23 +568,28 @@ impl InternHasher {
     #[inline]
     fn new(k0: u64, k1: u64) -> InternHasher {
         InternHasher {
-            k0,
-            k1,
-            s0: k0 ^ HASH_S0,
-            s1: k1 ^ HASH_S1,
-            s2: k0.wrapping_add(HASH_S2) ^ k1.rotate_left(17),
-            s3: k1.wrapping_add(HASH_S3) ^ k0.rotate_left(29),
+            v0: k0 ^ SIP_K0,
+            v1: k1 ^ SIP_K1,
+            v2: k0 ^ SIP_K2,
+            v3: k1 ^ SIP_K3,
             total_len: 0,
-            buf: [0u8; 32],
+            buf: [0u8; 8],
             buf_len: 0,
         }
     }
 
+    #[inline(always)]
+    fn absorb_word(&mut self, m: u64) {
+        self.v3 ^= m;
+        sipround(&mut self.v0, &mut self.v1, &mut self.v2, &mut self.v3);
+        self.v0 ^= m;
+    }
+
     #[inline]
     fn update(&mut self, mut bytes: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        self.total_len = self.total_len.wrapping_add(bytes.len());
         if self.buf_len > 0 {
-            let need = 32usize.saturating_sub(self.buf_len);
+            let need = 8usize.saturating_sub(self.buf_len);
             if bytes.len() < need {
                 let end = self.buf_len.saturating_add(bytes.len());
                 if let Some(dst) = self.buf.get_mut(self.buf_len..end) {
@@ -621,29 +598,16 @@ impl InternHasher {
                 self.buf_len = end;
                 return;
             }
-            if let (Some(src), Some(dst)) = (bytes.get(..need), self.buf.get_mut(self.buf_len..32))
-            {
+            if let (Some(src), Some(dst)) = (bytes.get(..need), self.buf.get_mut(self.buf_len..8)) {
                 dst.copy_from_slice(src);
             }
-            mix_block32(
-                &mut self.s0,
-                &mut self.s1,
-                &mut self.s2,
-                &mut self.s3,
-                &self.buf,
-            );
+            self.absorb_word(u64::from_le_bytes(self.buf));
             self.buf_len = 0;
             bytes = bytes.get(need..).unwrap_or(&[]);
         }
-        let (blocks, rem) = bytes.as_chunks::<32>();
+        let (blocks, rem) = bytes.as_chunks::<8>();
         for block in blocks {
-            mix_block32(
-                &mut self.s0,
-                &mut self.s1,
-                &mut self.s2,
-                &mut self.s3,
-                block,
-            );
+            self.absorb_word(u64::from_le_bytes(*block));
         }
         if !rem.is_empty() {
             if let Some(dst) = self.buf.get_mut(..rem.len()) {
@@ -656,20 +620,7 @@ impl InternHasher {
     #[inline]
     fn finish(self) -> u64 {
         let rem = self.buf.get(..self.buf_len).unwrap_or(&[]);
-        if self.total_len < 32 {
-            hash_short(rem, self.k0, self.k1)
-        } else {
-            finalize_long(
-                self.s0,
-                self.s1,
-                self.s2,
-                self.s3,
-                rem,
-                self.total_len,
-                self.k0,
-                self.k1,
-            )
-        }
+        sip_finalize(self.v0, self.v1, self.v2, self.v3, rem, self.total_len)
     }
 }
 
@@ -842,7 +793,7 @@ const STRING_BYTES: usize = 24;
 const PROTO_BYTES: usize = 128;
 /// A thread's fixed part. Its stack is an external buffer (budget.rs, rule
 /// 4), charged as it grows and credited when the thread dies.
-const THREAD_BYTES: usize = 160;
+pub(crate) const THREAD_BYTES: usize = 160;
 const SLOT_BYTES: usize = 16;
 
 fn table_cost(table: &Table) -> usize {
@@ -1108,6 +1059,36 @@ pub(crate) const MEMORY_ERROR_MESSAGE: StrId = StrId::new(0, MEMORY_ERROR_TEXT);
 /// Its text (C++ `memerrmsg`).
 pub(crate) const MEMORY_ERROR_TEXT: &[u8] = b"not enough memory";
 
+/// Maximum recycled coroutine `Exec` buffer sets retained in `Heap::exec_pool`.
+const EXEC_POOL_CAP: usize = 64;
+/// Maximum retained capacity (per `Vec`) for pooled `Exec` buffers.
+const EXEC_POOL_MAX_VEC_CAP: usize = 1024;
+
+fn prepare_exec_for_pool(mut exec: Exec) -> Option<Exec> {
+    exec.stack.clear();
+    if exec.stack.capacity() > EXEC_POOL_MAX_VEC_CAP {
+        exec.stack = Vec::new();
+    }
+    exec.frames.clear_for_pool(EXEC_POOL_MAX_VEC_CAP);
+    exec.open_upvals.clear();
+    if exec.open_upvals.capacity() > EXEC_POOL_MAX_VEC_CAP {
+        exec.open_upvals = Vec::new();
+    }
+    exec.top = 0;
+    exec.pc = 0;
+    exec.c_calls = 0;
+    exec.base_c_calls = 0;
+    exec.epoch = 0;
+    exec.resume_calls = 0;
+    exec.ci_overflow = false;
+    exec.globals = TableId::default();
+    if exec.stack.capacity() > 0 {
+        Some(exec)
+    } else {
+        None
+    }
+}
+
 pub(crate) struct Heap {
     pub(crate) tables: Arena<Table>,
     pub(crate) functions: Arena<Function>,
@@ -1143,6 +1124,9 @@ pub(crate) struct Heap {
     /// The payload key of every freed userdata that had one, until the
     /// host takes them (`take_freed_userdata`).
     freed_userdata: Vec<u64>,
+    /// Bounded pool of cleared coroutine `Exec` buffers recycled from swept
+    /// or closed threads (drained on `full_gc` and OOM).
+    exec_pool: Vec<Exec>,
 }
 
 impl Heap {
@@ -1187,6 +1171,7 @@ impl Heap {
             host_owned: Vec::new(),
             freed_natives: Vec::new(),
             freed_userdata: Vec::new(),
+            exec_pool: Vec::new(),
         }
     }
 
@@ -1241,13 +1226,78 @@ impl Heap {
 
     /// Charges a VM buffer outside the arenas (budget.rs, rule 4).
     pub(crate) fn charge_external(&mut self, bytes: usize) -> VmResult<()> {
-        self.budget
-            .charge_external(bytes)
-            .map_err(|_| self.memory_error())
+        if self.budget.charge_external(bytes).is_err() {
+            self.exec_pool.clear();
+            return Err(self.memory_error());
+        }
+        Ok(())
     }
 
     fn charge(&mut self, bytes: usize) -> VmResult<()> {
-        self.budget.charge(bytes).map_err(|_| self.memory_error())
+        if self.budget.charge(bytes).is_err() {
+            self.exec_pool.clear();
+            return Err(self.memory_error());
+        }
+        Ok(())
+    }
+
+    /// Pops a cleared, pre-allocated coroutine `Exec` from the pool, if any.
+    #[inline]
+    pub(crate) fn take_pooled_exec(&mut self) -> Exec {
+        self.exec_pool.pop().unwrap_or_default()
+    }
+
+    /// Clears and returns an `Exec`'s buffers to the bounded pool (keeping
+    /// capacities `<= EXEC_POOL_MAX_VEC_CAP`). Disabled whenever a memory
+    /// limit is active so credited stacks are freed immediately instead of
+    /// staying retained outside the budget.
+    pub(crate) fn recycle_exec(&mut self, exec: Exec) {
+        if !self.budget.has_limit()
+            && self.exec_pool.len() < EXEC_POOL_CAP
+            && let Some(recycled) = prepare_exec_for_pool(exec)
+        {
+            self.exec_pool.push(recycled);
+        }
+    }
+
+    /// Releases all pooled `Exec` buffers (`full_gc`), keeping the outer
+    /// vector capacity when unlimited so subsequent sweeps never allocate.
+    pub(crate) fn drain_exec_pool(&mut self) {
+        self.exec_pool.clear();
+    }
+
+    /// Reserves capacity for the coroutine `Exec` pool outside GC (called when
+    /// creating a coroutine on an unlimited VM, never during VM startup or GC
+    /// sweep).
+    #[inline]
+    pub(crate) fn reserve_exec_pool(&mut self) {
+        if !self.budget.has_limit() && self.exec_pool.capacity() < EXEC_POOL_CAP {
+            self.exec_pool
+                .reserve_exact(EXEC_POOL_CAP.saturating_sub(self.exec_pool.len()));
+        }
+    }
+
+    /// Drops all pooled `Exec` buffers and the outer vector allocation
+    /// (called when installing a memory limit).
+    pub(crate) fn drop_exec_pool(&mut self) {
+        self.exec_pool = Vec::new();
+    }
+
+    /// Trims excess `Exec` buffer capacity on all parked threads so enabling a
+    /// memory limit leaves no uncharged pooled capacity on checked-out stacks.
+    pub(crate) fn shrink_thread_stacks(&mut self) {
+        for (thread, color) in self
+            .threads
+            .items
+            .iter_mut()
+            .zip(self.threads.colors.iter())
+        {
+            if *color != Color::Free {
+                thread.exec.stack.shrink_to_fit();
+                thread.exec.frames.shrink_to_fit();
+                thread.exec.open_upvals.shrink_to_fit();
+            }
+        }
     }
 
     /// The `LUA_ERRMEM` error. Its message string is preallocated at VM
@@ -1405,6 +1455,13 @@ impl Heap {
     /// have equal ids.
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> VmResult<StrId> {
         let intern_hash = self.interned.hash(bytes);
+        self.intern_with_hash(bytes, intern_hash)
+    }
+
+    /// Interns `bytes` using an already-computed `InternTable` hash (so
+    /// callers such as `string.rep` that probed [`Heap::find_interned_rep`]
+    /// avoid hashing large buffers a second time on a miss).
+    pub(crate) fn intern_with_hash(&mut self, bytes: &[u8], intern_hash: u64) -> VmResult<StrId> {
         if let Some(id) = self.interned.get(&self.strings, bytes, intern_hash) {
             return Ok(id);
         }
@@ -1432,13 +1489,20 @@ impl Heap {
 
     /// Probes the intern table for `n` repetitions of `sid` (with total length
     /// `total == pat.len() * n >= 4096`) without allocating the repeated buffer.
-    pub(crate) fn find_interned_rep(&self, sid: StrId, n: usize, total: usize) -> Option<StrId> {
+    /// Returns `Ok(id)` on an intern hit, or `Err(hash)` with the exact
+    /// SipHash-1-3 digest so the caller can insert without re-hashing.
+    pub(crate) fn find_interned_rep(
+        &self,
+        sid: StrId,
+        n: usize,
+        total: usize,
+    ) -> Result<StrId, u64> {
         let pat = self.str_bytes(sid);
         let pat_len = pat.len();
-        if pat_len == 0 || n == 0 {
-            return None;
-        }
         let mut hasher = InternHasher::new(self.interned.k0, self.interned.k1);
+        if pat_len == 0 || n == 0 {
+            return Err(hasher.finish());
+        }
         if pat_len <= 2048 {
             const TILE_CAP: usize = 4096;
             let copies_per_tile = TILE_CAP.checked_div(pat_len).unwrap_or(1).min(n).max(1);
@@ -1469,25 +1533,29 @@ impl Heap {
                 hasher.update(rem_slice);
             }
             let hash = hasher.finish();
-            self.interned.get_with(&self.strings, hash, |cand| {
-                if cand.len() != total {
-                    return false;
-                }
-                let mut chunks = cand.chunks_exact(tile_len);
-                chunks.by_ref().all(|c| c == tile_slice) && chunks.remainder() == rem_slice
-            })
+            self.interned
+                .get_with(&self.strings, hash, |cand| {
+                    if cand.len() != total {
+                        return false;
+                    }
+                    let mut chunks = cand.chunks_exact(tile_len);
+                    chunks.by_ref().all(|c| c == tile_slice) && chunks.remainder() == rem_slice
+                })
+                .ok_or(hash)
         } else {
             for _ in 0..n {
                 hasher.update(pat);
             }
             let hash = hasher.finish();
-            self.interned.get_with(&self.strings, hash, |cand| {
-                if cand.len() != total {
-                    return false;
-                }
-                let mut chunks = cand.chunks_exact(pat_len);
-                chunks.by_ref().all(|c| c == pat) && chunks.remainder().is_empty()
-            })
+            self.interned
+                .get_with(&self.strings, hash, |cand| {
+                    if cand.len() != total {
+                        return false;
+                    }
+                    let mut chunks = cand.chunks_exact(pat_len);
+                    chunks.by_ref().all(|c| c == pat) && chunks.remainder().is_empty()
+                })
+                .ok_or(hash)
         }
     }
 
@@ -2007,8 +2075,8 @@ impl Heap {
         let host_owned = &self.host_owned;
         let freed_natives = &mut self.freed_natives;
         let (n, bytes) = self.functions.sweep(|_, function| {
-            if let Function::Native(NativeClosure { func, .. }) = function
-                && let Some((id, data)) = func.host()
+            if let Function::Native(native) = function
+                && let Some((id, data)) = native.func.host()
                 && host_owned.get(id.index()).copied().unwrap_or(false)
             {
                 freed_natives.push((id, data));
@@ -2036,9 +2104,19 @@ impl Heap {
         stats.protos_freed = n;
         freed_bytes = freed_bytes.saturating_add(bytes);
         let mut stacks = 0usize;
+        let pool_enabled = !self.budget.has_limit();
+        let exec_pool = &mut self.exec_pool;
         let (n, bytes) = self.threads.sweep(|_, thread| {
             stacks = stacks.saturating_add(thread.stack_bytes());
-            thread.reset();
+            let exec = thread.reset();
+            // Never grow `exec_pool` during GC sweep: only push into existing
+            // reserved capacity so collection itself performs zero allocations.
+            if pool_enabled
+                && exec_pool.len() < exec_pool.capacity()
+                && let Some(recycled) = prepare_exec_for_pool(exec)
+            {
+                exec_pool.push(recycled);
+            }
             THREAD_BYTES
         });
         stats.threads_freed = n;
@@ -2299,7 +2377,7 @@ impl Heap {
                             marker.mark_proto(closure.proto_id);
                         }
                         Function::Native(native) => {
-                            for &v in native.upvals.as_slice() {
+                            for &v in &native.upvals {
                                 if v.is_collectable() {
                                     marker.mark_value(v);
                                 }
@@ -2638,7 +2716,7 @@ mod tests {
             let pat_id = heap.intern(&pat).map_err(|_| "intern pat")?;
             let full_id = heap.intern(&full).map_err(|_| "intern full")?;
             let found = heap.find_interned_rep(pat_id, reps, full.len());
-            assert_eq!(found, Some(full_id), "pat_len={pat_len} reps={reps}");
+            assert_eq!(found, Ok(full_id), "pat_len={pat_len} reps={reps}");
         }
         assert_eq!(heap.recount(), heap.total_bytes());
         Ok(())

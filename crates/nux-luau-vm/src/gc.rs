@@ -40,9 +40,19 @@ use crate::vm::Core;
 
 impl Core {
     /// Runs collector work if the allocation count calls for it.
+    /// The common unlimited below-threshold check is two loads inline; actual
+    /// GC work lives out of line in [`Core::safepoint_slow`].
     #[inline]
     pub(crate) fn safepoint(&mut self) {
         let used = self.heap.total_bytes();
+        if used >= self.heap.gc.threshold || self.heap.budget.has_limit() {
+            self.safepoint_slow(used);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn safepoint_slow(&mut self, used: usize) {
         // Pressure first: an incremental step would leave reclaimable
         // garbage in place while the budget runs out.
         if self.memory_pressure(used) {
@@ -142,6 +152,7 @@ impl Core {
         }
         roots.clear();
         self.gc_root_scratch = roots;
+        self.heap.drain_exec_pool();
         let used = self.heap.total_bytes();
         let goal = i64::from(self.heap.gc.goal);
         let stepmul = i64::from(self.heap.gc.stepmul).max(1);

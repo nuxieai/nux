@@ -8,7 +8,7 @@
 
 use crate::call::{Outcome, Resume};
 use crate::error::{ErrorKind, Throw, VmResult};
-use crate::native::{Args, plain, resumable};
+use crate::native::{Args, NativeFn, plain};
 use crate::thread::{CoStatus, ThreadId, ThreadStatus};
 use crate::value::Value;
 use crate::vm::Core;
@@ -23,12 +23,12 @@ pub(crate) fn open(vm: &mut Core) -> VmResult<()> {
             ("running", plain(running)),
             ("status", plain(status)),
             ("wrap", plain(wrap)),
-            ("yield", resumable(yield_)),
+            ("yield", NativeFn::CoYield(yield_)),
             ("isyieldable", plain(isyieldable)),
             ("close", plain(close)),
         ],
     )?;
-    vm.register_builtins(t, &[("resume", resumable(resume))])
+    vm.register_builtins(t, &[("resume", NativeFn::CoResume(resume))])
 }
 
 fn check_thread(vm: &mut Core, args: Args, n: usize) -> VmResult<ThreadId> {
@@ -121,7 +121,7 @@ fn wrap(vm: &mut Core, args: Args) -> VmResult<usize> {
     let co = vm.new_coroutine(f)?;
     // The thread is rooted by the closure from here on; until then it is
     // only in a local, and nothing below collects.
-    let wrapped = vm.new_builtin("wrap", resumable(wrapped), &[Value::Thread(co)])?;
+    let wrapped = vm.new_builtin("wrap", NativeFn::CoWrap(wrapped), &[Value::Thread(co)])?;
     vm.ret(&[wrapped])
 }
 
@@ -160,6 +160,11 @@ pub(crate) struct ResumeCont {
 }
 
 impl ResumeCont {
+    #[inline]
+    pub(crate) fn new(at: usize, wrap: bool) -> ResumeCont {
+        ResumeCont { at, wrap }
+    }
+
     /// Where the values land, and whether this is a wrap function's.
     pub(crate) fn parts(&self) -> (usize, bool) {
         (self.at, self.wrap)

@@ -120,6 +120,12 @@ pub(crate) enum NativeFn {
     /// numeric or string arrays without a custom predicate; otherwise falls
     /// back to the resumable framed `Sorter`.
     Sort(ResumableFn),
+    /// `coroutine.resume`: fast-paths direct coroutine switches inside `CALL`.
+    CoResume(ResumableFn),
+    /// `coroutine.wrap`'s returned closure: fast-paths direct switches inside `CALL`.
+    CoWrap(ResumableFn),
+    /// `coroutine.yield`: fast-paths direct yield back to resumer inside `CALL`.
+    CoYield(ResumableFn),
     Interruptible(InterruptibleFn),
     /// Host entry `id` (a plain host function) with the host's `data`.
     HostPlain(HostFnId, u32),

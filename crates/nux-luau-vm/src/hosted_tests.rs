@@ -3,10 +3,8 @@
 //! declared payload sizes and the re-entry bound, as a host other than the
 //! lane-6 API sees them.
 
-use std::borrow::Cow;
-
 use crate::error::VmResult;
-use crate::heap::{Function, NativeClosure, Upvals};
+use crate::heap::{Function, NativeClosure};
 use crate::host::{HostError, HostedCtx};
 use crate::hosted::PlainCtx;
 use crate::hosted::{Host, HostEntry, HostedVm};
@@ -45,8 +43,8 @@ fn hosted(limits: Limits) -> Result<HostedVm<Probe>, String> {
 fn host_native(vm: &mut HostedVm<Probe>, id: HostFnId, data: u32) -> VmResult<FnId> {
     vm.core.heap.new_function(Function::Native(NativeClosure {
         func: NativeFn::HostFull(id, data),
-        name: Cow::Borrowed("probe"),
-        upvals: Upvals::default(),
+        name: Box::from("probe"),
+        upvals: Box::default(),
     }))
 }
 

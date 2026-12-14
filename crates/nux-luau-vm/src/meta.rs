@@ -180,10 +180,11 @@ pub(crate) enum ConcatStep {
     },
 }
 
-/// C++ `luai_numidiv` on a vector component.
+/// C++ `luai_numidiv` on a vector component (double-precision division before
+/// `floor`, matching Luau's `float(floor(double(a) / double(b)))`).
 #[inline(always)]
-fn vidiv(a: f32, b: f32) -> f32 {
-    (a / b).floor()
+pub(crate) fn vidiv(a: f32, b: f32) -> f32 {
+    (f64::from(a) / f64::from(b)).floor() as f32
 }
 
 impl Core {

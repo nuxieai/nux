@@ -64,7 +64,7 @@ pub(crate) const WINDOW: usize = 256;
 /// doubles, from at least `2 * MIN_STACK`. So a new thread's first frames
 /// make one allocation, not one per doubling of a length that is mostly
 /// window (docs/evidence/luau-safe-vm-phase2-lane10-2026-11-12.md, 9).
-fn grown_len(len: usize, need: usize, cap: usize) -> usize {
+pub(crate) fn grown_len(len: usize, need: usize, cap: usize) -> usize {
     let below = len.saturating_sub(WINDOW).max(MIN_STACK);
     WINDOW
         .saturating_add(below.saturating_mul(2))
@@ -307,7 +307,7 @@ pub struct Core {
     /// The metatable shared by all vectors (C++ `mt[LUA_TVECTOR]`), set by
     /// the vector library.
     pub(crate) vector_meta: Option<TableId>,
-    tm_names: Vec<StrId>,
+    pub(crate) tm_names: Vec<StrId>,
     /// The interned type names, in `Value::type_index` order (GC roots).
     type_names: Vec<StrId>,
     /// The 6 vector component keys (`x`, `X`, `y`, `Y`, `z`, `Z`), interned
@@ -677,6 +677,13 @@ impl Core {
     /// previous one. Allocation past it fails with the out-of-memory error
     /// (`ErrorKind::Memory`); what is already allocated stays.
     pub fn set_memory_limit(&mut self, limit: Option<usize>) -> Option<usize> {
+        if limit.is_some() {
+            self.heap.drop_exec_pool();
+            self.exec.stack.shrink_to_fit();
+            self.exec.frames.shrink_to_fit();
+            self.exec.open_upvals.shrink_to_fit();
+            self.heap.shrink_thread_stacks();
+        }
         self.heap.budget.set_limit(limit)
     }
 
