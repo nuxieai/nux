@@ -517,6 +517,7 @@ impl<H: Host> HostedVm<H> {
     /// Runs the host entry the core left its loop for, then finishes the
     /// native frame.
     fn run_host_call(&mut self, call: HostCall, loan: Lent<'_, H>) -> VmResult<Flow> {
+        let epoch_before = self.core.heap.alloc_epoch();
         let args = match call {
             HostCall::Call { args, .. } | HostCall::Cont { args, .. } => args,
         };
@@ -526,7 +527,7 @@ impl<H: Host> HostedVm<H> {
         self.core.host_depth = self.core.host_depth.saturating_sub(1);
         let result = result.map_err(|e| self.core.raise_host_error(e));
         self.core.host_errors.truncate(pending);
-        self.core.finish_native(args, result)
+        self.core.finish_native(args, result, epoch_before)
     }
 
     fn invoke_host(&mut self, call: HostCall, loan: Lent<'_, H>) -> Result<usize, HostError> {

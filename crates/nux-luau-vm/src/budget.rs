@@ -59,6 +59,9 @@ pub(crate) struct Budget {
     external: usize,
     /// `Limits::max_memory_bytes`.
     limit: Option<usize>,
+    /// Monotonic counter bumped on every successful non-zero allocation or
+    /// table growth so safepoints skip zero-alloc paths in O(1).
+    alloc_epoch: u64,
     /// While set, every charge and check of a non-zero size fails. The
     /// conformance harness's `setblockallocations` (gc.luau) uses it to
     /// show that collection itself never allocates.
@@ -74,6 +77,7 @@ impl Budget {
             used: 0,
             external: 0,
             limit,
+            alloc_epoch: 0,
             blocked: false,
             exhausted: std::cell::Cell::new(false),
         }
@@ -97,6 +101,9 @@ impl Budget {
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), OutOfMemory> {
         self.check(bytes)?;
         self.used = self.used.saturating_add(bytes);
+        if bytes > 0 {
+            self.alloc_epoch = self.alloc_epoch.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -113,9 +120,10 @@ impl Budget {
     /// caller.
     #[inline]
     pub(crate) fn settle(&mut self, before: usize, after: usize) {
-        if after >= before {
+        if after > before {
             self.used = self.used.saturating_add(after.saturating_sub(before));
-        } else {
+            self.alloc_epoch = self.alloc_epoch.wrapping_add(1);
+        } else if after < before {
             self.credit(before.saturating_sub(after));
         }
     }
@@ -136,6 +144,11 @@ impl Budget {
     #[inline]
     pub(crate) fn used(&self) -> usize {
         self.used
+    }
+
+    #[inline(always)]
+    pub(crate) fn alloc_epoch(&self) -> u64 {
+        self.alloc_epoch
     }
 
     pub(crate) fn external(&self) -> usize {
@@ -189,5 +202,25 @@ mod tests {
         assert_eq!(budget.check(0), Ok(()));
         budget.set_blocked(false);
         assert_eq!(budget.charge(1), Ok(()));
+    }
+
+    #[test]
+    fn alloc_epoch_tracks_growth_only() {
+        let mut budget = Budget::new(Some(64));
+        assert_eq!(budget.alloc_epoch(), 0);
+        assert_eq!(budget.charge(0), Ok(()));
+        assert_eq!(budget.alloc_epoch(), 0);
+        assert_eq!(budget.charge(16), Ok(()));
+        assert_eq!(budget.alloc_epoch(), 1);
+        assert_eq!(budget.charge(100), Err(OutOfMemory));
+        assert_eq!(budget.alloc_epoch(), 1);
+        budget.credit(8);
+        assert_eq!(budget.alloc_epoch(), 1);
+        budget.settle(8, 8);
+        assert_eq!(budget.alloc_epoch(), 1);
+        budget.settle(8, 4);
+        assert_eq!(budget.alloc_epoch(), 1);
+        budget.settle(4, 20);
+        assert_eq!(budget.alloc_epoch(), 2);
     }
 }

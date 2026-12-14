@@ -634,6 +634,126 @@ enum GcRef {
     Userdata(u32),
 }
 
+#[inline(always)]
+fn set_color(colors: &mut [Color], id: u32, to: Color) {
+    if let Some(color) = colors.get_mut(id as usize) {
+        *color = to;
+    }
+}
+
+#[inline(always)]
+fn mark_color(colors: &mut [Color], id: u32, to: Color) -> bool {
+    match colors.get_mut(id as usize) {
+        Some(color) if *color == Color::White => {
+            *color = to;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Split-borrowed collector coloring state: borrows every arena's `colors`
+/// slice and `Gc::gray`, leaving every arena's `items` slice free to traverse
+/// in place without bouncing through a scratch buffer.
+struct Marker<'a> {
+    strings: &'a mut [Color],
+    buffers: &'a mut [Color],
+    tables: &'a mut [Color],
+    functions: &'a mut [Color],
+    upvals: &'a mut [Color],
+    threads: &'a mut [Color],
+    userdata: &'a mut [Color],
+    protos: &'a mut [Color],
+    gray: &'a mut Vec<GcRef>,
+}
+
+impl Marker<'_> {
+    #[inline(always)]
+    fn mark_string(&mut self, id: StrId) {
+        mark_color(self.strings, id.index, Color::Black);
+    }
+
+    #[inline(always)]
+    fn mark_table(&mut self, id: TableId) {
+        if mark_color(self.tables, id.0, Color::Gray) {
+            self.gray.push(GcRef::Table(id.0));
+        }
+    }
+
+    #[inline(always)]
+    fn mark_proto(&mut self, id: ProtoId) {
+        if mark_color(self.protos, id.0, Color::Gray) {
+            self.gray.push(GcRef::Proto(id.0));
+        }
+    }
+
+    #[inline(always)]
+    fn mark_value(&mut self, value: Value) {
+        match value {
+            Value::String(id) => {
+                mark_color(self.strings, id.index, Color::Black);
+            }
+            Value::Buffer(id) => {
+                mark_color(self.buffers, id.0, Color::Black);
+            }
+            Value::Table(id) => {
+                if mark_color(self.tables, id.0, Color::Gray) {
+                    self.gray.push(GcRef::Table(id.0));
+                }
+            }
+            Value::Function(id) => {
+                if mark_color(self.functions, id.0, Color::Gray) {
+                    self.gray.push(GcRef::Function(id.0));
+                }
+            }
+            Value::UpRef(id) => {
+                if mark_color(self.upvals, id.0, Color::Gray) {
+                    self.gray.push(GcRef::Upval(id.0));
+                }
+            }
+            Value::Thread(id) => {
+                if mark_color(self.threads, id.0, Color::Gray) {
+                    self.gray.push(GcRef::Thread(id.0));
+                }
+            }
+            Value::Userdata(id) => {
+                if mark_color(self.userdata, id.0, Color::Gray) {
+                    self.gray.push(GcRef::Userdata(id.0));
+                }
+            }
+            Value::Nil
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::Integer(_)
+            | Value::Vector(_)
+            | Value::LightUserdata(..) => {}
+        }
+    }
+}
+
+fn table_mode_in<'a>(
+    tables: &[Table],
+    strings: &'a [StrObj],
+    mode_key: Option<StrId>,
+    meta: Option<TableId>,
+) -> &'a [u8] {
+    let (Some(meta), Some(key)) = (meta, mode_key) else {
+        return &[];
+    };
+    let Some(table) = tables.get(meta.0 as usize) else {
+        return &[];
+    };
+    let Value::String(mode) = table.get_str(key) else {
+        return &[];
+    };
+    let Some(obj) = strings.get(mode.index as usize) else {
+        return &[];
+    };
+    let bytes = obj.bytes.as_ref();
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    bytes.get(..end).unwrap_or_default()
+}
+
 /// The collector's phase (C++ `gcstate`, with the sweep inside the atomic
 /// step).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -700,8 +820,6 @@ pub(crate) struct Heap {
     /// The interned `"__mode"`, read from a table's metatable when it is
     /// traversed (C++ `gettablemode`).
     mode_key: Option<StrId>,
-    /// Reused by traversals so marking does not allocate per object.
-    scratch: Vec<Value>,
     /// Per host entry (`HostFnId`): whether its natives' data names host
     /// state the host releases (hosted.rs).
     host_owned: Vec<bool>,
@@ -753,7 +871,6 @@ impl Heap {
             },
             string_limit,
             mode_key: None,
-            scratch: Vec::new(),
             host_owned: Vec::new(),
             freed_natives: Vec::new(),
             freed_userdata: Vec::new(),
@@ -795,6 +912,12 @@ impl Heap {
     /// Bytes in use (C++ `totalbytes`).
     pub(crate) fn total_bytes(&self) -> usize {
         self.budget.used()
+    }
+
+    /// Monotonic counter bumped on every successful allocation or table growth.
+    #[inline(always)]
+    pub(crate) fn alloc_epoch(&self) -> u64 {
+        self.budget.alloc_epoch()
     }
 
     /// Fails with the memory error if `bytes` more would pass the budget,
@@ -1124,17 +1247,26 @@ impl Heap {
         key: Value,
         value: Value,
     ) -> Result<(), TableError> {
-        self.barrier(GcRef::Table(id.0));
         let Heap { tables, budget, .. } = self;
-        tables.get_mut(id.0).set(key, value, budget)
+        tables.get_mut(id.0).set(key, value, budget)?;
+        if value.is_collectable() || key.is_collectable() {
+            self.barrier(GcRef::Table(id.0));
+        }
+        Ok(())
     }
 
     /// Store `val` into an existing slot of `key` in table `id` when writable
     /// and either non-nil or metatable-free, past the write barrier.
     #[inline(always)]
     pub(crate) fn table_set_live_slot(&mut self, id: TableId, key: Value, val: Value) -> bool {
-        self.barrier(GcRef::Table(id.0));
-        self.tables.get_mut(id.0).set_live_slot(key, val)
+        if self.tables.get_mut(id.0).set_live_slot(key, val) {
+            if val.is_collectable() {
+                self.barrier(GcRef::Table(id.0));
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Direct 0-based array in-place store (`SETTABLE`/`SETTABLEN`), past the
@@ -1146,16 +1278,38 @@ impl Heap {
         idx0: usize,
         val: Value,
     ) -> bool {
-        self.barrier(GcRef::Table(id.0));
-        self.tables.get_mut(id.0).set_live_array_slot(idx0, val)
+        if self.tables.get_mut(id.0).set_live_array_slot(idx0, val) {
+            if val.is_collectable() {
+                self.barrier(GcRef::Table(id.0));
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Direct 0-based raw array slot write (`table.insert`, `table.remove`,
     /// `table.pack`), past the write barrier and keeping `aboundary` exact.
     #[inline(always)]
     pub(crate) fn table_set_array_slot(&mut self, id: TableId, idx0: usize, val: Value) -> bool {
-        self.barrier(GcRef::Table(id.0));
-        self.tables.get_mut(id.0).set_array_slot(idx0, val)
+        if self.tables.get_mut(id.0).set_array_slot(idx0, val) {
+            if val.is_collectable() {
+                self.barrier(GcRef::Table(id.0));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Fill every array slot of `id` with `val` (`table.create`), keeping
+    /// `aboundary` and `has_gc_array` exact.
+    #[inline]
+    pub(crate) fn table_fill_array(&mut self, id: TableId, val: Value) {
+        if val.is_collectable() {
+            self.barrier(GcRef::Table(id.0));
+        }
+        self.tables.get_mut(id.0).fill_array(val);
     }
 
     /// Direct contiguous array slice write (`SETLIST`), past the write barrier
@@ -1166,27 +1320,43 @@ impl Heap {
         start: usize,
         src: &[Value],
     ) -> bool {
-        self.barrier(GcRef::Table(id.0));
-        self.tables.get_mut(id.0).set_array_range(start, src)
+        if let Some(any_gc) = self.tables.get_mut(id.0).set_array_range(start, src) {
+            if any_gc {
+                self.barrier(GcRef::Table(id.0));
+            }
+            true
+        } else {
+            false
+        }
     }
 
-    /// [`Heap::table_slot_mut`] for a string key (`SETTABLEKS`), with a
-    /// per-instruction inline slot cache.
+    /// Store `val` into an existing string key slot (`SETTABLEKS`), with a
+    /// per-instruction inline slot cache and collectability-gated barrier.
     #[inline(always)]
-    pub(crate) fn table_str_slot_mut_cached(
+    pub(crate) fn table_set_live_str_slot_cached(
         &mut self,
         id: TableId,
         key: StrId,
+        val: Value,
         cache: Option<&AtomicU16>,
-    ) -> Option<&mut Value> {
-        self.barrier(GcRef::Table(id.0));
-        self.tables
+    ) -> bool {
+        if self
+            .tables
             .get_mut(id.0)
-            .live_str_slot_mut_cached(key, cache)
+            .set_live_str_slot_cached(key, val, cache)
+        {
+            if val.is_collectable() {
+                self.barrier(GcRef::Table(id.0));
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Copies `len` array slots from `src[src_start..]` to `dst[dst_start..]`
-    /// in one slice blit, behind one write barrier on `dst`.
+    /// in one slice blit, preserving `aboundary` and gating the barrier on
+    /// cross-table collectable arrays.
     pub(crate) fn copy_table_array_slice(
         &mut self,
         src: TableId,
@@ -1198,30 +1368,20 @@ impl Heap {
         if len == 0 {
             return true;
         }
-        self.barrier(GcRef::Table(dst.0));
         if src == dst {
-            let arr = self.tables.get_mut(dst.0).array_mut();
-            let Some(src_end) = src_start.checked_add(len) else {
-                return false;
-            };
-            let Some(dst_end) = dst_start.checked_add(len) else {
-                return false;
-            };
-            if src_end <= arr.len() && dst_end <= arr.len() {
-                arr.copy_within(src_start..src_end, dst_start);
-                return true;
-            }
-            return false;
+            return self
+                .tables
+                .get_mut(dst.0)
+                .copy_array_within(src_start, dst_start, len);
         }
-        if let Some((src_tbl, dst_tbl)) = self.tables.get_pair_mut(src.0, dst.0)
-            && let Some(src_end) = src_start.checked_add(len)
-            && let Some(dst_end) = dst_start.checked_add(len)
-            && let (Some(from), Some(to)) = (
-                src_tbl.array().get(src_start..src_end),
-                dst_tbl.array_mut().get_mut(dst_start..dst_end),
-            )
-        {
-            to.copy_from_slice(from);
+        let Some((src_tbl, dst_tbl)) = self.tables.get_pair_mut(src.0, dst.0) else {
+            return false;
+        };
+        let src_has_gc = src_tbl.has_gc_array;
+        if dst_tbl.copy_array_from(dst_start, src_tbl, src_start, len) {
+            if self.gc.phase != Phase::Pause && src_has_gc {
+                self.barrier_in_cycle(GcRef::Table(dst.0));
+            }
             return true;
         }
         false
@@ -1258,7 +1418,11 @@ impl Heap {
 
     #[inline]
     pub(crate) fn set_upval(&mut self, id: UpvalId, upval: Upval) {
-        self.barrier(GcRef::Upval(id.0));
+        if matches!(upval, Upval::Open(..))
+            || matches!(upval, Upval::Closed(v) if v.is_collectable())
+        {
+            self.barrier(GcRef::Upval(id.0));
+        }
         *self.upvals.get_mut(id.0) = upval;
     }
 
@@ -1505,34 +1669,47 @@ impl Heap {
         work
     }
 
-    /// The value of an open upvalue: slot `slot` of parked thread `thread`.
-    /// `None` for the running thread, whose arena slot is empty while it
-    /// runs and whose stack is a root.
-    fn open_slot_value(&self, thread: ThreadId, slot: u32) -> Option<Value> {
-        self.threads
-            .get(thread.0)
-            .exec
-            .stack
-            .get(slot as usize)
-            .copied()
-    }
-
     /// C++ `remarkupvals`: marks the current value of every marked open
     /// upvalue. A closure can store through an open upvalue into a parked
     /// thread's stack after the upvalue was traversed, and an unreachable
     /// thread is not traversed again, so the new value is marked here.
     fn remark_open_upvals(&mut self) {
-        let mut values = std::mem::take(&mut self.scratch);
-        for (upval, color) in self.upvals.items.iter().zip(&self.upvals.colors) {
-            if let (Color::Gray | Color::Black, Upval::Open(thread, slot)) = (color, upval) {
-                values.extend(self.open_slot_value(*thread, *slot));
+        let Heap {
+            tables,
+            functions,
+            upvals,
+            strings,
+            protos,
+            threads,
+            buffers,
+            userdata,
+            gc,
+            ..
+        } = self;
+        let mut marker = Marker {
+            strings: &mut strings.colors,
+            buffers: &mut buffers.colors,
+            tables: &mut tables.colors,
+            functions: &mut functions.colors,
+            upvals: &mut upvals.colors,
+            threads: &mut threads.colors,
+            userdata: &mut userdata.colors,
+            protos: &mut protos.colors,
+            gray: &mut gc.gray,
+        };
+        for (idx, upval) in upvals.items.iter().enumerate() {
+            let color = marker.upvals.get(idx).copied().unwrap_or(Color::Free);
+            if matches!(color, Color::Gray | Color::Black)
+                && let Upval::Open(thread, slot) = *upval
+                && let Some(&v) = threads
+                    .items
+                    .get(thread.0 as usize)
+                    .and_then(|t| t.exec.stack.get(slot as usize))
+                && v.is_collectable()
+            {
+                marker.mark_value(v);
             }
         }
-        for &v in &values {
-            self.mark_value(v);
-        }
-        values.clear();
-        self.scratch = values;
     }
 
     /// C++ `luaE_freethread` closing a dead thread's open upvalues: each
@@ -1606,175 +1783,202 @@ impl Heap {
         work
     }
 
-    /// The weak mode of a table with metatable `meta` (C++ `gettablemode`
-    /// and the `strchr` scan in `traversetable`): (weak keys, weak values).
-    fn weak_mode(&self, meta: Option<TableId>) -> (bool, bool) {
-        let mode = self.table_mode(meta);
-        (mode.contains(&b'k'), mode.contains(&b'v'))
-    }
-
     /// The `__mode` string of a table with metatable `meta`, up to its
     /// first zero byte (C++ `gettablemode`), or empty.
     fn table_mode(&self, meta: Option<TableId>) -> &[u8] {
-        let (Some(meta), Some(key)) = (meta, self.mode_key) else {
-            return &[];
-        };
-        let Value::String(mode) = self.tables.get(meta.0).get_str(key) else {
-            return &[];
-        };
-        let bytes = self.str_bytes(mode);
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        bytes.get(..end).unwrap_or_default()
+        table_mode_in(&self.tables.items, &self.strings.items, self.mode_key, meta)
     }
 
     /// Marks `value`: a string black, any other object gray (queued).
     fn mark_value(&mut self, value: Value) {
-        match value {
-            Value::String(id) => {
-                self.strings.mark(id.index, Color::Black);
-            }
-            Value::Buffer(id) => {
-                self.buffers.mark(id.0, Color::Black);
-            }
-            Value::Table(id) => {
-                if self.tables.mark(id.0, Color::Gray) {
-                    self.gc.gray.push(GcRef::Table(id.0));
-                }
-            }
-            Value::Function(id) => {
-                if self.functions.mark(id.0, Color::Gray) {
-                    self.gc.gray.push(GcRef::Function(id.0));
-                }
-            }
-            Value::UpRef(id) => {
-                if self.upvals.mark(id.0, Color::Gray) {
-                    self.gc.gray.push(GcRef::Upval(id.0));
-                }
-            }
-            Value::Thread(id) => {
-                if self.threads.mark(id.0, Color::Gray) {
-                    self.gc.gray.push(GcRef::Thread(id.0));
-                }
-            }
-            Value::Userdata(id) => {
-                if self.userdata.mark(id.0, Color::Gray) {
-                    self.gc.gray.push(GcRef::Userdata(id.0));
-                }
-            }
-            Value::Nil
-            | Value::Boolean(_)
-            | Value::Number(_)
-            | Value::Integer(_)
-            | Value::Vector(_)
-            | Value::LightUserdata(..) => {}
-        }
+        let Heap {
+            tables,
+            functions,
+            upvals,
+            strings,
+            protos,
+            threads,
+            buffers,
+            userdata,
+            gc,
+            ..
+        } = self;
+        let mut marker = Marker {
+            strings: &mut strings.colors,
+            buffers: &mut buffers.colors,
+            tables: &mut tables.colors,
+            functions: &mut functions.colors,
+            upvals: &mut upvals.colors,
+            threads: &mut threads.colors,
+            userdata: &mut userdata.colors,
+            protos: &mut protos.colors,
+            gray: &mut gc.gray,
+        };
+        marker.mark_value(value);
     }
 
-    fn mark_proto(&mut self, id: ProtoId) {
-        if self.protos.mark(id.0, Color::Gray) {
-            self.gc.gray.push(GcRef::Proto(id.0));
-        }
-    }
-
-    /// Blackens one gray object, marking what it references (C++
-    /// `propagatemark`). Returns the object's cost as the work done.
+    /// Blackens one gray object, marking what it references directly via
+    /// split arena borrows (C++ `propagatemark`). Returns the object's cost
+    /// as the work done.
     fn traverse(&mut self, object: GcRef) -> usize {
-        let mut children = std::mem::take(&mut self.scratch);
-        let mut protos: Option<(Arc<ProtoTable>, ProtoId)> = None;
-        let mut proto_id = None;
-        let cost = match object {
+        let Heap {
+            tables,
+            functions,
+            upvals,
+            strings,
+            protos,
+            proto_table,
+            threads,
+            buffers,
+            userdata,
+            gc,
+            mode_key,
+            ..
+        } = self;
+        let mut marker = Marker {
+            strings: &mut strings.colors,
+            buffers: &mut buffers.colors,
+            tables: &mut tables.colors,
+            functions: &mut functions.colors,
+            upvals: &mut upvals.colors,
+            threads: &mut threads.colors,
+            userdata: &mut userdata.colors,
+            protos: &mut protos.colors,
+            gray: &mut gc.gray,
+        };
+        match object {
             GcRef::Table(id) => {
-                let meta = self.tables.get(id).meta;
-                let (weak_keys, weak_values) = self.weak_mode(meta);
-                let table = self.tables.get_mut(id);
-                table.trace(weak_keys, weak_values, |v| children.push(v));
+                let meta = tables.items.get(id as usize).and_then(|t| t.meta);
+                let (weak_keys, weak_values) = if meta.is_some() {
+                    let mode = table_mode_in(&tables.items, &strings.items, *mode_key, meta);
+                    (mode.contains(&b'k'), mode.contains(&b'v'))
+                } else {
+                    (false, false)
+                };
+                let cost = if let Some(table) = tables.items.get_mut(id as usize) {
+                    table.trace(weak_keys, weak_values, |v| marker.mark_value(v));
+                    table_cost(table)
+                } else {
+                    TABLE_BYTES
+                };
                 if let Some(meta) = meta {
-                    children.push(Value::Table(meta));
+                    marker.mark_table(meta);
                 }
-                let cost = table_cost(table);
                 if weak_keys || weak_values {
-                    self.gc.weak.push(id);
+                    gc.weak.push(id);
                 }
-                self.tables.set_color(id, Color::Black);
+                set_color(marker.tables, id, Color::Black);
                 cost
             }
             GcRef::Function(id) => {
-                let function = self.functions.get(id);
-                match function {
-                    Function::Lua(closure) => {
-                        children.extend(closure.upvals.iter().copied());
-                        children.push(Value::Table(closure.env));
-                        proto_id = Some(closure.proto_id);
+                let cost = if let Some(function) = functions.items.get(id as usize) {
+                    match function {
+                        Function::Lua(closure) => {
+                            for &v in &closure.upvals {
+                                if v.is_collectable() {
+                                    marker.mark_value(v);
+                                }
+                            }
+                            marker.mark_table(closure.env);
+                            marker.mark_proto(closure.proto_id);
+                        }
+                        Function::Native(native) => {
+                            for &v in &native.upvals {
+                                if v.is_collectable() {
+                                    marker.mark_value(v);
+                                }
+                            }
+                        }
                     }
-                    Function::Native(native) => children.extend(native.upvals.iter().copied()),
-                }
-                let cost = function_cost(function);
-                self.functions.set_color(id, Color::Black);
+                    function_cost(function)
+                } else {
+                    FUNCTION_BYTES
+                };
+                set_color(marker.functions, id, Color::Black);
                 cost
             }
             GcRef::Upval(id) => {
-                match self.upval(UpvalId(id)) {
-                    Upval::Closed(v) => children.push(v),
-                    // The value is a slot of that thread's stack. It is
-                    // marked, not the thread (C++ `traverseclosure`): an
-                    // unreachable thread dies, and `close_dead_upvals`
-                    // closes its upvalues that are still reachable. A slot
-                    // of the running thread is a root already.
-                    Upval::Open(thread, slot) => {
-                        children.extend(self.open_slot_value(thread, slot));
+                if let Some(&upval) = upvals.items.get(id as usize) {
+                    match upval {
+                        Upval::Closed(v) => {
+                            if v.is_collectable() {
+                                marker.mark_value(v);
+                            }
+                        }
+                        // The value is a slot of that thread's stack. It is
+                        // marked, not the thread (C++ `traverseclosure`): an
+                        // unreachable thread dies, and `close_dead_upvals`
+                        // closes its upvalues that are still reachable. A slot
+                        // of the running thread is a root already.
+                        Upval::Open(thread, slot) => {
+                            if let Some(&v) = threads
+                                .items
+                                .get(thread.0 as usize)
+                                .and_then(|t| t.exec.stack.get(slot as usize))
+                                && v.is_collectable()
+                            {
+                                marker.mark_value(v);
+                            }
+                        }
                     }
                 }
-                self.upvals.set_color(id, Color::Black);
+                set_color(marker.upvals, id, Color::Black);
                 UPVAL_BYTES
             }
             GcRef::Thread(id) => {
                 // Slots above the live top are dead: cleared, so an id
                 // there cannot root a reused slot once the thread resumes
                 // (as `gc_roots` does for the running thread).
-                self.threads.get_mut(id).clear_dead_slots();
-                self.threads.get(id).trace(|v| children.push(v));
-                if self.gc.phase == Phase::Atomic {
-                    self.threads.set_color(id, Color::Black);
+                if let Some(thread) = threads.items.get_mut(id as usize) {
+                    thread.clear_dead_slots();
+                    thread.trace(|v| {
+                        if v.is_collectable() {
+                            marker.mark_value(v);
+                        }
+                    });
+                }
+                if gc.phase == Phase::Atomic {
+                    set_color(marker.threads, id, Color::Black);
                 } else {
                     // Stack stores are not barriered: traverse it again.
-                    self.threads.set_color(id, Color::Gray);
-                    self.gc.gray_again.push(object);
+                    set_color(marker.threads, id, Color::Gray);
+                    gc.gray_again.push(object);
                 }
                 THREAD_BYTES
             }
             GcRef::Userdata(id) => {
-                let ud = self.userdata.get(id);
-                children.extend(ud.meta.map(Value::Table));
-                let cost = userdata_cost(ud);
-                self.userdata.set_color(id, Color::Black);
+                let cost = if let Some(ud) = userdata.items.get(id as usize) {
+                    if let Some(meta) = ud.meta {
+                        marker.mark_table(meta);
+                    }
+                    userdata_cost(ud)
+                } else {
+                    USERDATA_BYTES
+                };
+                set_color(marker.userdata, id, Color::Black);
                 cost
             }
             GcRef::Proto(id) => {
-                let table = Arc::clone(&self.proto_table);
-                let proto = table.get(ProtoId(id));
-                children.extend(proto.k.iter().copied());
-                children.extend(proto.source.map(Value::String));
-                children.extend(proto.debugname.map(Value::String));
-                let cost = *self.protos.get(id);
-                protos = Some((table, ProtoId(id)));
-                self.protos.set_color(id, Color::Black);
+                let proto = proto_table.get(ProtoId(id));
+                for &v in &proto.k {
+                    if v.is_collectable() {
+                        marker.mark_value(v);
+                    }
+                }
+                if let Some(s) = proto.source {
+                    marker.mark_string(s);
+                }
+                if let Some(s) = proto.debugname {
+                    marker.mark_string(s);
+                }
+                for &child in &proto.children {
+                    marker.mark_proto(child);
+                }
+                let cost = protos.items.get(id as usize).copied().unwrap_or(0);
+                set_color(marker.protos, id, Color::Black);
                 cost
             }
-        };
-        for &child in &children {
-            self.mark_value(child);
         }
-        children.clear();
-        self.scratch = children;
-        if let Some(id) = proto_id {
-            self.mark_proto(id);
-        }
-        if let Some((table, id)) = protos {
-            for &child in &table.get(id).children {
-                self.mark_proto(child);
-            }
-        }
-        cost
     }
 
     /// The bytes the live objects and external buffers cost, recounted
@@ -1948,5 +2152,33 @@ mod tests {
             (a.interned.k0, a.interned.k1),
             (b.interned.k0, b.interned.k1)
         );
+    }
+
+    #[test]
+    fn copy_table_array_slice_barriers_cross_table_gc_refs() -> TestResult {
+        let mut heap = Heap::new(None, 1 << 20);
+        let dst = heap.new_table(4, 0).map_err(|_| "dst")?;
+        let src = heap.new_table(4, 0).map_err(|_| "src")?;
+        heap.table_fill_array(dst, crate::value::Value::Number(1.0));
+        // Start an incremental cycle and blacken `dst`.
+        let roots = [
+            crate::value::Value::Table(dst),
+            crate::value::Value::Table(src),
+        ];
+        heap.gc_step(usize::MAX, &roots); // Pause -> Propagate
+        heap.gc_step(usize::MAX, &roots); // Propagate -> PropagateAgain (`dst` is Black)
+        let s = heap.intern(b"barriered-via-copy").map_err(|_| "intern")?;
+        assert!(heap.table_set_array_slot(src, 0, crate::value::Value::String(s)));
+        assert!(heap.copy_table_array_slice(src, 0, dst, 0, 1));
+        // Drop `src` from roots so `s` is reachable ONLY through `dst`.
+        let roots_only_dst = [crate::value::Value::Table(dst)];
+        loop {
+            heap.gc_step(usize::MAX, &roots_only_dst);
+            if heap.gc.phase == Phase::Pause {
+                break;
+            }
+        }
+        assert_eq!(heap.str_bytes(s), b"barriered-via-copy");
+        Ok(())
     }
 }

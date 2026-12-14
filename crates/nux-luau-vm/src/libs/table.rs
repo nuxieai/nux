@@ -458,7 +458,7 @@ fn create(vm: &mut Core, args: Args) -> VmResult<usize> {
     }
     let t = vm.new_table(size, 0)?;
     if let Some(v) = vm.arg(args, 2).filter(|v| !v.is_nil()) {
-        vm.heap.table_mut(t).array_mut().fill(v);
+        vm.heap.table_fill_array(t, v);
     }
     vm.ret(&[Value::Table(t)])
 }

@@ -44,21 +44,6 @@ pub(crate) struct Node {
     dead: bool,
 }
 
-/// C++ `iscollectable`: keys the collector may turn into dead keys.
-#[inline]
-fn is_collectable(key: Value) -> bool {
-    matches!(
-        key,
-        Value::String(_)
-            | Value::Table(_)
-            | Value::Function(_)
-            | Value::Thread(_)
-            | Value::Buffer(_)
-            | Value::Userdata(_)
-            | Value::UpRef(_)
-    )
-}
-
 const ABOUNDARY_INVALID: u32 = u32::MAX;
 
 #[derive(Clone, Default)]
@@ -79,6 +64,10 @@ pub(crate) struct Table {
     /// C++ `safeenv`: imports and builtin fast paths may assume the
     /// environment's library functions are the original ones.
     pub(crate) safeenv: bool,
+    /// Conservative flag: false guarantees `array` holds zero collectable
+    /// references (`Value::is_collectable`), so `Table::trace` skips the
+    /// array scan in O(1) and `copy_table_array_slice` can skip barriers.
+    pub(crate) has_gc_array: bool,
 }
 
 /// Why a raw store failed.
@@ -273,12 +262,38 @@ impl Table {
     }
 
     /// The array part as a slice: its values may change, its size cannot.
-    /// Direct slice access can introduce holes or sparse elements, so it
-    /// invalidates the dense-prefix length cache.
+    /// Direct slice access can introduce holes, sparse elements, or
+    /// collectable references, so it invalidates `aboundary` and marks
+    /// `has_gc_array` conservatively.
     #[inline]
     pub(crate) fn array_mut(&mut self) -> &mut [Value] {
         self.aboundary = ABOUNDARY_INVALID;
+        self.has_gc_array = true;
         &mut self.array
+    }
+
+    #[inline(always)]
+    fn set_aboundary(&mut self, ab: usize) {
+        if let Ok(next) = u32::try_from(ab)
+            && next != ABOUNDARY_INVALID
+        {
+            self.aboundary = next;
+        } else {
+            self.aboundary = ABOUNDARY_INVALID;
+        }
+    }
+
+    /// Fill every array slot with `val` while keeping `aboundary` and
+    /// `has_gc_array` exact (`table.create`).
+    pub(crate) fn fill_array(&mut self, val: Value) {
+        self.array.fill(val);
+        if val.is_nil() {
+            self.aboundary = 0;
+            self.has_gc_array = false;
+        } else {
+            self.set_aboundary(self.array.len());
+            self.has_gc_array = !self.array.is_empty() && val.is_collectable();
+        }
     }
 
     /// Maintain the dense-prefix invariant (`array[0..ab]` all non-nil and
@@ -298,23 +313,50 @@ impl Table {
                 self.aboundary = ABOUNDARY_INVALID;
             }
         } else if idx0 == ab {
-            if let Ok(next) = u32::try_from(ab.saturating_add(1))
-                && next != ABOUNDARY_INVALID
-            {
-                self.aboundary = next;
-            } else {
-                self.aboundary = ABOUNDARY_INVALID;
-            }
+            self.set_aboundary(ab.saturating_add(1));
         } else if idx0 > ab {
             self.aboundary = ABOUNDARY_INVALID;
         }
     }
 
-    /// Write a single array slot in bounds while keeping `aboundary` exact.
+    /// Update `aboundary` after writing `len` elements at `dst_start..dst_end`
+    /// whose dense prefix has `non_nil` non-nil values followed by
+    /// `len - non_nil` nils.
+    #[inline]
+    fn update_aboundary_split(&mut self, dst_start: usize, dst_end: usize, non_nil: usize) {
+        if self.aboundary == ABOUNDARY_INVALID {
+            return;
+        }
+        let ab = self.aboundary as usize;
+        let len = dst_end.saturating_sub(dst_start);
+        if non_nil == len {
+            if dst_start <= ab {
+                self.set_aboundary(ab.max(dst_end));
+            } else {
+                self.aboundary = ABOUNDARY_INVALID;
+            }
+        } else if non_nil == 0 {
+            if dst_start >= ab {
+                // Writing nils into an already-nil suffix leaves `ab` intact.
+            } else if dst_end >= ab {
+                self.set_aboundary(dst_start);
+            } else {
+                self.aboundary = ABOUNDARY_INVALID;
+            }
+        } else if dst_start <= ab && dst_end >= ab {
+            self.set_aboundary(dst_start.saturating_add(non_nil));
+        } else {
+            self.aboundary = ABOUNDARY_INVALID;
+        }
+    }
+
+    /// Write a single array slot in bounds while keeping `aboundary` and
+    /// `has_gc_array` exact.
     #[inline(always)]
     pub(crate) fn set_array_slot(&mut self, idx0: usize, val: Value) -> bool {
         if let Some(slot) = self.array.get_mut(idx0) {
             *slot = val;
+            self.has_gc_array |= val.is_collectable();
             self.note_array_write(idx0, val);
             true
         } else {
@@ -323,28 +365,95 @@ impl Table {
     }
 
     /// Copy `src` into `array[start..start + src.len()]` while maintaining
-    /// `aboundary` for contiguous dense fills (`SETLIST`).
-    pub(crate) fn set_array_range(&mut self, start: usize, src: &[Value]) -> bool {
-        let Some(end) = start.checked_add(src.len()) else {
-            return false;
-        };
-        let Some(dst) = self.array.get_mut(start..end) else {
-            return false;
-        };
+    /// `aboundary` for contiguous dense fills (`SETLIST`) and `has_gc_array`.
+    /// Returns `Some(any_gc)` on success, `None` when out of bounds.
+    pub(crate) fn set_array_range(&mut self, start: usize, src: &[Value]) -> Option<bool> {
+        let end = start.checked_add(src.len())?;
+        let dst = self.array.get_mut(start..end)?;
         dst.copy_from_slice(src);
+        let mut any_gc = false;
+        let mut all_non_nil = true;
+        for &v in src {
+            if v.is_nil() {
+                all_non_nil = false;
+            } else if v.is_collectable() {
+                any_gc = true;
+            }
+        }
+        self.has_gc_array |= any_gc;
         if self.aboundary != ABOUNDARY_INVALID {
             let ab = self.aboundary as usize;
-            if start <= ab && src.iter().all(|v| !v.is_nil()) {
-                let new_ab = ab.max(end);
-                if let Ok(next) = u32::try_from(new_ab)
-                    && next != ABOUNDARY_INVALID
-                {
-                    self.aboundary = next;
+            if start <= ab && all_non_nil {
+                self.set_aboundary(ab.max(end));
+            } else {
+                self.aboundary = ABOUNDARY_INVALID;
+            }
+        }
+        Some(any_gc)
+    }
+
+    /// Copy `array[src_start..src_start + len]` to `array[dst_start..]` in
+    /// place while preserving `aboundary` and `has_gc_array`.
+    pub(crate) fn copy_array_within(
+        &mut self,
+        src_start: usize,
+        dst_start: usize,
+        len: usize,
+    ) -> bool {
+        let Some(src_end) = src_start.checked_add(len) else {
+            return false;
+        };
+        let Some(dst_end) = dst_start.checked_add(len) else {
+            return false;
+        };
+        if src_end > self.array.len() || dst_end > self.array.len() {
+            return false;
+        }
+        self.array.copy_within(src_start..src_end, dst_start);
+        if self.aboundary != ABOUNDARY_INVALID {
+            let ab = self.aboundary as usize;
+            let mid = ab.clamp(src_start, src_end);
+            self.update_aboundary_split(dst_start, dst_end, mid.saturating_sub(src_start));
+        }
+        true
+    }
+
+    /// Copy `src.array[src_start..src_start + len]` into
+    /// `self.array[dst_start..]` while preserving `aboundary` and
+    /// propagating `has_gc_array`.
+    pub(crate) fn copy_array_from(
+        &mut self,
+        dst_start: usize,
+        src: &Table,
+        src_start: usize,
+        len: usize,
+    ) -> bool {
+        let Some(src_end) = src_start.checked_add(len) else {
+            return false;
+        };
+        let Some(dst_end) = dst_start.checked_add(len) else {
+            return false;
+        };
+        let (Some(from), Some(to)) = (
+            src.array.get(src_start..src_end),
+            self.array.get_mut(dst_start..dst_end),
+        ) else {
+            return false;
+        };
+        to.copy_from_slice(from);
+        self.has_gc_array |= src.has_gc_array;
+        if self.aboundary != ABOUNDARY_INVALID {
+            if src.aboundary != ABOUNDARY_INVALID {
+                let src_ab = src.aboundary as usize;
+                let mid = src_ab.clamp(src_start, src_end);
+                self.update_aboundary_split(dst_start, dst_end, mid.saturating_sub(src_start));
+            } else {
+                let ab = self.aboundary as usize;
+                if dst_start <= ab && from.iter().all(|v| !v.is_nil()) {
+                    self.set_aboundary(ab.max(dst_end));
                 } else {
                     self.aboundary = ABOUNDARY_INVALID;
                 }
-            } else {
-                self.aboundary = ABOUNDARY_INVALID;
             }
         }
         true
@@ -538,6 +647,7 @@ impl Table {
                 && (!entry.is_nil() || no_meta)
             {
                 *entry = val;
+                self.has_gc_array |= val.is_collectable();
                 self.note_array_write(slot, val);
                 return true;
             }
@@ -565,43 +675,51 @@ impl Table {
             && (!entry.is_nil() || no_meta)
         {
             *entry = val;
+            self.has_gc_array |= val.is_collectable();
             self.note_array_write(idx0, val);
             return true;
         }
         false
     }
 
-    /// [`Table::live_slot_mut`] for a string key, accelerated by a
+    /// Store `val` into an existing string slot accelerated by a
     /// per-instruction inline slot cache.
     #[inline(always)]
-    pub(crate) fn live_str_slot_mut_cached(
+    pub(crate) fn set_live_str_slot_cached(
         &mut self,
         key: StrId,
+        val: Value,
         cache: Option<&AtomicU16>,
-    ) -> Option<&mut Value> {
+    ) -> bool {
         if self.readonly || self.nodes.is_empty() {
-            return None;
+            return false;
         }
         let no_meta = self.meta.is_none();
         if let Some(slot) = cache {
             let idx = usize::from(slot.load(Ordering::Relaxed));
-            if let Some(node) = self.nodes.get(idx)
+            if let Some(node) = self.nodes.get_mut(idx)
                 && let Value::String(s) = node.key
                 && s == key
                 && !node.dead
                 && (!node.val.is_nil() || no_meta)
             {
-                return self.nodes.get_mut(idx).map(|n| &mut n.val);
+                node.val = val;
+                return true;
             }
         }
-        let i = self.find_str(key)?;
+        let Some(i) = self.find_str(key) else {
+            return false;
+        };
         if let (Some(slot), Ok(idx)) = (cache, u16::try_from(i)) {
             slot.store(idx, Ordering::Relaxed);
         }
-        self.nodes
-            .get_mut(i)
-            .map(|n| &mut n.val)
-            .filter(|v| !v.is_nil() || no_meta)
+        if let Some(node) = self.nodes.get_mut(i)
+            && (!node.val.is_nil() || no_meta)
+        {
+            node.val = val;
+            return true;
+        }
+        false
     }
 
     /// A key the table has no slot for, checked for insertion (C++
@@ -958,7 +1076,7 @@ impl Table {
         for node in &mut self.nodes {
             if !node.val.is_nil() && (cleared(node.key) || cleared(node.val)) {
                 node.val = Value::Nil;
-                node.dead = is_collectable(node.key);
+                node.dead = node.key.is_collectable();
             }
         }
     }
@@ -996,6 +1114,7 @@ impl Table {
     /// capacity.
     pub(crate) fn clear(&mut self) {
         self.aboundary = 0;
+        self.has_gc_array = false;
         self.array.fill(Value::Nil);
         self.nodes.fill(Node::default());
         self.lastfree = self.nodes.len();
@@ -1142,23 +1261,28 @@ impl Table {
         if weak_keys && weak_values {
             return;
         }
-        if !weak_values {
+        if !weak_values && self.has_gc_array {
+            let mut saw_gc = false;
             for &v in &self.array {
-                if is_collectable(v) {
+                if v.is_collectable() {
+                    saw_gc = true;
                     visit(v);
                 }
+            }
+            if !saw_gc {
+                self.has_gc_array = false;
             }
         }
         for node in &mut self.nodes {
             if node.val.is_nil() {
-                if is_collectable(node.key) {
+                if node.key.is_collectable() {
                     node.dead = true;
                 }
             } else {
-                if !weak_keys && is_collectable(node.key) {
+                if !weak_keys && node.key.is_collectable() {
                     visit(node.key);
                 }
-                if !weak_values && is_collectable(node.val) {
+                if !weak_values && node.val.is_collectable() {
                     visit(node.val);
                 }
             }
@@ -1208,5 +1332,38 @@ mod tests {
         t.shrink_hash(&mut budget);
         assert!(t.nodes.is_empty());
         assert!(!budget.exhausted());
+    }
+
+    #[test]
+    fn copy_array_preserves_dense_aboundary_and_has_gc_array() {
+        let mut t = Table::new(8, 0);
+        for i in 0..4 {
+            assert!(t.set_array_slot(i, Value::Number(i as f64)));
+        }
+        assert_eq!(t.aboundary, 4);
+        assert!(!t.has_gc_array);
+        assert!(t.copy_array_within(0, 2, 4));
+        assert_eq!(t.aboundary, 6);
+        assert_eq!(t.len(), 6);
+        // Shift a mixed range [3..7] (3 non-nil, 1 nil) down to [2..6]: dense prefix becomes 5.
+        assert!(t.copy_array_within(3, 2, 4));
+        assert_eq!(t.aboundary, 5);
+        assert_eq!(t.len(), 5);
+        // Copy from a table holding a collectable propagates `has_gc_array`.
+        let mut src = Table::new(4, 0);
+        src.fill_array(Value::Table(crate::value::TableId(1)));
+        assert!(src.has_gc_array);
+        assert_eq!(src.aboundary, 4);
+        assert!(t.copy_array_from(0, &src, 0, 4));
+        assert!(t.has_gc_array);
+        assert_eq!(t.aboundary, 5);
+        // Overwrite with numbers; trace observes 0 collectables and clears `has_gc_array`.
+        for i in 0..5 {
+            assert!(t.set_array_slot(i, Value::Number(1.0)));
+        }
+        let mut visited = 0usize;
+        t.trace(false, false, |_| visited = visited.saturating_add(1));
+        assert_eq!(visited, 0);
+        assert!(!t.has_gc_array);
     }
 }
