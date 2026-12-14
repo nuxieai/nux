@@ -124,34 +124,72 @@ fn run_kernel_request(bytes: &[u8]) -> *const u8 {
                         .get("reset")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let total_bytes_hint = match request.get("totalBytes") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            v.as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or("invalid staged module totalBytes")?,
+                        ),
+                    };
                     STAGED_MODULES.with(|staged| {
                         let mut staged = staged
                             .try_borrow_mut()
                             .map_err(|_| "processor module staging is busy")?;
-                        // Release the replaced allocation immediately so
-                        // resetting a large module does not pin stale capacity.
                         if reset {
-                            staged.remove(name);
+                            // Validate capacity and allocate the replacement
+                            // *before* replacing any previously staged entry so
+                            // rejected resets preserve prior state.
+                            let other_capacity = staged
+                                .iter()
+                                .filter(|(key, _)| key.as_str() != name)
+                                .fold(0usize, |acc, (_, buf)| acc.saturating_add(buf.capacity()));
+                            let remaining = MAX_STAGED_MODULE_BYTES.saturating_sub(other_capacity);
+                            let target_cap =
+                                total_bytes_hint.unwrap_or(chunk.len()).max(chunk.len());
+                            if target_cap > remaining {
+                                return Err("staged processor modules exceed 64 MiB limit".into());
+                            }
+                            let mut fresh = Vec::new();
+                            fresh
+                                .try_reserve_exact(target_cap)
+                                .map_err(|_| "cannot allocate staged processor module")?;
+                            if fresh.capacity() > remaining {
+                                return Err("staged processor modules exceed 64 MiB limit".into());
+                            }
+                            fresh.extend_from_slice(&chunk);
+                            staged.insert(name.to_owned(), fresh);
+                            return Ok(Value::Null);
                         }
                         let total_capacity = staged
                             .values()
                             .fold(0usize, |acc, buf| acc.saturating_add(buf.capacity()));
-                        let spare = staged
+                        let remaining_budget =
+                            MAX_STAGED_MODULE_BYTES.saturating_sub(total_capacity);
+                        let (len, cap) = staged
                             .get(name)
-                            .map_or(0, |buf| buf.capacity().saturating_sub(buf.len()));
-                        let growth = chunk.len().saturating_sub(spare);
-                        if total_capacity
-                            .checked_add(growth)
-                            .is_none_or(|bytes| bytes > MAX_STAGED_MODULE_BYTES)
-                        {
+                            .map_or((0, 0), |buf| (buf.len(), buf.capacity()));
+                        let spare = cap.saturating_sub(len);
+                        let min_extra = chunk.len().saturating_sub(spare);
+                        if min_extra > remaining_budget {
                             return Err("staged processor modules exceed 64 MiB limit".into());
                         }
                         let entry = staged.entry(name.to_owned()).or_default();
-                        // Reserve exact additional bytes to prevent geometric
-                        // doubling past the aggregate staging budget.
-                        entry
-                            .try_reserve_exact(chunk.len())
-                            .map_err(|_| "cannot allocate staged processor module")?;
+                        if min_extra > 0 {
+                            // Grow geometrically for O(N) amortized copies while
+                            // clamping strictly to the remaining aggregate cap.
+                            let required_len = len
+                                .checked_add(chunk.len())
+                                .ok_or("staged processor modules exceed 64 MiB limit")?;
+                            let desired_cap = total_bytes_hint
+                                .unwrap_or_else(|| cap.saturating_mul(2))
+                                .max(required_len);
+                            let target_cap = desired_cap.min(cap.saturating_add(remaining_budget));
+                            let additional = target_cap.saturating_sub(len);
+                            entry
+                                .try_reserve_exact(additional)
+                                .map_err(|_| "cannot allocate staged processor module")?;
+                        }
                         entry.extend_from_slice(&chunk);
                         Ok(Value::Null)
                     })

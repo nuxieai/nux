@@ -1360,7 +1360,18 @@ mod lifecycle_tests {
 
         // Isolated audio-processor payload registration must verify signatures
         // under RequireVerified without executing top-level code on the main VM.
-        let isolated_bytecode = crate::luau::compile(b"ran_on_main = true; return {}")?;
+        // Observe execution via a host callback (since `register_module` runs in
+        // a private environment where global writes are isolated from `_G`).
+        let main_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let main_ran_hook = Arc::clone(&main_ran);
+        vm_ctor.lua().globals().set(
+            "mark_main_executed",
+            vm_ctor.lua().create_function(move |_, ()| {
+                main_ran_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })?,
+        )?;
+        let isolated_bytecode = crate::luau::compile(b"mark_main_executed(); return {}")?;
         let mut isolated_unsigned = vec![0u8];
         isolated_unsigned.extend_from_slice(&isolated_bytecode);
         let mut isolated_bad = vec![0x80u8];
@@ -1389,11 +1400,13 @@ mod lifecycle_tests {
             "verified isolated audio payload must be stored for processor VMs"
         );
         assert!(
-            matches!(
-                vm_ctor.lua().globals().get::<Value>("ran_on_main")?,
-                Value::Nil
-            ),
+            !main_ran.load(std::sync::atomic::Ordering::SeqCst),
             "register_audio_processor_payload must not execute module code on the main VM"
+        );
+        vm_ctor.register_module("iso_main_control", &isolated_signed)?;
+        assert!(
+            main_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "control check: ordinary register_module runs top-level code on the main VM"
         );
 
         // Oversized payloads must be rejected by `max_bytecode_bytes` before
