@@ -17,9 +17,18 @@ function request(exports,value) {
 // Stage modules across bounded JSON chunks so a large VM module registry
 // never exceeds the kernel's single-request allocation ceiling.
 export const MODULE_STAGE_CHUNK_BYTES = 512 * 1024;
+export const MAX_STAGED_MODULE_BYTES = 64 * 1024 * 1024;
 
-export function stageModules(exports,modules,chunkBytes=MODULE_STAGE_CHUNK_BYTES) {
-    for(const [name,raw] of Object.entries(modules??{})) {
+export function stageModules(exports,modules,chunkBytes=MODULE_STAGE_CHUNK_BYTES,maxTotalBytes=MAX_STAGED_MODULE_BYTES) {
+    const entries=Object.entries(modules??{});
+    // Preflight aggregate bytes before allocating or serializing any chunks on
+    // the audio thread so oversized registries fail immediately.
+    let totalBytes=0;
+    for(const [name,raw] of entries) {
+        totalBytes+=utf8Encode(name).length+(raw?.length??0);
+        if(totalBytes>maxTotalBytes)throw Error('staged processor modules exceed 64 MiB limit');
+    }
+    for(const [name,raw] of entries) {
         const bytes=Array.isArray(raw)?raw:Array.from(raw??[]);
         if(bytes.length===0){request(exports,{op:'stage_module',name,bytes:[],reset:true});continue;}
         for(let offset=0;offset<bytes.length;offset+=chunkBytes) {

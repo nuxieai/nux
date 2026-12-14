@@ -23,7 +23,7 @@ impl BrowserKernel {
                     total_bytes = total_bytes
                         .saturating_sub(replaced)
                         .checked_add(bytes.len())
-                        .filter(|&n| n <= super::super::luau_audio_web::MAX_STAGED_MODULE_BYTES)
+                        .filter(|&n| n <= super::staged_modules::MAX_STAGED_MODULE_BYTES)
                         .ok_or("processor modules exceed 64 MiB limit")?;
                     modules.insert(name.clone(), Arc::from(bytes));
                 }

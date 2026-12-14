@@ -59,3 +59,18 @@ test('stageModules chunks large registries within per-request bounds',()=>{
         {op:'stage_module',name:'beta',bytes:[9,8],reset:true},
     ]);
 });
+test('stageModules rejects oversized registries before allocating on the audio thread',()=>{
+    let allocCalls=0;
+    const exports={
+        memory:new WebAssembly.Memory({initial:1}),
+        nuxie_audio_alloc:()=>{allocCalls++;return 128;},
+        nuxie_audio_free:()=>{},
+        nuxie_audio_request:()=>{throw Error('should not be reached');},
+        nuxie_audio_response_len:()=>0,
+    };
+    assert.throws(
+        ()=>stageModules(exports,{a:[1,2,3],b:[4,5,6]},2,6),
+        /64 MiB limit/,
+    );
+    assert.equal(allocCalls,0);
+});
