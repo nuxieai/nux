@@ -89,11 +89,11 @@ impl Parser {
                 let is_local = current.r#type == Type::ReservedLocal;
                 let is_function = current.r#type == Type::ReservedFunction;
                 let is_const = current.r#type == Type::Name
-                    && AstName::ast_name_c_char(unsafe { current.data.name })
+                    && AstName::ast_name_c_char(current.data.as_name())
                         .operator_eq_c_char(c"const".as_ptr());
                 let is_class = nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
                     && current.r#type == Type::Name
-                    && AstName::ast_name_c_char(unsafe { current.data.name })
+                    && AstName::ast_name_c_char(current.data.as_name())
                         .operator_eq_c_char(c"class".as_ptr());
 
                 if is_local || is_function || is_const || is_class {
@@ -107,7 +107,7 @@ impl Parser {
                         core::ptr::null_mut(),
                     );
                 } else if current.r#type == Type::Name
-                    && AstName::ast_name_c_char(unsafe { current.data.name })
+                    && AstName::ast_name_c_char(current.data.as_name())
                         .operator_eq_c_char(c"type".as_ptr())
                 {
                     let type_keyword_position = current.location.begin;
@@ -119,13 +119,13 @@ impl Parser {
                     );
                 }
             } else if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
-                && AstName::ast_name_c_char(unsafe { self.lexer.current().data.name })
+                && AstName::ast_name_c_char(self.lexer.current().data.as_name())
                     .operator_eq_c_char(c"class".as_ptr())
             {
                 self.next_lexeme();
                 return self.parse_class_stat(&start, true);
             } else if self.lexer.current().r#type == Type::Name
-                && AstName::ast_name_c_char(unsafe { self.lexer.current().data.name })
+                && AstName::ast_name_c_char(self.lexer.current().data.as_name())
                     .operator_eq_c_char(c"type".as_ptr())
             {
                 let type_keyword_position = self.lexer.current().location.begin;

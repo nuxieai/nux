@@ -39,7 +39,7 @@ impl Parser {
             if self.lexer.current().r#type == Type::Name
                 && self.lexer.lookahead().r#type != Type(':' as i32)
             {
-                let current_name = unsafe { self.lexer.current().data.name };
+                let current_name = self.lexer.current().data.as_name();
                 if AstName::ast_name_c_char(current_name).operator_eq_c_char(c"read".as_ptr()) {
                     access_location = Some(self.lexer.current().location);
                     access = AstTableAccess::Read;

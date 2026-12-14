@@ -1,9 +1,4 @@
 //! Faithful port of Luau `Lexeme` (`Ast/include/Luau/Lexer.h`).
-//!
-//! The token payload is a C++ union (`const char* data`/`name`, `unsigned
-//! codepoint`); a Rust `union` reproduces it. Unions can derive `Clone`/`Copy`
-//! but not `Debug`, so `LexemeData` gets a hand-written `Debug` (it can't know
-//! which arm is active) and `Lexeme` then derives `Debug` normally.
 
 pub use crate::enums::type_lexer::Type;
 use crate::records::location::Location;
@@ -26,25 +21,37 @@ pub struct Lexeme {
     pub data: LexemeData,
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub union LexemeData {
-    pub data: *const core::ffi::c_char,
-    pub name: *const core::ffi::c_char,
-    pub codepoint: u32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LexemeData {
+    #[default]
+    None,
+    Data(*const core::ffi::c_char),
+    Name(*const core::ffi::c_char),
+    Codepoint(u32),
 }
 
-impl core::fmt::Debug for LexemeData {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // The active arm is determined by `Lexeme::type`; print opaquely.
-        f.write_str("LexemeData(..)")
+impl LexemeData {
+    #[inline]
+    pub fn as_data(self) -> *const core::ffi::c_char {
+        match self {
+            Self::Data(p) => p,
+            _ => core::ptr::null(),
+        }
     }
-}
 
-impl Default for LexemeData {
-    fn default() -> Self {
-        Self {
-            data: core::ptr::null(),
+    #[inline]
+    pub fn as_name(self) -> *const core::ffi::c_char {
+        match self {
+            Self::Name(p) => p,
+            _ => core::ptr::null(),
+        }
+    }
+
+    #[inline]
+    pub fn as_codepoint(self) -> u32 {
+        match self {
+            Self::Codepoint(cp) => cp,
+            _ => 0,
         }
     }
 }

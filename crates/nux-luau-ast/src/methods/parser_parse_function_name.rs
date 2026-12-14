@@ -16,7 +16,7 @@ impl Parser {
         let current = self.lexer.current();
         if current.r#type == Type::Name {
             *debugname = AstName {
-                value: unsafe { current.data.name },
+                value: current.data.as_name(),
             };
         }
 

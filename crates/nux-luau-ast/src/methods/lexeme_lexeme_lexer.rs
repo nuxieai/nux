@@ -10,9 +10,7 @@ impl Lexeme {
             r#type,
             location,
             length: 0,
-            data: LexemeData {
-                data: core::ptr::null(),
-            },
+            data: LexemeData::None,
         }
     }
 }

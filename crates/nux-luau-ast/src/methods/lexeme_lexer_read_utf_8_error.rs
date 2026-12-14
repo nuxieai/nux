@@ -42,7 +42,7 @@ impl Lexer {
         }
 
         let mut result = Lexeme::new(Location::new(start, self.position()), Type::BrokenUnicode);
-        result.data = LexemeData { codepoint };
+        result.data = LexemeData::Codepoint(codepoint);
         result
     }
 }

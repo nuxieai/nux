@@ -6,7 +6,7 @@ impl Lexeme {
         LUAU_ASSERT!(self.r#type == crate::records::lexeme::Type::QuotedString);
 
         // If we have a well-formed string, we are guaranteed to see a closing delimiter after the string
-        let data_ptr = unsafe { self.data.data };
+        let data_ptr = self.data.as_data();
         LUAU_ASSERT!(!data_ptr.is_null());
 
         let quote = unsafe { *data_ptr.add(self.length as usize) as u8 as char };

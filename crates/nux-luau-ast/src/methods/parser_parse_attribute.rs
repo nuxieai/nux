@@ -14,7 +14,7 @@ impl Parser {
 
         let empty: AstArray<*mut AstExpr> = AstArray::default();
         let loc = self.lexer.current().location;
-        let name = unsafe { self.lexer.current().data.name };
+        let name = self.lexer.current().data.as_name();
         let name_str = unsafe { core::ffi::CStr::from_ptr(name).to_string_lossy() };
         let ty = self.validate_attribute(loc, &name_str, attributes, &empty);
 

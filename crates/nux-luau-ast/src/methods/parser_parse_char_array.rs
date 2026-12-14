@@ -18,7 +18,7 @@ impl Parser {
                 || current_type == Type::InterpStringSimple
         );
 
-        let data_ptr = unsafe { current_lexeme.data.data };
+        let data_ptr = current_lexeme.data.as_data();
         let length = current_lexeme.get_length() as usize;
         let bytes = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, length) };
 

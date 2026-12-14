@@ -129,46 +129,43 @@ impl Parser {
                 }) as *mut AstStat
             }
         } else if if FFlag::LuauDisallowExternClassInTypeDefinitions.get() {
-            unsafe {
-                AstName::ast_name_c_char(self.lexer.current().data.name)
-                    .operator_eq_c_char(c"extern".as_ptr())
-            }
+            AstName::ast_name_c_char(self.lexer.current().data.as_name())
+                .operator_eq_c_char(c"extern".as_ptr())
         } else {
-            (unsafe {
-                AstName::ast_name_c_char(self.lexer.current().data.name)
-                    .operator_eq_c_char(c"class".as_ptr())
-            } && (if FFlag::LuauAllowGlobalDeclarationToBeCalledClass.get() {
-                self.lexer.lookahead().r#type != Type(':' as i32)
-            } else {
-                true
-            })) || unsafe {
-                AstName::ast_name_c_char(self.lexer.current().data.name)
+            (AstName::ast_name_c_char(self.lexer.current().data.as_name())
+                .operator_eq_c_char(c"class".as_ptr())
+                && (if FFlag::LuauAllowGlobalDeclarationToBeCalledClass.get() {
+                    self.lexer.lookahead().r#type != Type(':' as i32)
+                } else {
+                    true
+                }))
+                || AstName::ast_name_c_char(self.lexer.current().data.as_name())
                     .operator_eq_c_char(c"extern".as_ptr())
-            }
         } {
             let mut found_extern = false;
-            if unsafe {
-                AstName::ast_name_c_char(self.lexer.current().data.name)
-                    .operator_eq_c_char(c"extern".as_ptr())
-            } {
+            if AstName::ast_name_c_char(self.lexer.current().data.as_name())
+                .operator_eq_c_char(c"extern".as_ptr())
+            {
                 if !FFlag::LuauDisallowExternClassInTypeDefinitions.get() {
                     found_extern = true;
                 }
                 self.next_lexeme();
-                if unsafe {
-                    AstName::ast_name_c_char(self.lexer.current().data.name)
-                        .operator_ne_c_char(c"type".as_ptr())
-                } {
+                if AstName::ast_name_c_char(self.lexer.current().data.as_name())
+                    .operator_ne_c_char(c"type".as_ptr())
+                {
+                    let got = self.lexer.current().data.as_name();
+                    let got_str = if got.is_null() {
+                        alloc::borrow::Cow::Borrowed("")
+                    } else {
+                        unsafe { core::ffi::CStr::from_ptr(got).to_string_lossy() }
+                    };
                     return self.report_stat_error(
                         self.lexer.current().location,
                         AstArray::default(),
                         AstArray::default(),
                         format_args!(
                             "Expected `type` keyword after `extern`, but got {} instead",
-                            unsafe {
-                                core::ffi::CStr::from_ptr(self.lexer.current().data.name)
-                                    .to_string_lossy()
-                            }
+                            got_str
                         ),
                     ) as *mut AstStat;
                 }
@@ -180,25 +177,29 @@ impl Parser {
             let class_name = self.parse_name("type name");
             let mut super_name: Option<AstName> = None;
 
-            if unsafe {
-                AstName::ast_name_c_char(self.lexer.current().data.name)
-                    .operator_eq_c_char(c"extends".as_ptr())
-            } {
+            if AstName::ast_name_c_char(self.lexer.current().data.as_name())
+                .operator_eq_c_char(c"extends".as_ptr())
+            {
                 self.next_lexeme();
                 super_name = Some(self.parse_name("supertype name").name);
             }
 
             if FFlag::LuauDisallowExternClassInTypeDefinitions.get() || found_extern {
-                if unsafe {
-                    AstName::ast_name_c_char(self.lexer.current().data.name)
-                        .operator_ne_c_char(c"with".as_ptr())
-                } {
+                if AstName::ast_name_c_char(self.lexer.current().data.as_name())
+                    .operator_ne_c_char(c"with".as_ptr())
+                {
+                    let got = self.lexer.current().data.as_name();
+                    let got_str = if got.is_null() {
+                        alloc::borrow::Cow::Borrowed("")
+                    } else {
+                        unsafe { core::ffi::CStr::from_ptr(got).to_string_lossy() }
+                    };
                     self.report(
                         self.lexer.current().location,
                         format_args!(
                             "Expected `with` keyword before listing properties of the external type, but got {} instead",
-                            unsafe { core::ffi::CStr::from_ptr(self.lexer.current().data.name).to_string_lossy() }
-                        )
+                            got_str
+                        ),
                     );
                 } else {
                     self.next_lexeme();
@@ -302,7 +303,7 @@ impl Parser {
                     if self.lexer.current().r#type == Type::Name
                         && self.lexer.lookahead().r#type != Type(':' as i32)
                     {
-                        let current_name = unsafe { self.lexer.current().data.name };
+                        let current_name = self.lexer.current().data.as_name();
                         if AstName::ast_name_c_char(current_name)
                             .operator_eq_c_char(c"read".as_ptr())
                         {
@@ -314,14 +315,17 @@ impl Parser {
                             access = AstTableAccess::Write;
                             self.lexer.next();
                         } else {
+                            let got = self.lexer.current().data.as_name();
+                            let got_str = if got.is_null() {
+                                alloc::borrow::Cow::Borrowed("")
+                            } else {
+                                unsafe { core::ffi::CStr::from_ptr(got).to_string_lossy() }
+                            };
                             self.report(
                                 self.lexer.current().location,
                                 format_args!(
                                     "Expected blank or 'read' or 'write' attribute, got '{}'",
-                                    unsafe {
-                                        core::ffi::CStr::from_ptr(self.lexer.current().data.name)
-                                            .to_string_lossy()
-                                    }
+                                    got_str
                                 ),
                             );
                             self.lexer.next();
