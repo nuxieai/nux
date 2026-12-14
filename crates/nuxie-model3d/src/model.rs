@@ -54,12 +54,27 @@ pub struct Model {
     pub(super) order: Vec<usize>,
 }
 
+/// Maximum number of glTF 2.0 morph targets permitted per primitive/mesh.
+pub const MAX_MORPH_TARGETS_PER_PRIMITIVE: usize = 64;
+
+/// One glTF 2.0 morph target carrying per-vertex position, normal, and/or tangent deltas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorphTarget {
+    pub positions: Option<Arc<[[f32; 3]]>>,
+    pub normals: Option<Arc<[[f32; 3]]>>,
+    pub tangents: Option<Arc<[[f32; 3]]>>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mesh {
     pub name: Option<String>,
     /// The triangle primitives; others are listed in `Model::skipped`, so
     /// a primitive's place here can differ from its place in the file.
     pub primitives: Vec<Primitive>,
+    /// Default morph target weights declared on the mesh (empty when omitted).
+    pub weights: Vec<f32>,
+    /// Cached maximum morph target count across this mesh's primitives.
+    pub morph_target_count: usize,
 }
 
 /// One primitive's vertices and triangles. Primitives that share an
@@ -86,8 +101,8 @@ pub struct Primitive {
     /// Its positions' box, computed from the data rather than trusted from
     /// the accessor's `min` and `max`.
     pub bounds: Bounds,
-    /// How many morph targets it has; they are not read yet.
-    pub morph_targets: usize,
+    /// Decoded glTF 2.0 morph targets (blend shapes) in declaration order.
+    pub morph_targets: Vec<MorphTarget>,
 }
 
 /// One set of up to four joints per vertex, each with its weight.
@@ -100,6 +115,10 @@ pub struct Influences {
 impl Primitive {
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
+    }
+
+    pub fn morph_target_count(&self) -> usize {
+        self.morph_targets.len()
     }
 }
 
@@ -289,6 +308,8 @@ pub struct Node {
     pub transform: Transform,
     pub mesh: Option<usize>,
     pub skin: Option<usize>,
+    /// Optional per-node morph target weights overriding `Mesh::weights` (glTF 2.0).
+    pub weights: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -480,6 +501,43 @@ impl Model {
             .iter()
             .map(|node| node.transform.matrix())
             .collect()
+    }
+
+    /// Returns the resting morph target weights for `node_index` per glTF 2.0:
+    /// `node.weights` overrides `mesh.weights`, padded/truncated with `0.0` to
+    /// the mesh's morph target count. Returns an empty `Vec` when the node has
+    /// no mesh or its mesh has no morph targets.
+    pub fn rest_morph_weights(&self, node_index: usize) -> Vec<f32> {
+        let Some(node) = self.nodes.get(node_index) else {
+            return Vec::new();
+        };
+        let Some(mesh) = node.mesh.and_then(|m| self.meshes.get(m)) else {
+            return Vec::new();
+        };
+        let target_count = mesh.morph_target_count;
+        if target_count == 0 {
+            return Vec::new();
+        }
+        let source = node.weights.as_deref().unwrap_or(mesh.weights.as_slice());
+        let mut out = vec![0.0f32; target_count];
+        for (dst, &src) in out.iter_mut().zip(source.iter()) {
+            *dst = if src.is_finite() { src } else { 0.0 };
+        }
+        out
+    }
+
+    /// Returns the raw rest morph weight slice for `node_index` (`node.weights`
+    /// overriding `mesh.weights`) without allocating.
+    pub(super) fn rest_morph_weights_slice(&self, node_index: usize) -> &[f32] {
+        let Some(node) = self.nodes.get(node_index) else {
+            return &[];
+        };
+        if let Some(ref w) = node.weights {
+            return w.as_slice();
+        }
+        node.mesh
+            .and_then(|m| self.meshes.get(m))
+            .map_or(&[], |mesh| mesh.weights.as_slice())
     }
 }
 
@@ -830,9 +888,26 @@ fn meshes(
                 &mut shared,
             )?);
         }
+        if mesh.weights.len() > MAX_MORPH_TARGETS_PER_PRIMITIVE {
+            return Err(ReadError::TooLarge);
+        }
+        if mesh.weights.iter().any(|w| !w.is_finite()) {
+            return Err(ReadError::damaged(format!(
+                "mesh {mesh_index} has a morph weight that is not a number"
+            )));
+        }
+        let mut weights = budget.vec(mesh.weights.len())?;
+        weights.extend_from_slice(&mesh.weights);
+        let morph_target_count = primitives
+            .iter()
+            .map(|p| p.morph_targets.len())
+            .max()
+            .unwrap_or(0);
         meshes.push(Mesh {
             name: mesh.name.clone(),
             primitives,
+            weights,
+            morph_target_count,
         });
     }
     Ok((meshes, skipped))
@@ -849,17 +924,20 @@ struct Shared {
     largest_index: Vec<Option<Option<u32>>>,
     /// Whether a weight accessor is known to hold numbers.
     finite_weights: Vec<bool>,
+    /// Whether a VEC3 morph-target delta accessor is known to hold finite numbers.
+    finite_vec3: Vec<bool>,
 }
 
 impl Shared {
     fn new(accessors: usize, budget: &Budget) -> Result<Self, ReadError> {
         budget.charge(accessors.checked_mul(
-            size_of::<Option<Bounds>>() + size_of::<Option<Option<u32>>>() + size_of::<bool>(),
+            size_of::<Option<Bounds>>() + size_of::<Option<Option<u32>>>() + 2 * size_of::<bool>(),
         ))?;
         Ok(Self {
             bounds: vec![None; accessors],
             largest_index: vec![None; accessors],
             finite_weights: vec![false; accessors],
+            finite_vec3: vec![false; accessors],
         })
     }
 }
@@ -1006,6 +1084,41 @@ fn primitive(
         _ => indices,
     };
 
+    if primitive.targets.len() > MAX_MORPH_TARGETS_PER_PRIMITIVE {
+        return Err(ReadError::TooLarge);
+    }
+    let mut morph_targets = accessors.budget().vec(primitive.targets.len())?;
+    for target in &primitive.targets {
+        let mut read_target_vec3 = |name: &str| -> Result<Option<Arc<[[f32; 3]]>>, ReadError> {
+            let Some(&accessor) = target.get(name) else {
+                return Ok(None);
+            };
+            if accessors.components(accessor)? != 3 || accessors.count(accessor)? != vertex_count {
+                return Err(ReadError::damaged(format!(
+                    "morph target {name} does not match its positions"
+                )));
+            }
+            let deltas = accessors.vectors::<3>(accessor)?;
+            if !shared.finite_vec3[accessor] {
+                if deltas.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(ReadError::damaged(format!(
+                        "a morph target {name} delta is not a number"
+                    )));
+                }
+                shared.finite_vec3[accessor] = true;
+            }
+            Ok(Some(deltas))
+        };
+        let target_positions = read_target_vec3("POSITION")?;
+        let target_normals = read_target_vec3("NORMAL")?;
+        let target_tangents = read_target_vec3("TANGENT")?;
+        morph_targets.push(MorphTarget {
+            positions: target_positions,
+            normals: target_normals,
+            tangents: target_tangents,
+        });
+    }
+
     Ok(Primitive {
         index_in_file,
         positions,
@@ -1017,7 +1130,7 @@ fn primitive(
         indices,
         material: primitive.material,
         bounds,
-        morph_targets: primitive.targets.len(),
+        morph_targets,
     })
 }
 
@@ -1067,6 +1180,17 @@ fn nodes(
                 "node {index} uses a mesh that does not exist"
             )));
         }
+        if let Some(ref weights) = node.weights {
+            if weights.len() > MAX_MORPH_TARGETS_PER_PRIMITIVE {
+                return Err(ReadError::TooLarge);
+            }
+            if weights.iter().any(|w| !w.is_finite()) {
+                return Err(ReadError::damaged(format!(
+                    "node {index} has a morph weight that is not a number"
+                )));
+            }
+            budget.charge_for::<f32>(weights.len())?;
+        }
     }
     let mut order = Vec::with_capacity(count);
     let mut stack: Vec<usize> = (0..count)
@@ -1101,6 +1225,7 @@ fn nodes(
             },
             mesh: node.mesh,
             skin: node.skin,
+            weights: node.weights.as_ref().map(|w| w.to_vec()),
         })
         .collect();
     Ok((nodes, order))
@@ -1283,14 +1408,21 @@ fn animations(
             } else {
                 1
             };
-            let keys = times.len() * per_key;
+            let keys = times
+                .len()
+                .checked_mul(per_key)
+                .ok_or(ReadError::TooLarge)?;
             // Weights come as one scalar per morph target per key.
             let components = if components == 1 {
                 values.len() / keys
             } else {
                 components
             };
-            if components == 0 || values.len() != keys * components {
+            if components == 0
+                || keys
+                    .checked_mul(components)
+                    .is_none_or(|expected| values.len() != expected)
+            {
                 return Err(damaged("has values that do not match its key times"));
             }
             samplers.push(AnimationSampler {

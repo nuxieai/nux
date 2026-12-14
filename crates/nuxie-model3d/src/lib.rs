@@ -18,9 +18,9 @@ use budget::Budget;
 pub use error::ReadError;
 pub use model::{
     AlphaMode, Animation, AnimationPath, AnimationSampler, Bounds, Channel, DEFAULT_MATERIAL,
-    DEFAULT_SAMPLER, Draw, Filter, Image, ImageFormat, Influences, Interpolation, Material, Mesh,
-    Model, Node, Primitive, Sampler, Skin, SkipReason, SkippedPrimitive, Texture, TextureRef,
-    TextureTransform, Transform, Wrap,
+    DEFAULT_SAMPLER, Draw, Filter, Image, ImageFormat, Influences, Interpolation,
+    MAX_MORPH_TARGETS_PER_PRIMITIVE, Material, Mesh, Model, MorphTarget, Node, Primitive, Sampler,
+    Skin, SkipReason, SkippedPrimitive, Texture, TextureRef, TextureTransform, Transform, Wrap,
 };
 
 /// Built-in 4-backend glTF 2.0 metallic-roughness PBR shader precompiled into
@@ -120,5 +120,80 @@ mod tests {
     #[test]
     fn rejects_non_gltf_garbage() {
         assert!(read(b"not a glb").is_err());
+    }
+
+    #[test]
+    fn morph_target_deltas_are_charged_against_read_budget() {
+        // 63 vertices (21 triangles, 63 * 12 = 756 bytes per VEC3) + 8 morph targets.
+        let vertex_count = 63usize;
+        let mut bin = Vec::new();
+        for i in 0..vertex_count {
+            for f in [i as f32, 0.0f32, 0.0] {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let pos_len = bin.len();
+        let mut bv_entries = vec![format!(
+            r#"{{"buffer":0,"byteOffset":0,"byteLength":{pos_len}}}"#
+        )];
+        let mut acc_entries = vec![format!(
+            r#"{{"bufferView":0,"componentType":5126,"count":{vertex_count},"type":"VEC3"}}"#
+        )];
+        let mut target_entries = Vec::new();
+        for t in 0..8 {
+            let off_p = bin.len();
+            for _ in 0..vertex_count {
+                for f in [0.0f32, 1.0 + t as f32 * 0.1, 0.0] {
+                    bin.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            let bv_p = bv_entries.len();
+            bv_entries.push(format!(
+                r#"{{"buffer":0,"byteOffset":{off_p},"byteLength":{pos_len}}}"#
+            ));
+            let acc_p = acc_entries.len();
+            acc_entries.push(format!(
+                r#"{{"bufferView":{bv_p},"componentType":5126,"count":{vertex_count},"type":"VEC3"}}"#
+            ));
+            target_entries.push(format!(r#"{{"POSITION":{acc_p}}}"#));
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{}]}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len(),
+            bv_entries.join(","),
+            acc_entries.join(","),
+            target_entries.join(","),
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        // Measure exact budget cost of the morphed GLB, then verify 1 byte less fails with TooLarge.
+        let probe_limit = 1 << 20;
+        let probe = Budget::new(probe_limit);
+        let model = read_within(&glb, &probe).expect("generous budget succeeds");
+        assert_eq!(model.meshes[0].primitives[0].morph_target_count(), 8);
+        let exact_cost = probe_limit - probe.remaining();
+        assert!(
+            exact_cost >= 8 * pos_len,
+            "morph target delta buffers must be charged against Budget (cost={exact_cost})"
+        );
+        let short = Budget::new(exact_cost - 1);
+        assert_eq!(read_within(&glb, &short), Err(ReadError::TooLarge));
     }
 }

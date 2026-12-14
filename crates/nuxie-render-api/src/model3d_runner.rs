@@ -382,6 +382,11 @@ impl Model3dGpuCache {
         // Order draws: opaque/masked first, then alpha-blended sorted back-to-front
         // (descending view-space Z depth = farther from camera drawn first).
         let ordered_indices = sort_pass_draw_indices(params.draws);
+        // Deduplicate GPU dynamic vertex buffer uploads across draws that share
+        // the same deformed vertex byte slice `(ptr, len)` (e.g. instanced
+        // morph-animated or skinned meshes with identical poses).
+        let (unique_dyn_streams, draw_dyn_vb_slots) =
+            dedup_dynamic_vertex_slots(params.draws, &ordered_indices);
 
         let bind_groups: Vec<AnyResourceHandle> = {
             let mut ctx = ore.borrow_mut();
@@ -435,40 +440,38 @@ impl Model3dGpuCache {
                     .ok_or_else(|| format!("model3d UBO failed: {}", ctx.lastError()))?;
                 state.draw_ubos.push(buf);
             }
-            if state.dynamic_vbs.len() < ordered_indices.len() {
+            if state.dynamic_vbs.len() < unique_dyn_streams.len() {
                 state
                     .dynamic_vbs
-                    .resize_with(ordered_indices.len(), || None);
+                    .resize_with(unique_dyn_streams.len(), || None);
+            }
+            for (vb_slot, dyn_bytes) in unique_dyn_streams.iter().enumerate() {
+                let byte_len = dyn_bytes.len() as u32;
+                let needs_alloc = state.dynamic_vbs[vb_slot]
+                    .as_ref()
+                    .is_none_or(|(_, cap)| *cap < byte_len);
+                if needs_alloc {
+                    ctx.clearLastError();
+                    let vb = ctx
+                        .makeBuffer(&BufferDesc {
+                            usage: BufferUsage::vertex,
+                            size: byte_len,
+                            data: Some(dyn_bytes),
+                            immutable: false,
+                            label: Some("nux.model3d.dyn_vb"),
+                        })
+                        .ok_or_else(|| {
+                            format!("model3d dynamic vertex buffer failed: {}", ctx.lastError())
+                        })?;
+                    state.dynamic_vbs[vb_slot] = Some((vb, byte_len));
+                } else if let Some((vb, _)) = &state.dynamic_vbs[vb_slot] {
+                    let _ = vb.update(dyn_bytes, byte_len, 0);
+                }
             }
 
             let mut groups = Vec::with_capacity(ordered_indices.len());
             for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
                 let draw = &params.draws[draw_idx];
-                if let Some(dyn_bytes) = draw.dynamic_vertex_bytes
-                    && !dyn_bytes.is_empty()
-                {
-                    let byte_len = dyn_bytes.len() as u32;
-                    let needs_alloc = state.dynamic_vbs[slot_idx]
-                        .as_ref()
-                        .is_none_or(|(_, cap)| *cap < byte_len);
-                    if needs_alloc {
-                        ctx.clearLastError();
-                        let vb = ctx
-                            .makeBuffer(&BufferDesc {
-                                usage: BufferUsage::vertex,
-                                size: byte_len,
-                                data: Some(dyn_bytes),
-                                immutable: false,
-                                label: Some("nux.model3d.dyn_vb"),
-                            })
-                            .ok_or_else(|| {
-                                format!("model3d dynamic vertex buffer failed: {}", ctx.lastError())
-                            })?;
-                        state.dynamic_vbs[slot_idx] = Some((vb, byte_len));
-                    } else if let Some((vb, _)) = &state.dynamic_vbs[slot_idx] {
-                        let _ = vb.update(dyn_bytes, byte_len, 0);
-                    }
-                }
 
                 let ubo = &state.draw_ubos[slot_idx];
                 let _ = ubo.update(draw.ubo_bytes, MODEL3D_UBO_BYTE_SIZE as u32, 0);
@@ -599,9 +602,9 @@ impl Model3dGpuCache {
                 let Some(Some(mesh)) = uploaded.get(draw.primitive_index) else {
                     continue;
                 };
-                let vb = if draw.dynamic_vertex_bytes.is_some()
+                let vb = if let Some(vb_slot) = draw_dyn_vb_slots.get(slot_idx).copied().flatten()
                     && let Some((dyn_vb, _)) =
-                        state.dynamic_vbs.get(slot_idx).and_then(|s| s.as_ref())
+                        state.dynamic_vbs.get(vb_slot).and_then(|s| s.as_ref())
                 {
                     dyn_vb
                 } else {
@@ -695,6 +698,35 @@ fn sort_pass_draw_indices(draws: &[Model3dPassDraw<'_>]) -> Vec<usize> {
         }
     });
     ordered
+}
+
+/// Deduplicates dynamic vertex streams across ordered draws sharing the exact
+/// same deformed slice `(ptr, len)` so instanced poses upload and allocate one
+/// GPU vertex buffer per unique deformed stream rather than one per draw.
+fn dedup_dynamic_vertex_slots<'a>(
+    draws: &[Model3dPassDraw<'a>],
+    ordered_indices: &[usize],
+) -> (Vec<&'a [u8]>, Vec<Option<usize>>) {
+    let mut unique_streams: Vec<&'a [u8]> = Vec::new();
+    let mut key_to_slot: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut draw_slots: Vec<Option<usize>> = Vec::with_capacity(ordered_indices.len());
+    for &draw_idx in ordered_indices {
+        let slot = if let Some(dyn_bytes) = draws[draw_idx].dynamic_vertex_bytes
+            && !dyn_bytes.is_empty()
+        {
+            let key = (dyn_bytes.as_ptr() as usize, dyn_bytes.len());
+            let vb_slot = *key_to_slot.entry(key).or_insert_with(|| {
+                let next = unique_streams.len();
+                unique_streams.push(dyn_bytes);
+                next
+            });
+            Some(vb_slot)
+        } else {
+            None
+        };
+        draw_slots.push(slot);
+    }
+    (unique_streams, draw_slots)
 }
 
 fn mip_level_count(width: u32, height: u32) -> u32 {
@@ -1206,5 +1238,46 @@ mod tests {
             mk(true, 5.5),  // 4: mid blend
         ];
         assert_eq!(sort_pass_draw_indices(&draws), vec![1, 3, 2, 4, 0]);
+    }
+
+    #[test]
+    fn dedup_dynamic_vertex_slots_shares_single_gpu_vb_for_identical_streams() {
+        fn mk<'a>(
+            ubo: &'a [u8; MODEL3D_UBO_BYTE_SIZE],
+            dyn_bytes: Option<&'a [u8]>,
+        ) -> Model3dPassDraw<'a> {
+            Model3dPassDraw {
+                primitive_index: 0,
+                ubo_bytes: ubo,
+                alpha_blend: false,
+                double_sided: false,
+                mirrored: false,
+                sort_depth: 0.0,
+                dynamic_vertex_bytes: dyn_bytes,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+            }
+        }
+        let ubo = [0u8; MODEL3D_UBO_BYTE_SIZE];
+        let stream_a = vec![1u8; MODEL3D_VERTEX_STRIDE as usize * 3];
+        let stream_b = vec![2u8; MODEL3D_VERTEX_STRIDE as usize * 3];
+        let draws = [
+            mk(&ubo, Some(&stream_a)),
+            mk(&ubo, None),
+            mk(&ubo, Some(&stream_a)),
+            mk(&ubo, Some(&stream_b)),
+            mk(&ubo, Some(&stream_a)),
+        ];
+        let ordered: Vec<usize> = (0..draws.len()).collect();
+        let (unique, slots) = dedup_dynamic_vertex_slots(&draws, &ordered);
+        assert_eq!(
+            unique.len(),
+            2,
+            "identical deformed slices must upload a single shared GPU vertex buffer"
+        );
+        assert_eq!(slots, vec![Some(0), None, Some(0), Some(1), Some(0)]);
     }
 }

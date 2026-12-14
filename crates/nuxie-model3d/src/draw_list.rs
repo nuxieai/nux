@@ -78,6 +78,7 @@ pub(super) fn flatten(model: &Model, budget: &Budget) -> Result<(Vec<Draw>, Boun
             if primitive.indices.is_empty() {
                 continue;
             }
+            let morph_weights = model.rest_morph_weights_slice(node_index);
             let skin = node.skin.filter(|_| !primitive.influences.is_empty());
             let (world, drawn, mirrored) = match skin {
                 Some(skin) => {
@@ -87,6 +88,7 @@ pub(super) fn flatten(model: &Model, budget: &Budget) -> Result<(Vec<Draw>, Boun
                     let (drawn, mirrored) = measure.skinned(
                         (mesh, primitive_index, skin),
                         primitive,
+                        morph_weights,
                         &skinning[skin],
                     )?;
                     (math::IDENTITY, drawn, mirrored)
@@ -96,7 +98,7 @@ pub(super) fn flatten(model: &Model, budget: &Budget) -> Result<(Vec<Draw>, Boun
                     if !finite(&world) {
                         return Err(beyond_any_size());
                     }
-                    let drawn = measure.rigid(node_index, primitive, &world)?;
+                    let drawn = measure.rigid(node_index, primitive, morph_weights, &world)?;
                     (world, drawn, math::determinant3(&world) < 0.0)
                 }
             };
@@ -146,28 +148,48 @@ struct Measure<'a> {
 
 impl Measure<'_> {
     /// The box around a primitive's vertices placed by its node's `world`;
-    /// empty when the node has placed the same vertices already.
+    /// empty when the node has placed the same unmorphed vertices already.
     fn rigid(
         &mut self,
         node: usize,
         primitive: &Primitive,
+        morph_weights: &[f32],
         world: &Matrix,
     ) -> Result<Bounds, ReadError> {
+        let active_targets = collect_active_position_morphs(primitive, morph_weights);
+        let has_morph = !active_targets.is_empty();
         let vertices = primitive.positions.as_ptr().cast::<()>() as usize;
         let indices_ptr = primitive.indices.as_ptr().cast::<()>() as usize;
         let indices_len = primitive.indices.len();
         let key = (node, vertices, indices_ptr, indices_len);
         let mut bounds = Bounds::EMPTY;
-        if !self.rigid.contains(&key) {
+        // Bypass deduplication when position morphs are active because two
+        // primitives on the same node can share base positions/indices while
+        // carrying distinct morph target deltas.
+        if has_morph || !self.rigid.contains(&key) {
             let ref_key = self.ensure_referenced(primitive)?;
             let unique_len = self.referenced.get(&ref_key).map_or(0, Vec::len);
-            self.charge_steps(unique_len)?;
-            self.budget
-                .charge(Some(2 * size_of::<(usize, usize, usize, usize)>()))?;
-            self.rigid.insert(key);
+            let per_vertex_work = 1usize
+                .checked_add(active_targets.len())
+                .ok_or(ReadError::TooLarge)?;
+            let steps = unique_len
+                .checked_mul(per_vertex_work)
+                .ok_or(ReadError::TooLarge)?;
+            self.charge_steps(steps)?;
+            if !has_morph {
+                self.budget
+                    .charge(Some(2 * size_of::<(usize, usize, usize, usize)>()))?;
+                self.rigid.insert(key);
+            }
             if let Some(unique) = self.referenced.get(&ref_key) {
                 for &index in unique {
-                    if let Some(&position) = primitive.positions.get(index as usize) {
+                    let vi = index as usize;
+                    if let Some(&base) = primitive.positions.get(vi) {
+                        let position = if has_morph {
+                            apply_active_position_morphs(vi, base, &active_targets)
+                        } else {
+                            base
+                        };
                         bounds.include(placed(math::transform_point(world, position))?);
                     }
                 }
@@ -243,27 +265,40 @@ impl Measure<'_> {
         &mut self,
         key: (usize, usize, usize),
         primitive: &Primitive,
+        morph_weights: &[f32],
         skinning: &[Matrix],
     ) -> Result<(Bounds, bool), ReadError> {
-        if let Some(measured) = self.skinned.get(&key) {
+        let active_targets = collect_active_position_morphs(primitive, morph_weights);
+        let has_morph = !active_targets.is_empty();
+        if !has_morph && let Some(measured) = self.skinned.get(&key) {
             return Ok(*measured);
         }
         let ref_key = self.ensure_referenced(primitive)?;
         let unique_len = self.referenced.get(&ref_key).map_or(0, Vec::len);
+        let per_vertex_work = primitive
+            .influences
+            .len()
+            .max(1)
+            .checked_add(active_targets.len())
+            .ok_or(ReadError::TooLarge)?;
         let steps = unique_len
-            .checked_mul(primitive.influences.len().max(1))
+            .checked_mul(per_vertex_work)
             .ok_or(ReadError::TooLarge)?;
         self.charge_steps(steps)?;
-        self.budget.charge(Some(
-            2 * size_of::<((usize, usize, usize), (Bounds, bool))>(),
-        ))?;
+        if !has_morph {
+            self.budget.charge(Some(
+                2 * size_of::<((usize, usize, usize), (Bounds, bool))>(),
+            ))?;
+        }
         let unique = self
             .referenced
             .get(&ref_key)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let measured = skinned(primitive, unique, skinning)?;
-        self.skinned.insert(key, measured);
+        let measured = skinned(primitive, unique, &active_targets, skinning)?;
+        if !has_morph {
+            self.skinned.insert(key, measured);
+        }
         Ok(measured)
     }
 
@@ -277,15 +312,50 @@ impl Measure<'_> {
     }
 }
 
+fn collect_active_position_morphs<'a>(
+    primitive: &'a Primitive,
+    morph_weights: &[f32],
+) -> Vec<(&'a [[f32; 3]], f32)> {
+    if primitive.morph_targets.is_empty() || morph_weights.is_empty() {
+        return Vec::new();
+    }
+    primitive
+        .morph_targets
+        .iter()
+        .zip(morph_weights.iter().copied())
+        .filter_map(|(target, weight)| {
+            if weight.is_finite() && weight != 0.0 {
+                target.positions.as_deref().map(|deltas| (deltas, weight))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn apply_active_position_morphs(
+    vertex: usize,
+    mut position: [f32; 3],
+    active_targets: &[(&[[f32; 3]], f32)],
+) -> [f32; 3] {
+    for &(deltas, weight) in active_targets {
+        if let Some(delta) = deltas.get(vertex) {
+            position[0] += weight * delta[0];
+            position[1] += weight * delta[1];
+            position[2] += weight * delta[2];
+        }
+    }
+    position
+}
+
 /// Where a skinned primitive's vertices sit at rest, and whether what
-/// places most of them mirrors. Each vertex moves by the blend of its
-/// joints' skinning matrices by their weights, which are scaled to sum to
-/// one as three.js scales them: by the sum of their sizes, and a vertex
-/// with no weight at all follows the joint in its first slot. Otherwise a
-/// slot with no weight is ignored, whatever joint it names.
+/// places most of them mirrors. Each vertex moves by its morph target deltas
+/// (when active) and then by the blend of its joints' skinning matrices by
+/// their weights, which are scaled to sum to one as three.js scales them.
 fn skinned(
     primitive: &Primitive,
     referenced: &[u32],
+    active_targets: &[(&[[f32; 3]], f32)],
     skinning: &[Matrix],
 ) -> Result<(Bounds, bool), ReadError> {
     let skinning_of = |joint: u16| {
@@ -293,13 +363,19 @@ fn skinned(
             ReadError::damaged("a vertex is bound to a joint its skin does not have")
         })
     };
+    let has_morph = !active_targets.is_empty();
     let mut bounds = Bounds::EMPTY;
     let mut mirrored = 0usize;
     let mut counted = 0usize;
     for &index in referenced {
         let vertex = index as usize;
-        let Some(&position) = primitive.positions.get(vertex) else {
+        let Some(&base) = primitive.positions.get(vertex) else {
             continue;
+        };
+        let position = if has_morph {
+            apply_active_position_morphs(vertex, base, active_targets)
+        } else {
+            base
         };
         counted += 1;
         let mut blend = [0.0; 16];
@@ -375,7 +451,7 @@ mod tests {
             indices: Arc::from(indices),
             material: None,
             bounds: Bounds::EMPTY,
-            morph_targets: 0,
+            morph_targets: Vec::new(),
         }
     }
 
@@ -399,6 +475,8 @@ mod tests {
             meshes: vec![Mesh {
                 name: None,
                 primitives: vec![primitive],
+                weights: Vec::new(),
+                morph_target_count: 0,
             }],
             materials: Vec::new(),
             textures: Vec::new(),
@@ -410,6 +488,7 @@ mod tests {
                 transform: Transform::Matrix(math::IDENTITY),
                 mesh: Some(0),
                 skin: skinned.then_some(0),
+                weights: None,
             }],
             scene: vec![0],
             skins,
@@ -562,13 +641,15 @@ mod tests {
                 indices: Arc::from([base, base + 1, third]),
                 material: None,
                 bounds: Bounds::EMPTY,
-                morph_targets: 0,
+                morph_targets: Vec::new(),
             });
         }
         let model = Model {
             meshes: vec![Mesh {
                 name: None,
                 primitives,
+                weights: Vec::new(),
+                morph_target_count: 0,
             }],
             materials: Vec::new(),
             textures: Vec::new(),
@@ -580,6 +661,7 @@ mod tests {
                 transform: Transform::Matrix(math::IDENTITY),
                 mesh: Some(0),
                 skin: None,
+                weights: None,
             }],
             scene: vec![0],
             skins: Vec::new(),
@@ -648,5 +730,82 @@ mod tests {
             assert_eq!(bounds.max, [2.0, 3.0, 0.0]);
             assert_eq!(exact.remaining(), 0);
         }
+    }
+
+    #[test]
+    fn rigid_bounds_do_not_skip_second_primitive_sharing_positions_with_different_morph_deltas() {
+        use crate::model::MorphTarget;
+
+        let shared_positions: Arc<[[f32; 3]]> =
+            Arc::from([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let shared_indices: Arc<[u32]> = Arc::from([0, 1, 2]);
+        let prim_a = Primitive {
+            index_in_file: 0,
+            positions: Arc::clone(&shared_positions),
+            normals: None,
+            tangents: None,
+            tex_coords: Vec::new(),
+            colors: None,
+            influences: Vec::new(),
+            indices: Arc::clone(&shared_indices),
+            material: None,
+            bounds: Bounds::EMPTY,
+            morph_targets: vec![MorphTarget {
+                positions: Some(Arc::from([[0.0, 0.0, 0.0]; 3])),
+                normals: None,
+                tangents: None,
+            }],
+        };
+        let prim_b = Primitive {
+            index_in_file: 1,
+            positions: shared_positions,
+            normals: None,
+            tangents: None,
+            tex_coords: Vec::new(),
+            colors: None,
+            influences: Vec::new(),
+            indices: shared_indices,
+            material: None,
+            bounds: Bounds::EMPTY,
+            morph_targets: vec![MorphTarget {
+                positions: Some(Arc::from([[0.0, 0.0, 5.0]; 3])),
+                normals: None,
+                tangents: None,
+            }],
+        };
+        let model = Model {
+            meshes: vec![Mesh {
+                name: None,
+                primitives: vec![prim_a, prim_b],
+                weights: vec![1.0],
+                morph_target_count: 1,
+            }],
+            materials: Vec::new(),
+            textures: Vec::new(),
+            images: Vec::new(),
+            nodes: vec![Node {
+                name: None,
+                parent: None,
+                children: Vec::new(),
+                transform: Transform::Matrix(math::IDENTITY),
+                mesh: Some(0),
+                skin: None,
+                weights: None,
+            }],
+            scene: vec![0],
+            skins: Vec::new(),
+            animations: Vec::new(),
+            draws: Vec::new(),
+            bounds: Bounds::EMPTY,
+            skipped: Vec::new(),
+            order: vec![0],
+        };
+
+        let budget = Budget::new(1 << 20);
+        let (_draws, bounds) = flatten(&model, &budget).expect("flatten succeeds");
+        assert!(
+            (bounds.max[2] - 5.0).abs() < 1e-5,
+            "second primitive's Z=5 morph delta must expand resting bounds, got {bounds:?}"
+        );
     }
 }

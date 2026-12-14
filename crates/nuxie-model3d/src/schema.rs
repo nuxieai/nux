@@ -65,12 +65,15 @@ pub(super) struct Node {
     pub scale: Option<[f32; 3]>,
     pub mesh: Option<usize>,
     pub skin: Option<usize>,
+    pub weights: Option<List<f32>>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Mesh {
     pub name: Option<String>,
     pub primitives: List<Primitive>,
+    #[serde(default)]
+    pub weights: List<f32>,
 }
 
 #[derive(Debug, Deserialize)]

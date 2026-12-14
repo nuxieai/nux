@@ -82,7 +82,7 @@
       "key": {
         "int": 63067
       },
-      "description": "Studio environment lighting preset: 0 = Studio, 1 = Warm, 2 = Cool, 3 = Dark.",
+      "description": "Studio environment lighting preset: 0 = Studio, 1 = Warm, 2 = Cool, 3 = Dark, 4 = Sunset, 5 = Neon.",
       "bindable": true
     },
     "exposure": {
@@ -130,6 +130,16 @@
         "int": 63072
       },
       "description": "Pauses auto-rotation and animation playback when true.",
+      "bindable": true,
+      "animates": true
+    },
+    "shadow": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63073
+      },
+      "description": "Renders a soft radial ground contact shadow beneath the model's resting plane when true.",
       "bindable": true,
       "animates": true
     }

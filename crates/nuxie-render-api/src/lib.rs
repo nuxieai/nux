@@ -51,10 +51,10 @@ pub use nuxie_audio::{AudioDecodeError, AudioSource};
 pub use nuxie_ore_metal::context::FrameDescriptor as OreFrameDescriptor;
 pub use nxif::{
     MAX_NXIF_PASS_READS, MAX_NXIF_PASSES, MultiPassPlan, NUX_INTERFACE_SECTION,
-    NUX_PASS_INPUT_LAYER, NUX_PASS_INPUT_PREV, NuxFrameUniforms, ShaderGeometryKind,
-    ShaderHookKind, ShaderInterface, ShaderPassSpec, ShaderReadFlags, ShaderUniformValue,
-    TextureSlot, UniformField, UniformFieldKind, decode_shader_interface, encode_shader_interface,
-    plan_multipass_dag,
+    NUX_PASS_INPUT_LAYER, NUX_PASS_INPUT_PREV, NUX_PASS_PREV_SUFFIX, NuxFrameUniforms,
+    ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderPassSpec, ShaderReadFlags,
+    ShaderUniformValue, TextureSlot, UniformField, UniformFieldKind, decode_shader_interface,
+    encode_shader_interface, parse_pass_prev_read, plan_multipass_dag,
 };
 pub use routing::{
     DeferredCanvasHost, DeferredCanvasHostHandle, OreContextHandle, RenderCanvasHandle,

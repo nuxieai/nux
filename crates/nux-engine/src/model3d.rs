@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 use nux_kernels::math::mat2d::Mat2D;
 use nuxie_model3d::bake::{
-    BakedScene, MAX_BAKED_INDICES, MAX_BAKED_VERTICES, MODEL3D_UBO_BYTE_SIZE,
-    bake_primitive_with_skin, orbit_camera_matrices, pack_draw_globals_ubo, skin_matrices,
+    BakedScene, DecodedTextureImage, MAX_BAKED_INDICES, MAX_BAKED_VERTICES, MODEL3D_UBO_BYTE_SIZE,
+    bake_primitive_deformed, contact_shadow_quad, contact_shadow_texture_rgba,
+    orbit_camera_matrices, pack_contact_shadow_ubo, pack_draw_globals_ubo, skin_matrices,
     try_bake_model, view_space_depth,
 };
 use nuxie_model3d::{
-    Filter as GlFilter, Model, PBR_SHADER_RSTB, Wrap as GlWrap, math as model_math, pose,
+    AnimationPath, Filter as GlFilter, Model, PBR_SHADER_RSTB, Wrap as GlWrap, math as model_math,
+    pose,
 };
 use nuxie_render_api::{
     BlendMode, Factory, ImageSampler, Mat2D as RenderMat2D, Model3dAddressMode, Model3dFilterMode,
@@ -43,6 +45,7 @@ pub const PROP_MODEL3D_TONE_MAPPING: u16 = 63069;
 pub const PROP_MODEL3D_ANIMATION_CLIP: u16 = 63070;
 pub const PROP_MODEL3D_ANIMATION_TIME: u16 = 63071;
 pub const PROP_MODEL3D_PAUSED: u16 = 63072;
+pub const PROP_MODEL3D_SHADOW: u16 = 63073;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -51,6 +54,8 @@ pub enum Model3dEnvironmentPreset {
     Warm = 1,
     Cool = 2,
     Dark = 3,
+    Sunset = 4,
+    Neon = 5,
 }
 
 impl Model3dEnvironmentPreset {
@@ -59,6 +64,8 @@ impl Model3dEnvironmentPreset {
             1 => Self::Warm,
             2 => Self::Cool,
             3 => Self::Dark,
+            4 => Self::Sunset,
+            5 => Self::Neon,
             _ => Self::Studio,
         }
     }
@@ -99,6 +106,12 @@ pub struct RegisteredModel3dAsset {
     pub model: Arc<Model>,
     pub baked: Arc<BakedScene>,
     pub baked_bytes: Arc<Vec<BakedPrimitiveBytes>>,
+    /// Pre-baked ground contact shadow quad placed beneath `baked.norm_min[1]`.
+    pub shadow_prim: Arc<BakedPrimitiveBytes>,
+    /// Precomputed 32x32 smooth radial-falloff straight-alpha RGBA8 shadow texture.
+    pub shadow_image: Arc<DecodedTextureImage>,
+    /// Center of the ground contact shadow quad in normalized space (for blend sorting).
+    pub shadow_center: [f32; 3],
 }
 
 pub struct Model3dEntry {
@@ -119,6 +132,7 @@ pub struct Model3dEntry {
     pub animation_clip: String,
     pub animation_time: f32,
     pub paused: bool,
+    pub shadow: bool,
     /// Interactive orbit velocity (deg/s) for post-drag inertia decay.
     pub orbit_vel_yaw: f32,
     pub orbit_vel_pitch: f32,
@@ -237,6 +251,24 @@ impl Model3dTable {
                 })
                 .collect(),
         );
+        let (shadow_verts, shadow_idxs, shadow_center) =
+            contact_shadow_quad(baked.norm_min, baked.norm_max);
+        let mut shadow_vbytes =
+            Vec::with_capacity(shadow_verts.len() * nuxie_model3d::bake::PbrVertex::STRIDE_BYTES);
+        for v in &shadow_verts {
+            shadow_vbytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut shadow_ibytes = Vec::with_capacity(shadow_idxs.len() * 4);
+        for &idx in &shadow_idxs {
+            shadow_ibytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        let shadow_prim = Arc::new(BakedPrimitiveBytes {
+            vertex_bytes: shadow_vbytes,
+            index_bytes: shadow_ibytes,
+            index_count: shadow_idxs.len() as u32,
+        });
+        let shadow_image = Arc::new(contact_shadow_texture_rgba());
+
         if !name.is_empty() {
             self.asset_names.insert(name.clone(), asset_id);
         }
@@ -250,6 +282,9 @@ impl Model3dTable {
                 model: Arc::clone(&model),
                 baked,
                 baked_bytes,
+                shadow_prim,
+                shadow_image,
+                shadow_center,
             },
         );
         for m in &mut self.models {
@@ -290,6 +325,7 @@ impl Model3dTable {
             animation_clip: String::new(),
             animation_time: 0.0,
             paused: false,
+            shadow: false,
             orbit_vel_yaw: 0.0,
             orbit_vel_pitch: 0.0,
             pending_drag_dyaw: 0.0,
@@ -465,6 +501,13 @@ impl Model3dTable {
             PROP_MODEL3D_PAUSED => {
                 if let Some(b) = as_bool(value) {
                     m.paused = b;
+                    m.dirty = true;
+                    return true;
+                }
+            }
+            PROP_MODEL3D_SHADOW => {
+                if let Some(b) = as_bool(value) {
+                    m.shadow = b;
                     m.dirty = true;
                     return true;
                 }
@@ -865,6 +908,280 @@ impl Model3dTable {
         }
         stats
     }
+}
+
+/// One prepared `<model3d>` draw submission for a single rendered frame.
+#[derive(Clone, Debug)]
+pub(crate) struct FrameDrawItem {
+    pub mesh_index: usize,
+    pub ubo_bytes: [u8; MODEL3D_UBO_BYTE_SIZE],
+    pub alpha_blend: bool,
+    pub double_sided: bool,
+    pub mirrored: bool,
+    pub sort_depth: f32,
+    pub dynamic_vertex_slot: Option<usize>,
+    pub base_color_texture: Option<usize>,
+    pub metallic_roughness_texture: Option<usize>,
+    pub emissive_texture: Option<usize>,
+    pub normal_texture: Option<usize>,
+    pub occlusion_texture: Option<usize>,
+}
+
+/// Complete frame draw plan produced by [`Model3dTable::build_frame_plan`] and
+/// submitted directly to [`Model3dGpuCache::execute_pass`].
+#[derive(Clone, Debug)]
+pub(crate) struct FrameDrawPlan {
+    pub items: Vec<FrameDrawItem>,
+    pub dynamic_vertex_streams: Vec<Vec<u8>>,
+    pub shadow_prim_index: usize,
+    pub shadow_texture_index: usize,
+}
+
+impl Model3dTable {
+    /// Evaluates camera, animation pose (transforms, skinning, morph targets),
+    /// deduplicated/budgeted dynamic vertex streams, and optional ground contact
+    /// shadow draw for `id`.
+    pub(crate) fn build_frame_plan(&self, id: Model3dId, aspect: f32) -> Option<FrameDrawPlan> {
+        let entry = self.models.get(id.as_usize()).filter(|m| m.alive)?;
+        let aid = entry.asset_id?;
+        let asset = self.assets.get(&aid)?;
+
+        let (view, view_proj, eye) =
+            orbit_camera_matrices(entry.yaw, entry.pitch, entry.distance, entry.fov, aspect);
+        let norm_mat = asset.baked.normalization_matrix();
+
+        // Evaluate animated node world matrices and morph target weights if an
+        // active animation clip matches.
+        let active_anim_idx = if !entry.animation_clip.is_empty() {
+            asset
+                .model
+                .animations
+                .iter()
+                .position(|a| a.name.as_deref() == Some(entry.animation_clip.as_str()))
+        } else {
+            None
+        };
+        let evaluated_pose = active_anim_idx
+            .map(|anim_idx| pose::evaluate(&asset.model, anim_idx, entry.animation_time));
+        let animated_worlds = evaluated_pose
+            .as_ref()
+            .map(|p| asset.model.world_matrices(&p.locals));
+
+        let env_preset = entry.environment_preset as u8;
+        let tone_map = entry.tone_mapping as u8;
+        let exposure = entry.exposure;
+        let emit_shadow = entry.shadow;
+
+        // If an animation clip is playing, evaluate animated skinning matrices
+        // and deform any skinned or morph-animated draw vertices under a single
+        // frame-wide vertex budget, sharing deformed streams across identical poses.
+        let animated_skins: Vec<Vec<model_math::Matrix>> = if let Some(ref worlds) = animated_worlds
+        {
+            (0..asset.model.skins.len())
+                .map(|s| skin_matrices(&asset.model, s, worlds))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active_anim = active_anim_idx.and_then(|idx| asset.model.animations.get(idx));
+        // Index weight-animated nodes once per frame instead of scanning channels per draw.
+        let mut weight_animated_nodes: Vec<bool> = Vec::new();
+        if let Some(anim) = active_anim {
+            for ch in &anim.channels {
+                if ch.path == AnimationPath::Weights {
+                    if weight_animated_nodes.is_empty() {
+                        weight_animated_nodes.resize(asset.model.nodes.len(), false);
+                    }
+                    if let Some(slot) = weight_animated_nodes.get_mut(ch.node) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+
+        let extra_draws = usize::from(emit_shadow);
+        let mut items: Vec<FrameDrawItem> =
+            Vec::with_capacity(asset.baked.draws.len() + extra_draws);
+        let mut dynamic_vertex_streams: Vec<Vec<u8>> = Vec::new();
+        type DeformCacheKey = (usize, usize, Option<usize>, Vec<u32>);
+        let mut deformed_cache: HashMap<DeformCacheKey, (usize, [f32; 3])> = HashMap::new();
+        let mut remaining_dynamic_vertices = MAX_BAKED_VERTICES;
+
+        let canonical_weight_bits = |weights: Option<&[f32]>| -> Vec<u32> {
+            weights
+                .unwrap_or(&[])
+                .iter()
+                .map(|&w| {
+                    if !w.is_finite() || w == 0.0 {
+                        0u32
+                    } else {
+                        w.to_bits()
+                    }
+                })
+                .collect()
+        };
+
+        for draw in &asset.baked.draws {
+            let draw_weights = evaluated_pose
+                .as_ref()
+                .and_then(|p| p.weights.get(draw.node))
+                .map(Vec::as_slice);
+            let node_has_animated_weights = weight_animated_nodes
+                .get(draw.node)
+                .copied()
+                .unwrap_or(false);
+
+            let (raw_world, mirrored, dyn_slot, deformed_center) = if let Some(skin_idx) = draw.skin
+            {
+                let (slot, center) = if let Some(mats) = animated_skins.get(skin_idx)
+                    && let Some(baked_mesh) = asset.baked.meshes.get(draw.mesh_index)
+                    && let Some(mesh) = asset.model.meshes.get(baked_mesh.mesh)
+                    && let Some(prim) = mesh.primitives.get(baked_mesh.primitive)
+                {
+                    let key = (
+                        baked_mesh.mesh,
+                        baked_mesh.primitive,
+                        Some(skin_idx),
+                        canonical_weight_bits(draw_weights),
+                    );
+                    if let Some(&(cached_slot, cached_center)) = deformed_cache.get(&key) {
+                        (Some(cached_slot), Some(cached_center))
+                    } else if let Ok((verts, _, center)) = bake_primitive_deformed(
+                        prim,
+                        draw_weights,
+                        Some(mats),
+                        remaining_dynamic_vertices,
+                        MAX_BAKED_INDICES,
+                    ) {
+                        remaining_dynamic_vertices =
+                            remaining_dynamic_vertices.saturating_sub(verts.len());
+                        let mut bytes = Vec::with_capacity(
+                            verts.len() * nuxie_model3d::bake::PbrVertex::STRIDE_BYTES,
+                        );
+                        for v in &verts {
+                            bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        let slot = dynamic_vertex_streams.len();
+                        dynamic_vertex_streams.push(bytes);
+                        deformed_cache.insert(key, (slot, center));
+                        (Some(slot), Some(center))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                (model_math::IDENTITY, draw.mirrored, slot, center)
+            } else {
+                let w = animated_worlds
+                    .as_ref()
+                    .and_then(|worlds| worlds.get(draw.node).copied())
+                    .unwrap_or(draw.world);
+                let mir = if animated_worlds.is_some() {
+                    model_math::determinant3(&w) < 0.0
+                } else {
+                    draw.mirrored
+                };
+                let (slot, center) = if node_has_animated_weights
+                    && let Some(baked_mesh) = asset.baked.meshes.get(draw.mesh_index)
+                    && let Some(mesh) = asset.model.meshes.get(baked_mesh.mesh)
+                    && let Some(prim) = mesh.primitives.get(baked_mesh.primitive)
+                    && !prim.morph_targets.is_empty()
+                {
+                    let sampled_bits = canonical_weight_bits(draw_weights);
+                    let rest_weights = asset.model.rest_morph_weights(draw.node);
+                    let rest_bits = canonical_weight_bits(Some(rest_weights.as_slice()));
+                    // Reuse the already-baked rest mesh when sampled weights equal rest weights.
+                    if sampled_bits == rest_bits {
+                        (None, None)
+                    } else {
+                        let key = (baked_mesh.mesh, baked_mesh.primitive, None, sampled_bits);
+                        if let Some(&(cached_slot, cached_center)) = deformed_cache.get(&key) {
+                            (Some(cached_slot), Some(cached_center))
+                        } else if let Ok((verts, _, center)) = bake_primitive_deformed(
+                            prim,
+                            draw_weights,
+                            None,
+                            remaining_dynamic_vertices,
+                            MAX_BAKED_INDICES,
+                        ) {
+                            remaining_dynamic_vertices =
+                                remaining_dynamic_vertices.saturating_sub(verts.len());
+                            let mut bytes = Vec::with_capacity(
+                                verts.len() * nuxie_model3d::bake::PbrVertex::STRIDE_BYTES,
+                            );
+                            for v in &verts {
+                                bytes.extend_from_slice(&v.to_le_bytes());
+                            }
+                            let slot = dynamic_vertex_streams.len();
+                            dynamic_vertex_streams.push(bytes);
+                            deformed_cache.insert(key, (slot, center));
+                            (Some(slot), Some(center))
+                        } else {
+                            (None, None)
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
+                (w, mir, slot, center)
+            };
+
+            let model_mat = model_math::multiply(&norm_mat, &raw_world);
+            let local_center = deformed_center.unwrap_or_else(|| {
+                asset
+                    .baked
+                    .meshes
+                    .get(draw.mesh_index)
+                    .map_or([0.0, 0.0, 0.0], |m| m.local_center)
+            });
+            let world_center = model_math::transform_point(&model_mat, local_center);
+            let sort_depth = view_space_depth(&view, world_center);
+
+            items.push(FrameDrawItem {
+                mesh_index: draw.mesh_index,
+                ubo_bytes: pack_draw_globals_ubo(
+                    draw, &view_proj, &model_mat, eye, exposure, tone_map, env_preset,
+                ),
+                alpha_blend: draw.alpha_blend,
+                double_sided: draw.double_sided,
+                mirrored,
+                sort_depth,
+                dynamic_vertex_slot: dyn_slot,
+                base_color_texture: draw.base_color_texture,
+                metallic_roughness_texture: draw.metallic_roughness_texture,
+                emissive_texture: draw.emissive_texture,
+                normal_texture: draw.normal_texture,
+                occlusion_texture: draw.occlusion_texture,
+            });
+        }
+
+        let shadow_prim_index = asset.baked_bytes.len();
+        let shadow_texture_index = asset.model.textures.len();
+        if emit_shadow {
+            items.push(FrameDrawItem {
+                mesh_index: shadow_prim_index,
+                ubo_bytes: pack_contact_shadow_ubo(&view_proj, eye, tone_map, env_preset),
+                alpha_blend: true,
+                double_sided: false,
+                mirrored: false,
+                sort_depth: view_space_depth(&view, asset.shadow_center),
+                dynamic_vertex_slot: None,
+                base_color_texture: Some(shadow_texture_index),
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+            });
+        }
+
+        Some(FrameDrawPlan {
+            items,
+            dynamic_vertex_streams,
+            shadow_prim_index,
+            shadow_texture_index,
+        })
+    }
 
     /// Evaluates and draws a `Model3d` node at `(width, height)` with `world` transform.
     #[allow(clippy::too_many_arguments)]
@@ -881,10 +1198,16 @@ impl Model3dTable {
         if width <= 0.0 || height <= 0.0 || opacity <= 0.0 {
             return false;
         }
-        let Some(entry) = self.models.get(id.as_usize()).filter(|m| m.alive) else {
+        let aspect = (width / height).max(0.01);
+        let Some(plan) = self.build_frame_plan(id, aspect) else {
             return false;
         };
-        let Some(aid) = entry.asset_id else {
+        let Some(aid) = self
+            .models
+            .get(id.as_usize())
+            .filter(|m| m.alive)
+            .and_then(|m| m.asset_id)
+        else {
             return false;
         };
         let Some(asset) = self.assets.get(&aid) else {
@@ -893,132 +1216,21 @@ impl Model3dTable {
 
         let pixel_w = (width.round() as u32).clamp(1, 4096);
         let pixel_h = (height.round() as u32).clamp(1, 4096);
-        let aspect = (width / height).max(0.01);
-        let (view, view_proj, eye) =
-            orbit_camera_matrices(entry.yaw, entry.pitch, entry.distance, entry.fov, aspect);
-        let norm_mat = asset.baked.normalization_matrix();
 
-        // Evaluate animated node world matrices if an active animation clip matches.
-        let animated_worlds = if !entry.animation_clip.is_empty() {
-            asset
-                .model
-                .animations
-                .iter()
-                .position(|a| a.name.as_deref() == Some(entry.animation_clip.as_str()))
-                .map(|anim_idx| {
-                    let locals =
-                        pose::animated_locals(&asset.model, anim_idx, entry.animation_time);
-                    asset.model.world_matrices(&locals)
-                })
-        } else {
-            None
-        };
-
-        let env_preset = entry.environment_preset as u8;
-        let tone_map = entry.tone_mapping as u8;
-        let exposure = entry.exposure;
-
-        // If an animation clip is playing, evaluate animated skinning matrices
-        // and deform any skinned draw vertices dynamically.
-        let animated_skins: Vec<Vec<model_math::Matrix>> = if let Some(ref worlds) = animated_worlds
-        {
-            (0..asset.model.skins.len())
-                .map(|s| skin_matrices(&asset.model, s, worlds))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let mut ubo_storage: Vec<[u8; MODEL3D_UBO_BYTE_SIZE]> =
-            Vec::with_capacity(asset.baked.draws.len());
-        struct DrawMeta {
-            mesh_index: usize,
-            alpha_blend: bool,
-            double_sided: bool,
-            mirrored: bool,
-            sort_depth: f32,
-            base_color_texture: Option<usize>,
-            metallic_roughness_texture: Option<usize>,
-            emissive_texture: Option<usize>,
-            normal_texture: Option<usize>,
-            occlusion_texture: Option<usize>,
-        }
-        let mut draw_meta: Vec<DrawMeta> = Vec::with_capacity(asset.baked.draws.len());
-        let mut dynamic_vertex_storage: Vec<Option<Vec<u8>>> =
-            Vec::with_capacity(asset.baked.draws.len());
-
-        for draw in &asset.baked.draws {
-            let (raw_world, mirrored, dyn_verts) = if let Some(skin_idx) = draw.skin {
-                let dyn_bytes = if let Some(mats) = animated_skins.get(skin_idx)
-                    && let Some(baked_mesh) = asset.baked.meshes.get(draw.mesh_index)
-                    && let Some(mesh) = asset.model.meshes.get(baked_mesh.mesh)
-                    && let Some(prim) = mesh.primitives.get(baked_mesh.primitive)
-                    && let Ok((verts, _, _)) = bake_primitive_with_skin(
-                        prim,
-                        Some(mats),
-                        MAX_BAKED_VERTICES,
-                        MAX_BAKED_INDICES,
-                    ) {
-                    let mut bytes = Vec::with_capacity(
-                        verts.len() * nuxie_model3d::bake::PbrVertex::STRIDE_BYTES,
-                    );
-                    for v in &verts {
-                        bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                    Some(bytes)
-                } else {
-                    None
-                };
-                (model_math::IDENTITY, draw.mirrored, dyn_bytes)
-            } else {
-                let w = animated_worlds
-                    .as_ref()
-                    .and_then(|worlds| worlds.get(draw.node).copied())
-                    .unwrap_or(draw.world);
-                let mir = if animated_worlds.is_some() {
-                    model_math::determinant3(&w) < 0.0
-                } else {
-                    draw.mirrored
-                };
-                (w, mir, None)
-            };
-
-            let model_mat = model_math::multiply(&norm_mat, &raw_world);
-            let local_center = asset
-                .baked
-                .meshes
-                .get(draw.mesh_index)
-                .map_or([0.0, 0.0, 0.0], |m| m.local_center);
-            let world_center = model_math::transform_point(&model_mat, local_center);
-            let sort_depth = view_space_depth(&view, world_center);
-
-            ubo_storage.push(pack_draw_globals_ubo(
-                draw, &view_proj, &model_mat, eye, exposure, tone_map, env_preset,
-            ));
-            draw_meta.push(DrawMeta {
-                mesh_index: draw.mesh_index,
-                alpha_blend: draw.alpha_blend,
-                double_sided: draw.double_sided,
-                mirrored,
-                sort_depth,
-                base_color_texture: draw.base_color_texture,
-                metallic_roughness_texture: draw.metallic_roughness_texture,
-                emissive_texture: draw.emissive_texture,
-                normal_texture: draw.normal_texture,
-                occlusion_texture: draw.occlusion_texture,
-            });
-            dynamic_vertex_storage.push(dyn_verts);
-        }
-
-        let prim_views: Vec<Model3dMeshPrimitiveData<'_>> = asset
-            .baked_bytes
-            .iter()
-            .map(|b| Model3dMeshPrimitiveData {
+        let mut prim_views: Vec<Model3dMeshPrimitiveData<'_>> =
+            Vec::with_capacity(asset.baked_bytes.len() + 1);
+        for b in asset.baked_bytes.iter() {
+            prim_views.push(Model3dMeshPrimitiveData {
                 vertex_bytes: &b.vertex_bytes,
                 index_bytes: &b.index_bytes,
                 index_count: b.index_count,
-            })
-            .collect();
+            });
+        }
+        prim_views.push(Model3dMeshPrimitiveData {
+            vertex_bytes: &asset.shadow_prim.vertex_bytes,
+            index_bytes: &asset.shadow_prim.index_bytes,
+            index_count: asset.shadow_prim.index_count,
+        });
 
         let map_wrap = |w: GlWrap| match w {
             GlWrap::Repeat => Model3dAddressMode::Repeat,
@@ -1029,11 +1241,11 @@ impl Model3dTable {
             GlFilter::Nearest => Model3dFilterMode::Nearest,
             GlFilter::Linear => Model3dFilterMode::Linear,
         };
-        let image_views: Vec<Model3dImageData<'_>> = asset
-            .baked
-            .images
-            .iter()
-            .map(|img| match img {
+        let shadow_image_index = asset.baked.images.len();
+        let mut image_views: Vec<Model3dImageData<'_>> =
+            Vec::with_capacity(asset.baked.images.len() + 1);
+        for img in &asset.baked.images {
+            image_views.push(match img {
                 Some(decoded) => Model3dImageData {
                     width: decoded.width,
                     height: decoded.height,
@@ -1044,14 +1256,18 @@ impl Model3dTable {
                     height: 0,
                     rgba_pixels: &[],
                 },
-            })
-            .collect();
+            });
+        }
+        image_views.push(Model3dImageData {
+            width: asset.shadow_image.width,
+            height: asset.shadow_image.height,
+            rgba_pixels: &asset.shadow_image.pixels,
+        });
 
-        let texture_views: Vec<Model3dTextureData> = asset
-            .model
-            .textures
-            .iter()
-            .map(|tex| Model3dTextureData {
+        let mut texture_views: Vec<Model3dTextureData> =
+            Vec::with_capacity(asset.model.textures.len() + 1);
+        for tex in &asset.model.textures {
+            texture_views.push(Model3dTextureData {
                 image_index: tex.image,
                 sampler: Model3dSamplerSpec {
                     wrap_u: map_wrap(tex.sampler.wrap_s),
@@ -1060,25 +1276,38 @@ impl Model3dTable {
                     mag_filter: map_filter(tex.sampler.mag_filter),
                     mipmap_filter: tex.sampler.mipmap_filter.map(map_filter),
                 },
-            })
-            .collect();
+            });
+        }
+        texture_views.push(Model3dTextureData {
+            image_index: shadow_image_index,
+            sampler: Model3dSamplerSpec {
+                wrap_u: Model3dAddressMode::ClampToEdge,
+                wrap_v: Model3dAddressMode::ClampToEdge,
+                min_filter: Model3dFilterMode::Linear,
+                mag_filter: Model3dFilterMode::Linear,
+                mipmap_filter: Some(Model3dFilterMode::Linear),
+            },
+        });
 
-        let draws: Vec<Model3dPassDraw<'_>> = draw_meta
+        let draws: Vec<Model3dPassDraw<'_>> = plan
+            .items
             .iter()
-            .enumerate()
-            .map(|(idx, meta)| Model3dPassDraw {
-                primitive_index: meta.mesh_index,
-                ubo_bytes: &ubo_storage[idx],
-                alpha_blend: meta.alpha_blend,
-                double_sided: meta.double_sided,
-                mirrored: meta.mirrored,
-                sort_depth: meta.sort_depth,
-                dynamic_vertex_bytes: dynamic_vertex_storage[idx].as_deref(),
-                base_color_texture: meta.base_color_texture,
-                metallic_roughness_texture: meta.metallic_roughness_texture,
-                emissive_texture: meta.emissive_texture,
-                normal_texture: meta.normal_texture,
-                occlusion_texture: meta.occlusion_texture,
+            .map(|item| Model3dPassDraw {
+                primitive_index: item.mesh_index,
+                ubo_bytes: &item.ubo_bytes,
+                alpha_blend: item.alpha_blend,
+                double_sided: item.double_sided,
+                mirrored: item.mirrored,
+                sort_depth: item.sort_depth,
+                dynamic_vertex_bytes: item
+                    .dynamic_vertex_slot
+                    .and_then(|slot| plan.dynamic_vertex_streams.get(slot))
+                    .map(Vec::as_slice),
+                base_color_texture: item.base_color_texture,
+                metallic_roughness_texture: item.metallic_roughness_texture,
+                emissive_texture: item.emissive_texture,
+                normal_texture: item.normal_texture,
+                occlusion_texture: item.occlusion_texture,
             })
             .collect();
 
