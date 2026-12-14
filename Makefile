@@ -740,9 +740,9 @@ cpp-compare: cpp-binary-compare cpp-runtime-compare
 # In CI, where nightly is the default toolchain, override with FUZZ_CARGO=cargo.
 FUZZ_DIR ?= fuzz
 FUZZ_CARGO ?= rustup run nightly cargo
-FUZZ_TARGETS ?= fuzz_luau_bytecode_run fuzz_luau_envelope_and_verify fuzz_luau_scriptvm_hostile fuzz_luau_compile
+FUZZ_TARGETS ?= fuzz_import fuzz_runtime fuzz_pointer fuzz_luau_bytecode_run fuzz_luau_envelope_and_verify fuzz_luau_scriptvm_hostile fuzz_luau_compile
 FUZZ_SMOKE_SECONDS ?= 30
-FUZZ_TARGET ?= fuzz_luau_bytecode_run
+FUZZ_TARGET ?= fuzz_runtime
 FUZZ_SECONDS ?= 300
 FUZZ_RSS_LIMIT_MB ?= 4096
 # Per-input wall clock. A libFuzzer -timeout is what turns a hang into a

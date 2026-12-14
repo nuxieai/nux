@@ -374,6 +374,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-engine"
+version = "0.1.0"
+dependencies = [
+ "nux-kernels",
+ "nuxie-luau-vm",
+ "nuxie-model3d",
+ "nuxie-render-api",
+ "nuxie-schema",
+ "taffy",
+]
+
+[[package]]
 name = "nux-kernels"
 version = "0.1.0"
 dependencies = [
@@ -386,6 +398,16 @@ dependencies = [
  "unicode-bidi",
  "unicode-properties",
  "unicode-script",
+]
+
+[[package]]
+name = "nux-riv-convert"
+version = "0.1.0"
+dependencies = [
+ "nux-engine",
+ "nux-kernels",
+ "nuxie-binary",
+ "nuxie-schema",
 ]
 
 [[package]]
@@ -414,6 +436,9 @@ name = "nuxie-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "nux-engine",
+ "nux-riv-convert",
+ "nuxie-binary",
  "nuxie-luau-vm",
  "nuxie-render-api",
  "nuxie-script-signature",
@@ -433,6 +458,15 @@ dependencies = [
 [[package]]
 name = "nuxie-luau-vm"
 version = "0.1.0"
+
+[[package]]
+name = "nuxie-model3d"
+version = "0.1.0"
+dependencies = [
+ "nuxie-image-codec",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nuxie-ore-metal"
