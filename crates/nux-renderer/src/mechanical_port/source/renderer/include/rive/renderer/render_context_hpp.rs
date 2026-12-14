@@ -2157,6 +2157,7 @@ pub struct RenderContext {
     #[cfg(feature = "rive-decoders")]
     pub(crate) m_bitmap_decoder: Option<Box<dyn BitmapDecoderContract>>,
     pub(crate) m_stroke_preparation_scratch: crate::draw::StrokePreparationScratch,
+    pub(crate) m_per_frame_allocator_epoch: u64,
     pub(crate) _pin: PhantomPinned,
     _owner_graph_seal: RenderContextOwnerGraphSeal,
 }
@@ -2310,6 +2311,7 @@ impl RenderContext {
             #[cfg(feature = "rive-decoders")]
             m_bitmap_decoder: None,
             m_stroke_preparation_scratch: crate::draw::StrokePreparationScratch::default(),
+            m_per_frame_allocator_epoch: 1,
             _pin: PhantomPinned,
             _owner_graph_seal: RenderContextOwnerGraphSeal,
         })
@@ -2417,6 +2419,10 @@ impl RenderContext {
             &mut self.m_stroke_preparation_scratch,
             &mut self.members.m_cubic_batch,
         )
+    }
+
+    pub(crate) fn perFrameAllocatorEpoch(&self) -> u64 {
+        self.m_per_frame_allocator_epoch
     }
 
     pub fn parametricSegmentCountsAllocator(&mut self) -> &mut TrivialArrayAllocator<u32, 16> {

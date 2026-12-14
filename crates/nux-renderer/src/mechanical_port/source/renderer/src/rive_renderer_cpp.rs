@@ -1601,7 +1601,38 @@ impl RiveRenderer {
     pub fn implementation_source_identity() -> &'static str {
         "renderer/src/rive_renderer.cpp@0d8bb5a342f84a53119a6817c46ad1739cb7b696"
     }
+    /// Re-materializes per-frame arena `ClipRectInverseMatrix` pointers and
+    /// clears stale `clipID`s if `m_context` recycled its per-frame allocator
+    /// (for example across a mid-frame screen suspend/resume for an offscreen
+    /// `RenderCanvas` pass).
+    unsafe fn sync_frame_allocator_epoch(&mut self) {
+        if self.m_context.is_null() {
+            return;
+        }
+        let epoch = unsafe { (&*self.m_context).perFrameAllocatorEpoch() };
+        if self.m_allocatorEpoch == epoch {
+            return;
+        }
+        self.m_allocatorEpoch = epoch;
+        for state in self.m_renderStateStack.iter_mut() {
+            if !state.clipRectInverseMatrix.is_null() {
+                let fresh_ptr = unsafe {
+                    (&mut *self.m_context).make(gpu::ClipRectInverseMatrix::default())
+                        as *const gpu::ClipRectInverseMatrix
+                };
+                unsafe {
+                    (&mut *(fresh_ptr as *mut gpu::ClipRectInverseMatrix))
+                        .reset(state.clipRectMatrix, state.clipRect);
+                }
+                state.clipRectInverseMatrix = fresh_ptr;
+            }
+        }
+        for clip in self.m_clipStack.iter_mut() {
+            clip.clipID = 0;
+        }
+    }
     pub unsafe fn clipRectImplSource(&mut self, mut rect: Aabb, original_path: &RiveRenderPath) {
+        unsafe { self.sync_frame_allocator_epoch() };
         let state = self.current_state().clone();
         if rect.is_empty_or_nan() {
             self.current_state_mut().overallClipPixelBounds = gpu::IAABB::default();
@@ -1778,6 +1809,7 @@ impl RiveRenderer {
         if draw.is_null() {
             return ApplyClipResult::fullyClipped;
         }
+        unsafe { self.sync_frame_allocator_epoch() };
         let state = self.current_state().clone();
         unsafe {
             (&mut *draw).setClipRect(state.clipRectInverseMatrix, state.overallClipPixelBounds);
