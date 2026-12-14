@@ -222,6 +222,64 @@ pub(crate) type BoxedCallback = Box<dyn Fn(&Lua, Loan<'_>, MultiValue) -> Result
 #[derive(Clone)]
 pub struct Lua(pub(crate) Rc<Shared>, Option<Rc<Owner>>);
 
+/// Weak back-reference stored in `vm.app_data()` so direct `HostCtx` callbacks
+/// can lend the VM back to the facade when invoking host sinks that inspect
+/// `Lua` state.
+struct FacadeHandle(Weak<Shared>);
+
+/// Runs `f` inside the same panic-to-`HostError` boundary used by the facade
+/// callback trampoline so a host panic never unwinds past the interpreter's
+/// frame restoration in unwind builds.
+#[cfg(panic = "unwind")]
+pub(crate) fn run_in_script_boundary<R>(
+    f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
+) -> std::result::Result<R, vm::HostError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "host callback panicked".to_owned()
+            };
+            Err(vm::HostError::raw(format!("rust panic: {message}")))
+        }
+    }
+}
+
+#[cfg(not(panic = "unwind"))]
+pub(crate) fn run_in_script_boundary<R>(
+    f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
+) -> std::result::Result<R, vm::HostError> {
+    f()
+}
+
+/// Temporarily parks `vm` in its owning `Lua` facade slot while `f` runs, so
+/// host callbacks invoked from direct `HostCtx` bindings (such as warning
+/// sinks) can inspect the `Lua` state without hitting "the Lua VM is in use".
+pub(crate) fn with_lent_vm(
+    vm: &mut vm::Vm,
+    f: impl FnOnce(),
+) -> std::result::Result<(), vm::HostError> {
+    let shared = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade());
+    run_in_script_boundary(|| {
+        let mut f = Some(f);
+        if let Some(shared) = shared {
+            let _ = lend(&shared, vm, || {
+                if let Some(f) = f.take() {
+                    f();
+                }
+            });
+        }
+        if let Some(f) = f.take() {
+            f();
+        }
+        Ok(())
+    })
+}
+
 /// Ownership of the VM: dropping the last one closes the [`Shared`].
 pub(crate) struct Owner(Weak<Shared>);
 
@@ -370,6 +428,10 @@ impl Lua {
             userdata_metatables: RefCell::new(HashMap::new()),
             module_error_tops: RefCell::new(HashMap::new()),
             closed: std::cell::Cell::new(false),
+        });
+        let _ = shared.with_vm(|vm| {
+            vm.set_app_data(FacadeHandle(Rc::downgrade(&shared)));
+            Ok(())
         });
         let owner = Rc::new(Owner(Rc::downgrade(&shared)));
         Lua(shared, Some(owner))

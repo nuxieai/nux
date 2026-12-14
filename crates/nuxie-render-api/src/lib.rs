@@ -3133,6 +3133,7 @@ impl std::error::Error for RenderCanvasError {}
 
 trait PersistentFactoryAccess {
     fn with_factory(&self, callback: &mut dyn FnMut(&mut dyn Factory));
+    fn try_with_factory(&self, callback: &mut dyn FnMut(&mut dyn Factory)) -> bool;
 }
 
 struct PersistentFactoryCell<F> {
@@ -3142,6 +3143,14 @@ struct PersistentFactoryCell<F> {
 impl<F: Factory + 'static> PersistentFactoryAccess for PersistentFactoryCell<F> {
     fn with_factory(&self, callback: &mut dyn FnMut(&mut dyn Factory)) {
         callback(&mut *self.factory.borrow_mut());
+    }
+
+    fn try_with_factory(&self, callback: &mut dyn FnMut(&mut dyn Factory)) -> bool {
+        let Ok(mut factory) = self.factory.try_borrow_mut() else {
+            return false;
+        };
+        callback(&mut *factory);
+        true
     }
 }
 
@@ -3205,6 +3214,19 @@ impl PersistentFactoryContext {
             result = Some(callback(factory));
         });
         result.expect("persistent factory callback executes exactly once")
+    }
+
+    /// Runs `callback` on the concrete factory if it is not currently borrowed,
+    /// returning `None` instead of panicking on a conflicting borrow.
+    pub fn try_with_factory<R>(&self, callback: impl FnOnce(&mut dyn Factory) -> R) -> Option<R> {
+        let mut callback = Some(callback);
+        let mut result = None;
+        let ran = self.access.try_with_factory(&mut |factory| {
+            if let Some(callback) = callback.take() {
+                result = Some(callback(factory));
+            }
+        });
+        if ran { result } else { None }
     }
 }
 

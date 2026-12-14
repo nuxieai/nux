@@ -53,19 +53,40 @@ pub(super) fn report_skipped_call(lua: &Lua, call: &'static str, what: &str) {
 /// Logs, once per script line and call, what became of `call` because
 /// `what` holds a number that is not finite.
 pub(super) fn report_non_finite(lua: &Lua, call: &'static str, outcome: &str, what: &str) {
-    let _ = lua.with_vm(|vm| {
-        report_non_finite_vm(vm, call, outcome, what);
-        Ok(())
-    });
+    let pending = lua
+        .with_vm(|vm| Ok(prepare_non_finite_warning(vm, call, outcome, what)))
+        .ok()
+        .flatten();
+    if let Some((logging, message)) = pending {
+        logging.print_warning(message.as_bytes());
+    }
 }
 
 /// Direct `vm::Vm` counterpart of [`report_non_finite`] for `HostCtx` bindings.
+///
+/// Lends `vm` back to its owning `Lua` facade while invoking the warning sink
+/// so host sinks that inspect Lua state during logging do not see the VM as in
+/// use.
 pub(super) fn report_non_finite_vm(
     vm: &mut crate::luau::vm::Vm,
     call: &'static str,
     outcome: &str,
     what: &str,
-) {
+) -> std::result::Result<(), crate::luau::vm::HostError> {
+    let Some((logging, message)) = prepare_non_finite_warning(vm, call, outcome, what) else {
+        return Ok(());
+    };
+    crate::luau::with_lent_vm(vm, || {
+        logging.print_warning(message.as_bytes());
+    })
+}
+
+fn prepare_non_finite_warning(
+    vm: &mut crate::luau::vm::Vm,
+    call: &'static str,
+    outcome: &str,
+    what: &str,
+) -> Option<(LoggingScriptingContext, String)> {
     let location = caller_location_vm(vm);
     let reports = match vm.app_data::<NonFiniteReports>() {
         Some(reports) => (*reports).clone(),
@@ -77,21 +98,19 @@ pub(super) fn report_non_finite_vm(
     };
     {
         let Ok(mut reports) = reports.0.try_borrow_mut() else {
-            return;
+            return None;
         };
         if reports.len() >= MAX_REPORTED_CALLS || !reports.insert((location.clone(), call)) {
-            return;
+            return None;
         }
     }
-    let Some(logging) = vm.app_data::<LoggingScriptingContext>() else {
-        return;
-    };
+    let logging = (*vm.app_data::<LoggingScriptingContext>()?).clone();
     let message = format!(
         "{location}: {call} {outcome}: {what} is not a finite number. \
          A division by a time of 0, such as advance's seconds or the time between two \
          pointer events in one frame, makes one."
     );
-    logging.print_warning(message.as_bytes());
+    Some((logging, message))
 }
 
 /// `script:line` of the Lua code that made the current renderer call, or

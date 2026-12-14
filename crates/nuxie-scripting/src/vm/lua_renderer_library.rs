@@ -124,6 +124,13 @@ impl RendererBindings {
         self.render_context.with_factory(f)
     }
 
+    pub(crate) fn with_factory_borrowed<R>(
+        &self,
+        f: impl FnOnce(&mut dyn RenderFactory) -> Result<R>,
+    ) -> Result<R> {
+        self.render_context.with_factory_borrowed(f)
+    }
+
     pub(crate) fn set_render_context(&self, context: Option<PersistentFactoryContext>) {
         if let Ok(mut routing) = self.routing.try_borrow_mut() {
             routing.render_context = context;
@@ -143,9 +150,7 @@ impl RendererBindings {
         {
             return Some(context);
         }
-        self.render_context
-            .try_with_factory(|factory| factory.render_context())
-            .flatten()
+        self.render_context.try_render_context()
     }
     pub(crate) fn ore_context(&self) -> Option<OreContextHandle> {
         if let Some(context) = self
@@ -160,7 +165,7 @@ impl RendererBindings {
             .try_borrow()
             .ok()
             .and_then(|routing| routing.render_context.clone())
-            .and_then(|mut context| context.ore())
+            .and_then(|context| context.try_with_factory(|factory| factory.ore()).flatten())
     }
     pub(crate) fn deferred_canvas_host(&self) -> Option<DeferredCanvasHostHandle> {
         self.render_context
