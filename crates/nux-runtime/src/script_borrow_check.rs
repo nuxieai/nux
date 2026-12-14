@@ -1,4 +1,4 @@
-//! Legacy `CoreHandle` borrow-check hook retained as a zero-cost no-op for `nuxie-scripting`.
+//! Legacy `CoreHandle` borrow-check hook retained as a zero-cost no-op for `nux-scripting`.
 
 use std::panic::Location;
 

@@ -1,6 +1,6 @@
 //! The lane-6 API's host (docs/luau-safe-vm-embedding-core.md, section
 //! 5.8): everything of lane 6 the core cannot hold as plain data.
-//! [`Vm`] is the core hosted by [`Compat`]: the API `nuxie-scripting` holds.
+//! [`Vm`] is the core hosted by [`Compat`]: the API `nux-scripting` holds.
 //!
 //! - **Host closures** live in a slot store; a closure's native is
 //!   `NativeFn::HostFull(CALL or CALL_K, slot)`, and three fixed table entries

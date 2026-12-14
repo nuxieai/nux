@@ -1,7 +1,7 @@
 # Nuxie scene extensions
 
 These definitions extend the ordinary RIV record stream. They are inputs to
-`nuxie-codegen`, alongside the pinned upstream `dev/defs` directory. They do
+`nux-codegen`, alongside the pinned upstream `dev/defs` directory. They do
 not define a package/archive or duplicate the upstream definitions.
 
 Type keys and property keys are independent namespaces. Allocate both from
@@ -59,7 +59,7 @@ box paint and CSS text (docs/CSS_LAYOUT.md); types 63000–63199 and properties
 other definitions allocate outside those blocks.
 
 The JSON files are authoritative for allocations and defaults. Generate the
-schema with `cargo run -p nuxie-codegen -- --defs <upstream>/dev/defs --out crates/nuxie-schema/src/generated/schema.rs`.
+schema with `cargo run -p nux-codegen -- --defs <upstream>/dev/defs --out crates/nux-schema/src/generated/schema.rs`.
 The optional `--extensions` argument overrides this directory.
 
 Loop, muted, paused and ended are bool fields. Volume, playbackRate, loopStart,
@@ -129,7 +129,7 @@ makes a text run take presses with no listener object, as a box whose
 `LayoutCssStyle` says `pressable` (61110) does: a bound state machine
 instance derives a press group for the run on its glyphs' hit, and reports
 a tap there by the run's name, not the text box's
-(`crates/nuxie-runtime/src/mechanical_port/source/animation/press_group.rs`).
+(`crates/nux-runtime/src/mechanical_port/source/animation/press_group.rs`).
 A run is the innermost pressable around its glyphs, so it takes a press
 before the pressable boxes it is in. A batch writes it with a `Set`, which
 rebuilds so bound machines derive their presses again; a run made by a batch
@@ -162,12 +162,12 @@ The physics form is its `stiffness` (60030), `damping` (60031) and `mass`
 (60032), and a stiffness above 0
 selects it: it plays in real time from its key, and from its rest time holds
 the next key's value until the segment ends. The rest time is
-`nuxie_runtime::spring_interpolator::rest_time`, so the compiler can refuse a
+`nux_runtime::spring_interpolator::rest_time`, so the compiler can refuse a
 gap shorter than it by the same number. A key reads its segment's length for
 the physics form; where an interpolator is used without one (a state
 transition, a converter), the physics form takes its rest time as the
 segment. The formulas are in the property descriptions and in
-`crates/nuxie-runtime/src/spring_interpolator.rs`; all are worked in 64-bit
+`crates/nux-runtime/src/spring_interpolator.rs`; all are worked in 64-bit
 floats. Upstream has no spring: its elastic ring halves every tenth of the
 segment whatever it is asked, and its only other route is a
 ScriptedInterpolator, which needs scripting in the build. Readers without

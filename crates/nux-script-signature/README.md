@@ -21,7 +21,7 @@ single-byte signature mutations, message/context/key mutations, and degenerate
 all-zero/all-0xff inputs:
 
 ```sh
-python3 tools/bazel/runtime.py test -p nuxie-script-signature --lib
+python3 tools/bazel/runtime.py test -p nux-script-signature --lib
 node tools/test-script-signature-wasm.mjs
 ```
 

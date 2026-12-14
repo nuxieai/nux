@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "nux-audio"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "nux-binary"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "nux-schema",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "nux-engine"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "nux-kernels",
  "nux-luau-vm",
@@ -376,8 +376,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-fuzz"
+version = "0.10.0"
+dependencies = [
+ "libfuzzer-sys",
+ "nux-binary",
+ "nux-engine",
+ "nux-luau-vm",
+ "nux-render-api",
+ "nux-riv-convert",
+ "nux-script-signature",
+ "nux-scripting",
+]
+
+[[package]]
 name = "nux-image-codec"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "image-webp",
  "jpeg-decoder",
@@ -387,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "nux-kernels"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "bytemuck",
  "harfrust",
@@ -402,21 +416,21 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-ast"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "nux-luau-common",
 ]
 
 [[package]]
 name = "nux-luau-bytecode"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "nux-luau-common",
 ]
 
 [[package]]
 name = "nux-luau-common"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "libc",
  "smallvec",
@@ -425,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-compiler"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "nux-luau-ast",
  "nux-luau-bytecode",
@@ -434,11 +448,11 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-vm"
-version = "0.1.0"
+version = "0.10.0"
 
 [[package]]
 name = "nux-model3d"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "nux-image-codec",
  "serde",
@@ -447,11 +461,11 @@ dependencies = [
 
 [[package]]
 name = "nux-ore-metal"
-version = "0.1.0"
+version = "0.10.0"
 
 [[package]]
 name = "nux-render-api"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "bytemuck",
  "harfrust",
@@ -463,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "nux-riv-convert"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "nux-binary",
  "nux-engine",
@@ -473,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "nux-runtime"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -500,15 +514,15 @@ dependencies = [
 
 [[package]]
 name = "nux-schema"
-version = "0.1.0"
+version = "0.10.0"
 
 [[package]]
 name = "nux-script-signature"
-version = "0.1.0"
+version = "0.10.0"
 
 [[package]]
 name = "nux-scripting"
-version = "0.1.0"
+version = "0.10.0"
 dependencies = [
  "nux-image-codec",
  "nux-luau-ast",
@@ -521,20 +535,6 @@ dependencies = [
  "nux-runtime",
  "nux-script-signature",
  "serde_json",
-]
-
-[[package]]
-name = "nuxie-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "nux-binary",
- "nux-engine",
- "nux-luau-vm",
- "nux-render-api",
- "nux-riv-convert",
- "nux-script-signature",
- "nux-scripting",
 ]
 
 [[package]]

@@ -86,8 +86,8 @@ if gh release view "${release_tag}" --repo nuxieai/nux >/dev/null 2>&1; then
     exit 5
 fi
 
-notes="$(mktemp "${TMPDIR:-/tmp}/nuxie-android-release-notes.XXXXXX")"
-downloads="$(mktemp -d "${TMPDIR:-/tmp}/nuxie-android-release-download.XXXXXX")"
+notes="$(mktemp "${TMPDIR:-/tmp}/nux-android-release-notes.XXXXXX")"
+downloads="$(mktemp -d "${TMPDIR:-/tmp}/nux-android-release-download.XXXXXX")"
 cleanup() {
     rm -f "${notes}"
     rm -rf "${downloads}"

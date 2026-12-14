@@ -16,7 +16,7 @@
 //! on any failure not listed and on any listed failure that no longer happens.
 //!
 //! Run it with `make luau-abort-gate` (both strategies), or alone with
-//! `python3 tools/bazel/runtime.py test -p nuxie-scripting --test hostile_corpus`
+//! `python3 tools/bazel/runtime.py test -p nux-scripting --test hostile_corpus`
 //! (prefix `NUX_RUNTIME_PANIC=abort` for the abort build). The environment
 //! variable `NUXIE_HOSTILE_FILTER` keeps only the cases whose path contains it.
 #![cfg(all(feature = "luau-host", unix))]

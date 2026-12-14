@@ -1,5 +1,5 @@
 //! The host helpers upstream's `Conformance.test.cpp` installs for single
-//! scripts, written against the `nuxie-luau-vm` embedding API (plan
+//! scripts, written against the `nux-luau-vm` embedding API (plan
 //! `docs/luau-safe-vm-plan.md`, Phase 2 lane 6). Each mirrors its C++
 //! function; where the C++ reads `lua_upvalueindex`, the Rust closure
 //! captures the value instead. A C++ `LUAU_ASSERT` inside a helper becomes

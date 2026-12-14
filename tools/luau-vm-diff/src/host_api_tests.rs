@@ -1,4 +1,4 @@
-//! The embedding API of `nuxie-luau-vm` under real scripts (Phase 2 lane
+//! The embedding API of `nux-luau-vm` under real scripts (Phase 2 lane
 //! 6): the parts the crate's own unit tests cannot reach without a
 //! compiler. The differential side is `host_surface.rs`.
 

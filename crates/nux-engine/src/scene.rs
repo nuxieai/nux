@@ -1057,7 +1057,7 @@ impl Scene {
         leaf_max_bottom
     }
 
-    /// Submit a decoded video frame texture from a platform decoder (`nuxie-video-host`).
+    /// Submit a decoded video frame texture from a platform decoder (`nux-video-host`).
     pub fn submit_video_frame(
         &mut self,
         video_ref: ObjectRef,

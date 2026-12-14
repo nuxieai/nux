@@ -1,5 +1,5 @@
 //! The memory-budget suite (Phase 2, lane 3): every allocating opcode and
-//! builtin of `nuxie-luau-vm`, run under a budget too small for what the
+//! builtin of `nux-luau-vm`, run under a budget too small for what the
 //! script asks for.
 //!
 //! Each case must end in the memory error, returned to the host, with the

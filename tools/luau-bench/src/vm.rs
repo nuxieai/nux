@@ -114,7 +114,7 @@ pub fn by_name(name: &str) -> Option<Box<dyn BenchVm>> {
     }
 }
 
-/// `nuxie-luau-vm` (plan Phase 2, lane 1): the script is compiled by the
+/// `nux-luau-vm` (plan Phase 2, lane 1): the script is compiled by the
 /// vendored compiler with the options the vendored VM's runtime used (every
 /// Luau flag on, optimization 1, debug 1) and runs on the sandboxed main state. Lane 1
 /// has no `os` library, so `os.clock` is a host function installed in an

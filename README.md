@@ -1,4 +1,4 @@
-# Nuxie Runtime
+# Nux Runtime
 
 An independent, pure-Rust interactive graphics runtime compatible with the Rive
 (`.riv`) file format. This project is not affiliated with or endorsed by Rive
@@ -10,15 +10,15 @@ commands, a public Rust API, and a C ABI for embedded SDK integrations.
 
 ## Workspace
 
-- `nuxie`: public Rust API
-- `nuxie-renderer`: default pure-Rust renderer with native and browser backends
-- `nuxie-runtime`: artboard, animation, state-machine, and draw runtime
-- `nuxie-binary`: `.riv` importer
-- `nuxie-render-api`: renderer-neutral traits
-- `nuxie-scripting`: optional pure-Rust Luau integration
+- `nux`: public Rust API
+- `nux-renderer`: default pure-Rust renderer with native and browser backends
+- `nux-runtime`: artboard, animation, state-machine, and draw runtime
+- `nux-binary`: `.riv` importer
+- `nux-render-api`: renderer-neutral traits
+- `nux-scripting`: optional pure-Rust Luau integration
 - `nux-capi`: the sole static-library distribution root, exposing the portable
   C API plus narrow Apple Metal and headless Android Vulkan extensions
-- `nuxie-project-data`: authoring/project conversion kept outside baseline
+- `nux-project-data`: authoring/project conversion kept outside baseline
   runtime closures and composed only into product distribution roots
 
 ## Development
@@ -47,24 +47,24 @@ existing native and browser consumers:
 ```sh
 tools/bazel/runtime.py build -p nux-capi
 tools/bazel/runtime.py test -p nux-capi --lib --test capi
-tools/bazel/runtime.py run -p nuxie-codegen -- --help
+tools/bazel/runtime.py run -p nux-codegen -- --help
 ```
 
-`nuxie-runtime` has two unit test targets over the same crate, each under
-Bazel's default time limit. `nuxie-runtime__oracle_test` runs the oracle
+`nux-runtime` has two unit test targets over the same crate, each under
+Bazel's default time limit. `nux-runtime__oracle_test` runs the oracle
 sweeps, tests over a corpus of scenes, which are marked
-`#[ignore = "oracle: runs in nuxie-runtime__oracle_test"]`; it runs the
-crate's ignored tests (`--ignored`). `nuxie-runtime__unit_test` runs every
+`#[ignore = "oracle: runs in nux-runtime__oracle_test"]`; it runs the
+crate's ignored tests (`--ignored`). `nux-runtime__unit_test` runs every
 other test and leaves the ignored ones out, as it always has. `--lib` and a
 whole-package `test` run both targets, and a name filter
 (`--lib -- some_test_name`) reaches a test in either. A run that asks for
 ignored tests itself (`-- --ignored`, `-- --include-ignored`) runs only
-`nuxie-runtime__unit_test`, which then has them all.
+`nux-runtime__unit_test`, which then has them all.
 
-In `crates/nuxie-runtime/src`, an ignored test takes one of two forms:
+In `crates/nux-runtime/src`, an ignored test takes one of two forms:
 
 - An oracle sweep: `#[ignore = "oracle: <what it sweeps>"]`. It runs in
-  `nuxie-runtime__oracle_test`.
+  `nux-runtime__oracle_test`.
 - Any other ignored test, whether disabled until a fix lands or run only on
   request (such as an upstream hidden sweep):
   `#[cfg_attr(not(nuxie_oracle_tests), ignore = "<why>")]`. It runs in
@@ -75,7 +75,7 @@ target, so the unit test
 `ignore_marks_test::every_ignored_unit_test_is_an_oracle_sweep_or_ignored_in_both_targets`
 fails on it and names the form to use. It reads the files compiled into the
 unit tests: `src`, and the files outside it that a `#[path]` there names.
-Integration tests (`crates/nuxie-runtime/tests/*.rs`) are separate targets
+Integration tests (`crates/nux-runtime/tests/*.rs`) are separate targets
 that never run ignored tests, so a plain `#[ignore]` there is fine.
 `tools/bazel/emit.py` describes the mechanism.
 
@@ -89,7 +89,7 @@ With the installed Nuxie homelab client, compilation and tests use the shared
 pool automatically. Artifact builds download products for the caller's OS;
 Wasm products remain portable. `run` executes remotely only when that tool's
 complete input/output contract is declared. Initially this covers
-`nuxie-codegen` schema generation, `changed-callbacks`, and `fixture` commands.
+`nux-codegen` schema generation, `changed-callbacks`, and `fixture` commands.
 Other tools build remotely, then run their downloaded executable in this
 checkout with the original arguments and environment. This preserves external
 corpus companions, positional directories, native devices, and local outputs

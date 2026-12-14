@@ -1,6 +1,6 @@
 //! Pure CSS layout property keys, Taffy style conversion, replaced-element
 //! sizing, and CSS box paint geometry shared between `nux-engine` and
-//! `nuxie-runtime`.
+//! `nux-runtime`.
 
 pub mod keys;
 pub mod paint;

@@ -1068,7 +1068,7 @@ pub enum BytecodeTrustPolicy {
 impl BytecodeTrustPolicy {
     /// Require a valid libhydrogen signature under `public_key` and `context`
     /// (for example `*b"RiveCode"`), verified via the pure-Rust
-    /// `nuxie-script-signature` verifier on every target.
+    /// `nux-script-signature` verifier on every target.
     pub fn verified_with_public_key(
         public_key: [u8; nux_script_signature::PUBLIC_KEY_BYTES],
         context: [u8; nux_script_signature::CONTEXT_BYTES],

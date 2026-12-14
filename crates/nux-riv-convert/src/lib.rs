@@ -1,6 +1,6 @@
 //! Offline / import-time `.riv` → `NXCB` command-tree converter (`nux-riv-convert`).
 //!
-//! Decodes legacy `.riv` files using `nuxie-binary` and lowers their embedded
+//! Decodes legacy `.riv` files using `nux-binary` and lowers their embedded
 //! assets, scene graphs (shapes, paths, vertices, paints, text, images, bones,
 //! skins, IK/transform constraints, layout boxes, scroll/semantics), linear
 //! animations, and input-driven state machines into standalone `NXCB` command
@@ -151,7 +151,7 @@ impl std::fmt::Display for ConvertError {
 
 impl std::error::Error for ConvertError {}
 
-/// Decode `.riv` bytes via `nuxie-binary` and convert to assets + `NXCB` command trees.
+/// Decode `.riv` bytes via `nux-binary` and convert to assets + `NXCB` command trees.
 pub fn convert_riv_bytes(
     bytes: &[u8],
     options: &ConvertOptions,

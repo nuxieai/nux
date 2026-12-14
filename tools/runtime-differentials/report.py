@@ -15,7 +15,7 @@ from collections import Counter
 from pathlib import Path
 
 
-SCHEMA = "nuxie-runtime-differentials/v1"
+SCHEMA = "nux-runtime-differentials/v1"
 
 
 class ReportError(Exception):

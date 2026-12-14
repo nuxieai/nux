@@ -1,5 +1,5 @@
 //! The VM-facing half of the runner: upstream's `runConformance` harness
-//! (luau-lang/luau `tests/Conformance.test.cpp`) on `nuxie-luau-vm` (plan
+//! (luau-lang/luau `tests/Conformance.test.cpp`) on `nux-luau-vm` (plan
 //! `docs/luau-safe-vm-plan.md`, Phase 2, lane 1).
 //!
 //! What upstream does, and what this does:

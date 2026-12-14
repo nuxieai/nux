@@ -2,7 +2,7 @@
 //! [--verbose]`
 //!
 //! Runs every `DIR/*.luau` case under every compiler profile on
-//! `nuxie-luau-vm` and compares each outcome with its committed snapshot
+//! `nux-luau-vm` and compares each outcome with its committed snapshot
 //! (`DIR/snapshots/<case>.<profile>.txt`, [`luau_vm_diff::snapshot`]), then
 //! checks that the corpus reached every opcode the loader admits.
 //!

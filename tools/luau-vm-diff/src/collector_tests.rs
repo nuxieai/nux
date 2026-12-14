@@ -1,4 +1,4 @@
-//! The incremental collector of `nuxie-luau-vm` under real scripts (Phase
+//! The incremental collector of `nux-luau-vm` under real scripts (Phase
 //! 2, lane 3). The vendored VM's step counts depend on its own object
 //! sizes, so these are checks of this VM alone, not differential cases.
 

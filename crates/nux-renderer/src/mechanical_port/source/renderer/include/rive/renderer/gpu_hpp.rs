@@ -4157,7 +4157,7 @@ pub enum CullFace {
 pub const CullFaceBitCount: u32 = 2;
 
 // include/rive/shapes/paint/blend_mode.hpp (the renderer uses render-api's
-// identically valued BlendMode; nuxie-runtime is only a dev dependency here).
+// identically valued BlendMode; nux-runtime is only a dev dependency here).
 pub const BLEND_MODE_BIT_COUNT: u32 = 5;
 
 pub const PipelineUniqueKeyBitCount: usize = ShaderUniqueKeyBitCount

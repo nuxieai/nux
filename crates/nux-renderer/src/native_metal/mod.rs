@@ -1,6 +1,6 @@
 //! Exact native Metal renderer product adapter.
 //!
-//! This module is the Apple product renderer selected by `nuxie-renderer` and
+//! This module is the Apple product renderer selected by `nux-renderer` and
 //! mechanically preserves the pinned upstream Metal implementation.
 
 #[cfg(test)]

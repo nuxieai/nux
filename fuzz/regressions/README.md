@@ -26,7 +26,7 @@ from `StaticTextSlice::render_data` -> `OutlineGlyph::draw_unhinted` ->
 `load_simple`. The pinned C++ runtime accepts the same glyph and produces an
 empty outline, so the font must stay accepted; the repair is the dependency
 upgrade `skrifa` 0.44.0 -> 0.45.1 (`read-fonts` 0.42.1 on the outline path),
-plus distilled font-fixture unit tests in `crates/nuxie-runtime/src/text.rs`
+plus distilled font-fixture unit tests in `crates/nux-runtime/src/text.rs`
 (`embedded_font_validation_accepts_empty_glyph_with_padding`).
 
 Reproducers (replayed by `make fuzz-regressions` under `fuzz_runtime/`):
@@ -57,7 +57,7 @@ the pinned C++ golden runner renders both with empty outlines (exit 0).
 `fuzz_pointer` finding (first seen on CI run 30750657425, a branch that only
 touched manifest tooling — the crash is input-dependent, not branch-dependent).
 Replaying pointer events after an advance and then drawing panicked at
-`crates/nuxie-runtime/src/draw.rs` `RuntimeTextDrawOwner::retained_frame`:
+`crates/nux-runtime/src/draw.rs` `RuntimeTextDrawOwner::retained_frame`:
 "Text render styles were not rebuilt during component update". A state-machine
 pointer listener / data-bind write runs a property setter
 (`ArtboardInstance::set_string_property` et al.) whose
@@ -73,7 +73,7 @@ built (`text.cpp:845-875`). FIX: `retained_frame` returns the stale retained
 frame and the pending dirt survives for the next component update; the
 scheduling is unchanged. Pinned by the unit test
 `setter_dirt_between_update_and_draw_renders_the_stale_retained_text_frame`
-(`crates/nuxie-runtime/src/draw.rs`), which asserts the stale replay is
+(`crates/nux-runtime/src/draw.rs`), which asserts the stale replay is
 byte-identical to the settled stream and that the next update rebuilds.
 
 Reproducer (replayed by `make fuzz-regressions` under `fuzz_pointer/`):
@@ -100,7 +100,7 @@ Reproducers (now replayed by `make fuzz-regressions` under `fuzz_runtime/`):
 
 - `fuzz_runtime-hang-layout-parent-cycle-min.riv` (39 bytes, minimized) and
   `fuzz_runtime-hang-layout-parent-cycle-orig.riv` (581 bytes, original) —
-  hung in `crates/nuxie-runtime/src/components.rs`
+  hung in `crates/nux-runtime/src/components.rs`
   `runtime_layout_chain_has_layout_component` (and its sibling
   `runtime_constrained_layout_ancestor`), reached from
   `ArtboardInstance::from_graph_with_artboards`. The
@@ -114,14 +114,14 @@ Reproducers (now replayed by `make fuzz-regressions` under `fuzz_runtime/`):
 - `fuzz_pointer-hang-layout-control-parent-cycle.riv` (1,415 bytes, exact
   libFuzzer artifact, SHA-1
   `1e8c0e3e96e386ba46d941499975778cdf67adbf`) — hung in
-  `crates/nuxie-runtime/src/draw.rs`
+  `crates/nux-runtime/src/draw.rs`
   `runtime_layout_control_size_for_path`, reached while preparing path
   geometry after pointer-event replay. Its component-parent chain contains the
   cycle `Shape 1 -> CubicDetachedVertex 53 -> PointsPath 2 -> Shape 1`. The
   topology guards terminated earlier parent-chain queries, but this later
   draw-phase layout-control walk had omitted the same visited-id guard.
 
-C++ parity: the reference `nuxie-runtime` **also hangs** on the original input
+C++ parity: the reference `nux-runtime` **also hangs** on the original input
 (confirmed with the C++ golden runner — it spins in `Artboard::initialize` ->
 `Path::onAddedClean`'s unbounded shape-parent walk). `Component::validate` only
 checks that a parent resolves to a `ContainerComponent`; it does not reject
@@ -138,7 +138,7 @@ golden-compare is unchanged (263/584). See the code comments at each guard site.
 
 RECURRENCE (2026-08-02): the FL-E5 landing (`52411269`) ported
 `Node::markLayoutNodeDirty`'s layout-parent walk into
-`crates/nuxie-runtime/src/layout/layout_node_provider.rs`
+`crates/nux-runtime/src/layout/layout_node_provider.rs`
 `mark_layout_node_dirty` without the visited-id guard. A local timed
 `make fuzz-smoke` mutation run rediscovered the class within 20s: a
 `parentId` cycle hangs the walk, reached from
@@ -152,14 +152,14 @@ SHA-256 `bbc6fcb8047af24df147def96e70c334ae6f964db90cf6a1247e8a8e30f1691a`).
 
 RECURRENCE (2026-07-31): the FL-E3 landing (`93ed556b`) re-ported
 `Path::onAddedClean`'s shape-parent walk into
-`crates/nuxie-runtime/src/artboard.rs`
+`crates/nux-runtime/src/artboard.rs`
 `ArtboardInstance::build_component_occurrence_relations` without the visited-id
 guard, so `fuzz_runtime-hang-layout-parent-cycle-orig.riv` hung again (all
 `sample` frames inside that walk). Fixed by adding the guard there plus two
 sibling FL-E walks found by audit: the IK FK-chain walk in the same function
 (a bone parent cycle re-registered a peer constraint and tripped the
 uniqueness assert — a panic, same malformed-cycle class) and the
-Shape-parent walk in `crates/nuxie-runtime/src/shapes/parametric_path.rs`
+Shape-parent walk in `crates/nux-runtime/src/shapes/parametric_path.rs`
 `property_changed`. A 694-byte mutation-found sibling of the orig input
 (SHA-1 `9cbbb28260aff66f649225862c816dae8163a981`) hung identically pre-fix;
 it was not preserved, and post-fix `make fuzz-smoke` runs clean.

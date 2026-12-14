@@ -1,4 +1,4 @@
-//! Exact-source renderer implementations behind the `nuxie-render-api` trait boundary.
+//! Renderer implementations behind the `nux-render-api` trait boundary.
 //!
 //! Every product renderer is selected explicitly. This crate contains no
 //! legacy Rust-WGPU renderer and does not provide automatic backend fallback.

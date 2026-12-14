@@ -933,7 +933,7 @@ typedef struct NuxImageSampler {
 } NuxImageSampler;
 
 /**
- * Caller-provided render vtable mirroring the nuxie-render-api traits.
+ * Caller-provided render vtable mirroring the nux-render-api traits.
  *
  * Handles are opaque `uint64_t` values chosen by the caller; `0` is passed
  * for "no object" (for example a cleared shader). Transform arguments point

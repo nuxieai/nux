@@ -24,8 +24,8 @@ Copyright (c) Pawel Jankiewicz
 
 Source: https://github.com/pjankiewicz/luaur
 
-In-workspace fork in `crates/nuxie-luau-ast`, `crates/nuxie-luau-bytecode`,
-`crates/nuxie-luau-common` and `crates/nuxie-luau-compiler` (derived from
+In-workspace fork in `crates/nux-luau-ast`, `crates/nux-luau-bytecode`,
+`crates/nux-luau-common` and `crates/nux-luau-compiler` (derived from
 crates.io 0.1.8, upstream commit `f0eac7f7cce691d0cdb0b93c3eef9d599f71d739`).
 
 ## Luau and Lua
@@ -136,7 +136,7 @@ incorporated in libhydrogen `impl/x25519.h`).
 
 Source: https://github.com/jedisct1/libhydrogen
 
-`crates/nuxie-script-signature/src/lib.rs` is a pure-Rust translation of
+`crates/nux-script-signature/src/lib.rs` is a pure-Rust translation of
 libhydrogen's signature verifier (`impl/gimli-core/portable.h`, `impl/hash.h`,
 `impl/sign.h`, and `impl/x25519.h`). The locked `libhydrogen` crate remains a
 native dev-dependency oracle for differential verification tests.
@@ -168,7 +168,7 @@ Two packages are used unchanged from crates.io:
 
 Source for binary releases: the complete source of the four vendored
 packages, including Nuxie's changes, is published in this repository,
-https://github.com/nuxieai/nuxie-runtime, in the `vendor/` folders listed
+https://github.com/nuxieai/nux, in the `vendor/` folders listed
 above, at the Git tag of each release (`apple-runtime-v*` and
 `android-runtime-v*`). Nuxie's changes to those files are made available under
 the Mozilla Public License 2.0. They are summarized in each folder's

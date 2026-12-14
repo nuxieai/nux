@@ -4,7 +4,7 @@
 /bazel-bin
 /bazel-out
 /bazel-testlogs
-/bazel-nuxie-runtime
+/bazel-nux
 /build/bazel-config/
 /vendor/*/target/
 /fixtures/**/*.riv

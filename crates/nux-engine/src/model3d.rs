@@ -1,5 +1,5 @@
 //! Flat DOD table (`Model3dTable`) for native `<model3d>` drawables (`63014`)
-//! backed by `nuxie-model3d` (pure-Rust GLB parser, pose evaluator, and orbit physics).
+//! backed by `nux-model3d` (pure-Rust GLB parser, pose evaluator, and orbit physics).
 //!
 //! Zero idle cost when static (`autoRotateSpeed == 0`, no active orbit inertia,
 //! and no playing `animationClip`).
@@ -536,7 +536,7 @@ impl Model3dTable {
         if !m.orbit_enabled || viewport_height <= 0.0 {
             return false;
         }
-        // Full drag across viewport height = 360 deg turn (matching nuxie-model3d::orbit).
+        // Full drag across viewport height = 360 deg turn (matching nux-model3d::orbit).
         let deg_per_px = 360.0 / viewport_height;
         let dyaw = dx_px * deg_per_px;
         let dpitch = dy_px * deg_per_px;

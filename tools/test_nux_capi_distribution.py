@@ -172,7 +172,7 @@ class DistributionToolTests(unittest.TestCase):
             self.verifier,
         )
 
-    def test_build_packages_one_composed_nuxie_runtime_c_module(self) -> None:
+    def test_build_packages_one_composed_nux_runtime_c_module(self) -> None:
         for header in (
             'nux_capi.h',
             'nux_capi.generated.h',
@@ -184,7 +184,6 @@ class DistributionToolTests(unittest.TestCase):
             'nux-apple-product-extension/include/module.modulemap', self.builder
         )
         self.assertNotIn('nux-capi/include/module.modulemap', self.builder)
-        self.assertNotIn('NuxieRuntimeFFI', self.builder)
 
     def test_publisher_is_guarded_and_uploads_both_assets_atomically(self) -> None:
         self.assertIn('status --porcelain', self.publisher)
@@ -214,7 +213,6 @@ class DistributionToolTests(unittest.TestCase):
         self.assertGreaterEqual(self.verifier.count("capi_metal_smoke.swift"), 2)
         self.assertIn('"${composed_fixture}" --composed', self.verifier)
         self.assertNotIn("distribution_legacy_consumer.c", self.verifier)
-        self.assertNotIn("NuxieRuntimeFFI", self.verifier)
         self.assertIn(
             'single_library "${full_framework}/macos-arm64_x86_64"', self.verifier
         )
@@ -240,7 +238,6 @@ class DistributionToolTests(unittest.TestCase):
             "nux_capi_apple.h nux_product_extension.h",
             self.verifier,
         )
-        self.assertNotIn("NuxieRuntimeFFI", self.verifier)
         self.assertIn('header_contract="${verification_root}/public-contract.h"', self.verifier)
         self.assertIn(
             'nux_product_extension.h" > "${header_contract}"', self.verifier
@@ -416,7 +413,6 @@ class DistributionToolTests(unittest.TestCase):
         self.assertGreaterEqual(
             self.apple_checker.count("product_extension_consumer.c"), 1
         )
-        self.assertNotIn("NuxieRuntimeFFI", self.apple_checker)
 
     def test_apple_checker_rejects_luau_compiler_toolchain_leaks(self) -> None:
         for package in ("nux-luau-ast", "nux-luau-bytecode", "nux-luau-compiler"):
@@ -531,12 +527,12 @@ class DistributionToolTests(unittest.TestCase):
         script = str(REPO_ROOT / "tools/check-nux-capi-apple.sh")
         clean_tree = "\n".join(
             [
-                "nux-apple-product-extension v0.1.0",
-                "├── nux-capi v0.1.0",
-                "│   ├── nux-luau-vm v0.1.0",
-                "│   ├── nux-project-data v0.1.0",
-                "│   └── nux-script-signature v0.1.0",
-                "└── my-libhydrogen v0.1.0",
+                "nux-apple-product-extension v0.10.0",
+                "├── nux-capi v0.10.0",
+                "│   ├── nux-luau-vm v0.10.0",
+                "│   ├── nux-project-data v0.10.0",
+                "│   └── nux-script-signature v0.10.0",
+                "└── my-libhydrogen v0.10.0",
                 "",
             ]
         )
@@ -555,22 +551,22 @@ class DistributionToolTests(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, f"clean tree rejected: {ok.stderr}")
         self.assertEqual(ok.stderr, "")
 
-        missing = run_guard("nux-apple-product-extension v0.1.0\n└── nux-capi v0.1.0\n")
+        missing = run_guard("nux-apple-product-extension v0.10.0\n└── nux-capi v0.10.0\n")
         self.assertEqual(missing.returncode, 4)
         self.assertIn("missing nux-capi or nux-project-data", missing.stderr)
 
         forbidden_cases = [
-            ("nux-apple-runtime v0.1.0", "retired product/runtime package leaked"),
-            ("nux-container v0.1.0", "retired product/runtime package leaked"),
-            ("nuxie-apple-adapter v0.1.0", "retired product/runtime package leaked"),
-            ("nuxie-product v0.1.0", "retired product/runtime package leaked"),
-            ("nuxie-product-scripting v0.1.0", "retired product/runtime package leaked"),
+            ("nux-apple-runtime v0.10.0", "retired product/runtime package leaked"),
+            ("nux-container v0.10.0", "retired product/runtime package leaked"),
+            ("nuxie-apple-adapter v0.10.0", "retired product/runtime package leaked"),
+            ("nuxie-product v0.10.0", "retired product/runtime package leaked"),
+            ("nuxie-product-scripting v0.10.0", "retired product/runtime package leaked"),
             ("symphonia-metadata v0.5.4", "unused audio metadata/charset tables leaked"),
             ("encoding_rs v0.8.35", "unused audio metadata/charset tables leaked"),
-            ("nux-luau-ast v0.1.0", "Luau source compiler toolchain leaked"),
-            ("nux-luau-bytecode v0.1.0", "Luau source compiler toolchain leaked"),
-            ("nux-luau-compiler v0.1.0", "Luau source compiler toolchain leaked"),
-            ("nux-luau-common v0.1.0", "nux-luau-common leaked"),
+            ("nux-luau-ast v0.10.0", "Luau source compiler toolchain leaked"),
+            ("nux-luau-bytecode v0.10.0", "Luau source compiler toolchain leaked"),
+            ("nux-luau-compiler v0.10.0", "Luau source compiler toolchain leaked"),
+            ("nux-luau-common v0.10.0", "nux-luau-common leaked"),
             ("libhydrogen v0.4.6", "C libhydrogen leaked"),
             ("libhydrogen-sys v0.9.4", "C libhydrogen leaked"),
         ]

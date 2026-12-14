@@ -24,7 +24,7 @@ const VECTOR_INSTANCE_METHODS: [&str; 9] = [
 
 type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
 
-// Coarsely translated from nuxie-runtime/src/lua/math/lua_vec2d.cpp. The C++
+// Coarsely translated from nux-runtime/src/lua/math/lua_vec2d.cpp. The C++
 // API is a static-method table; __call retains the constructor shape exposed
 // by the initial Rust scripting seam.
 pub(super) fn install_vector_global(lua: &Lua) -> Result<()> {

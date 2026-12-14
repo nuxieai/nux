@@ -45,7 +45,7 @@ mod hostile_input_tests {
 }
 
 /// The host compiler (`luaur-common`'s tables) and the device tables
-/// (`nuxie-luau-vm`'s) must not drift: entry by entry, every opcode number,
+/// (`nux-luau-vm`'s) must not drift: entry by entry, every opcode number,
 /// name and length and every tag the validator reads agree.
 #[cfg(all(test, feature = "compiler"))]
 mod compiler_table_tests {

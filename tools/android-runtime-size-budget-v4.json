@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "releaseTag": "android-runtime-v0.1.0",
+  "releaseTag": "android-runtime-v0.10.0",
   "maximums": {
     "archiveBytes": 16777216,
     "expandedBytes": 48234496,

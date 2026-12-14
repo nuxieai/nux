@@ -1,6 +1,6 @@
 # Runtime differential fingerprints
 
-The runtime parity lanes publish `nuxie-runtime-differentials/v1` JSON under
+The runtime parity lanes publish `nux-runtime-differentials/v1` JSON under
 `target/runtime-differentials/`. These reports are inventory artifacts, not a
 second source of truth: successful reports follow the owning golden or silver
 validation, while failed reports retain the gate's non-zero status and

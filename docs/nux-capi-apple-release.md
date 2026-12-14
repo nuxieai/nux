@@ -1,6 +1,6 @@
-# Nuxie runtime C distribution
+# Nux runtime C distribution
 
-The 1.3.0 release moves shipping playback onto the flat `nux-engine` runtime (retiring `mechanical_port`), adds declarative shader effects and multi-pass `@pass` DAG rendering with `ShaderDrawable` depth buffers, per-glyph and stroked-shape `ShaderPaint` metadata, `MotionTable` tracks, PBR `Model3d` playback and `Model3dAsset` C-API support, and expanded host driver, keyed list, video, and nested artboard controls. It preserves ABI v4 and existing scene handles.
+The 0.10.0 release moves shipping playback onto the flat `nux-engine` runtime (retiring `mechanical_port`), adds declarative shader effects and multi-pass `@pass` DAG rendering with `ShaderDrawable` depth buffers, per-glyph and stroked-shape `ShaderPaint` metadata, `MotionTable` tracks, PBR `Model3d` playback and `Model3dAsset` C-API support, and expanded host driver, keyed list, video, and nested artboard controls. It preserves ABI v4 and existing scene handles.
 
 The 1.2.0 release plays Magic Move in place: a Screen change flies matched elements, texts, images, videos and component placements inside the live scene, read from the in-place file format the Nuxie compiler writes. Scripting runs on the new memory-safe Luau VM. It preserves ABI v4 and existing scene handles.
 
@@ -13,12 +13,12 @@ entrypoint. A single immutable source revision produces five thin static
 libraries.
 Those exact libraries are reused in two archives:
 
-- `NuxieRuntime.xcframework.zip` contains iOS device, universal iOS simulator,
+- `NuxRuntime.xcframework.zip` contains iOS device, universal iOS simulator,
   and universal macOS libraries.
-- `NuxieRuntime-iOS.xcframework.zip` contains the same iOS device and simulator
+- `NuxRuntime-iOS.xcframework.zip` contains the same iOS device and simulator
   libraries, without copying the macOS slices into an iOS SDK dependency.
 
-Both archives expose exactly one Clang module, `NuxieRuntimeC`, backed by five
+Both archives expose one Clang module, `NuxRuntimeC`, backed by five
 headers: the module map, product-extension umbrella header, baseline umbrella
 header, generated portable header, and narrow Apple extension header. The
 exported ABI is the union of three disjoint symbol partitions: portable, Apple
@@ -34,7 +34,7 @@ render-demand, revision, and optional monotonic-deadline facts, and
 occurrence revision. A successful Apple `Presented` disposition performs that
 acknowledgement automatically; skipped or failed presentations preserve the
 render demand. Both packaged C and Swift consumers compile and link these
-symbols from `NuxieRuntimeC`.
+symbols from `NuxRuntimeC`.
 
 The distribution has no product lifecycle runtime or migration facade. The
 upper leaf installs only the authored-data converter registry before delegating
