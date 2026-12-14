@@ -92,8 +92,10 @@ export function createAudioHost(kernelURL,options={}) {
     }
     function hashSeed() {
         const words=new Uint32Array(4);
-        if(globalThis.crypto?.getRandomValues)globalThis.crypto.getRandomValues(words);
-        else for(let i=0;i<4;i++)words[i]=(Math.random()*0x100000000)>>>0;
+        try {
+            if(globalThis.crypto?.getRandomValues){globalThis.crypto.getRandomValues(words);return Array.from(words);}
+        }catch{}
+        for(let i=0;i<4;i++)words[i]=(Math.random()*0x100000000)>>>0;
         return Array.from(words);
     }
     function call(r) {
@@ -111,9 +113,10 @@ export function createAudioHost(kernelURL,options={}) {
         if(action==='start') {
             const o=ensure();
             const format=processorFormat(o,r.format);
+            const seed=r.hashSeed??hashSeed();
             const holds=r.input?.holds??[];holds.forEach(h=>shared.get(h));holds.forEach(h=>shared.retain(h));
             const id=nextId++,p={id,generation:o.generation,state:'starting',error:null,logs:[],logBytes:0,holds,owner:r.owner};processors.set(id,p);
-            const request={...r,format,hashSeed:r.hashSeed??hashSeed()};delete request.op;
+            const request={...r,format,hashSeed:seed};delete request.op;
             o.ready.then(module=>{
                 if(!module||p.state!=='starting'||disposed||o.ended||output!==o)return;
                 o.node.port.postMessage({kind:'start',id,module,shared:shared.export(holds),request});

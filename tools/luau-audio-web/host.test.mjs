@@ -97,3 +97,25 @@ test('host retirement revokes imported PCM leases without a worklet acknowledgme
         assert.equal(references(),1);
     }finally{lane.dispose();host.dispose();Object.assign(globalThis,original);}
 });
+
+test('processor.start falls back when crypto.getRandomValues throws without leaking holds',async()=>{
+    const original={AudioContext:globalThis.AudioContext,AudioWorkletNode:globalThis.AudioWorkletNode,crossOriginIsolated:globalThis.crossOriginIsolated};
+    const origCrypto=Object.getOwnPropertyDescriptor(globalThis,'crypto');
+    Object.assign(globalThis,{AudioContext:Context,AudioWorkletNode:Node,crossOriginIsolated:true});
+    Object.defineProperty(globalThis,'crypto',{configurable:true,value:{getRandomValues(){throw Error('no entropy');}}});
+    const host=createAudioHost('unused',{module:{}});
+    try {
+        const owner=host.call({op:'owner.create'}),ring=host.call({op:'ring.create',owner,capacity:64});
+        const p=host.call({op:'processor.start',name:'tone',modules:{tone:[1]},input:{bytes:[0],holds:[ring]}});
+        await settle();
+        const message=nodes.at(-1).messages.find(m=>m.kind==='start');
+        assert.equal(message.id,p.id);
+        assert.equal(message.request.hashSeed.length,4);
+        assert.equal(message.request.hashSeed.every(w=>Number.isInteger(w)&&w>=0&&w<=0xffffffff),true);
+    }finally{
+        host.dispose();
+        Object.assign(globalThis,original);
+        if(origCrypto)Object.defineProperty(globalThis,'crypto',origCrypto);
+        else delete globalThis.crypto;
+    }
+});

@@ -21,9 +21,11 @@ export const MODULE_STAGE_CHUNK_BYTES = 512 * 1024;
 export function stageModules(exports,modules,chunkBytes=MODULE_STAGE_CHUNK_BYTES) {
     for(const [name,raw] of Object.entries(modules??{})) {
         const bytes=Array.isArray(raw)?raw:Array.from(raw??[]);
-        if(bytes.length===0){request(exports,{op:'stage_module',name,bytes:[],reset:true});continue;}
+        if(bytes.length===0){request(exports,{op:'stage_module',name,bytes:[],reset:true,totalBytes:0});continue;}
         for(let offset=0;offset<bytes.length;offset+=chunkBytes) {
-            request(exports,{op:'stage_module',name,bytes:bytes.slice(offset,offset+chunkBytes),reset:offset===0});
+            const req={op:'stage_module',name,bytes:bytes.slice(offset,offset+chunkBytes),reset:offset===0};
+            if(offset===0)req.totalBytes=bytes.length;
+            request(exports,req);
         }
     }
 }
