@@ -1017,6 +1017,38 @@ pub trait ModuleHooks {
     fn on_module_error(&self, _module_thread: &Thread) {}
 }
 
+/// Batch script asset entry carrying an optional 64-byte signed-content
+/// signature so hosts using [`BytecodeTrustPolicy::RequireVerified`] can
+/// register verified protocol and utility `ScriptAsset` batches without
+/// breaking the unsigned [`ScriptAssetRegistration`] contract.
+pub struct SignedScriptAssetRegistration<'a> {
+    pub name: &'a str,
+    pub bytecode: &'a [u8],
+    pub signature: Option<&'a [u8; crate::envelope::SIGNATURE_SIZE]>,
+    pub is_protocol: bool,
+    pub missing_dependencies: Vec<String>,
+}
+
+impl<'a> SignedScriptAssetRegistration<'a> {
+    /// Parse a raw `.riv` `ScriptAsset` signed-content payload into a batch
+    /// registration entry preserving its optional signature for verification.
+    pub fn from_payload(
+        name: &'a str,
+        payload: &'a [u8],
+        is_protocol: bool,
+        missing_dependencies: Vec<String>,
+    ) -> std::result::Result<Self, crate::envelope::EnvelopeError> {
+        let envelope = SignedContent::parse(payload)?;
+        Ok(Self {
+            name,
+            bytecode: envelope.content,
+            signature: envelope.signature,
+            is_protocol,
+            missing_dependencies,
+        })
+    }
+}
+
 /// Callback verifying `(signature, bytecode)` for [`BytecodeTrustPolicy::RequireVerified`].
 pub type BytecodeSignatureVerifier =
     Arc<dyn Fn(&[u8; crate::envelope::SIGNATURE_SIZE], &[u8]) -> bool + Send + Sync>;
@@ -1218,7 +1250,6 @@ mod lifecycle_tests {
             &[nuxie_runtime::ScriptAssetRegistration {
                 name: "batch_unsigned",
                 bytecode: &bytecode,
-                signature: None,
                 is_protocol: false,
                 missing_dependencies: Vec::new(),
             }],
@@ -1233,41 +1264,38 @@ mod lifecycle_tests {
         );
 
         let bad_sig = [0xCDu8; crate::envelope::SIGNATURE_SIZE];
-        let bad_batch = RuntimeScriptingVm::register_script_assets(
-            &vm_ctor,
-            &[nuxie_runtime::ScriptAssetRegistration {
-                name: "batch_bad_sig",
-                bytecode: &bytecode,
-                signature: Some(&bad_sig),
-                is_protocol: false,
-                missing_dependencies: Vec::new(),
-            }],
-        );
+        let bad_batch = vm_ctor.register_signed_script_assets(&[SignedScriptAssetRegistration {
+            name: "batch_bad_sig",
+            bytecode: &bytecode,
+            signature: Some(&bad_sig),
+            is_protocol: false,
+            missing_dependencies: Vec::new(),
+        }]);
         assert!(
             !bad_batch[0].completed && bad_batch[0].error.is_some(),
-            "register_script_assets must reject forged signatures under RequireVerified"
+            "register_signed_script_assets must reject forged signatures under RequireVerified"
         );
 
         let protocol_bytecode = crate::luau::compile(b"return function() return {} end")?;
-        let signed_batch = RuntimeScriptingVm::register_script_assets(
-            &vm_ctor,
-            &[
-                nuxie_runtime::ScriptAssetRegistration {
-                    name: "batch_signed_util",
-                    bytecode: &bytecode,
-                    signature: Some(&expected_sig),
-                    is_protocol: false,
-                    missing_dependencies: Vec::new(),
-                },
-                nuxie_runtime::ScriptAssetRegistration {
-                    name: "batch_signed_proto",
-                    bytecode: &protocol_bytecode,
-                    signature: Some(&expected_sig),
-                    is_protocol: true,
-                    missing_dependencies: Vec::new(),
-                },
-            ],
-        );
+        let mut signed_protocol_payload = vec![0x80u8];
+        signed_protocol_payload.extend_from_slice(&expected_sig);
+        signed_protocol_payload.extend_from_slice(&protocol_bytecode);
+        let signed_batch = vm_ctor.register_signed_script_assets(&[
+            SignedScriptAssetRegistration::from_payload(
+                "batch_signed_util",
+                &signed_payload,
+                false,
+                Vec::new(),
+            )
+            .expect("valid signed utility envelope"),
+            SignedScriptAssetRegistration::from_payload(
+                "batch_signed_proto",
+                &signed_protocol_payload,
+                true,
+                Vec::new(),
+            )
+            .expect("valid signed protocol envelope"),
+        ]);
         assert!(
             signed_batch[0].completed && signed_batch[0].error.is_none(),
             "signed utility module must register under RequireVerified: {:?}",
@@ -3227,6 +3255,16 @@ impl ScriptVm {
         );
         exit_script_call_gpu_scope(&self.lua, &scope);
         self.track_resource_result(result)
+    }
+
+    /// Register a batch of `ScriptAsset` entries that carry optional signed
+    /// envelope signatures, enforcing [`BytecodeTrustPolicy`] for both utility
+    /// modules and protocol generators.
+    pub fn register_signed_script_assets(
+        &self,
+        scripts: &[SignedScriptAssetRegistration<'_>],
+    ) -> Vec<ScriptAssetRegistrationResult> {
+        native_registration::register_signed(self, scripts)
     }
 
     /// Load a raw `ScriptAsset` payload as it appears in a `.riv` file:
