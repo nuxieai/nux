@@ -183,8 +183,8 @@ impl WebGl2ProductBackend {
             unsafe {
                 Pin::get_unchecked_mut(self.context_pin()).flushExecutable(&resources);
             }
-            self.implementation_mut().unbindGLInternalResources();
         }
+        self.implementation_mut().unbindGLInternalResources();
         if readback {
             unsafe { &mut *self.target.get() }.bindDestinationFramebuffer(GL_READ_FRAMEBUFFER);
         }
@@ -266,7 +266,8 @@ impl ExactSourceBackend for WebGl2ProductBackend {
         unsafe {
             Pin::get_unchecked_mut(self.context_pin()).flushExecutable(&resources);
         }
-        self.implementation_mut().unbindGLInternalResources();
+        // Keep internal tessellation/gradient/feather textures bound so the
+        // offscreen RenderCanvas pass executing while suspended can sample them.
         self.screen_suspended = true;
         Ok(true)
     }
