@@ -1123,11 +1123,78 @@ fn resizeSampledRenderTexture(
     *viewSlot = makeView(slot);
 }
 
+fn invalidate_cached_flush_bind_groups(context: &RenderContextWebGPUImpl) {
+    context.m_cachedFlushBindGroups.borrow_mut().clear();
+}
+
+const MAX_CACHED_FLUSH_BIND_GROUPS: usize = 64;
+
+fn cached_flush_bind_group(
+    context: &RenderContextWebGPUImpl,
+    layout: super::webgpu_decl::WGPUBindGroupLayout,
+    entries: &[WGPUBindGroupEntry],
+) -> BindGroup {
+    if entries.len() > 9 {
+        let mut descriptor = WGPUBindGroupDescriptor::default();
+        descriptor.layout = layout;
+        descriptor.entryCount = entries.len();
+        descriptor.entries = entries.as_ptr();
+        return unsafe { context.m_device.CreateBindGroup(&descriptor) };
+    }
+    let mut key_entries = [(0u32, 0usize, 0u64, 0u64, 0usize, 0usize); 9];
+    for (idx, entry) in entries.iter().enumerate() {
+        key_entries[idx] = (
+            entry.binding,
+            entry.buffer as usize,
+            entry.offset,
+            entry.size,
+            entry.sampler as usize,
+            entry.textureView as usize,
+        );
+    }
+    let key = (layout as usize, entries.len() as u8, key_entries);
+    {
+        let cache = context.m_cachedFlushBindGroups.borrow();
+        if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
+            return existing.clone();
+        }
+    }
+    let mut descriptor = WGPUBindGroupDescriptor::default();
+    descriptor.layout = layout;
+    descriptor.entryCount = entries.len();
+    descriptor.entries = entries.as_ptr();
+    let created = unsafe { context.m_device.CreateBindGroup(&descriptor) };
+    let mut cache = context.m_cachedFlushBindGroups.borrow_mut();
+    if cache.len() >= MAX_CACHED_FLUSH_BIND_GROUPS {
+        cache.remove(0);
+    }
+    cache.push((key, created.clone()));
+    created
+}
+
+fn next_atomic_backing_allocation(current_allocated: u64, required: u64) -> Option<u64> {
+    if required == 0 {
+        return (current_allocated != 0).then_some(0);
+    }
+    if required <= current_allocated && required.saturating_mul(4) >= current_allocated {
+        return None;
+    }
+    let target = if required > current_allocated {
+        required
+            .saturating_add(required / 4)
+            .next_multiple_of(4096)
+    } else {
+        required.next_multiple_of(4096)
+    };
+    Some(target)
+}
+
 pub(crate) fn resizeGradientTexture(
     context: &mut RenderContextWebGPUImpl,
     width: u32,
     height: u32,
 ) {
+    invalidate_cached_flush_bind_groups(context);
     resizeSampledRenderTexture(
         &context.m_device,
         &mut context.m_gradientTexture,
@@ -1143,6 +1210,7 @@ pub(crate) fn resizeTessellationTexture(
     width: u32,
     height: u32,
 ) {
+    invalidate_cached_flush_bind_groups(context);
     resizeSampledRenderTexture(
         &context.m_device,
         &mut context.m_tessVertexTexture,
@@ -1158,6 +1226,7 @@ pub(crate) fn resizeFeatherAtlasTexture(
     width: u32,
     height: u32,
 ) {
+    invalidate_cached_flush_bind_groups(context);
     resizeSampledRenderTexture(
         &context.m_device,
         &mut context.m_featherAtlasTexture,
@@ -1174,13 +1243,20 @@ pub(crate) fn resizeAtomicCoverageBacking(
     height: u32,
 ) {
     const BUFFER_IMAGE_TILE_SIZE: u64 = 32;
-    context.m_atomicPLSBackingBufferSize = u64::from(height)
+    let required = u64::from(height)
         .next_multiple_of(BUFFER_IMAGE_TILE_SIZE)
         * u64::from(width).next_multiple_of(BUFFER_IMAGE_TILE_SIZE)
         * std::mem::size_of::<u32>() as u64;
-    *context.m_atomicPLSColorBuffer = Buffer::default();
-    *context.m_atomicPLSClipBuffer = Buffer::default();
-    *context.m_atomicPLSCoverageBuffer = Buffer::default();
+    context.m_atomicPLSBackingBufferSize = required;
+    if let Some(next_allocated) =
+        next_atomic_backing_allocation(context.m_atomicPLSAllocatedBufferSize, required)
+    {
+        invalidate_cached_flush_bind_groups(context);
+        context.m_atomicPLSAllocatedBufferSize = next_allocated;
+        *context.m_atomicPLSColorBuffer = Buffer::default();
+        *context.m_atomicPLSClipBuffer = Buffer::default();
+        *context.m_atomicPLSCoverageBuffer = Buffer::default();
+    }
 }
 
 fn atomicPLSBuffer(device: &Device, slot: &mut Buffer, size: u64) -> Buffer {
@@ -1194,26 +1270,35 @@ fn atomicPLSBuffer(device: &Device, slot: &mut Buffer, size: u64) -> Buffer {
 }
 
 pub(crate) fn atomicPLSColorBuffer(context: &mut RenderContextWebGPUImpl) -> Buffer {
+    let size = context
+        .m_atomicPLSAllocatedBufferSize
+        .max(context.m_atomicPLSBackingBufferSize);
     atomicPLSBuffer(
         &context.m_device,
         &mut context.m_atomicPLSColorBuffer,
-        context.m_atomicPLSBackingBufferSize,
+        size,
     )
 }
 
 pub(crate) fn atomicPLSClipBuffer(context: &mut RenderContextWebGPUImpl) -> Buffer {
+    let size = context
+        .m_atomicPLSAllocatedBufferSize
+        .max(context.m_atomicPLSBackingBufferSize);
     atomicPLSBuffer(
         &context.m_device,
         &mut context.m_atomicPLSClipBuffer,
-        context.m_atomicPLSBackingBufferSize,
+        size,
     )
 }
 
 pub(crate) fn atomicPLSCoverageBuffer(context: &mut RenderContextWebGPUImpl) -> Buffer {
+    let size = context
+        .m_atomicPLSAllocatedBufferSize
+        .max(context.m_atomicPLSBackingBufferSize);
     atomicPLSBuffer(
         &context.m_device,
         &mut context.m_atomicPLSCoverageBuffer,
-        context.m_atomicPLSBackingBufferSize,
+        size,
     )
 }
 
@@ -1257,6 +1342,7 @@ pub(crate) fn newContext(
         m_gaussianIntegralTexture: std::mem::ManuallyDrop::new(WagyuTexture::default()),
         m_gaussianIntegralTextureView: std::mem::ManuallyDrop::new(TextureView::default()),
         m_atomicPLSBackingBufferSize: 0,
+        m_atomicPLSAllocatedBufferSize: 0,
         m_atomicPLSColorBuffer: std::mem::ManuallyDrop::new(Buffer::default()),
         m_atomicPLSClipBuffer: std::mem::ManuallyDrop::new(Buffer::default()),
         m_atomicPLSCoverageBuffer: std::mem::ManuallyDrop::new(Buffer::default()),
@@ -1264,6 +1350,8 @@ pub(crate) fn newContext(
         m_nullTextureView: std::mem::ManuallyDrop::new(TextureView::default()),
         m_nullStorageBuffer: std::mem::ManuallyDrop::new(Buffer::default()),
         m_nullImageBindGroups: std::mem::ManuallyDrop::new(std::cell::RefCell::new(Vec::new())),
+        m_cachedFlushBindGroups: std::mem::ManuallyDrop::new(std::cell::RefCell::new(Vec::new())),
+        m_lastFlushRingPtrs: std::cell::Cell::new([0; 4]),
     };
 
     let mut limits = WGPULimits::default();
@@ -1300,6 +1388,7 @@ pub(crate) fn newContext(
         context.m_capabilities.polyfillVertexStorageBuffers = true;
     }
 
+    let has_hardware_pls = context.m_capabilities.plsType != PixelLocalStorageType::none;
     let features = &mut context.base.base.m_platformFeatures;
     features.supportsAtomicMode = limitsValid && limits.maxStorageBuffersPerShaderStage >= 3;
     if !features.supportsAtomicMode {
@@ -1308,6 +1397,11 @@ pub(crate) fn newContext(
         );
     }
     features.atomicPLSInitNeedsDraw = true;
+    // Standard WebGPU lacks mid-pass storage barriers, so each atomic sort
+    // group ends and re-opens the render pass. Using coalesced storage color
+    // output keeps intermediate passes on a discarded attachment (zero
+    // full-target DRAM load/store) and writes the swapchain once at resolve.
+    features.avoidFixedFunctionAtomicColorOutput = !has_hardware_pls;
     features.supportsBlendAdvancedKHR = false;
     features.supportsBlendAdvancedCoherentKHR = false;
     features.supportsClipPlanes = unsafe {
@@ -2620,15 +2714,7 @@ impl AtomicDrawRenderPass {
         let layout = drawPipelineLayout(implementation, desc.interlockMode).m_bindGroupLayouts
             [PLS_TEXTURE_BINDINGS_SET]
             .Get();
-        let mut bindGroupDescriptor = WGPUBindGroupDescriptor::default();
-        bindGroupDescriptor.layout = layout;
-        bindGroupDescriptor.entryCount = entries.len();
-        bindGroupDescriptor.entries = entries.as_ptr();
-        *pass.m_plsBindings = unsafe {
-            implementation
-                .m_device
-                .CreateBindGroup(&bindGroupDescriptor)
-        };
+        *pass.m_plsBindings = cached_flush_bind_group(implementation, layout, &entries);
         unsafe { pass.begin(DrawType::renderPassInitialize) };
         pass
     }
@@ -3767,11 +3853,11 @@ unsafe fn encodeOffscreenPasses(
             .m_colorRampPipeline
             .as_ref()
             .expect("color ramp pipeline");
-        let mut groupDescriptor = WGPUBindGroupDescriptor::default();
-        groupDescriptor.layout = pipeline.m_bindGroupLayout.Get();
-        groupDescriptor.entryCount = RenderContextWebGPUImpl::COLOR_RAMP_BINDINGS_COUNT;
-        groupDescriptor.entries = perFlushEntries.as_ptr();
-        let group = unsafe { context.m_device.CreateBindGroup(&groupDescriptor) };
+        let group = cached_flush_bind_group(
+            context,
+            pipeline.m_bindGroupLayout.Get(),
+            &perFlushEntries[..RenderContextWebGPUImpl::COLOR_RAMP_BINDINGS_COUNT],
+        );
         let mut attachment = super::webgpu_decl::WGPURenderPassColorAttachment::default();
         attachment.view = context.m_gradientTextureView.Get();
         attachment.depthSlice = super::webgpu_decl::WGPU_DEPTH_SLICE_UNDEFINED;
@@ -3813,11 +3899,11 @@ unsafe fn encodeOffscreenPasses(
             .m_tessellatePipeline
             .as_ref()
             .expect("tessellate pipeline");
-        let mut groupDescriptor = WGPUBindGroupDescriptor::default();
-        groupDescriptor.layout = pipeline.m_perFlushBindingsLayout.Get();
-        groupDescriptor.entryCount = RenderContextWebGPUImpl::TESS_BINDINGS_COUNT;
-        groupDescriptor.entries = perFlushEntries.as_ptr();
-        let group = unsafe { context.m_device.CreateBindGroup(&groupDescriptor) };
+        let group = cached_flush_bind_group(
+            context,
+            pipeline.m_perFlushBindingsLayout.Get(),
+            &perFlushEntries[..RenderContextWebGPUImpl::TESS_BINDINGS_COUNT],
+        );
         let mut attachment = super::webgpu_decl::WGPURenderPassColorAttachment::default();
         attachment.view = context.m_tessVertexTextureView.Get();
         attachment.depthSlice = super::webgpu_decl::WGPU_DEPTH_SLICE_UNDEFINED;
@@ -3877,11 +3963,11 @@ unsafe fn encodeOffscreenPasses(
             .m_featherAtlasPipeline
             .as_ref()
             .expect("feather atlas pipeline");
-        let mut groupDescriptor = WGPUBindGroupDescriptor::default();
-        groupDescriptor.layout = pipeline.m_perFlushBindingsLayout.Get();
-        groupDescriptor.entryCount = RenderContextWebGPUImpl::FEATHER_ATLAS_BINDINGS_COUNT;
-        groupDescriptor.entries = perFlushEntries.as_ptr();
-        let group = unsafe { context.m_device.CreateBindGroup(&groupDescriptor) };
+        let group = cached_flush_bind_group(
+            context,
+            pipeline.m_perFlushBindingsLayout.Get(),
+            &perFlushEntries[..RenderContextWebGPUImpl::FEATHER_ATLAS_BINDINGS_COUNT],
+        );
         let mut attachment = super::webgpu_decl::WGPURenderPassColorAttachment::default();
         attachment.view = context.m_featherAtlasTextureView.Get();
         attachment.depthSlice = super::webgpu_decl::WGPU_DEPTH_SLICE_UNDEFINED;
@@ -4382,6 +4468,16 @@ pub(crate) unsafe fn flush(
         )
     };
     let rings = flushBufferRings(context);
+    let ring_ptrs = [
+        rings.flush as usize,
+        rings.path as usize,
+        rings.paintAux as usize,
+        rings.contour as usize,
+    ];
+    if context.m_lastFlushRingPtrs.get() != ring_ptrs {
+        invalidate_cached_flush_bind_groups(context);
+        context.m_lastFlushRingPtrs.set(ring_ptrs);
+    }
 
     if context.m_capabilities.polyfillVertexStorageBuffers {
         if desc.pathCount > 0 {
@@ -4594,11 +4690,15 @@ pub(crate) unsafe fn flush(
     let perFlushLayout = drawPipelineLayout(context, desc.interlockMode).m_bindGroupLayouts
         [PER_FLUSH_BINDINGS_SET]
         .Get();
-    let mut groupDescriptor = WGPUBindGroupDescriptor::default();
-    groupDescriptor.layout = perFlushLayout;
-    groupDescriptor.entryCount = perFlushEntries.len();
-    groupDescriptor.entries = perFlushEntries.as_ptr();
-    let perFlushBindings = unsafe { context.m_device.CreateBindGroup(&groupDescriptor) };
+    let perFlushBindings = if perFlushEntries[8].textureView == context.m_nullTextureView.Get() {
+        cached_flush_bind_group(context, perFlushLayout, &perFlushEntries)
+    } else {
+        let mut groupDescriptor = WGPUBindGroupDescriptor::default();
+        groupDescriptor.layout = perFlushLayout;
+        groupDescriptor.entryCount = perFlushEntries.len();
+        groupDescriptor.entries = perFlushEntries.as_ptr();
+        unsafe { context.m_device.CreateBindGroup(&groupDescriptor) }
+    };
 
     executeDrawList(
         context,
@@ -4705,6 +4805,7 @@ impl RenderContextHelperBufferFactoryContract for RenderContextWebGPUImpl {
         &mut self,
         capacityInBytes: usize,
     ) -> Option<Box<dyn BufferRingContract>> {
+        invalidate_cached_flush_bind_groups(self);
         let capacity = capacityInBytes.max(256);
         assert_eq!(capacity % 256, 0);
         Some(Box::new(BufferWebGPU::new(
@@ -4720,6 +4821,7 @@ impl RenderContextHelperBufferFactoryContract for RenderContextWebGPUImpl {
         capacityInBytes: usize,
         bufferStructure: StorageBufferStructure,
     ) -> Option<Box<dyn BufferRingContract>> {
+        invalidate_cached_flush_bind_groups(self);
         if self.m_capabilities.polyfillVertexStorageBuffers {
             Some(Box::new(StorageTextureBufferWebGPU::new(
                 (&*self.m_device).clone(),
@@ -5134,5 +5236,33 @@ mod tests {
         let key = loadStoreEXTPipelineKey(actions, TextureFormat::RGBA8Unorm);
         assert_eq!(key & 0x1f, 0x1f);
         assert_eq!(key >> 5, TextureFormat::RGBA8Unorm.0);
+    }
+
+    #[test]
+    fn atomic_backing_allocation_reuses_buffers_within_headroom_and_shrinks_when_much_smaller() {
+        // First allocation grows with 25% headroom (4096-byte aligned).
+        let alloc = next_atomic_backing_allocation(0, 17_940_480).expect("initial allocation");
+        assert!(alloc >= 21_872_640, "25% headroom covers small animated resize: {alloc}");
+        assert_eq!(alloc % 4096, 0);
+
+        // Subsequent small animated resizes stay inside allocated capacity -> zero reallocations.
+        assert_eq!(next_atomic_backing_allocation(alloc, 18_432_000), None);
+        assert_eq!(next_atomic_backing_allocation(alloc, 19_415_040), None);
+        assert_eq!(next_atomic_backing_allocation(alloc, 21_872_640), None);
+
+        // Switching to a smaller offscreen canvas within 4x also reuses without thrashing.
+        assert_eq!(next_atomic_backing_allocation(alloc, alloc / 2), None);
+
+        // Exceeding allocated capacity reallocates with headroom.
+        let grown = next_atomic_backing_allocation(alloc, alloc + 4096).expect("growth");
+        assert!(grown > alloc + 4096);
+
+        // Shrinking by > 4x reclaims VRAM.
+        let shrunk = next_atomic_backing_allocation(alloc, alloc / 5).expect("shrink");
+        assert!(shrunk < alloc);
+
+        // Zero frees buffers; repeated zero is a no-op.
+        assert_eq!(next_atomic_backing_allocation(alloc, 0), Some(0));
+        assert_eq!(next_atomic_backing_allocation(0, 0), None);
     }
 }

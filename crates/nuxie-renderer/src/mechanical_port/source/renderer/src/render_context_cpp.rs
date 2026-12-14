@@ -4982,7 +4982,8 @@ fn wants_fixed_function_color_output(
     let advanced = (contents.0 & gpu::DrawContents::advancedBlend.0) != 0;
     match interlock {
         gpu::InterlockMode::rasterOrdering => false,
-        gpu::InterlockMode::atomics | gpu::InterlockMode::clockwiseAtomic => !advanced,
+        gpu::InterlockMode::atomics => !advanced && !features.avoidFixedFunctionAtomicColorOutput,
+        gpu::InterlockMode::clockwiseAtomic => !advanced,
         gpu::InterlockMode::clockwise => {
             debug_assert_eq!(
                 contents.0 & (gpu::DrawContents::nonZeroFill | gpu::DrawContents::evenOddFill).0,
@@ -9046,5 +9047,38 @@ impl<'a> TessellationWriterContract<'a> for TessellationWriter<'a> {
         c: u32,
     ) {
         self.pushDoubleSidedTessellationSpansExecutable(p, t, n, a, b, j, c)
+    }
+}
+
+#[cfg(test)]
+mod atomic_color_output_tests {
+    use super::*;
+
+    #[test]
+    fn avoid_fixed_function_atomic_color_output_routes_atomics_to_storage_color_buffer() {
+        let mut features = gpu::PlatformFeatures::default();
+        assert!(wants_fixed_function_color_output(
+            &features,
+            gpu::InterlockMode::atomics,
+            gpu::DrawContents::none,
+            false,
+            0,
+        ));
+
+        features.avoidFixedFunctionAtomicColorOutput = true;
+        assert!(!wants_fixed_function_color_output(
+            &features,
+            gpu::InterlockMode::atomics,
+            gpu::DrawContents::none,
+            false,
+            0,
+        ));
+        assert!(wants_fixed_function_color_output(
+            &features,
+            gpu::InterlockMode::clockwiseAtomic,
+            gpu::DrawContents::none,
+            false,
+            0,
+        ));
     }
 }
