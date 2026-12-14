@@ -99,11 +99,22 @@ fn register_entries(
             .set_named_registry_value(DEPENDENCIES, dependencies.clone())?;
         let mut pending = BTreeSet::new();
         let mut unblocked_in_batch = vec![false; scripts.len()];
+        let require_verified = vm.requires_verified_bytecode()?;
         for index in 0..scripts.len() {
             let Some(script) = scripts.get(index) else {
                 continue;
             };
             if !matches!(vm.registered_module(script.name)?, Value::Nil) {
+                if require_verified
+                    && let Err(error) = vm.verify_module_trust_policy(
+                        script.name,
+                        script.bytecode,
+                        script.signature,
+                    )
+                    && let Some(entry) = results.get_mut(index)
+                {
+                    entry.error = Some(vm.script_error(error));
+                }
                 continue;
             }
             attempt(
@@ -139,6 +150,16 @@ fn register_entries(
                 continue;
             }
             if !matches!(vm.registered_module(script.name)?, Value::Nil) {
+                if require_verified
+                    && let Err(error) = vm.verify_module_trust_policy(
+                        script.name,
+                        script.bytecode,
+                        script.signature,
+                    )
+                    && let Some(entry) = results.get_mut(index)
+                {
+                    entry.error = Some(vm.script_error(error));
+                }
                 continue;
             }
             let deps: Table = dependencies.raw_get(script.name)?;
@@ -350,6 +371,9 @@ fn attempt(
             }
             value
         } else {
+            if vm.requires_verified_bytecode()? {
+                vm.verify_module_trust_policy(script.name, script.bytecode, script.signature)?;
+            }
             cached
         };
         Ok(if script.is_protocol {
