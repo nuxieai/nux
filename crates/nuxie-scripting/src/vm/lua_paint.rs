@@ -269,9 +269,11 @@ impl ScriptedPaint {
             "style" => self.set_style(parse_style_vm(ctx, value)?),
             "join" => self.set_join(parse_join_vm(ctx, value)?),
             "cap" => self.set_cap(parse_cap_vm(ctx, value)?),
-            "thickness" => self.set_finite_thickness_vm(ctx, number_value_vm(value, "thickness")?),
+            "thickness" => {
+                self.set_finite_thickness_vm(ctx, number_value_vm(value, "thickness")?)?
+            }
             "blendMode" => self.set_blend_mode(parse_blend_mode_vm(ctx, value)?),
-            "feather" => self.set_finite_feather_vm(ctx, number_value_vm(value, "feather")?),
+            "feather" => self.set_finite_feather_vm(ctx, number_value_vm(value, "feather")?)?,
             "gradient" => self.set_gradient_value_vm(ctx, value)?,
             "gradientTransform" => self.set_gradient_transform_value_vm(ctx, value)?,
             "color" => self.set_color(color_value_vm(value)?),
@@ -303,25 +305,35 @@ impl ScriptedPaint {
 
     /// Sets a thickness from a script. A number that is not finite is
     /// reported and left out, so the paint keeps drawing with its last one.
-    fn set_finite_thickness_vm(&mut self, vm: &mut vm::Vm, thickness: f32) {
+    fn set_finite_thickness_vm(
+        &mut self,
+        vm: &mut vm::Vm,
+        thickness: f32,
+    ) -> std::result::Result<(), HostError> {
         if thickness.is_finite() {
             self.set_thickness(thickness);
+            Ok(())
         } else {
             report_non_finite_vm(
                 vm,
                 "paint.thickness",
                 "was ignored",
                 &format!("{thickness}"),
-            );
+            )
         }
     }
 
     /// Sets a feather from a script, as `set_finite_thickness_vm` does.
-    fn set_finite_feather_vm(&mut self, vm: &mut vm::Vm, feather: f32) {
+    fn set_finite_feather_vm(
+        &mut self,
+        vm: &mut vm::Vm,
+        feather: f32,
+    ) -> std::result::Result<(), HostError> {
         if feather.is_finite() {
             self.set_feather(feather);
+            Ok(())
         } else {
-            report_non_finite_vm(vm, "paint.feather", "was ignored", &format!("{feather}"));
+            report_non_finite_vm(vm, "paint.feather", "was ignored", &format!("{feather}"))
         }
     }
 
@@ -396,7 +408,7 @@ impl ScriptedPaint {
                 "paint.gradientTransform",
                 "was ignored",
                 &format!("the matrix {values}"),
-            );
+            )?;
             return Ok(());
         }
         self.set_gradient_transform(transform);
@@ -448,10 +460,12 @@ fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         .app_data::<RendererBindings>()
         .map(|b| (*b).clone())
         .unwrap_or_default();
-    let paint = bindings
-        .with_factory(|factory| Ok(ScriptedPaint::new(factory)))
-        .map_err(|e| HostError::raw(e.to_string()))?
-        .with_context(bindings);
+    let paint = crate::luau::run_in_script_boundary(|| {
+        bindings
+            .with_factory_borrowed(|factory| Ok(ScriptedPaint::new(factory)))
+            .map_err(|e| HostError::raw(e.to_string()))
+    })?
+    .with_context(bindings);
     let ud = ctx.create_userdata_tagged(paint, PAINT_USERDATA_TAG)?;
     ctx.push(ud)?;
     Ok(1)
@@ -466,10 +480,12 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         .app_data::<RendererBindings>()
         .map(|b| (*b).clone())
         .unwrap_or_default();
-    let mut paint = bindings
-        .with_factory(|factory| Ok(ScriptedPaint::new(factory)))
-        .map_err(|e| HostError::raw(e.to_string()))?
-        .with_context(bindings);
+    let mut paint = crate::luau::run_in_script_boundary(|| {
+        bindings
+            .with_factory_borrowed(|factory| Ok(ScriptedPaint::new(factory)))
+            .map_err(|e| HostError::raw(e.to_string()))
+    })?
+    .with_context(bindings);
     paint.apply_definition_vm(ctx, &definition)?;
     let ud = ctx.create_userdata_tagged(paint, PAINT_USERDATA_TAG)?;
     ctx.push(ud)?;
@@ -487,14 +503,14 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     } else {
         None
     };
-    let mut copy = {
+    let mut copy = crate::luau::run_in_script_boundary(|| {
         let this = cell
             .try_borrow()
             .map_err(|_| HostError::new("Paint is in use"))?;
         this.context
-            .with_factory(|factory| Ok(ScriptedPaint::copy_from(factory, &this)))
-            .map_err(|e| HostError::raw(e.to_string()))?
-    };
+            .with_factory_borrowed(|factory| Ok(ScriptedPaint::copy_from(factory, &this)))
+            .map_err(|e| HostError::raw(e.to_string()))
+    })?;
     if let Some(definition) = definition {
         copy.apply_definition_vm(ctx, &definition)?;
     }
@@ -639,10 +655,18 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
         }
         b"thickness" => {
             let thickness = check_f32_setter_vm(ctx, &value)?;
-            let mut this = cell
-                .try_borrow_mut()
-                .map_err(|_| HostError::new("Paint is in use"))?;
-            this.set_finite_thickness_vm(ctx, thickness);
+            if thickness.is_finite() {
+                cell.try_borrow_mut()
+                    .map_err(|_| HostError::new("Paint is in use"))?
+                    .set_thickness(thickness);
+            } else {
+                report_non_finite_vm(
+                    ctx,
+                    "paint.thickness",
+                    "was ignored",
+                    &format!("{thickness}"),
+                )?;
+            }
         }
         b"blendMode" => {
             let blend_mode = parse_blend_mode_vm(ctx, &value)?;
@@ -652,10 +676,13 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
         }
         b"feather" => {
             let feather = check_f32_setter_vm(ctx, &value)?;
-            let mut this = cell
-                .try_borrow_mut()
-                .map_err(|_| HostError::new("Paint is in use"))?;
-            this.set_finite_feather_vm(ctx, feather);
+            if feather.is_finite() {
+                cell.try_borrow_mut()
+                    .map_err(|_| HostError::new("Paint is in use"))?
+                    .set_feather(feather);
+            } else {
+                report_non_finite_vm(ctx, "paint.feather", "was ignored", &format!("{feather}"))?;
+            }
         }
         b"color" => {
             let color = color_value_vm(&value)?;
@@ -677,7 +704,7 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                     "paint.gradientTransform",
                     "was ignored",
                     &format!("the matrix {values}"),
-                );
+                )?;
                 return Ok(0);
             }
             cell.try_borrow_mut()
@@ -724,7 +751,17 @@ fn number_value_vm(value: &vm::Value, name: &str) -> std::result::Result<f32, Ho
 fn color_value_vm(value: &vm::Value) -> std::result::Result<ColorInt, HostError> {
     match value {
         vm::Value::Integer(value) => Ok(*value as ColorInt),
-        vm::Value::Number(value) => Ok(*value as ColorInt),
+        vm::Value::Number(value) => {
+            if value.fract() == 0.0
+                && value.is_finite()
+                && *value >= i64::MIN as f64
+                && *value <= i64::MAX as f64
+            {
+                Ok((*value as i64) as ColorInt)
+            } else {
+                Ok(*value as ColorInt)
+            }
+        }
         _ => Err(HostError::raw("expected numeric color")),
     }
 }
@@ -959,5 +996,123 @@ mod upstream_blend_mode_tests {
         let clone = ScriptedPaint::copy_from(&mut factory, &paint);
         assert_eq!(recorded(&clone).blend, BlendMode::Additive);
         assert!((recorded(&clone).additive - 1.0).abs() <= 100.0 * f32::EPSILON);
+    }
+}
+
+#[cfg(all(test, feature = "compiler"))]
+mod host_ctx_regression_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::vm::{ScriptVm, ScriptingLogLevel};
+    use nuxie_render_api::{NullFactory, PersistentFactory};
+
+    #[test]
+    fn signed_packed_colors_are_preserved_across_paint_paths() {
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(NullFactory::new());
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        let (from_with, from_setter, from_copy, from_unsigned): (u32, u32, u32, u32) = vm
+            .eval(
+                r#"
+                local a = Paint.with({ color = -65536 })
+                local b = Paint.new()
+                b.color = -65536
+                local c = b:copy({ color = -1 })
+                local d = Paint.with({ color = 0xff112233 })
+                return a.color, b.color, c.color, d.color
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(from_with, 0xffff_0000);
+        assert_eq!(from_setter, 0xffff_0000);
+        assert_eq!(from_copy, 0xffff_ffff);
+        assert_eq!(from_unsigned, 0xff11_2233);
+    }
+
+    #[test]
+    fn paint_factory_borrow_conflict_stays_inside_script_error_boundary() {
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(NullFactory::new());
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        vm.eval::<()>("existing_paint = Paint.new()").unwrap();
+        {
+            let _held = factory.borrow_mut();
+            let (ok_new, ok_with, ok_copy): (bool, bool, bool) = vm
+                .eval(
+                    r#"
+                    local ok1 = pcall(Paint.new)
+                    local ok2 = pcall(Paint.with, { thickness = 2 })
+                    local ok3 = pcall(function() return existing_paint:copy() end)
+                    return ok1, ok2, ok3
+                    "#,
+                )
+                .unwrap();
+            assert!(!ok_new, "Paint.new must fail while factory is borrowed");
+            assert!(!ok_with, "Paint.with must fail while factory is borrowed");
+            assert!(!ok_copy, "paint:copy must fail while factory is borrowed");
+        }
+
+        // Interpreter state remains intact after the borrow conflict clears.
+        let thickness: f32 = vm
+            .eval("local p = Paint.with({ thickness = 7 }); return p.thickness")
+            .unwrap();
+        assert_eq!(thickness, 7.0);
+    }
+
+    #[test]
+    fn non_finite_warning_sink_can_inspect_lua_vm_on_paint_and_gradient() {
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(NullFactory::new());
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        vm.lua().globals().set("ctx_tag", "frame-42").unwrap();
+
+        let observed: Rc<RefCell<Vec<(ScriptingLogLevel, Result<String, String>, String)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let observed_sink = Rc::clone(&observed);
+        let lua_for_sink = vm.lua().clone();
+        vm.set_log_sink(move |level, bytes| {
+            let tag = lua_for_sink
+                .globals()
+                .get::<String>("ctx_tag")
+                .map_err(|e| e.to_string());
+            observed_sink.borrow_mut().push((
+                level,
+                tag,
+                String::from_utf8_lossy(bytes).into_owned(),
+            ));
+        });
+
+        vm.eval::<()>(
+            r#"
+            local nan = 0 / 0
+            local p = Paint.new()
+            p.thickness = nan
+            p.feather = nan
+            p.gradientTransform = Mat2D.values(nan, 0, 0, 1, 0, 0)
+            local _ = Gradient.linear(Vector.xy(nan, 0), Vector.xy(1, 0), {
+                { position = 0, color = 0xff000000 },
+                { position = 1, color = 0xffffffff },
+            })
+            "#,
+        )
+        .unwrap();
+
+        let warnings = observed.borrow();
+        assert_eq!(warnings.len(), 4, "expected 4 warnings, got: {warnings:?}");
+        for (level, tag, message) in warnings.iter() {
+            assert_eq!(*level, ScriptingLogLevel::Warn);
+            assert_eq!(
+                tag.as_deref(),
+                Ok("frame-42"),
+                "warning sink failed to inspect Lua VM on warning: {message}"
+            );
+        }
     }
 }
