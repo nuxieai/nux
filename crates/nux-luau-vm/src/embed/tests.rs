@@ -1458,3 +1458,89 @@ fn getimport_nil_global_falls_back_to_env_index_metamethod() -> TestResult {
         "GETIMPORT of nil global must fall back to env __index",
     )
 }
+
+#[test]
+fn string_rep_checks_oom_before_intern_hit() -> TestResult {
+    let mut vm = Vm::new()?;
+    let string_lib: Table = vm.globals()?.get(&mut vm, "string")?;
+    let rep_fn: Function = string_lib.get(&mut vm, "rep")?;
+    // First intern an 8192-byte repeated string so it lives in the intern table.
+    let pat = vm.create_string(b"abcdefgh")?;
+    let first: crate::LuaString = rep_fn.call(&mut vm, (&pat, 1024i64))?;
+    check(first.as_bytes(&vm)?.len() == 8192, "initial rep length")?;
+
+    // Lower memory limit below `used + 8192`: must fail with OOM even though the
+    // repeated string is already interned and anchored by `first`.
+    let used = vm.used_memory();
+    vm.set_memory_limit(Some(used.saturating_add(1024)));
+    let err = rep_fn.call::<_, crate::LuaString>(&mut vm, (&pat, 1024i64));
+    check(
+        matches!(
+            err,
+            Err(Error::Lua {
+                kind: crate::ErrorKind::Memory,
+                ..
+            })
+        ),
+        "string.rep must check budget before taking intern-hit path",
+    )
+}
+
+#[test]
+fn string_format_fast_preserves_nul_and_tostring_metamethod() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let mut vm = Vm::new()?;
+    let string_lib: Table = vm.globals()?.get(&mut vm, "string")?;
+    let format_fn: Function = string_lib.get(&mut vm, "format")?;
+
+    // Wrapper Lua chunk: `return r0(r1, r2)` executed via `op::CALL` so
+    // `NativeFn::Format`'s frameless `format_fast` dispatch runs!
+    let call2_chunk = v3_chunk(
+        &[],
+        6,
+        3,
+        &[insn_abc(op::CALL, 0, 3, 2), insn_abc(op::RETURN, 0, 2, 0)],
+        &[],
+        0,
+    );
+    let call2 = vm.load(b"call_format2", &call2_chunk)?;
+
+    // 1. `%s` with empty form preserves embedded NUL verbatim.
+    let nul_str = vm.create_string(b"a\0b")?;
+    let s1: crate::LuaString = call2.call(&mut vm, (&format_fn, "%s", &nul_str))?;
+    check(s1.as_bytes(&vm)? == b"a\0b", "%s preserves embedded NUL")?;
+
+    // 2. `%5s` with non-empty form truncates at NUL before padding.
+    let s2: crate::LuaString = call2.call(&mut vm, (&format_fn, "%5s", &nul_str))?;
+    check(s2.as_bytes(&vm)? == b"    a", "%5s truncates at NUL")?;
+
+    // 3. Exact-integer `%f` preserves -0.0 sign bit.
+    let s3: crate::LuaString = call2.call(&mut vm, (&format_fn, "%f", -0.0f64))?;
+    check(s3.as_bytes(&vm)? == b"-0.000000", "%f preserves -0.0")?;
+
+    // 4. `%*` on a table with `__tostring` falls back cleanly and invokes it.
+    let t = vm.create_table()?;
+    let mt = vm.create_table()?;
+    let tostr = vm.create_function("tbl_tostr", |_, _: Value| Ok("custom-tbl"))?;
+    mt.raw_set(&mut vm, "__tostring", &tostr)?;
+    t.set_metatable(&mut vm, Some(&mt))?;
+    let s4: crate::LuaString = call2.call(&mut vm, (&format_fn, "v=%*", &t))?;
+    check(
+        s4.as_bytes(&vm)? == b"v=custom-tbl",
+        "%* invokes table __tostring",
+    )?;
+
+    // 5. `%*` on a string respects `getmetatable("").__tostring` when installed.
+    let getmt: Function = vm.globals()?.get(&mut vm, "getmetatable")?;
+    let str_mt: Table = getmt.call(&mut vm, "")?;
+    let str_tostr = vm.create_function("str_tostr", |_, _: Value| Ok("custom-str"))?;
+    str_mt.raw_set(&mut vm, "__tostring", &str_tostr)?;
+    let s5: crate::LuaString = call2.call(&mut vm, (&format_fn, "s=%*", "hi"))?;
+    check(
+        s5.as_bytes(&vm)? == b"s=custom-str",
+        "%* respects string metatable __tostring",
+    )
+}

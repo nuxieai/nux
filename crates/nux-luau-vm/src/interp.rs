@@ -1647,7 +1647,6 @@ impl Core {
                         }
                     }
                     op::CALL => {
-                        // The callee is read from the window (4.6).
                         let callee_value = r!(a);
                         if self.interrupt_on {
                             sync_pc!();
@@ -1686,11 +1685,10 @@ impl Core {
                                     regs = window!();
                                     continue;
                                 }
-                                Function::Native(native) => {
-                                    if let func @ (NativeFn::Plain(_)
+                                Function::Native(native) => match native.func {
+                                    func @ (NativeFn::Plain(_)
                                     | NativeFn::Interruptible(_)
-                                    | NativeFn::HostPlain(..)) = native.func
-                                    {
+                                    | NativeFn::HostPlain(..)) => {
                                         sync_pc!();
                                         if self.call_frameless(
                                             host,
@@ -1710,19 +1708,51 @@ impl Core {
                                         regs = window!();
                                         continue;
                                     }
-                                    if matches!(native.func, NativeFn::Pcall(_))
-                                        && nargs >= 1
-                                        && let Value::Function(f) =
-                                            self.get(callee.saturating_add(1))
-                                        && matches!(self.heap.function(f), Function::Lua(_))
-                                    {
-                                        sync_pc!();
-                                        self.exec.top =
-                                            callee.saturating_add(1).saturating_add(nargs);
-                                        self.enter_pcall(callee, id, nargs, nresults)?;
-                                        continue 'frame;
+                                    NativeFn::Format(_) => {
+                                        let epoch_before = self.heap.alloc_epoch();
+                                        if self.exec.frames.len().saturating_add(1)
+                                            < self.limits.max_calls
+                                            && let Some(str_id) = crate::libs::string::format_fast(
+                                                self, callee, nargs,
+                                            )
+                                        {
+                                            if let Ok(want) = usize::try_from(nresults) {
+                                                if want >= 1 {
+                                                    self.set(callee, Value::String(str_id));
+                                                    if want > 1 {
+                                                        self.fill_nil(
+                                                            callee.saturating_add(1),
+                                                            callee.saturating_add(want),
+                                                        );
+                                                    }
+                                                }
+                                                self.exec.top = frame_top;
+                                            } else {
+                                                self.set(callee, Value::String(str_id));
+                                                self.exec.top = callee.saturating_add(1);
+                                            }
+                                            if self.heap.alloc_epoch() != epoch_before {
+                                                self.safepoint();
+                                            }
+                                            regs = window!();
+                                            continue;
+                                        }
                                     }
-                                }
+                                    NativeFn::Pcall(_) => {
+                                        if nargs >= 1
+                                            && let Value::Function(f) =
+                                                self.get(callee.saturating_add(1))
+                                            && matches!(self.heap.function(f), Function::Lua(_))
+                                        {
+                                            sync_pc!();
+                                            self.exec.top =
+                                                callee.saturating_add(1).saturating_add(nargs);
+                                            self.enter_pcall(callee, id, nargs, nresults)?;
+                                            continue 'frame;
+                                        }
+                                    }
+                                    NativeFn::Resumable(_) | NativeFn::HostFull(..) => {}
+                                },
                             }
                         }
                         sync_pc!();
@@ -1782,11 +1812,10 @@ impl Core {
                                     regs = window!();
                                     continue;
                                 }
-                                Function::Native(native) => {
-                                    if let func @ (NativeFn::Plain(_)
+                                Function::Native(native) => match native.func {
+                                    func @ (NativeFn::Plain(_)
                                     | NativeFn::Interruptible(_)
-                                    | NativeFn::HostPlain(..)) = native.func
-                                    {
+                                    | NativeFn::HostPlain(..)) => {
                                         sync_pc!();
                                         if self.call_frameless(
                                             host,
@@ -1805,19 +1834,51 @@ impl Core {
                                         regs = window!();
                                         continue;
                                     }
-                                    if matches!(native.func, NativeFn::Pcall(_))
-                                        && nargs >= 1
-                                        && let Value::Function(f) =
-                                            self.get(callee.saturating_add(1))
-                                        && matches!(self.heap.function(f), Function::Lua(_))
-                                    {
-                                        sync_pc!();
-                                        self.exec.top =
-                                            callee.saturating_add(1).saturating_add(nargs);
-                                        self.enter_pcall(callee, id, nargs, nresults)?;
-                                        continue 'frame;
+                                    NativeFn::Format(_) => {
+                                        let epoch_before = self.heap.alloc_epoch();
+                                        if self.exec.frames.len().saturating_add(1)
+                                            < self.limits.max_calls
+                                            && let Some(str_id) = crate::libs::string::format_fast(
+                                                self, callee, nargs,
+                                            )
+                                        {
+                                            if let Ok(want) = usize::try_from(nresults) {
+                                                if want >= 1 {
+                                                    self.set(callee, Value::String(str_id));
+                                                    if want > 1 {
+                                                        self.fill_nil(
+                                                            callee.saturating_add(1),
+                                                            callee.saturating_add(want),
+                                                        );
+                                                    }
+                                                }
+                                                self.exec.top = frame_top;
+                                            } else {
+                                                self.set(callee, Value::String(str_id));
+                                                self.exec.top = callee.saturating_add(1);
+                                            }
+                                            if self.heap.alloc_epoch() != epoch_before {
+                                                self.safepoint();
+                                            }
+                                            regs = window!();
+                                            continue;
+                                        }
                                     }
-                                }
+                                    NativeFn::Pcall(_) => {
+                                        if nargs >= 1
+                                            && let Value::Function(f) =
+                                                self.get(callee.saturating_add(1))
+                                            && matches!(self.heap.function(f), Function::Lua(_))
+                                        {
+                                            sync_pc!();
+                                            self.exec.top =
+                                                callee.saturating_add(1).saturating_add(nargs);
+                                            self.enter_pcall(callee, id, nargs, nresults)?;
+                                            continue 'frame;
+                                        }
+                                    }
+                                    NativeFn::Resumable(_) | NativeFn::HostFull(..) => {}
+                                },
                             }
                         }
                         sync_pc!();

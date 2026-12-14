@@ -144,11 +144,10 @@ pub(crate) fn format_num(n: f64, buf: &mut [u8; 32]) -> &str {
     std::str::from_utf8(format_num_bytes(n, buf)).unwrap_or("")
 }
 
-/// Formats a signed 64-bit integer into a caller-supplied 32-byte stack buffer
-/// without heap allocation.
-pub(crate) fn format_i64_bytes(n: i64, buf: &mut [u8; 32]) -> &[u8] {
-    let neg = n < 0;
-    let mut v = n.unsigned_abs();
+/// Formats an unsigned 64-bit integer into a caller-supplied 32-byte stack
+/// buffer without heap allocation.
+#[inline]
+pub(crate) fn format_u64_bytes(mut v: u64, buf: &mut [u8; 32]) -> &[u8] {
     let mut pos = buf.len();
     while v >= 100 {
         let pair = ((v % 100) as usize).wrapping_mul(2);
@@ -176,6 +175,15 @@ pub(crate) fn format_i64_bytes(n: i64, buf: &mut [u8; 32]) -> &[u8] {
             *slot = b'0'.wrapping_add(v as u8);
         }
     }
+    buf.get(pos..).unwrap_or(b"0")
+}
+
+/// Formats a signed 64-bit integer into a caller-supplied 32-byte stack buffer
+/// without heap allocation.
+pub(crate) fn format_i64_bytes(n: i64, buf: &mut [u8; 32]) -> &[u8] {
+    let neg = n < 0;
+    let digits_len = format_u64_bytes(n.unsigned_abs(), buf).len();
+    let mut pos = buf.len().saturating_sub(digits_len);
     if neg {
         pos = pos.saturating_sub(1);
         if let Some(slot) = buf.get_mut(pos) {
