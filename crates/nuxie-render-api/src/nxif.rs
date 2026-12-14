@@ -20,6 +20,14 @@ pub const MAX_NXIF_PASS_READS: usize = 8;
 pub const NUX_PASS_INPUT_LAYER: &str = "nux_layer";
 /// Reserved pass-read token naming the previous frame's feedback output (`nux_prev`).
 pub const NUX_PASS_INPUT_PREV: &str = "nux_prev";
+/// Suffix marking a per-pass temporal feedback read from frame `t - 1` (`<pass>.prev`).
+pub const NUX_PASS_PREV_SUFFIX: &str = ".prev";
+
+/// If `read` is a per-pass temporal feedback token (`"<pass>.prev"`), returns
+/// the target pass name (`"<pass>"`). Returns `None` for non-`.prev` tokens.
+pub fn parse_pass_prev_read(read: &str) -> Option<&str> {
+    read.strip_suffix(NUX_PASS_PREV_SUFFIX)
+}
 
 /// Which Primer shader hook contract a compiled shader targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,7 +181,8 @@ pub struct ShaderPassSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiPassPlan {
     /// Indices into [`ShaderInterface::passes`] in topological execution order;
-    /// the final output pass is always last. Unreachable passes are pruned.
+    /// the final output pass is last unless another reachable pass reads its
+    /// same-frame output. Unreachable passes are pruned.
     pub execution_order: Vec<usize>,
     /// Indices into [`ShaderInterface::passes`] pruned because they are
     /// unreachable from the final output pass via `reads`.
@@ -182,10 +191,22 @@ pub struct MultiPassPlan {
     pub uses_prev: bool,
     /// `true` if any reachable pass samples `"nux_layer"`.
     pub uses_layer: bool,
+    /// Sorted, deduplicated indices into [`ShaderInterface::passes`] of
+    /// reachable passes sampled via `<pass>.prev` temporal feedback.
+    pub feedback_passes: Vec<usize>,
+}
+
+impl MultiPassPlan {
+    /// Returns `true` when any reachable pass requires previous-frame feedback
+    /// via either `"nux_prev"` or `<pass>.prev`.
+    pub fn has_any_feedback(&self) -> bool {
+        self.uses_prev || !self.feedback_passes.is_empty()
+    }
 }
 
 /// Validates a declared `@pass` list, prunes passes unreachable from the final
-/// output pass via `reads`, and returns a topological execution order.
+/// output pass via `reads` (including `<pass>.prev` temporal edges), and
+/// returns a topological execution order over same-frame dependencies.
 pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, String> {
     if passes.is_empty() {
         return Ok(MultiPassPlan {
@@ -193,6 +214,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
             pruned_indices: Vec::new(),
             uses_prev: false,
             uses_layer: false,
+            feedback_passes: Vec::new(),
         });
     }
     if passes.len() > MAX_NXIF_PASSES {
@@ -210,6 +232,12 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
         if pass.name == NUX_PASS_INPUT_LAYER || pass.name == NUX_PASS_INPUT_PREV {
             return Err(format!(
                 "pass {idx} uses reserved input name '{}'",
+                pass.name
+            ));
+        }
+        if parse_pass_prev_read(&pass.name).is_some() {
+            return Err(format!(
+                "pass {idx} name '{}' cannot end with '{NUX_PASS_PREV_SUFFIX}'",
                 pass.name
             ));
         }
@@ -242,10 +270,28 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
             if read == NUX_PASS_INPUT_LAYER || read == NUX_PASS_INPUT_PREV {
                 continue;
             }
+            if let Some(target) = parse_pass_prev_read(read) {
+                if target.is_empty()
+                    || target == NUX_PASS_INPUT_LAYER
+                    || target == NUX_PASS_INPUT_PREV
+                {
+                    return Err(format!(
+                        "pass '{}' has invalid temporal feedback read target '{read}'",
+                        pass.name
+                    ));
+                }
+                if !name_to_idx.contains_key(target) {
+                    return Err(format!(
+                        "pass '{}' reads unknown feedback pass '{target}'",
+                        pass.name
+                    ));
+                }
+                continue;
+            }
             if read == &pass.name {
                 return Err(format!(
-                    "pass '{}' cannot directly read its own output (use '{NUX_PASS_INPUT_PREV}' for feedback)",
-                    pass.name
+                    "pass '{}' cannot directly read its own output (use '{}{NUX_PASS_PREV_SUFFIX}' or '{NUX_PASS_INPUT_PREV}' for feedback)",
+                    pass.name, pass.name
                 ));
             }
             if !name_to_idx.contains_key(read.as_str()) {
@@ -254,32 +300,71 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
         }
     }
 
-    // DFS post-order from the final pass (`passes.len() - 1`):
-    // - visits only passes reachable through `reads` (dead-pass pruning)
-    // - detects cycles via 3-color marking (0 = unvisited, 1 = visiting, 2 = visited)
-    // - emits every upstream dependency strictly before its consumers.
-    fn dfs_visit(
+    // 1. Reachability traversal from `final_idx` following BOTH same-frame
+    //    reads and `<target>.prev` temporal edges so any simulation pass read
+    //    only via `.prev` stays alive and is recorded in `feedback_passes`.
+    let final_idx = passes.len() - 1;
+    let mut reachable = vec![false; passes.len()];
+    let mut feedback_mask = vec![false; passes.len()];
+    let mut uses_prev = false;
+    let mut uses_layer = false;
+    let mut stack = vec![final_idx];
+    reachable[final_idx] = true;
+    while let Some(idx) = stack.pop() {
+        for read in &passes[idx].reads {
+            if read == NUX_PASS_INPUT_PREV {
+                uses_prev = true;
+                continue;
+            }
+            if read == NUX_PASS_INPUT_LAYER {
+                uses_layer = true;
+                continue;
+            }
+            if let Some(target) = parse_pass_prev_read(read) {
+                if let Some(&dep_idx) = name_to_idx.get(target) {
+                    feedback_mask[dep_idx] = true;
+                    if !reachable[dep_idx] {
+                        reachable[dep_idx] = true;
+                        stack.push(dep_idx);
+                    }
+                }
+                continue;
+            }
+            if let Some(&dep_idx) = name_to_idx.get(read.as_str())
+                && !reachable[dep_idx]
+            {
+                reachable[dep_idx] = true;
+                stack.push(dep_idx);
+            }
+        }
+    }
+
+    let pruned_indices: Vec<usize> = reachable
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &is_reach)| (!is_reach).then_some(idx))
+        .collect();
+    let feedback_passes: Vec<usize> = feedback_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &is_fb)| is_fb.then_some(idx))
+        .collect();
+
+    // 2. Validate same-frame acyclicity across ALL passes (reachable and
+    //    pruned) so malformed graphs never slip through. Temporal `.prev`
+    //    reads come from frame `t - 1` and do not form same-frame cycles.
+    fn check_same_frame_cycles(
         idx: usize,
         passes: &[ShaderPassSpec],
         name_to_idx: &HashMap<&str, usize>,
         state: &mut [u8],
-        execution_order: &mut Vec<usize>,
-        uses_prev: &mut bool,
-        uses_layer: &mut bool,
-        record_reachable: bool,
     ) -> Result<(), String> {
         state[idx] = 1;
         for read in &passes[idx].reads {
-            if read == NUX_PASS_INPUT_PREV {
-                if record_reachable {
-                    *uses_prev = true;
-                }
-                continue;
-            }
-            if read == NUX_PASS_INPUT_LAYER {
-                if record_reachable {
-                    *uses_layer = true;
-                }
+            if read == NUX_PASS_INPUT_LAYER
+                || read == NUX_PASS_INPUT_PREV
+                || parse_pass_prev_read(read).is_some()
+            {
                 continue;
             }
             if let Some(&dep_idx) = name_to_idx.get(read.as_str()) {
@@ -290,70 +375,136 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
                             passes[idx].name, passes[dep_idx].name
                         ));
                     }
-                    0 => {
-                        dfs_visit(
-                            dep_idx,
-                            passes,
-                            name_to_idx,
-                            state,
-                            execution_order,
-                            uses_prev,
-                            uses_layer,
-                            record_reachable,
-                        )?;
-                    }
+                    0 => check_same_frame_cycles(dep_idx, passes, name_to_idx, state)?,
                     _ => {}
                 }
             }
         }
         state[idx] = 2;
-        if record_reachable {
-            execution_order.push(idx);
-        }
         Ok(())
     }
 
-    let final_idx = passes.len() - 1;
-    let mut state = vec![0u8; passes.len()];
-    let mut execution_order = Vec::with_capacity(passes.len());
-    let mut uses_prev = false;
-    let mut uses_layer = false;
-
-    dfs_visit(
-        final_idx,
-        passes,
-        &name_to_idx,
-        &mut state,
-        &mut execution_order,
-        &mut uses_prev,
-        &mut uses_layer,
-        true,
-    )?;
-
-    let mut pruned_indices = Vec::new();
-    for (idx, &st) in state.iter().enumerate() {
-        if st == 0 {
-            pruned_indices.push(idx);
+    let mut cycle_state = vec![0u8; passes.len()];
+    for idx in 0..passes.len() {
+        if cycle_state[idx] == 0 {
+            check_same_frame_cycles(idx, passes, &name_to_idx, &mut cycle_state)?;
         }
     }
 
-    // Also validate any pruned islands are acyclic so malformed graphs never slip through.
-    let mut cycle_state = state;
-    let mut dummy_order = Vec::new();
-    let mut dummy_prev = false;
-    let mut dummy_layer = false;
-    for &idx in &pruned_indices {
-        if cycle_state[idx] == 0 {
-            dfs_visit(
+    // 3. Emit reachable passes in topological order over same-frame edges:
+    //    - First: `final_idx`'s same-frame dependencies in `reads` order.
+    //    - Second: remaining reachable passes that do NOT depend same-frame
+    //      on `final_idx` (e.g. `.prev`-only simulation passes), so `final_idx`
+    //      remains last whenever possible.
+    //    - Third: `final_idx`.
+    //    - Fourth: any reachable pass that reads `final_idx`'s same-frame output.
+    fn same_frame_depends_on_final(
+        idx: usize,
+        final_idx: usize,
+        passes: &[ShaderPassSpec],
+        name_to_idx: &HashMap<&str, usize>,
+        memo: &mut [Option<bool>],
+    ) -> bool {
+        if let Some(cached) = memo[idx] {
+            return cached;
+        }
+        let mut depends = false;
+        for read in &passes[idx].reads {
+            if read == NUX_PASS_INPUT_LAYER
+                || read == NUX_PASS_INPUT_PREV
+                || parse_pass_prev_read(read).is_some()
+            {
+                continue;
+            }
+            if let Some(&dep_idx) = name_to_idx.get(read.as_str())
+                && (dep_idx == final_idx
+                    || same_frame_depends_on_final(dep_idx, final_idx, passes, name_to_idx, memo))
+            {
+                depends = true;
+                break;
+            }
+        }
+        memo[idx] = Some(depends);
+        depends
+    }
+
+    fn emit_topo(
+        idx: usize,
+        passes: &[ShaderPassSpec],
+        name_to_idx: &HashMap<&str, usize>,
+        emitted: &mut [bool],
+        execution_order: &mut Vec<usize>,
+    ) {
+        if emitted[idx] {
+            return;
+        }
+        emitted[idx] = true;
+        for read in &passes[idx].reads {
+            if read == NUX_PASS_INPUT_LAYER
+                || read == NUX_PASS_INPUT_PREV
+                || parse_pass_prev_read(read).is_some()
+            {
+                continue;
+            }
+            if let Some(&dep_idx) = name_to_idx.get(read.as_str()) {
+                emit_topo(dep_idx, passes, name_to_idx, emitted, execution_order);
+            }
+        }
+        execution_order.push(idx);
+    }
+
+    let mut dep_memo = vec![None; passes.len()];
+    let mut emitted = vec![false; passes.len()];
+    let mut execution_order = Vec::with_capacity(passes.len());
+
+    // Step 3a: same-frame deps of `final_idx` in declared `reads` order.
+    for read in &passes[final_idx].reads {
+        if read == NUX_PASS_INPUT_LAYER
+            || read == NUX_PASS_INPUT_PREV
+            || parse_pass_prev_read(read).is_some()
+        {
+            continue;
+        }
+        if let Some(&dep_idx) = name_to_idx.get(read.as_str()) {
+            emit_topo(
+                dep_idx,
+                passes,
+                &name_to_idx,
+                &mut emitted,
+                &mut execution_order,
+            );
+        }
+    }
+    // Step 3b: reachable non-final passes independent of `final_idx` same-frame.
+    for idx in 0..final_idx {
+        if reachable[idx]
+            && !emitted[idx]
+            && !same_frame_depends_on_final(idx, final_idx, passes, &name_to_idx, &mut dep_memo)
+        {
+            emit_topo(
                 idx,
                 passes,
                 &name_to_idx,
-                &mut cycle_state,
-                &mut dummy_order,
-                &mut dummy_prev,
-                &mut dummy_layer,
-                false,
-            )?;
+                &mut emitted,
+                &mut execution_order,
+            );
+        }
+    }
+    // Step 3c: `final_idx` itself.
+    if !emitted[final_idx] {
+        emitted[final_idx] = true;
+        execution_order.push(final_idx);
+    }
+    // Step 3d: any reachable pass that reads `final_idx` same-frame.
+    for idx in 0..final_idx {
+        if reachable[idx] && !emitted[idx] {
+            emit_topo(
+                idx,
+                passes,
+                &name_to_idx,
+                &mut emitted,
+                &mut execution_order,
+            );
         }
     }
 
@@ -362,6 +513,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
         pruned_indices,
         uses_prev,
         uses_layer,
+        feedback_passes,
     })
 }
 
@@ -519,7 +671,8 @@ impl ShaderInterface {
         plan_multipass_dag(&self.passes)
     }
 
-    /// Returns `true` when this shader requires previous-frame feedback (`nux_prev`).
+    /// Returns `true` when this shader requires previous-frame feedback
+    /// (`nux_prev` or any reachable `<pass>.prev`).
     ///
     /// For single-pass v1 interfaces, reflects `reads.uses_prev`.
     /// For multi-pass v2 DAGs, derives strictly from reachable (non-pruned)
@@ -529,8 +682,15 @@ impl ShaderInterface {
         if self.passes.is_empty() {
             self.reads.uses_prev
         } else {
-            self.plan_passes().is_ok_and(|p| p.uses_prev)
+            self.plan_passes().is_ok_and(|p| p.has_any_feedback())
         }
+    }
+
+    /// Alias for [`Self::effective_uses_prev`]: returns `true` whenever the
+    /// shader requires continuous ping-pong feedback via `nux_prev` or
+    /// reachable `<pass>.prev` reads.
+    pub fn uses_feedback(&self) -> bool {
+        self.effective_uses_prev()
     }
 
     /// Returns `true` when this shader samples the captured layer (`nux_layer`).
@@ -1368,5 +1528,171 @@ mod tests {
                 .unwrap_err()
                 .contains("invalid scale")
         );
+
+        // Pass name ending with `.prev` is rejected.
+        let bad_name = vec![ShaderPassSpec {
+            name: "sim.prev".to_owned(),
+            scale: 1.0,
+            entry_point: "fs_sim".to_owned(),
+            reads: vec![],
+        }];
+        assert!(plan_multipass_dag(&bad_name).unwrap_err().contains(".prev"));
+
+        // Invalid `.prev` targets: empty, reserved (`nux_layer.prev`, `nux_prev.prev`), unknown.
+        for bad_read in [".prev", "nux_layer.prev", "nux_prev.prev", "missing.prev"] {
+            let passes = vec![ShaderPassSpec {
+                name: "main".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_main".to_owned(),
+                reads: vec![bad_read.to_owned()],
+            }];
+            assert!(
+                plan_multipass_dag(&passes).is_err(),
+                "expected error for read target '{bad_read}'"
+            );
+        }
+
+        // Same-frame cycle still rejected even when another pass uses `.prev`.
+        let cycle_with_prev = vec![
+            ShaderPassSpec {
+                name: "sim".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_sim".to_owned(),
+                reads: vec!["sim.prev".to_owned(), "b".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "b".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_b".to_owned(),
+                reads: vec!["sim".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "display".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_display".to_owned(),
+                reads: vec!["sim".to_owned()],
+            },
+        ];
+        assert!(
+            plan_multipass_dag(&cycle_with_prev)
+                .unwrap_err()
+                .contains("cyclic")
+        );
+    }
+
+    #[test]
+    fn plans_per_pass_temporal_prev_feedback_without_cycles_and_keeps_reachable_passes() {
+        assert_eq!(parse_pass_prev_read("sim.prev"), Some("sim"));
+        assert_eq!(parse_pass_prev_read("nux_prev"), None);
+        assert_eq!(parse_pass_prev_read("sim"), None);
+
+        // 1. Self-feedback simulation pass read by final display pass.
+        let self_fb = vec![
+            ShaderPassSpec {
+                name: "sim".to_owned(),
+                scale: 0.5,
+                entry_point: "fs_sim".to_owned(),
+                reads: vec!["sim.prev".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "display".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_display".to_owned(),
+                reads: vec!["sim".to_owned()],
+            },
+        ];
+        let plan = plan_multipass_dag(&self_fb).expect("valid self-feedback DAG");
+        assert_eq!(plan.execution_order, vec![0, 1]);
+        assert!(plan.pruned_indices.is_empty());
+        assert!(!plan.uses_prev);
+        assert_eq!(plan.feedback_passes, vec![0]);
+        assert!(plan.has_any_feedback());
+
+        // 2. Pass read ONLY via `<pass>.prev` must remain reachable (not pruned!).
+        let prev_only = vec![
+            ShaderPassSpec {
+                name: "sim".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_sim".to_owned(),
+                reads: vec!["sim.prev".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "display".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_display".to_owned(),
+                reads: vec!["sim.prev".to_owned()],
+            },
+        ];
+        let plan_prev_only = plan_multipass_dag(&prev_only).expect("valid .prev-only DAG");
+        assert_eq!(plan_prev_only.execution_order, vec![0, 1]);
+        assert!(plan_prev_only.pruned_indices.is_empty());
+        assert_eq!(plan_prev_only.feedback_passes, vec![0]);
+
+        // 3. Mutual temporal ping-pong (`a` reads `b.prev`, `b` reads `a.prev`) is acyclic!
+        let mutual = vec![
+            ShaderPassSpec {
+                name: "a".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_a".to_owned(),
+                reads: vec!["b.prev".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "b".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_b".to_owned(),
+                reads: vec!["a.prev".to_owned()],
+            },
+            ShaderPassSpec {
+                name: "display".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_display".to_owned(),
+                reads: vec!["a".to_owned()],
+            },
+        ];
+        let plan_mutual = plan_multipass_dag(&mutual).expect("valid mutual temporal DAG");
+        assert_eq!(plan_mutual.execution_order, vec![0, 1, 2]);
+        assert!(plan_mutual.pruned_indices.is_empty());
+        assert_eq!(plan_mutual.feedback_passes, vec![0, 1]);
+
+        // 4. Pruned pass using `<dead>.prev` does NOT mark `feedback_passes` or `effective_uses_prev`.
+        let iface_pruned = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags::default(),
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: vec![
+                ShaderPassSpec {
+                    name: "dead_sim".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_dead_sim".to_owned(),
+                    reads: vec!["dead_sim.prev".to_owned()],
+                },
+                ShaderPassSpec {
+                    name: "final".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_final".to_owned(),
+                    reads: vec![],
+                },
+            ],
+        };
+        let plan_pruned = iface_pruned.plan_passes().expect("valid pruned DAG");
+        assert_eq!(plan_pruned.pruned_indices, vec![0]);
+        assert!(plan_pruned.feedback_passes.is_empty());
+        assert!(!plan_pruned.has_any_feedback());
+        assert!(!iface_pruned.effective_uses_prev());
+        assert!(!iface_pruned.uses_feedback());
+
+        // 5. NXIF v2 binary roundtrip preserves `<pass>.prev` reads.
+        let iface_live = ShaderInterface {
+            passes: self_fb,
+            ..iface_pruned
+        };
+        assert!(iface_live.effective_uses_prev());
+        assert!(iface_live.uses_feedback());
+        let encoded = encode_shader_interface(&iface_live).expect("encode v2 with .prev");
+        let decoded = decode_shader_interface(&encoded).expect("decode v2 with .prev");
+        assert_eq!(decoded, iface_live);
     }
 }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crate::error::ReadError;
 use crate::math::{self, Matrix};
-use crate::model::{AlphaMode, DEFAULT_MATERIAL, Model, Primitive, TextureRef};
+use crate::model::{AlphaMode, DEFAULT_MATERIAL, Model, MorphTarget, Primitive, TextureRef};
 
 /// Hard ceiling on total baked vertices across all unique meshes in one model.
 /// Keeps GPU buffer allocation bounded even when un-normalled meshes expand
@@ -225,6 +225,12 @@ pub struct BakedScene {
     pub center: [f32; 3],
     pub radius: f32,
     pub norm_scale: f32,
+    /// Resting bounding-box minimum in unit-sphere normalized coordinates
+    /// (`(model.bounds.min - center) * norm_scale`).
+    pub norm_min: [f32; 3],
+    /// Resting bounding-box maximum in unit-sphere normalized coordinates
+    /// (`(model.bounds.max - center) * norm_scale`).
+    pub norm_max: [f32; 3],
 }
 
 impl BakedScene {
@@ -337,11 +343,77 @@ pub fn skin_matrices(model: &Model, skin_idx: usize, worlds: &[Matrix]) -> Vec<M
         .collect()
 }
 
+/// Blends active non-zero morph target deltas into one vertex's local position,
+/// normal, and optional tangent (re-normalizing normal and tangent xyz while
+/// preserving tangent handedness `w`), prior to skeletal skinning.
+pub fn apply_morph_target_deltas(
+    vertex: usize,
+    active_morphs: &[(&MorphTarget, f32)],
+    mut position: [f32; 3],
+    mut normal: Option<[f32; 3]>,
+    mut tangent: Option<[f32; 4]>,
+) -> ([f32; 3], Option<[f32; 3]>, Option<[f32; 4]>) {
+    let base_normal = normal;
+    let base_tangent = tangent;
+    let mut normal_modified = false;
+    let mut tangent_modified = false;
+    for &(target, weight) in active_morphs {
+        if let Some(dp) = target.positions.as_deref().and_then(|d| d.get(vertex)) {
+            position[0] += weight * dp[0];
+            position[1] += weight * dp[1];
+            position[2] += weight * dp[2];
+        }
+        if let Some(ref mut n) = normal
+            && let Some(dn) = target.normals.as_deref().and_then(|d| d.get(vertex))
+        {
+            n[0] += weight * dn[0];
+            n[1] += weight * dn[1];
+            n[2] += weight * dn[2];
+            normal_modified = true;
+        }
+        if let Some(ref mut t) = tangent
+            && let Some(dt) = target.tangents.as_deref().and_then(|d| d.get(vertex))
+        {
+            t[0] += weight * dt[0];
+            t[1] += weight * dt[1];
+            t[2] += weight * dt[2];
+            tangent_modified = true;
+        }
+    }
+    if normal_modified && let Some(n) = normal {
+        normal = Some(normalize3(n).or(base_normal).unwrap_or([0.0, 1.0, 0.0]));
+    }
+    if tangent_modified && let Some(t) = tangent {
+        let fallback_xyz = base_tangent.map_or([1.0, 0.0, 0.0], |bt| [bt[0], bt[1], bt[2]]);
+        let xyz = normalize3([t[0], t[1], t[2]]).unwrap_or(fallback_xyz);
+        tangent = Some([xyz[0], xyz[1], xyz[2], t[3]]);
+    }
+    (position, normal, tangent)
+}
+
 /// Bakes one primitive (optionally deformed by `skinning` joint matrices) into
 /// interleaved 56-byte `PbrVertex` + `u32` index streams, checking budgets
 /// before allocating.
 pub fn bake_primitive_with_skin(
     prim: &Primitive,
+    skinning: Option<&[Matrix]>,
+    remaining_vertices: usize,
+    remaining_indices: usize,
+) -> Result<(Vec<PbrVertex>, Vec<u32>, [f32; 3]), ReadError> {
+    bake_primitive_deformed(prim, None, skinning, remaining_vertices, remaining_indices)
+}
+
+/// Bakes one primitive with optional glTF 2.0 morph target weights (applied
+/// prior to skinning) and optional skeletal `skinning` matrices into
+/// interleaved 56-byte `PbrVertex` + `u32` index streams.
+///
+/// Note: `model3d_pbr.wgsl` derives its normal-map tangent basis from
+/// screen-space derivatives of the morphed/skinned world positions and UVs
+/// rather than a vertex tangent stream, while `MorphTarget::tangents` remains
+/// parsed and blendable via [`apply_morph_target_deltas`].
+pub fn bake_primitive_deformed(
+    prim: &Primitive,
+    morph_weights: Option<&[f32]>,
     skinning: Option<&[Matrix]>,
     remaining_vertices: usize,
     remaining_indices: usize,
@@ -361,10 +433,27 @@ pub fn bake_primitive_with_skin(
         return Err(ReadError::TooLarge);
     }
 
+    let active_morphs: Vec<(&MorphTarget, f32)> = match morph_weights {
+        Some(weights) if !prim.morph_targets.is_empty() => prim
+            .morph_targets
+            .iter()
+            .zip(weights.iter().copied())
+            .filter(|(_, w)| w.is_finite() && *w != 0.0)
+            .collect(),
+        _ => Vec::new(),
+    };
+
     let (vertices, indices) = if let Some(normals) = prim.normals.as_deref() {
         let mut verts = Vec::with_capacity(positions.len());
-        for (i, &pos) in positions.iter().enumerate() {
-            let normal = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+        for (i, &base_pos) in positions.iter().enumerate() {
+            let base_normal = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let (pos, normal) = if active_morphs.is_empty() {
+                (base_pos, base_normal)
+            } else {
+                let (mp, mn, _) =
+                    apply_morph_target_deltas(i, &active_morphs, base_pos, Some(base_normal), None);
+                (mp, mn.unwrap_or(base_normal))
+            };
             let (pos, normal) = if let Some(mats) = skinning
                 && !prim.influences.is_empty()
             {
@@ -391,12 +480,17 @@ pub fn bake_primitive_with_skin(
         }
         (verts, prim.indices.to_vec())
     } else {
-        // Synthesize flat triangle normals for un-normalled meshes (after optional skinning).
+        // Synthesize flat triangle normals for un-normalled meshes (after optional morphing + skinning).
         let tri_count = prim.indices.len() / 3;
         let mut verts = Vec::with_capacity(tri_count * 3);
         let mut idxs = Vec::with_capacity(tri_count * 3);
         let pos_of = |vi: usize| -> Option<[f32; 3]> {
-            let p = *positions.get(vi)?;
+            let base_p = *positions.get(vi)?;
+            let p = if active_morphs.is_empty() {
+                base_p
+            } else {
+                apply_morph_target_deltas(vi, &active_morphs, base_p, None, None).0
+            };
             if let Some(mats) = skinning
                 && !prim.influences.is_empty()
             {
@@ -493,7 +587,8 @@ pub fn try_bake_model_with_texture_budget(
         .collect();
 
     let mut meshes: Vec<BakedMesh> = Vec::new();
-    let mut mesh_cache: HashMap<(usize, usize, Option<usize>), usize> = HashMap::new();
+    type MeshCacheKey = (usize, usize, Option<usize>, Option<Vec<u32>>);
+    let mut mesh_cache: HashMap<MeshCacheKey, usize> = HashMap::new();
     if model.draws.len() > MAX_BAKED_DRAWS {
         return Err(ReadError::TooLarge);
     }
@@ -509,7 +604,20 @@ pub fn try_bake_model_with_texture_budget(
         let Some(prim) = mesh.primitives.get(draw.primitive) else {
             continue;
         };
-        let key = (draw.mesh, draw.primitive, draw.skin);
+        let rest_weights = if prim.morph_targets.is_empty() {
+            Vec::new()
+        } else {
+            model.rest_morph_weights(draw.node)
+        };
+        let has_nonzero_morph =
+            !prim.morph_targets.is_empty() && rest_weights.iter().any(|&w| w != 0.0);
+        let weights_key = has_nonzero_morph.then(|| {
+            rest_weights
+                .iter()
+                .map(|&w| if w == 0.0 { 0u32 } else { w.to_bits() })
+                .collect::<Vec<u32>>()
+        });
+        let key = (draw.mesh, draw.primitive, draw.skin, weights_key);
         let mesh_index = if let Some(&existing) = mesh_cache.get(&key) {
             existing
         } else {
@@ -517,8 +625,9 @@ pub fn try_bake_model_with_texture_budget(
                 .skin
                 .and_then(|s| rest_skins.get(s))
                 .map(|v| v.as_slice());
-            let (vertices, indices, local_center) = bake_primitive_with_skin(
+            let (vertices, indices, local_center) = bake_primitive_deformed(
                 prim,
+                has_nonzero_morph.then_some(rest_weights.as_slice()),
                 skinning,
                 MAX_BAKED_VERTICES.saturating_sub(total_vertices),
                 MAX_BAKED_INDICES.saturating_sub(total_indices),
@@ -619,6 +728,24 @@ pub fn try_bake_model_with_texture_budget(
         (c, r)
     };
     let norm_scale = 1.0 / radius;
+    let (norm_min, norm_max) = if model.bounds.is_empty() {
+        ([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5])
+    } else {
+        let min = model.bounds.min;
+        let max = model.bounds.max;
+        (
+            [
+                (min[0] - center[0]) * norm_scale,
+                (min[1] - center[1]) * norm_scale,
+                (min[2] - center[2]) * norm_scale,
+            ],
+            [
+                (max[0] - center[0]) * norm_scale,
+                (max[1] - center[1]) * norm_scale,
+                (max[2] - center[2]) * norm_scale,
+            ],
+        )
+    };
 
     Ok(BakedScene {
         meshes,
@@ -627,6 +754,8 @@ pub fn try_bake_model_with_texture_budget(
         center,
         radius,
         norm_scale,
+        norm_min,
+        norm_max,
     })
 }
 
@@ -804,6 +933,18 @@ pub fn environment_rig(preset: u8) -> ([f32; 4], [f32; 4], [f32; 4]) {
             [0.35, 0.42, 0.58, 0.5],
             [0.65, 0.80, 1.0, 1.8],
         ),
+        4 => (
+            // Sunset (warm golden-amber key, coral-magenta fill, deep twilight-violet rim)
+            [1.0, 0.62, 0.30, 3.2],
+            [0.92, 0.38, 0.56, 1.3],
+            [0.42, 0.24, 0.68, 1.7],
+        ),
+        5 => (
+            // Neon (electric cyan key, hot magenta fill, deep indigo-blue rim)
+            [0.15, 0.92, 1.0, 3.0],
+            [1.0, 0.18, 0.72, 1.8],
+            [0.25, 0.30, 0.95, 1.6],
+        ),
         _ => (
             // Studio (default)
             [1.0, 0.98, 0.95, 3.0],
@@ -811,6 +952,129 @@ pub fn environment_rig(preset: u8) -> ([f32; 4], [f32; 4], [f32; 4]) {
             [0.92, 0.96, 1.0, 1.4],
         ),
     }
+}
+
+/// Width and height in pixels of the precomputed radial-falloff contact shadow texture.
+pub const CONTACT_SHADOW_TEX_SIZE: u32 = 32;
+/// Peak center opacity of the ground contact shadow.
+pub const CONTACT_SHADOW_PEAK_ALPHA: f32 = 0.42;
+
+/// Generates a tiny 32x32 straight-alpha RGBA8 radial-falloff contact shadow
+/// texture (`RGB = (0, 0, 0)`, smooth Gaussian-like alpha peaking at `0.42`
+/// in the center and fading strictly to `0` at radius `>= 1.0`).
+pub fn contact_shadow_texture_rgba() -> DecodedTextureImage {
+    let size = CONTACT_SHADOW_TEX_SIZE;
+    let mut pixels = vec![0u8; (size as usize) * (size as usize) * 4];
+    let edge = (-3.5_f32).exp();
+    let inv_span = 1.0 / (1.0 - edge);
+    let half = 0.5 * size as f32;
+    for y in 0..size {
+        let ny = ((y as f32 + 0.5) / half) - 1.0;
+        for x in 0..size {
+            let nx = ((x as f32 + 0.5) / half) - 1.0;
+            let r2 = nx * nx + ny * ny;
+            let alpha = if r2 >= 1.0 {
+                0.0
+            } else {
+                let falloff = ((-3.5_f32 * r2).exp() - edge) * inv_span;
+                (CONTACT_SHADOW_PEAK_ALPHA * falloff.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            };
+            let idx = ((y * size + x) * 4) as usize;
+            pixels[idx] = 0;
+            pixels[idx + 1] = 0;
+            pixels[idx + 2] = 0;
+            pixels[idx + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    DecodedTextureImage {
+        width: size,
+        height: size,
+        pixels,
+    }
+}
+
+/// Builds a horizontal ground contact shadow quad in normalized model space
+/// sitting just below `norm_min[1]` (`y = norm_min[1] - 0.003`) and sized
+/// slightly wider than the model's XZ footprint (`1.45x` half-extents).
+///
+/// Returns `(vertices, indices, quad_center)` with CCW winding facing `+Y`.
+pub fn contact_shadow_quad(
+    norm_min: [f32; 3],
+    norm_max: [f32; 3],
+) -> (Vec<PbrVertex>, Vec<u32>, [f32; 3]) {
+    let y = norm_min[1] - 0.003;
+    let cx = 0.5 * (norm_min[0] + norm_max[0]);
+    let cz = 0.5 * (norm_min[2] + norm_max[2]);
+    let hx = (0.5 * (norm_max[0] - norm_min[0])).max(0.15) * 1.45;
+    let hz = (0.5 * (norm_max[2] - norm_min[2])).max(0.15) * 1.45;
+    let normal = [0.0, 1.0, 0.0];
+    let color = [1.0, 1.0, 1.0, 1.0];
+    let vertices = vec![
+        PbrVertex {
+            position: [cx - hx, y, cz + hz],
+            normal,
+            uv: [0.0, 1.0],
+            color,
+            uv1: [0.0, 1.0],
+        },
+        PbrVertex {
+            position: [cx + hx, y, cz + hz],
+            normal,
+            uv: [1.0, 1.0],
+            color,
+            uv1: [1.0, 1.0],
+        },
+        PbrVertex {
+            position: [cx + hx, y, cz - hz],
+            normal,
+            uv: [1.0, 0.0],
+            color,
+            uv1: [1.0, 0.0],
+        },
+        PbrVertex {
+            position: [cx - hx, y, cz - hz],
+            normal,
+            uv: [0.0, 0.0],
+            color,
+            uv1: [0.0, 0.0],
+        },
+    ];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    (vertices, indices, [cx, y, cz])
+}
+
+/// Packs a `ModelGlobals` UBO for the ground contact shadow quad: pure black
+/// (`exposure = 0.0`, `base_color = [0, 0, 0, 1]`, `alpha_mode = 2` Blend) so
+/// the radial alpha texture darkens smoothly without grazing specular glare on
+/// any backend or environment preset.
+pub fn pack_contact_shadow_ubo(
+    view_proj: &Matrix,
+    camera_pos: [f32; 3],
+    tone_mapping: u8,
+    environment_preset: u8,
+) -> [u8; MODEL3D_UBO_BYTE_SIZE] {
+    pack_model_globals_ubo(
+        view_proj,
+        &math::IDENTITY,
+        camera_pos,
+        0.0,
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0],
+        0.0,
+        1.0,
+        2,
+        0.0,
+        tone_mapping,
+        environment_preset,
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    )
 }
 
 fn tex_coord_flag(tc: u32) -> f32 {
@@ -1472,5 +1736,284 @@ mod tests {
         let ordered_back = build_draw_list(&baked, &view_back, None);
         let back_indices: Vec<usize> = ordered_back.iter().map(|o| o.draw_index).collect();
         assert_eq!(back_indices, vec![1, 3, 0, 4, 2]);
+    }
+
+    #[test]
+    fn parses_bakes_and_budgets_morph_targets_with_node_override_and_skinning_order() {
+        // 3 vertices (base triangle in XY plane, normals along +Z):
+        //   v0=(0,0,0), v1=(1,0,0), v2=(0,1,0)
+        // Morph target 0:
+        //   POSITION deltas: [(0,0,2), (0,0,2), (0,0,2)]
+        //   NORMAL deltas:   [(1,0,0), (1,0,0), (1,0,0)]
+        //   TANGENT deltas:  [(0,1,0), (0,1,0), (0,1,0)]
+        // Mesh default weights: [0.5]
+        // Node 0: uses mesh default (weight 0.5 -> z = +1.0)
+        // Node 1: overrides with node.weights = [1.0] (-> z = +2.0)
+        let mut bin = Vec::new();
+        let mut push_vec3s = |vecs: &[[f32; 3]]| -> (usize, usize) {
+            let offset = bin.len();
+            for v in vecs {
+                for f in v {
+                    bin.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            (offset, bin.len() - offset)
+        };
+        let (pos_off, pos_len) = push_vec3s(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let (nrm_off, nrm_len) = push_vec3s(&[[0.0, 0.0, 1.0]; 3]);
+        let (dp_off, dp_len) = push_vec3s(&[[0.0, 0.0, 2.0]; 3]);
+        let (dn_off, dn_len) = push_vec3s(&[[1.0, 0.0, 0.0]; 3]);
+        let (dt_off, dt_len) = push_vec3s(&[[0.0, 1.0, 0.0]; 3]);
+
+        let json_str = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_len}}},
+                {{"buffer":0,"byteOffset":{nrm_off},"byteLength":{nrm_len}}},
+                {{"buffer":0,"byteOffset":{dp_off},"byteLength":{dp_len}}},
+                {{"buffer":0,"byteOffset":{dn_off},"byteLength":{dn_len}}},
+                {{"buffer":0,"byteOffset":{dt_off},"byteLength":{dt_len}}}
+              ],
+              "accessors":[
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":4,"componentType":5126,"count":3,"type":"VEC3"}}
+              ],
+              "meshes":[{{
+                "weights":[0.5],
+                "primitives":[{{
+                  "attributes":{{"POSITION":0,"NORMAL":1}},
+                  "targets":[{{"POSITION":2,"NORMAL":3,"TANGENT":4}}]
+                }}]
+              }}],
+              "nodes":[
+                {{"mesh":0}},
+                {{"mesh":0,"weights":[1.0]}}
+              ],
+              "scenes":[{{"nodes":[0,1]}}],
+              "scene":0
+            }}"#,
+            bin.len()
+        );
+        let glb = wrap_glb(&json_str, &bin);
+        let model = crate::read(&glb).expect("read morph GLB");
+        assert_eq!(model.meshes[0].weights, vec![0.5]);
+        assert_eq!(model.nodes[0].weights, None);
+        assert_eq!(model.nodes[1].weights, Some(vec![1.0]));
+        let prim = &model.meshes[0].primitives[0];
+        assert_eq!(prim.morph_target_count(), 1);
+        assert!(prim.morph_targets[0].positions.is_some());
+        assert!(prim.morph_targets[0].normals.is_some());
+        assert!(prim.morph_targets[0].tangents.is_some());
+        // Rest bounds include both node 0 (z=1.0) and node 1 (z=2.0).
+        assert!((model.bounds.min[2] - 1.0).abs() < 1e-5);
+        assert!((model.bounds.max[2] - 2.0).abs() < 1e-5);
+
+        // Two nodes with different node.weights produce 2 distinct baked meshes.
+        let baked = try_bake_model(&model).expect("bake morph GLB");
+        assert_eq!(baked.meshes.len(), 2);
+        assert!((baked.meshes[0].vertices[0].position[2] - 1.0).abs() < 1e-5);
+        assert!((baked.meshes[1].vertices[0].position[2] - 2.0).abs() < 1e-5);
+        // Normal on node 1: normalize((0,0,1) + 1.0 * (1,0,0)) = (0.7071, 0, 0.7071).
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((baked.meshes[1].vertices[0].normal[0] - inv_sqrt2).abs() < 1e-4);
+        assert!((baked.meshes[1].vertices[0].normal[2] - inv_sqrt2).abs() < 1e-4);
+
+        // Verify `apply_morph_target_deltas` blends and re-normalizes tangent xyz while preserving handedness w.
+        let (_, _, morphed_tangent) = apply_morph_target_deltas(
+            0,
+            &[(&prim.morph_targets[0], 1.0)],
+            [0.0, 0.0, 0.0],
+            Some([0.0, 0.0, 1.0]),
+            Some([1.0, 0.0, 0.0, -1.0]),
+        );
+        let mt = morphed_tangent.expect("morphed tangent");
+        assert!((mt[0] - inv_sqrt2).abs() < 1e-4);
+        assert!((mt[1] - inv_sqrt2).abs() < 1e-4);
+        assert_eq!(mt[3], -1.0, "tangent handedness w must be preserved");
+
+        // Verify morph deltas apply BEFORE skinning (90-deg rotation around Y maps +Z -> +X):
+        // Base v0=(0,0,0), morph w=1.0 -> (0,0,2), then rotate +90deg around Y -> (+2,0,0).
+        // (If morph were wrongly applied after skinning, result would stay (0,0,2)!)
+        let mut skinned_prim = prim.clone();
+        skinned_prim.influences = vec![crate::Influences {
+            joints: std::sync::Arc::from([[0u16, 0, 0, 0]; 3]),
+            weights: std::sync::Arc::from([[1.0f32, 0.0, 0.0, 0.0]; 3]),
+        }];
+        // Column-major +90deg Y rotation: col0=(0,0,-1), col1=(0,1,0), col2=(1,0,0)
+        let rot_y_90: Matrix = [
+            0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let (deformed, _, _) = bake_primitive_deformed(
+            &skinned_prim,
+            Some(&[1.0]),
+            Some(&[rot_y_90]),
+            MAX_BAKED_VERTICES,
+            MAX_BAKED_INDICES,
+        )
+        .expect("bake morphed + skinned");
+        assert!(
+            (deformed[0].position[0] - 2.0).abs() < 1e-4,
+            "{:?}",
+            deformed[0].position
+        );
+        assert!(
+            deformed[0].position[2].abs() < 1e-4,
+            "{:?}",
+            deformed[0].position
+        );
+
+        // Un-normalled morphed primitive synthesizes accurate flat normal from morphed vertices.
+        let mut unnormalled = prim.clone();
+        unnormalled.normals = None;
+        unnormalled.morph_targets = vec![crate::MorphTarget {
+            // Tilt v2 from (0,1,0) to (0,1,1) -> normal rotates from (0,0,1) toward (0,-1,1).
+            positions: Some(std::sync::Arc::from([
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ])),
+            normals: None,
+            tangents: None,
+        }];
+        let (flat_verts, _, _) = bake_primitive_deformed(
+            &unnormalled,
+            Some(&[1.0]),
+            None,
+            MAX_BAKED_VERTICES,
+            MAX_BAKED_INDICES,
+        )
+        .expect("bake unnormalled morphed");
+        assert!((flat_verts[0].normal[1] + inv_sqrt2).abs() < 1e-4);
+        assert!((flat_verts[0].normal[2] - inv_sqrt2).abs() < 1e-4);
+
+        // Rejects mismatched morph target accessor count cleanly.
+        let bad_count_json = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_len}}},
+                {{"buffer":0,"byteOffset":{dp_off},"byteLength":24}}
+              ],
+              "accessors":[
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"}}
+              ],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":1}}]}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len()
+        );
+        let bad_glb = wrap_glb(&bad_count_json, &bin);
+        assert!(matches!(
+            crate::read(&bad_glb),
+            Err(ReadError::Damaged { .. })
+        ));
+
+        // Rejects non-finite morph target delta cleanly.
+        let mut nan_bin = bin.clone();
+        nan_bin[dp_off..dp_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let nan_glb = wrap_glb(&json_str, &nan_bin);
+        assert!(matches!(
+            crate::read(&nan_glb),
+            Err(ReadError::Damaged { .. })
+        ));
+
+        // Rejects more than MAX_MORPH_TARGETS_PER_PRIMITIVE targets cleanly.
+        let too_many_targets = std::iter::repeat_n(
+            r#"{"POSITION":2}"#,
+            crate::MAX_MORPH_TARGETS_PER_PRIMITIVE + 1,
+        )
+        .collect::<Vec<_>>()
+        .join(",");
+        let oversized_json = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_len}}},
+                {{"buffer":0,"byteOffset":{nrm_off},"byteLength":{nrm_len}}},
+                {{"buffer":0,"byteOffset":{dp_off},"byteLength":{dp_len}}}
+              ],
+              "accessors":[
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC3"}}
+              ],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{too_many_targets}]}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len()
+        );
+        let oversized_glb = wrap_glb(&oversized_json, &bin);
+        assert_eq!(crate::read(&oversized_glb), Err(ReadError::TooLarge));
+    }
+
+    #[test]
+    fn environment_presets_sunset_and_neon_and_contact_shadow_helpers() {
+        // Existing presets 0..=3 stay unchanged, Sunset (4) and Neon (5) are distinct.
+        let studio = environment_rig(0);
+        let warm = environment_rig(1);
+        let cool = environment_rig(2);
+        let dark = environment_rig(3);
+        let sunset = environment_rig(4);
+        let neon = environment_rig(5);
+        assert_ne!(sunset, studio);
+        assert_ne!(sunset, warm);
+        assert_ne!(neon, studio);
+        assert_ne!(neon, cool);
+        assert_ne!(neon, dark);
+        assert_ne!(sunset, neon);
+        // Sunset key is warm golden-amber (R > G > B), rim is twilight violet (B > G).
+        assert!(sunset.0[0] > sunset.0[1] && sunset.0[1] > sunset.0[2]);
+        assert!(sunset.2[2] > sunset.2[1]);
+        // Neon key is electric cyan (B,G >> R), fill is hot magenta (R,B >> G).
+        assert!(neon.0[2] > neon.0[0] && neon.0[1] > neon.0[0]);
+        assert!(neon.1[0] > neon.1[1] && neon.1[2] > neon.1[1]);
+
+        // Contact shadow texture: 32x32, RGB=(0,0,0), peak center alpha ~0.42, corners strictly 0.
+        let tex = contact_shadow_texture_rgba();
+        assert_eq!(tex.width, CONTACT_SHADOW_TEX_SIZE);
+        assert_eq!(tex.height, CONTACT_SHADOW_TEX_SIZE);
+        assert_eq!(tex.pixels.len(), (32 * 32 * 4) as usize);
+        for chunk in tex.pixels.chunks_exact(4) {
+            assert_eq!(&chunk[0..3], &[0, 0, 0]);
+        }
+        let center_idx = ((16 * 32 + 16) * 4) as usize;
+        let center_alpha = tex.pixels[center_idx + 3];
+        assert!(
+            (100..=112).contains(&center_alpha),
+            "expected center alpha near 107 (0.42*255), got {center_alpha}"
+        );
+        // All four corners have alpha == 0 (no quad border seam).
+        for (cx, cy) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
+            assert_eq!(tex.pixels[((cy * 32 + cx) * 4 + 3) as usize], 0);
+        }
+
+        // Contact shadow quad sits at y = norm_min[1] - 0.003 with +Y normal and 1.45x XZ footprint.
+        let (verts, idxs, center) = contact_shadow_quad([-0.4, -0.5, -0.2], [0.4, 0.5, 0.2]);
+        assert_eq!(verts.len(), 4);
+        assert_eq!(idxs, vec![0, 1, 2, 0, 2, 3]);
+        assert!((center[1] - (-0.503)).abs() < 1e-5);
+        for v in &verts {
+            assert!((v.position[1] - (-0.503)).abs() < 1e-5);
+            assert_eq!(v.normal, [0.0, 1.0, 0.0]);
+        }
+        // UBO uses exposure = 0.0 and alpha_mode = 2 (Blend) so shadow is pure black radial alpha.
+        let (vp, eye) = orbit_camera_view_proj(0.0, 20.0, 2.5, 35.0, 1.0);
+        let ubo = pack_contact_shadow_ubo(&vp, eye, 0, 4);
+        let read_f32 =
+            |slot: usize| f32::from_le_bytes(ubo[slot * 4..slot * 4 + 4].try_into().unwrap());
+        assert_eq!(read_f32(35), 0.0, "shadow exposure must be 0.0");
+        assert_eq!(read_f32(47), 2.0, "shadow alpha_mode must be 2 (Blend)");
     }
 }

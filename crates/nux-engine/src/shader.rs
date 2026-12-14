@@ -322,6 +322,13 @@ impl ShaderTable {
             let matches_name = !name.is_empty() && s.asset_name.as_deref() == Some(name.as_str());
             if matches_id || matches_name {
                 s.asset_id = Some(asset_id);
+                s.surface_state.invalidate_feedback_history();
+                for gs in &mut s.glyph_states {
+                    gs.invalidate_feedback_history();
+                }
+                for ps in s.pass_states.values_mut() {
+                    ps.invalidate_feedback_history();
+                }
                 s.dirty = true;
                 s.last_error = None;
             }
@@ -759,6 +766,15 @@ impl ShaderTable {
             | PROP_SHADER_EFFECT_ASSET_ID
             | PROP_SHADER_PAINT_ASSET_ID => {
                 if let Some((aid, aname)) = resolved_asset {
+                    if entry.asset_id != aid {
+                        entry.surface_state.invalidate_feedback_history();
+                        for gs in &mut entry.glyph_states {
+                            gs.invalidate_feedback_history();
+                        }
+                        for ps in entry.pass_states.values_mut() {
+                            ps.invalidate_feedback_history();
+                        }
+                    }
                     entry.asset_id = aid;
                     entry.asset_name = aname;
                     entry.dirty = true;

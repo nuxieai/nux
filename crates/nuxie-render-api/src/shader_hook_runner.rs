@@ -27,7 +27,7 @@ use nuxie_ore_metal::types::{
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::nxif::{
     NUX_PASS_INPUT_LAYER, NUX_PASS_INPUT_PREV, NuxFrameUniforms, ShaderGeometryKind,
-    ShaderHookKind, ShaderInterface, ShaderPassSpec,
+    ShaderHookKind, ShaderInterface, ShaderPassSpec, parse_pass_prev_read,
 };
 use crate::shader_asset::{
     RSTB_MAGIC, RstbIndex, WEBGL2_BINDING_MAP_TARGET, WEBGL2_FRAGMENT_FIXUP_TARGET,
@@ -106,14 +106,17 @@ pub fn hook_render_pass_depth_attachment<'a>(
 
 #[inline]
 fn pass_reads_upstream_pass(spec: &ShaderPassSpec) -> bool {
-    spec.reads
-        .iter()
-        .any(|r| r != NUX_PASS_INPUT_LAYER && r != NUX_PASS_INPUT_PREV)
+    spec.reads.iter().any(|r| {
+        r != NUX_PASS_INPUT_LAYER
+            && r != NUX_PASS_INPUT_PREV
+            && parse_pass_prev_read(r) != Some(spec.name.as_str())
+    })
 }
 
 /// Estimates aggregate GPU render-target memory bytes for a single-pass or
 /// named `@pass` multi-pass shader hook, counting ONLY reachable (non-pruned)
-/// passes, ping-pong feedback surfaces, and optional `depth32float` depth buffers.
+/// passes, per-pass and final ping-pong feedback surfaces, and optional
+/// `depth32float` depth buffers.
 pub fn estimate_multipass_target_bytes(
     base_w: u32,
     base_h: u32,
@@ -142,13 +145,20 @@ pub fn estimate_multipass_target_bytes(
     }
 
     let plan = interface.plan_passes()?;
-    let uses_feedback = has_feedback || plan.uses_prev;
+    let final_pass_idx = interface.passes.len() - 1;
+    let final_uses_feedback =
+        has_feedback || plan.uses_prev || plan.feedback_passes.contains(&final_pass_idx);
     let mut total: u64 = 0;
-    for (step_i, &pass_idx) in plan.execution_order.iter().enumerate() {
+    for &pass_idx in &plan.execution_order {
         let spec = &interface.passes[pass_idx];
         let (pw, ph) = multipass_target_dimensions(base_w, base_h, spec.scale);
-        let is_final = step_i + 1 == plan.execution_order.len();
-        let surfaces: u64 = if is_final && uses_feedback { 2 } else { 1 };
+        let is_final = pass_idx == final_pass_idx;
+        let has_pass_feedback = if is_final {
+            final_uses_feedback
+        } else {
+            plan.feedback_passes.contains(&pass_idx)
+        };
+        let surfaces: u64 = if has_pass_feedback { 2 } else { 1 };
         total = total.saturating_add(
             u64::from(pw)
                 .saturating_mul(u64::from(ph))
@@ -394,6 +404,7 @@ struct CachedPaintMesh {
 /// Per-instance retained GPU targets (front + optional ping-pong feedback +
 /// optional depth buffer + multi-pass named intermediate targets + grid/paint mesh).
 pub struct ShaderHookSurfaceState {
+    last_asset_id: Option<u32>,
     front: Option<RetainedTarget>,
     prev: Option<RetainedTarget>,
     prev_valid: bool,
@@ -401,6 +412,8 @@ pub struct ShaderHookSurfaceState {
     last_rendered_in_prev: bool,
     depth: Option<RetainedDepthTarget>,
     named_pass_targets: HashMap<String, RetainedTarget>,
+    named_pass_prev_targets: HashMap<String, RetainedTarget>,
+    named_pass_prev_valid: HashSet<String>,
     named_pass_depths: HashMap<String, RetainedDepthTarget>,
     frame_ubo: Option<AnyResourceHandle>,
     paint_meta_ubo: Option<AnyResourceHandle>,
@@ -414,12 +427,15 @@ pub struct ShaderHookSurfaceState {
 impl Default for ShaderHookSurfaceState {
     fn default() -> Self {
         Self {
+            last_asset_id: None,
             front: None,
             prev: None,
             prev_valid: false,
             last_rendered_in_prev: false,
             depth: None,
             named_pass_targets: HashMap::new(),
+            named_pass_prev_targets: HashMap::new(),
+            named_pass_prev_valid: HashSet::new(),
             named_pass_depths: HashMap::new(),
             frame_ubo: None,
             paint_meta_ubo: None,
@@ -442,15 +458,27 @@ impl ShaderHookSurfaceState {
         slot.as_ref().map(|t| &t.canvas)
     }
 
+    /// Invalidates retained feedback history (`prev_valid` and per-pass
+    /// `<pass>.prev` validity) without releasing GPU targets, so the next
+    /// frame samples the 1x1 transparent fallback instead of stale output.
+    pub fn invalidate_feedback_history(&mut self) {
+        self.prev_valid = false;
+        self.last_rendered_in_prev = false;
+        self.named_pass_prev_valid.clear();
+    }
+
     /// Releases all retained offscreen color, feedback, multi-pass intermediate,
     /// and depth GPU targets (called on `Sleep` or budget fallback).
     pub fn release_targets(&mut self) {
+        self.last_asset_id = None;
         self.front = None;
         self.prev = None;
         self.prev_valid = false;
         self.last_rendered_in_prev = false;
         self.depth = None;
         self.named_pass_targets.clear();
+        self.named_pass_prev_targets.clear();
+        self.named_pass_prev_valid.clear();
         self.named_pass_depths.clear();
     }
 
@@ -460,6 +488,7 @@ impl ShaderHookSurfaceState {
             || self.prev.is_some()
             || self.depth.is_some()
             || !self.named_pass_targets.is_empty()
+            || !self.named_pass_prev_targets.is_empty()
             || !self.named_pass_depths.is_empty()
     }
 
@@ -468,6 +497,23 @@ impl ShaderHookSurfaceState {
         let mut names: Vec<&str> = self.named_pass_targets.keys().map(String::as_str).collect();
         names.sort_unstable();
         names
+    }
+
+    /// Returns sorted names of currently retained per-pass temporal feedback (`<pass>.prev`) targets.
+    pub fn retained_named_pass_prev_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .named_pass_prev_targets
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Returns `true` when intermediate pass `name` has a valid previous-frame
+    /// feedback buffer ready for `<name>.prev` sampling.
+    pub fn has_valid_named_pass_prev(&self, name: &str) -> bool {
+        self.named_pass_prev_valid.contains(name)
     }
 }
 
@@ -546,6 +592,13 @@ impl ShaderHookGpuCache {
             ));
         }
 
+        // Invalidate feedback history whenever the bound shader asset changes so
+        // same-named/same-sized feedback passes never sample a prior shader's output.
+        if state.last_asset_id != Some(params.asset_id) {
+            state.invalidate_feedback_history();
+            state.last_asset_id = Some(params.asset_id);
+        }
+
         let Some(ore) = factory.ore() else {
             return Ok(None);
         };
@@ -581,80 +634,102 @@ impl ShaderHookGpuCache {
             is_final: bool,
         }
 
-        let (steps, uses_feedback): (Vec<PlannedStep<'_>>, bool) =
-            if params.interface.passes.is_empty() {
-                state.named_pass_targets.clear();
-                state.named_pass_depths.clear();
-                let uses_fb = params.has_feedback || params.interface.reads.uses_prev;
-                (
-                    vec![PlannedStep {
-                        name: None,
-                        fs_entry: "fs_main",
-                        exact_fs_entry: false,
-                        requires_quad_vs: false,
-                        width: params.width,
-                        height: params.height,
-                        geometry: effective_geometry,
-                        depth: allow_depth,
-                        reads: &[],
-                        is_final: true,
-                    }],
-                    uses_fb,
-                )
-            } else {
-                let plan = params.interface.plan_passes()?;
-                // For named `@pass` DAGs, feedback is derived strictly from
-                // reachable pass reads (plus explicit `has_feedback`), ignoring
-                // any top-level `reads.uses_prev` left by a pruned stage.
-                let uses_fb = params.has_feedback || plan.uses_prev;
-                let total_steps = plan.execution_order.len();
-                let mut active_intermediates: HashSet<&str> = HashSet::new();
-                let mut planned = Vec::with_capacity(total_steps);
-                for (step_i, &pass_idx) in plan.execution_order.iter().enumerate() {
-                    let spec = &params.interface.passes[pass_idx];
-                    let is_final = step_i + 1 == total_steps;
-                    if !is_final {
-                        active_intermediates.insert(spec.name.as_str());
+        let (steps, uses_final_feedback, active_feedback_intermediates): (
+            Vec<PlannedStep<'_>>,
+            bool,
+            Vec<&str>,
+        ) = if params.interface.passes.is_empty() {
+            state.named_pass_targets.clear();
+            state.named_pass_prev_targets.clear();
+            state.named_pass_prev_valid.clear();
+            state.named_pass_depths.clear();
+            let uses_fb = params.has_feedback || params.interface.reads.uses_prev;
+            (
+                vec![PlannedStep {
+                    name: None,
+                    fs_entry: "fs_main",
+                    exact_fs_entry: false,
+                    requires_quad_vs: false,
+                    width: params.width,
+                    height: params.height,
+                    geometry: effective_geometry,
+                    depth: allow_depth,
+                    reads: &[],
+                    is_final: true,
+                }],
+                uses_fb,
+                Vec::new(),
+            )
+        } else {
+            let plan = params.interface.plan_passes()?;
+            let final_pass_idx = params.interface.passes.len() - 1;
+            // Final-pass ping-pong (`state.prev`) serves explicit `has_feedback`,
+            // `nux_prev`, or `<final_pass_name>.prev`.
+            let uses_final_fb = params.has_feedback
+                || plan.uses_prev
+                || plan.feedback_passes.contains(&final_pass_idx);
+            let total_steps = plan.execution_order.len();
+            let mut active_intermediates: HashSet<&str> = HashSet::new();
+            let mut active_fb_intermediate_set: HashSet<&str> = HashSet::new();
+            let mut active_fb_intermediates: Vec<&str> = Vec::new();
+            let mut planned = Vec::with_capacity(total_steps);
+            for &pass_idx in &plan.execution_order {
+                let spec = &params.interface.passes[pass_idx];
+                let is_final = pass_idx == final_pass_idx;
+                if !is_final {
+                    active_intermediates.insert(spec.name.as_str());
+                    if plan.feedback_passes.contains(&pass_idx)
+                        && active_fb_intermediate_set.insert(spec.name.as_str())
+                    {
+                        active_fb_intermediates.push(spec.name.as_str());
                     }
-                    let (pw, ph) =
-                        multipass_target_dimensions(params.width, params.height, spec.scale);
-                    let upstream = pass_reads_upstream_pass(spec);
-                    let step_geom = if upstream {
-                        ShaderHookDrawGeometry::Quad
-                    } else {
-                        effective_geometry
-                    };
-                    let requires_quad_vs =
-                        upstream && !matches!(effective_geometry, ShaderHookDrawGeometry::Quad);
-                    let step_depth = allow_depth && !upstream;
-                    planned.push(PlannedStep {
-                        name: Some(spec.name.as_str()),
-                        fs_entry: spec.entry_point.as_str(),
-                        exact_fs_entry: true,
-                        requires_quad_vs,
-                        width: pw,
-                        height: ph,
-                        geometry: step_geom,
-                        depth: step_depth,
-                        reads: &spec.reads,
-                        is_final,
-                    });
                 }
-                // Drop targets belonging to pruned or removed passes immediately.
-                state
-                    .named_pass_targets
-                    .retain(|name, _| active_intermediates.contains(name.as_str()));
-                state
-                    .named_pass_depths
-                    .retain(|name, _| active_intermediates.contains(name.as_str()));
-                (planned, uses_fb)
-            };
+                let (pw, ph) = multipass_target_dimensions(params.width, params.height, spec.scale);
+                let upstream = pass_reads_upstream_pass(spec);
+                let step_geom = if upstream {
+                    ShaderHookDrawGeometry::Quad
+                } else {
+                    effective_geometry
+                };
+                let requires_quad_vs =
+                    upstream && !matches!(effective_geometry, ShaderHookDrawGeometry::Quad);
+                let step_depth = allow_depth && !upstream;
+                planned.push(PlannedStep {
+                    name: Some(spec.name.as_str()),
+                    fs_entry: spec.entry_point.as_str(),
+                    exact_fs_entry: true,
+                    requires_quad_vs,
+                    width: pw,
+                    height: ph,
+                    geometry: step_geom,
+                    depth: step_depth,
+                    reads: &spec.reads,
+                    is_final,
+                });
+            }
+            // Drop targets belonging to pruned or removed passes immediately.
+            state
+                .named_pass_targets
+                .retain(|name, _| active_intermediates.contains(name.as_str()));
+            state
+                .named_pass_prev_targets
+                .retain(|name, _| active_fb_intermediate_set.contains(name.as_str()));
+            state
+                .named_pass_prev_valid
+                .retain(|name| active_fb_intermediate_set.contains(name.as_str()));
+            state
+                .named_pass_depths
+                .retain(|name, _| active_intermediates.contains(name.as_str()));
+            (planned, uses_final_fb, active_fb_intermediates)
+        };
 
-        let Some(final_step) = steps.last() else {
+        let Some(final_step) = steps.iter().find(|s| s.is_final) else {
             return Ok(None);
         };
+        let final_pass_name = final_step.name;
         let final_w = final_step.width;
         let final_h = final_step.height;
+        let final_depth = final_step.depth;
 
         // Compile/cache ORE pipelines for every reachable step before allocating targets.
         let mut step_pipe_keys: Vec<HookPipelineKey> = Vec::with_capacity(steps.len());
@@ -696,7 +771,7 @@ impl ShaderHookGpuCache {
         // Ensure final front (and optional prev feedback) render canvases match final pass size.
         let front_reallocated =
             ensure_retained_target(factory, &ore, &mut state.front, final_w, final_h)?;
-        if uses_feedback {
+        if uses_final_feedback {
             let prev_reallocated =
                 ensure_retained_target(factory, &ore, &mut state.prev, final_w, final_h)?;
             if front_reallocated || prev_reallocated {
@@ -706,22 +781,42 @@ impl ShaderHookGpuCache {
             state.prev = None;
             state.prev_valid = false;
         }
-        if !final_step.depth {
+        if !final_depth {
             state.depth = None;
         }
 
-        // Ensure cached intermediate render canvases for reachable non-final passes.
+        // Ensure cached intermediate render canvases (and per-pass ping-pong prev canvases)
+        // for reachable non-final passes.
         for step in &steps {
             if step.is_final {
                 continue;
             }
             if let Some(pass_name) = step.name {
                 let mut existing = state.named_pass_targets.remove(pass_name);
-                ensure_retained_target(factory, &ore, &mut existing, step.width, step.height)?;
+                let front_reallocated =
+                    ensure_retained_target(factory, &ore, &mut existing, step.width, step.height)?;
                 if let Some(target) = existing {
                     state
                         .named_pass_targets
                         .insert(pass_name.to_owned(), target);
+                }
+                if active_feedback_intermediates.contains(&pass_name) {
+                    let mut existing_prev = state.named_pass_prev_targets.remove(pass_name);
+                    let prev_reallocated = ensure_retained_target(
+                        factory,
+                        &ore,
+                        &mut existing_prev,
+                        step.width,
+                        step.height,
+                    )?;
+                    if let Some(prev_target) = existing_prev {
+                        state
+                            .named_pass_prev_targets
+                            .insert(pass_name.to_owned(), prev_target);
+                    }
+                    if front_reallocated || prev_reallocated {
+                        state.named_pass_prev_valid.remove(pass_name);
+                    }
                 }
                 if !step.depth {
                     state.named_pass_depths.remove(pass_name);
@@ -954,6 +1049,28 @@ impl ShaderHookGpuCache {
                             } else {
                                 None
                             }
+                        } else if let Some(target_name) = parse_pass_prev_read(read_name) {
+                            if final_pass_name == Some(target_name) {
+                                if state.prev_valid {
+                                    state.prev.as_ref().and_then(|t| {
+                                        wrap_canvas_for_sampling(&mut *ctx, &t.canvas)
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else if state.named_pass_prev_valid.contains(target_name) {
+                                state
+                                    .named_pass_prev_targets
+                                    .get(target_name)
+                                    .and_then(|t| wrap_canvas_for_sampling(&mut *ctx, &t.canvas))
+                            } else {
+                                None
+                            }
+                        } else if final_pass_name == Some(read_name.as_str()) {
+                            state
+                                .front
+                                .as_ref()
+                                .and_then(|t| wrap_canvas_for_sampling(&mut *ctx, &t.canvas))
                         } else {
                             state
                                 .named_pass_targets
@@ -1177,15 +1294,24 @@ impl ShaderHookGpuCache {
             }
         }
 
-        // Swap ping-pong buffers after rendering when feedback is enabled so next
-        // frame samples this frame's output via `nux_prev`.
+        // Swap ping-pong buffers after all passes finish so next frame samples
+        // this frame's outputs via `nux_prev` and per-pass `<pass>.prev`.
         let rendered_canvas = state.front.as_ref().map(|t| t.canvas.clone());
-        if uses_feedback {
+        if uses_final_feedback {
             std::mem::swap(&mut state.front, &mut state.prev);
             state.prev_valid = true;
             state.last_rendered_in_prev = true;
         } else {
             state.last_rendered_in_prev = false;
+        }
+        for &pass_name in &active_feedback_intermediates {
+            if let (Some(front_target), Some(prev_target)) = (
+                state.named_pass_targets.get_mut(pass_name),
+                state.named_pass_prev_targets.get_mut(pass_name),
+            ) {
+                std::mem::swap(front_target, prev_target);
+                state.named_pass_prev_valid.insert(pass_name.to_owned());
+            }
         }
 
         factory.scrub_state_after_ore();
@@ -2330,5 +2456,103 @@ mod tests {
             estimate_multipass_target_bytes(100, 100, &iface, true, false).unwrap(),
             80_000
         );
+    }
+
+    #[test]
+    fn per_pass_temporal_feedback_budgets_two_surfaces_for_each_reachable_feedback_pass() {
+        use crate::nxif::{ShaderPassSpec, ShaderReadFlags};
+
+        let iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags::default(),
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: vec![
+                // Unreachable pruned feedback pass -> MUST NOT count toward budget!
+                ShaderPassSpec {
+                    name: "dead_sim".to_owned(),
+                    scale: 2.0,
+                    entry_point: "fs_dead".to_owned(),
+                    reads: vec!["dead_sim.prev".to_owned()],
+                },
+                // Reachable half-res self-feedback pass: 500x500x4 x 2 = 2_000_000 bytes.
+                ShaderPassSpec {
+                    name: "sim".to_owned(),
+                    scale: 0.5,
+                    entry_point: "fs_sim".to_owned(),
+                    reads: vec!["sim.prev".to_owned()],
+                },
+                // Final pass reading `sim`: 1000x1000x4 x 1 = 4_000_000 bytes.
+                ShaderPassSpec {
+                    name: "display".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_display".to_owned(),
+                    reads: vec!["sim".to_owned()],
+                },
+            ],
+        };
+
+        assert!(iface.uses_feedback());
+        assert_eq!(
+            estimate_multipass_target_bytes(1000, 1000, &iface, false, false).unwrap(),
+            6_000_000
+        );
+        // Enabling final-pass feedback adds 1 more surface for `display` (+4_000_000 = 10_000_000).
+        assert_eq!(
+            estimate_multipass_target_bytes(1000, 1000, &iface, true, false).unwrap(),
+            10_000_000
+        );
+        // Final pass reading its own `<final>.prev` + explicit `has_feedback = true` still
+        // allocates 2 surfaces (never double-counted as 4).
+        let final_self_prev = ShaderInterface {
+            passes: vec![ShaderPassSpec {
+                name: "display".to_owned(),
+                scale: 1.0,
+                entry_point: "fs_display".to_owned(),
+                reads: vec!["display.prev".to_owned()],
+            }],
+            ..iface
+        };
+        assert_eq!(
+            estimate_multipass_target_bytes(100, 100, &final_self_prev, false, false).unwrap(),
+            80_000
+        );
+        assert_eq!(
+            estimate_multipass_target_bytes(100, 100, &final_self_prev, true, false).unwrap(),
+            80_000
+        );
+
+        // Switching shader assets invalidates retained feedback history even on headless
+        // RecordingFactory so same-named/same-sized passes never sample a prior shader's output.
+        let mut factory = crate::RecordingFactory::new();
+        let mut cache = ShaderHookGpuCache::new();
+        let mut state = ShaderHookSurfaceState::default();
+        state.last_asset_id = Some(1);
+        state.prev_valid = true;
+        state.named_pass_prev_valid.insert("sim".to_owned());
+        assert!(state.has_valid_named_pass_prev("sim"));
+        let params_asset_2 = ShaderHookPassParams {
+            asset_id: 2,
+            artifact_bytes: &[],
+            provenance: None,
+            interface: &final_self_prev,
+            frame: NuxFrameUniforms::default(),
+            inputs_ubo: &[],
+            geometry: ShaderHookDrawGeometry::Quad,
+            paint_vertices: None,
+            width: 100,
+            height: 100,
+            has_feedback: false,
+            depth: false,
+            layer_canvas: None,
+            user_textures: &[],
+        };
+        let _ = cache
+            .execute_pass(&mut factory, &mut state, &params_asset_2)
+            .expect("asset switch executes cleanly");
+        assert!(!state.prev_valid);
+        assert!(!state.has_valid_named_pass_prev("sim"));
     }
 }

@@ -2473,6 +2473,18 @@ impl Scene {
                             _ => None,
                         }
                     }
+                    NodeKind::Model3d => {
+                        let m = self.models.model(Model3dId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::model3d::PROP_MODEL3D_ENVIRONMENT_PRESET => {
+                                Some(OwnedPropertyValue::Unsigned(m.environment_preset as u32))
+                            }
+                            crate::model3d::PROP_MODEL3D_TONE_MAPPING => {
+                                Some(OwnedPropertyValue::Unsigned(m.tone_mapping as u32))
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -2544,6 +2556,9 @@ impl Scene {
                             }
                             crate::model3d::PROP_MODEL3D_PAUSED => {
                                 Some(OwnedPropertyValue::Bool(m.paused))
+                            }
+                            crate::model3d::PROP_MODEL3D_SHADOW => {
+                                Some(OwnedPropertyValue::Bool(m.shadow))
                             }
                             _ => None,
                         }
@@ -17971,5 +17986,301 @@ mod tests {
             max_y
         );
         assert!(st.owes_time);
+    }
+
+    #[test]
+    fn per_pass_prev_feedback_wakes_owes_time_budgets_two_surfaces_and_ignores_pruned() {
+        use crate::shader::{PROP_SHADER_DRAWABLE_ASSET_ID, TYPE_SHADER_DRAWABLE};
+        use nuxie_render_api::{
+            ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderPassSpec, ShaderReadFlags,
+        };
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+
+        // 1. Reachable `<pass>.prev` self-feedback pass (`sim` reads `sim.prev`, `present` reads `sim`).
+        let sim_iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags::default(), // uses_time = false, uses_prev = false
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: vec![
+                ShaderPassSpec {
+                    name: "sim".to_owned(),
+                    scale: 0.5,
+                    entry_point: "fs_sim".to_owned(),
+                    reads: vec!["sim.prev".to_owned()],
+                },
+                ShaderPassSpec {
+                    name: "present".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_present".to_owned(),
+                    reads: vec!["sim".to_owned()],
+                },
+            ],
+        };
+        let sim_rstb = build_rstb_from_nxif_interface(&sim_iface);
+        let sim_reg = scene
+            .register_shader_asset(701, "shaders/sim.wgsl", sim_rstb)
+            .expect("register sim.prev shader");
+        assert!(sim_reg.uses_feedback());
+
+        // 2. Pruned unreachable `<pass>.prev` pass -> MUST NOT wake continuous frames!
+        let pruned_iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags::default(),
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: vec![
+                ShaderPassSpec {
+                    name: "dead_sim".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_dead".to_owned(),
+                    reads: vec!["dead_sim.prev".to_owned()],
+                },
+                ShaderPassSpec {
+                    name: "present".to_owned(),
+                    scale: 1.0,
+                    entry_point: "fs_present".to_owned(),
+                    reads: vec![],
+                },
+            ],
+        };
+        let pruned_rstb = build_rstb_from_nxif_interface(&pruned_iface);
+        let pruned_reg = scene
+            .register_shader_asset(702, "shaders/pruned_sim.wgsl", pruned_rstb)
+            .expect("register pruned sim.prev shader");
+        assert!(!pruned_reg.uses_feedback());
+
+        // Mount ONLY the pruned shader first -> owes_time must be false!
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_ASSET_ID, 702);
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("apply pruned");
+        assert!(
+            !scene.advance(1.0 / 60.0).owes_time,
+            "pruned unreachable <pass>.prev must not wake continuous frames"
+        );
+
+        // Switch asset to reachable `sim.prev` -> owes_time must be true and budget counts 2x sim + 1x present!
+        let mut b2 = NxcbBuilder::new();
+        b2.set_unsigned(ObjectRef::Id(2), PROP_SHADER_DRAWABLE_ASSET_ID, 701);
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("switch to live sim.prev");
+        assert!(
+            scene.advance(1.0 / 60.0).owes_time,
+            "reachable <pass>.prev must wake continuous frames"
+        );
+
+        let shader_node = scene.resolve_ref(ObjectRef::Id(2)).unwrap();
+        let shader_id = crate::id::ShaderId(scene.tree.payload(shader_node));
+        // At 200x200: sim (scale 0.5) = 100x100x4 x 2 = 80_000; present = 200x200x4 x 1 = 160_000 => 240_000.
+        assert_eq!(
+            scene
+                .shaders
+                .estimate_total_target_bytes(shader_id, 200.0, 200.0, None),
+            Some(240_000)
+        );
+    }
+
+    #[test]
+    fn model3d_shadow_sunset_neon_presets_and_animated_morph_targets() {
+        use crate::model3d::{
+            Model3dEnvironmentPreset, PROP_MODEL3D_ANIMATION_CLIP, PROP_MODEL3D_ASSET_ID,
+            PROP_MODEL3D_ENVIRONMENT_PRESET, PROP_MODEL3D_SHADOW, TYPE_MODEL3D,
+        };
+
+        // Build a valid GLB with 1 morph target and a 1.0s `weights` animation clip named "pulse".
+        let mut bin = Vec::new();
+        let mut push_f32s = |vals: &[f32]| -> (usize, usize) {
+            let off = bin.len();
+            for &f in vals {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+            (off, bin.len() - off)
+        };
+        let (pos_off, pos_len) = push_f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let (dp_off, dp_len) = push_f32s(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        let (t_off, t_len) = push_f32s(&[0.0, 1.0]);
+        let (w_off, w_len) = push_f32s(&[0.0, 1.0]);
+        let json_str = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_len}}},
+                {{"buffer":0,"byteOffset":{dp_off},"byteLength":{dp_len}}},
+                {{"buffer":0,"byteOffset":{t_off},"byteLength":{t_len}}},
+                {{"buffer":0,"byteOffset":{w_off},"byteLength":{w_len}}}
+              ],
+              "accessors":[
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":2,"componentType":5126,"count":2,"type":"SCALAR"}},
+                {{"bufferView":3,"componentType":5126,"count":2,"type":"SCALAR"}}
+              ],
+              "meshes":[{{"weights":[0.0],"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":1}}]}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "animations":[{{
+                "name":"pulse",
+                "samplers":[{{"input":2,"output":3,"interpolation":"LINEAR"}}],
+                "channels":[{{"sampler":0,"target":{{"node":0,"path":"weights"}}}}]
+              }}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len()
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let mut scene = Scene::with_size(320.0, 240.0);
+        scene
+            .register_model3d_asset(800, "models/morph.glb", &glb)
+            .expect("register morphed GLB");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_MODEL3D_ASSET_ID, 800)
+            .set_unsigned(ObjectRef::Id(2), PROP_MODEL3D_ENVIRONMENT_PRESET, 4)
+            .set_bool(ObjectRef::Id(2), PROP_MODEL3D_SHADOW, true)
+            .set_text(ObjectRef::Id(2), PROP_MODEL3D_ANIMATION_CLIP, "pulse");
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("apply model3d");
+
+        let node = scene.resolve_ref(ObjectRef::Id(2)).unwrap();
+        let mid = crate::id::Model3dId(scene.tree.payload(node));
+        {
+            let m = scene.models.model(mid).unwrap();
+            assert_eq!(m.environment_preset, Model3dEnvironmentPreset::Sunset);
+            assert!(m.shadow);
+        }
+        assert_eq!(
+            scene.read_property(2, PROP_MODEL3D_SHADOW, DriverPropertyKind::Bool),
+            Some(OwnedPropertyValue::Bool(true))
+        );
+        assert_eq!(
+            scene.read_property(
+                2,
+                PROP_MODEL3D_ENVIRONMENT_PRESET,
+                DriverPropertyKind::Unsigned
+            ),
+            Some(OwnedPropertyValue::Unsigned(4))
+        );
+
+        // Toggle shadow off and switch to Neon (5) via driver setters.
+        assert!(scene.set_driver_bool(ObjectRef::Id(2), PROP_MODEL3D_SHADOW, false));
+        assert_eq!(
+            scene.read_property(2, PROP_MODEL3D_SHADOW, DriverPropertyKind::Bool),
+            Some(OwnedPropertyValue::Bool(false))
+        );
+        let mut b_neon = NxcbBuilder::new();
+        b_neon
+            .set_unsigned(ObjectRef::Id(2), PROP_MODEL3D_ENVIRONMENT_PRESET, 5)
+            .set_bool(ObjectRef::Id(2), PROP_MODEL3D_SHADOW, true);
+        scene
+            .apply_command_buffer(&b_neon.finish())
+            .expect("set neon + shadow");
+        assert_eq!(
+            scene.models.model(mid).unwrap().environment_preset,
+            Model3dEnvironmentPreset::Neon
+        );
+
+        // Morph clip "pulse" advances time and reports owes_time = true.
+        let step = scene.advance(0.25);
+        assert!(step.owes_time);
+        assert!((scene.models.model(mid).unwrap().animation_time - 0.25).abs() < 1e-5);
+
+        // Verify the exact FrameDrawPlan submitted to `Model3dGpuCache::execute_pass`:
+        // 1. With `shadow == true` and morph clip at t=0.25, BOTH the morphed model draw
+        //    (with deformed dynamic vertex bytes at z = 0.25) AND the contact shadow draw
+        //    reach `Model3dPassDraw`.
+        let plan_with_shadow = scene
+            .models
+            .build_frame_plan(mid, 320.0 / 240.0)
+            .expect("frame draw plan with shadow");
+        assert_eq!(
+            plan_with_shadow.items.len(),
+            2,
+            "model + contact shadow draw"
+        );
+        assert_eq!(plan_with_shadow.dynamic_vertex_streams.len(), 1);
+        let model_item = &plan_with_shadow.items[0];
+        let dyn_slot = model_item
+            .dynamic_vertex_slot
+            .expect("animated morph draw must submit dynamic vertex stream");
+        let dyn_bytes = &plan_with_shadow.dynamic_vertex_streams[dyn_slot];
+        // Vertex 0 position is at bytes 0..12 (z = bytes 8..12) -> morphed to z = 0.25!
+        let v0_z = f32::from_le_bytes(dyn_bytes[8..12].try_into().unwrap());
+        assert!(
+            (v0_z - 0.25).abs() < 1e-5,
+            "expected deformed dynamic vertex z=0.25, got {v0_z}"
+        );
+
+        // Contact shadow draw checks:
+        let shadow_item = &plan_with_shadow.items[1];
+        assert_eq!(shadow_item.mesh_index, plan_with_shadow.shadow_prim_index);
+        assert!(shadow_item.alpha_blend);
+        assert!(!shadow_item.double_sided);
+        assert_eq!(
+            shadow_item.base_color_texture,
+            Some(plan_with_shadow.shadow_texture_index)
+        );
+        let shadow_exposure =
+            f32::from_le_bytes(shadow_item.ubo_bytes[35 * 4..36 * 4].try_into().unwrap());
+        let shadow_alpha_mode =
+            f32::from_le_bytes(shadow_item.ubo_bytes[47 * 4..48 * 4].try_into().unwrap());
+        assert_eq!(shadow_exposure, 0.0);
+        assert_eq!(shadow_alpha_mode, 2.0);
+
+        // Advancing further to t=0.75 moves vertex 0 toward +Z (closer to +Z camera),
+        // which strictly decreases `sort_depth` (transparent sorting uses deformed center!).
+        let _ = scene.advance(0.5);
+        let plan_t75 = scene
+            .models
+            .build_frame_plan(mid, 320.0 / 240.0)
+            .expect("frame draw plan at t=0.75");
+        assert!(
+            plan_t75.items[0].sort_depth < model_item.sort_depth,
+            "deformed morph moving toward +Z camera must reduce sort_depth ({} vs {})",
+            plan_t75.items[0].sort_depth,
+            model_item.sort_depth
+        );
+
+        // Turning `shadow` off omits the contact shadow draw cleanly.
+        assert!(scene.set_driver_bool(ObjectRef::Id(2), PROP_MODEL3D_SHADOW, false));
+        let plan_no_shadow = scene
+            .models
+            .build_frame_plan(mid, 320.0 / 240.0)
+            .expect("frame draw plan without shadow");
+        assert_eq!(plan_no_shadow.items.len(), 1);
+
+        // Draw on RecordingFactory executes cleanly as well.
+        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        scene.draw(&mut renderer, &mut factory);
+        assert!(scene.models.model(mid).unwrap().last_error.is_none());
     }
 }
