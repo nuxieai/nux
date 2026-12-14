@@ -391,134 +391,149 @@ fn path_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
 }
 
 fn path_move_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path(ctx, 1)?;
-    let point = ctx.check_vector(2)?;
-    let mut this = cell
-        .try_borrow_mut()
-        .map_err(|_| HostError::new("Path is in use"))?;
-    this.reserve_vm(ctx, 1, 1)
-        .map_err(|e| HostError::raw(e.to_string()))?;
-    this.raw_path.move_to(point[0], point[1]);
-    this.mark_dirty();
-    Ok(0)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path(ctx, 1)?;
+        let point = ctx.check_vector(2)?;
+        let mut this = cell
+            .try_borrow_mut()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        this.reserve_vm(ctx, 1, 1)
+            .map_err(|e| HostError::raw(e.to_string()))?;
+        this.raw_path.move_to(point[0], point[1]);
+        this.mark_dirty();
+        Ok(0)
+    })
 }
 
 fn path_line_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path(ctx, 1)?;
-    let point = ctx.check_vector(2)?;
-    let mut this = cell
-        .try_borrow_mut()
-        .map_err(|_| HostError::new("Path is in use"))?;
-    this.reserve_vm(ctx, 2, 2)
-        .map_err(|e| HostError::raw(e.to_string()))?;
-    this.raw_path.line_to(point[0], point[1]);
-    this.mark_dirty();
-    Ok(0)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path(ctx, 1)?;
+        let point = ctx.check_vector(2)?;
+        let mut this = cell
+            .try_borrow_mut()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        this.reserve_vm(ctx, 2, 2)
+            .map_err(|e| HostError::raw(e.to_string()))?;
+        this.raw_path.line_to(point[0], point[1]);
+        this.mark_dirty();
+        Ok(0)
+    })
 }
 
 fn path_quad_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path(ctx, 1)?;
-    let control = ctx.check_vector(2)?;
-    let point = ctx.check_vector(3)?;
-    let mut this = cell
-        .try_borrow_mut()
-        .map_err(|_| HostError::new("Path is in use"))?;
-    this.reserve_vm(ctx, 2, 3)
-        .map_err(|e| HostError::raw(e.to_string()))?;
-    this.raw_path
-        .quad_to(control[0], control[1], point[0], point[1]);
-    this.mark_dirty();
-    Ok(0)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path(ctx, 1)?;
+        let control = ctx.check_vector(2)?;
+        let point = ctx.check_vector(3)?;
+        let mut this = cell
+            .try_borrow_mut()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        this.reserve_vm(ctx, 2, 3)
+            .map_err(|e| HostError::raw(e.to_string()))?;
+        this.raw_path
+            .quad_to(control[0], control[1], point[0], point[1]);
+        this.mark_dirty();
+        Ok(0)
+    })
 }
 
 fn path_cubic_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path(ctx, 1)?;
-    let out = ctx.check_vector(2)?;
-    let inn = ctx.check_vector(3)?;
-    let point = ctx.check_vector(4)?;
-    let mut this = cell
-        .try_borrow_mut()
-        .map_err(|_| HostError::new("Path is in use"))?;
-    this.reserve_vm(ctx, 2, 4)
-        .map_err(|e| HostError::raw(e.to_string()))?;
-    this.raw_path
-        .cubic_to(out[0], out[1], inn[0], inn[1], point[0], point[1]);
-    this.mark_dirty();
-    Ok(0)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path(ctx, 1)?;
+        let out = ctx.check_vector(2)?;
+        let inn = ctx.check_vector(3)?;
+        let point = ctx.check_vector(4)?;
+        let mut this = cell
+            .try_borrow_mut()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        this.reserve_vm(ctx, 2, 4)
+            .map_err(|e| HostError::raw(e.to_string()))?;
+        this.raw_path
+            .cubic_to(out[0], out[1], inn[0], inn[1], point[0], point[1]);
+        this.mark_dirty();
+        Ok(0)
+    })
 }
 
 fn path_close(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path(ctx, 1)?;
-    let mut this = cell
-        .try_borrow_mut()
-        .map_err(|_| HostError::new("Path is in use"))?;
-    this.reserve_vm(ctx, 1, 0)
-        .map_err(|e| HostError::raw(e.to_string()))?;
-    this.raw_path.close();
-    this.mark_dirty();
-    Ok(0)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path(ctx, 1)?;
+        let mut this = cell
+            .try_borrow_mut()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        this.reserve_vm(ctx, 1, 0)
+            .map_err(|e| HostError::raw(e.to_string()))?;
+        this.raw_path.close();
+        this.mark_dirty();
+        Ok(0)
+    })
 }
 
 fn path_reset(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path(ctx, 1)?;
-    let mut this = cell
-        .try_borrow_mut()
-        .map_err(|_| HostError::new("Path is in use"))?;
-    // `RawPath::reset` releases both vectors' capacity. A render
-    // path already built is kept (the next draw rewinds it, the
-    // factory is not asked for another) and keeps its allocation,
-    // so then the charge stays as a high-water mark.
-    this.raw_path.reset();
-    if this.render_path.is_none() {
-        // Both buffers were released: nothing is left to charge.
-        this.charge
-            .set(0)
-            .map_err(|e| HostError::raw(e.to_string()))?;
-    }
-    this.mark_dirty();
-    Ok(0)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path(ctx, 1)?;
+        let mut this = cell
+            .try_borrow_mut()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        // `RawPath::reset` releases both vectors' capacity. A render
+        // path already built is kept (the next draw rewinds it, the
+        // factory is not asked for another) and keeps its allocation,
+        // so then the charge stays as a high-water mark.
+        this.raw_path.reset();
+        if this.render_path.is_none() {
+            // Both buffers were released: nothing is left to charge.
+            this.charge
+                .set(0)
+                .map_err(|e| HostError::raw(e.to_string()))?;
+        }
+        this.mark_dirty();
+        Ok(0)
+    })
 }
 
 fn path_add(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let this_cell = check_path(ctx, 1)?;
-    let other_cell = ctx
-        .to_userdata_tagged::<ScriptedPath>(2, PATH_USERDATA_TAG)
-        .ok_or_else(|| HostError::raw("Path.add expects a Path"))?;
-    let transform = if ctx.top() < 3 {
-        None
-    } else if let Some(matrix_cell) = ctx.to_userdata_tagged::<ScriptedMat2D>(3, MAT2D_USERDATA_TAG)
-    {
-        let [a, b, c, d, x, y] = matrix_cell
-            .try_borrow()
-            .map_err(|_| HostError::new("Mat2D is in use"))?
-            .0
-            .0;
-        Some(Mat2D::new(a, b, c, d, x, y))
-    } else {
-        return Err(HostError::raw("Path.add transform must be a Mat2D"));
-    };
+    crate::luau::run_in_script_boundary(|| {
+        let this_cell = check_path(ctx, 1)?;
+        let other_cell = ctx
+            .to_userdata_tagged::<ScriptedPath>(2, PATH_USERDATA_TAG)
+            .ok_or_else(|| HostError::raw("Path.add expects a Path"))?;
+        let transform = if ctx.top() < 3 {
+            None
+        } else if let Some(matrix_cell) =
+            ctx.to_userdata_tagged::<ScriptedMat2D>(3, MAT2D_USERDATA_TAG)
+        {
+            let [a, b, c, d, x, y] = matrix_cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Mat2D is in use"))?
+                .0
+                .0;
+            Some(Mat2D::new(a, b, c, d, x, y))
+        } else {
+            return Err(HostError::raw("Path.add transform must be a Mat2D"));
+        };
 
-    let mut this = this_cell
-        .try_borrow_mut()
-        .map_err(|_| HostError::new("Path is in use"))?;
-    if Rc::ptr_eq(&this_cell, &other_cell) {
-        // Doubles the path (`add_self_path` copies it first; the
-        // copy is transient and no larger than the charge).
-        let (verbs, points) = this.verb_and_point_counts();
-        this.reserve_vm(ctx, verbs, points)
-            .map_err(|e| HostError::raw(e.to_string()))?;
-        this.raw_path.add_self_path(transform.as_ref());
-    } else {
-        let other = other_cell
-            .try_borrow()
+        let mut this = this_cell
+            .try_borrow_mut()
             .map_err(|_| HostError::new("Path is in use"))?;
-        let (verbs, points) = other.verb_and_point_counts();
-        this.reserve_vm(ctx, verbs, points)
-            .map_err(|e| HostError::raw(e.to_string()))?;
-        this.raw_path.add_path(&other.raw_path, transform.as_ref());
-    }
-    this.mark_dirty();
-    Ok(0)
+        if Rc::ptr_eq(&this_cell, &other_cell) {
+            // Doubles the path (`add_self_path` copies it first; the
+            // copy is transient and no larger than the charge).
+            let (verbs, points) = this.verb_and_point_counts();
+            this.reserve_vm(ctx, verbs, points)
+                .map_err(|e| HostError::raw(e.to_string()))?;
+            this.raw_path.add_self_path(transform.as_ref());
+        } else {
+            let other = other_cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Path is in use"))?;
+            let (verbs, points) = other.verb_and_point_counts();
+            this.reserve_vm(ctx, verbs, points)
+                .map_err(|e| HostError::raw(e.to_string()))?;
+            this.raw_path.add_path(&other.raw_path, transform.as_ref());
+        }
+        this.mark_dirty();
+        Ok(0)
+    })
 }
 
 fn host_charge_vm(
@@ -534,74 +549,78 @@ fn host_charge_vm(
 }
 
 fn path_contours(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path(ctx, 1)?;
-    let copy_bytes = {
-        let this = cell
-            .try_borrow()
-            .map_err(|_| HostError::new("Path is in use"))?;
-        ContourMeasureIter::copy_bytes(&this.raw_path)
-    };
-    // Charge before copying the path into `RefCntContourMeasureIter`.
-    let charge = host_charge_vm(ctx, copy_bytes)?;
-    let iter = {
-        let this = cell
-            .try_borrow()
-            .map_err(|_| HostError::new("Path is in use"))?;
-        Rc::new(RefCell::new(ChargedContourIter {
-            iter: RefCntContourMeasureIter::new(
-                &this.raw_path,
-                ContourMeasureIter::DEFAULT_TOLERANCE,
-            ),
-            _charge: charge,
-        }))
-    };
-    let first = next_contour_vm(ctx, &iter)?;
-    match first {
-        None => ctx.push(vm::Value::Nil)?,
-        Some((measure, charge)) => {
-            let ud = ctx.create_userdata_tagged(
-                ScriptedContourMeasure {
-                    measure,
-                    iter,
-                    _charge: charge,
-                },
-                CONTOUR_MEASURE_USERDATA_TAG,
-            )?;
-            ctx.push(ud)?;
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path(ctx, 1)?;
+        let copy_bytes = {
+            let this = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Path is in use"))?;
+            ContourMeasureIter::copy_bytes(&this.raw_path)
+        };
+        // Charge before copying the path into `RefCntContourMeasureIter`.
+        let charge = host_charge_vm(ctx, copy_bytes)?;
+        let iter = {
+            let this = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Path is in use"))?;
+            Rc::new(RefCell::new(ChargedContourIter {
+                iter: RefCntContourMeasureIter::new(
+                    &this.raw_path,
+                    ContourMeasureIter::DEFAULT_TOLERANCE,
+                ),
+                _charge: charge,
+            }))
+        };
+        let first = next_contour_vm(ctx, &iter)?;
+        match first {
+            None => ctx.push(vm::Value::Nil)?,
+            Some((measure, charge)) => {
+                let ud = ctx.create_userdata_tagged(
+                    ScriptedContourMeasure {
+                        measure,
+                        iter,
+                        _charge: charge,
+                    },
+                    CONTOUR_MEASURE_USERDATA_TAG,
+                )?;
+                ctx.push(ud)?;
+            }
         }
-    }
-    Ok(1)
+        Ok(1)
+    })
 }
 
 fn path_measure(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path(ctx, 1)?;
-    let mut charge = HostMemoryCharge::default();
-    charge
-        .attach_vm(ctx)
-        .map_err(|e| HostError::raw(e.to_string()))?;
-    let measure = {
-        let this = cell
-            .try_borrow()
-            .map_err(|_| HostError::new("Path is in use"))?;
-        PathMeasure::from_path_admitted(
-            &this.raw_path,
-            ContourMeasureIter::DEFAULT_TOLERANCE,
-            |bytes| charge.reserve_to(bytes),
-        )
-        .map_err(|e| HostError::raw(e.to_string()))?
-    };
-    charge
-        .set(measure.heap_bytes())
-        .map_err(|e| HostError::raw(e.to_string()))?;
-    let ud = ctx.create_userdata_tagged(
-        ScriptedPathMeasure {
-            measure,
-            _charge: charge,
-        },
-        PATH_MEASURE_USERDATA_TAG,
-    )?;
-    ctx.push(ud)?;
-    Ok(1)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path(ctx, 1)?;
+        let mut charge = HostMemoryCharge::default();
+        charge
+            .attach_vm(ctx)
+            .map_err(|e| HostError::raw(e.to_string()))?;
+        let measure = {
+            let this = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Path is in use"))?;
+            PathMeasure::from_path_admitted(
+                &this.raw_path,
+                ContourMeasureIter::DEFAULT_TOLERANCE,
+                |bytes| charge.reserve_to(bytes),
+            )
+            .map_err(|e| HostError::raw(e.to_string()))?
+        };
+        charge
+            .set(measure.heap_bytes())
+            .map_err(|e| HostError::raw(e.to_string()))?;
+        let ud = ctx.create_userdata_tagged(
+            ScriptedPathMeasure {
+                measure,
+                _charge: charge,
+            },
+            PATH_MEASURE_USERDATA_TAG,
+        )?;
+        ctx.push(ud)?;
+        Ok(1)
+    })
 }
 
 fn path_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -755,6 +774,10 @@ fn check_contour_measure(
 }
 
 fn contour_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    crate::luau::run_in_script_boundary(|| contour_index_inner(ctx))
+}
+
+fn contour_index_inner(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_contour_measure(ctx, 1)?;
     let key = ctx.value(2)?;
     let vm::Value::String(ref s) = key else {
@@ -868,46 +891,52 @@ fn bool_arg_or_vm(
 }
 
 fn contour_position_and_tangent(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_contour_measure(ctx, 1)?;
-    let distance = check_f32_arg_vm(ctx, 2)?;
-    let sample = cell
-        .try_borrow()
-        .map_err(|_| HostError::new("ContourMeasure is in use"))?
-        .measure()
-        .get_pos_tan(distance);
-    ctx.push([sample.pos.x, sample.pos.y, 0.0_f32])?;
-    ctx.push([sample.tan.x, sample.tan.y, 0.0_f32])?;
-    Ok(2)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_contour_measure(ctx, 1)?;
+        let distance = check_f32_arg_vm(ctx, 2)?;
+        let sample = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("ContourMeasure is in use"))?
+            .measure()
+            .get_pos_tan(distance);
+        ctx.push([sample.pos.x, sample.pos.y, 0.0_f32])?;
+        ctx.push([sample.tan.x, sample.tan.y, 0.0_f32])?;
+        Ok(2)
+    })
 }
 
 fn contour_warp(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_contour_measure(ctx, 1)?;
-    let point = ctx.check_vector(2)?;
-    let result = cell
-        .try_borrow()
-        .map_err(|_| HostError::new("ContourMeasure is in use"))?
-        .measure()
-        .warp(Vec2D::new(point[0], point[1]));
-    ctx.push([result.x, result.y, 0.0_f32])?;
-    Ok(1)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_contour_measure(ctx, 1)?;
+        let point = ctx.check_vector(2)?;
+        let result = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("ContourMeasure is in use"))?
+            .measure()
+            .warp(Vec2D::new(point[0], point[1]));
+        ctx.push([result.x, result.y, 0.0_f32])?;
+        Ok(1)
+    })
 }
 
 fn contour_extract(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_contour_measure(ctx, 1)?;
-    let start = number_arg_vm(ctx, 2, "startDistance")?;
-    let end = number_arg_vm(ctx, 3, "endDistance")?;
-    let start_with_move = bool_arg_or_vm(ctx, 5, true)?;
-    let measure = {
-        let this = cell
-            .try_borrow()
-            .map_err(|_| HostError::new("ContourMeasure is in use"))?;
-        Rc::clone(&this.measure)
-    };
-    let room = measure.segment_room(start, end);
-    extract_measure_segment_vm(ctx, 4, room, |destination| {
-        measure.get_segment(start, end, destination, start_with_move);
-    })?;
-    Ok(0)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_contour_measure(ctx, 1)?;
+        let start = number_arg_vm(ctx, 2, "startDistance")?;
+        let end = number_arg_vm(ctx, 3, "endDistance")?;
+        let start_with_move = bool_arg_or_vm(ctx, 5, true)?;
+        let measure = {
+            let this = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("ContourMeasure is in use"))?;
+            Rc::clone(&this.measure)
+        };
+        let room = measure.segment_room(start, end);
+        extract_measure_segment_vm(ctx, 4, room, |destination| {
+            measure.get_segment(start, end, destination, start_with_move);
+        })?;
+        Ok(0)
+    })
 }
 
 fn contour_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -982,48 +1011,54 @@ fn path_measure_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
 fn path_measure_position_and_tangent(
     ctx: &mut HostCtx<'_>,
 ) -> std::result::Result<usize, HostError> {
-    let cell = check_path_measure(ctx, 1)?;
-    let distance = check_f32_arg_vm(ctx, 2)?;
-    let sample = cell
-        .try_borrow()
-        .map_err(|_| HostError::new("PathMeasure is in use"))?
-        .measure
-        .at_distance(distance);
-    ctx.push([sample.pos.x, sample.pos.y, 0.0_f32])?;
-    ctx.push([sample.tan.x, sample.tan.y, 0.0_f32])?;
-    Ok(2)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path_measure(ctx, 1)?;
+        let distance = check_f32_arg_vm(ctx, 2)?;
+        let sample = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("PathMeasure is in use"))?
+            .measure
+            .at_distance(distance);
+        ctx.push([sample.pos.x, sample.pos.y, 0.0_f32])?;
+        ctx.push([sample.tan.x, sample.tan.y, 0.0_f32])?;
+        Ok(2)
+    })
 }
 
 fn path_measure_warp(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path_measure(ctx, 1)?;
-    let point = ctx.check_vector(2)?;
-    let sample = cell
-        .try_borrow()
-        .map_err(|_| HostError::new("PathMeasure is in use"))?
-        .measure
-        .at_distance(point[0]);
-    ctx.push([
-        sample.pos.x - sample.tan.y * point[1],
-        sample.pos.y + sample.tan.x * point[1],
-        0.0_f32,
-    ])?;
-    Ok(1)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path_measure(ctx, 1)?;
+        let point = ctx.check_vector(2)?;
+        let sample = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("PathMeasure is in use"))?
+            .measure
+            .at_distance(point[0]);
+        ctx.push([
+            sample.pos.x - sample.tan.y * point[1],
+            sample.pos.y + sample.tan.x * point[1],
+            0.0_f32,
+        ])?;
+        Ok(1)
+    })
 }
 
 fn path_measure_extract(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_path_measure(ctx, 1)?;
-    let start = number_arg_vm(ctx, 2, "startDistance")?;
-    let end = number_arg_vm(ctx, 3, "endDistance")?;
-    let start_with_move = bool_arg_or_vm(ctx, 5, true)?;
-    let this = cell
-        .try_borrow()
-        .map_err(|_| HostError::new("PathMeasure is in use"))?;
-    let room = this.measure.segment_room(start, end);
-    extract_measure_segment_vm(ctx, 4, room, |destination| {
-        this.measure
-            .get_segment(start, end, Some(destination), start_with_move);
-    })?;
-    Ok(0)
+    crate::luau::run_in_script_boundary(|| {
+        let cell = check_path_measure(ctx, 1)?;
+        let start = number_arg_vm(ctx, 2, "startDistance")?;
+        let end = number_arg_vm(ctx, 3, "endDistance")?;
+        let start_with_move = bool_arg_or_vm(ctx, 5, true)?;
+        let this = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("PathMeasure is in use"))?;
+        let room = this.measure.segment_room(start, end);
+        extract_measure_segment_vm(ctx, 4, room, |destination| {
+            this.measure
+                .get_segment(start, end, Some(destination), start_with_move);
+        })?;
+        Ok(0)
+    })
 }
 
 fn path_measure_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -1797,5 +1832,30 @@ mod budget_tests {
              end) \
              return not ok, tostring(err)",
         );
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn overflowed_contour_measurement_panic_stays_inside_luau_error_boundary() {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        let (ok_colon, ok_ref, after): (bool, bool, i32) = vm
+            .eval(
+                r#"
+                local p = Path.new()
+                p:moveTo(Vector.xy(-1e38, 0))
+                p:lineTo(Vector.xy(1e38, 0))
+                p:lineTo(Vector.xy(-1e38, 1e38))
+                local c = p:contours()
+                local ok1 = pcall(function() return c:positionAndTangent(c.length) end)
+                local fn_ref = c.positionAndTangent
+                local ok2 = pcall(fn_ref, c, c.length)
+                return ok1, ok2, 40 + 2
+                "#,
+            )
+            .unwrap();
+        assert!(!ok_colon, "colon call panic must be caught by pcall");
+        assert!(!ok_ref, "saved method panic must be caught by pcall");
+        assert_eq!(after, 42);
     }
 }
