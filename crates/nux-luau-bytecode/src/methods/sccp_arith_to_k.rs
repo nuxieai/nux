@@ -79,14 +79,14 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
                     } else if opcode == LuauOpcode::LOP_MUL {
                         let immediate = self.func_mut().add_imm_value(&BcImm {
                             kind: BcImmKind::Int,
-                            value: BcImmValue { valueInt: 0 },
+                            value: BcImmValue::Int(0),
                         });
                         self.func_mut().instructions[op.index as usize].op = LuauOpcode::LOP_LOADN;
                         self.func_mut().set_ops(op, &[immediate]);
                     } else if opcode == LuauOpcode::LOP_POW {
                         let immediate = self.func_mut().add_imm_value(&BcImm {
                             kind: BcImmKind::Int,
-                            value: BcImmValue { valueInt: 1 },
+                            value: BcImmValue::Int(1),
                         });
                         self.func_mut().instructions[op.index as usize].op = LuauOpcode::LOP_LOADN;
                         self.func_mut().set_ops(op, &[immediate]);

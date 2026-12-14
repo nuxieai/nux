@@ -5,7 +5,6 @@ use crate::type_aliases::reg::Reg;
 
 impl<'a> BytecodeGraphParser<'a> {
     pub fn apply_call(
-        &mut self,
         producers: &mut BlockProducers,
         call_op: BcOp,
         target_reg: Reg,

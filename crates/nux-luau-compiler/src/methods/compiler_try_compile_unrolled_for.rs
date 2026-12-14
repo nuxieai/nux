@@ -19,14 +19,7 @@ impl Compiler {
         let one = Constant {
             r#type: Type::Type_Number,
             string_length: 0,
-            data: unsafe { core::mem::zeroed() },
-        };
-        let mut one_data = unsafe { core::mem::zeroed::<crate::records::constant::ConstantData>() };
-        unsafe { one_data.value_number = 1.0 };
-        let one = Constant {
-            r#type: Type::Type_Number,
-            string_length: 0,
-            data: one_data,
+            data: crate::records::constant::ConstantData::Number(1.0),
         };
 
         let fromc = self.get_constant(stat_ref.from);
@@ -42,9 +35,9 @@ impl Compiler {
             && stepc.r#type == Type::Type_Number
         {
             get_trip_count(
-                unsafe { fromc.data.value_number },
-                unsafe { toc.data.value_number },
-                unsafe { stepc.data.value_number },
+                fromc.data.as_number(),
+                toc.data.as_number(),
+                stepc.data.as_number(),
             )
         } else {
             -1
@@ -123,8 +116,8 @@ impl Compiler {
         self.compile_unrolled_for(
             stat,
             trip_count,
-            unsafe { fromc.data.value_number },
-            unsafe { stepc.data.value_number },
+            fromc.data.as_number(),
+            stepc.data.as_number(),
         );
         true
     }

@@ -80,13 +80,13 @@ fn sccp_incompatible_immediate_comparison_matches_upstream_zero() {
     let mut graph = BcFunction::default();
     graph.constants.push(BcVmConst {
         kind: BcVmConstKind::Boolean,
-        value: BcVmConstValue { valueBoolean: true },
+        value: BcVmConstValue::Boolean(true),
     });
     let implementation = BcVmConstImpl { func: &mut graph };
     let value = BcOp::bc_op_bc_op_kind_u32(BcOpKind::VmConst, 0);
     let immediate = BcImm {
         kind: BcImmKind::Int,
-        value: BcImmValue { valueInt: 1 },
+        value: BcImmValue::Int(1),
     };
     assert_eq!(implementation.cmp_bc_imm(&value, &immediate), 0);
 }

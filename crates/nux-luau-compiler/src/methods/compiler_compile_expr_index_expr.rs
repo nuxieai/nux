@@ -16,11 +16,11 @@ impl Compiler {
             let cv = self.get_constant(expr_ref.index);
 
             if cv.r#type == Type::Type_Number
-                && cv.data.value_number >= 1.0
-                && cv.data.value_number <= 256.0
-                && (cv.data.value_number as i32) as f64 == cv.data.value_number
+                && cv.data.as_number() >= 1.0
+                && cv.data.as_number() <= 256.0
+                && (cv.data.as_number() as i32) as f64 == cv.data.as_number()
             {
-                let i = (cv.data.value_number as i32 - 1) as u8;
+                let i = (cv.data.as_number() as i32 - 1) as u8;
                 let rt = self.compile_expr_auto(expr_ref.expr, &mut rs);
                 self.set_debug_line_location(&(*expr_ref.index).base.location);
                 (*self.bytecode).emit_abc(LuauOpcode::LOP_GETTABLEN, target, rt, i);

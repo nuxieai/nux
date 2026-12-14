@@ -54,7 +54,7 @@ impl Compiler {
                     LUAU_ASSERT!(!item.key.is_null());
                     if let Some(ckey) = self.constants.find(&item.key) {
                         if ckey.r#type == Type::Type_Number {
-                            let val = unsafe { ckey.data.value_number };
+                            let val = ckey.data.as_number();
                             if val == (index_size + 1) as f64 {
                                 index_size += 1;
                             }

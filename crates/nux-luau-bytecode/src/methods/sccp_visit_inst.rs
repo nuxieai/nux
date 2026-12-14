@@ -19,7 +19,7 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
             LUAU_ASSERT!(ops[0].kind == BcOpKind::Imm);
             let capture = self.func().immediates[ops[0].index as usize];
             if capture.kind == BcImmKind::Int
-                && unsafe { capture.value.valueInt } == LuauCaptureType::LCT_REF as i32
+                && capture.value.as_int() == LuauCaptureType::LCT_REF as i32
             {
                 let source = ops[1];
                 let previous = *self.state.op_constness.get_or_insert(source);

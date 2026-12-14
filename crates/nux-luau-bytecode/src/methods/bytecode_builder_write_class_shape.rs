@@ -1,10 +1,10 @@
 use crate::functions::write_var_int::writeVarInt;
 use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::class_shape::ClassShape;
-use alloc::string::String;
+use alloc::vec::Vec;
 
 impl BytecodeBuilder {
-    pub fn write_class_shape(&self, ss: &mut String, cs: &ClassShape) {
+    pub fn write_class_shape(&self, ss: &mut Vec<u8>, cs: &ClassShape) {
         writeVarInt(ss, cs.className as u64);
         writeVarInt(ss, cs.propertyNames.len() as u64);
         writeVarInt(ss, cs.methodNames.len() as u64);

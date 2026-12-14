@@ -80,13 +80,14 @@ impl<'a> SccpInterpreter<'a> {
                 } else if val_const.kind == Constness::ImmConstant
                     && val_const.imm_const.expect("immediate lattice").kind == BcImmKind::Int
                 {
-                    if let Some(eq) = self.impl_.eq_int(&cmp_const_op, unsafe {
+                    if let Some(eq) = self.impl_.eq_int(
+                        &cmp_const_op,
                         val_const
                             .imm_const
                             .expect("immediate lattice")
                             .value
-                            .valueInt
-                    }) {
+                            .as_int(),
+                    ) {
                         return condition(eq);
                     }
                 }

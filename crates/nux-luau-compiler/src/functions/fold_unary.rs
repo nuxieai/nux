@@ -1,5 +1,5 @@
 use crate::enums::type_constant_folding::Type;
-use crate::records::constant::Constant;
+use crate::records::constant::{Constant, ConstantData};
 use nux_luau_ast::records::ast_expr_unary::AstExprUnaryOp;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
@@ -8,40 +8,27 @@ pub fn fold_unary(result: &mut Constant, op: AstExprUnaryOp, arg: &Constant) {
         AstExprUnaryOp::Not => {
             if arg.r#type != Type::Type_Unknown {
                 result.r#type = Type::Type_Boolean;
-                unsafe {
-                    result.data.value_boolean = !arg.is_truthful();
-                }
+                result.data = ConstantData::Boolean(!arg.is_truthful());
             }
         }
         AstExprUnaryOp::Minus => {
             if arg.r#type == Type::Type_Number {
                 result.r#type = Type::Type_Number;
-                unsafe {
-                    result.data.value_number = -arg.data.value_number;
-                }
+                result.data = ConstantData::Number(-arg.data.as_number());
             } else if arg.r#type == Type::Type_Vectorf {
+                let v = arg.data.as_vectorf();
                 result.r#type = Type::Type_Vectorf;
-                unsafe {
-                    result.data.value_vectorf[0] = -arg.data.value_vectorf[0];
-                    result.data.value_vectorf[1] = -arg.data.value_vectorf[1];
-                    result.data.value_vectorf[2] = -arg.data.value_vectorf[2];
-                    result.data.value_vectorf[3] = -arg.data.value_vectorf[3];
-                }
+                result.data = ConstantData::Vectorf([-v[0], -v[1], -v[2], -v[3]]);
             } else if arg.r#type == Type::Type_Vectord {
+                let v = arg.data.as_vectord();
                 result.r#type = Type::Type_Vectord;
-                unsafe {
-                    for i in 0..4 {
-                        result.data.value_vectord[i] = -arg.data.value_vectord[i];
-                    }
-                }
+                result.data = ConstantData::Vectord([-v[0], -v[1], -v[2], -v[3]]);
             }
         }
         AstExprUnaryOp::Len => {
             if arg.r#type == Type::Type_String {
                 result.r#type = Type::Type_Number;
-                unsafe {
-                    result.data.value_number = arg.string_length as f64;
-                }
+                result.data = ConstantData::Number(arg.string_length as f64);
             }
         }
         _ => {

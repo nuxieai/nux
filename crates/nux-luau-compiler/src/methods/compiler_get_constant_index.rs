@@ -23,29 +23,21 @@ impl Compiler {
                     cid = (*self.bytecode).add_constant_nil();
                 }
                 Type::Type_Boolean => {
-                    cid = (*self.bytecode).add_constant_boolean((*constant).data.value_boolean);
+                    cid = (*self.bytecode).add_constant_boolean((*constant).data.as_bool());
                 }
                 Type::Type_Number => {
-                    cid = (*self.bytecode).add_constant_number((*constant).data.value_number);
+                    cid = (*self.bytecode).add_constant_number((*constant).data.as_number());
                 }
                 Type::Type_Integer => {
-                    cid = (*self.bytecode).add_constant_integer((*constant).data.value_integer64);
+                    cid = (*self.bytecode).add_constant_integer((*constant).data.as_integer64());
                 }
                 Type::Type_Vectorf => {
-                    cid = (*self.bytecode).add_constant_vectorf(
-                        (*constant).data.value_vectorf[0],
-                        (*constant).data.value_vectorf[1],
-                        (*constant).data.value_vectorf[2],
-                        (*constant).data.value_vectorf[3],
-                    );
+                    let v = (*constant).data.as_vectorf();
+                    cid = (*self.bytecode).add_constant_vectorf(v[0], v[1], v[2], v[3]);
                 }
                 Type::Type_Vectord => {
-                    cid = (*self.bytecode).add_constant_vectord(
-                        (*constant).data.value_vectord[0],
-                        (*constant).data.value_vectord[1],
-                        (*constant).data.value_vectord[2],
-                        (*constant).data.value_vectord[3],
-                    );
+                    let v = (*constant).data.as_vectord();
+                    cid = (*self.bytecode).add_constant_vectord(v[0], v[1], v[2], v[3]);
                 }
                 Type::Type_String => {
                     let string_data = (*constant).get_string();

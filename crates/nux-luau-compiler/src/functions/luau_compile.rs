@@ -1,11 +1,8 @@
-use crate::functions::compile_or_throw_compiler::compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_options;
+use crate::functions::compile::compile_bytes_raw;
 use crate::records::compile_options::CompileOptions;
 use crate::records::lua_compile_options::LuaCompileOptions;
 use core::ffi::c_char;
-use nux_luau_ast::records::allocator::Allocator;
-use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::parse_options::ParseOptions;
-use nux_luau_ast::records::parser::Parser;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
@@ -15,62 +12,62 @@ pub fn luau_compile(
     options: *mut LuaCompileOptions,
     outsize: *mut usize,
 ) -> *mut c_char {
-    unsafe {
-        LUAU_ASSERT!(!outsize.is_null());
+    LUAU_ASSERT!(!outsize.is_null());
+    if outsize.is_null() {
+        return core::ptr::null_mut();
+    }
 
-        let mut opts = CompileOptions::default();
-
-        if !options.is_null() {
-            core::ptr::copy_nonoverlapping(options as *const CompileOptions, &mut opts, 1);
-        }
-
-        let source_str = core::slice::from_raw_parts(source as *const u8, size);
-        let source_rust = core::str::from_utf8_unchecked(source_str).to_string();
-
-        let mut allocator = Allocator::allocator();
-        let mut names = AstNameTable::new(&mut allocator);
-        let parse_options = ParseOptions::default();
-        let result = Parser::parse(
-            source_rust.as_str(),
-            source_rust.len(),
-            &mut names,
-            &mut allocator,
-            parse_options,
-        );
-
-        let bytecode = if result.errors.is_empty() {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut bcb = BytecodeBuilder::new(None);
-                compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_options(
-                    &mut bcb, &result, &mut names, &opts,
-                );
-                bcb.get_bytecode().clone()
-            })) {
-                Ok(bc) => bc,
-                Err(_) => {
-                    let error = ":0: compilation failed";
-                    BytecodeBuilder::get_error(error)
-                }
+    let (source_bytes, opts) = unsafe {
+        let opts = if !options.is_null() {
+            let c_opts = &*options;
+            CompileOptions {
+                optimization_level: c_opts.optimization_level as core::ffi::c_int,
+                debug_level: c_opts.debug_level as core::ffi::c_int,
+                type_info_level: c_opts.type_info_level as core::ffi::c_int,
+                coverage_level: c_opts.coverage_level as core::ffi::c_int,
+                vector_lib: c_opts.vector_lib,
+                vector_ctor: c_opts.vector_ctor,
+                vector_type: c_opts.vector_type,
+                vector_precision: c_opts.vector_precision as core::ffi::c_int,
+                mutable_globals: c_opts.mutable_globals,
+                userdata_types: c_opts.userdata_types,
+                libraries_with_known_members: c_opts.libraries_with_known_members,
+                library_member_type_cb: c_opts.library_member_type_cb,
+                library_member_constant_cb: c_opts.library_member_constant_cb,
+                disabled_builtins: c_opts.disabled_builtins,
             }
         } else {
-            let parse_error = &result.errors[0];
-            let error = alloc::format!(
-                ":{}: {}",
-                parse_error.get_location().begin.line + 1,
-                parse_error.what()
-            );
-            BytecodeBuilder::get_error(&error)
+            CompileOptions::default()
         };
 
-        extern "C" {
-            fn malloc(size: usize) -> *mut core::ffi::c_void;
-        }
-        let copy = unsafe { malloc(bytecode.len()) } as *mut c_char;
+        let source_bytes = if size == 0 {
+            &[][..]
+        } else if source.is_null() {
+            return core::ptr::null_mut();
+        } else {
+            core::slice::from_raw_parts(source.cast::<u8>(), size)
+        };
+        (source_bytes, opts)
+    };
+
+    let bytecode = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        compile_bytes_raw(source_bytes, &opts, &ParseOptions::default(), None)
+    })) {
+        Ok(Ok(bc)) => bc,
+        Ok(Err(error)) => BytecodeBuilder::get_error(&error),
+        Err(_) => BytecodeBuilder::get_error(":0: compilation failed"),
+    };
+
+    extern "C" {
+        fn malloc(size: usize) -> *mut core::ffi::c_void;
+    }
+
+    unsafe {
+        let copy = malloc(bytecode.len()).cast::<c_char>();
         if copy.is_null() {
             return core::ptr::null_mut();
         }
-
-        core::ptr::copy_nonoverlapping(bytecode.as_ptr() as *const c_char, copy, bytecode.len());
+        core::ptr::copy_nonoverlapping(bytecode.as_ptr().cast::<c_char>(), copy, bytecode.len());
         *outsize = bytecode.len();
         copy
     }

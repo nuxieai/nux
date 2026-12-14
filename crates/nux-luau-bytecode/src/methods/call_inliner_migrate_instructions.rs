@@ -33,7 +33,7 @@ impl<'a> CallInliner<'a> {
                         } else {
                             0
                         }];
-                    unsafe { self.target.immediates[imm_op.index as usize].value.valueInt < 0 }
+                    self.target.immediates[imm_op.index as usize].value.as_int() < 0
                 }
                 _ => false,
             };

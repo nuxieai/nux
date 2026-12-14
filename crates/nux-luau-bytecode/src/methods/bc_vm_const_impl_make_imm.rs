@@ -6,16 +6,14 @@ impl BcVmConstImpl {
     pub fn make_imm_bool(&self, value: bool) -> BcImm {
         BcImm {
             kind: BcImmKind::Boolean,
-            value: BcImmValue {
-                valueBoolean: value,
-            },
+            value: BcImmValue::Boolean(value),
         }
     }
 
     pub fn make_imm_int(&self, value: i32) -> BcImm {
         BcImm {
             kind: BcImmKind::Int,
-            value: BcImmValue { valueInt: value },
+            value: BcImmValue::Int(value),
         }
     }
 }

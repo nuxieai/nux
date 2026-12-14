@@ -1,5 +1,5 @@
 use crate::enums::type_constant_folding::Type;
-use crate::records::constant::Constant;
+use crate::records::constant::{Constant, ConstantData};
 use crate::type_aliases::compile_constant::CompileConstant;
 
 pub fn set_compile_constant_boolean(constant: CompileConstant, b: bool) {
@@ -7,6 +7,6 @@ pub fn set_compile_constant_boolean(constant: CompileConstant, b: bool) {
 
     unsafe {
         (*target).r#type = Type::Type_Boolean;
-        (*target).data.value_boolean = b;
+        (*target).data = ConstantData::Boolean(b);
     }
 }

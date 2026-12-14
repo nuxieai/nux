@@ -22,7 +22,7 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::FFlag;
 
 impl BytecodeBuilder {
-    pub fn write_function(&mut self, ss: &mut String, id: u32, flags: u8, cost: u64) {
+    pub fn write_function(&mut self, ss: &mut Vec<u8>, id: u32, flags: u8, cost: u64) {
         LUAU_ASSERT!(id < self.functions.len() as u32);
         let func = &self.functions[id as usize];
 
@@ -38,13 +38,13 @@ impl BytecodeBuilder {
             || !self.typed_upvals.is_empty()
             || !self.typed_locals.is_empty()
         {
-            // collect type info into a temporary string to know the overall size of type data
+            // collect type info into a temporary byte buffer to know the overall size of type data
             self.temp_type_info.clear();
             write_var_int(&mut self.temp_type_info, func.typeinfo.len() as u64);
             write_var_int(&mut self.temp_type_info, self.typed_upvals.len() as u64);
             write_var_int(&mut self.temp_type_info, self.typed_locals.len() as u64);
 
-            self.temp_type_info.push_str(&func.typeinfo);
+            self.temp_type_info.extend_from_slice(&func.typeinfo);
 
             for l in &self.typed_upvals {
                 write_byte(&mut self.temp_type_info, l.r#type.0 as u8);
@@ -59,7 +59,7 @@ impl BytecodeBuilder {
             }
 
             write_var_int(ss, self.temp_type_info.len() as u64);
-            ss.push_str(&self.temp_type_info);
+            ss.extend_from_slice(&self.temp_type_info);
         } else {
             write_var_int(ss, 0);
         }
@@ -81,15 +81,15 @@ impl BytecodeBuilder {
                 }
                 Type::Type_Boolean => {
                     write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_BOOLEAN.0 as u8);
-                    write_byte(ss, unsafe { c.value.valueBoolean } as u8);
+                    write_byte(ss, c.value.as_bool() as u8);
                 }
                 Type::Type_Number => {
                     write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_NUMBER.0 as u8);
-                    write_double(ss, unsafe { c.value.valueNumber });
+                    write_double(ss, c.value.as_number());
                 }
                 Type::Type_Integer => {
                     write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_INTEGER.0 as u8);
-                    let value = unsafe { c.value.valueInteger64 };
+                    let value = c.value.as_integer64();
                     if value < 0 {
                         write_byte(ss, 1);
                         write_var_int(ss, (!(value as u64)).wrapping_add(1));
@@ -100,14 +100,14 @@ impl BytecodeBuilder {
                 }
                 Type::Type_Vectorf => {
                     write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_VECTOR.0 as u8);
-                    let vec = unsafe { c.value.valueVectorf };
+                    let vec = c.value.as_vectorf();
                     write_float(ss, vec[0]);
                     write_float(ss, vec[1]);
                     write_float(ss, vec[2]);
                     write_float(ss, vec[3]);
                 }
                 Type::Type_Vectord => {
-                    let vec = unsafe { c.value.valueVectord };
+                    let vec = c.value.as_vectord();
                     if FFlag::LuauCompileEmitVectorDouble.get() {
                         write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_VECTORD.0 as u8);
                         write_double(ss, vec[0]);
@@ -124,14 +124,14 @@ impl BytecodeBuilder {
                 }
                 Type::Type_String => {
                     write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_STRING.0 as u8);
-                    write_var_int(ss, unsafe { c.value.valueString } as u64);
+                    write_var_int(ss, c.value.as_string() as u64);
                 }
                 Type::Type_Import => {
                     write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_IMPORT.0 as u8);
-                    write_int(ss, unsafe { c.value.valueImport } as i32);
+                    write_int(ss, c.value.as_import() as i32);
                 }
                 Type::Type_Table => {
-                    let shape = &self.table_shapes[unsafe { c.value.valueTable } as usize];
+                    let shape = &self.table_shapes[c.value.as_table() as usize];
                     if shape.hasConstants {
                         write_byte(
                             ss,
@@ -152,11 +152,11 @@ impl BytecodeBuilder {
                 }
                 Type::Type_Closure => {
                     write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_CLOSURE.0 as u8);
-                    write_var_int(ss, unsafe { c.value.valueClosure } as u64);
+                    write_var_int(ss, c.value.as_closure() as u64);
                 }
                 Type::Type_ClassShape => {
                     write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_CLASS_SHAPE.0 as u8);
-                    let cs = &self.class_shapes[unsafe { c.value.valueClassShape } as usize];
+                    let cs = &self.class_shapes[c.value.as_class_shape() as usize];
                     self.write_class_shape(ss, cs);
                 }
             }

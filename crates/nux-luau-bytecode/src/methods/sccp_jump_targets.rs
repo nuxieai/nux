@@ -50,11 +50,9 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
                 let condition = self
                     .interpreter
                     .evaluate_xeqk_condition(unsafe { &*self.func }, inst_op);
-                let negated = unsafe {
-                    self.func().immediates[ops[1].index as usize]
-                        .value
-                        .valueBoolean
-                };
+                let negated = self.func().immediates[ops[1].index as usize]
+                    .value
+                    .as_bool();
                 self.conditional_targets(inst_op, ops[2], condition, !negated)
             }
             LuauOpcode::LOP_FORNPREP

@@ -9827,7 +9827,6 @@ mod tests {
             &ParseOptions::default(),
             &mut encoder as *mut dyn BytecodeEncoder,
         )
-        .into_bytes()
     }
 
     #[cfg(feature = "scripting-luau")]

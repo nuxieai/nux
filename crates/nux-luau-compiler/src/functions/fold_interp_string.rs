@@ -9,7 +9,7 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 use crate::enums::type_constant_folding::Type;
-use crate::records::constant::Constant;
+use crate::records::constant::{Constant, ConstantData};
 
 pub fn fold_interp_string(
     result: &mut Constant,
@@ -46,9 +46,7 @@ pub fn fold_interp_string(
         // C++ `result.valueString = ""` — a non-null pointer to a static empty C-string.
         // A null here later trips sref()'s `LUAU_ASSERT(data.begin())` when the folded
         // empty interpolation (e.g. `{empty}`) is emitted as a string constant.
-        unsafe {
-            result.data.value_string = c"".as_ptr();
-        }
+        result.data = ConstantData::String(c"".as_ptr());
         return;
     }
 
@@ -79,7 +77,5 @@ pub fn fold_interp_string(
     result.r#type = Type::Type_String;
     result.string_length = result_length as u32;
     let name = string_table.get_or_add(tmp.as_ptr() as *const c_char, tmp.len());
-    unsafe {
-        result.data.value_string = name.value;
-    }
+    result.data = ConstantData::String(name.value);
 }

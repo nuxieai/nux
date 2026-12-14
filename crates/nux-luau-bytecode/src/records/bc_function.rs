@@ -10,7 +10,7 @@ use crate::records::debug_local_bytecode_graph::DebugLocal;
 use crate::records::table_shape::TableShape;
 use crate::records::typed_local_bytecode_graph::TypedLocal;
 use crate::type_aliases::reg_map::RegMap;
-use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 
@@ -36,15 +36,15 @@ pub struct BcFunction {
     pub entry_block: BcOp,
     pub exit_block: BcOp,
 
-    pub type_info: String,
+    pub type_info: Vec<u8>,
     pub upvalue_types: Vec<LuauBytecodeType>,
     pub local_types: Vec<TypedLocal>,
     pub protos: Vec<u32>,
 
-    pub debugname: String,
+    pub debugname: Arc<[u8]>,
     pub linedefined: u32,
-    pub upvalue_names: Vec<String>,
-    pub locals: Vec<DebugLocal<'static>>,
+    pub upvalue_names: Vec<Arc<[u8]>>,
+    pub locals: Vec<DebugLocal>,
 
     pub regs: RegMap,
 }
@@ -67,11 +67,11 @@ impl Default for BcFunction {
             class_shapes: Vec::new(),
             entry_block: BcOp::new(),
             exit_block: BcOp::new(),
-            type_info: String::new(),
+            type_info: Vec::new(),
             upvalue_types: Vec::new(),
             local_types: Vec::new(),
             protos: Vec::new(),
-            debugname: String::new(),
+            debugname: Arc::default(),
             linedefined: 0,
             upvalue_names: Vec::new(),
             locals: Vec::new(),

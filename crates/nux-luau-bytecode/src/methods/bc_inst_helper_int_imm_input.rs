@@ -9,6 +9,6 @@ impl BcInstHelper<'_> {
         let op = inst.ops[input_idx as usize];
         let imm = self.graph.imm_op(op);
 
-        unsafe { imm.value.valueInt }
+        imm.value.as_int()
     }
 }

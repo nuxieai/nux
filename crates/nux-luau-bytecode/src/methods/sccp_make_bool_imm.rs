@@ -10,9 +10,7 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
             Constness::ImmConstant,
             BcImm {
                 kind: BcImmKind::Boolean,
-                value: BcImmValue {
-                    valueBoolean: value,
-                },
+                value: BcImmValue::Boolean(value),
             },
         )
     }

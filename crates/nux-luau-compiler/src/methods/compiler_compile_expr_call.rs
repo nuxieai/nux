@@ -136,12 +136,12 @@ impl Compiler {
                 let fc = self.get_constant(*expr_ref.args.data.add(1));
                 let wc = self.get_constant(*expr_ref.args.data.add(2));
                 let fi = if fc.r#type == crate::enums::type_constant_folding::Type::Type_Number {
-                    fc.data.value_number as i32
+                    fc.data.as_number() as i32
                 } else {
                     -1
                 };
                 let wi = if wc.r#type == crate::enums::type_constant_folding::Type::Type_Number {
-                    wc.data.value_number as i32
+                    wc.data.as_number() as i32
                 } else {
                     -1
                 };

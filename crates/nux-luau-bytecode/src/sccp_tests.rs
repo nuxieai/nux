@@ -14,7 +14,7 @@ use nux_luau_common::enums::luau_opcode::LuauOpcode;
 fn number(value: f64) -> BcVmConst {
     BcVmConst {
         kind: BcVmConstKind::Number,
-        value: BcVmConstValue { valueNumber: value },
+        value: BcVmConstValue::Number(value),
     }
 }
 
@@ -33,7 +33,7 @@ fn evaluates_numeric_arithmetic_and_deduplicates_results() {
     let quotient = ops
         .evaluate(&lhs, &rhs, LuauOpcode::LOP_IDIV)
         .expect("constant quotient");
-    assert_eq!(unsafe { func.const_op(quotient).value.valueNumber }, 2.0);
+    assert_eq!(func.const_op(quotient).value.as_number(), 2.0);
 }
 
 #[test]
@@ -50,14 +50,8 @@ fn evaluates_division_by_zero_with_ieee_results() {
         .evaluate(&one, &zero, LuauOpcode::LOP_IDIV)
         .expect("floor division by zero is folded");
 
-    assert_eq!(
-        unsafe { func.const_op(div).value.valueNumber },
-        f64::INFINITY
-    );
-    assert_eq!(
-        unsafe { func.const_op(idiv).value.valueNumber },
-        f64::INFINITY
-    );
+    assert_eq!(func.const_op(div).value.as_number(), f64::INFINITY);
+    assert_eq!(func.const_op(idiv).value.as_number(), f64::INFINITY);
     assert_eq!(ops.evaluate(&one, &zero, LuauOpcode::LOP_MOD), None);
 }
 
@@ -93,9 +87,7 @@ fn preserves_luau_truthiness_and_optional_comparisons() {
     let number = func.add_const(&number(1.0));
     let false_imm = BcImm {
         kind: BcImmKind::Boolean,
-        value: BcImmValue {
-            valueBoolean: false,
-        },
+        value: BcImmValue::Boolean(false),
     };
     let false_op = func.add_imm_value(&false_imm);
     let ops = BcVmConstImpl::new(&mut func);
@@ -138,11 +130,11 @@ fn sccp_rewrites_folded_immediate_arithmetic_to_loadn() {
 
     let lhs_imm = func.add_imm_value(&BcImm {
         kind: BcImmKind::Int,
-        value: BcImmValue { valueInt: -7 },
+        value: BcImmValue::Int(-7),
     });
     let rhs_imm = func.add_imm_value(&BcImm {
         kind: BcImmKind::Int,
-        value: BcImmValue { valueInt: 3 },
+        value: BcImmValue::Int(3),
     });
     let lhs = func.add_inst();
     func.instructions[lhs.index as usize].op = LuauOpcode::LOP_LOADN;
@@ -170,7 +162,7 @@ fn sccp_rewrites_folded_immediate_arithmetic_to_loadn() {
     assert_eq!(folded.op, LuauOpcode::LOP_LOADN);
     assert_eq!(folded.ops.len(), 1);
     assert_eq!(
-        unsafe { func.imm_op(folded.ops[0]).value.valueInt },
+        func.imm_op(folded.ops[0]).value.as_int(),
         -3,
         "Luau integer division rounds toward negative infinity"
     );

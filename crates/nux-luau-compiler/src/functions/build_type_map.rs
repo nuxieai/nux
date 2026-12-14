@@ -1,4 +1,4 @@
-use alloc::string::String;
+use alloc::vec::Vec;
 use core::ffi::c_char;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
@@ -16,7 +16,7 @@ use crate::records::type_map_visitor::TypeMapVisitor;
 use crate::type_aliases::library_member_type_callback::LibraryMemberTypeCallback;
 
 pub fn build_type_map(
-    function_types: &mut DenseHashMap<*mut AstExprFunction, String>,
+    function_types: &mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
     local_types: &mut DenseHashMap<*mut AstLocal, LuauBytecodeType>,
     expr_types: &mut DenseHashMap<*mut AstExpr, LuauBytecodeType>,
     root: *mut AstNode,

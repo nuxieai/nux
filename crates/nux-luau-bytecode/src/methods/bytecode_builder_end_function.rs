@@ -1,5 +1,6 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
 use alloc::string::String;
+use alloc::vec::Vec;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 pub struct HotComment {
@@ -57,8 +58,6 @@ impl BytecodeBuilder {
             if let Some(dump) = dump {
                 func.dump = dump;
             }
-
-            func.data.reserve(32 + self.insns.len() * 7);
         }
 
         if let Some(encoder) = self.encoder {
@@ -67,7 +66,7 @@ impl BytecodeBuilder {
             }
         }
 
-        let mut data = String::new();
+        let mut data = Vec::with_capacity(32 + self.insns.len() * 7);
         self.write_function(&mut data, current_function, flags, cost);
         self.functions[current_function as usize].data = data;
 

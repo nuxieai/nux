@@ -1,7 +1,7 @@
 //! Source: `Compiler/src/ConstantFolding.cpp:944-1396`
 
 use crate::enums::table_constant_kind::TableConstantKind;
-use crate::records::constant::Constant;
+use crate::records::constant::{Constant, ConstantData};
 use crate::records::variable::Variable;
 use crate::type_aliases::expr_constant_change_log::ExprConstantChangeLog;
 use crate::type_aliases::library_member_constant_callback::LibraryMemberConstantCallback;
@@ -101,7 +101,7 @@ impl<'a> ConstantVisitor<'a> {
             .as_mut()
         } {
             result.r#type = crate::enums::type_constant_folding::Type::Type_Boolean;
-            result.data.value_boolean = expr.value;
+            result.data = ConstantData::Boolean(expr.value);
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_constant_number::AstExprConstantNumber,
@@ -109,7 +109,7 @@ impl<'a> ConstantVisitor<'a> {
             .as_mut()
         } {
             result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
-            result.data.value_number = expr.value;
+            result.data = ConstantData::Number(expr.value);
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_constant_integer::AstExprConstantInteger,
@@ -117,7 +117,7 @@ impl<'a> ConstantVisitor<'a> {
             .as_mut()
         } {
             result.r#type = crate::enums::type_constant_folding::Type::Type_Integer;
-            result.data.value_integer64 = expr.value;
+            result.data = ConstantData::Integer64(expr.value);
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_constant_string::AstExprConstantString,
@@ -125,7 +125,7 @@ impl<'a> ConstantVisitor<'a> {
             .as_mut()
         } {
             result.r#type = crate::enums::type_constant_folding::Type::Type_String;
-            result.data.value_string = expr.value.data as *const core::ffi::c_char;
+            result.data = ConstantData::String(expr.value.data as *const core::ffi::c_char);
             result.string_length = expr.value.size as u32;
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_local::AstExprLocal>(
@@ -214,7 +214,7 @@ impl<'a> ConstantVisitor<'a> {
         } {
             let value = self.analyze(expr.expr);
             if value.r#type == crate::enums::type_constant_folding::Type::Type_Table {
-                let table_index = unsafe { value.data.value_table };
+                let table_index = value.data.as_table();
                 nux_luau_common::LUAU_ASSERT!(table_index < self.constant_tables.len());
                 if table_index < self.constant_tables.len() {
                     let props = &self.constant_tables[table_index];
@@ -223,33 +223,35 @@ impl<'a> ConstantVisitor<'a> {
                     }
                 }
             } else if value.r#type == crate::enums::type_constant_folding::Type::Type_Vectorf {
+                let [vx, vy, vz, _] = value.data.as_vectorf();
                 let index_str =
                     unsafe { core::ffi::CStr::from_ptr(expr.index.value).to_string_lossy() };
                 if index_str == "x" || index_str == "X" {
                     result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
-                    result.data.value_number = unsafe { value.data.value_vectorf[0] as f64 };
+                    result.data = ConstantData::Number(vx as f64);
                 } else if index_str == "y" || index_str == "Y" {
                     result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
-                    result.data.value_number = unsafe { value.data.value_vectorf[1] as f64 };
+                    result.data = ConstantData::Number(vy as f64);
                 } else if index_str == "z" || index_str == "Z" {
                     result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
-                    result.data.value_number = unsafe { value.data.value_vectorf[2] as f64 };
+                    result.data = ConstantData::Number(vz as f64);
                 }
 
                 // Do not handle 'w' component because it isn't known if the runtime will be configured in 3-wide or 4-wide mode
                 // In 3-wide, access to 'w' will call unspecified metamethod or fail
             } else if value.r#type == crate::enums::type_constant_folding::Type::Type_Vectord {
+                let [vx, vy, vz, _] = value.data.as_vectord();
                 let index_str =
                     unsafe { core::ffi::CStr::from_ptr(expr.index.value).to_string_lossy() };
                 if index_str == "x" || index_str == "X" {
                     result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
-                    result.data.value_number = unsafe { value.data.value_vectord[0] };
+                    result.data = ConstantData::Number(vx);
                 } else if index_str == "y" || index_str == "Y" {
                     result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
-                    result.data.value_number = unsafe { value.data.value_vectord[1] };
+                    result.data = ConstantData::Number(vy);
                 } else if index_str == "z" || index_str == "Z" {
                     result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
-                    result.data.value_number = unsafe { value.data.value_vectord[2] };
+                    result.data = ConstantData::Number(vz);
                 }
 
                 // Do not handle 'w' component because it isn't known if the runtime will be configured in 3-wide or 4-wide mode
@@ -283,26 +285,18 @@ impl<'a> ConstantVisitor<'a> {
                             && result.r#type
                                 == crate::enums::type_constant_folding::Type::Type_Vectorf
                         {
-                            let copy = result;
+                            let [v0, v1, v2, v3] = result.data.as_vectorf();
                             result.r#type = crate::enums::type_constant_folding::Type::Type_Vectord;
-                            for i in 0..4 {
-                                unsafe {
-                                    result.data.value_vectord[i] =
-                                        copy.data.value_vectorf[i] as f64;
-                                }
-                            }
+                            result.data =
+                                ConstantData::Vectord([v0 as f64, v1 as f64, v2 as f64, v3 as f64]);
                         } else if !self.vector_double_precision
                             && result.r#type
                                 == crate::enums::type_constant_folding::Type::Type_Vectord
                         {
-                            let copy = result;
+                            let [v0, v1, v2, v3] = result.data.as_vectord();
                             result.r#type = crate::enums::type_constant_folding::Type::Type_Vectorf;
-                            for i in 0..4 {
-                                unsafe {
-                                    result.data.value_vectorf[i] =
-                                        copy.data.value_vectord[i] as f32;
-                                }
-                            }
+                            result.data =
+                                ConstantData::Vectorf([v0 as f32, v1 as f32, v2 as f32, v3 as f32]);
                         }
                     }
                 }
@@ -319,14 +313,13 @@ impl<'a> ConstantVisitor<'a> {
             if table_val.r#type == crate::enums::type_constant_folding::Type::Type_Table
                 && index_val.r#type == crate::enums::type_constant_folding::Type::Type_String
             {
-                let table_index = unsafe { table_val.data.value_table };
+                let table_index = table_val.data.as_table();
                 nux_luau_common::LUAU_ASSERT!(table_index < self.constant_tables.len());
                 if table_index < self.constant_tables.len() && index_val.string_length != 0 {
                     let props = &self.constant_tables[table_index];
-                    let index_name = self.string_table.get_or_add(
-                        unsafe { index_val.data.value_string } as *const core::ffi::c_char,
-                        index_val.string_length as usize,
-                    );
+                    let index_name = self
+                        .string_table
+                        .get_or_add(index_val.data.as_string(), index_val.string_length as usize);
                     if let Some(prop) = props.find(&index_name) {
                         result = *prop;
                     }
@@ -365,10 +358,9 @@ impl<'a> ConstantVisitor<'a> {
                         && value_val.r#type != crate::enums::type_constant_folding::Type::Type_Table
                         && key_val.string_length != 0
                     {
-                        let const_key = self.string_table.get_or_add(
-                            unsafe { key_val.data.value_string } as *const core::ffi::c_char,
-                            key_val.string_length as usize,
-                        );
+                        let const_key = self
+                            .string_table
+                            .get_or_add(key_val.data.as_string(), key_val.string_length as usize);
                         props.try_insert(const_key, value_val);
                     }
                 }
@@ -376,7 +368,7 @@ impl<'a> ConstantVisitor<'a> {
 
             if props.size() == expr.items.size as usize {
                 result.r#type = crate::enums::type_constant_folding::Type::Type_Table;
-                result.data.value_table = self.constant_tables.len();
+                result.data = ConstantData::Table(self.constant_tables.len());
                 self.constant_tables.push(props);
             }
         } else if let Some(expr) = unsafe {

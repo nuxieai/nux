@@ -8,9 +8,7 @@ impl BytecodeBuilder {
     pub fn add_constant_boolean(&mut self, value: bool) -> i32 {
         let c = Constant {
             r#type: Type::Type_Boolean,
-            value: ConstantValue {
-                valueBoolean: value,
-            },
+            value: ConstantValue::Boolean(value),
         };
 
         let k = ConstantKey {

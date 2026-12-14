@@ -59,8 +59,7 @@ impl BytecodeBuilder {
         }
 
         if self.dump_flags & DumpFlags::Dump_Types as u32 != 0 {
-            let typeinfo = &self.functions.last().unwrap().typeinfo;
-            let typeinfo_bytes = typeinfo.as_bytes();
+            let typeinfo_bytes = &self.functions.last().unwrap().typeinfo;
 
             for i in 2..typeinfo_bytes.len() {
                 let et = typeinfo_bytes[i];

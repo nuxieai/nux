@@ -79,7 +79,7 @@ impl Compiler {
                             value: Constant {
                                 r#type: Type::Type_Unknown,
                                 string_length: 0,
-                                data: ConstantData { value_number: 0.0 },
+                                data: ConstantData::None,
                             },
                             allocpc,
                             init: core::ptr::null_mut(),
@@ -104,7 +104,7 @@ impl Compiler {
                         value: Constant {
                             r#type: Type::Type_Unknown,
                             string_length: 0,
-                            data: ConstantData { value_number: 0.0 },
+                            data: ConstantData::None,
                         },
                         allocpc,
                         init: core::ptr::null_mut(),
@@ -116,7 +116,7 @@ impl Compiler {
                         value: Constant {
                             r#type: Type::Type_Nil,
                             string_length: 0,
-                            data: ConstantData { value_number: 0.0 },
+                            data: ConstantData::None,
                         },
                         allocpc: K_DEFAULT_ALLOC_PC,
                         init: core::ptr::null_mut(),
@@ -159,7 +159,7 @@ impl Compiler {
                             value: Constant {
                                 r#type: Type::Type_Unknown,
                                 string_length: 0,
-                                data: ConstantData { value_number: 0.0 },
+                                data: ConstantData::None,
                             },
                             allocpc: K_DEFAULT_ALLOC_PC,
                             init: lv_init,
@@ -174,7 +174,7 @@ impl Compiler {
                             value: Constant {
                                 r#type: Type::Type_Unknown,
                                 string_length: 0,
-                                data: ConstantData { value_number: 0.0 },
+                                data: ConstantData::None,
                             },
                             allocpc,
                             init: arg,

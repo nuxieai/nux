@@ -20,7 +20,7 @@ impl BytecodeBuilder {
                 result,
                 format_args!(
                     "{}",
-                    if unsafe { data.value.valueBoolean } {
+                    if data.value.as_bool() {
                         "true"
                     } else {
                         "false"
@@ -29,14 +29,13 @@ impl BytecodeBuilder {
             ),
             Type::Type_Number => formatAppend(
                 result,
-                format_args!("{}", format_g(unsafe { data.value.valueNumber }, 17)),
+                format_args!("{}", format_g(data.value.as_number(), 17)),
             ),
-            Type::Type_Integer => formatAppend(
-                result,
-                format_args!("{}", unsafe { data.value.valueInteger64 } as i64),
-            ),
+            Type::Type_Integer => {
+                formatAppend(result, format_args!("{}", data.value.as_integer64()))
+            }
             Type::Type_Vectorf => {
-                let v = unsafe { data.value.valueVectorf };
+                let v = data.value.as_vectorf();
                 if v[3] == 0.0 {
                     formatAppend(
                         result,
@@ -61,7 +60,7 @@ impl BytecodeBuilder {
                 }
             }
             Type::Type_Vectord => {
-                let v = unsafe { data.value.valueVectord };
+                let v = data.value.as_vectord();
                 if nux_luau_common::FFlag::LuauCompileEmitVectorDouble.get() {
                     if v[3] == 0.0 {
                         formatAppend(
@@ -111,7 +110,7 @@ impl BytecodeBuilder {
                 }
             }
             Type::Type_String => {
-                let str_idx = unsafe { data.value.valueString };
+                let str_idx = data.value.as_string();
                 let str = &self.debug_strings[str_idx as usize - 1];
                 let bytes =
                     unsafe { core::slice::from_raw_parts(str.data as *const u8, str.length) };
@@ -153,18 +152,19 @@ impl BytecodeBuilder {
                 let mut id1: i32 = -1;
                 let mut id2: i32 = -1;
                 let count = BytecodeBuilder::decompose_import_id(
-                    unsafe { data.value.valueImport },
+                    data.value.as_import(),
                     &mut id0,
                     &mut id1,
                     &mut id2,
                 );
                 if count > 0 {
                     let id = self.constants[id0 as usize];
+                    let id_str = id.value.as_string();
                     LUAU_ASSERT!(
                         id.r#type == Type::Type_String
-                            && unsafe { id.value.valueString } as usize <= self.debug_strings.len()
+                            && id_str as usize <= self.debug_strings.len()
                     );
-                    let str = &self.debug_strings[unsafe { id.value.valueString } as usize - 1];
+                    let str = &self.debug_strings[id_str as usize - 1];
                     formatAppend(
                         result,
                         format_args!("{}", unsafe {
@@ -177,12 +177,12 @@ impl BytecodeBuilder {
 
                     if count > 1 {
                         let id = self.constants[id1 as usize];
+                        let id_str = id.value.as_string();
                         LUAU_ASSERT!(
                             id.r#type == Type::Type_String
-                                && unsafe { id.value.valueString } as usize
-                                    <= self.debug_strings.len()
+                                && id_str as usize <= self.debug_strings.len()
                         );
-                        let str = &self.debug_strings[unsafe { id.value.valueString } as usize - 1];
+                        let str = &self.debug_strings[id_str as usize - 1];
                         formatAppend(
                             result,
                             format_args!(".{}", unsafe {
@@ -196,12 +196,12 @@ impl BytecodeBuilder {
 
                     if count > 2 {
                         let id = self.constants[id2 as usize];
+                        let id_str = id.value.as_string();
                         LUAU_ASSERT!(
                             id.r#type == Type::Type_String
-                                && unsafe { id.value.valueString } as usize
-                                    <= self.debug_strings.len()
+                                && id_str as usize <= self.debug_strings.len()
                         );
-                        let str = &self.debug_strings[unsafe { id.value.valueString } as usize - 1];
+                        let str = &self.debug_strings[id_str as usize - 1];
                         formatAppend(
                             result,
                             format_args!(".{}", unsafe {
@@ -216,7 +216,7 @@ impl BytecodeBuilder {
             }
             Type::Type_Table => {
                 if detailed {
-                    let shape = &self.table_shapes[unsafe { data.value.valueTable } as usize];
+                    let shape = &self.table_shapes[data.value.as_table() as usize];
                     let sizenode = if shape.length > 0 {
                         1u32 << (ceillog_2(shape.length as i32) as u32)
                     } else {
@@ -229,12 +229,9 @@ impl BytecodeBuilder {
 
                     for i in 0..shape.length as usize {
                         let key_const = &self.constants[shape.keys[i] as usize];
-                        LUAU_ASSERT!(
-                            key_const.r#type == Type::Type_String
-                                && unsafe { key_const.value.valueString } != 0
-                        );
-                        let str = &self.debug_strings
-                            [unsafe { key_const.value.valueString } as usize - 1];
+                        let key_str = key_const.value.as_string();
+                        LUAU_ASSERT!(key_const.r#type == Type::Type_String && key_str != 0);
+                        let str = &self.debug_strings[key_str as usize - 1];
                         let hash = bytecode_builder_get_string_hash(*str);
                         slots[i] = hash & mask;
 
@@ -272,7 +269,7 @@ impl BytecodeBuilder {
                 }
             }
             Type::Type_Closure => {
-                let func = &self.functions[unsafe { data.value.valueClosure } as usize];
+                let func = &self.functions[data.value.as_closure() as usize];
                 if detailed {
                     if !func.dumpname.is_empty() {
                         formatAppend(result, format_args!("function {}", func.dumpname));
@@ -284,15 +281,14 @@ impl BytecodeBuilder {
                 }
             }
             Type::Type_ClassShape => {
-                let cs = &self.class_shapes[unsafe { data.value.valueClassShape } as usize];
+                let cs = &self.class_shapes[data.value.as_class_shape() as usize];
                 let class_name_const = &self.constants[cs.className as usize];
+                let class_name_str = class_name_const.value.as_string();
                 LUAU_ASSERT!(
                     class_name_const.r#type == Type::Type_String
-                        && unsafe { class_name_const.value.valueString } as usize
-                            <= self.debug_strings.len()
+                        && class_name_str as usize <= self.debug_strings.len()
                 );
-                let str =
-                    &self.debug_strings[unsafe { class_name_const.value.valueString } as usize - 1];
+                let str = &self.debug_strings[class_name_str as usize - 1];
                 LUAU_ASSERT!(printableStringConstant(unsafe {
                     core::slice::from_raw_parts(str.data as *const u8, str.length)
                 }));

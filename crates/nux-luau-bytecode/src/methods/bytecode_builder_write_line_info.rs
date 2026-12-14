@@ -2,13 +2,12 @@ use crate::functions::log_2::log2;
 use crate::functions::write_byte::writeByte;
 use crate::functions::write_int::writeInt;
 use crate::records::bytecode_builder::BytecodeBuilder;
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl BytecodeBuilder {
-    pub fn write_line_info(&self, ss: &mut String) {
+    pub fn write_line_info(&self, ss: &mut Vec<u8>) {
         LUAU_ASSERT!(!self.lines.is_empty());
 
         let mut span = 1 << 24;

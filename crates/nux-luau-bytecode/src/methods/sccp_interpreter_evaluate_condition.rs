@@ -19,7 +19,7 @@ impl<'a> SccpInterpreter<'a> {
         } else if lhs.kind == Constness::ImmConstant {
             let imm = lhs.imm_const.expect("immediate lattice");
             if imm.kind == BcImmKind::Boolean {
-                if unsafe { imm.value.valueBoolean } {
+                if imm.value.as_bool() {
                     ConditionState::AlwaysTrue
                 } else {
                     ConditionState::AlwaysFalse

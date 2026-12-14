@@ -1,4 +1,4 @@
-use alloc::string::String;
+use alloc::vec::Vec;
 use core::ffi::c_char;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_local::AstLocal;
@@ -19,27 +19,19 @@ pub(crate) fn get_function_type(
     host_vector_type: *const c_char,
     userdata_types: &DenseHashMap<AstName, u8>,
     bytecode: &mut BytecodeBuilder,
-) -> String {
+) -> Vec<u8> {
     let func_ref = unsafe { &*func };
     let self_ = !func_ref.self_.is_null();
 
-    let mut type_info = String::new();
+    let mut type_info = Vec::new();
     let args_size = func_ref.args.as_slice().len();
     type_info.reserve(args_size + (self_ as usize) + 2);
 
-    // C++ `std::string::push_back(uint8_t)` appends one raw byte. Rust `String::push(char)`
-    // UTF-8-encodes the code point, so any byte >= 128 (every optional/userdata type, or a
-    // function with >= 128 params) would expand to two bytes and corrupt the typeinfo. Push
-    // raw bytes through `as_mut_vec()` to stay a faithful byte buffer.
-    unsafe {
-        type_info.as_mut_vec().push(LBC_TYPE_FUNCTION.0 as u8);
-        type_info
-            .as_mut_vec()
-            .push(((self_ as usize) + args_size) as u8);
+    type_info.push(LBC_TYPE_FUNCTION.0 as u8);
+    type_info.push(((self_ as usize) + args_size) as u8);
 
-        if self_ {
-            type_info.as_mut_vec().push(LBC_TYPE_TABLE.0 as u8);
-        }
+    if self_ {
+        type_info.push(LBC_TYPE_TABLE.0 as u8);
     }
 
     let mut have_non_any_param = false;
@@ -65,12 +57,12 @@ pub(crate) fn get_function_type(
             have_non_any_param = true;
         }
 
-        unsafe { type_info.as_mut_vec().push(ty.0 as u8) };
+        type_info.push(ty.0 as u8);
     }
 
     // If all parameters simplify to any, we can just omit type info for this function
     if !have_non_any_param {
-        return String::new();
+        return Vec::new();
     }
 
     type_info

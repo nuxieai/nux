@@ -18,12 +18,12 @@ impl BytecodeBuilder {
 
         let value = Constant {
             r#type: Type::Type_Table,
-            value: crate::records::constant::ConstantValue {
+            value: crate::records::constant::ConstantValue::Table(
                 // C++ `value.valueTable = uint32_t(tableShapes.size())`: valueTable
                 // indexes table_shapes, NOT constants. The previous `id` (= constants
                 // length) over-indexed table_shapes and panicked in write_function.
-                valueTable: self.table_shapes.len() as u32,
-            },
+                self.table_shapes.len() as u32,
+            ),
         };
 
         self.table_shape_map.try_insert(shape.clone(), id as i32);

@@ -13,7 +13,7 @@ impl BytecodeBuilder {
         const LBC_TYPE_OPTIONAL_BIT: u8 = 0x80;
 
         for (i, function) in self.functions.iter().enumerate() {
-            let typeinfo = function.typeinfo.as_bytes();
+            let typeinfo = function.typeinfo.as_slice();
             if typeinfo.is_empty() {
                 continue;
             }

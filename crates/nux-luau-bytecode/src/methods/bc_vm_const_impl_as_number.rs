@@ -5,8 +5,8 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl BcVmConstImpl {
     pub fn as_number(&self, vm_const_op: &BcOp) -> f64 {
-        let vm_const = *unsafe { &mut *self.func }.const_op(*vm_const_op);
+        let vm_const = unsafe { &*self.func }.const_op_ref(*vm_const_op);
         LUAU_ASSERT!(vm_const.kind == BcVmConstKind::Number);
-        unsafe { vm_const.value.valueNumber }
+        vm_const.value.as_number()
     }
 }

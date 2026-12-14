@@ -25,12 +25,12 @@ fn class_inheritance_emits_newclass() {
             &ParseOptions::default(),
         );
 
-        (bytecode.get_bytecode().clone(), bytecode.dump_everything())
+        (bytecode.get_bytecode().to_vec(), bytecode.dump_everything())
     }));
 
     nux_luau_common::FFlag::DebugLuauUserDefinedClasses.set(old);
     let (bytecode, dump) = result.expect("class inheritance compilation should succeed");
-    assert!(!bytecode.starts_with('\0'));
+    assert!(!bytecode.starts_with(b"\0"));
     assert!(dump.contains("NEWCLASS R0 R255"));
     assert!(dump.contains("NEWCLASS R1 R0"));
 }

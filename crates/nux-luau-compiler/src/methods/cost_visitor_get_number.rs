@@ -8,7 +8,7 @@ impl CostVisitor {
         unsafe {
             if let Some(constant) = (*self.constants).find(&node) {
                 if constant.r#type == Type::Type_Number {
-                    *result = constant.data.value_number;
+                    *result = constant.data.as_number();
                     return true;
                 }
             }

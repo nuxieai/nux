@@ -1,7 +1,7 @@
 use crate::enums::bc_vm_const_kind::BcVmConstKind;
+use alloc::sync::Arc;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct BcVmConst {
     pub kind: BcVmConstKind,
     pub value: BcVmConstValue,
@@ -13,53 +13,124 @@ impl PartialEq for BcVmConst {
             return false;
         }
 
-        unsafe {
-            match self.kind {
-                BcVmConstKind::Nil => true,
-                BcVmConstKind::Boolean => self.value.valueBoolean == rhs.value.valueBoolean,
-                BcVmConstKind::Number => self.value.valueNumber == rhs.value.valueNumber,
-                BcVmConstKind::Vectorf => {
-                    self.value.valueVectorf[0] == rhs.value.valueVectorf[0]
-                        && self.value.valueVectorf[1] == rhs.value.valueVectorf[1]
-                        && self.value.valueVectorf[2] == rhs.value.valueVectorf[2]
-                        && self.value.valueVectorf[3] == rhs.value.valueVectorf[3]
-                }
-                BcVmConstKind::Vectord => {
-                    self.value.valueVectord[0] == rhs.value.valueVectord[0]
-                        && self.value.valueVectord[1] == rhs.value.valueVectord[1]
-                        && self.value.valueVectord[2] == rhs.value.valueVectord[2]
-                        && self.value.valueVectord[3] == rhs.value.valueVectord[3]
-                }
-                BcVmConstKind::String => self.value.valueString == rhs.value.valueString,
-                BcVmConstKind::Import => self.value.valueImport == rhs.value.valueImport,
-                BcVmConstKind::Table => self.value.valueTable == rhs.value.valueTable,
-                BcVmConstKind::Closure => self.value.valueClosure == rhs.value.valueClosure,
-                BcVmConstKind::Integer => self.value.valueInteger == rhs.value.valueInteger,
-                BcVmConstKind::ClassShape => {
-                    self.value.valueClassShape == rhs.value.valueClassShape
-                }
-            }
+        match (&self.value, &rhs.value) {
+            (BcVmConstValue::Nil, BcVmConstValue::Nil) => true,
+            (BcVmConstValue::Boolean(a), BcVmConstValue::Boolean(b)) => a == b,
+            (BcVmConstValue::Number(a), BcVmConstValue::Number(b)) => a == b,
+            (BcVmConstValue::Vectorf(a), BcVmConstValue::Vectorf(b)) => a == b,
+            (BcVmConstValue::Vectord(a), BcVmConstValue::Vectord(b)) => a == b,
+            (BcVmConstValue::String(a), BcVmConstValue::String(b)) => a == b,
+            (BcVmConstValue::Import(a), BcVmConstValue::Import(b)) => a == b,
+            (BcVmConstValue::Table(a), BcVmConstValue::Table(b)) => a == b,
+            (BcVmConstValue::Closure(a), BcVmConstValue::Closure(b)) => a == b,
+            (BcVmConstValue::Integer(a), BcVmConstValue::Integer(b)) => a == b,
+            (BcVmConstValue::ClassShape(a), BcVmConstValue::ClassShape(b)) => a == b,
+            _ => false,
         }
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub union BcVmConstValue {
-    pub valueBoolean: bool,
-    pub valueNumber: f64,
-    pub valueVectorf: [f32; 4],
-    pub valueVectord: [f64; 4],
-    pub valueString: &'static str,
-    pub valueImport: u32,
-    pub valueTable: u32,
-    pub valueClosure: u32,
-    pub valueInteger: i64,
-    pub valueClassShape: u32,
+#[derive(Debug, Clone)]
+pub enum BcVmConstValue {
+    Nil,
+    Boolean(bool),
+    Number(f64),
+    Vectorf([f32; 4]),
+    Vectord([f64; 4]),
+    String(Arc<[u8]>),
+    Import(u32),
+    Table(u32),
+    Closure(u32),
+    Integer(i64),
+    ClassShape(u32),
 }
 
-impl core::fmt::Debug for BcVmConstValue {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("BcVmConstValue(..)")
+impl BcVmConstValue {
+    #[inline]
+    pub fn as_bool(&self) -> bool {
+        match *self {
+            Self::Boolean(v) => v,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn as_number(&self) -> f64 {
+        match *self {
+            Self::Number(v) => v,
+            _ => 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn as_vectorf(&self) -> [f32; 4] {
+        match *self {
+            Self::Vectorf(v) => v,
+            _ => [0.0; 4],
+        }
+    }
+
+    #[inline]
+    pub fn as_vectord(&self) -> [f64; 4] {
+        match *self {
+            Self::Vectord(v) => v,
+            _ => [0.0; 4],
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::String(v) => v.as_ref(),
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub fn as_arc_bytes(&self) -> Option<&Arc<[u8]>> {
+        match self {
+            Self::String(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_import(&self) -> u32 {
+        match *self {
+            Self::Import(v) => v,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn as_table(&self) -> u32 {
+        match *self {
+            Self::Table(v) => v,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn as_closure(&self) -> u32 {
+        match *self {
+            Self::Closure(v) => v,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn as_integer(&self) -> i64 {
+        match *self {
+            Self::Integer(v) => v,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn as_class_shape(&self) -> u32 {
+        match *self {
+            Self::ClassShape(v) => v,
+            _ => 0,
+        }
     }
 }

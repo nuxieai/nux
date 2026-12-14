@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Function {
-    pub(crate) data: String,
+    pub(crate) data: Vec<u8>,
     pub(crate) maxstacksize: u8,
     pub(crate) numparams: u8,
     pub(crate) numupvalues: u8,
@@ -14,5 +14,5 @@ pub struct Function {
     pub(crate) dump: String,
     pub(crate) dumpname: String,
     pub(crate) dumpinstoffs: Vec<i32>,
-    pub(crate) typeinfo: String,
+    pub(crate) typeinfo: Vec<u8>,
 }

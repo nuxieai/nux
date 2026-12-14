@@ -27,8 +27,8 @@ impl<'a> SccpInterpreter<'a> {
             let rhs_imm = rhs_constness.imm_const.expect("immediate lattice");
 
             if lhs_imm.kind == BcImmKind::Int && rhs_imm.kind == BcImmKind::Int {
-                let lv = unsafe { lhs_imm.value.valueInt };
-                let rv = unsafe { rhs_imm.value.valueInt };
+                let lv = lhs_imm.value.as_int();
+                let rv = rhs_imm.value.as_int();
 
                 if rv == 0
                     && matches!(

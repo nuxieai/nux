@@ -11,7 +11,7 @@ impl BytecodeBuilder {
 
         let c = Constant {
             r#type: Type::Type_String,
-            value: ConstantValue { valueString: index },
+            value: ConstantValue::String(index),
         };
 
         let k = ConstantKey {

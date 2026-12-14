@@ -267,11 +267,9 @@ impl BytecodeBuilder {
                     let numupvalues = if nux_luau_common::FFlag::LuauVirtualBcBuilder.get() {
                         self.validate_closure(LUAU_INSN_D(insn)) as u32
                     } else {
-                        let proto = unsafe {
-                            self.constants[LUAU_INSN_D(insn) as usize]
-                                .value
-                                .valueClosure
-                        };
+                        let proto = self.constants[LUAU_INSN_D(insn) as usize]
+                            .value
+                            .as_closure();
                         LUAU_ASSERT!(proto < self.functions.len() as u32);
                         self.functions[proto as usize].numupvalues as u32
                     };

@@ -36,9 +36,7 @@ impl Compiler {
                 *self.locstants.get_or_insert(stat_ref.var) = Constant {
                     r#type: Type::Type_Number,
                     string_length: 0,
-                    data: ConstantData {
-                        value_number: from + f64::from(iv) * step,
-                    },
+                    data: ConstantData::Number(from + f64::from(iv) * step),
                 };
 
                 fold_constants(
