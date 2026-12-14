@@ -20,7 +20,7 @@ path = "lib.rs"
 [dependencies]
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
 "harfrust" = { "version" = "0.12" }
-"nuxie-render-api" = { "path" = "../nuxie-render-api" }
+"nux-render-api" = { "path" = "../nux-render-api" }
 "skrifa" = { "version" = "0.45.1", "path" = "../skrifa", "default-features" = false, "features" = ["__bazel_dependency_default"] }
 "taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }
 "unicode-bidi" = { "version" = "0.3.18" }
@@ -28,7 +28,7 @@ path = "lib.rs"
 "unicode-script" = { "version" = "0.5.8" }
 
 [dev-dependencies]
-"nuxie-schema" = { "path" = "../nuxie-schema" }
+"nux-schema" = { "path" = "../nux-schema" }
 
 [target."cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))".dependencies]
 "libc" = { "version" = "0.2" }

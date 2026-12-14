@@ -142,19 +142,19 @@ impl BenchVm for Nuxie {
 
 struct NoopEncoder;
 
-impl nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder for NoopEncoder {
+impl nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder for NoopEncoder {
     fn encode(&mut self, _data: &mut [u32]) {}
 }
 
 fn nuxie_compile(source: &str) -> Result<Vec<u8>, String> {
-    use nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
-    nuxie_luau_common::set_all_flags(true);
-    let options = nuxie_luau_compiler::records::compile_options::CompileOptions::default();
+    use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+    nux_luau_common::set_all_flags(true);
+    let options = nux_luau_compiler::records::compile_options::CompileOptions::default();
     let mut encoder = NoopEncoder;
-    let bytes = nuxie_luau_compiler::functions::compile::compile(
+    let bytes = nux_luau_compiler::functions::compile::compile(
         &source.to_owned(),
         &options,
-        &nuxie_luau_ast::records::parse_options::ParseOptions::default(),
+        &nux_luau_ast::records::parse_options::ParseOptions::default(),
         &mut encoder as *mut dyn BytecodeEncoder,
     )
     .into_bytes();
@@ -170,9 +170,9 @@ fn nuxie_run(
     source: &str,
     output: Arc<Mutex<Vec<String>>>,
 ) -> Result<(), String> {
-    use nuxie_luau_vm::{HostError, HostValue, Vm};
+    use nux_luau_vm::{HostError, HostValue, Vm};
 
-    let message = |error: nuxie_luau_vm::Error| error.message();
+    let message = |error: nux_luau_vm::Error| error.message();
     let mut vm = Vm::new().map_err(message)?;
     vm.register("collectgarbage", |ctx| {
         let option = ctx

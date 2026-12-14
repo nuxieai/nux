@@ -1,5 +1,5 @@
 {
-  "checksum": "fa8472c50bfb754e3fda103793407045d0f11608b24cd509162b0beec91fde2f",
+  "checksum": "75ca4e08df7662bb5de9a8f53602075b9904cae835701f4be58b4526ee9aaa9c",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4814,7 +4814,108 @@
       ],
       "version": "0.7.6"
     },
-    "nux-apple-product-extension 1.3.0": {
+    "nux 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "android-authored-wgsl",
+          "default",
+          "js-host-seed",
+          "ore-metal-authored-msl",
+          "renderer-metal",
+          "renderer-vulkan",
+          "scripting",
+          "scripting-luau"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "anyhow 1.0.103",
+              "target": "anyhow"
+            },
+            {
+              "id": "sha2 0.10.9",
+              "target": "sha2"
+            }
+          ],
+          "selects": {
+            "aarch64-apple-darwin": [
+              {
+                "id": "objc2 0.6.4",
+                "target": "objc2"
+              },
+              {
+                "id": "objc2-metal 0.3.2",
+                "target": "objc2_metal"
+              }
+            ],
+            "aarch64-apple-ios": [
+              {
+                "id": "objc2 0.6.4",
+                "target": "objc2"
+              },
+              {
+                "id": "objc2-metal 0.3.2",
+                "target": "objc2_metal"
+              }
+            ],
+            "aarch64-apple-ios-sim": [
+              {
+                "id": "objc2 0.6.4",
+                "target": "objc2"
+              },
+              {
+                "id": "objc2-metal 0.3.2",
+                "target": "objc2_metal"
+              }
+            ],
+            "x86_64-apple-darwin": [
+              {
+                "id": "objc2 0.6.4",
+                "target": "objc2"
+              },
+              {
+                "id": "objc2-metal 0.3.2",
+                "target": "objc2_metal"
+              }
+            ],
+            "x86_64-apple-ios": [
+              {
+                "id": "objc2 0.6.4",
+                "target": "objc2"
+              },
+              {
+                "id": "objc2-metal 0.3.2",
+                "target": "objc2_metal"
+              }
+            ]
+          }
+        },
+        "deps_dev": [
+          {
+            "id": "ed25519-dalek 2.2.0",
+            "target": "ed25519_dalek"
+          },
+          {
+            "id": "serde_json 1.0.150",
+            "target": "serde_json"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "nux",
+      "name": "nux",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nux-apple-product-extension 0.1.0": {
       "build_script_attrs": {},
       "common_attrs": {
         "crate_features": [
@@ -4843,9 +4944,85 @@
           }
         }
       ],
-      "version": "1.3.0"
+      "version": "0.1.0"
     },
-    "nux-capi 1.3.0": {
+    "nux-audio 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "audio-device",
+          "default"
+        ],
+        "deps": [
+          {
+            "id": "cpal 0.16.0",
+            "target": "cpal"
+          },
+          {
+            "id": "symphonia-codec-pcm 0.5.5",
+            "target": "symphonia_codec_pcm"
+          },
+          {
+            "id": "symphonia-core 0.5.5",
+            "target": "symphonia_core"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "nux_audio",
+      "name": "nux-audio",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_audio",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nux-binary 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "test-support"
+        ],
+        "deps": [
+          {
+            "id": "anyhow 1.0.103",
+            "target": "anyhow"
+          },
+          {
+            "id": "serde 1.0.228",
+            "target": "serde"
+          }
+        ],
+        "deps_dev": [
+          {
+            "id": "serde_json 1.0.150",
+            "target": "serde_json"
+          },
+          {
+            "id": "sha2 0.10.9",
+            "target": "sha2"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "nux_binary",
+      "name": "nux-binary",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_binary",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nux-capi 0.1.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -5001,7 +5178,38 @@
           }
         }
       ],
-      "version": "1.3.0"
+      "version": "0.1.0"
+    },
+    "nux-codegen 0.1.0": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "anyhow 1.0.103",
+            "target": "anyhow"
+          },
+          {
+            "id": "serde 1.0.228",
+            "target": "serde"
+          },
+          {
+            "id": "serde_json 1.0.150",
+            "target": "serde_json"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "nux_codegen",
+      "name": "nux-codegen",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_codegen",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
     },
     "nux-engine 0.1.0": {
       "common_attrs": {
@@ -5018,6 +5226,37 @@
         {
           "Library": {
             "crate_name": "nux_engine",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nux-image-codec 0.1.0": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "image-webp 0.2.4",
+            "target": "image_webp"
+          },
+          {
+            "id": "moxcms 0.8.1",
+            "target": "moxcms"
+          },
+          {
+            "id": "png 0.18.1",
+            "target": "png"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "nux_image_codec",
+      "name": "nux-image-codec",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_image_codec",
             "crate_root": "lib.rs"
           }
         }
@@ -5077,263 +5316,7 @@
       ],
       "version": "0.1.0"
     },
-    "nux-riv-convert 0.1.0": {
-      "common_attrs": {
-        "edition": "2024"
-      },
-      "library_target_name": "nux_riv_convert",
-      "name": "nux-riv-convert",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nux_riv_convert",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
-    "nuxie 0.1.0": {
-      "common_attrs": {
-        "crate_features": [
-          "android-authored-wgsl",
-          "default",
-          "js-host-seed",
-          "ore-metal-authored-msl",
-          "renderer-metal",
-          "renderer-vulkan",
-          "scripting",
-          "scripting-luau"
-        ],
-        "deps": {
-          "common": [
-            {
-              "id": "anyhow 1.0.103",
-              "target": "anyhow"
-            },
-            {
-              "id": "sha2 0.10.9",
-              "target": "sha2"
-            }
-          ],
-          "selects": {
-            "aarch64-apple-darwin": [
-              {
-                "id": "objc2 0.6.4",
-                "target": "objc2"
-              },
-              {
-                "id": "objc2-metal 0.3.2",
-                "target": "objc2_metal"
-              }
-            ],
-            "aarch64-apple-ios": [
-              {
-                "id": "objc2 0.6.4",
-                "target": "objc2"
-              },
-              {
-                "id": "objc2-metal 0.3.2",
-                "target": "objc2_metal"
-              }
-            ],
-            "aarch64-apple-ios-sim": [
-              {
-                "id": "objc2 0.6.4",
-                "target": "objc2"
-              },
-              {
-                "id": "objc2-metal 0.3.2",
-                "target": "objc2_metal"
-              }
-            ],
-            "x86_64-apple-darwin": [
-              {
-                "id": "objc2 0.6.4",
-                "target": "objc2"
-              },
-              {
-                "id": "objc2-metal 0.3.2",
-                "target": "objc2_metal"
-              }
-            ],
-            "x86_64-apple-ios": [
-              {
-                "id": "objc2 0.6.4",
-                "target": "objc2"
-              },
-              {
-                "id": "objc2-metal 0.3.2",
-                "target": "objc2_metal"
-              }
-            ]
-          }
-        },
-        "deps_dev": [
-          {
-            "id": "ed25519-dalek 2.2.0",
-            "target": "ed25519_dalek"
-          },
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nuxie",
-      "name": "nuxie",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nuxie",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
-    "nuxie-audio 0.1.0": {
-      "common_attrs": {
-        "crate_features": [
-          "audio-device",
-          "default"
-        ],
-        "deps": [
-          {
-            "id": "cpal 0.16.0",
-            "target": "cpal"
-          },
-          {
-            "id": "symphonia-codec-pcm 0.5.5",
-            "target": "symphonia_codec_pcm"
-          },
-          {
-            "id": "symphonia-core 0.5.5",
-            "target": "symphonia_core"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nuxie_audio",
-      "name": "nuxie-audio",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nuxie_audio",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
-    "nuxie-binary 0.1.0": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "test-support"
-        ],
-        "deps": [
-          {
-            "id": "anyhow 1.0.103",
-            "target": "anyhow"
-          },
-          {
-            "id": "serde 1.0.228",
-            "target": "serde"
-          }
-        ],
-        "deps_dev": [
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nuxie_binary",
-      "name": "nuxie-binary",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nuxie_binary",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
-    "nuxie-codegen 0.1.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "anyhow 1.0.103",
-            "target": "anyhow"
-          },
-          {
-            "id": "serde 1.0.228",
-            "target": "serde"
-          },
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nuxie_codegen",
-      "name": "nuxie-codegen",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nuxie_codegen",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
-    "nuxie-image-codec 0.1.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "image-webp 0.2.4",
-            "target": "image_webp"
-          },
-          {
-            "id": "moxcms 0.8.1",
-            "target": "moxcms"
-          },
-          {
-            "id": "png 0.18.1",
-            "target": "png"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nuxie_image_codec",
-      "name": "nuxie-image-codec",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nuxie_image_codec",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
-    "nuxie-luau-ast 0.1.0": {
+    "nux-luau-ast 0.1.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5341,20 +5324,20 @@
         ],
         "edition": "2021"
       },
-      "library_target_name": "nuxie_luau_ast",
-      "name": "nuxie-luau-ast",
+      "library_target_name": "nux_luau_ast",
+      "name": "nux-luau-ast",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_luau_ast",
+            "crate_name": "nux_luau_ast",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-luau-bytecode 0.1.0": {
+    "nux-luau-bytecode 0.1.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5362,20 +5345,20 @@
         ],
         "edition": "2021"
       },
-      "library_target_name": "nuxie_luau_bytecode",
-      "name": "nuxie-luau-bytecode",
+      "library_target_name": "nux_luau_bytecode",
+      "name": "nux-luau-bytecode",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_luau_bytecode",
+            "crate_name": "nux_luau_bytecode",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-luau-common 0.1.0": {
+    "nux-luau-common 0.1.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5400,20 +5383,20 @@
         },
         "edition": "2021"
       },
-      "library_target_name": "nuxie_luau_common",
-      "name": "nuxie-luau-common",
+      "library_target_name": "nux_luau_common",
+      "name": "nux-luau-common",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_luau_common",
+            "crate_name": "nux_luau_common",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-luau-compiler 0.1.0": {
+    "nux-luau-compiler 0.1.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5421,37 +5404,37 @@
         ],
         "edition": "2021"
       },
-      "library_target_name": "nuxie_luau_compiler",
-      "name": "nuxie-luau-compiler",
+      "library_target_name": "nux_luau_compiler",
+      "name": "nux-luau-compiler",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_luau_compiler",
+            "crate_name": "nux_luau_compiler",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-luau-vm 0.1.0": {
+    "nux-luau-vm 0.1.0": {
       "common_attrs": {
         "edition": "2024"
       },
-      "library_target_name": "nuxie_luau_vm",
-      "name": "nuxie-luau-vm",
+      "library_target_name": "nux_luau_vm",
+      "name": "nux-luau-vm",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_luau_vm",
+            "crate_name": "nux_luau_vm",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-model3d 0.1.0": {
+    "nux-model3d 0.1.0": {
       "common_attrs": {
         "deps": [
           {
@@ -5465,20 +5448,20 @@
         ],
         "edition": "2024"
       },
-      "library_target_name": "nuxie_model3d",
-      "name": "nuxie-model3d",
+      "library_target_name": "nux_model3d",
+      "name": "nux-model3d",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_model3d",
+            "crate_name": "nux_model3d",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-ore-metal 0.1.0": {
+    "nux-ore-metal 0.1.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5588,20 +5571,20 @@
         ],
         "edition": "2024"
       },
-      "library_target_name": "nuxie_ore_metal",
-      "name": "nuxie-ore-metal",
+      "library_target_name": "nux_ore_metal",
+      "name": "nux-ore-metal",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_ore_metal",
+            "crate_name": "nux_ore_metal",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-project-data 0.1.0": {
+    "nux-project-data 0.1.0": {
       "common_attrs": {
         "deps": [
           {
@@ -5615,37 +5598,37 @@
         ],
         "edition": "2024"
       },
-      "library_target_name": "nuxie_project_data",
-      "name": "nuxie-project-data",
+      "library_target_name": "nux_project_data",
+      "name": "nux-project-data",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_project_data",
+            "crate_name": "nux_project_data",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-project-data-scripting 0.1.0": {
+    "nux-project-data-scripting 0.1.0": {
       "common_attrs": {
         "edition": "2024"
       },
-      "library_target_name": "nuxie_project_data_scripting",
-      "name": "nuxie-project-data-scripting",
+      "library_target_name": "nux_project_data_scripting",
+      "name": "nux-project-data-scripting",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_project_data_scripting",
+            "crate_name": "nux_project_data_scripting",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-render-api 0.1.0": {
+    "nux-render-api 0.1.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5667,37 +5650,37 @@
         ],
         "edition": "2024"
       },
-      "library_target_name": "nuxie_render_api",
-      "name": "nuxie-render-api",
+      "library_target_name": "nux_render_api",
+      "name": "nux-render-api",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_render_api",
+            "crate_name": "nux_render_api",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-render-stream 0.1.0": {
+    "nux-render-stream 0.1.0": {
       "common_attrs": {
         "edition": "2021"
       },
-      "library_target_name": "nuxie_render_stream",
-      "name": "nuxie-render-stream",
+      "library_target_name": "nux_render_stream",
+      "name": "nux-render-stream",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_render_stream",
+            "crate_name": "nux_render_stream",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-renderer 0.1.0": {
+    "nux-renderer 0.1.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -5878,13 +5861,13 @@
           ":build_script_build"
         ]
       },
-      "library_target_name": "nuxie_renderer",
-      "name": "nuxie-renderer",
+      "library_target_name": "nux_renderer",
+      "name": "nux-renderer",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_renderer",
+            "crate_name": "nux_renderer",
             "crate_root": "lib.rs"
           }
         },
@@ -5897,7 +5880,7 @@
       ],
       "version": "0.1.0"
     },
-    "nuxie-renderer-ffi 0.1.0": {
+    "nux-renderer-ffi 0.1.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -5925,13 +5908,13 @@
           ":build_script_build"
         ]
       },
-      "library_target_name": "nuxie_renderer_ffi",
-      "name": "nuxie-renderer-ffi",
+      "library_target_name": "nux_renderer_ffi",
+      "name": "nux-renderer-ffi",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_renderer_ffi",
+            "crate_name": "nux_renderer_ffi",
             "crate_root": "lib.rs"
           }
         },
@@ -5944,7 +5927,24 @@
       ],
       "version": "0.1.0"
     },
-    "nuxie-runtime 0.1.0": {
+    "nux-riv-convert 0.1.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "nux_riv_convert",
+      "name": "nux-riv-convert",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_riv_convert",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nux-runtime 0.1.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -6023,20 +6023,20 @@
         ],
         "edition": "2024"
       },
-      "library_target_name": "nuxie_runtime",
-      "name": "nuxie-runtime",
+      "library_target_name": "nux_runtime",
+      "name": "nux-runtime",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_runtime",
+            "crate_name": "nux_runtime",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-schema 0.1.0": {
+    "nux-schema 0.1.0": {
       "common_attrs": {
         "deps_dev": [
           {
@@ -6046,20 +6046,20 @@
         ],
         "edition": "2024"
       },
-      "library_target_name": "nuxie_schema",
-      "name": "nuxie-schema",
+      "library_target_name": "nux_schema",
+      "name": "nux-schema",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_schema",
+            "crate_name": "nux_schema",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-script-signature 0.1.0": {
+    "nux-script-signature 0.1.0": {
       "common_attrs": {
         "deps_dev": {
           "common": [
@@ -6079,20 +6079,20 @@
         },
         "edition": "2024"
       },
-      "library_target_name": "nuxie_script_signature",
-      "name": "nuxie-script-signature",
+      "library_target_name": "nux_script_signature",
+      "name": "nux-script-signature",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_script_signature",
+            "crate_name": "nux_script_signature",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-scripting 0.1.0": {
+    "nux-scripting 0.1.0": {
       "common_attrs": {
         "crate_features": [
           "android-authored-wgsl",
@@ -6126,37 +6126,37 @@
         ],
         "edition": "2024"
       },
-      "library_target_name": "nuxie_scripting",
-      "name": "nuxie-scripting",
+      "library_target_name": "nux_scripting",
+      "name": "nux-scripting",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_scripting",
+            "crate_name": "nux_scripting",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-sriv 0.1.0": {
+    "nux-sriv 0.1.0": {
       "common_attrs": {
         "edition": "2024"
       },
-      "library_target_name": "nuxie_sriv",
-      "name": "nuxie-sriv",
+      "library_target_name": "nux_sriv",
+      "name": "nux-sriv",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_sriv",
+            "crate_name": "nux_sriv",
             "crate_root": "lib.rs"
           }
         }
       ],
       "version": "0.1.0"
     },
-    "nuxie-video-host 0.1.0": {
+    "nux-video-host 0.1.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -6200,13 +6200,13 @@
           ":build_script_build"
         ]
       },
-      "library_target_name": "nuxie_video_host",
-      "name": "nuxie-video-host",
+      "library_target_name": "nux_video_host",
+      "name": "nux-video-host",
       "repository": null,
       "targets": [
         {
           "Library": {
-            "crate_name": "nuxie_video_host",
+            "crate_name": "nux_video_host",
             "crate_root": "lib.rs"
           }
         },
@@ -11770,35 +11770,35 @@
     "luau-bench 0.1.0": "bazel/native-tools-cargo/luau-bench",
     "luau-conformance 0.1.0": "bazel/native-tools-cargo/luau-conformance",
     "luau-vm-diff 0.1.0": "bazel/native-tools-cargo/luau-vm-diff",
-    "nux-apple-product-extension 1.3.0": "bazel/native-tools-cargo/nux-apple-product-extension",
-    "nux-capi 1.3.0": "bazel/native-tools-cargo/nux-capi",
+    "nux 0.1.0": "bazel/native-tools-cargo/nux",
+    "nux-apple-product-extension 0.1.0": "bazel/native-tools-cargo/nux-apple-product-extension",
+    "nux-audio 0.1.0": "bazel/native-tools-cargo/nux-audio",
+    "nux-binary 0.1.0": "bazel/native-tools-cargo/nux-binary",
+    "nux-capi 0.1.0": "bazel/native-tools-cargo/nux-capi",
+    "nux-codegen 0.1.0": "bazel/native-tools-cargo/nux-codegen",
     "nux-engine 0.1.0": "bazel/native-tools-cargo/nux-engine",
+    "nux-image-codec 0.1.0": "bazel/native-tools-cargo/nux-image-codec",
     "nux-kernels 0.1.0": "bazel/native-tools-cargo/nux-kernels",
+    "nux-luau-ast 0.1.0": "bazel/native-tools-cargo/nux-luau-ast",
+    "nux-luau-bytecode 0.1.0": "bazel/native-tools-cargo/nux-luau-bytecode",
+    "nux-luau-common 0.1.0": "bazel/native-tools-cargo/nux-luau-common",
+    "nux-luau-compiler 0.1.0": "bazel/native-tools-cargo/nux-luau-compiler",
+    "nux-luau-vm 0.1.0": "bazel/native-tools-cargo/nux-luau-vm",
+    "nux-model3d 0.1.0": "bazel/native-tools-cargo/nux-model3d",
+    "nux-ore-metal 0.1.0": "bazel/native-tools-cargo/nux-ore-metal",
+    "nux-project-data 0.1.0": "bazel/native-tools-cargo/nux-project-data",
+    "nux-project-data-scripting 0.1.0": "bazel/native-tools-cargo/nux-project-data-scripting",
+    "nux-render-api 0.1.0": "bazel/native-tools-cargo/nux-render-api",
+    "nux-render-stream 0.1.0": "bazel/native-tools-cargo/nux-render-stream",
+    "nux-renderer 0.1.0": "bazel/native-tools-cargo/nux-renderer",
+    "nux-renderer-ffi 0.1.0": "bazel/native-tools-cargo/nux-renderer-ffi",
     "nux-riv-convert 0.1.0": "bazel/native-tools-cargo/nux-riv-convert",
-    "nuxie 0.1.0": "bazel/native-tools-cargo/nuxie",
-    "nuxie-audio 0.1.0": "bazel/native-tools-cargo/nuxie-audio",
-    "nuxie-binary 0.1.0": "bazel/native-tools-cargo/nuxie-binary",
-    "nuxie-codegen 0.1.0": "bazel/native-tools-cargo/nuxie-codegen",
-    "nuxie-image-codec 0.1.0": "bazel/native-tools-cargo/nuxie-image-codec",
-    "nuxie-luau-ast 0.1.0": "bazel/native-tools-cargo/nuxie-luau-ast",
-    "nuxie-luau-bytecode 0.1.0": "bazel/native-tools-cargo/nuxie-luau-bytecode",
-    "nuxie-luau-common 0.1.0": "bazel/native-tools-cargo/nuxie-luau-common",
-    "nuxie-luau-compiler 0.1.0": "bazel/native-tools-cargo/nuxie-luau-compiler",
-    "nuxie-luau-vm 0.1.0": "bazel/native-tools-cargo/nuxie-luau-vm",
-    "nuxie-model3d 0.1.0": "bazel/native-tools-cargo/nuxie-model3d",
-    "nuxie-ore-metal 0.1.0": "bazel/native-tools-cargo/nuxie-ore-metal",
-    "nuxie-project-data 0.1.0": "bazel/native-tools-cargo/nuxie-project-data",
-    "nuxie-project-data-scripting 0.1.0": "bazel/native-tools-cargo/nuxie-project-data-scripting",
-    "nuxie-render-api 0.1.0": "bazel/native-tools-cargo/nuxie-render-api",
-    "nuxie-render-stream 0.1.0": "bazel/native-tools-cargo/nuxie-render-stream",
-    "nuxie-renderer 0.1.0": "bazel/native-tools-cargo/nuxie-renderer",
-    "nuxie-renderer-ffi 0.1.0": "bazel/native-tools-cargo/nuxie-renderer-ffi",
-    "nuxie-runtime 0.1.0": "bazel/native-tools-cargo/nuxie-runtime",
-    "nuxie-schema 0.1.0": "bazel/native-tools-cargo/nuxie-schema",
-    "nuxie-script-signature 0.1.0": "bazel/native-tools-cargo/nuxie-script-signature",
-    "nuxie-scripting 0.1.0": "bazel/native-tools-cargo/nuxie-scripting",
-    "nuxie-sriv 0.1.0": "bazel/native-tools-cargo/nuxie-sriv",
-    "nuxie-video-host 0.1.0": "bazel/native-tools-cargo/nuxie-video-host",
+    "nux-runtime 0.1.0": "bazel/native-tools-cargo/nux-runtime",
+    "nux-schema 0.1.0": "bazel/native-tools-cargo/nux-schema",
+    "nux-script-signature 0.1.0": "bazel/native-tools-cargo/nux-script-signature",
+    "nux-scripting 0.1.0": "bazel/native-tools-cargo/nux-scripting",
+    "nux-sriv 0.1.0": "bazel/native-tools-cargo/nux-sriv",
+    "nux-video-host 0.1.0": "bazel/native-tools-cargo/nux-video-host",
     "perf-compare 0.1.0": "bazel/native-tools-cargo/perf-compare",
     "pixel-compare 0.1.0": "bazel/native-tools-cargo/pixel-compare",
     "renderer-replay 0.1.0": "bazel/native-tools-cargo/renderer-replay",

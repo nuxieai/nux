@@ -2,9 +2,9 @@
 //! its selected ORE context or replay host with a test implementation.
 use super::{assert_result, operation, readable_layer, render, renderer, scheduling, string_view};
 use nux_capi::*;
-use nuxie_runtime::page_player::command_buffer::encode_commands;
-use nuxie_runtime::page_player::{Command, CommandValue, ObjectRef};
-use nuxie_schema::definition_by_name;
+use nux_runtime::page_player::command_buffer::encode_commands;
+use nux_runtime::page_player::{Command, CommandValue, ObjectRef};
+use nux_schema::definition_by_name;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
 use std::ffi::c_void;

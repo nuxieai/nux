@@ -345,7 +345,7 @@ def run_io(options, arguments):
         return {"schema": "nuxie-runtime-io.v1", "platform": "macos",
                 "inputs": [str((ROOT / values[key]).resolve()) for key in ("--cached", "--fresh")],
                 "outputs": [{"path": str((ROOT / values["--output"]).resolve()), "directory": True}]}
-    if program != "nuxie-codegen":
+    if program != "nux-codegen":
         return None
     arguments = list(arguments)
     subcommand = arguments.pop(0) if arguments and arguments[0] in ("fixture", "changed-callbacks") else None

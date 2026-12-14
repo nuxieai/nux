@@ -2,7 +2,7 @@
 # SDK binary-size report for the renderer-included Darwin link closure.
 #
 # Cargo's ordinary `nux-capi` cdylib is callback-renderer-only. Enabling the
-# `nuxie/renderer` dependency feature compiles nuxie-renderer and wgpu, but fat
+# `nux/renderer` dependency feature compiles nux-renderer and wgpu, but fat
 # LTO removes almost all of that backend because no C ABI export references
 # WgpuFactory. Measuring that cdylib would therefore repeat the stale
 # renderer-excluded metric.
@@ -83,8 +83,8 @@ fi
 mkdir -p "$REPORT_DIR"
 
 ROOT_INVENTORY="tools/size-report-renderer-roots.txt"
-RENDERER_SOURCE="crates/nuxie-renderer/src/lib.rs"
-RENDERER_METAL_SOURCE="crates/nuxie-renderer/src/metal.rs"
+RENDERER_SOURCE="crates/nux-renderer/src/lib.rs"
+RENDERER_METAL_SOURCE="crates/nux-renderer/src/metal.rs"
 ROOT_HARNESS="tools/size-report-roots/src/lib.rs"
 SOURCE_ROOTS="${REPORT_DIR}/renderer-public-api-from-source.txt"
 HARNESS_ROOTS="${REPORT_DIR}/renderer-public-api-from-harness.txt"
@@ -190,12 +190,12 @@ write_symbol_breakdown() { # unstripped dylib, output
     awk -F '\t' '
       {
         symbol = $2
-        if (symbol ~ /nuxie_renderer/) group = "nuxie-renderer"
+        if (symbol ~ /nux_renderer/) group = "nux-renderer"
         else if (symbol ~ /wgpu_core|wgpu_hal|wgpu_types|naga/) group = "wgpu+naga"
-        else if (symbol ~ /nuxie_runtime/) group = "nuxie-runtime"
-        else if (symbol ~ /nuxie_binary/) group = "nuxie-binary"
-        else if (symbol ~ /nuxie_schema/) group = "nuxie-schema"
-        else if (symbol ~ /nuxie_scripting|nuxie_luau/) group = "scripting+Luau"
+        else if (symbol ~ /nux_runtime/) group = "nux-runtime"
+        else if (symbol ~ /nux_binary/) group = "nux-binary"
+        else if (symbol ~ /nux_schema/) group = "nux-schema"
+        else if (symbol ~ /nux_scripting|nuxie_luau/) group = "scripting+Luau"
         else if (symbol ~ /skrifa|harfrust|read_fonts/) group = "text-shaping"
         else if (symbol ~ /taffy/) group = "taffy"
         else if (symbol ~ /alloc|core|std/) group = "Rust std/core/alloc"
@@ -277,7 +277,7 @@ build_full_link() { # profile variant features
       --features "$features" --edges normal --prefix none
     "$CARGO_BIN" tree --locked -p nuxie-size-report-roots --edges normal --prefix none
   } >"$dependency_tree"
-  if ! grep -Eq '^nuxie-renderer v' "$dependency_tree"; then
+  if ! grep -Eq '^nux-renderer v' "$dependency_tree"; then
     echo "renderer dependency is absent from ${variant} feature graph" >&2
     return 1
   fi
@@ -286,23 +286,23 @@ build_full_link() { # profile variant features
     return 1
   fi
   if [[ "$features" == *nuxie/scripting* ]]; then
-    if ! grep -Eq '^nuxie-scripting v' "$dependency_tree"; then
+    if ! grep -Eq '^nux-scripting v' "$dependency_tree"; then
       echo "scripting dependency is absent from ${variant} feature graph" >&2
       return 1
     fi
     local compiler_dependency
-    for compiler_dependency in nuxie-luau-ast nuxie-luau-bytecode nuxie-luau-compiler nuxie-luau-common; do
+    for compiler_dependency in nux-luau-ast nux-luau-bytecode nux-luau-compiler nux-luau-common; do
       if grep -Eq "^${compiler_dependency} v" "$dependency_tree"; then
         echo "${compiler_dependency} leaked into bytecode-only ${variant} feature graph" >&2
         return 1
       fi
     done
-  elif grep -Eq '^nuxie-scripting v' "$dependency_tree"; then
+  elif grep -Eq '^nux-scripting v' "$dependency_tree"; then
     echo "scripting dependency leaked into ${variant} feature graph" >&2
     return 1
   else
     local forbidden_dependency
-    for forbidden_dependency in nuxie-project-data serde_json zmij; do
+    for forbidden_dependency in nux-project-data serde_json zmij; do
       if grep -Eq "^${forbidden_dependency} v" "$dependency_tree"; then
         echo "${forbidden_dependency} leaked into ${variant} feature graph" >&2
         return 1
@@ -369,11 +369,11 @@ build_full_link() { # profile variant features
     return 1
   fi
   if [[ "$features" == *nuxie/scripting* ]]; then
-    if ! grep -Eq 'nuxie_scripting' "$linked_symbols" || ! grep -Eq 'nuxie_luau_vm' "$linked_symbols"; then
-      echo "linked scripting-on artifact does not retain nuxie-scripting + nuxie-luau-vm" >&2
+    if ! grep -Eq 'nux_scripting' "$linked_symbols" || ! grep -Eq 'nux_luau_vm' "$linked_symbols"; then
+      echo "linked scripting-on artifact does not retain nux-scripting + nux-luau-vm" >&2
       return 1
     fi
-  elif grep -Eq 'nuxie_scripting|nuxie_luau_vm' "$linked_symbols"; then
+  elif grep -Eq 'nux_scripting|nux_luau_vm' "$linked_symbols"; then
     echo "linked scripting-off artifact unexpectedly retains the scripting engine" >&2
     return 1
   fi

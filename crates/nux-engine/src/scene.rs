@@ -9,7 +9,7 @@ use std::rc::Rc;
 use nux_kernels::css_layout::{keys as css_keys, style::CssRole};
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D};
 use nux_kernels::text::text_engine::FontRef;
-use nuxie_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, StrokeJoin};
+use nux_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, StrokeJoin};
 
 use crate::draw_order::{DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
@@ -367,7 +367,7 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
 const REFUSED_FAMILIES: &[(&str, &str)] =
     &[("ViewModel", "data binding belongs to legacy view models")];
 
-fn refused_kind_for_def(def: &nuxie_schema::Definition) -> Option<&'static str> {
+fn refused_kind_for_def(def: &nux_schema::Definition) -> Option<&'static str> {
     REFUSED_KINDS
         .iter()
         .find(|(name, _)| def.is_a(name))
@@ -382,7 +382,7 @@ fn refused_kind_for_def(def: &nuxie_schema::Definition) -> Option<&'static str> 
 /// Fast-path classification + validation for `CommandRecord::Create`.
 ///
 /// Known non-refused `Component` (plus `ScriptedTransition` / `ScriptedInterpolator`)
-/// type keys resolve in O(1) without walking `nuxie_schema` ancestor lists; every
+/// type keys resolve in O(1) without walking `nux_schema` ancestor lists; every
 /// other key falls back to a single `definition_by_type_key` lookup.
 fn classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> {
     match kind {
@@ -447,7 +447,7 @@ fn classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> {
     let Some(node_kind) = NodeKind::from_schema_type_key(kind) else {
         return Err(BatchProblem::UnknownKind(kind));
     };
-    let Some(def) = nuxie_schema::definition_by_type_key(kind) else {
+    let Some(def) = nux_schema::definition_by_type_key(kind) else {
         return Err(BatchProblem::UnknownKind(kind));
     };
     if let Some(reason) = refused_kind_for_def(def) {
@@ -465,26 +465,22 @@ fn classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> {
 }
 
 #[inline]
-fn value_fits_prop(
-    prop: &nuxie_schema::Property,
-    property: u16,
-    value: &BorrowedValue<'_>,
-) -> bool {
+fn value_fits_prop(prop: &nux_schema::Property, property: u16, value: &BorrowedValue<'_>) -> bool {
     match value {
-        BorrowedValue::Number(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::Double),
+        BorrowedValue::Number(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Double),
         BorrowedValue::Unsigned(_) => matches!(
             prop.runtime_type,
-            nuxie_schema::FieldKind::Uint | nuxie_schema::FieldKind::Int
+            nux_schema::FieldKind::Uint | nux_schema::FieldKind::Int
         ),
-        BorrowedValue::Bool(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::Bool),
-        BorrowedValue::Color(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::Color),
-        BorrowedValue::Text(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::String),
-        BorrowedValue::Bytes(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::Bytes),
+        BorrowedValue::Bool(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Bool),
+        BorrowedValue::Color(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Color),
+        BorrowedValue::Text(_) => matches!(prop.runtime_type, nux_schema::FieldKind::String),
+        BorrowedValue::Bytes(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Bytes),
         BorrowedValue::Id(_) => {
-            (prop.declared_type == "Id" && nuxie_schema::is_id_property_key(property))
-                || matches!(prop.runtime_type, nuxie_schema::FieldKind::Uint)
+            (prop.declared_type == "Id" && nux_schema::is_id_property_key(property))
+                || matches!(prop.runtime_type, nux_schema::FieldKind::Uint)
         }
-        BorrowedValue::Asset(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::Uint),
+        BorrowedValue::Asset(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Uint),
     }
 }
 
@@ -531,7 +527,7 @@ fn validate_property_value(
             }
         }
     }
-    let Some((_, prop)) = nuxie_schema::property_by_key_in_hierarchy(tk, property) else {
+    let Some((_, prop)) = nux_schema::property_by_key_in_hierarchy(tk, property) else {
         return Err(BatchProblem::PropertyNotOnKind { kind: tk, property });
     };
     if !value_fits_prop(prop, property, value) {
@@ -709,26 +705,26 @@ pub fn default_property_value(
     property: u16,
     kind: DriverPropertyKind,
 ) -> Option<OwnedPropertyValue> {
-    if let Some((_, prop)) = nuxie_schema::property_by_key_in_hierarchy(type_key, property)
+    if let Some((_, prop)) = nux_schema::property_by_key_in_hierarchy(type_key, property)
         && let Some(init) = prop.stored_field_initializer()
     {
         return match (kind, init) {
-            (DriverPropertyKind::Number, nuxie_schema::StoredFieldInitializer::Double(v)) => {
+            (DriverPropertyKind::Number, nux_schema::StoredFieldInitializer::Double(v)) => {
                 Some(OwnedPropertyValue::Number(v as f32))
             }
-            (DriverPropertyKind::Unsigned, nuxie_schema::StoredFieldInitializer::Uint(v)) => {
+            (DriverPropertyKind::Unsigned, nux_schema::StoredFieldInitializer::Uint(v)) => {
                 Some(OwnedPropertyValue::Unsigned(v as u32))
             }
-            (DriverPropertyKind::Unsigned, nuxie_schema::StoredFieldInitializer::Int(v)) => {
+            (DriverPropertyKind::Unsigned, nux_schema::StoredFieldInitializer::Int(v)) => {
                 Some(OwnedPropertyValue::Unsigned(v as u32))
             }
-            (DriverPropertyKind::Bool, nuxie_schema::StoredFieldInitializer::Bool(v)) => {
+            (DriverPropertyKind::Bool, nux_schema::StoredFieldInitializer::Bool(v)) => {
                 Some(OwnedPropertyValue::Bool(v))
             }
-            (DriverPropertyKind::Color, nuxie_schema::StoredFieldInitializer::Color(v)) => {
+            (DriverPropertyKind::Color, nux_schema::StoredFieldInitializer::Color(v)) => {
                 Some(OwnedPropertyValue::Color(v as u32))
             }
-            (DriverPropertyKind::Text, nuxie_schema::StoredFieldInitializer::String(s)) => {
+            (DriverPropertyKind::Text, nux_schema::StoredFieldInitializer::String(s)) => {
                 Some(OwnedPropertyValue::Text(s.to_owned()))
             }
             _ => None,
@@ -1142,7 +1138,7 @@ impl Scene {
         asset_id: u32,
         name: impl Into<String>,
         artifact_bytes: Vec<u8>,
-    ) -> Result<nuxie_render_api::ShaderInterface, String> {
+    ) -> Result<nux_render_api::ShaderInterface, String> {
         let iface = self
             .shaders
             .register_shader_asset(asset_id, name, artifact_bytes)?;
@@ -1159,8 +1155,8 @@ impl Scene {
         asset_id: u32,
         name: impl Into<String>,
         artifact_bytes: Vec<u8>,
-        provenance: Option<nuxie_render_api::GpuCanvasShaderProvenance>,
-    ) -> Result<nuxie_render_api::ShaderInterface, String> {
+        provenance: Option<nux_render_api::GpuCanvasShaderProvenance>,
+    ) -> Result<nux_render_api::ShaderInterface, String> {
         let iface = self.shaders.register_shader_asset_with_provenance(
             asset_id,
             name,
@@ -1179,7 +1175,7 @@ impl Scene {
         asset_id: u32,
         name: impl Into<String>,
         glb_bytes: &[u8],
-    ) -> Result<std::sync::Arc<nuxie_model3d::Model>, String> {
+    ) -> Result<std::sync::Arc<nux_model3d::Model>, String> {
         let model = self.models.register_glb_asset(asset_id, name, glb_bytes)?;
         self.draw_order.mark_all_dirty();
         self.revision = self.revision.saturating_add(1);
@@ -1193,7 +1189,7 @@ impl Scene {
         name: impl Into<String>,
         glb_bytes: &[u8],
         revision: u64,
-    ) -> Result<std::sync::Arc<nuxie_model3d::Model>, String> {
+    ) -> Result<std::sync::Arc<nux_model3d::Model>, String> {
         let prev_rev = self.models.registered_asset(asset_id).map(|a| a.revision);
         let model = self
             .models
@@ -1507,19 +1503,19 @@ impl Scene {
         expected: DriverPropertyKind,
     ) -> Option<bool> {
         let type_key = self.object_schema_type_key(reference)?;
-        let Some((_, prop)) = nuxie_schema::property_by_key_in_hierarchy(type_key, property_key)
+        let Some((_, prop)) = nux_schema::property_by_key_in_hierarchy(type_key, property_key)
         else {
             return Some(false);
         };
         let matches = match expected {
-            DriverPropertyKind::Number => prop.runtime_type == nuxie_schema::FieldKind::Double,
+            DriverPropertyKind::Number => prop.runtime_type == nux_schema::FieldKind::Double,
             DriverPropertyKind::Unsigned => matches!(
                 prop.runtime_type,
-                nuxie_schema::FieldKind::Uint | nuxie_schema::FieldKind::Int
+                nux_schema::FieldKind::Uint | nux_schema::FieldKind::Int
             ),
-            DriverPropertyKind::Bool => prop.runtime_type == nuxie_schema::FieldKind::Bool,
-            DriverPropertyKind::Color => prop.runtime_type == nuxie_schema::FieldKind::Color,
-            DriverPropertyKind::Text => prop.runtime_type == nuxie_schema::FieldKind::String,
+            DriverPropertyKind::Bool => prop.runtime_type == nux_schema::FieldKind::Bool,
+            DriverPropertyKind::Color => prop.runtime_type == nux_schema::FieldKind::Color,
+            DriverPropertyKind::Text => prop.runtime_type == nux_schema::FieldKind::String,
         };
         Some(matches)
     }
@@ -7722,7 +7718,7 @@ mod tests {
             PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_RECT_CORNER_TL, PROP_SOLID_COLOR_VALUE,
             TYPE_ELLIPSE, TYPE_FILL, TYPE_RECTANGLE, TYPE_SHAPE, TYPE_SOLID_COLOR,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         let mut scene = Scene::with_size(200.0, 200.0);
         let mut b = NxcbBuilder::new();
@@ -7746,7 +7742,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("build");
         scene.advance(1.0 / 60.0);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let s1 = scene.draw(&mut renderer, &mut factory);
         assert_eq!(s1.shapes.shapes_rebuilt, 2);
@@ -7789,7 +7785,7 @@ mod tests {
             Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
             Paragraph, TextRun, Unichar,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
         use crate::text::{
@@ -7938,7 +7934,7 @@ mod tests {
             "wrapped text should span multiple lines: {r_narrow:?}"
         );
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let d1 = scene.draw(&mut renderer, &mut factory);
         assert_eq!(d1.texts.texts_rebuilt, 1);
@@ -7968,7 +7964,7 @@ mod tests {
         use std::rc::Rc;
 
         use nux_kernels::css_layout::keys as css_keys;
-        use nuxie_render_api::{RecordingFactory, RenderImage, RenderImageSizeState};
+        use nux_render_api::{RecordingFactory, RenderImage, RenderImageSizeState};
 
         use crate::media::{PROP_IMAGE_ASSET_ID, PROP_IMAGE_FIT, TYPE_IMAGE};
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
@@ -8038,7 +8034,7 @@ mod tests {
         assert_eq!(img_rect.width, 200.0);
         assert_eq!(img_rect.height, 120.0);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats.draw.boxes_drawn, 1);
@@ -8362,7 +8358,7 @@ mod tests {
 
     #[test]
     fn stage3_hit_test_pressable_and_rounded_clip() {
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         let mut scene = Scene::with_size(400.0, 400.0);
         let mut b = NxcbBuilder::new();
@@ -8443,7 +8439,7 @@ mod tests {
         assert_eq!(down.pressed_node, Some(idx3));
         scene.advance(0.15);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw_pressed = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw_pressed.draw.boxes_drawn, 1);
@@ -8676,7 +8672,7 @@ mod tests {
             PROP_PATH_IS_CLOSED, PROP_SOLID_COLOR_VALUE, PROP_VERTEX_X, PROP_VERTEX_Y, TYPE_FILL,
             TYPE_POINTS_PATH, TYPE_SHAPE, TYPE_SOLID_COLOR, TYPE_STRAIGHT_VERTEX,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         // 1. Plain UI scene keeps RigTable completely empty (0 work).
         let mut plain = Scene::with_size(200.0, 200.0);
@@ -8763,7 +8759,7 @@ mod tests {
         );
 
         // Verify skinned PointsPath draws cleanly into RecordingFactory.
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw_stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw_stats.shapes.shapes_rebuilt, 1);
@@ -8786,7 +8782,7 @@ mod tests {
             TYPE_GRADIENT_STOP, TYPE_LINEAR_GRADIENT, TYPE_RECTANGLE, TYPE_SHAPE, TYPE_SOLID_COLOR,
             TYPE_STROKE, TYPE_TRIM_PATH,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         let mut scene = Scene::with_size(200.0, 200.0);
         let mut b = NxcbBuilder::new();
@@ -8844,7 +8840,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("visual fx");
         scene.advance(0.0);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats.draw.shapes_drawn, 1);
@@ -8876,7 +8872,7 @@ mod tests {
             PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_ELLIPSE, TYPE_FILL,
             TYPE_SHAPE, TYPE_SOLID_COLOR,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         let mut scene = Scene::with_size(200.0, 200.0);
         let mut b = NxcbBuilder::new();
@@ -8956,7 +8952,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("z-index");
         scene.advance(0.0);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats.draw.boxes_drawn, 3);
@@ -8980,7 +8976,7 @@ mod tests {
             PROP_TEXT_RUN_TEXT, PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT, TYPE_TEXT_RUN,
             TYPE_TEXT_STYLE, TYPE_TEXT_STYLE_DECORATION,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
             "../../../fixtures/fonts/roboto-input.ttf"
@@ -9015,7 +9011,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("text fx");
         scene.advance(0.0);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw.draw.texts_drawn, 1);
@@ -9682,7 +9678,7 @@ mod tests {
             PROP_VIDEO_POSITION, PROP_VIDEO_POSTER_ASSET_ID, TYPE_VIDEO, VideoAssetEntry,
             VideoDecoderAction, VideoPlaybackState,
         };
-        use nuxie_render_api::{RecordingFactory, RenderImageSizeState};
+        use nux_render_api::{RecordingFactory, RenderImageSizeState};
         use std::any::Any;
 
         struct StubVideoFrame {
@@ -9699,7 +9695,7 @@ mod tests {
                 })
             }
         }
-        impl nuxie_render_api::RenderImage for StubVideoFrame {
+        impl nux_render_api::RenderImage for StubVideoFrame {
             fn image_size_state(&self) -> &RenderImageSizeState {
                 &self.size
             }
@@ -9720,7 +9716,7 @@ mod tests {
             }
         }
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let poster: Rc<dyn RenderImage> = StubVideoFrame::new(160, 90);
         let frame: Rc<dyn RenderImage> = StubVideoFrame::new(320, 180);
 
@@ -9813,17 +9809,17 @@ mod tests {
 
     #[cfg(feature = "scripting-luau")]
     fn compile_luau_for_test(source: &str) -> Vec<u8> {
-        use nuxie_luau_ast::records::parse_options::ParseOptions;
-        use nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
-        use nuxie_luau_compiler::functions::compile::compile_bytes;
-        use nuxie_luau_compiler::records::compile_options::CompileOptions;
+        use nux_luau_ast::records::parse_options::ParseOptions;
+        use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+        use nux_luau_compiler::functions::compile::compile_bytes;
+        use nux_luau_compiler::records::compile_options::CompileOptions;
 
         struct NoopEncoder;
         impl BytecodeEncoder for NoopEncoder {
             fn encode(&mut self, _data: &mut [u32]) {}
         }
 
-        nuxie_luau_common::set_all_flags(true);
+        nux_luau_common::set_all_flags(true);
         let mut encoder = NoopEncoder;
         compile_bytes(
             source.as_bytes(),
@@ -9844,7 +9840,7 @@ mod tests {
             TYPE_SCRIPTED_DRAWABLE, TYPE_SCRIPTED_INTERPOLATOR, TYPE_SCRIPTED_LAYOUT,
             TYPE_SCRIPTED_TRANSITION_CONDITION,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         let drawable_bc = compile_luau_for_test(
             r#"
@@ -9987,7 +9983,7 @@ mod tests {
         );
 
         // ScriptedDrawable::draw emits real GPU rect draw command via RecordingFactory!
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw.draw.scripts_drawn, 1);
@@ -10086,7 +10082,7 @@ mod tests {
     #[test]
     fn fast_schema_classification_and_css_validation_match_schema_table() {
         // Verify classify_create_kind agrees with full schema ancestor walk on EVERY schema definition.
-        for def in nuxie_schema::generated::DEFINITIONS {
+        for def in nux_schema::generated::DEFINITIONS {
             let tk = def.type_key.int;
             let expected_kind = NodeKind::from_schema_type_key(tk).expect("defined");
             let expected = if let Some(reason) = refused_kind_for_def(def) {
@@ -10110,7 +10106,7 @@ mod tests {
             );
         }
 
-        // Verify validate_property_value agrees with nuxie_schema::property_by_key_in_hierarchy
+        // Verify validate_property_value agrees with nux_schema::property_by_key_in_hierarchy
         // across the entire CSS property band on LayoutCssStyle.
         let samples = [
             BorrowedValue::Number(1.0),
@@ -10125,7 +10121,7 @@ mod tests {
         for prop_key in 60990u16..=61130u16 {
             for sample in &samples {
                 let fast = validate_property_value(css_keys::LAYOUT_CSS_STYLE, prop_key, sample);
-                let slow = match nuxie_schema::property_by_key_in_hierarchy(
+                let slow = match nux_schema::property_by_key_in_hierarchy(
                     css_keys::LAYOUT_CSS_STYLE,
                     prop_key,
                 ) {
@@ -10506,7 +10502,7 @@ mod tests {
         };
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
         use crate::text::{PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT_STYLE};
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         const TYPE_TEXT_INPUT_CURSOR: u16 = 571;
         const TYPE_TEXT_INPUT_TEXT: u16 = 572;
@@ -10568,7 +10564,7 @@ mod tests {
         assert_eq!((st_marked.selection_start, st_marked.selection_end), (3, 5));
 
         // Drawing while composing emits text glyphs + composition underline in text paint color.
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         scene.draw(&mut renderer, &mut factory);
         let stream = factory.canonical_recording().stream().to_owned();
@@ -10709,7 +10705,7 @@ mod tests {
         use crate::input::{PROP_TEXT_INPUT_MULTILINE, PROP_TEXT_INPUT_TEXT, TYPE_TEXT_INPUT};
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
         use crate::text::{PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT_STYLE};
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         const TYPE_TEXT_INPUT_CURSOR: u16 = 571;
         const TYPE_TEXT_INPUT_TEXT: u16 = 572;
@@ -10771,7 +10767,7 @@ mod tests {
         assert_eq!(scene.text_input_state(ti_ref).unwrap().marked, None);
 
         // Must draw cleanly without mid-UTF-8 char-boundary panics.
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         scene.draw(&mut renderer, &mut factory);
     }
@@ -10784,7 +10780,7 @@ mod tests {
         };
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
         use crate::text::{PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT_STYLE};
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         const TYPE_TEXT_INPUT_TEXT: u16 = 572;
 
@@ -11039,7 +11035,7 @@ mod tests {
     #[ignore]
     fn bench_hot_loops() {
         use nux_kernels::css_layout::keys as css_keys;
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
         use std::time::Instant;
 
         // 1. 1,000-row flexbox list: two-row swap full frame (apply_command_buffer + advance + draw)
@@ -11071,7 +11067,7 @@ mod tests {
             .apply_command_buffer(&b.finish())
             .expect("build 1000 rows");
         list_scene.advance(0.016);
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         list_scene.draw(&mut renderer, &mut factory);
 
@@ -12625,11 +12621,11 @@ mod tests {
 
         // Unsigned envelope (0x00) + RSTB v4 header with 0 variants, 1 NXIF section (tag 129).
         let mut out = vec![0u8];
-        out.extend_from_slice(&nuxie_render_api::shader_asset::RSTB_MAGIC.to_le_bytes());
-        out.extend_from_slice(&nuxie_render_api::shader_asset::RSTB_VERSION.to_le_bytes());
+        out.extend_from_slice(&nux_render_api::shader_asset::RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&nux_render_api::shader_asset::RSTB_VERSION.to_le_bytes());
         out.push(0); // variant_count
         out.push(1); // section_count
-        out.push(nuxie_render_api::NUX_INTERFACE_SECTION);
+        out.push(nux_render_api::NUX_INTERFACE_SECTION);
         out.extend_from_slice(&(nxif.len() as u16).to_le_bytes());
         out.extend_from_slice(&nxif);
         out
@@ -12730,7 +12726,7 @@ mod tests {
 
         // Draw headlessly (no ORE context): shader draw runs & increments draw_count,
         // while `shaders_drawn` / `shader_effects_applied` only count real GPU composites.
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw_stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw_stats.draw.shaders_drawn, 0);
@@ -12815,7 +12811,7 @@ mod tests {
 
         // Headless `RecordingFactory` has no ORE GPU device, so `draw_model`
         // records a draw attempt without emitting a composite image (`models_drawn == 0`).
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw = scene.draw(&mut renderer, &mut factory);
         assert_eq!(draw.draw.models_drawn, 0);
@@ -12856,7 +12852,7 @@ mod tests {
         use std::cell::Cell;
         use std::rc::Rc;
 
-        use nuxie_render_api::{
+        use nux_render_api::{
             BlendMode, ColorInt, Factory, FillRule, ImageDecodeError, ImageSampler,
             Mat2D as RenderMat2D, RawPath as ApiRawPath, RecordingFactory, RecordingRenderer,
             RenderBuffer, RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
@@ -12869,10 +12865,10 @@ mod tests {
         };
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
 
-        struct StubImage(u32, u32, nuxie_render_api::RenderImageSizeState);
+        struct StubImage(u32, u32, nux_render_api::RenderImageSizeState);
         impl StubImage {
             fn new(w: u32, h: u32) -> Self {
-                Self(w, h, nuxie_render_api::RenderImageSizeState::default())
+                Self(w, h, nux_render_api::RenderImageSizeState::default())
             }
         }
         impl RenderImage for StubImage {
@@ -12882,7 +12878,7 @@ mod tests {
             fn height(&self) -> u32 {
                 self.1
             }
-            fn image_size_state(&self) -> &nuxie_render_api::RenderImageSizeState {
+            fn image_size_state(&self) -> &nux_render_api::RenderImageSizeState {
                 &self.2
             }
             fn as_any(&self) -> &(dyn std::any::Any + 'static) {
@@ -13004,12 +13000,12 @@ mod tests {
             frames_finished: Rc<Cell<u32>>,
             captured_child_paths: Rc<Cell<u32>>,
         }
-        impl nuxie_render_api::DeferredCanvasHost for MockContentHost {
+        impl nux_render_api::DeferredCanvasHost for MockContentHost {
             fn make_content_canvas(
                 &mut self,
                 width: u32,
                 height: u32,
-            ) -> Option<nuxie_render_api::RenderCanvasHandle> {
+            ) -> Option<nux_render_api::RenderCanvasHandle> {
                 self.canvases_created.set(self.canvases_created.get() + 1);
                 self.last_canvas_dims.set((width, height));
                 Some(Rc::new(std::cell::RefCell::new(Box::new(MockCanvas {
@@ -13022,13 +13018,13 @@ mod tests {
             }
             fn content_canvas_image(
                 &mut self,
-                canvas: &nuxie_render_api::RenderCanvasHandle,
+                canvas: &nux_render_api::RenderCanvasHandle,
             ) -> Option<Rc<dyn RenderImage>> {
                 Some(canvas.borrow().render_image())
             }
             fn begin_canvas_content(
                 &mut self,
-                _canvas: nuxie_render_api::RenderCanvasHandle,
+                _canvas: nux_render_api::RenderCanvasHandle,
                 _clear_color: ColorInt,
             ) -> Option<Box<dyn Renderer>> {
                 let rec = RecordingFactory::new();
@@ -13038,7 +13034,7 @@ mod tests {
                     child_paths: Rc::clone(&self.captured_child_paths),
                 }))
             }
-            fn end_canvas_content(&mut self, _canvas: &nuxie_render_api::RenderCanvasHandle) {
+            fn end_canvas_content(&mut self, _canvas: &nux_render_api::RenderCanvasHandle) {
                 self.frames_finished.set(self.frames_finished.get() + 1);
             }
         }
@@ -13051,9 +13047,7 @@ mod tests {
             captured_child_paths: Rc<Cell<u32>>,
         }
         impl Factory for CanvasCapableFactory {
-            fn canvas_content_host(
-                &mut self,
-            ) -> Option<nuxie_render_api::DeferredCanvasHostHandle> {
+            fn canvas_content_host(&mut self) -> Option<nux_render_api::DeferredCanvasHostHandle> {
                 Some(Rc::new(std::cell::RefCell::new(MockContentHost {
                     canvases_created: Rc::clone(&self.canvases_created),
                     last_canvas_dims: Rc::clone(&self.last_canvas_dims),
@@ -13164,7 +13158,7 @@ mod tests {
             captured_child_paths: Rc::clone(&captured_child_paths),
         };
         struct FallbackCountRenderer {
-            inner: nuxie_render_api::RecordingRenderer,
+            inner: nux_render_api::RecordingRenderer,
             image_draws: usize,
         }
         impl Renderer for FallbackCountRenderer {
@@ -13250,7 +13244,7 @@ mod tests {
     #[test]
     fn shader_paint_attaches_to_borderless_box_and_clips_to_box_path() {
         use crate::shader::{PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT};
-        use nuxie_render_api::{RecordingFactory, ShaderHookKind, ShaderInterface};
+        use nux_render_api::{RecordingFactory, ShaderHookKind, ShaderInterface};
 
         let rstb = build_minimal_rstb_with_nxif(2, false, false, false);
 
@@ -13274,7 +13268,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box node");
         let paint_idx = scene.resolve_ref(ObjectRef::Id(3)).expect("paint node");
@@ -13362,7 +13356,7 @@ mod tests {
         let inputs = scene.shaders.collect_uniform_inputs(sid);
         assert_eq!(
             inputs.get("speed"),
-            Some(&nuxie_render_api::ShaderUniformValue::Float(1.5))
+            Some(&nux_render_api::ShaderUniformValue::Float(1.5))
         );
 
         // ShaderInputVideo allocated a dedicated live VideoTable playback entry.
@@ -13377,7 +13371,7 @@ mod tests {
         assert_eq!(scene.videos.live_videos().count(), 1);
         assert_eq!(
             scene.shaders.collect_uniform_inputs(sid).get("speed"),
-            Some(&nuxie_render_api::ShaderUniformValue::Float(1.5))
+            Some(&nux_render_api::ShaderUniformValue::Float(1.5))
         );
 
         // Putting ancestor Box 1 to sleep stops animated shader ticks and hides it from bounds report.
@@ -13832,7 +13826,7 @@ mod tests {
         );
         assert!((scene.models.model(mid).expect("model").yaw - 20.0).abs() < 1e-4);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw = scene.draw(&mut renderer, &mut factory);
         // RecordingFactory has no GPU ORE device, so no composite image is emitted
@@ -13911,7 +13905,7 @@ mod tests {
             TYPE_SHADER_EFFECT, TYPE_SHADER_INPUT_VIDEO, TYPE_SHADER_PAINT,
         };
         use crate::video::VideoAssetEntry;
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         let mut scene = Scene::with_size(300.0, 200.0);
 
@@ -13990,8 +13984,8 @@ mod tests {
         assert!(scene.videos.video(vid).unwrap().position >= 0.24);
 
         // Submitting a decoded frame via ObjectRef targets ShaderInputVideo cleanly and dirties owner shader.
-        let mut factory = nuxie_render_api::RecordingFactory::new();
-        let frame_img: std::rc::Rc<dyn nuxie_render_api::RenderImage> =
+        let mut factory = nux_render_api::RecordingFactory::new();
+        let frame_img: std::rc::Rc<dyn nux_render_api::RenderImage> =
             std::rc::Rc::from(factory.decode_image(&[0u8; 4]).unwrap());
         let shader_sid = ShaderId(
             scene
@@ -14272,7 +14266,7 @@ mod tests {
             PROP_SHADER_PASS_RESOLUTION_SCALE, TYPE_SHADER_EFFECT, TYPE_SHADER_PASS,
         };
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
-        use nuxie_render_api::{
+        use nux_render_api::{
             BlendMode, ColorInt, Factory, FillRule, ImageDecodeError, ImageSampler,
             Mat2D as RenderMat2D, RawPath as ApiRawPath, RecordingFactory, RenderBuffer,
             RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
@@ -14280,10 +14274,10 @@ mod tests {
             RenderShader, Renderer,
         };
 
-        struct DummyImage(u32, u32, nuxie_render_api::RenderImageSizeState);
+        struct DummyImage(u32, u32, nux_render_api::RenderImageSizeState);
         impl DummyImage {
             fn new(w: u32, h: u32) -> Self {
-                Self(w, h, nuxie_render_api::RenderImageSizeState::default())
+                Self(w, h, nux_render_api::RenderImageSizeState::default())
             }
         }
         impl RenderImage for DummyImage {
@@ -14293,7 +14287,7 @@ mod tests {
             fn height(&self) -> u32 {
                 self.1
             }
-            fn image_size_state(&self) -> &nuxie_render_api::RenderImageSizeState {
+            fn image_size_state(&self) -> &nux_render_api::RenderImageSizeState {
                 &self.2
             }
             fn as_any(&self) -> &(dyn std::any::Any + 'static) {
@@ -14306,7 +14300,7 @@ mod tests {
                 self as *const Self as usize
             }
         }
-        struct MockCanvasFrame(nuxie_render_api::RecordingRenderer);
+        struct MockCanvasFrame(nux_render_api::RecordingRenderer);
         impl Renderer for MockCanvasFrame {
             fn save(&mut self) {
                 self.0.save();
@@ -14396,7 +14390,7 @@ mod tests {
             last_dims: Rc<Cell<(u32, u32)>>,
             ended: Rc<Cell<u32>>,
         }
-        impl nuxie_render_api::DeferredCanvasHost for MockHost {
+        impl nux_render_api::DeferredCanvasHost for MockHost {
             fn max_canvas_dim(&self) -> u32 {
                 4096
             }
@@ -14404,7 +14398,7 @@ mod tests {
                 &mut self,
                 width: u32,
                 height: u32,
-            ) -> Option<nuxie_render_api::RenderCanvasHandle> {
+            ) -> Option<nux_render_api::RenderCanvasHandle> {
                 self.created.set(self.created.get() + 1);
                 self.last_dims.set((width, height));
                 Some(Rc::new(std::cell::RefCell::new(Box::new(MockCanvas {
@@ -14415,18 +14409,18 @@ mod tests {
             }
             fn content_canvas_image(
                 &mut self,
-                canvas: &nuxie_render_api::RenderCanvasHandle,
+                canvas: &nux_render_api::RenderCanvasHandle,
             ) -> Option<Rc<dyn RenderImage>> {
                 Some(canvas.borrow().render_image())
             }
             fn begin_canvas_content(
                 &mut self,
-                _canvas: nuxie_render_api::RenderCanvasHandle,
+                _canvas: nux_render_api::RenderCanvasHandle,
                 _clear_color: ColorInt,
             ) -> Option<Box<dyn Renderer>> {
                 Some(Box::new(RecordingFactory::new().make_renderer()))
             }
-            fn end_canvas_content(&mut self, _canvas: &nuxie_render_api::RenderCanvasHandle) {
+            fn end_canvas_content(&mut self, _canvas: &nux_render_api::RenderCanvasHandle) {
                 self.ended.set(self.ended.get() + 1);
             }
         }
@@ -14437,9 +14431,7 @@ mod tests {
             ended: Rc<Cell<u32>>,
         }
         impl Factory for CaptureFactory {
-            fn canvas_content_host(
-                &mut self,
-            ) -> Option<nuxie_render_api::DeferredCanvasHostHandle> {
+            fn canvas_content_host(&mut self) -> Option<nux_render_api::DeferredCanvasHostHandle> {
                 Some(Rc::new(std::cell::RefCell::new(MockHost {
                     created: Rc::clone(&self.created),
                     last_dims: Rc::clone(&self.last_dims),
@@ -14496,7 +14488,7 @@ mod tests {
             }
         }
         struct PathCountRenderer {
-            inner: nuxie_render_api::RecordingRenderer,
+            inner: nux_render_api::RecordingRenderer,
             path_draws: usize,
         }
         impl Renderer for PathCountRenderer {
@@ -14869,7 +14861,7 @@ mod tests {
             Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
             Paragraph, TextRun, Unichar,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
         use std::sync::Arc;
 
         struct MultiLineRunMonoFont {
@@ -15040,7 +15032,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw_stats = scene.draw(&mut renderer, &mut factory);
 
@@ -15123,7 +15115,7 @@ mod tests {
             PROP_PATH_IS_CLOSED, PROP_STROKE_THICKNESS, PROP_VERTEX_X, PROP_VERTEX_Y,
             TYPE_POINTS_PATH, TYPE_SHAPE, TYPE_STRAIGHT_VERTEX, TYPE_STROKE,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         let rstb = build_minimal_rstb_with_nxif(2, false, false, false);
         let mut scene = Scene::with_size(200.0, 100.0);
@@ -15151,7 +15143,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let _stats = scene.draw(&mut renderer, &mut factory);
 
@@ -15180,7 +15172,7 @@ mod tests {
             Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
             Paragraph, TextRun, Unichar,
         };
-        use nuxie_render_api::{RecordingFactory, ShaderHookSurfaceState};
+        use nux_render_api::{RecordingFactory, ShaderHookSurfaceState};
         use std::sync::Arc;
 
         struct BigGlyphFont {
@@ -15339,7 +15331,7 @@ mod tests {
 
         // Draw rejects the oversized batch before per-glyph execution, releases glyph_states,
         // records budget error, and falls back to normal text drawing.
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let stats = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats.draw.texts_drawn, 1);
@@ -15395,7 +15387,7 @@ mod tests {
             PROP_PATH_IS_CLOSED, PROP_STROKE_THICKNESS, PROP_VERTEX_X, PROP_VERTEX_Y,
             TYPE_POINTS_PATH, TYPE_SHAPE, TYPE_STRAIGHT_VERTEX, TYPE_STROKE,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
 
         let rstb_paint = build_minimal_rstb_with_nxif(2, false, false, false);
         let rstb_surface = build_minimal_rstb_with_nxif(0, false, false, false);
@@ -15426,7 +15418,7 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
 
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let _ = scene.draw(&mut renderer, &mut factory);
         let paint_sid = crate::id::ShaderId(
@@ -15495,7 +15487,7 @@ mod tests {
             Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
             Paragraph, TextRun, Unichar,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -15662,7 +15654,7 @@ mod tests {
             .set_text(ObjectRef::Id(11), PROP_TEXT_RUN_TEXT, "fi");
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let _ = scene.draw(&mut renderer, &mut factory);
 
@@ -15774,7 +15766,7 @@ mod tests {
             Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
             Paragraph, TextRun, Unichar,
         };
-        use nuxie_render_api::RecordingFactory;
+        use nux_render_api::RecordingFactory;
         use std::sync::Arc;
 
         struct MultiRunFixedFont {
@@ -15914,7 +15906,7 @@ mod tests {
             .set_text(ObjectRef::Id(9), PROP_TEXT_RUN_TEXT, "CDEFGHIJ");
         scene.apply_command_buffer(&b.finish()).expect("apply");
         scene.advance(0.0);
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let _ = scene.draw(&mut renderer, &mut factory);
 
@@ -16015,14 +16007,14 @@ mod tests {
         assert_ne!(scene.hit_test(55.0, 10.0), Some(run1_idx));
     }
 
-    fn build_rstb_from_nxif_interface(iface: &nuxie_render_api::ShaderInterface) -> Vec<u8> {
-        let nxif = nuxie_render_api::encode_shader_interface(iface).expect("encode NXIF");
+    fn build_rstb_from_nxif_interface(iface: &nux_render_api::ShaderInterface) -> Vec<u8> {
+        let nxif = nux_render_api::encode_shader_interface(iface).expect("encode NXIF");
         let mut out = vec![0u8];
-        out.extend_from_slice(&nuxie_render_api::shader_asset::RSTB_MAGIC.to_le_bytes());
-        out.extend_from_slice(&nuxie_render_api::shader_asset::RSTB_VERSION.to_le_bytes());
+        out.extend_from_slice(&nux_render_api::shader_asset::RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&nux_render_api::shader_asset::RSTB_VERSION.to_le_bytes());
         out.push(0); // variant_count
         out.push(1); // section_count
-        out.push(nuxie_render_api::NUX_INTERFACE_SECTION);
+        out.push(nux_render_api::NUX_INTERFACE_SECTION);
         out.extend_from_slice(&(nxif.len() as u16).to_le_bytes());
         out.extend_from_slice(&nxif);
         out
@@ -16098,7 +16090,7 @@ mod tests {
             PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_EFFECT_ASSET_ID, TYPE_SHADER_DRAWABLE,
             TYPE_SHADER_EFFECT,
         };
-        use nuxie_render_api::{
+        use nux_render_api::{
             NUX_PASS_INPUT_LAYER, NUX_PASS_INPUT_PREV, ShaderGeometryKind, ShaderHookKind,
             ShaderInterface, ShaderPassSpec, ShaderReadFlags,
         };
@@ -16245,29 +16237,29 @@ mod tests {
         // Seed cached offscreen targets (effect_canvas, pass_states, glyph_states) on the
         // ShaderEffect, then Sleep Box 1 via CommandRecord::Sleep: all offscreen targets must
         // be released and the shader marked dirty for wake-up!
-        struct DummyImage(nuxie_render_api::RenderImageSizeState);
-        impl nuxie_render_api::RenderImage for DummyImage {
+        struct DummyImage(nux_render_api::RenderImageSizeState);
+        impl nux_render_api::RenderImage for DummyImage {
             fn width(&self) -> u32 {
                 128
             }
             fn height(&self) -> u32 {
                 128
             }
-            fn image_size_state(&self) -> &nuxie_render_api::RenderImageSizeState {
+            fn image_size_state(&self) -> &nux_render_api::RenderImageSizeState {
                 &self.0
             }
             fn as_any(&self) -> &(dyn std::any::Any + 'static) {
                 self
             }
-            fn retain_image(&self) -> std::rc::Rc<dyn nuxie_render_api::RenderImage> {
-                std::rc::Rc::new(Self(nuxie_render_api::RenderImageSizeState::default()))
+            fn retain_image(&self) -> std::rc::Rc<dyn nux_render_api::RenderImage> {
+                std::rc::Rc::new(Self(nux_render_api::RenderImageSizeState::default()))
             }
             fn image_identity(&self) -> usize {
                 self as *const Self as usize
             }
         }
         struct DummyCanvas;
-        impl nuxie_render_api::RenderCanvas for DummyCanvas {
+        impl nux_render_api::RenderCanvas for DummyCanvas {
             fn width(&self) -> u32 {
                 128
             }
@@ -16277,18 +16269,16 @@ mod tests {
             fn is_backed(&self) -> bool {
                 true
             }
-            fn render_image(&self) -> std::rc::Rc<dyn nuxie_render_api::RenderImage> {
-                std::rc::Rc::new(DummyImage(nuxie_render_api::RenderImageSizeState::default()))
+            fn render_image(&self) -> std::rc::Rc<dyn nux_render_api::RenderImage> {
+                std::rc::Rc::new(DummyImage(nux_render_api::RenderImageSizeState::default()))
             }
             fn begin_frame_with_mode(
                 &mut self,
-                _clear_color: nuxie_render_api::ColorInt,
-                _mode: nuxie_render_api::RenderCanvasFrameMode,
-            ) -> Result<
-                Box<dyn nuxie_render_api::RenderCanvasFrame>,
-                nuxie_render_api::RenderCanvasError,
-            > {
-                Err(nuxie_render_api::RenderCanvasError::unsupported())
+                _clear_color: nux_render_api::ColorInt,
+                _mode: nux_render_api::RenderCanvasFrameMode,
+            ) -> Result<Box<dyn nux_render_api::RenderCanvasFrame>, nux_render_api::RenderCanvasError>
+            {
+                Err(nux_render_api::RenderCanvasError::unsupported())
             }
         }
         {
@@ -16296,13 +16286,13 @@ mod tests {
             fx_entry.effect_canvas = Some(std::rc::Rc::new(std::cell::RefCell::new(Box::new(
                 DummyCanvas,
             )
-                as Box<dyn nuxie_render_api::RenderCanvas>)));
+                as Box<dyn nux_render_api::RenderCanvas>)));
             fx_entry
                 .pass_states
-                .insert(0, nuxie_render_api::ShaderHookSurfaceState::default());
+                .insert(0, nux_render_api::ShaderHookSurfaceState::default());
             fx_entry
                 .glyph_states
-                .push(nuxie_render_api::ShaderHookSurfaceState::default());
+                .push(nux_render_api::ShaderHookSurfaceState::default());
             fx_entry.dirty = false;
         }
         assert!(
@@ -16381,7 +16371,7 @@ mod tests {
             TYPE_SHADER_INPUT_INT, TYPE_SHADER_INPUT_VEC2, TYPE_SHADER_INPUT_VEC3,
             TYPE_SHADER_INPUT_VEC4, TYPE_SHADER_PAINT,
         };
-        use nuxie_render_api::{
+        use nux_render_api::{
             ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderReadFlags, UniformField,
             UniformFieldKind,
         };
@@ -16866,7 +16856,7 @@ mod tests {
         scene.shaders.shader_mut(paint_sid).unwrap().dirty = false;
         scene.models.model_mut(model_id).unwrap().dirty = false;
         let rev_before = scene.revision();
-        let cam_before = nuxie_model3d::bake::orbit_camera_matrices(0.0, -20.0, 2.0, 30.0, 1.0);
+        let cam_before = nux_model3d::bake::orbit_camera_matrices(0.0, -20.0, 2.0, 30.0, 1.0);
 
         // Advance to midpoint (t = 0.5s, frame 30).
         let adv_mid = scene.advance(0.5);
@@ -16944,7 +16934,7 @@ mod tests {
         assert!((m.animation_time - 1.0).abs() < 1e-3);
         assert!(!m.paused);
         let cam_mid =
-            nuxie_model3d::bake::orbit_camera_matrices(m.yaw, m.pitch, m.distance, m.fov, 1.0);
+            nux_model3d::bake::orbit_camera_matrices(m.yaw, m.pitch, m.distance, m.fov, 1.0);
         assert_ne!(
             cam_mid.0, cam_before.0,
             "animated yaw/pitch/distance must move camera"
@@ -17018,7 +17008,7 @@ mod tests {
             PROP_SHADER_PAINT_ASSET_ID, PROP_SHADER_PASS_ASSET_ID, PROP_SHADER_PASS_ORDER,
             TYPE_SHADER_DRAWABLE, TYPE_SHADER_EFFECT, TYPE_SHADER_PAINT, TYPE_SHADER_PASS,
         };
-        use nuxie_render_api::{
+        use nux_render_api::{
             NUX_PASS_INPUT_PREV, ShaderGeometryKind, ShaderHookKind, ShaderInterface,
             ShaderPassSpec, ShaderReadFlags,
         };
@@ -17147,7 +17137,7 @@ mod tests {
     #[test]
     fn univ_8587_box_border_ring_reverses_hole_winding_and_never_mutates_submitted_paths() {
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
-        use nuxie_render_api::{
+        use nux_render_api::{
             BlendMode, ColorInt, Factory, FillRule, ImageDecodeError, ImageSampler,
             Mat2D as RenderMat2D, PathVerb as ApiVerb, RawPath as ApiRawPath, RawPathRef,
             RecordingFactory, RenderBuffer, RenderBufferFlags, RenderBufferType, RenderImage,
@@ -17991,7 +17981,7 @@ mod tests {
     #[test]
     fn per_pass_prev_feedback_wakes_owes_time_budgets_two_surfaces_and_ignores_pruned() {
         use crate::shader::{PROP_SHADER_DRAWABLE_ASSET_ID, TYPE_SHADER_DRAWABLE};
-        use nuxie_render_api::{
+        use nux_render_api::{
             ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderPassSpec, ShaderReadFlags,
         };
 
@@ -18278,7 +18268,7 @@ mod tests {
         assert_eq!(plan_no_shadow.items.len(), 1);
 
         // Draw on RecordingFactory executes cleanly as well.
-        let mut factory = nuxie_render_api::RecordingFactory::new();
+        let mut factory = nux_render_api::RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         scene.draw(&mut renderer, &mut factory);
         assert!(scene.models.model(mid).unwrap().last_error.is_none());

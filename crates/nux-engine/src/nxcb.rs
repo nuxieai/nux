@@ -1,7 +1,7 @@
 //! Zero-allocation streaming decoder and builder for the `NXCB` binary command
 //! buffer format (revision 1).
 //!
-//! Matches `nuxie_runtime::page_player::command_buffer` wire layout, schema
+//! Matches `nux_runtime::page_player::command_buffer` wire layout, schema
 //! digest, and refusal diagnostics (`DecodeProblem::code()` `1..=17`) byte for
 //! byte, without allocating intermediate `Vec<Command>`, `String`, or
 //! `Vec<Option<ObjectRef>>` per record.
@@ -56,9 +56,9 @@ pub const VALUE_BYTES: u8 = 6;
 pub const VALUE_ID: u8 = 7;
 pub const VALUE_ASSET: u8 = 8;
 
-/// FNV-1a 64-bit digest of `nuxie_schema::generated::DEFINITIONS`.
-/// Identical to `nuxie_runtime::page_player::command_buffer::SCHEMA_DIGEST`.
-pub const SCHEMA_DIGEST: u64 = schema_digest(nuxie_schema::generated::DEFINITIONS);
+/// FNV-1a 64-bit digest of `nux_schema::generated::DEFINITIONS`.
+/// Identical to `nux_runtime::page_player::command_buffer::SCHEMA_DIGEST`.
+pub const SCHEMA_DIGEST: u64 = schema_digest(nux_schema::generated::DEFINITIONS);
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -78,7 +78,7 @@ const fn fnv_text(hash: u64, text: &str) -> u64 {
 }
 
 #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
-const fn schema_digest(definitions: &[nuxie_schema::Definition]) -> u64 {
+const fn schema_digest(definitions: &[nux_schema::Definition]) -> u64 {
     let mut hash = FNV_OFFSET;
     let mut index = 0;
     while index < definitions.len() {
@@ -430,7 +430,7 @@ pub enum DecodeProblem {
 }
 
 impl DecodeProblem {
-    /// Stable refusal code matching `nuxie_runtime::page_player::command_buffer`.
+    /// Stable refusal code matching `nux_runtime::page_player::command_buffer`.
     pub const fn code(&self) -> u32 {
         match self {
             Self::TooShort { .. } => 1,

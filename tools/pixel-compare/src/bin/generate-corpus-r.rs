@@ -66,7 +66,7 @@ max_different_pixels = 32
                 .and_then(|value| value.to_str())
                 .ok_or("bad .riv stream name")?;
             let stream =
-                nuxie_render_stream::RenderStream::parse(&fs::read_to_string(&stream_path)?)?;
+                nux_render_stream::RenderStream::parse(&fs::read_to_string(&stream_path)?)?;
             for frame in 0..stream.frames.len() {
                 for mode in ["clockwise-atomic", "msaa"] {
                     let gate = if mode == "msaa" {

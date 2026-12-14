@@ -405,7 +405,7 @@ fn invalid_input_batch_is_rejected_before_any_value_is_committed() {
         assert_eq!(
             change.state_core_type,
             u32::from(
-                nuxie_schema::definition_by_name("AnimationState")
+                nux_schema::definition_by_name("AnimationState")
                     .unwrap()
                     .type_key
                     .int

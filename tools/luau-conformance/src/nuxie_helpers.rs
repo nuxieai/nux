@@ -5,7 +5,7 @@
 //! captures the value instead. A C++ `LUAU_ASSERT` inside a helper becomes
 //! a raised error, so a broken invariant fails the script.
 
-use nuxie_luau_vm::{CallStatus, Error, HostCtx, HostError, LightUserData, Value, Vm};
+use nux_luau_vm::{CallStatus, Error, HostCtx, HostError, LightUserData, Value, Vm};
 
 /// Installs `name`'s helpers (no-op for scripts that need none).
 pub fn install(vm: &mut Vm, name: &str) -> Result<(), Error> {
@@ -22,7 +22,7 @@ pub fn install(vm: &mut Vm, name: &str) -> Result<(), Error> {
     }
 }
 
-fn set_global(vm: &mut Vm, name: &str, value: impl nuxie_luau_vm::IntoLua) -> Result<(), Error> {
+fn set_global(vm: &mut Vm, name: &str, value: impl nux_luau_vm::IntoLua) -> Result<(), Error> {
     let globals = vm.globals()?;
     globals.raw_set(vm, name, value)
 }
@@ -301,7 +301,7 @@ fn get_int64(ctx: &mut HostCtx<'_>, n: usize) -> Result<i64, HostError> {
 /// registry (`luaL_getmetatable`).
 fn push_int64(ctx: &mut HostCtx<'_>, value: i64) -> Result<usize, HostError> {
     let ud = ctx.create_userdata_tagged(value, INT64_TAG)?;
-    let mt: Option<nuxie_luau_vm::Table> = ctx.named_registry_value("int64")?;
+    let mt: Option<nux_luau_vm::Table> = ctx.named_registry_value("int64")?;
     ud.set_metatable(ctx, mt.as_ref())?;
     ctx.push(ud)?;
     Ok(1)
@@ -629,7 +629,7 @@ fn userdata_helpers(vm: &mut Vm) -> Result<(), Error> {
                 b"Reenter" => {
                     // `lua_pcall(reenterCallback)`: an error is dropped.
                     let globals = ctx.globals()?;
-                    let callback: nuxie_luau_vm::Function = globals.get(ctx, "reenterCallback")?;
+                    let callback: nux_luau_vm::Function = globals.get(ctx, "reenterCallback")?;
                     let _ = callback.call::<_, ()>(ctx, ());
                     ctx.push(f64::from(this.x + this.y))?;
                     return Ok(1);

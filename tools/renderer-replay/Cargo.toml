@@ -7,47 +7,47 @@ license = "MIT"
 [features]
 default = []
 native-metal = [
-  "dep:nuxie-render-api",
-  "dep:nuxie-renderer",
+  "dep:nux-render-api",
+  "dep:nux-renderer",
   "dep:objc2",
   "dep:objc2-core-foundation",
   "dep:objc2-metal",
   "dep:objc2-quartz-core",
-  "nuxie-renderer/renderer-metal",
-  "nuxie-renderer/rive-decoders",
+  "nux-renderer/renderer-metal",
+  "nux-renderer/rive-decoders",
 ]
 native-ore-metal = [
   "native-metal",
-  "nuxie-renderer/native-ore-metal-experimental",
+  "nux-renderer/native-ore-metal-experimental",
 ]
 native-vulkan-exact = [
-  "dep:nuxie-renderer",
-  "nuxie-renderer/renderer-vulkan",
-  "nuxie-renderer/native-ore-vulkan-experimental",
-  "nuxie-renderer/rive-decoders",
+  "dep:nux-renderer",
+  "nux-renderer/renderer-vulkan",
+  "nux-renderer/native-ore-vulkan-experimental",
+  "nux-renderer/rive-decoders",
 ]
 native-webgpu-exact = [
   "webgpu-exact",
-  "dep:nuxie-renderer-ffi",
-  "nuxie-renderer-ffi/dawn",
+  "dep:nux-renderer-ffi",
+  "nux-renderer-ffi/dawn",
 ]
 webgpu-exact = [
-  "dep:nuxie-renderer",
-  "nuxie-renderer/renderer-webgpu",
-  "nuxie-renderer/rive-decoders",
+  "dep:nux-renderer",
+  "nux-renderer/renderer-webgpu",
+  "nux-renderer/rive-decoders",
 ]
 browser-webgpu-exact = ["webgpu-exact"]
-ffi = ["dep:nuxie-renderer-ffi"]
-perf-dawn = ["ffi", "nuxie-renderer-ffi/dawn"]
-ffi-vulkan = ["ffi", "nuxie-renderer-ffi/vulkan"]
-ffi-webgl2 = ["ffi", "nuxie-renderer-ffi/webgl2"]
+ffi = ["dep:nux-renderer-ffi"]
+perf-dawn = ["ffi", "nux-renderer-ffi/dawn"]
+ffi-vulkan = ["ffi", "nux-renderer-ffi/vulkan"]
+ffi-webgl2 = ["ffi", "nux-renderer-ffi/webgl2"]
 
 [dependencies]
-nuxie-render-stream = { path = "../../crates/nuxie-render-stream" }
-nuxie-sriv = { path = "../../crates/nuxie-sriv" }
-nuxie-render-api = { path = "../../crates/nuxie-render-api", optional = true }
-nuxie-renderer = { path = "../../crates/nuxie-renderer", optional = true, default-features = false }
-nuxie-renderer-ffi = { path = "../../crates/nuxie-renderer-ffi", features = ["native"], optional = true }
+nux-render-stream = { path = "../../crates/nux-render-stream" }
+nux-sriv = { path = "../../crates/nux-sriv" }
+nux-render-api = { path = "../../crates/nux-render-api", optional = true }
+nux-renderer = { path = "../../crates/nux-renderer", optional = true, default-features = false }
+nux-renderer-ffi = { path = "../../crates/nux-renderer-ffi", features = ["native"], optional = true }
 perf-compare = { path = "../perf-compare" }
 pixel-compare = { path = "../pixel-compare" }
 serde_json = "1"

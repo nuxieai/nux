@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nux_binary::{FieldValue, RuntimeFile, RuntimeObject};
 use nux_engine::motion::{MotionPart, PROP_KEYED_OBJECT_ID};
 use nux_engine::nxcb::NxcbBuilder;
 use nux_engine::player::{EngineArtboardDef, EngineFile, EngineMotionMeta};
@@ -23,8 +24,7 @@ use nux_engine::video::VideoAssetEntry;
 use nux_engine::{CommandId, ObjectRef};
 use nux_kernels::css_layout::keys as css_keys;
 use nux_kernels::text::font_hb::HbFont;
-use nuxie_binary::{FieldValue, RuntimeFile, RuntimeObject};
-use nuxie_schema::{FieldKind, definition_by_type_key, property_by_key_in_hierarchy};
+use nux_schema::{FieldKind, definition_by_type_key, property_by_key_in_hierarchy};
 
 /// Options controlling `.riv` → `NXCB` conversion.
 #[derive(Clone, Debug, Default)]
@@ -156,7 +156,7 @@ pub fn convert_riv_bytes(
     bytes: &[u8],
     options: &ConvertOptions,
 ) -> Result<ConvertedRiv, ConvertError> {
-    let file = nuxie_binary::read_runtime_file(bytes)
+    let file = nux_binary::read_runtime_file(bytes)
         .map_err(|err| ConvertError::DecodeRiv(err.to_string()))?;
     convert_runtime_file(&file, options)
 }
@@ -613,7 +613,7 @@ fn convert_artboard(
     }
 
     // Group linear animations and state machines from the artboard's decoded
-    // animation/state-machine tables (`nuxie_binary` stores them outside the
+    // animation/state-machine tables (`nux_binary` stores them outside the
     // component-only `artboard_local_object_slots`).
     // Use one artboard-shared target list so StateMachines playing any artboard animation share
     // the exact same `KeyedObject::objectId` target indices.
@@ -897,7 +897,7 @@ fn emit_object_properties(
             continue;
         }
         let is_id_prop =
-            schema_prop.declared_type == "Id" && nuxie_schema::is_id_property_key(prop.key);
+            schema_prop.declared_type == "Id" && nux_schema::is_id_property_key(prop.key);
 
         match &prop.value {
             FieldValue::Double(v) => {
@@ -1022,7 +1022,7 @@ fn emit_motion_properties(
 mod tests {
     use super::*;
     use nux_engine::Scene;
-    use nuxie_render_api::RecordingFactory;
+    use nux_render_api::RecordingFactory;
 
     #[test]
     fn converts_real_android_gpu_canvas_riv_to_nxcb_and_renders_in_nux_engine() {
@@ -1114,7 +1114,7 @@ mod tests {
     #[test]
     fn converts_riv_model3d_asset_ordinal_to_registered_asset_key_and_binds_in_engine() {
         use nux_engine::{EngineStepInput, Model3dId};
-        use nuxie_schema::definition_by_name;
+        use nux_schema::definition_by_name;
 
         fn push_var_uint(out: &mut Vec<u8>, mut value: u64) {
             loop {

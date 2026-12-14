@@ -5,8 +5,8 @@ script_dir="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd -P "${script_dir}/.." && pwd -P)"
 release_tag="${1:-}"
 artifact_root="${2:-${repo_root}/target/nux-capi-apple}"
-full_archive="${artifact_root}/NuxieRuntime.xcframework.zip"
-ios_archive="${artifact_root}/NuxieRuntime-iOS.xcframework.zip"
+full_archive="${artifact_root}/NuxRuntime.xcframework.zip"
+ios_archive="${artifact_root}/NuxRuntime-iOS.xcframework.zip"
 metadata="${artifact_root}/artifact-set.json"
 size_report="${artifact_root}/SIZE_REPORT.json"
 
@@ -67,7 +67,7 @@ python3 "${script_dir}/apple_runtime_contract.py" sizes \
 mv "${qualified_metadata}" "${metadata}"
 trap - EXIT
 
-if gh release view "${release_tag}" --repo nuxieai/nuxie-runtime >/dev/null 2>&1; then
+if gh release view "${release_tag}" --repo nuxieai/nux >/dev/null 2>&1; then
     echo "release ${release_tag} already exists; immutable assets are never replaced" >&2
     exit 6
 fi
@@ -110,35 +110,35 @@ for kind in ("full-apple", "ios-only"):
 pathlib.Path(notes_path).write_text("\n".join(lines) + "\n")
 PY
 gh release create "${release_tag}" \
-    "${full_archive}#NuxieRuntime.xcframework.zip" \
-    "${ios_archive}#NuxieRuntime-iOS.xcframework.zip" \
+    "${full_archive}#NuxRuntime.xcframework.zip" \
+    "${ios_archive}#NuxRuntime-iOS.xcframework.zip" \
     "${metadata}#artifact-set.json" \
     "${size_report}#SIZE_REPORT.json" \
-    --repo nuxieai/nuxie-runtime \
+    --repo nuxieai/nux \
     --draft \
     --verify-tag \
-    --title "Nuxie runtime ${runtime_version}" \
+    --title "Nux runtime ${runtime_version}" \
     --notes-file "${notes}"
 
 gh release download "${release_tag}" \
-    --repo nuxieai/nuxie-runtime \
+    --repo nuxieai/nux \
     --dir "${downloads}" \
-    --pattern NuxieRuntime.xcframework.zip \
-    --pattern NuxieRuntime-iOS.xcframework.zip \
+    --pattern NuxRuntime.xcframework.zip \
+    --pattern NuxRuntime-iOS.xcframework.zip \
     --pattern artifact-set.json \
     --pattern SIZE_REPORT.json
-for asset in NuxieRuntime.xcframework.zip NuxieRuntime-iOS.xcframework.zip artifact-set.json SIZE_REPORT.json; do
+for asset in NuxRuntime.xcframework.zip NuxRuntime-iOS.xcframework.zip artifact-set.json SIZE_REPORT.json; do
     cmp "${artifact_root}/${asset}" "${downloads}/${asset}"
 done
 
 mkdir -p "${downloads}/full" "${downloads}/ios"
-ditto -x -k "${downloads}/NuxieRuntime.xcframework.zip" "${downloads}/full"
-ditto -x -k "${downloads}/NuxieRuntime-iOS.xcframework.zip" "${downloads}/ios"
+ditto -x -k "${downloads}/NuxRuntime.xcframework.zip" "${downloads}/full"
+ditto -x -k "${downloads}/NuxRuntime-iOS.xcframework.zip" "${downloads}/ios"
 "${script_dir}/verify-nux-capi-xcframeworks.sh" \
     "${downloads}" "${downloads}/artifact-set.json" \
     "$(python3 "${script_dir}/json-scalar.py" "${downloads}/artifact-set.json" buildInputsHash string)" \
     "${downloads}/SIZE_REPORT.json"
 gh release edit "${release_tag}" \
-    --repo nuxieai/nuxie-runtime \
+    --repo nuxieai/nux \
     --draft=false
 echo "Published immutable ${release_tag} with both Apple artifacts"

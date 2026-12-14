@@ -1,22 +1,22 @@
 //! Android's recorded producer and native Vulkan replay boundary.
 use super::{ApiFailure, renderer_failure};
 use crate::NuxStatus;
-use nuxie::render_api::{
+use nux::render_api::{
     BlendMode, ImageSampler, Mat2D, PersistentFactoryContext, RawPath, RenderCanvasFrame,
     RenderCanvasHandle,
 };
-use nuxie::{
+use nux::{
     ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasShader, GpuCanvasShaderArtifact,
     GpuCanvasShaderLoad, GpuCanvasShaderProfile, ImageDecodeError, PersistentFactory, RenderBuffer,
     RenderBufferFlags, RenderBufferType, RenderGpuCanvasShader, RenderImage, RenderPaint,
     RenderPath, RenderShader, Renderer,
 };
-use nuxie_renderer::deferred::cmd::{
+use nux_renderer::deferred::cmd::{
     deferred_replayer::{DeferredFrameSink, DeferredReplayer},
     deferred_session::{DeferredSession, ReplayCaps},
     render_replay::RendererOwner,
 };
-use nuxie_renderer::{NativeVulkanFactory, NativeVulkanFrame, RenderMode, RendererError};
+use nux_renderer::{NativeVulkanFactory, NativeVulkanFrame, RenderMode, RendererError};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 pub(crate) struct AndroidVulkanFactory {
@@ -77,10 +77,10 @@ impl AndroidVulkanFactory {
     #[cfg(target_os = "android")]
     pub(super) unsafe fn import_hardware_buffer(
         &mut self,
-        textures: &mut nuxie_renderer::ExternalImageTextures,
+        textures: &mut nux_renderer::ExternalImageTextures,
         buffer: std::ptr::NonNull<std::ffi::c_void>,
-        geometry: nuxie_renderer::VideoFrameGeometry,
-        color: Option<nuxie_renderer::VideoColor>,
+        geometry: nux_renderer::VideoFrameGeometry,
+        color: Option<nux_renderer::VideoColor>,
     ) -> Result<std::rc::Rc<dyn RenderImage>, RendererError> {
         unsafe {
             self.native
@@ -110,35 +110,33 @@ impl Factory for AndroidVulkanFactory {
     fn make_image_mesh_instances(
         &mut self,
         count: usize,
-    ) -> nuxie::render_api::ImageMeshInstancesHandle {
+    ) -> nux::render_api::ImageMeshInstancesHandle {
         self.session.make_image_mesh_instances(count)
     }
-    fn ore(&mut self) -> Option<nuxie::render_api::OreContextHandle> {
+    fn ore(&mut self) -> Option<nux::render_api::OreContextHandle> {
         self.session.ore()
     }
-    fn render_context(&mut self) -> Option<nuxie::render_api::PersistentFactoryContext> {
+    fn render_context(&mut self) -> Option<nux::render_api::PersistentFactoryContext> {
         self.session.render_context()
     }
-    fn deferred_canvas_host(&mut self) -> Option<nuxie::render_api::DeferredCanvasHostHandle> {
+    fn deferred_canvas_host(&mut self) -> Option<nux::render_api::DeferredCanvasHostHandle> {
         self.session.deferred_canvas_host()
     }
-    fn canvas_content_host(&mut self) -> Option<nuxie::render_api::DeferredCanvasHostHandle> {
+    fn canvas_content_host(&mut self) -> Option<nux::render_api::DeferredCanvasHostHandle> {
         self.session.canvas_content_host()
     }
     fn make_render_canvas(
         &mut self,
         width: u32,
         height: u32,
-    ) -> Result<Box<dyn nuxie::render_api::RenderCanvas>, nuxie::render_api::RenderCanvasError>
-    {
+    ) -> Result<Box<dyn nux::render_api::RenderCanvas>, nux::render_api::RenderCanvasError> {
         self.native.make_render_canvas(width, height)
     }
     fn make_deferred_render_canvas(
         &mut self,
         width: u32,
         height: u32,
-    ) -> Result<Box<dyn nuxie::render_api::RenderCanvas>, nuxie::render_api::RenderCanvasError>
-    {
+    ) -> Result<Box<dyn nux::render_api::RenderCanvas>, nux::render_api::RenderCanvasError> {
         self.native.make_deferred_render_canvas(width, height)
     }
     fn make_render_buffer(
@@ -257,7 +255,7 @@ impl Renderer for ReplayFrameRenderer {
         &mut self,
         mask: Option<&dyn RenderImage>,
         sampler: ImageSampler,
-        mode: nuxie::render_api::LayerMaskMode,
+        mode: nux::render_api::LayerMaskMode,
     ) {
         self.0
             .borrow_mut()
@@ -275,7 +273,7 @@ impl Renderer for ReplayFrameRenderer {
         indices: Option<&dyn RenderBuffer>,
         vertex_count: u32,
         index_count: u32,
-        instances: Option<&nuxie::render_api::ImageMeshInstancesHandle>,
+        instances: Option<&nux::render_api::ImageMeshInstancesHandle>,
     ) {
         self.0
             .borrow_mut()
@@ -323,7 +321,7 @@ impl Renderer for ReplayFrameRenderer {
             .renderer()
             .clip_path(path);
     }
-    fn clip_stroke(&mut self, path: &dyn RenderPath, params: &nuxie::render_api::StrokeParams) {
+    fn clip_stroke(&mut self, path: &dyn RenderPath, params: &nux::render_api::StrokeParams) {
         self.0
             .borrow_mut()
             .as_mut()
@@ -478,7 +476,7 @@ impl AndroidVulkanFrameSink {
         }
     }
 
-    fn take_screen(mut self) -> Result<nuxie_renderer::NativeVulkanFrame, ApiFailure> {
+    fn take_screen(mut self) -> Result<nux_renderer::NativeVulkanFrame, ApiFailure> {
         // Empty artboards still produce a cleared frame.
         if self.failure.is_none() && self.screen.borrow().is_none() {
             self.begin_screen_frame(0);
@@ -500,7 +498,7 @@ impl AndroidVulkanFrameSink {
     #[cfg(target_os = "android")]
     pub(super) fn finish_and_present(
         self,
-    ) -> Result<nuxie_renderer::NativeVulkanPresentation, ApiFailure> {
+    ) -> Result<nux_renderer::NativeVulkanPresentation, ApiFailure> {
         self.take_screen()?
             .finish_and_present()
             .map_err(renderer_failure)
@@ -508,14 +506,14 @@ impl AndroidVulkanFrameSink {
 }
 
 impl DeferredFrameSink for AndroidVulkanFrameSink {
-    fn target_render_target(&mut self) -> Option<nuxie_ore_metal::context::RenderTargetInfo> {
+    fn target_render_target(&mut self) -> Option<nux_ore_metal::context::RenderTargetInfo> {
         self.native.borrow().ore_render_target()
     }
 
     fn set_target_preserved(&mut self, preserved: bool) {
         self.native.borrow().set_target_preserved(preserved);
     }
-    fn frame_mode(&self) -> nuxie::render_api::RenderCanvasFrameMode {
+    fn frame_mode(&self) -> nux::render_api::RenderCanvasFrameMode {
         RenderMode::Msaa.canvas_frame_mode()
     }
     fn factory(&mut self) -> PersistentFactoryContext {

@@ -8,8 +8,8 @@
 //! callback is optional (may be NULL); missing callbacks degrade to no-ops so
 //! a zeroed vtable behaves like a null renderer.
 
-use nuxie::render_api::{Mat2D, RawPath, RawPathRef};
-use nuxie::{
+use nux::render_api::{Mat2D, RawPath, RawPathRef};
+use nux::{
     BlendMode, ColorInt, Factory, FillRule, ImageDecodeError, ImageSampler, RenderBuffer,
     RenderBufferFlags, RenderBufferType, RenderImage, RenderPaint, RenderPaintStyle, RenderPath,
     RenderShader, Renderer, StrokeCap, StrokeJoin,
@@ -500,7 +500,7 @@ impl RenderShader for CallbackRenderShader {
 #[derive(Clone)]
 pub(crate) struct CallbackRenderImage(Rc<CallbackImageOwner>);
 pub(crate) struct CallbackImageOwner {
-    size_state: nuxie::render_api::RenderImageSizeState,
+    size_state: nux::render_api::RenderImageSizeState,
     callbacks: NuxRenderCallbacks,
     handle: u64,
     width: u32,
@@ -522,7 +522,7 @@ impl Drop for CallbackImageOwner {
 }
 
 impl RenderImage for CallbackRenderImage {
-    fn image_size_state(&self) -> &nuxie::render_api::RenderImageSizeState {
+    fn image_size_state(&self) -> &nux::render_api::RenderImageSizeState {
         &self.size_state
     }
     fn retain_image(&self) -> Rc<dyn RenderImage> {

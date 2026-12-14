@@ -28,7 +28,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = ["//crates/nux-render-stream:nux-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -42,7 +42,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
+    deps = ["//crates/nux-render-stream:nux-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -56,7 +56,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
+    deps = ["//crates/nux-render-stream:nux-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -70,7 +70,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
+    deps = ["//crates/nux-render-stream:nux-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -84,7 +84,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
+    deps = ["//crates/nux-render-stream:nux-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -98,7 +98,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
+    deps = ["//crates/nux-render-stream:nux-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -112,7 +112,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
+    deps = ["//crates/nux-render-stream:nux-render-stream"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -126,7 +126,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -140,7 +140,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -154,7 +154,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -168,7 +168,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -182,7 +182,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -196,7 +196,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -210,7 +210,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -234,7 +234,7 @@ rust_test(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = [":pixel-compare__test"] + ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = [":pixel-compare__test"] + ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + [["CARGO_BIN_EXE_capture-corpus-r-references", "$(rootpath :capture-corpus-r-references__test)"], ["CARGO_BIN_EXE_capture-riv-corpus", "$(rootpath :capture-riv-corpus__test)"], ["CARGO_BIN_EXE_corpus-r", "$(rootpath :corpus-r__test)"], ["CARGO_BIN_EXE_generate-corpus-r", "$(rootpath :generate-corpus-r__test)"], ["CARGO_BIN_EXE_pixel-compare", "$(rootpath :pixel-compare__test__bin)"], ["CARGO_BIN_EXE_riveabl-to-png", "$(rootpath :riveabl-to-png__test)"]]),
 )
@@ -249,7 +249,7 @@ rust_test(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = [":pixel-compare__test"] + ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = [":pixel-compare__test"] + ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + [["CARGO_BIN_EXE_capture-corpus-r-references", "$(rootpath :capture-corpus-r-references__test)"], ["CARGO_BIN_EXE_capture-riv-corpus", "$(rootpath :capture-riv-corpus__test)"], ["CARGO_BIN_EXE_corpus-r", "$(rootpath :corpus-r__test)"], ["CARGO_BIN_EXE_generate-corpus-r", "$(rootpath :generate-corpus-r__test)"], ["CARGO_BIN_EXE_pixel-compare", "$(rootpath :pixel-compare__test__bin)"], ["CARGO_BIN_EXE_riveabl-to-png", "$(rootpath :riveabl-to-png__test)"]]),
 )
@@ -264,7 +264,7 @@ rust_test(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = [":pixel-compare__test"] + ["//crates/nuxie-render-stream:nuxie-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = [":pixel-compare__test"] + ["//crates/nux-render-stream:nux-render-stream__test"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + [["CARGO_BIN_EXE_capture-corpus-r-references", "$(rootpath :capture-corpus-r-references__test)"], ["CARGO_BIN_EXE_capture-riv-corpus", "$(rootpath :capture-riv-corpus__test)"], ["CARGO_BIN_EXE_corpus-r", "$(rootpath :corpus-r__test)"], ["CARGO_BIN_EXE_generate-corpus-r", "$(rootpath :generate-corpus-r__test)"], ["CARGO_BIN_EXE_pixel-compare", "$(rootpath :pixel-compare__test__bin)"], ["CARGO_BIN_EXE_riveabl-to-png", "$(rootpath :riveabl-to-png__test)"]]),
 )
@@ -278,7 +278,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = ["//crates/nux-render-stream:nux-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -292,7 +292,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -306,7 +306,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -320,7 +320,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -334,7 +334,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -348,7 +348,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -362,7 +362,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__host"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -376,7 +376,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = ["//crates/nux-render-stream:nux-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -390,7 +390,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -404,7 +404,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -418,7 +418,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -432,7 +432,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -446,7 +446,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -460,7 +460,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__editor"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -474,7 +474,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = ["//crates/nux-render-stream:nux-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -488,7 +488,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -502,7 +502,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -516,7 +516,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -530,7 +530,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -544,7 +544,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -558,7 +558,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__publisher"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -572,7 +572,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -586,7 +586,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -600,7 +600,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -614,7 +614,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -628,7 +628,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -642,7 +642,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -656,7 +656,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgpu"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -670,7 +670,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -684,7 +684,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -698,7 +698,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -712,7 +712,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -726,7 +726,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -740,7 +740,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -754,7 +754,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__webgl2"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -768,7 +768,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = ["//crates/nux-render-stream:nux-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -782,7 +782,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -796,7 +796,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -810,7 +810,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -824,7 +824,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -838,7 +838,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -852,7 +852,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__apple"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -866,7 +866,7 @@ rust_library(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
+    deps = ["//crates/nux-render-stream:nux-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -880,7 +880,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -894,7 +894,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -908,7 +908,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -922,7 +922,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -936,7 +936,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -950,7 +950,7 @@ rust_binary(
     edition = "2021",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-render-stream:nuxie-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
+    deps = ["//crates/nux-render-stream:nux-render-stream__android"] + crate_deps(["png", "serde", "sha2", "toml"], package_name = "bazel/cargo/pixel-compare") + [":pixel-compare__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/pixel-compare"),
     rustc_env = dict({"CARGO_PKG_NAME": "pixel-compare"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

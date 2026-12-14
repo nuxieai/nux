@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
 
 use nux_kernels::text::text_engine::FontRef;
-use nuxie_render_api::{Factory, RenderImage, Renderer};
+use nux_render_api::{Factory, RenderImage, Renderer};
 
 use crate::draw_order::{DrawOp, InterleavedDrawOp};
 use crate::id::{NodeIdx, ObjectRef};
@@ -139,7 +139,7 @@ struct StoredShader {
     asset_id: u32,
     name: String,
     bytes: Vec<u8>,
-    provenance: Option<nuxie_render_api::GpuCanvasShaderProvenance>,
+    provenance: Option<nux_render_api::GpuCanvasShaderProvenance>,
 }
 
 #[derive(Clone)]
@@ -311,7 +311,7 @@ impl EngineAssetStore {
         &mut self,
         name: &str,
         bytes: Vec<u8>,
-        provenance: Option<nuxie_render_api::GpuCanvasShaderProvenance>,
+        provenance: Option<nux_render_api::GpuCanvasShaderProvenance>,
     ) -> (u32, bool) {
         if let Some(&slot) = self.shader_by_name.get(name) {
             let entry = &mut self.shaders[slot];
@@ -687,13 +687,13 @@ impl EngineFile {
     }
 
     /// Register or update shader payload bytes by name with optional host-issued
-    /// [`nuxie_render_api::GpuCanvasShaderProvenance`] authorizing native Metal/Vulkan
+    /// [`nux_render_api::GpuCanvasShaderProvenance`] authorizing native Metal/Vulkan
     /// execution. Returns `(asset_id, is_new)`.
     pub fn register_shader_with_provenance(
         &mut self,
         name: &str,
         bytes: Vec<u8>,
-        provenance: Option<nuxie_render_api::GpuCanvasShaderProvenance>,
+        provenance: Option<nux_render_api::GpuCanvasShaderProvenance>,
     ) -> (u32, bool) {
         self.assets
             .borrow_mut()
@@ -1617,7 +1617,7 @@ mod tests {
         PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_RECTANGLE,
         TYPE_SHAPE, TYPE_SOLID_COLOR,
     };
-    use nuxie_render_api::{RecordingFactory, RenderImageSizeState};
+    use nux_render_api::{RecordingFactory, RenderImageSizeState};
     use std::any::Any;
 
     struct StubImg {
@@ -1748,17 +1748,17 @@ mod tests {
 
     #[cfg(feature = "scripting-luau")]
     fn compile_luau_envelope_for_test(source: &str) -> Vec<u8> {
-        use nuxie_luau_ast::records::parse_options::ParseOptions;
-        use nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
-        use nuxie_luau_compiler::functions::compile::compile_bytes;
-        use nuxie_luau_compiler::records::compile_options::CompileOptions;
+        use nux_luau_ast::records::parse_options::ParseOptions;
+        use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+        use nux_luau_compiler::functions::compile::compile_bytes;
+        use nux_luau_compiler::records::compile_options::CompileOptions;
 
         struct NoopEncoder;
         impl BytecodeEncoder for NoopEncoder {
             fn encode(&mut self, _data: &mut [u32]) {}
         }
 
-        nuxie_luau_common::set_all_flags(true);
+        nux_luau_common::set_all_flags(true);
         let mut encoder = NoopEncoder;
         let bc = compile_bytes(
             source.as_bytes(),

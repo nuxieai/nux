@@ -1,12 +1,12 @@
 //! Real deferred ORE recorder with observations at the shader/pipeline seam.
-use nuxie_ore_metal::{
+use nux_ore_metal::{
     context::*, gpu_resource::AnyResourceHandle, render_pass::RenderPassApi, types::*,
 };
-use nuxie_render_api::{
+use nux_render_api::{
     GpuCanvasShader, OreContextHandle, RenderCanvas, RenderCanvasError, RenderCanvasFrame,
     RenderImage,
 };
-use nuxie_renderer::deferred::ore::ore_deferred_context::DeferredOreContext;
+use nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -40,7 +40,7 @@ impl RecordingGpu {
         let bind_group_textures = Rc::new(RefCell::new(Vec::new()));
         let bound_groups = Rc::new(RefCell::new(Vec::new()));
         let mut inner = DeferredOreContext::fromReal(None);
-        let mut canvases: Vec<nuxie_render_api::RenderCanvasHandle> = Vec::new();
+        let mut canvases: Vec<nux_render_api::RenderCanvasHandle> = Vec::new();
         inner.setCanvasIdProvider(Some(Box::new(move |canvas| {
             if let Some(index) = canvases
                 .iter()
@@ -53,7 +53,7 @@ impl RecordingGpu {
             index as u32
         })));
         inner.setCanvasRegistry(Some(Rc::new(RefCell::new(
-            nuxie_renderer::deferred::cmd::foreign_image_registry::ForeignImageRegistry::default(),
+            nux_renderer::deferred::cmd::foreign_image_registry::ForeignImageRegistry::default(),
         ))));
         let context: OreContextHandle = Rc::new(RefCell::new(ObservedContext {
             inner,
@@ -371,13 +371,13 @@ impl RenderPassApi for ObservedPass {
 
 #[derive(Clone)]
 struct Image {
-    size_state: nuxie_render_api::RenderImageSizeState,
+    size_state: nux_render_api::RenderImageSizeState,
     identity: Rc<()>,
     width: u32,
     height: u32,
 }
 impl RenderImage for Image {
-    fn image_size_state(&self) -> &nuxie_render_api::RenderImageSizeState {
+    fn image_size_state(&self) -> &nux_render_api::RenderImageSizeState {
         &self.size_state
     }
 
@@ -415,8 +415,8 @@ impl RenderCanvas for Canvas {
     }
     fn begin_frame_with_mode(
         &mut self,
-        _: nuxie_render_api::ColorInt,
-        _mode: nuxie_render_api::RenderCanvasFrameMode,
+        _: nux_render_api::ColorInt,
+        _mode: nux_render_api::RenderCanvasFrameMode,
     ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
         Err(RenderCanvasError::new(
             "GPU recorder must not open an immediate canvas frame",

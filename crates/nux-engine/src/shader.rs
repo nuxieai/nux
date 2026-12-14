@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use nux_kernels::math::mat2d::Mat2D;
-use nuxie_render_api::shader_asset::{RSTB_MAGIC, RstbIndex};
-use nuxie_render_api::{
+use nux_render_api::shader_asset::{RSTB_MAGIC, RstbIndex};
+use nux_render_api::{
     BlendMode, ColorInt, Factory, GpuCanvasShaderProvenance, ImageSampler,
     MAX_SHADER_AGGREGATE_TARGET_BYTES as RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES,
     Mat2D as RenderMat2D, NuxFrameUniforms, PaintGlyphMeta, PaintVertex, RenderCanvasHandle,

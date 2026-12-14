@@ -19,9 +19,11 @@ from collections.abc import Iterator
 
 
 FORBIDDEN_DEPENDENCIES = {
+    "nux",
     "nux-apple-runtime",
     "nuxie",
     "nux-container",
+    "nux-project-data",
     "nuxie-apple-adapter",
     "nuxie-authoring",
     "nuxie-browser-adapter",
@@ -32,6 +34,7 @@ FORBIDDEN_DEPENDENCIES = {
 }
 FORBIDDEN_DEPENDENCY_PREFIXES = (
     "nux-apple-",
+    "nux-project-",
     "nuxie-apple-",
     "nuxie-authoring-",
     "nuxie-browser-",
@@ -42,7 +45,7 @@ FORBIDDEN_DEPENDENCY_PREFIXES = (
 
 PRODUCT_LAYER_FORBIDDEN_SOURCE = re.compile(
     r"\b(?:UIKit|SwiftUI|AppKit|CAMetal(?:Layer|Drawable)?|MTLDrawable|wgpu)\b|"
-    r"\bnuxie_renderer\s*::"
+    r"\b(?:nux|nuxie)_renderer\s*::"
 )
 
 # All workspace packages are protected by default. These named packages are
@@ -54,13 +57,13 @@ PRODUCT_LAYER_FORBIDDEN_SOURCE = re.compile(
 UNPROTECTED_WORKSPACE_PACKAGES = {
     "browser-renderer-smoke",
     "nux-apple-product-extension",
-    "nuxie-project-data",
-    "nuxie-project-data-scripting",
+    "nux-project-data",
+    "nux-project-data-scripting",
 }
 PRODUCT_LAYER_PACKAGES = {
     "nux-apple-product-extension",
-    "nuxie-project-data",
-    "nuxie-project-data-scripting",
+    "nux-project-data",
+    "nux-project-data-scripting",
 }
 EXTERNAL_OWNER_PACKAGES = {"nuxie-browser-adapter"}
 # Exemption means a package is an upward-facing owner or consumer. Protected
@@ -72,8 +75,8 @@ FORBIDDEN_DEPENDENCIES.update(UNPROTECTED_WORKSPACE_PACKAGES)
 # permanent, narrow baseline edge rather than migration debt: the whole nuxie
 # package is protected, while the C consumer is restricted to this exact edge
 # and approved symbols.
-PORTABLE_ABI_FACADE_EDGE = ("nux-capi", "nuxie")
-ANDROID_PRODUCT_DATA_EDGE = ("nux-capi", "nuxie-project-data-scripting")
+PORTABLE_ABI_FACADE_EDGE = ("nux-capi", "nux")
+ANDROID_PRODUCT_DATA_EDGE = ("nux-capi", "nux-project-data-scripting")
 ANDROID_PRODUCT_IMPORT_ALLOWED_SYMBOLS = {
     "crates/nux-capi/src/android_product_import.rs": {
         "ProjectDataScriptProgramAdapter",
@@ -93,11 +96,11 @@ ANDROID_PRODUCT_IMPORT_ALLOWED_DEBT_MARKERS = {
 }
 ANDROID_PRODUCT_IMPORT_ALLOWED_VOCABULARY = {
     "crates/nux-capi/src/android_product_import.rs": {
-        "nuxie_project_data_scripting",
+        "nux_project_data_scripting",
         "ProjectDataScriptProgramAdapter",
     },
     "crates/nux-capi/tests/android_project_data_import.rs": {
-        "nuxie_project_data",
+        "nux_project_data",
         "ProjectDO",
         *ANDROID_PRODUCT_IMPORT_ALLOWED_SYMBOLS[
             "crates/nux-capi/tests/android_project_data_import.rs"
@@ -106,10 +109,10 @@ ANDROID_PRODUCT_IMPORT_ALLOWED_VOCABULARY = {
 }
 ANDROID_PRODUCT_IMPORT_ALLOWED_PRODUCT_LINES = {
     "crates/nux-capi/src/android_product_import.rs": {
-        "Some(nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),"
+        "Some(nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),"
     },
     "crates/nux-capi/tests/android_project_data_import.rs": {
-        "use nuxie_project_data::{"
+        "use nux_project_data::{"
     },
 }
 ANDROID_PRODUCT_IMPORT_EXPECTED_SNIPPETS = {
@@ -122,11 +125,11 @@ ANDROID_PRODUCT_IMPORT_EXPECTED_SNIPPETS = {
         "mod android_product_import;"
     ),
     "crates/nux-capi/src/android_product_import.rs": (
-        "Some(nuxie_project_data_scripting::"
+        "Some(nux_project_data_scripting::"
         "ProjectDataScriptProgramAdapter::shared()),"
     ),
     "crates/nux-capi/tests/android_project_data_import.rs": (
-        "use nuxie_project_data::{\n"
+        "use nux_project_data::{\n"
         "    ProjectDataConverterCatalog, ProjectDataConverterDefinition, "
         "ProjectDataConverterEasing,\n"
         "    ProjectDataConverterKind, ProjectDataConverterOutputType, "
@@ -136,8 +139,8 @@ ANDROID_PRODUCT_IMPORT_EXPECTED_SNIPPETS = {
 }
 ANDROID_PRODUCT_IMPORT_EXCLUSIVE_TOKENS = {
     "crates/nux-capi/src/lib.rs": "mod android_product_import;",
-    "crates/nux-capi/src/android_product_import.rs": "nuxie_project_data_scripting",
-    "crates/nux-capi/tests/android_project_data_import.rs": "nuxie_project_data",
+    "crates/nux-capi/src/android_product_import.rs": "nux_project_data_scripting",
+    "crates/nux-capi/tests/android_project_data_import.rs": "nux_project_data",
 }
 PORTABLE_ABI_FACADE_ALLOWED_FORWARDED_FEATURES = {
     "renderer",
@@ -751,11 +754,11 @@ PORTABLE_ABI_PRODUCT_VOCABULARY = re.compile(
     r"runtime|operation|result|value)))"
 )
 DIRECT_NUXIE_PATH = re.compile(
-    r"\bnuxie\s*::\s*(?P<symbol>[A-Za-z_][A-Za-z0-9_]*)"
+    r"\bnux\s*::\s*(?P<symbol>[A-Za-z_][A-Za-z0-9_]*)"
     r"(?:\s*::\s*(?P<nested_symbol>[A-Za-z_][A-Za-z0-9_]*))?"
 )
 DYNAMIC_NUXIE_PATH = re.compile(
-    r"\bnuxie\s*::\s*(?:(?P<module>[A-Za-z_][A-Za-z0-9_]*)\s*::\s*)?\$"
+    r"\bnux\s*::\s*(?:(?P<module>[A-Za-z_][A-Za-z0-9_]*)\s*::\s*)?\$"
 )
 # A macro can otherwise synthesize `nuxie::...` from separate identifiers and
 # bypass every literal-path check. `$crate::` is Rust's fixed current-crate
@@ -771,13 +774,13 @@ MACRO_TOKEN_TREE_FRAGMENT = re.compile(
 )
 MACRO_EXPORT_TOKEN = re.compile(r"\bmacro_export\b")
 RUST_USE_STATEMENT = re.compile(r"\buse\b(?P<body>[^;]*);", re.DOTALL)
-NUXIE_EXTERN_CRATE = re.compile(r"\bextern\s+crate\s+nuxie\b")
+NUXIE_EXTERN_CRATE = re.compile(r"\bextern\s+crate\s+nux\b")
 FILE_ASSOCIATED_ITEM = re.compile(
     r"(?:<\s*)?\bFile\b(?:\s*>)?\s*::\s*(?P<item>[A-Za-z_][A-Za-z0-9_]*)"
 )
 PORTABLE_ABI_FACADE_TYPE_ALIAS = re.compile(
     r"\btype\s+[A-Za-z_][A-Za-z0-9_]*(?:\s*<[^;=]*>)?\s*=\s*"
-    r"(?:::)?(?:nuxie\s*::\s*)?(?:"
+    r"(?:::)?(?:nux\s*::\s*)?(?:"
     + "|".join(sorted(PORTABLE_ABI_FACADE_ALLOWED_SYMBOLS))
     + r")\b"
 )
@@ -817,7 +820,7 @@ INTERNAL_DEBT_FILES = {
     # A single compatibility shim keeps pinned nuxie-dev authoring builds
     # source-compatible. It is compiled only with nuxie-binary's non-default
     # test-support feature and must not spread into protected consumers.
-    "binary-authoring": {"crates/nuxie-binary/src/legacy_test_support.rs"},
+    "binary-authoring": {"crates/nux-binary/src/legacy_test_support.rs"},
     "browser-presentation": set(),
     "project-data": set(),
     "product-host-commands": set(),
@@ -857,9 +860,9 @@ APPROVED_NEUTRAL_MECHANICS_FILES = {
         "crates/nux-capi/tests/apple_metal.rs",
         "crates/nux-capi/tests/support/apple_metal_authored_gpu_canvas.rs",
         "crates/nux-capi/src/apple_metal.rs",
-        "crates/nuxie-renderer/src/native_apple_surface.rs",
-        "crates/nuxie-renderer/src/apple_surface.rs",
-        "crates/nuxie-renderer/src/lib.rs",
+        "crates/nux-renderer/src/native_apple_surface.rs",
+        "crates/nux-renderer/src/apple_surface.rs",
+        "crates/nux-renderer/src/lib.rs",
         "tools/renderer-replay/src/bin/native-metal-product-root.rs",
     },
 }
@@ -869,12 +872,12 @@ APPROVED_NEUTRAL_MECHANICS_FILES = {
 # crate, but resolving them requires Rust's nested-module context rather than
 # the generic package-edge scanner.
 ALLOWED_INLINE_PATH_ATTRIBUTE_FILES = {
-    "crates/nuxie-renderer/src/mechanical_port.rs",
+    "crates/nux-renderer/src/mechanical_port.rs",
 }
 
 EXPLICIT_PRODUCT_PATH = re.compile(
-    r"\b(?:nuxie::(?:flow_session|scene)|"
-    r"nuxie_(?:authoring|flow|product(?:_scripting)?|project_data)|nux_container)::"
+    r"\b(?:(?:nux|nuxie)::(?:flow_session|scene)|"
+    r"(?:nux|nuxie)_(?:authoring|flow|product(?:_scripting)?|project_data)|nux_container)::"
 )
 LOCAL_PRODUCT_MODULE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:mod|use)\s+"
@@ -918,19 +921,19 @@ RUST_MODULE_AFTER_CFG = re.compile(
     r"(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{"
 )
 ALLOWED_DYNAMIC_INCLUDES = {
-    "crates/nuxie-renderer/tests/native_metal_resource_shaders.rs": re.compile(
+    "crates/nux-renderer/tests/native_metal_resource_shaders.rs": re.compile(
         r'include!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)\s*,'
         r'\s*"/mechanical_shader_generated/runtime_shader_exports\.rs"\s*\)\s*\)'
     ),
-    "crates/nuxie-runtime/src/objects.rs": re.compile(
+    "crates/nux-runtime/src/objects.rs": re.compile(
         r'include!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)\s*,'
         r'\s*"/runtime_objects\.rs"\s*\)\s*\)'
     ),
-    "crates/nuxie-renderer/src/mechanical_port/source/renderer/src/metal/background_shader_compiler_mm.rs": re.compile(
+    "crates/nux-renderer/src/mechanical_port/source/renderer/src/metal/background_shader_compiler_mm.rs": re.compile(
         r'include!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)\s*,'
         r'\s*"/mechanical_shader_generated/runtime_shader_exports\.rs"\s*\)\s*\)'
     ),
-    "crates/nuxie-renderer/src/mechanical_port/vulkan/renderer_src_vulkan_vulkan_shaders_cpp__impl.rs": re.compile(
+    "crates/nux-renderer/src/mechanical_port/vulkan/renderer_src_vulkan_vulkan_shaders_cpp__impl.rs": re.compile(
         r'include!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)\s*,'
         r'\s*"/vulkan_spirv_embedded\.rs"\s*\)\s*\)'
     ),
@@ -940,10 +943,10 @@ GENERATED_SHADER_SOURCE_INCLUDE = re.compile(
     r'\s*"/mechanical_shader_generated/[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+"\s*\)\s*\)'
 )
 ALLOWED_DYNAMIC_DATA_INCLUDES = {
-    "crates/nuxie-renderer/src/mechanical_port/source/renderer/src/metal/background_shader_compiler_mm.rs": re.compile(
+    "crates/nux-renderer/src/mechanical_port/source/renderer/src/metal/background_shader_compiler_mm.rs": re.compile(
         r'include_str!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)'
     ),
-    "crates/nuxie-renderer/src/mechanical_port/source/renderer/src/metal/render_context_metal_impl_mm.rs": re.compile(
+    "crates/nux-renderer/src/mechanical_port/source/renderer/src/metal/render_context_metal_impl_mm.rs": re.compile(
         r'include_bytes!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)'
     ),
     # The native Metal backend's shader compile plan and background compiler
@@ -954,15 +957,15 @@ ALLOWED_DYNAMIC_DATA_INCLUDES = {
     **{
         path: GENERATED_SHADER_SOURCE_INCLUDE
         for path in (
-            "crates/nuxie-renderer/src/native_metal/background_shader_compiler.rs",
-            "crates/nuxie-renderer/src/native_metal/draw_shader.rs",
-            "crates/nuxie-renderer/src/native_metal/shader_compile_plan.rs",
+            "crates/nux-renderer/src/native_metal/background_shader_compiler.rs",
+            "crates/nux-renderer/src/native_metal/draw_shader.rs",
+            "crates/nux-renderer/src/native_metal/shader_compile_plan.rs",
         )
     },
 }
 
 BINARY_AUTHORING_COMPATIBILITY_FILE = (
-    "crates/nuxie-binary/src/legacy_test_support.rs"
+    "crates/nux-binary/src/legacy_test_support.rs"
 )
 BINARY_AUTHORING_COMPATIBILITY_MODULE = re.compile(
     r'#\s*\[\s*cfg\s*\(\s*feature\s*=\s*"test-support"\s*\)\s*\]\s*'
@@ -1014,11 +1017,11 @@ def dependency_tables(
 
 # Packages whose non-default `test-support` feature carries test-only
 # fixtures. It must stay out of their default feature set.
-TEST_SUPPORT_FEATURE_PACKAGES = {"nuxie-binary", "nuxie-runtime"}
+TEST_SUPPORT_FEATURE_PACKAGES = {"nux-binary", "nux-runtime"}
 # Runtime test support may reach no shipping build at all: only a
 # dev-dependency may enable it, never a normal, build or target dependency,
 # nor a feature forwarding.
-DEV_ONLY_TEST_SUPPORT_PACKAGES = {"nuxie-runtime"}
+DEV_ONLY_TEST_SUPPORT_PACKAGES = {"nux-runtime"}
 
 
 def test_support_shipping_errors(
@@ -1319,10 +1322,10 @@ def portable_abi_facade_edge_error(
         return "not-approved"
     if not isinstance(specification, dict):
         return "portable ABI facade edge is only approved in [dependencies]"
-    if normalized_package_name(dependency_name) != "nuxie":
-        return "portable ABI facade edge must use dependency key 'nuxie'"
-    if resolved_path != "crates/nuxie":
-        return "portable ABI facade edge must resolve to local crates/nuxie"
+    if normalized_package_name(dependency_name) != "nux":
+        return "portable ABI facade edge must use dependency key 'nux'"
+    if resolved_path != "crates/nux":
+        return "portable ABI facade edge must resolve to local crates/nux"
     if specification.get("default-features") is not False:
         return "portable ABI facade edge must disable default features"
     if table_path == ("dev-dependencies",):
@@ -1347,14 +1350,14 @@ def android_product_data_edge_error(
 ) -> str | None:
     if (
         package_name == "nux-capi"
-        and normalized_package_name(resolved_name) == "nuxie-project-data"
+        and normalized_package_name(resolved_name) == "nux-project-data"
     ):
         if table_path != ("dev-dependencies",) or not isinstance(specification, dict):
             return "direct project-data access is approved only for C API fixture tests"
-        if normalized_package_name(dependency_name) != "nuxie-project-data":
-            return "C API fixture edge must use dependency key 'nuxie-project-data'"
-        if resolved_path != "crates/nuxie-project-data":
-            return "C API fixture edge must resolve to local crates/nuxie-project-data"
+        if normalized_package_name(dependency_name) != "nux-project-data":
+            return "C API fixture edge must use dependency key 'nux-project-data'"
+        if resolved_path != "crates/nux-project-data":
+            return "C API fixture edge must resolve to local crates/nux-project-data"
         features = specification.get("features", [])
         if features not in (None, []) and features != ():
             return "C API fixture edge cannot enable dependency features"
@@ -1363,15 +1366,15 @@ def android_product_data_edge_error(
         return "not-approved"
     if table_path != ("dependencies",) or not isinstance(specification, dict):
         return "Android product-data edge is only approved in [dependencies]"
-    if normalized_package_name(dependency_name) != "nuxie-project-data-scripting":
+    if normalized_package_name(dependency_name) != "nux-project-data-scripting":
         return (
             "Android product-data edge must use dependency key "
-            "'nuxie-project-data-scripting'"
+            "'nux-project-data-scripting'"
         )
-    if resolved_path != "crates/nuxie-project-data-scripting":
+    if resolved_path != "crates/nux-project-data-scripting":
         return (
             "Android product-data edge must resolve to local "
-            "crates/nuxie-project-data-scripting"
+            "crates/nux-project-data-scripting"
         )
     if specification.get("optional") is not True:
         return "Android product-data edge must remain optional"
@@ -1390,21 +1393,21 @@ def nuxie_self_test_dependency_error(
     specification: object,
     resolved_path: str | None,
 ) -> str | None:
-    if package_name != "nuxie" or normalized_package_name(resolved_name) != "nuxie":
+    if package_name != "nux" or normalized_package_name(resolved_name) != "nux":
         return "not-approved"
     if resolved_path != package_path:
         return "not-approved"
     if table_path != ("dev-dependencies",) or not isinstance(specification, dict):
-        return "nuxie self edge is only approved in [dev-dependencies]"
-    if normalized_package_name(dependency_name) != "nuxie":
-        return "nuxie self edge must use dependency key 'nuxie'"
+        return "nux self edge is only approved in [dev-dependencies]"
+    if normalized_package_name(dependency_name) != "nux":
+        return "nux self edge must use dependency key 'nux'"
     if specification.get("default-features") is not False:
-        return "nuxie self edge must disable default features"
+        return "nux self edge must disable default features"
     if specification.get("features") not in (
         ["test-support"],
         ["scripting", "test-support"],
     ):
-        return "nuxie self edge may enable only scripting and test-support"
+        return "nux self edge may enable only scripting and test-support"
     return None
 
 
@@ -1425,9 +1428,9 @@ def portable_abi_test_support_dependency_error(
     if not isinstance(specification, dict):
         return "portable ABI test-support edge must use a dependency table"
     if normalized_package_name(dependency_name) != PORTABLE_ABI_FACADE_EDGE[1]:
-        return "portable ABI test-support edge must use dependency key 'nuxie'"
-    if resolved_path != "crates/nuxie":
-        return "portable ABI test-support edge must resolve to local crates/nuxie"
+        return "portable ABI test-support edge must use dependency key 'nux'"
+    if resolved_path != "crates/nux":
+        return "portable ABI test-support edge must resolve to local crates/nux"
     if specification.get("default-features") is not False:
         return "portable ABI test-support edge must disable default features"
     if specification.get("features") != ["test-support"]:
@@ -1683,7 +1686,7 @@ def debt_match_is_within_approved_scope(
     match: re.Match[str],
     test_module_ranges: list[tuple[int, int]],
 ) -> bool:
-    if family != "binary-authoring" or relative != "crates/nuxie/src/lib.rs":
+    if family != "binary-authoring" or relative != "crates/nux/src/lib.rs":
         return True
     return any(
         start <= match.start() < end for start, end in test_module_ranges
@@ -1703,18 +1706,18 @@ def portable_abi_facade_feature_errors(
         feature_name
         for feature_name, activations in features.items()
         if isinstance(activations, list)
-        and "dep:nuxie-project-data-scripting" in activations
+        and "dep:nux-project-data-scripting" in activations
     }
     dependencies = manifest.get("dependencies", {})
     declares_product_data = isinstance(dependencies, dict) and any(
-        normalized_package_name(name) == "nuxie-project-data-scripting"
+        normalized_package_name(name) == "nux-project-data-scripting"
         for name in dependencies
     )
     if (declares_product_data or product_data_activations) and product_data_activations != {
         "android-authored-wgsl"
     }:
         errors.append(
-            f"{package}/Cargo.toml: optional nuxie-project-data-scripting must be "
+            f"{package}/Cargo.toml: optional nux-project-data-scripting must be "
             "activated only by feature 'android-authored-wgsl'"
         )
     for feature_name, activations in features.items():
@@ -1726,7 +1729,7 @@ def portable_abi_facade_feature_errors(
         for activation in activations:
             if not isinstance(activation, str):
                 continue
-            match = re.fullmatch(r"nuxie\??/([A-Za-z0-9_-]+)", activation)
+            match = re.fullmatch(r"nux\??/([A-Za-z0-9_-]+)", activation)
             if (
                 match
                 and match.group(1)
@@ -1747,7 +1750,7 @@ def portable_abi_facade_feature_errors(
 def manifest_declares_android_product_data(manifest: dict[str, object]) -> bool:
     dependencies = manifest.get("dependencies", {})
     return isinstance(dependencies, dict) and any(
-        normalized_package_name(name) == "nuxie-project-data-scripting"
+        normalized_package_name(name) == "nux-project-data-scripting"
         for name in dependencies
     )
 
@@ -1833,25 +1836,25 @@ def portable_abi_facade_source_errors(relative: str, source: str) -> list[str]:
         )
     for match in RUST_USE_STATEMENT.finditer(source):
         body = match.group("body").strip()
-        if re.search(r"\bnuxie\b", body) is None:
+        if re.search(r"\bnux\b", body) is None:
             continue
-        if re.match(r"nuxie\s*::\s*(?:runtime|video)\s*::", body):
+        if re.match(r"nux\s*::\s*(?:runtime|video)\s*::", body):
             paths = facade_import_paths(body)
             line = source.count("\n", 0, match.start()) + 1
-            if paths is None or any(path.removeprefix("nuxie::") not in scoped_paths for path in paths):
+            if paths is None or any(path.removeprefix("nux::") not in scoped_paths for path in paths):
                 errors.append(f"{relative}:{line}: portable ABI facade use tree contains an unapproved baseline path")
             scoped_import_ranges.append((match.start(), match.end()))
             continue
         imported_symbols: list[str] | None = None
-        direct = re.fullmatch(r"nuxie\s*::\s*([A-Za-z_][A-Za-z0-9_]*)", body)
-        grouped = re.fullmatch(r"nuxie\s*::\s*\{([^{}]*)\}", body, re.DOTALL)
+        direct = re.fullmatch(r"nux\s*::\s*([A-Za-z_][A-Za-z0-9_]*)", body)
+        grouped = re.fullmatch(r"nux\s*::\s*\{([^{}]*)\}", body, re.DOTALL)
         nested_grouped = re.fullmatch(
-            r"nuxie\s*::\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*\{([^{}]*)\}",
+            r"nux\s*::\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*\{([^{}]*)\}",
             body,
             re.DOTALL,
         )
         nested_direct = re.fullmatch(
-            r"nuxie\s*::\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*"
+            r"nux\s*::\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*"
             r"([A-Za-z_][A-Za-z0-9_]*)",
             body,
         )
@@ -1913,7 +1916,7 @@ def portable_abi_facade_source_errors(relative: str, source: str) -> list[str]:
             continue
         symbol = match.group("symbol")
         if symbol in {"runtime", "video"}:
-            qualified = re.match(r"nuxie\s*::\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)", source[match.start():])
+            qualified = re.match(r"nux\s*::\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)", source[match.start():])
             path = re.sub(r"\s", "", qualified.group(1)) if qualified else ""
             if any(path == allowed or path.startswith(allowed + "::") for allowed in scoped_paths):
                 continue
@@ -1937,14 +1940,14 @@ def portable_abi_facade_source_errors(relative: str, source: str) -> list[str]:
         header = match.group("header")
         symbol_pattern = "|".join(sorted(allowed_root_symbols))
         target = re.search(
-            rf"\bfor\s+(?:\(\s*)*(?:::)?(?:nuxie\s*::\s*)?"
+            rf"\bfor\s+(?:\(\s*)*(?:::)?(?:nux\s*::\s*)?"
             rf"(?:{symbol_pattern})\b",
             header,
         )
         inherent = None
         if re.search(r"\bfor\b", header) is None:
             inherent = re.match(
-                rf"\s*(?:<[^>]*>\s*)?(?:::)?(?:nuxie\s*::\s*)?"
+                rf"\s*(?:<[^>]*>\s*)?(?:::)?(?:nux\s*::\s*)?"
                 rf"(?:{symbol_pattern})\b",
                 header,
             )
@@ -2651,17 +2654,17 @@ def check_repository(
         missing_debt_exception_errors(repo_root, observed_debt, INTERNAL_DEBT_FILES)
     )
     if BINARY_AUTHORING_COMPATIBILITY_FILE in observed_debt["binary-authoring"]:
-        binary_lib = repo_root / "crates/nuxie-binary/src/lib.rs"
+        binary_lib = repo_root / "crates/nux-binary/src/lib.rs"
         try:
             binary_source = binary_lib.read_text()
         except OSError as error:
-            errors.append(f"crates/nuxie-binary/src/lib.rs: cannot read source: {error}")
+            errors.append(f"crates/nux-binary/src/lib.rs: cannot read source: {error}")
         else:
             if not rust_code_pattern_is_present(
                 BINARY_AUTHORING_COMPATIBILITY_MODULE, binary_source
             ):
                 errors.append(
-                    "crates/nuxie-binary/src/lib.rs: legacy authoring compatibility "
+                    "crates/nux-binary/src/lib.rs: legacy authoring compatibility "
                     "must remain gated by the non-default test-support feature"
                 )
     for family, exceptions in INTERNAL_DEBT_FILES.items():

@@ -35,11 +35,11 @@ use std::sync::{Arc, Mutex};
 
 pub mod host_surface;
 
-use nuxie_luau_ast::records::parse_options::ParseOptions;
-use nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
-use nuxie_luau_common::ScopedAllFlags;
-use nuxie_luau_compiler::functions::compile::compile as compiler_compile;
-use nuxie_luau_compiler::records::compile_options::CompileOptions;
+use nux_luau_ast::records::parse_options::ParseOptions;
+use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+use nux_luau_common::ScopedAllFlags;
+use nux_luau_compiler::functions::compile::compile as compiler_compile;
+use nux_luau_compiler::records::compile_options::CompileOptions;
 
 /// The compiler configurations every case runs under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,17 +235,17 @@ pub fn run_case(source: &str) -> Result<Vec<Run>, String> {
 /// Runs `bytecode` on `nuxie-luau-vm`; every chunk `loadstring` compiles is
 /// appended to `bytecodes`.
 pub fn run_nuxie(bytecode: &[u8], profile: Profile, bytecodes: &mut Vec<Vec<u8>>) -> Outcome {
-    use nuxie_luau_vm::{HostError, HostValue, Vm};
+    use nux_luau_vm::{HostError, HostValue, Vm};
 
     let output = Arc::new(Mutex::new(Vec::new()));
     let loaded = Arc::new(Mutex::new(Vec::new()));
-    let result = (|| -> Result<Vec<HostValue>, nuxie_luau_vm::Error> {
+    let result = (|| -> Result<Vec<HostValue>, nux_luau_vm::Error> {
         // The vendored VM the snapshots came from ran the chunk from a C
         // function (`lua_call`), which spends one C-call level and one call
         // info a direct host run does not; charge this VM the same so
         // re-entry and call-depth limits trip at the same depth.
-        let defaults = nuxie_luau_vm::Limits::default();
-        let mut vm = Vm::with_limits(nuxie_luau_vm::Limits {
+        let defaults = nux_luau_vm::Limits::default();
+        let mut vm = Vm::with_limits(nux_luau_vm::Limits {
             max_c_calls: defaults.max_c_calls.saturating_sub(1),
             max_calls: defaults.max_calls.saturating_sub(1),
             ..defaults
@@ -329,14 +329,14 @@ pub fn run_nuxie(bytecode: &[u8], profile: Profile, bytecodes: &mut Vec<Vec<u8>>
 /// after the run, and again after a full collection. A difference means
 /// something allocated around the budget, reported as the case's error so
 /// it shows as a disagreement.
-fn accounting_holds(vm: &mut nuxie_luau_vm::Vm) -> Result<(), nuxie_luau_vm::Error> {
+fn accounting_holds(vm: &mut nux_luau_vm::Vm) -> Result<(), nux_luau_vm::Error> {
     let after_run = vm.accounting_drift();
     vm.collect();
     let after_collect = vm.accounting_drift();
     if after_run == 0 && after_collect == 0 {
         Ok(())
     } else {
-        Err(nuxie_luau_vm::Error::Host(format!(
+        Err(nux_luau_vm::Error::Host(format!(
             "memory accounting drift: {after_run} bytes after the run, {after_collect} after a collection"
         )))
     }
@@ -345,12 +345,12 @@ fn accounting_holds(vm: &mut nuxie_luau_vm::Vm) -> Result<(), nuxie_luau_vm::Err
 /// A returned value as `type text` for scalars (so a number and the string
 /// of its digits differ) and the type name for objects, whose identities
 /// differ between VMs by design.
-fn render_host(value: &nuxie_luau_vm::HostValue) -> String {
-    use nuxie_luau_vm::HostValue;
+fn render_host(value: &nux_luau_vm::HostValue) -> String {
+    use nux_luau_vm::HostValue;
     match value {
         HostValue::Nil => "nil nil".to_owned(),
         HostValue::Boolean(b) => format!("boolean {b}"),
-        HostValue::Number(n) => format!("number {}", nuxie_luau_vm::format_number(*n)),
+        HostValue::Number(n) => format!("number {}", nux_luau_vm::format_number(*n)),
         HostValue::String(bytes) => format!("string {}", exact(bytes)),
         other => other.type_name().to_owned(),
     }
@@ -365,7 +365,7 @@ fn exact(bytes: &[u8]) -> String {
 /// The opcodes of every prototype in `bytecode`, as `nuxie-luau-vm`'s
 /// loader decodes them.
 pub fn opcodes(bytecode: &[u8]) -> Result<Vec<u8>, String> {
-    let mut vm = nuxie_luau_vm::Vm::new().map_err(|e| e.message())?;
+    let mut vm = nux_luau_vm::Vm::new().map_err(|e| e.message())?;
     vm.opcodes(bytecode).map_err(|e| e.message())
 }
 
@@ -495,7 +495,7 @@ mod host_api_tests;
 #[cfg(test)]
 mod limit_tests {
     use super::{Profile, compile};
-    use nuxie_luau_vm::{Error, HostValue, Limits, Vm};
+    use nux_luau_vm::{Error, HostValue, Limits, Vm};
 
     fn run(vm: &mut Vm, source: &str) -> Result<Vec<HostValue>, Error> {
         let bytecode = compile(source, Profile::Product).expect("the source compiles");
@@ -518,7 +518,7 @@ mod limit_tests {
     /// stop at `Limits::max_reentry`.
     #[test]
     fn reentry_reaches_its_limits_on_a_one_mib_stack() {
-        use nuxie_luau_vm::RunState;
+        use nux_luau_vm::RunState;
         let source = r##"
             local out = {}
             local function stackover() return pcall(stackover) end

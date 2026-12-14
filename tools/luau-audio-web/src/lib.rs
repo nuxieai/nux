@@ -1,6 +1,6 @@
 //! Worklet processor kernel using the shipping Rust/Luau implementation.
 #[cfg(target_arch = "wasm32")]
-use nuxie_scripting::vm::luau_audio_web as kernel;
+use nux_scripting::vm::luau_audio_web as kernel;
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nuxie_audio_alloc(length: usize) -> *mut u8 {

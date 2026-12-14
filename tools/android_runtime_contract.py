@@ -40,11 +40,11 @@ from collections.abc import Sequence
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-ARTIFACT_NAME = "NuxieRuntimeAndroid.zip"
-METADATA_NAME = "NuxieRuntimeAndroid.json"
-BUILD_INPUTS_NAME = "NuxieRuntimeAndroid-BUILD_INPUTS.json"
-SIZE_REPORT_NAME = "NuxieRuntimeAndroid-SIZE_REPORT.json"
-ARTIFACT_VERSION = "1.3.0"
+ARTIFACT_NAME = "NuxRuntimeAndroid.zip"
+METADATA_NAME = "NuxRuntimeAndroid.json"
+BUILD_INPUTS_NAME = "NuxRuntimeAndroid-BUILD_INPUTS.json"
+SIZE_REPORT_NAME = "NuxRuntimeAndroid-SIZE_REPORT.json"
+ARTIFACT_VERSION = "0.1.0"
 RELEASE_TAG = f"android-runtime-v{ARTIFACT_VERSION}"
 RUST_TOOLCHAIN = "1.94.1"
 ANDROID_NDK_VERSION = "29.0.14206865"
@@ -1776,7 +1776,7 @@ def main(arguments: Sequence[str]) -> int:
                 else None
             ),
         )
-        print("NuxieRuntimeAndroid.zip satisfies the immutable ABI-v4 Android contract")
+        print("NuxRuntimeAndroid.zip satisfies the immutable ABI-v4 Android contract")
     return 0
 
 

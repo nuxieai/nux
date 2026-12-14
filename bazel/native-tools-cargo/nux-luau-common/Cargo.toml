@@ -1,0 +1,31 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nux-luau-common"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+name = "nux_luau_common"
+
+[features]
+"cli" = ["native"]
+"default" = ["std"]
+"native" = ["std"]
+"native-codegen" = ["native"]
+"std" = []
+"wasm" = ["dep:wasm-bindgen"]
+
+[dependencies]
+"wasm-bindgen" = { "version" = "0.2", "optional" = true }
+
+[target."cfg(unix)".dependencies]
+"libc" = { "version" = "0.2" }
+
+[target."cfg(windows)".dependencies]
+"windows-sys" = { "version" = "0.52", "features" = ["Win32_Foundation", "Win32_System_Performance"] }

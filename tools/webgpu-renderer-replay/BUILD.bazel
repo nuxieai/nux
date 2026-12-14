@@ -149,7 +149,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = select({"//bazel:wasm": ["//crates/nuxie-render-stream:nuxie-render-stream__publisher", "//crates/nuxie-renderer:nuxie-renderer__publisher"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
+    deps = select({"//bazel:wasm": ["//crates/nux-render-stream:nux-render-stream__publisher", "//crates/nux-renderer:nux-renderer__publisher"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/webgpu-renderer-replay"),
     rustc_env = dict({"CARGO_PKG_NAME": "webgpu-renderer-replay"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -163,7 +163,7 @@ rust_shared_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = select({"//bazel:wasm": ["//crates/nuxie-render-stream:nuxie-render-stream__publisher", "//crates/nuxie-renderer:nuxie-renderer__publisher"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
+    deps = select({"//bazel:wasm": ["//crates/nux-render-stream:nux-render-stream__publisher", "//crates/nux-renderer:nux-renderer__publisher"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/webgpu-renderer-replay"),
     rustc_env = dict({"CARGO_PKG_NAME": "webgpu-renderer-replay"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -177,7 +177,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = select({"//bazel:wasm": ["//crates/nuxie-render-stream:nuxie-render-stream__webgpu", "//crates/nuxie-renderer:nuxie-renderer__webgpu"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
+    deps = select({"//bazel:wasm": ["//crates/nux-render-stream:nux-render-stream__webgpu", "//crates/nux-renderer:nux-renderer__webgpu"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/webgpu-renderer-replay"),
     rustc_env = dict({"CARGO_PKG_NAME": "webgpu-renderer-replay"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -191,7 +191,7 @@ rust_shared_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = select({"//bazel:wasm": ["//crates/nuxie-render-stream:nuxie-render-stream__webgpu", "//crates/nuxie-renderer:nuxie-renderer__webgpu"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
+    deps = select({"//bazel:wasm": ["//crates/nux-render-stream:nux-render-stream__webgpu", "//crates/nux-renderer:nux-renderer__webgpu"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/webgpu-renderer-replay"),
     rustc_env = dict({"CARGO_PKG_NAME": "webgpu-renderer-replay"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -205,7 +205,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = select({"//bazel:wasm": ["//crates/nuxie-render-stream:nuxie-render-stream__webgl2", "//crates/nuxie-renderer:nuxie-renderer__webgl2"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
+    deps = select({"//bazel:wasm": ["//crates/nux-render-stream:nux-render-stream__webgl2", "//crates/nux-renderer:nux-renderer__webgl2"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/webgpu-renderer-replay"),
     rustc_env = dict({"CARGO_PKG_NAME": "webgpu-renderer-replay"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -219,7 +219,7 @@ rust_shared_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = select({"//bazel:wasm": ["//crates/nuxie-render-stream:nuxie-render-stream__webgl2", "//crates/nuxie-renderer:nuxie-renderer__webgl2"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
+    deps = select({"//bazel:wasm": ["//crates/nux-render-stream:nux-render-stream__webgl2", "//crates/nux-renderer:nux-renderer__webgl2"] + crate_deps(["wasm-bindgen"], package_name = "bazel/cargo/webgpu-renderer-replay"), "//conditions:default": []}),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/webgpu-renderer-replay"),
     rustc_env = dict({"CARGO_PKG_NAME": "webgpu-renderer-replay"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

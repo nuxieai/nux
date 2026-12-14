@@ -106,7 +106,7 @@ class CargoGraphTest(unittest.TestCase):
     def test_cpp_probe_sources_are_run_time_data_for_fingerprinting_tests_only(self):
         # Probe differentials hash the probe's build inputs when they run; the
         # inputs must reach the test runfiles without becoming compile inputs.
-        for name in ("nuxie-runtime", "ordinary"):
+        for name in ("nux-runtime", "ordinary"):
             manifest = self.package(name, "")
             (manifest.parent / "src").mkdir()
             (manifest.parent / "src/lib.rs").write_text("")
@@ -134,7 +134,7 @@ class CargoGraphTest(unittest.TestCase):
                 # and the integration test.
                 self.assertEqual(len(tests), 3 if name in ORACLE_TEST_PACKAGES else 2)
                 for test in tests:
-                    self.assertEqual(label in test["data"], name == "nuxie-runtime")
+                    self.assertEqual(label in test["data"], name == "nux-runtime")
                 for target in libraries + tests:
                     self.assertNotIn(label, target.get("compile_data", []))
 
@@ -180,7 +180,7 @@ class CargoGraphTest(unittest.TestCase):
     def test_renderer_unit_tests_run_on_one_thread(self):
         # The renderer's unit tests read process-global Metal state its other
         # tests write; every Bazel run gives them one test thread.
-        for name in ("nuxie-renderer", "ordinary"):
+        for name in ("nux-renderer", "ordinary"):
             manifest = self.package(name, "")
             (manifest.parent / "src").mkdir()
             (manifest.parent / "src/lib.rs").write_text("")
@@ -199,17 +199,17 @@ class CargoGraphTest(unittest.TestCase):
             exec(rendered, scope)
             self.assertEqual(len(tests), 1)
             self.assertEqual(tests[0].get("env", {}).get("RUST_TEST_THREADS"),
-                             "1" if name == "nuxie-renderer" else None)
+                             "1" if name == "nux-renderer" else None)
 
     def test_renderer_compiles_no_other_package_source(self):
         # Shared scene builders arrive through dependencies' test-support
         # features, so no package names another package's test sources.
-        manifest = self.package("nuxie-renderer", "")
+        manifest = self.package("nux-renderer", "")
         (manifest.parent / "src").mkdir()
         (manifest.parent / "src/lib.rs").write_text("")
-        package = collect_packages([manifest])["nuxie-renderer"]
-        graph = resolve_features({"nuxie-renderer": package}, {"nuxie-renderer": []})
-        for owner in (None, "@source//crates/nuxie-renderer"):
+        package = collect_packages([manifest])["nux-renderer"]
+        graph = resolve_features({"nux-renderer": package}, {"nux-renderer": []})
+        for owner in (None, "@source//crates/nux-renderer"):
             rendered = render_package(package, {"": graph}, lambda name, _: "//root:" + name,
                                       fixture_labels=["//:fixtures"], source_owner=owner)
             self.assertNotIn("tests/support", rendered)

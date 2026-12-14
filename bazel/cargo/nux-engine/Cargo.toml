@@ -14,18 +14,18 @@ path = "lib.rs"
 
 [features]
 "default" = ["scripting-luau"]
-"scripting-luau" = ["dep:nuxie-luau-vm"]
+"scripting-luau" = ["dep:nux-luau-vm"]
 
 [dependencies]
 "nux-kernels" = { "path" = "../nux-kernels" }
-"nuxie-luau-vm" = { "path" = "../nuxie-luau-vm", "optional" = true }
-"nuxie-model3d" = { "path" = "../nuxie-model3d" }
-"nuxie-render-api" = { "path" = "../nuxie-render-api" }
-"nuxie-schema" = { "path" = "../nuxie-schema" }
+"nux-luau-vm" = { "path" = "../nux-luau-vm", "optional" = true }
+"nux-model3d" = { "path" = "../nux-model3d" }
+"nux-render-api" = { "path" = "../nux-render-api" }
+"nux-schema" = { "path" = "../nux-schema" }
 "taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }
 
 [dev-dependencies]
-"nuxie-luau-ast" = { "path" = "../nuxie-luau-ast" }
-"nuxie-luau-bytecode" = { "path" = "../nuxie-luau-bytecode" }
-"nuxie-luau-common" = { "path" = "../nuxie-luau-common" }
-"nuxie-luau-compiler" = { "path" = "../nuxie-luau-compiler" }
+"nux-luau-ast" = { "path" = "../nux-luau-ast" }
+"nux-luau-bytecode" = { "path" = "../nux-luau-bytecode" }
+"nux-luau-common" = { "path" = "../nux-luau-common" }
+"nux-luau-compiler" = { "path" = "../nux-luau-compiler" }

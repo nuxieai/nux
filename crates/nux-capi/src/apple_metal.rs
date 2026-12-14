@@ -12,22 +12,22 @@ use super::{
 };
 use super::{NuxFile, NuxFileImportConfig};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
-use nuxie::render_api::{
+use nux::render_api::{
     BlendMode, ImageSampler, Mat2D, OreContextHandle, PersistentFactoryContext, RawPath,
     RenderCanvasFrame, RenderCanvasHandle,
 };
-use nuxie::{
+use nux::{
     ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasShader, GpuCanvasShaderArtifact,
     GpuCanvasShaderLoad, GpuCanvasShaderProfile, ImageDecodeError, PersistentFactory, RenderBuffer,
     RenderBufferFlags, RenderBufferType, RenderGpuCanvasShader, RenderImage, RenderPaint,
     RenderPath, RenderShader, Renderer,
 };
-use nuxie_renderer::deferred::cmd::{
+use nux_renderer::deferred::cmd::{
     deferred_replayer::{DeferredFrameSink, DeferredReplayer, take_frame},
     deferred_session::{DeferredSession, ReplayCaps},
     render_replay::RendererOwner,
 };
-use nuxie_renderer::{
+use nux_renderer::{
     NativeMetalDrawableFrame, NativeMetalExecutionInventory, NativeMetalFactory,
     NativeMetalReadback, RenderMode, RendererError,
 };
@@ -61,7 +61,7 @@ unsafe fn import_metal_file_with_authority(
     out_file: *mut *mut NuxFile,
     out_result: *mut *mut NuxCapiResult,
     authority: super::NativeShaderImportAuthority,
-    program_adapter: Option<Arc<dyn nuxie::ScriptProgramAdapter>>,
+    program_adapter: Option<Arc<dyn nux::ScriptProgramAdapter>>,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
         let _renderer_call = match enter_handle(renderer, HandleKind::Renderer) {
@@ -262,7 +262,7 @@ pub unsafe fn nux_file_import_metal_with_trusted_native_shaders_and_program_adap
     config: *const NuxFileImportConfig,
     out_file: *mut *mut NuxFile,
     out_result: *mut *mut NuxCapiResult,
-    program_adapter: Arc<dyn nuxie::ScriptProgramAdapter>,
+    program_adapter: Arc<dyn nux::ScriptProgramAdapter>,
 ) -> NuxStatus {
     unsafe {
         import_metal_file_with_authority(
@@ -476,7 +476,7 @@ impl OreFrame {
         if let Some(context) = &context {
             context
                 .borrow_mut()
-                .beginFrame(&nuxie::render_api::OreFrameDescriptor::new(0, 0));
+                .beginFrame(&nux::render_api::OreFrameDescriptor::new(0, 0));
         }
         Self(context)
     }
@@ -493,9 +493,9 @@ impl Drop for OreFrame {
 impl AppleMetalFactory {
     fn declare_target(&self, width: u32, height: u32) {
         let target = if width == 0 || height == 0 {
-            nuxie_ore_metal::context::TargetDesc::default()
+            nux_ore_metal::context::TargetDesc::default()
         } else {
-            nuxie_ore_metal::context::TargetDesc::color8(width, height, true)
+            nux_ore_metal::context::TargetDesc::color8(width, height, true)
         };
         self.session.ore_context.borrow_mut().setTarget(target);
     }
@@ -570,35 +570,33 @@ impl Factory for AppleMetalFactory {
     fn make_image_mesh_instances(
         &mut self,
         count: usize,
-    ) -> nuxie::render_api::ImageMeshInstancesHandle {
+    ) -> nux::render_api::ImageMeshInstancesHandle {
         self.session.make_image_mesh_instances(count)
     }
-    fn ore(&mut self) -> Option<nuxie::render_api::OreContextHandle> {
+    fn ore(&mut self) -> Option<nux::render_api::OreContextHandle> {
         self.session.ore()
     }
-    fn render_context(&mut self) -> Option<nuxie::render_api::PersistentFactoryContext> {
+    fn render_context(&mut self) -> Option<nux::render_api::PersistentFactoryContext> {
         self.session.render_context()
     }
-    fn deferred_canvas_host(&mut self) -> Option<nuxie::render_api::DeferredCanvasHostHandle> {
+    fn deferred_canvas_host(&mut self) -> Option<nux::render_api::DeferredCanvasHostHandle> {
         self.session.deferred_canvas_host()
     }
-    fn canvas_content_host(&mut self) -> Option<nuxie::render_api::DeferredCanvasHostHandle> {
+    fn canvas_content_host(&mut self) -> Option<nux::render_api::DeferredCanvasHostHandle> {
         self.session.canvas_content_host()
     }
     fn make_render_canvas(
         &mut self,
         width: u32,
         height: u32,
-    ) -> Result<Box<dyn nuxie::render_api::RenderCanvas>, nuxie::render_api::RenderCanvasError>
-    {
+    ) -> Result<Box<dyn nux::render_api::RenderCanvas>, nux::render_api::RenderCanvasError> {
         self.native.make_render_canvas(width, height)
     }
     fn make_deferred_render_canvas(
         &mut self,
         width: u32,
         height: u32,
-    ) -> Result<Box<dyn nuxie::render_api::RenderCanvas>, nuxie::render_api::RenderCanvasError>
-    {
+    ) -> Result<Box<dyn nux::render_api::RenderCanvas>, nux::render_api::RenderCanvasError> {
         self.native.make_deferred_render_canvas(width, height)
     }
     fn make_render_buffer(
@@ -747,7 +745,7 @@ impl Renderer for ReplayFrameRenderer {
         &mut self,
         mask: Option<&dyn RenderImage>,
         sampler: ImageSampler,
-        mode: nuxie::render_api::LayerMaskMode,
+        mode: nux::render_api::LayerMaskMode,
     ) {
         self.0
             .borrow_mut()
@@ -765,7 +763,7 @@ impl Renderer for ReplayFrameRenderer {
         indices: Option<&dyn RenderBuffer>,
         vertex_count: u32,
         index_count: u32,
-        instances: Option<&nuxie::render_api::ImageMeshInstancesHandle>,
+        instances: Option<&nux::render_api::ImageMeshInstancesHandle>,
     ) {
         self.0
             .borrow_mut()
@@ -813,7 +811,7 @@ impl Renderer for ReplayFrameRenderer {
             .renderer()
             .clip_path(path);
     }
-    fn clip_stroke(&mut self, path: &dyn RenderPath, params: &nuxie::render_api::StrokeParams) {
+    fn clip_stroke(&mut self, path: &dyn RenderPath, params: &nux::render_api::StrokeParams) {
         self.0
             .borrow_mut()
             .as_mut()
@@ -1001,7 +999,7 @@ impl<'a> AppleMetalFrameSink<'a> {
 }
 
 impl DeferredFrameSink for AppleMetalFrameSink<'_> {
-    fn target_render_target(&mut self) -> Option<nuxie_ore_metal::context::RenderTargetInfo> {
+    fn target_render_target(&mut self) -> Option<nux_ore_metal::context::RenderTargetInfo> {
         Some(NativeMetalFactory::ore_texture_target(
             self.drawable.texture(),
         ))
@@ -1010,7 +1008,7 @@ impl DeferredFrameSink for AppleMetalFrameSink<'_> {
     fn set_target_preserved(&mut self, preserved: bool) {
         self.target_preserved = preserved;
     }
-    fn frame_mode(&self) -> nuxie::render_api::RenderCanvasFrameMode {
+    fn frame_mode(&self) -> nux::render_api::RenderCanvasFrameMode {
         self.native.borrow().render_mode().canvas_frame_mode()
     }
     fn factory(&mut self) -> PersistentFactoryContext {
@@ -1101,7 +1099,7 @@ impl RendererState {
         height: u32,
         row_bytes: u32,
         pixels: &[u8],
-    ) -> Result<Box<dyn nuxie::RenderImage>, RendererError> {
+    ) -> Result<Box<dyn nux::RenderImage>, RendererError> {
         self.factory
             .borrow_mut()
             .upload_rgba8_premul_srgb(width, height, row_bytes, pixels)
@@ -1112,7 +1110,7 @@ impl RendererState {
     pub(crate) unsafe fn import_pixel_buffer(
         &mut self,
         pixel_buffer: std::ptr::NonNull<c_void>,
-    ) -> Result<Box<dyn nuxie::RenderImage>, RendererError> {
+    ) -> Result<Box<dyn nux::RenderImage>, RendererError> {
         unsafe { self.factory.borrow_mut().import_pixel_buffer(pixel_buffer) }
     }
 }
@@ -1933,13 +1931,14 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 .borrow()
                 .validate_drawable_texture(&drawable.texture())
                 .map_err(renderer_failure)?;
-            session.ore_context.borrow_mut().setTarget(
-                nuxie_ore_metal::context::TargetDesc::color8(
+            session
+                .ore_context
+                .borrow_mut()
+                .setTarget(nux_ore_metal::context::TargetDesc::color8(
                     state.pixel_width,
                     state.pixel_height,
                     true,
-                ),
-            );
+                ));
             if let Some(engine_cell) = player.artboard.engine.as_ref() {
                 let mut engine = engine_cell.try_borrow_mut().map_err(|_| {
                     ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
@@ -2011,7 +2010,7 @@ mod tests {
     use super::*;
     use crate::nux_capi_result_free;
     #[cfg(feature = "apple-authored-msl")]
-    use nuxie::GpuCanvasShaderProfile;
+    use nux::GpuCanvasShaderProfile;
     use std::cell::Cell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};

@@ -1,0 +1,25 @@
+[package]
+name = "nux-render-api"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+tools = []
+text-dict-thai = []
+text-dict-lao = []
+text-dict-khmer = []
+text-dict-burmese = []
+text-dict-compressed = []
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+harfrust = "0.12"
+nux-audio = { path = "../nux-audio" }
+nux-binary = { path = "../nux-binary" }
+nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
+sha2 = "0.10"
+
+[dev-dependencies]
+nux-model3d = { path = "../nux-model3d" }

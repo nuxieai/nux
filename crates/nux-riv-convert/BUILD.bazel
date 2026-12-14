@@ -28,7 +28,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-engine:nux-engine", "//crates/nux-kernels:nux-kernels", "//crates/nuxie-binary:nuxie-binary", "//crates/nuxie-schema:nuxie-schema"],
+    deps = ["//crates/nux-binary:nux-binary", "//crates/nux-engine:nux-engine", "//crates/nux-kernels:nux-kernels", "//crates/nux-schema:nux-schema"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -42,7 +42,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-engine:nux-engine__test", "//crates/nux-kernels:nux-kernels__test", "//crates/nuxie-binary:nuxie-binary__test", "//crates/nuxie-schema:nuxie-schema__test"],
+    deps = ["//crates/nux-binary:nux-binary__test", "//crates/nux-engine:nux-engine__test", "//crates/nux-kernels:nux-kernels__test", "//crates/nux-schema:nux-schema__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -51,7 +51,7 @@ rust_test(
     name = "nux-riv-convert__unit_test",
     crate = ":nux-riv-convert__test",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-render-api:nuxie-render-api__test"],
+    deps = ["//crates/nux-render-api:nux-render-api__test"],
     data = _compile_data,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-riv-convert"),
 )
@@ -65,7 +65,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nux-engine:nux-engine__host", "//crates/nux-kernels:nux-kernels__host", "//crates/nuxie-binary:nuxie-binary__host", "//crates/nuxie-schema:nuxie-schema__host"],
+    deps = ["//crates/nux-binary:nux-binary__host", "//crates/nux-engine:nux-engine__host", "//crates/nux-kernels:nux-kernels__host", "//crates/nux-schema:nux-schema__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -79,7 +79,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-engine:nux-engine__editor", "//crates/nux-kernels:nux-kernels__editor", "//crates/nuxie-binary:nuxie-binary__editor", "//crates/nuxie-schema:nuxie-schema__editor"],
+    deps = ["//crates/nux-binary:nux-binary__editor", "//crates/nux-engine:nux-engine__editor", "//crates/nux-kernels:nux-kernels__editor", "//crates/nux-schema:nux-schema__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -93,7 +93,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-engine:nux-engine__publisher", "//crates/nux-kernels:nux-kernels__publisher", "//crates/nuxie-binary:nuxie-binary__publisher", "//crates/nuxie-schema:nuxie-schema__publisher"],
+    deps = ["//crates/nux-binary:nux-binary__publisher", "//crates/nux-engine:nux-engine__publisher", "//crates/nux-kernels:nux-kernels__publisher", "//crates/nux-schema:nux-schema__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -107,7 +107,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-engine:nux-engine__webgpu", "//crates/nux-kernels:nux-kernels__webgpu", "//crates/nuxie-binary:nuxie-binary__webgpu", "//crates/nuxie-schema:nuxie-schema__webgpu"],
+    deps = ["//crates/nux-binary:nux-binary__webgpu", "//crates/nux-engine:nux-engine__webgpu", "//crates/nux-kernels:nux-kernels__webgpu", "//crates/nux-schema:nux-schema__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -121,7 +121,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-engine:nux-engine__webgl2", "//crates/nux-kernels:nux-kernels__webgl2", "//crates/nuxie-binary:nuxie-binary__webgl2", "//crates/nuxie-schema:nuxie-schema__webgl2"],
+    deps = ["//crates/nux-binary:nux-binary__webgl2", "//crates/nux-engine:nux-engine__webgl2", "//crates/nux-kernels:nux-kernels__webgl2", "//crates/nux-schema:nux-schema__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -135,7 +135,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-engine:nux-engine__apple", "//crates/nux-kernels:nux-kernels__apple", "//crates/nuxie-binary:nuxie-binary__apple", "//crates/nuxie-schema:nuxie-schema__apple"],
+    deps = ["//crates/nux-binary:nux-binary__apple", "//crates/nux-engine:nux-engine__apple", "//crates/nux-kernels:nux-kernels__apple", "//crates/nux-schema:nux-schema__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -149,7 +149,7 @@ rust_library(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-engine:nux-engine__android", "//crates/nux-kernels:nux-kernels__android", "//crates/nuxie-binary:nuxie-binary__android", "//crates/nuxie-schema:nuxie-schema__android"],
+    deps = ["//crates/nux-binary:nux-binary__android", "//crates/nux-engine:nux-engine__android", "//crates/nux-kernels:nux-kernels__android", "//crates/nux-schema:nux-schema__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

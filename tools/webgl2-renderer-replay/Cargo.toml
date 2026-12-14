@@ -9,12 +9,12 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-nuxie-render-stream = { path = "../../crates/nuxie-render-stream" }
+nux-render-stream = { path = "../../crates/nux-render-stream" }
 png = "0.18.1"
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
 
-[dependencies.nuxie-renderer]
-path = "../../crates/nuxie-renderer"
+[dependencies.nux-renderer]
+path = "../../crates/nux-renderer"
 default-features = false
 features = ["renderer-webgl2", "rive-decoders", "webgl2-test-support"]

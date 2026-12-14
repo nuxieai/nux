@@ -89,13 +89,13 @@ class PerfCorpusTests(unittest.TestCase):
         inclusive = {
             frame: sum(samples for stack, samples in stacks if frame in stack)
             for frame in (
-                "<nuxie_runtime::draw::TaffyRuntimeLayoutEngine>::compute_layout_with_root_hug",
-                "nuxie_runtime::text::static_text_layout_measure_bounds",
+                "<nux_runtime::draw::TaffyRuntimeLayoutEngine>::compute_layout_with_root_hug",
+                "nux_runtime::text::static_text_layout_measure_bounds",
                 "<harfrust::hb::face::hb_font_t>::shape",
-                "<nuxie_runtime::artboard::ArtboardInstance>::sync_style_changes",
-                "<nuxie_runtime::draw::TaffyRuntimeLayoutEngine>::nested_artboard_layout_axis_hug_size",
-                "<nuxie_runtime::artboard::ArtboardInstance>::apply_nested_artboard_layout_bounds",
-                "<nuxie_runtime::artboard::ArtboardInstance>::refresh_layout_constraint_bounds",
+                "<nux_runtime::artboard::ArtboardInstance>::sync_style_changes",
+                "<nux_runtime::draw::TaffyRuntimeLayoutEngine>::nested_artboard_layout_axis_hug_size",
+                "<nux_runtime::artboard::ArtboardInstance>::apply_nested_artboard_layout_bounds",
+                "<nux_runtime::artboard::ArtboardInstance>::refresh_layout_constraint_bounds",
             )
         }
         self.assertEqual(

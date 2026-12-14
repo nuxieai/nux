@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use nux_kernels::css_layout::replaced::resolve_replaced_size;
 use nux_kernels::math::mat2d::Mat2D;
-use nuxie_render_api::{BlendMode, ImageSampler, RenderImage};
+use nux_render_api::{BlendMode, ImageSampler, RenderImage};
 use taffy::LayoutInput;
 use taffy::prelude::{Size, Style};
 
@@ -1708,7 +1708,7 @@ mod tests {
 
     #[test]
     fn paused_video_with_explicit_poster_holds_poster_until_play_or_seek_frame() {
-        use nuxie_render_api::RenderImageSizeState;
+        use nux_render_api::RenderImageSizeState;
         use std::any::Any;
 
         struct StubFrame {

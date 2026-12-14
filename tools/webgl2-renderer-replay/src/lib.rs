@@ -2,14 +2,14 @@
 
 #[cfg(target_arch = "wasm32")]
 mod wasm {
-    use nuxie_render_stream::RenderStream;
-    use nuxie_renderer::{RenderMode, WebGl2Factory};
+    use nux_render_stream::RenderStream;
+    use nux_renderer::{RenderMode, WebGl2Factory};
     use wasm_bindgen::prelude::*;
     use web_sys::HtmlCanvasElement;
 
     #[wasm_bindgen]
     pub fn run_webgl2_scratch_pass_tests(canvas: HtmlCanvasElement) -> Result<String, JsValue> {
-        nuxie_renderer::run_scratch_pass_browser_tests(canvas).map_err(js_error)
+        nux_renderer::run_scratch_pass_browser_tests(canvas).map_err(js_error)
     }
 
     #[wasm_bindgen]

@@ -1,6 +1,6 @@
 //! Device qualification only: generated PCM plus a decoded WAV fixture through
 //! the production Rust mixer. This is not a shipping C or scripting API.
-use nuxie_audio::{AudioEngine, AudioRenderer, AudioRendererNode, AudioSound, AudioSource};
+use nux_audio::{AudioEngine, AudioRenderer, AudioRendererNode, AudioSound, AudioSource};
 use std::ffi::{CString, c_char};
 use std::sync::{
     Arc, Mutex,

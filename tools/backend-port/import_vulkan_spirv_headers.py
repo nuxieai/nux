@@ -33,10 +33,10 @@ def main() -> None:
     generated_root = args.generated_root or upstream / "renderer/src/shaders/out/generated/spirv"
     destination = (
         repo
-        / "crates/nuxie-renderer/src/mechanical_port/vulkan/generated/spirv"
+        / "crates/nux-renderer/src/mechanical_port/vulkan/generated/spirv"
     )
     snapshot_root = (
-        repo / "crates/nuxie-renderer/src/mechanical_port/vulkan/source"
+        repo / "crates/nux-renderer/src/mechanical_port/vulkan/source"
     )
     checksums = {name: digest for digest, name in (
         line.split() for line in Path(__file__).with_name("vulkan-spirv.sha256").read_text().splitlines()

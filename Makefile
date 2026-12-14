@@ -31,7 +31,7 @@ RENDERER_METAL_UPSTREAM_STAMP ?= $(RIVE_RUNTIME_DIR)/tests/out/release/.nuxie-me
 RENDERER_METAL_REFERENCE_INPUT_MANIFEST ?= $(RENDERER_METAL_REFERENCE_DIR)/upstream-inputs.sha256
 RENDERER_METAL_REFERENCE_BINDING ?= $(RENDERER_METAL_REFERENCE_DIR)/renderer-replay.inputs.sha256
 RENDERER_METAL_ARCHIVE_PATHS = $(addprefix $(RIVE_RUNTIME_DIR)/tests/out/release/,librive.a librive_pls_renderer.a librive_decoders.a liblibwebp.a liblibpng.a libzlib.a liblibjpeg.a librive_harfbuzz.a librive_sheenbidi.a librive_yoga.a)
-RENDERER_METAL_BRIDGE_PATHS = $(addprefix $(CURDIR)/,Cargo.lock tools/renderer-replay/Cargo.toml tools/renderer-replay/src/main.rs crates/nuxie-renderer-ffi/Cargo.toml crates/nuxie-renderer-ffi/build.rs crates/nuxie-renderer-ffi/cpp/rive_renderer_ffi.cpp crates/nuxie-renderer-ffi/cpp/rive_renderer_ffi.h crates/nuxie-renderer-ffi/cpp/rive_renderer_ffi_private.hpp crates/nuxie-renderer-ffi/cpp/rive_renderer_ffi_metal.mm)
+RENDERER_METAL_BRIDGE_PATHS = $(addprefix $(CURDIR)/,Cargo.lock tools/renderer-replay/Cargo.toml tools/renderer-replay/src/main.rs crates/nux-renderer-ffi/Cargo.toml crates/nux-renderer-ffi/build.rs crates/nux-renderer-ffi/cpp/rive_renderer_ffi.cpp crates/nux-renderer-ffi/cpp/rive_renderer_ffi.h crates/nux-renderer-ffi/cpp/rive_renderer_ffi_private.hpp crates/nux-renderer-ffi/cpp/rive_renderer_ffi_metal.mm)
 RENDERER_METAL_CANDIDATE_BUILD_DIR ?= $(CURDIR)/target/renderer-native-metal
 RENDERER_METAL_CANDIDATE_REPLAY ?= $(RENDERER_METAL_CANDIDATE_BUILD_DIR)/release/renderer-replay
 RENDERER_METAL_CANDIDATE_BACKEND ?= rust-metal
@@ -160,12 +160,12 @@ SCHEMA_RECONCILIATION_DIR ?= $(CURDIR)/defs/upstream-reconciliation
 
 schema:
 	@test "$$(git -C "$(RIVE_RUNTIME_DIR)" rev-parse HEAD)" = "$(RIVE_RUNTIME_REF)" || { echo "schema requires the pinned RIVE_RUNTIME_REF checkout" >&2; exit 1; }
-	$(RUST_BUILD) run -p nuxie-codegen -- changed-callbacks --headers "$(RIVE_RUNTIME_DIR)/include/rive/generated" --out crates/nuxie-schema/src/generated/changed_callbacks.rs
+	$(RUST_BUILD) run -p nux-codegen -- changed-callbacks --headers "$(RIVE_RUNTIME_DIR)/include/rive/generated" --out crates/nux-schema/src/generated/changed_callbacks.rs
 	@defs="$$(mktemp -d)"; \
 	cp -R "$(DEFS_DIR)/." "$$defs/" && \
 	cp -R "$(SCHEMA_RECONCILIATION_DIR)/." "$$defs/" && \
 	cp -R "$(SCHEMA_OVERLAY_DIR)/." "$$defs/" && \
-	$(RUST_BUILD) run -p nuxie-codegen -- --defs "$$defs" --out crates/nuxie-schema/src/generated/schema.rs; \
+	$(RUST_BUILD) run -p nux-codegen -- --defs "$$defs" --out crates/nux-schema/src/generated/schema.rs; \
 	status=$$?; rm -rf "$$defs"; exit $$status
 	cargo fmt --all
 
@@ -184,7 +184,7 @@ check:
 # Independently selectable runtime package cuts. The Apple target compiles the
 # actual five-slice nux-capi distribution root instead of a host-only cfg shell.
 crate-seams-baseline-check:
-	$(RUST_BUILD) check -p nuxie-runtime --no-default-features --lib
+	$(RUST_BUILD) check -p nux-runtime --no-default-features --lib
 
 crate-seams-browser-check:
 	RUSTC="$$(rustup which --toolchain stable rustc)" \
@@ -202,7 +202,7 @@ webgpu-content-probe:
 
 crate-seams-apple-check:
 	tools/check-nux-capi-apple.sh
-	$(RUST_BUILD) check --locked -p nuxie-renderer --no-default-features --features renderer-metal
+	$(RUST_BUILD) check --locked -p nux-renderer --no-default-features --features renderer-metal
 
 crate-seams-full-check:
 	$(RUST_BUILD) check --workspace
@@ -214,7 +214,7 @@ crate-seams-full-check:
 TEST_ARGS ?=
 test: fixtures cpp-probe
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" RIVE_CPP_PROBE="$(CPP_PROBE)" $(RUST_BUILD) test --workspace $(TEST_ARGS)
-	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" $(RUST_BUILD) test -p nuxie-runtime --features scriptnet --lib --test upstream_scriptnet_net_policy
+	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" $(RUST_BUILD) test -p nux-runtime --features scriptnet --lib --test upstream_scriptnet_net_policy
 
 # --- Tool-check gates: the tool's unit tests and the check it performs are
 # independent verdicts, so neither is allowed to hide the other -------------
@@ -227,13 +227,13 @@ test: fixtures cpp-probe
 .PHONY: pure-runtime-boundary-test pure-runtime-boundary-check pure-runtime-boundary-gate
 
 renderer-native-metal-v3:
-	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nuxie-renderer --no-default-features --features renderer-metal,native-ore-metal-experimental --lib -- --skip deferred::gm::image_paint::image_paint --test-threads=1
+	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nux-renderer --no-default-features --features renderer-metal,native-ore-metal-experimental --lib -- --skip deferred::gm::image_paint::image_paint --test-threads=1
 	# Shader validation instruments Metal execution and perturbs image_paint by one
 	# channel value. Run its exact oracle under the C++ capture environment instead.
-	env -u MTL_SHADER_VALIDATION RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" MTL_DEBUG_LAYER=1 NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nuxie-renderer --no-default-features --features renderer-metal,native-ore-metal-experimental deferred::gm::image_paint::image_paint --lib -- --exact --test-threads=1
-	MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nuxie-renderer --no-default-features --features renderer-metal,native-ore-metal-experimental --test native_metal_resource_shaders -- --test-threads=1
-	NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nuxie-ore-metal --no-default-features --features metal-backend -- --test-threads=1
-	NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nuxie-ore-metal --no-default-features --features tools,metal-backend -- --test-threads=1
+	env -u MTL_SHADER_VALIDATION RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" MTL_DEBUG_LAYER=1 NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nux-renderer --no-default-features --features renderer-metal,native-ore-metal-experimental deferred::gm::image_paint::image_paint --lib -- --exact --test-threads=1
+	MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nux-renderer --no-default-features --features renderer-metal,native-ore-metal-experimental --test native_metal_resource_shaders -- --test-threads=1
+	NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nux-ore-metal --no-default-features --features metal-backend -- --test-threads=1
+	NUXIE_REQUIRE_LIVE_METAL_TESTS=1 $(RUST_BUILD) test --locked -p nux-ore-metal --no-default-features --features tools,metal-backend -- --test-threads=1
 
 runtime-source-correspondence-check:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tools/test_runtime_source_correspondence.py tools/test_buildkite_pipeline.py
@@ -290,7 +290,7 @@ microbench-extract:
 	PYTHONDONTWRITEBYTECODE=1 python3 "$(MICROBENCH_TOOL)" --repo-root "$(CURDIR)" extract --upstream "$(RIVE_RUNTIME_DIR)"
 
 # --- Upstream Luau conformance corpus (docs/luau-safe-vm-plan.md) -----------
-# Runs tests/luau-conformance/upstream on nuxie-luau-vm, scored by
+# Runs tests/luau-conformance/upstream on nux-luau-vm, scored by
 # tests/luau-conformance/scope-nuxie.txt; fails when a required script fails or
 # an expected-fail one passes. Extra flags:
 # LUAU_CONFORMANCE_FLAGS="--filter gc --verbose".
@@ -299,9 +299,9 @@ LUAU_CONFORMANCE_FLAGS ?=
 luau-conformance:
 	$(RUST_BUILD) run --quiet --release -p luau-conformance --bin luau-conformance -- run --scope "$(CURDIR)/tests/luau-conformance/scope-nuxie.txt" --corpus "$(CURDIR)/tests/luau-conformance/upstream" --timeout 30 $(LUAU_CONFORMANCE_FLAGS)
 
-# --- nuxie-luau-vm differential corpus (docs/luau-safe-vm-plan.md, Phase 2) ---
+# --- nux-luau-vm differential corpus (docs/luau-safe-vm-plan.md, Phase 2) ---
 # Compiles every tests/luau-vm-diff/*.luau case with the vendored compiler under
-# four profiles, runs the bytecode on nuxie-luau-vm, and fails on any difference
+# four profiles, runs the bytecode on nux-luau-vm, and fails on any difference
 # from the committed snapshots (tests/luau-vm-diff/snapshots, recorded from the
 # vendored VM before its deletion) in results, print output or errors, or when
 # the corpus stops reaching an admitted opcode. Extra flags:
@@ -313,10 +313,10 @@ luau-vm-diff:
 	$(RUST_BUILD) run --quiet --release -p luau-vm-diff --bin luau-vm-diff -- --corpus "$(CURDIR)/tests/luau-vm-diff" $(LUAU_VM_DIFF_FLAGS)
 
 # --- Luau client path without unwinding (docs/luaur-client-path-safe.md 8) ---
-# Builds the nuxie-luau-vm and nuxie-scripting test suites with -Cpanic=abort
+# Builds the nux-luau-vm and nux-scripting test suites with -Cpanic=abort
 # (.bazelrc config panic-abort; its own output tree) and runs them minus
 # tools/luau-abort-gate/excluded-tests.txt, then the hostile corpus
-# (crates/nuxie-scripting/tests/hostile, one child process per case) under
+# (crates/nux-scripting/tests/hostile, one child process per case) under
 # abort and under unwind. Fails on any unexpected corpus failure and on any
 # line of tests/hostile/expected-failures.txt that now passes.
 # NUXIE_HOSTILE_FILTER=<path part> runs a subset of the corpus.
@@ -334,10 +334,10 @@ luau-abort-gate:
 #   regressions are visible in review. Move a crate into the deny list (and
 #   switch its lints table to the deny form) once its counts reach zero.
 # Library targets only (src/); deliberately NOT tests and NOT tools/ or
-# nuxie-scripting. NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing
+# nux-scripting. NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing
 # flags leak to dependency crates; the per-crate lints tables scope correctly.
-LINT_GATE_DENY_CRATES = nuxie nuxie-schema nuxie-luau-vm nuxie-scripting nuxie-script-signature nuxie-project-data-scripting
-LINT_GATE_WARN_CRATES = nuxie-audio nuxie-runtime nuxie-binary nuxie-ore-metal nux-capi
+LINT_GATE_DENY_CRATES = nux nux-schema nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
+LINT_GATE_WARN_CRATES = nux-audio nux-runtime nux-binary nux-ore-metal nux-capi
 
 .PHONY: lint-gate
 lint-gate:
@@ -372,27 +372,27 @@ lint-gate:
 .PHONY: feature-compile-gate feature-compile-gate-portable feature-compile-gate-apple
 feature-compile-gate-portable:
 	@tools/report-all.sh "feature-compile-gate (portable)" \
-		"nuxie-runtime --features editor" "$(RUST_BUILD) test -p nuxie-runtime --features editor --lib --test editor_stroke_invalidation" \
-		"nuxie-runtime --features threading" "$(RUST_BUILD) check -p nuxie-runtime --features threading --lib --test work_pool" \
-		"nuxie-runtime --features tools" "$(RUST_BUILD) check -p nuxie-runtime --features tools --lib --tests" \
-		"nuxie-ore-metal --features tools" "$(RUST_BUILD) test -p nuxie-ore-metal --features tools --lib" \
-		"nuxie-renderer --features with-rive-path-query tests" "$(RUST_BUILD) test -p nuxie-renderer --no-default-features --features with-rive-path-query --lib" \
-		"nuxie-renderer exact Vulkan" "$(RUST_BUILD) check --locked -p nuxie-renderer --no-default-features --features renderer-vulkan" \
-		"nuxie-renderer exact WebGPU" "$(RUST_BUILD) check --locked -p nuxie-renderer --no-default-features --features renderer-webgpu" \
+		"nux-runtime --features editor" "$(RUST_BUILD) test -p nux-runtime --features editor --lib --test editor_stroke_invalidation" \
+		"nux-runtime --features threading" "$(RUST_BUILD) check -p nux-runtime --features threading --lib --test work_pool" \
+		"nux-runtime --features tools" "$(RUST_BUILD) check -p nux-runtime --features tools --lib --tests" \
+		"nux-ore-metal --features tools" "$(RUST_BUILD) test -p nux-ore-metal --features tools --lib" \
+		"nux-renderer --features with-rive-path-query tests" "$(RUST_BUILD) test -p nux-renderer --no-default-features --features with-rive-path-query --lib" \
+		"nux-renderer exact Vulkan" "$(RUST_BUILD) check --locked -p nux-renderer --no-default-features --features renderer-vulkan" \
+		"nux-renderer exact WebGPU" "$(RUST_BUILD) check --locked -p nux-renderer --no-default-features --features renderer-webgpu" \
 		"nux-capi Android authored WGSL" "$(RUST_BUILD) check --locked -p nux-capi --no-default-features --features android-vulkan,scripting,android-authored-wgsl" \
 		"rust-golden-runner --features coverage-trace" "RUSTFLAGS=-Cinstrument-coverage $(RUST_BUILD) check -p rust-golden-runner --features coverage-trace --all-targets" \
-		"nuxie-scripting --no-default-features" "$(RUST_BUILD) check -p nuxie-scripting --no-default-features --lib" \
+		"nux-scripting --no-default-features" "$(RUST_BUILD) check -p nux-scripting --no-default-features --lib" \
 		"nux-engine --no-default-features" "$(RUST_BUILD) test -p nux-engine --no-default-features --lib tier1_declarative_shader_and_model3d_scene_runs_without_luau" \
-		"nuxie --no-default-features" "$(RUST_BUILD) check -p nuxie --no-default-features --lib" \
+		"nux --no-default-features" "$(RUST_BUILD) check -p nux --no-default-features --lib" \
 		"nux-capi --no-default-features" "$(RUST_BUILD) check -p nux-capi --no-default-features --lib" \
-		"riv-inspect --features inspect" "$(RUST_BUILD) check -p nuxie-binary --features inspect --bin riv-inspect"
+		"riv-inspect --features inspect" "$(RUST_BUILD) check -p nux-binary --features inspect --bin riv-inspect"
 
 
 feature-compile-gate-apple:
 	@tools/report-all.sh "feature-compile-gate (apple)" \
-		"nuxie-audio --features audio-device" "$(RUST_BUILD) check -p nuxie-audio --features audio-device --all-targets" \
-		"nuxie --features renderer-metal" "$(RUST_BUILD) check --locked -p nuxie --no-default-features --features renderer-metal --lib" \
-		"nuxie-renderer --features renderer-metal" "$(RUST_BUILD) check --locked -p nuxie-renderer --no-default-features --features renderer-metal --lib" \
+		"nux-audio --features audio-device" "$(RUST_BUILD) check -p nux-audio --features audio-device --all-targets" \
+		"nux --features renderer-metal" "$(RUST_BUILD) check --locked -p nux --no-default-features --features renderer-metal --lib" \
+		"nux-renderer --features renderer-metal" "$(RUST_BUILD) check --locked -p nux-renderer --no-default-features --features renderer-metal --lib" \
 		"nux-capi --features apple-metal" "$(RUST_BUILD) check --locked -p nux-capi --no-default-features --features apple-metal" \
 		"Darwin renderer measurement seam" "$(MAKE) --no-print-directory crate-seams-apple-check"
 
@@ -402,7 +402,7 @@ feature-compile-gate:
 		"apple tier" "$(MAKE) --no-print-directory feature-compile-gate-apple"
 
 inspect:
-	@$(RUST_BUILD) run --quiet -p nuxie-binary --features inspect --bin riv-inspect -- fixtures/graph/dependency_test.riv
+	@$(RUST_BUILD) run --quiet -p nux-binary --features inspect --bin riv-inspect -- fixtures/graph/dependency_test.riv
 
 cpp-probe:
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" tools/cpp-probe/build.sh "$(CPP_CONFIG)"
@@ -417,7 +417,7 @@ capi-player-step-oracle: cpp-probe
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" RIVE_CPP_PROBE="$(CPP_PROBE)" $(RUST_BUILD) test -p nux-capi --test player_step live_pinned_cpp_player_step_oracle_matches_c_and_rust -- --exact
 
 blob-differential: cpp-probe-scripted
-	NUXIE_CPP_BLOB_ORACLE="$(SCRIPTED_CPP_PROBE)" $(RUST_BUILD) test -p nuxie-scripting vm::view_model::tests::context_blob_positive_lookup_matches_live_cpp_oracle --lib -- --ignored --exact
+	NUXIE_CPP_BLOB_ORACLE="$(SCRIPTED_CPP_PROBE)" $(RUST_BUILD) test -p nux-scripting vm::view_model::tests::context_blob_positive_lookup_matches_live_cpp_oracle --lib -- --ignored --exact
 
 .PHONY: promise-oracle promise-differential
 
@@ -425,7 +425,7 @@ promise-oracle:
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" bash tools/promise-oracle/build.sh release
 
 promise-differential: promise-oracle
-	NUXIE_CPP_PROMISE_ORACLE="$(PROMISE_CPP_ORACLE)" $(RUST_BUILD) test -p nuxie-scripting --test promise_scenarios promise_scenarios_match_live_cpp_oracle -- --ignored --exact
+	NUXIE_CPP_PROMISE_ORACLE="$(PROMISE_CPP_ORACLE)" $(RUST_BUILD) test -p nux-scripting --test promise_scenarios promise_scenarios_match_live_cpp_oracle -- --ignored --exact
 
 cpp-atlas-mask-oracle-preflight:
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" tools/cpp-atlas-mask-oracle/build.sh --preflight
@@ -471,7 +471,7 @@ renderer-shaders-check:
 
 renderer-decoder-oracle:
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" tools/check-renderer-decoder-provenance.sh
-	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" CARGO_INCREMENTAL=0 $(RUST_BUILD) test -p nuxie-renderer-ffi --features decode-oracle --test decode_oracle -- --nocapture
+	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" CARGO_INCREMENTAL=0 $(RUST_BUILD) test -p nux-renderer-ffi --features decode-oracle --test decode_oracle -- --nocapture
 
 # The same-runner gate deliberately keeps the live reference and candidate
 # builds separate. CI may restore only RENDERER_DAWN_LIVE_REFERENCE_REPLAY from
@@ -564,7 +564,7 @@ renderer-metal-msaa-contract: renderer-metal-reference-check
 renderer-metal-msaa-probe: renderer-metal-msaa-contract
 
 # Bootstrap the pinned Dawn checkout and the exact static C++ archives consumed
-# by nuxie-renderer-ffi. `gclient`, `gn`, `ninja`, `premake5`, and Naga 30 must
+# by nux-renderer-ffi. `gclient`, `gn`, `ninja`, `premake5`, and Naga 30 must
 # already be on PATH; CI supplies them with pinned revisions.
 renderer-dawn-reference-bootstrap:
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" RIVE_ATLAS_MASK_JOBS="$(RENDERER_JOBS)" tools/renderer-dawn-reference-bootstrap.sh
@@ -723,11 +723,11 @@ nux-capi-android:
 	tools/build-nux-capi-android.sh
 
 cpp-binary-compare: cpp-probe
-	RIVE_CPP_PROBE="$(CPP_PROBE)" RIVE_CPP_CORPUS=1 $(RUST_BUILD) test -p nuxie-binary --test cpp_import -- --nocapture
-	RIVE_CPP_PROBE="$(CPP_PROBE)" $(RUST_BUILD) test -p nuxie-runtime --test profiler_cpp_probe -- --nocapture
+	RIVE_CPP_PROBE="$(CPP_PROBE)" RIVE_CPP_CORPUS=1 $(RUST_BUILD) test -p nux-binary --test cpp_import -- --nocapture
+	RIVE_CPP_PROBE="$(CPP_PROBE)" $(RUST_BUILD) test -p nux-runtime --test profiler_cpp_probe -- --nocapture
 
 cpp-runtime-compare: cpp-probe
-	RIVE_CPP_PROBE="$(CPP_PROBE)" $(RUST_BUILD) test -p nuxie-runtime --features tools --tests -- --nocapture
+	RIVE_CPP_PROBE="$(CPP_PROBE)" $(RUST_BUILD) test -p nux-runtime --features tools --tests -- --nocapture
 
 cpp-compare: cpp-binary-compare cpp-runtime-compare
 
@@ -808,7 +808,7 @@ fuzz-regressions: fuzz-build
 
 # --- Luau VM ratchets (docs/luau-safe-vm-plan.md, section 7) -----------------
 # luau-bench: upstream Luau bench suite (tests/luau-bench/upstream) run
-# in-process on nuxie-luau-vm; table on stdout, JSON and CSV in
+# in-process on nux-luau-vm; table on stdout, JSON and CSV in
 # $(LUAU_BENCH_DIR). Perf numbers count only from a quiet host: set
 # LUAU_BENCH_MAX_LOAD to fail any pass that starts or ends above that 1-minute
 # load average. tests/luau-bench/baseline-luaur.json is the deleted vendored
@@ -833,7 +833,7 @@ luau-bench:
 		--meta "host=$$(hostname -s)" --meta "commit=$$(git rev-parse HEAD)" \
 		--meta "dirty_files=$$(git status --porcelain | wc -l | tr -d ' ')" \
 		--meta "date=$$(date -u +%Y-%m-%dT%H:%M:%SZ)" --meta build=bazel-release-fat-lto $(LUAU_BENCH_META)
-# luau-vm-perf-report: nuxie-luau-vm retired instructions per bench (macOS,
+# luau-vm-perf-report: nux-luau-vm retired instructions per bench (macOS,
 # LUAU_BENCH_CLOCK=instructions), min of LUAU_VM_PERF_RUNS passes, printed as
 # a before/after table against the committed $(LUAU_VM_PERF_TABLE) with the
 # run-to-run spread. An instrument, not a gate: it never fails on a change.

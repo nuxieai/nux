@@ -1,0 +1,58 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nux"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+
+[features]
+"default" = ["android-authored-wgsl", "js-host-seed", "ore-metal-authored-msl", "renderer-metal", "renderer-vulkan", "scripting", "scripting-luau"]
+"js-host-seed" = ["nux-runtime/js-host-seed", "nux-scripting?/js-host-seed"]
+"renderer-metal" = ["dep:nux-renderer", "nux-renderer/renderer-metal"]
+"renderer-vulkan" = ["dep:nux-renderer", "nux-renderer/renderer-vulkan"]
+"renderer-webgpu" = ["dep:nux-renderer", "nux-renderer/renderer-webgpu"]
+"renderer-webgl2" = ["dep:nux-renderer", "nux-renderer/renderer-webgl2"]
+"ore-metal-authored-msl" = ["scripting", "nux-scripting/apple-authored-msl", "dep:nux-ore-metal", "dep:objc2", "dep:objc2-metal"]
+"android-authored-wgsl" = ["scripting", "nux-scripting/android-authored-wgsl"]
+"threading" = ["nux-runtime/threading"]
+"scripting-luau" = ["nux-engine/scripting-luau", "nux-scripting?/luau"]
+"scripting" = ["scripting-luau", "dep:nux-scripting"]
+
+[dependencies]
+"anyhow" = { "version" = "1" }
+"nux-engine" = { "path" = "../nux-engine", "default-features" = false }
+"nux-riv-convert" = { "path" = "../nux-riv-convert" }
+"nux-binary" = { "path" = "../nux-binary" }
+"nux-image-codec" = { "path" = "../nux-image-codec" }
+"nux-render-api" = { "path" = "../nux-render-api" }
+"nux-renderer" = { "path" = "../nux-renderer", "optional" = true, "default-features" = false }
+"nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
+"nux-schema" = { "path" = "../nux-schema" }
+"nux-scripting" = { "path" = "../nux-scripting", "optional" = true, "default-features" = false }
+"sha2" = { "version" = "0.10" }
+
+[dev-dependencies]
+"nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false }
+"nux-renderer" = { "path" = "../nux-renderer", "default-features" = false }
+"nux-luau-common" = { "path" = "../nux-luau-common" }
+"nux-luau-compiler" = { "path" = "../nux-luau-compiler" }
+"ed25519-dalek" = { "version" = "2", "default-features" = false, "features" = ["std"] }
+"nux" = { "path" = "../nux", "default-features" = false, "features" = ["scripting"] }
+"nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
+"nux-binary" = { "path" = "../nux-binary", "features" = ["test-support"] }
+"nux-render-stream" = { "path" = "../nux-render-stream" }
+"nux-schema" = { "path" = "../nux-schema" }
+"serde_json" = { "version" = "1" }
+"runtime-test-support" = { "path" = "../runtime-test-support" }
+
+[target."cfg(any(target_os = \"ios\", target_os = \"macos\"))".dependencies]
+"nux-ore-metal" = { "path" = "../nux-ore-metal", "optional" = true }
+"objc2" = { "version" = "0.6.4", "optional" = true }
+"objc2-metal" = { "version" = "0.3.2", "optional" = true, "default-features" = false, "features" = ["MTLAllocation", "MTLCommandQueue", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes"] }

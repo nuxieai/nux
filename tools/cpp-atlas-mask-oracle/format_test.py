@@ -54,7 +54,7 @@ EXPORTER = pathlib.Path(__file__).with_name("runtime-src") / "main.cpp"
 BUILD_SCRIPT = pathlib.Path(__file__).with_name("build.sh")
 README = pathlib.Path(__file__).with_name("README.md")
 RUNTIME_PATCH = pathlib.Path(__file__).with_name("runtime.patch")
-RUST_RENDERER = ROOT / "crates" / "nuxie-renderer" / "src" / "lib.rs"
+RUST_RENDERER = ROOT / "crates" / "nux-renderer" / "src" / "lib.rs"
 STROKES_ROUND_STREAM = ROOT / "fixtures" / "renderer" / "streams" / "gm" / "strokes_round.rive-stream"
 TRICKY_CUBIC_STROKES_STREAM = ROOT / "fixtures" / "renderer" / "streams" / "gm" / "trickycubicstrokes.rive-stream"
 WIDE_BUTT_CAPS_STREAM = ROOT / "fixtures" / "renderer" / "streams" / "gm" / "widebuttcaps.rive-stream"
@@ -3145,7 +3145,7 @@ frame
         build = BUILD_SCRIPT.read_text()
         rust = RUST_RENDERER.read_text()
         readme = README.read_text()
-        placement = (ROOT / "crates/nuxie-renderer/src/atlas_placement_oracle.rs").read_text()
+        placement = (ROOT / "crates/nux-renderer/src/atlas_placement_oracle.rs").read_text()
         for fragment in (
             '"large-feather-cusp"',
             '"large-feather-shapes-cusp"',

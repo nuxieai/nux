@@ -35,7 +35,7 @@ pub unsafe extern "C" fn nux_product_file_import_configured(
             config,
             out_file,
             out_result,
-            nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared(),
+            nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared(),
         )
     }
 }

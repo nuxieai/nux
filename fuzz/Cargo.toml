@@ -15,11 +15,11 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 nux-engine = { path = "../crates/nux-engine" }
 nux-riv-convert = { path = "../crates/nux-riv-convert" }
-nuxie-binary = { path = "../crates/nuxie-binary" }
-nuxie-luau-vm = { path = "../crates/nuxie-luau-vm" }
-nuxie-render-api = { path = "../crates/nuxie-render-api" }
-nuxie-script-signature = { path = "../crates/nuxie-script-signature" }
-nuxie-scripting = { path = "../crates/nuxie-scripting" }
+nux-binary = { path = "../crates/nux-binary" }
+nux-luau-vm = { path = "../crates/nux-luau-vm" }
+nux-render-api = { path = "../crates/nux-render-api" }
+nux-script-signature = { path = "../crates/nux-script-signature" }
+nux-scripting = { path = "../crates/nux-scripting" }
 
 [lib]
 path = "src/lib.rs"

@@ -643,7 +643,7 @@ class PipelineContractTests(unittest.TestCase):
             text=True,
         ).stdout
         for expected in (
-            "NuxieRuntimeAndroid.zip",
+            "NuxRuntimeAndroid.zip",
             RELEASE_TAG,
             "Rust".lower(),
             "1.94.1",
@@ -663,7 +663,7 @@ class PipelineContractTests(unittest.TestCase):
             [sys.executable, str(REPO_ROOT / "tools/android_runtime_contract.py"), "release-tag"],
             check=True, capture_output=True, text=True,
         ).stdout.strip()
-        self.assertEqual(tag, "android-runtime-v1.3.0")
+        self.assertEqual(tag, "android-runtime-v0.1.0")
         with tempfile.TemporaryDirectory() as directory:
             rejected = subprocess.run(
                 [str(REPO_ROOT / "tools/publish-nux-capi-android-release.sh"),
@@ -910,9 +910,9 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
                 (lambda r: r["invocation"].update(platform="macos"), "must execute on 'linux'"),
                 (lambda r: r["hostAdmission"].update(owner=""), "missing verified hostAdmission\\.owner"),
                 (lambda r: r.pop("outputs"), "missing outputs map"),
-                (lambda r: r["outputs"].pop("products/NuxieRuntimeAndroid.zip"), "differ from expected 4 assets"),
+                (lambda r: r["outputs"].pop("products/NuxRuntimeAndroid.zip"), "differ from expected 4 assets"),
                 (lambda r: r["outputs"].update({"products/extra.bin": "a" * 64}), "differ from expected 4 assets"),
-                (lambda r: r["outputs"].update({"products/NuxieRuntimeAndroid.zip": "not-a-sha"}), "SHA-256"),
+                (lambda r: r["outputs"].update({"products/NuxRuntimeAndroid.zip": "not-a-sha"}), "SHA-256"),
             ):
                 with self.subTest(pattern=pattern):
                     bad = copy.deepcopy(report_data)

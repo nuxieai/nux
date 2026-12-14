@@ -10,10 +10,10 @@ fn var(bytes: &mut Vec<u8>, mut value: u64) {
     }
 }
 fn key(kind: &str, name: &str) -> u16 {
-    let d = nuxie_schema::definition_by_name(kind).unwrap();
+    let d = nux_schema::definition_by_name(kind).unwrap();
     std::iter::once(d.name)
         .chain(d.ancestors.iter().copied())
-        .filter_map(nuxie_schema::definition_by_name)
+        .filter_map(nux_schema::definition_by_name)
         .flat_map(|d| d.properties)
         .find(|p| p.name == name)
         .unwrap()
@@ -23,7 +23,7 @@ fn key(kind: &str, name: &str) -> u16 {
 fn object(bytes: &mut Vec<u8>, kind: &str, body: impl FnOnce(&mut Vec<u8>)) {
     var(
         bytes,
-        nuxie_schema::definition_by_name(kind)
+        nux_schema::definition_by_name(kind)
             .unwrap()
             .type_key
             .int

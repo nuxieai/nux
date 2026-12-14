@@ -16,4 +16,4 @@ dsym="$bin.dSYM/Contents/Resources/DWARF/$(basename "$bin")"
 samply record --save-only --unstable-presymbolicate -r 4000 -o "$out/$name.json.gz" -- \
   "$bin" run --scripts "$scripts" --vm "$vm" --filter "$filter" --runs 1 > "$out/$name.run.txt" 2>&1
 python3 "$here/prof_ops.py" "$out/$name.json.gz" "$(basename "$bin")" "$dsym" \
-  "$here/../../../crates/nuxie-luau-vm/src/interp.rs" --top "${TOP:-25}" | tee "$out/$name.txt"
+  "$here/../../../crates/nux-luau-vm/src/interp.rs" --top "${TOP:-25}" | tee "$out/$name.txt"

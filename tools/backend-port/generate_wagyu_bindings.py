@@ -357,8 +357,8 @@ def main() -> None:
     parser.add_argument("--repo-root", required=True, type=Path)
     args = parser.parse_args()
     repo = args.repo_root.resolve()
-    source = repo / "crates/nuxie-renderer/src/mechanical_port/webgpu/source"
-    output = repo / "crates/nuxie-renderer/src/mechanical_port/webgpu"
+    source = repo / "crates/nux-renderer/src/mechanical_port/webgpu/source"
+    output = repo / "crates/nux-renderer/src/mechanical_port/webgpu"
     with tempfile.TemporaryDirectory() as temporary:
         include = Path(temporary) / "include/webgpu"
         include.mkdir(parents=True)

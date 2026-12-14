@@ -1,15 +1,15 @@
 //! Same-input SRIV cache validation on a real Metal device. No C++ oracle claim.
 #[cfg(target_os = "macos")]
 mod apple {
-    use nuxie_render_api::{
+    use nux_render_api::{
         serialized_replay::{replay_serialized_commands, SerializedReplayHooks},
         *,
     };
-    use nuxie_renderer::{
+    use nux_renderer::{
         NativeMetalContextOptions, NativeMetalFactory, NativeMetalFrame, RenderMode,
         ShaderCompilationMode,
     };
-    use nuxie_sriv::{parse_sriv, OpKind, Value};
+    use nux_sriv::{parse_sriv, OpKind, Value};
     use objc2_metal::MTLDevice;
     use pixel_compare::{compare, RgbaImage, Tolerance};
     use sha2::{Digest, Sha256};

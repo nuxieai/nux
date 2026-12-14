@@ -1017,19 +1017,19 @@ fn c_api_register_model3d_artboard_advance_changed_and_cross_step_orbit() {
     );
 
     // Build a scene with an orbitable Model3d + an animated ShaderDrawable via player driver.
-    let mut b = nuxie::engine::NxcbBuilder::new();
-    b.create(1, 409, Some(nuxie::engine::ObjectRef::Loaded(0)), None)
-        .create(2, 61000, Some(nuxie::engine::ObjectRef::Id(1)), None) // LayoutCssStyle
-        .set_unsigned(nuxie::engine::ObjectRef::Id(2), 61000, 1) // DISPLAY = flex
-        .set_unsigned(nuxie::engine::ObjectRef::Id(2), 61021, 1) // WIDTH_KIND = px
-        .set_number(nuxie::engine::ObjectRef::Id(2), 61022, 200.0)
-        .set_unsigned(nuxie::engine::ObjectRef::Id(2), 61024, 1) // HEIGHT_KIND = px
-        .set_number(nuxie::engine::ObjectRef::Id(2), 61025, 200.0)
-        .create(3, 63014, Some(nuxie::engine::ObjectRef::Id(1)), None) // Model3d
-        .set_asset(nuxie::engine::ObjectRef::Id(3), 63060, name)
-        .set_bool(nuxie::engine::ObjectRef::Id(3), 63065, true) // orbitEnabled
-        .create(4, 63000, Some(nuxie::engine::ObjectRef::Id(1)), None) // ShaderDrawable
-        .set_asset(nuxie::engine::ObjectRef::Id(4), 63000, shader_name);
+    let mut b = nux::engine::NxcbBuilder::new();
+    b.create(1, 409, Some(nux::engine::ObjectRef::Loaded(0)), None)
+        .create(2, 61000, Some(nux::engine::ObjectRef::Id(1)), None) // LayoutCssStyle
+        .set_unsigned(nux::engine::ObjectRef::Id(2), 61000, 1) // DISPLAY = flex
+        .set_unsigned(nux::engine::ObjectRef::Id(2), 61021, 1) // WIDTH_KIND = px
+        .set_number(nux::engine::ObjectRef::Id(2), 61022, 200.0)
+        .set_unsigned(nux::engine::ObjectRef::Id(2), 61024, 1) // HEIGHT_KIND = px
+        .set_number(nux::engine::ObjectRef::Id(2), 61025, 200.0)
+        .create(3, 63014, Some(nux::engine::ObjectRef::Id(1)), None) // Model3d
+        .set_asset(nux::engine::ObjectRef::Id(3), 63060, name)
+        .set_bool(nux::engine::ObjectRef::Id(3), 63065, true) // orbitEnabled
+        .create(4, 63000, Some(nux::engine::ObjectRef::Id(1)), None) // ShaderDrawable
+        .set_asset(nux::engine::ObjectRef::Id(4), 63000, shader_name);
     let nxcb = b.finish();
 
     struct OneShotDriver {

@@ -158,7 +158,7 @@ pub struct NuxSemanticSnapshot {
     /// At most `MAX_SCROLL_REGIONS`.
     regions: Vec<ScrollRegion>,
     /// nux-engine scroll region handles parallel to `regions` for `EngineOccurrence`.
-    engine_scroll_ids: Vec<nuxie::engine::ScrollId>,
+    engine_scroll_ids: Vec<nux::engine::ScrollId>,
 }
 
 #[repr(C)]
@@ -396,7 +396,7 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
                 Ok(nodes) => nodes,
                 Err(status) => return status,
             };
-            let engine_scroll_ids: Vec<nuxie::engine::ScrollId> =
+            let engine_scroll_ids: Vec<nux::engine::ScrollId> =
                 engine_regions.iter().map(|r| r.scroll_id).collect();
             let regions: Vec<ScrollRegion> = engine_regions
                 .into_iter()
@@ -606,10 +606,8 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_text_run(
                         NuxStatus::NotFound
                     }
                 }
-                Err(nuxie::engine::EngineTextGeometryError::NotFound) => NuxStatus::NotFound,
-                Err(nuxie::engine::EngineTextGeometryError::Ambiguous) => {
-                    NuxStatus::InvalidArgument
-                }
+                Err(nux::engine::EngineTextGeometryError::NotFound) => NuxStatus::NotFound,
+                Err(nux::engine::EngineTextGeometryError::Ambiguous) => NuxStatus::InvalidArgument,
             };
         }
         NuxStatus::NotFound

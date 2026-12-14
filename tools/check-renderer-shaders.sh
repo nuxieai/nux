@@ -2,8 +2,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-committed="$root/crates/nuxie-renderer/src/generated"
-work="$(mktemp -d "${TMPDIR:-/tmp}/nuxie-renderer-shaders.XXXXXX")"
+committed="$root/crates/nux-renderer/src/generated"
+work="$(mktemp -d "${TMPDIR:-/tmp}/nux-renderer-shaders.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 expected_module_count="66"

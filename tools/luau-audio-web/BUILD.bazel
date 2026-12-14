@@ -8,21 +8,21 @@ rust_shared_library(
     crate_root = "src/lib.rs",
     srcs = ["src/lib.rs"],
     edition = "2024",
-    deps = ["//crates/nuxie-scripting:nuxie-scripting__publisher"],
+    deps = ["//crates/nux-scripting:nux-scripting__publisher"],
 )
 
 _probe_deps = select({
     "//bazel:wasm": [
-        "//crates/nuxie-scripting:nuxie-scripting__webgl2",
-        "//crates/nuxie-runtime:nuxie-runtime__webgl2",
-        "//crates/nuxie-luau-common:nuxie-luau-common__webgl2",
-        "//crates/nuxie-luau-compiler:nuxie-luau-compiler__webgl2",
+        "//crates/nux-scripting:nux-scripting__webgl2",
+        "//crates/nux-runtime:nux-runtime__webgl2",
+        "//crates/nux-luau-common:nux-luau-common__webgl2",
+        "//crates/nux-luau-compiler:nux-luau-compiler__webgl2",
     ],
     "//conditions:default": [
-        "//crates/nuxie-scripting:nuxie-scripting",
-        "//crates/nuxie-runtime:nuxie-runtime",
-        "//crates/nuxie-luau-common:nuxie-luau-common",
-        "//crates/nuxie-luau-compiler:nuxie-luau-compiler",
+        "//crates/nux-scripting:nux-scripting",
+        "//crates/nux-runtime:nux-runtime",
+        "//crates/nux-luau-common:nux-luau-common",
+        "//crates/nux-luau-compiler:nux-luau-compiler",
     ],
 }) + ["@runtime_crates//:serde_json", "@runtime_crates//:wasm-bindgen"]
 

@@ -27,7 +27,7 @@ use crate::text::text_engine::{
     LineMetrics, Paragraph, TextRun, Unichar, fallback_proc, fallback_proc_enabled,
     note_fallback_call,
 };
-use nuxie_render_api::ColorInt;
+use nux_render_api::ColorInt;
 
 // Diagnostic counter of real HarfRust shaping calls, scoped to each thread.
 thread_local! {
@@ -487,10 +487,10 @@ impl HbFont {
     }
 
     pub fn decode_owned(bytes: Vec<u8>) -> Option<FontRef> {
-        Self::from_decoded_font(nuxie_render_api::decode_font_owned_bytes(bytes).ok()?)
+        Self::from_decoded_font(nux_render_api::decode_font_owned_bytes(bytes).ok()?)
     }
 
-    pub fn from_decoded_font(decoded: nuxie_render_api::DecodedFont) -> Option<FontRef> {
+    pub fn from_decoded_font(decoded: nux_render_api::DecodedFont) -> Option<FontRef> {
         let bytes = decoded.into_bytes();
         ShapingFont::from_index(&bytes, 0).ok()?;
         OutlineFont::from_index(&bytes, 0).ok()?;

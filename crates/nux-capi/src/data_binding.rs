@@ -312,8 +312,8 @@ pub const NUX_VIEW_MODEL_AUTHORED_INSTANCE_VIEW_V3_MIN_SIZE: usize =
         + std::mem::size_of::<NuxStringView>();
 
 pub(super) fn build_catalog_from_bytes(bytes: &[u8]) -> Result<NuxViewModelCatalog, NuxStatus> {
-    let file = nuxie_binary::read_runtime_file_with_scripting(bytes)
-        .map_err(|_| NuxStatus::ImportError)?;
+    let file =
+        nux_binary::read_runtime_file_with_scripting(bytes).map_err(|_| NuxStatus::ImportError)?;
     let source_schemas = file.view_models();
     if source_schemas.len() > MAX_CATALOG_ITEMS {
         return Err(NuxStatus::LimitExceeded);

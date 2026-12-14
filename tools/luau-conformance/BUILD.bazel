@@ -28,7 +28,7 @@ rust_binary(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-luau-ast:nuxie-luau-ast", "//crates/nuxie-luau-bytecode:nuxie-luau-bytecode", "//crates/nuxie-luau-common:nuxie-luau-common", "//crates/nuxie-luau-compiler:nuxie-luau-compiler", "//crates/nuxie-luau-vm:nuxie-luau-vm"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast", "//crates/nux-luau-bytecode:nux-luau-bytecode", "//crates/nux-luau-common:nux-luau-common", "//crates/nux-luau-compiler:nux-luau-compiler", "//crates/nux-luau-vm:nux-luau-vm"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luau-conformance"),
     rustc_env = dict({"CARGO_PKG_NAME": "luau-conformance"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -42,7 +42,7 @@ rust_binary(
     edition = "2024",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = ["//crates/nuxie-luau-ast:nuxie-luau-ast__test", "//crates/nuxie-luau-bytecode:nuxie-luau-bytecode__test", "//crates/nuxie-luau-common:nuxie-luau-common__test", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__test", "//crates/nuxie-luau-vm:nuxie-luau-vm__test"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast__test", "//crates/nux-luau-bytecode:nux-luau-bytecode__test", "//crates/nux-luau-common:nux-luau-common__test", "//crates/nux-luau-compiler:nux-luau-compiler__test", "//crates/nux-luau-vm:nux-luau-vm__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luau-conformance"),
     rustc_env = dict({"CARGO_PKG_NAME": "luau-conformance"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -65,7 +65,7 @@ rust_binary(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-ast:nuxie-luau-ast__host", "//crates/nuxie-luau-bytecode:nuxie-luau-bytecode__host", "//crates/nuxie-luau-common:nuxie-luau-common__host", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__host", "//crates/nuxie-luau-vm:nuxie-luau-vm__host"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast__host", "//crates/nux-luau-bytecode:nux-luau-bytecode__host", "//crates/nux-luau-common:nux-luau-common__host", "//crates/nux-luau-compiler:nux-luau-compiler__host", "//crates/nux-luau-vm:nux-luau-vm__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luau-conformance"),
     rustc_env = dict({"CARGO_PKG_NAME": "luau-conformance"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -79,7 +79,7 @@ rust_binary(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-ast:nuxie-luau-ast__editor", "//crates/nuxie-luau-bytecode:nuxie-luau-bytecode__editor", "//crates/nuxie-luau-common:nuxie-luau-common__editor", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__editor", "//crates/nuxie-luau-vm:nuxie-luau-vm__editor"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast__editor", "//crates/nux-luau-bytecode:nux-luau-bytecode__editor", "//crates/nux-luau-common:nux-luau-common__editor", "//crates/nux-luau-compiler:nux-luau-compiler__editor", "//crates/nux-luau-vm:nux-luau-vm__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luau-conformance"),
     rustc_env = dict({"CARGO_PKG_NAME": "luau-conformance"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -93,7 +93,7 @@ rust_binary(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-ast:nuxie-luau-ast__publisher", "//crates/nuxie-luau-bytecode:nuxie-luau-bytecode__publisher", "//crates/nuxie-luau-common:nuxie-luau-common__publisher", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__publisher", "//crates/nuxie-luau-vm:nuxie-luau-vm__publisher"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast__publisher", "//crates/nux-luau-bytecode:nux-luau-bytecode__publisher", "//crates/nux-luau-common:nux-luau-common__publisher", "//crates/nux-luau-compiler:nux-luau-compiler__publisher", "//crates/nux-luau-vm:nux-luau-vm__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luau-conformance"),
     rustc_env = dict({"CARGO_PKG_NAME": "luau-conformance"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -107,7 +107,7 @@ rust_binary(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-ast:nuxie-luau-ast__webgpu", "//crates/nuxie-luau-bytecode:nuxie-luau-bytecode__webgpu", "//crates/nuxie-luau-common:nuxie-luau-common__webgpu", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__webgpu", "//crates/nuxie-luau-vm:nuxie-luau-vm__webgpu"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast__webgpu", "//crates/nux-luau-bytecode:nux-luau-bytecode__webgpu", "//crates/nux-luau-common:nux-luau-common__webgpu", "//crates/nux-luau-compiler:nux-luau-compiler__webgpu", "//crates/nux-luau-vm:nux-luau-vm__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luau-conformance"),
     rustc_env = dict({"CARGO_PKG_NAME": "luau-conformance"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -121,7 +121,7 @@ rust_binary(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-ast:nuxie-luau-ast__webgl2", "//crates/nuxie-luau-bytecode:nuxie-luau-bytecode__webgl2", "//crates/nuxie-luau-common:nuxie-luau-common__webgl2", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__webgl2", "//crates/nuxie-luau-vm:nuxie-luau-vm__webgl2"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast__webgl2", "//crates/nux-luau-bytecode:nux-luau-bytecode__webgl2", "//crates/nux-luau-common:nux-luau-common__webgl2", "//crates/nux-luau-compiler:nux-luau-compiler__webgl2", "//crates/nux-luau-vm:nux-luau-vm__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luau-conformance"),
     rustc_env = dict({"CARGO_PKG_NAME": "luau-conformance"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -135,7 +135,7 @@ rust_binary(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-ast:nuxie-luau-ast__apple", "//crates/nuxie-luau-bytecode:nuxie-luau-bytecode__apple", "//crates/nuxie-luau-common:nuxie-luau-common__apple", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__apple", "//crates/nuxie-luau-vm:nuxie-luau-vm__apple"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast__apple", "//crates/nux-luau-bytecode:nux-luau-bytecode__apple", "//crates/nux-luau-common:nux-luau-common__apple", "//crates/nux-luau-compiler:nux-luau-compiler__apple", "//crates/nux-luau-vm:nux-luau-vm__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luau-conformance"),
     rustc_env = dict({"CARGO_PKG_NAME": "luau-conformance"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -149,7 +149,7 @@ rust_binary(
     edition = "2024",
     version = "0.1.0",
     crate_features = [],
-    deps = ["//crates/nuxie-luau-ast:nuxie-luau-ast__android", "//crates/nuxie-luau-bytecode:nuxie-luau-bytecode__android", "//crates/nuxie-luau-common:nuxie-luau-common__android", "//crates/nuxie-luau-compiler:nuxie-luau-compiler__android", "//crates/nuxie-luau-vm:nuxie-luau-vm__android"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast__android", "//crates/nux-luau-bytecode:nux-luau-bytecode__android", "//crates/nux-luau-common:nux-luau-common__android", "//crates/nux-luau-compiler:nux-luau-compiler__android", "//crates/nux-luau-vm:nux-luau-vm__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/luau-conformance"),
     rustc_env = dict({"CARGO_PKG_NAME": "luau-conformance"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

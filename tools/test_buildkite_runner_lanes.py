@@ -52,7 +52,7 @@ class LaneTests(unittest.TestCase):
         android = graph['steps'][-1]
         self.assertEqual(android['agents']['nuxie-platform'], 'linux')
         self.assertEqual(android['if'], 'build.source == "schedule"')
-        self.assertIn('target/nux-capi-android/NuxieRuntimeAndroid*', android['artifact_paths'])
+        self.assertIn('target/nux-capi-android/NuxRuntimeAndroid*', android['artifact_paths'])
         self.assertEqual(self.execute(android), [
             ['tools/bazel/install.sh'], ['make', 'nux-capi-android-contract-test', 'nux-capi-android'],
         ])
@@ -103,12 +103,12 @@ class LaneTests(unittest.TestCase):
                 group = next(call for call in calls if call[0] == 'tools/report-all.sh')
                 checks = dict(zip(group[2::2], group[3::2]))
                 self.assertEqual(checks['workspace tests with the C++ oracle'],
-                                 "make test TEST_ARGS='--exclude nuxie-renderer'")
+                                 "make test TEST_ARGS='--exclude nux-renderer'")
                 self.assertEqual(checks['format and check'], 'make fmt-check check')
                 # Only setup precedes the group, so no cheap check can stop the suite.
                 before = calls[:calls.index(group)]
                 self.assertEqual([call for call in before if call[0] == 'make'], [['make', 'fixtures']])
-                self.assertIn(['make', 'test', 'TEST_ARGS=--exclude nuxie-renderer'], calls)
+                self.assertIn(['make', 'test', 'TEST_ARGS=--exclude nux-renderer'], calls)
                 self.assertNotIn('tools/bazel/runtime.py', [call[0] for call in calls])
 
     def test_half_activation_and_unknown_settings_fail_before_dispatch(self):

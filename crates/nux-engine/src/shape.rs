@@ -10,7 +10,7 @@ use nux_kernels::math::{
     aabb::Aabb, circle_constant::CIRCLE_CONSTANT, contour_measure::ContourMeasureIter,
     mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D,
 };
-use nuxie_render_api::{
+use nux_render_api::{
     BlendMode, ColorInt, Factory, FillRule, PaintVertex, RenderPaint, RenderPaintStyle, RenderPath,
     RenderShader, StrokeCap, StrokeJoin,
 };
@@ -1889,9 +1889,9 @@ fn sync_render_paint(paint: &mut PaintEntry, opacity: f32, factory: &mut dyn Fac
         };
         rp.shader(Some(shader.as_ref()));
         if let Some(xf) = g.shader_transform {
-            rp.shader_transform(nuxie_render_api::Mat2D(*xf.values()));
+            rp.shader_transform(nux_render_api::Mat2D(*xf.values()));
         } else {
-            rp.shader_transform(nuxie_render_api::Mat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            rp.shader_transform(nux_render_api::Mat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
         }
         paint.render_shader = Some(shader);
     } else {

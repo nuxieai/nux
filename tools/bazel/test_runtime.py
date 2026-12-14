@@ -38,14 +38,14 @@ class RuntimeBuildTest(unittest.TestCase):
         return manifest
 
     def test_run_stays_with_bazel_instead_of_querying_and_executing_locally(self):
-        manifest = self.package("nuxie-codegen", library=False)
+        manifest = self.package("nux-codegen", library=False)
         packages = collect_packages([manifest])
         with patch.object(runtime, "packages_from_workspace", return_value=packages), \
                 patch.object(runtime, "bazel_command", return_value=["bazel"]), \
                 patch.object(runtime, "pool_run_enabled", return_value=True), \
                 patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(returncode=7)) as run, \
                 patch.object(runtime.subprocess, "check_output", return_value=""), \
-                patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["runtime.py", "run", "-p", "nuxie-codegen", "--", "--help"]):
+                patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["runtime.py", "run", "-p", "nux-codegen", "--", "--help"]):
             self.assertEqual(runtime.main(), 7)
             args = run.call_args.args[0]
             self.assertEqual(args[3:5], ["bazel", "run"])
@@ -53,7 +53,7 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertEqual(args[-2:], ["--", "--help"])
 
     def test_remote_run_publishes_the_executed_binary_for_following_reports(self):
-        retained = self.root / "retained/nuxie-codegen__bin"
+        retained = self.root / "retained/nux-codegen__bin"
         retained.parent.mkdir(); retained.write_bytes(b"remote executable"); retained.chmod(0o755)
         with patch.object(runtime, "packages_from_workspace", return_value={}), \
                 patch.object(runtime, "materialize", return_value=["//silver:lib", "//silver:bin"]), \
@@ -61,16 +61,16 @@ class RuntimeBuildTest(unittest.TestCase):
                 patch.object(runtime, "pool_run_enabled", return_value=True), \
                 patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, \
                 patch.object(runtime.subprocess, "check_output", return_value=str(retained)), \
-                patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["runtime.py", "run", "-p", "nuxie-codegen", "--", "--help"]):
+                patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["runtime.py", "run", "-p", "nux-codegen", "--", "--help"]):
             self.assertEqual(runtime.main(), 0)
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0][4], "run")
-        self.assertEqual((self.root / "target/debug/nuxie-codegen__bin").read_bytes(), b"remote executable")
-        self.assertTrue(os.access(self.root / "target/debug/nuxie-codegen__bin", os.X_OK))
+        self.assertEqual((self.root / "target/debug/nux-codegen__bin").read_bytes(), b"remote executable")
+        self.assertTrue(os.access(self.root / "target/debug/nux-codegen__bin", os.X_OK))
 
     def test_codegen_declares_its_complete_fixture_inputs_and_output(self):
         font = self.root / "fixture.ttf"; font.write_bytes(b"font")
-        options = runtime.command_options(["run", "-p", "nuxie-codegen"])
+        options = runtime.command_options(["run", "-p", "nux-codegen"])
         result = runtime.run_io(options, ["fixture", "--name", "text-style-feature",
                                          "--font", str(font), "--out", "/tmp/runtime-probe.riv"])
         self.assertEqual(result["inputs"], [str(font)])
@@ -78,7 +78,7 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertEqual(result["platform"], "portable")
 
     def test_codegen_schema_and_callback_contracts_include_directories(self):
-        options = runtime.command_options(["run", "-p", "nuxie-codegen"])
+        options = runtime.command_options(["run", "-p", "nux-codegen"])
         schema = runtime.run_io(options, ["--defs", "defs/upstream", "--extensions", "defs/nuxie", "--out", "generated.rs"])
         self.assertEqual(set(schema["inputs"]), {str(self.root / "defs/upstream"), str(self.root / "defs/nuxie")})
         callbacks = runtime.run_io(options, ["changed-callbacks", "--headers", "headers", "--out", "callbacks.rs"])
@@ -89,8 +89,8 @@ class RuntimeBuildTest(unittest.TestCase):
             ("golden-compare", None, ["--corpus", "/tmp/cases/corpus.toml"]),
             ("pixel-compare", "generate-corpus-r", ["/tmp/corpus-root"]),
             ("nux-capi", "video_apple", []),
-            ("nuxie-codegen", None, ["new-subcommand", "--out", "result"]),
-            ("nuxie-codegen", None, ["--defs", "defs", "--out", "result", "--new-input", "/tmp/input"]),
+            ("nux-codegen", None, ["new-subcommand", "--out", "result"]),
+            ("nux-codegen", None, ["--defs", "defs", "--out", "result", "--new-input", "/tmp/input"]),
         ):
             options = runtime.command_options(["run", "-p", package] + (["--bin", selector] if selector else []))
             with self.subTest(package=package, selector=selector):
@@ -126,7 +126,7 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertEqual(calls[-1][1:], ["--corpus", str(corpus)])
 
     def test_llvm_temporary_directory_expansion_matches_the_declared_destination(self):
-        options = runtime.command_options(["run", "-p", "nuxie-codegen"])
+        options = runtime.command_options(["run", "-p", "nux-codegen"])
         with patch.dict(os.environ, {"LLVM_PROFILE_FILE":"%t/run-%p.profraw", "TMPDIR":str(self.root)}, clear=True):
             flags = runtime.run_environment()
             output = runtime.run_io(options, ["--help"])["outputs"][0]
@@ -134,7 +134,7 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertTrue(output["pattern"])
 
     def test_null_output_is_a_sink_on_the_worker(self):
-        options = runtime.command_options(["run", "-p", "nuxie-codegen"])
+        options = runtime.command_options(["run", "-p", "nux-codegen"])
         with patch.dict(os.environ, {"LLVM_PROFILE_FILE":os.devnull}, clear=True):
             self.assertEqual(runtime.run_io(options, ["--defs", "defs", "--out", os.devnull])["outputs"], [])
 
@@ -182,19 +182,19 @@ class RuntimeBuildTest(unittest.TestCase):
                 query.assert_not_called()
 
     def test_workspace_check_declares_metal_product_placement(self):
-        renderer = self.package('nuxie-renderer', '[features]\ndefault = ["native-metal-experimental"]\nnative-metal-experimental = []\n')
+        renderer = self.package('nux-renderer', '[features]\ndefault = ["native-metal-experimental"]\nnative-metal-experimental = []\n')
         portable = self.package('portable')
         packages = collect_packages([renderer, portable])
         labels = runtime.materialize(runtime.command_options(['check', '--workspace']), packages)
         builds = {label.split(':')[-1]: (self.root / label[2:].split(':')[0] / 'BUILD.bazel').read_text()
                   for label in labels}
-        self.assertIn('name = "nuxie-renderer",\n    tags = ["requires-macos"],', builds['nuxie-renderer'])
+        self.assertIn('name = "nux-renderer",\n    tags = ["requires-macos"],', builds['nux-renderer'])
         self.assertNotIn('requires-macos', builds['portable'])
 
     def test_failed_remote_program_still_publishes_its_newly_built_executable(self):
-        retained = self.root / "retained/nuxie-codegen__bin"
+        retained = self.root / "retained/nux-codegen__bin"
         retained.parent.mkdir(); retained.write_bytes(b"new remote validator"); retained.chmod(0o755)
-        destination = self.root / "target/debug/nuxie-codegen__bin"
+        destination = self.root / "target/debug/nux-codegen__bin"
         destination.parent.mkdir(parents=True); destination.write_bytes(b"previous validator")
         with patch.object(runtime, "packages_from_workspace", return_value={}), \
                 patch.object(runtime, "materialize", return_value=["//silver:lib", "//silver:bin"]), \
@@ -202,7 +202,7 @@ class RuntimeBuildTest(unittest.TestCase):
                 patch.object(runtime, "pool_run_enabled", return_value=True), \
                 patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(returncode=7)), \
                 patch.object(runtime.subprocess, "check_output", return_value=str(retained)), \
-                patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["runtime.py", "run", "-p", "nuxie-codegen", "--", "--help"]):
+                patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["runtime.py", "run", "-p", "nux-codegen", "--", "--help"]):
             self.assertEqual(runtime.main(), 7)
         self.assertEqual(destination.read_bytes(),b"new remote validator")
 
@@ -238,33 +238,33 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertEqual({label.split(":")[1] for label in labels}, {"core__unit_test", "core__test_stroke"})
 
     def test_oracle_tests_run_in_their_own_target_beside_the_unit_tests(self):
-        manifest = self.package("nuxie-runtime")
+        manifest = self.package("nux-runtime")
         (manifest.parent / "tests").mkdir()
         (manifest.parent / "tests/stroke.rs").write_text("#[test] fn strokes() {}\n")
         packages = collect_packages([manifest])
 
         def selected(*arguments):
-            labels = runtime.materialize(runtime.command_options(["test", "-p", "nuxie-runtime", *arguments]), packages)
+            labels = runtime.materialize(runtime.command_options(["test", "-p", "nux-runtime", *arguments]), packages)
             return {label.split(":")[1] for label in labels}
 
-        unit = {"nuxie-runtime__unit_test", "nuxie-runtime__oracle_test"}
-        self.assertEqual(selected(), unit | {"nuxie-runtime__test_stroke"})
+        unit = {"nux-runtime__unit_test", "nux-runtime__oracle_test"}
+        self.assertEqual(selected(), unit | {"nux-runtime__test_stroke"})
         self.assertEqual(selected("--lib"), unit)
-        self.assertEqual(selected("--lib", "--test", "stroke"), unit | {"nuxie-runtime__test_stroke"})
+        self.assertEqual(selected("--lib", "--test", "stroke"), unit | {"nux-runtime__test_stroke"})
         # A filter reaches a test in either target.
         self.assertEqual(selected("--lib", "--", "some_test_name"), unit)
         self.assertEqual(selected("--lib", "some_test_name"), unit)
         # A run that asks for ignored tests gets them all from the unit tests.
-        self.assertEqual(selected("--lib", "--", "--ignored"), {"nuxie-runtime__unit_test"})
-        self.assertEqual(selected("--lib", "--", "--include-ignored", "x"), {"nuxie-runtime__unit_test"})
-        build = (self.root / runtime.materialize(runtime.command_options(["test", "-p", "nuxie-runtime", "--lib"]), packages)[0][2:].split(":")[0] / "BUILD.bazel").read_text()
+        self.assertEqual(selected("--lib", "--", "--ignored"), {"nux-runtime__unit_test"})
+        self.assertEqual(selected("--lib", "--", "--include-ignored", "x"), {"nux-runtime__unit_test"})
+        build = (self.root / runtime.materialize(runtime.command_options(["test", "-p", "nux-runtime", "--lib"]), packages)[0][2:].split(":")[0] / "BUILD.bazel").read_text()
         rules = {rule.split('"')[1]: rule.split("\n)", 1)[0] for rule in build.split("rust_test(")[1:]}
-        oracle = rules["nuxie-runtime__oracle_test"]
-        self.assertIn('crate = ":nuxie-runtime__test"', oracle)
+        oracle = rules["nux-runtime__oracle_test"]
+        self.assertIn('crate = ":nux-runtime__test"', oracle)
         self.assertIn('args = ["--ignored"]', oracle)
         self.assertIn('rustc_flags = ["--cfg=nuxie_oracle_tests"]', oracle)
-        self.assertNotIn("args =", rules["nuxie-runtime__unit_test"])
-        self.assertNotIn("rustc_flags =", rules["nuxie-runtime__unit_test"])
+        self.assertNotIn("args =", rules["nux-runtime__unit_test"])
+        self.assertNotIn("rustc_flags =", rules["nux-runtime__unit_test"])
         # Other packages keep one unit test target.
         core = self.package("core")
         labels = runtime.materialize(runtime.command_options(["test", "-p", "core", "--lib"]), collect_packages([core]))
@@ -315,10 +315,10 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertIn(':dep"', (self.root / optional[0][2:].replace(":core", "/BUILD.bazel")).read_text())
 
     def test_a_test_built_with_a_metal_feature_declares_it_needs_a_mac(self):
-        renderer = self.package("nuxie-renderer", '[features]\nrenderer-metal = ["native-metal-experimental"]\nnative-metal-experimental = []\n')
+        renderer = self.package("nux-renderer", '[features]\nrenderer-metal = ["native-metal-experimental"]\nnative-metal-experimental = []\n')
         (renderer.parent / "tests").mkdir()
         (renderer.parent / "tests/pixels.rs").write_text("#[test] fn pixels() {}\n")
-        host = self.package("host", '[features]\nmetal = ["nuxie-renderer/renderer-metal"]\n[dependencies]\nnuxie-renderer = { path = "../nuxie-renderer" }\n')
+        host = self.package("host", '[features]\nmetal = ["nux-renderer/renderer-metal"]\n[dependencies]\nnux-renderer = { path = "../nux-renderer" }\n')
         other = self.package("other", '[features]\nmetal = []\n')
         packages = collect_packages([renderer, host, other])
 
@@ -330,24 +330,24 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertTrue(rules, package + " has tests")
             return {rule.split('"')[1]: 'tags = ["requires-macos"]' in rule for rule in rules}
 
-        self.assertEqual(tests(["-p", "nuxie-renderer", "--features", "renderer-metal"], "nuxie-renderer"),
-                         {"nuxie-renderer__unit_test": True, "nuxie-renderer__test_pixels": True})
-        self.assertEqual(tests(["-p", "nuxie-renderer"], "nuxie-renderer"),
-                         {"nuxie-renderer__unit_test": False, "nuxie-renderer__test_pixels": False})
+        self.assertEqual(tests(["-p", "nux-renderer", "--features", "renderer-metal"], "nux-renderer"),
+                         {"nux-renderer__unit_test": True, "nux-renderer__test_pixels": True})
+        self.assertEqual(tests(["-p", "nux-renderer"], "nux-renderer"),
+                         {"nux-renderer__unit_test": False, "nux-renderer__test_pixels": False})
         # Through a dependency's feature, and only for packages that reach it.
         both = ["-p", "host", "-p", "other", "--features", "metal"]
         self.assertEqual(tests(both, "host"), {"host__unit_test": True})
         self.assertEqual(tests(both, "other"), {"other__unit_test": False})
 
     def test_native_tools_do_not_widen_shipping_registry(self):
-        audio = self.package("nuxie-audio", '[features]\naudio-device = ["dep:cpal"]\n[dependencies]\ncpal = { version = "0.16", optional = true }\n')
-        capi = self.package("nux-capi", '[dependencies]\nnuxie-audio = { path = "../nuxie-audio" }\n')
+        audio = self.package("nux-audio", '[features]\naudio-device = ["dep:cpal"]\n[dependencies]\ncpal = { version = "0.16", optional = true }\n')
+        capi = self.package("nux-capi", '[dependencies]\nnux-audio = { path = "../nux-audio" }\n')
         replay = self.package("renderer-replay", '[features]\nnative-metal = ["dep:objc2"]\nnative-ore-metal = ["native-metal"]\n[dependencies]\nobjc2 = { version = "0.6", optional = true }\n')
         packages = collect_packages([audio, capi, replay])
         for package, features, expected_registry in (
             ("nux-capi", [], "@runtime_crates"),
-            ("nuxie-audio", [], "@runtime_crates"),
-            ("nuxie-audio", ["audio-device"], "@runtime_native_tools_crates"),
+            ("nux-audio", [], "@runtime_crates"),
+            ("nux-audio", ["audio-device"], "@runtime_native_tools_crates"),
             ("renderer-replay", ["native-metal"], "@runtime_native_tools_crates"),
             ("renderer-replay", ["native-ore-metal"], "@runtime_native_tools_crates"),
         ):
@@ -358,7 +358,7 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertEqual(registry_load.split('"')[1], expected_registry + "//:defs.bzl")
             if package == "nux-capi":
                 package_directory = self.root / labels[0][2:].split(":")[0]
-                audio_build = (package_directory.parent / "nuxie-audio/BUILD.bazel").read_text()
+                audio_build = (package_directory.parent / "nux-audio/BUILD.bazel").read_text()
                 self.assertNotIn('crate_deps(["cpal"]', audio_build)
 
     def test_bazel_uses_absolute_cache_location_and_preserves_spaces(self):

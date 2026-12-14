@@ -1,6 +1,6 @@
 //! Single-source-of-truth nux-engine runtime backend for `nux-capi` (`nux_file_new_empty*`).
 //!
-//! Backed directly by `nuxie::engine::{EngineFile, EnginePlayer}` with zero
+//! Backed directly by `nux::engine::{EngineFile, EnginePlayer}` with zero
 //! `mechanical_port` allocations.
 
 use std::cell::RefCell;
@@ -9,15 +9,15 @@ use std::ptr;
 use std::rc::Rc;
 use std::thread;
 
-use nuxie::Factory;
-use nuxie::engine::{
+use nux::Factory;
+use nux::engine::{
     ApplyError, BatchReceipt, DecodeProblem, EngineDriver, EngineDriverRound, EngineFile,
     EngineFocusInput, EngineInputChange, EnginePlayer, EnginePlayerEvent, EnginePointerEvent,
     EnginePressKind, EngineStepInput, EngineStepOutput, EngineTextEdit, EngineTextEditKind,
     EngineWriter, HbFont, ObjectRef as EngineObjectRef, SwipeDirection as EngineSwipe,
     VideoAssetEntry,
 };
-use nuxie::page_player::{
+use nux::page_player::{
     CommandRefusal, FieldText, ObjectRef as LegacyObjectRef, SceneObject,
     SwipeDirection as LegacySwipe, SwipeReport,
 };
@@ -54,7 +54,7 @@ pub(crate) fn scene_object_to_engine_ref(obj: &SceneObject) -> Option<EngineObje
 /// and `nux-engine` (no retired ViewModels/DataBind/Listeners/KeyedRowHost/etc.).
 #[allow(dead_code)]
 pub(crate) fn can_import_riv_via_engine(bytes: &[u8]) -> bool {
-    let Ok(decoded) = nuxie_binary::read_runtime_file_with_scripting(bytes) else {
+    let Ok(decoded) = nux_binary::read_runtime_file_with_scripting(bytes) else {
         return false;
     };
     if decoded.artboards().is_empty() {
@@ -110,7 +110,7 @@ pub(crate) struct EngineFileBackend {
     pub(crate) engine: RefCell<EngineFile>,
     pub(crate) factory: Rc<RefCell<Box<dyn Factory>>>,
     #[cfg(feature = "scripting")]
-    pub(crate) script_host: Rc<RefCell<nuxie::EngineScriptHost>>,
+    pub(crate) script_host: Rc<RefCell<nux::EngineScriptHost>>,
 }
 
 impl EngineFileBackend {
@@ -125,17 +125,17 @@ impl EngineFileBackend {
             engine: RefCell::new(engine),
             factory: Rc::new(RefCell::new(factory)),
             #[cfg(feature = "scripting")]
-            script_host: Rc::new(RefCell::new(nuxie::EngineScriptHost::new())),
+            script_host: Rc::new(RefCell::new(nux::EngineScriptHost::new())),
         })
     }
 
     pub(crate) fn from_riv_bytes(
         bytes: &[u8],
         mut factory: Box<dyn Factory>,
-    ) -> Result<(Self, nuxie::riv_convert::ConvertedRiv), String> {
-        let (mut engine, converted) = nuxie::riv_convert::convert_riv_to_engine_file(
+    ) -> Result<(Self, nux::riv_convert::ConvertedRiv), String> {
+        let (mut engine, converted) = nux::riv_convert::convert_riv_to_engine_file(
             bytes,
-            &nuxie::riv_convert::ConvertOptions::default(),
+            &nux::riv_convert::ConvertOptions::default(),
         )
         .map_err(|err| err.to_string())?;
         for asset in &converted.assets {
@@ -151,7 +151,7 @@ impl EngineFileBackend {
                 engine: RefCell::new(engine),
                 factory: Rc::new(RefCell::new(factory)),
                 #[cfg(feature = "scripting")]
-                script_host: Rc::new(RefCell::new(nuxie::EngineScriptHost::new())),
+                script_host: Rc::new(RefCell::new(nux::EngineScriptHost::new())),
             },
             converted,
         ))
@@ -246,7 +246,7 @@ impl EngineFileBackend {
                 .map_err(|_| NuxStatus::ImportError)?;
         }
         #[cfg(not(feature = "scripting"))]
-        if !nuxie::engine::ScriptTable::validate_bytecode(bytes) {
+        if !nux::engine::ScriptTable::validate_bytecode(bytes) {
             return Err(NuxStatus::ImportError);
         }
         Ok(self
@@ -294,7 +294,7 @@ impl EngineFileBackend {
             // SAFETY: caller forwarded explicit native-shader authority from
             // `register_shader_with_authority_unguarded`.
             unsafe {
-                nuxie::render_api::GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(
+                nux::render_api::GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(
                     bytes,
                 )
             }
@@ -316,7 +316,7 @@ impl EngineFileBackend {
         if name.is_empty() || bytes.is_empty() {
             return Err(NuxStatus::InvalidArgument);
         }
-        nuxie::engine::Model3dTable::validate_glb(bytes).map_err(|_| NuxStatus::ImportError)?;
+        nux::engine::Model3dTable::validate_glb(bytes).map_err(|_| NuxStatus::ImportError)?;
         Ok(self
             .engine
             .borrow_mut()
@@ -333,7 +333,7 @@ impl EngineFileBackend {
         if bytes.is_empty() {
             return Err(NuxStatus::InvalidArgument);
         }
-        nuxie::engine::Model3dTable::validate_glb(bytes).map_err(|_| NuxStatus::ImportError)?;
+        nux::engine::Model3dTable::validate_glb(bytes).map_err(|_| NuxStatus::ImportError)?;
         Ok(self
             .engine
             .borrow_mut()
@@ -377,8 +377,8 @@ impl EngineFileBackend {
 
     pub(crate) fn instantiate(&self, artboard_index: usize) -> Result<EngineOccurrence, NuxStatus> {
         #[cfg(feature = "scripting")]
-        let script_backend: Option<Box<dyn nuxie::engine::ExternalScriptBackend>> = Some(Box::new(
-            nuxie::EngineScriptBackend::new(Rc::clone(&self.script_host), Rc::clone(&self.factory)),
+        let script_backend: Option<Box<dyn nux::engine::ExternalScriptBackend>> = Some(Box::new(
+            nux::EngineScriptBackend::new(Rc::clone(&self.script_host), Rc::clone(&self.factory)),
         ));
         #[cfg(not(feature = "scripting"))]
         let script_backend = None;
@@ -407,7 +407,7 @@ pub(crate) struct EngineOccurrence {
 }
 
 impl EngineOccurrence {
-    pub(crate) fn draw_with_renderer(&mut self, renderer: &mut dyn nuxie::Renderer) {
+    pub(crate) fn draw_with_renderer(&mut self, renderer: &mut dyn nux::Renderer) {
         let mut factory = self.factory.borrow_mut();
         let _ = self.player.draw(renderer, factory.as_mut());
     }
@@ -425,7 +425,7 @@ impl EngineOccurrence {
                 .player
                 .scene
                 .tree
-                .any_in_ancestry_has_flag(entry.node, nuxie::engine::NodeFlags::ASLEEP)
+                .any_in_ancestry_has_flag(entry.node, nux::engine::NodeFlags::ASLEEP)
             {
                 continue;
             }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Before/after table of nuxie-luau-vm retired instructions per bench.
+"""Before/after table of nux-luau-vm retired instructions per bench.
 
 usage: report.py BASELINE.json RESULTS.json
 

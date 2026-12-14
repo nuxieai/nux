@@ -71,7 +71,7 @@ def main() -> None:
     generated = Path(os.environ.get("RENDERER_SHADER_UPSTREAM_OUT", upstream / "renderer/out/cpp-webgl2-oracle/include/generated/shaders"))
     destination = (
         repo
-        / "crates/nuxie-renderer/src/mechanical_port/webgl2/source/generated_glsl_embedded"
+        / "crates/nux-renderer/src/mechanical_port/webgl2/source/generated_glsl_embedded"
     )
     destination.mkdir(parents=True, exist_ok=True)
     for stale in destination.glob("*.minified.*"):

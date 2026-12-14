@@ -34,18 +34,18 @@ def main():
     # graph and its probe on the browser graphs; both run beside the browser
     # audio host, so these graphs link its imports.
     authoring = {
-        "nuxie": ["scripting"], "nuxie-scripting": ["luau", "browser-audio-host"],
-        "nuxie-binary": ["test-support"], "nuxie-ore-metal": ["with-rive-tools"],
-        "nuxie-renderer": [], "nuxie-render-stream": [], "nuxie-sriv": [],
-        "nuxie-project-data": [], "nuxie-project-data-scripting": [],
-        "nuxie-luau-compiler": ["default"], "nuxie-luau-ast": ["default"],
-        "nuxie-luau-bytecode": ["default"], "nuxie-luau-common": ["default"],
+        "nux": ["scripting"], "nux-scripting": ["luau", "browser-audio-host"],
+        "nux-binary": ["test-support"], "nux-ore-metal": ["with-rive-tools"],
+        "nux-renderer": [], "nux-render-stream": [], "nux-sriv": [],
+        "nux-project-data": [], "nux-project-data-scripting": [],
+        "nux-luau-compiler": ["default"], "nux-luau-ast": ["default"],
+        "nux-luau-bytecode": ["default"], "nux-luau-common": ["default"],
     }
     browser = {
-        "nuxie": ["scripting"], "nuxie-scripting": ["luau", "js-host-seed", "browser-audio-host"],
-        "nuxie-binary": ["test-support"], "nuxie-render-stream": [],
-        "nuxie-project-data": [], "nuxie-project-data-scripting": [],
-        "nuxie-video-host": [],
+        "nux": ["scripting"], "nux-scripting": ["luau", "js-host-seed", "browser-audio-host"],
+        "nux-binary": ["test-support"], "nux-render-stream": [],
+        "nux-project-data": [], "nux-project-data-scripting": [],
+        "nux-video-host": [],
     }
     graphs = {
         "": resolve_native_features(packages, defaults),
@@ -53,8 +53,8 @@ def main():
         "host": resolve_native_features(packages, host=True),
         "editor": resolve_native_features(packages, authoring),
         "publisher": resolve_features(packages, authoring, platform="wasm"),
-        "webgpu": resolve_features(packages, {**browser, "nuxie-renderer": ["renderer-webgpu"]}, platform="wasm"),
-        "webgl2": resolve_features(packages, {**browser, "nuxie-renderer": ["renderer-webgl2"]}, platform="wasm"),
+        "webgpu": resolve_features(packages, {**browser, "nux-renderer": ["renderer-webgpu"]}, platform="wasm"),
+        "webgl2": resolve_features(packages, {**browser, "nux-renderer": ["renderer-webgl2"]}, platform="wasm"),
         "apple": resolve_features(packages, {"nux-apple-product-extension": ["apple-runtime"]}, platform="apple"),
         "android": resolve_features(packages, {"nux-capi": ["android-vulkan", "scripting", "android-authored-wgsl"]}, platform="android"),
     }
@@ -101,7 +101,7 @@ def main():
         'load("//bazel:source-path.bzl", "package_label")',
         'package(default_visibility = ["//visibility:public"])',
         'exports_files(["Cargo.toml", "Cargo.lock", "tools/generate-renderer-shaders.sh", "tools/renderer-shaders/clockwise_atomic_path_webgpu.main", "tools/rive-runtime-patches/apply_patch.py", "tools/rive-runtime-patches/atomic-draw-image-rect-insets.patch"])',
-        'filegroup(name = "fixtures", srcs = glob(["fixtures/**", "defs/**", "silver-corpus.toml", "tools/renderer-timing-gate.sh"], allow_empty = True) + [package_label("crates/nuxie-schema:src/generated/schema.rs")])',
+        'filegroup(name = "fixtures", srcs = glob(["fixtures/**", "defs/**", "silver-corpus.toml", "tools/renderer-timing-gate.sh"], allow_empty = True) + [package_label("crates/nux-schema:src/generated/schema.rs")])',
         # The fingerprint inputs tools/cpp-probe/build.sh embeds in the probe.
         'filegroup(name = "cpp_probe_sources", srcs = ' + json.dumps(["tools/cpp-probe/" + path for path in (
             "main.cpp", "testing_random_provider.cpp", "build/premake5.lua", "build.sh")]) + ')',

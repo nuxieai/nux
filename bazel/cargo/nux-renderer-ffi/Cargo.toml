@@ -1,0 +1,37 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nux-renderer-ffi"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = "build.rs"
+
+[lib]
+path = "lib.rs"
+
+[features]
+"default" = []
+"native" = []
+"dawn" = ["native"]
+"vulkan" = ["native"]
+"webgl2" = ["native"]
+"perf-counters" = ["dawn"]
+"decode-oracle" = ["native"]
+
+[dependencies]
+"nux-render-api" = { "path" = "../nux-render-api" }
+
+[dev-dependencies]
+"anyhow" = { "version" = "1" }
+"nux-binary" = { "path" = "../nux-binary" }
+"nux-image-codec" = { "path" = "../nux-image-codec" }
+"nux-renderer" = { "path" = "../nux-renderer" }
+"nux-runtime" = { "path" = "../nux-runtime" }
+"nux-render-stream" = { "path" = "../nux-render-stream" }
+"sha2" = { "version" = "0.10" }
+
+[build-dependencies]
+"cc" = { "version" = "1" }

@@ -1,7 +1,7 @@
 # Generated dependency metadata. Rust sources stay in their owning package.
 [package]
 name = "nux-apple-product-extension"
-version = "1.3.0"
+version = "0.1.0"
 edition = "2024"
 autobins = false
 autoexamples = false
@@ -18,9 +18,9 @@ path = "lib.rs"
 
 [dependencies]
 "nux-capi" = { "path" = "../nux-capi", "default-features" = false }
-"nuxie-project-data-scripting" = { "path" = "../nuxie-project-data-scripting" }
+"nux-project-data-scripting" = { "path" = "../nux-project-data-scripting" }
 
 [dev-dependencies]
-"nuxie-project-data" = { "path" = "../nuxie-project-data" }
-"nuxie-runtime" = { "path" = "../nuxie-runtime", "default-features" = false }
-"nuxie-schema" = { "path" = "../nuxie-schema" }
+"nux-project-data" = { "path" = "../nux-project-data" }
+"nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
+"nux-schema" = { "path" = "../nux-schema" }

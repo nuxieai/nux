@@ -962,11 +962,11 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 name = "luau-bench"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-ast",
- "nuxie-luau-bytecode",
- "nuxie-luau-common",
- "nuxie-luau-compiler",
- "nuxie-luau-vm",
+ "nux-luau-ast",
+ "nux-luau-bytecode",
+ "nux-luau-common",
+ "nux-luau-compiler",
+ "nux-luau-vm",
  "serde_json",
 ]
 
@@ -974,22 +974,22 @@ dependencies = [
 name = "luau-conformance"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-ast",
- "nuxie-luau-bytecode",
- "nuxie-luau-common",
- "nuxie-luau-compiler",
- "nuxie-luau-vm",
+ "nux-luau-ast",
+ "nux-luau-bytecode",
+ "nux-luau-common",
+ "nux-luau-compiler",
+ "nux-luau-vm",
 ]
 
 [[package]]
 name = "luau-vm-diff"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-ast",
- "nuxie-luau-bytecode",
- "nuxie-luau-common",
- "nuxie-luau-compiler",
- "nuxie-luau-vm",
+ "nux-luau-ast",
+ "nux-luau-bytecode",
+ "nux-luau-common",
+ "nux-luau-compiler",
+ "nux-luau-vm",
 ]
 
 [[package]]
@@ -1121,108 +1121,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "nux-apple-product-extension"
-version = "1.3.0"
-dependencies = [
- "nux-capi",
- "nuxie-project-data",
- "nuxie-project-data-scripting",
- "nuxie-runtime",
- "nuxie-schema",
-]
-
-[[package]]
-name = "nux-capi"
-version = "1.3.0"
-dependencies = [
- "cbindgen",
- "dispatch2",
- "nux-capi",
- "nuxie",
- "nuxie-binary",
- "nuxie-image-codec",
- "nuxie-luau-common",
- "nuxie-luau-compiler",
- "nuxie-ore-metal",
- "nuxie-project-data",
- "nuxie-project-data-scripting",
- "nuxie-render-api",
- "nuxie-renderer",
- "nuxie-runtime",
- "nuxie-schema",
- "nuxie-video-host",
- "objc2",
- "objc2-core-foundation",
- "objc2-metal",
- "objc2-quartz-core",
- "runtime-test-support",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "nux-engine"
-version = "0.1.0"
-dependencies = [
- "nux-kernels",
- "nuxie-luau-ast",
- "nuxie-luau-bytecode",
- "nuxie-luau-common",
- "nuxie-luau-compiler",
- "nuxie-luau-vm",
- "nuxie-model3d",
- "nuxie-render-api",
- "nuxie-schema",
- "taffy",
-]
-
-[[package]]
-name = "nux-kernels"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "harfrust",
- "libc",
- "nuxie-render-api",
- "nuxie-schema",
- "skrifa",
- "taffy",
- "unicode-bidi",
- "unicode-properties",
- "unicode-script",
-]
-
-[[package]]
-name = "nux-riv-convert"
-version = "0.1.0"
-dependencies = [
- "nux-engine",
- "nux-kernels",
- "nuxie-binary",
- "nuxie-render-api",
- "nuxie-schema",
-]
-
-[[package]]
-name = "nuxie"
+name = "nux"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
+ "nux",
+ "nux-binary",
  "nux-engine",
+ "nux-image-codec",
+ "nux-luau-common",
+ "nux-luau-compiler",
+ "nux-ore-metal",
+ "nux-render-api",
+ "nux-render-stream",
+ "nux-renderer",
  "nux-riv-convert",
- "nuxie",
- "nuxie-binary",
- "nuxie-image-codec",
- "nuxie-luau-common",
- "nuxie-luau-compiler",
- "nuxie-ore-metal",
- "nuxie-render-api",
- "nuxie-render-stream",
- "nuxie-renderer",
- "nuxie-runtime",
- "nuxie-schema",
- "nuxie-scripting",
+ "nux-runtime",
+ "nux-schema",
+ "nux-scripting",
  "objc2",
  "objc2-metal",
  "runtime-test-support",
@@ -1231,7 +1148,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-audio"
+name = "nux-apple-product-extension"
+version = "0.1.0"
+dependencies = [
+ "nux-capi",
+ "nux-project-data",
+ "nux-project-data-scripting",
+ "nux-runtime",
+ "nux-schema",
+]
+
+[[package]]
+name = "nux-audio"
 version = "0.1.0"
 dependencies = [
  "cpal",
@@ -1243,57 +1171,118 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-binary"
+name = "nux-binary"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "nuxie-schema",
- "nuxie-script-signature",
+ "nux-schema",
+ "nux-script-signature",
  "serde",
  "serde_json",
  "sha2",
 ]
 
 [[package]]
-name = "nuxie-codegen"
+name = "nux-capi"
+version = "0.1.0"
+dependencies = [
+ "cbindgen",
+ "dispatch2",
+ "nux",
+ "nux-binary",
+ "nux-capi",
+ "nux-image-codec",
+ "nux-luau-common",
+ "nux-luau-compiler",
+ "nux-ore-metal",
+ "nux-project-data",
+ "nux-project-data-scripting",
+ "nux-render-api",
+ "nux-renderer",
+ "nux-runtime",
+ "nux-schema",
+ "nux-video-host",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-metal",
+ "objc2-quartz-core",
+ "runtime-test-support",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "nux-codegen"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "nuxie-binary",
- "nuxie-schema",
+ "nux-binary",
+ "nux-schema",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "nuxie-image-codec"
+name = "nux-engine"
+version = "0.1.0"
+dependencies = [
+ "nux-kernels",
+ "nux-luau-ast",
+ "nux-luau-bytecode",
+ "nux-luau-common",
+ "nux-luau-compiler",
+ "nux-luau-vm",
+ "nux-model3d",
+ "nux-render-api",
+ "nux-schema",
+ "taffy",
+]
+
+[[package]]
+name = "nux-image-codec"
 version = "0.1.0"
 dependencies = [
  "image-webp",
  "jpeg-decoder",
  "moxcms",
- "nuxie-render-stream",
+ "nux-render-stream",
  "png",
 ]
 
 [[package]]
-name = "nuxie-luau-ast"
+name = "nux-kernels"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-common",
+ "bytemuck",
+ "harfrust",
+ "libc",
+ "nux-render-api",
+ "nux-schema",
+ "skrifa",
+ "taffy",
+ "unicode-bidi",
+ "unicode-properties",
+ "unicode-script",
+]
+
+[[package]]
+name = "nux-luau-ast"
+version = "0.1.0"
+dependencies = [
+ "nux-luau-common",
  "wasm-bindgen",
 ]
 
 [[package]]
-name = "nuxie-luau-bytecode"
+name = "nux-luau-bytecode"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-common",
+ "nux-luau-common",
  "wasm-bindgen",
 ]
 
 [[package]]
-name = "nuxie-luau-common"
+name = "nux-luau-common"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -1302,30 +1291,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-luau-compiler"
+name = "nux-luau-compiler"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-ast",
- "nuxie-luau-bytecode",
- "nuxie-luau-common",
+ "nux-luau-ast",
+ "nux-luau-bytecode",
+ "nux-luau-common",
  "wasm-bindgen",
 ]
 
 [[package]]
-name = "nuxie-luau-vm"
+name = "nux-luau-vm"
 version = "0.1.0"
 
 [[package]]
-name = "nuxie-model3d"
+name = "nux-model3d"
 version = "0.1.0"
 dependencies = [
- "nuxie-image-codec",
+ "nux-image-codec",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "nuxie-ore-metal"
+name = "nux-ore-metal"
 version = "0.1.0"
 dependencies = [
  "block2",
@@ -1336,7 +1325,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-project-data"
+name = "nux-project-data"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -1344,35 +1333,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-project-data-scripting"
+name = "nux-project-data-scripting"
 version = "0.1.0"
 dependencies = [
- "nuxie",
- "nuxie-project-data",
+ "nux",
+ "nux-project-data",
 ]
 
 [[package]]
-name = "nuxie-render-api"
+name = "nux-render-api"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
  "harfrust",
- "nuxie-audio",
- "nuxie-binary",
- "nuxie-model3d",
- "nuxie-ore-metal",
+ "nux-audio",
+ "nux-binary",
+ "nux-model3d",
+ "nux-ore-metal",
  "sha2",
 ]
 
 [[package]]
-name = "nuxie-render-stream"
+name = "nux-render-stream"
 version = "0.1.0"
 dependencies = [
- "nuxie-render-api",
+ "nux-render-api",
 ]
 
 [[package]]
-name = "nuxie-renderer"
+name = "nux-renderer"
 version = "0.1.0"
 dependencies = [
  "ash",
@@ -1380,11 +1369,11 @@ dependencies = [
  "bytemuck",
  "js-sys",
  "libc",
- "nuxie-image-codec",
- "nuxie-ore-metal",
- "nuxie-render-api",
- "nuxie-render-stream",
- "nuxie-runtime",
+ "nux-image-codec",
+ "nux-ore-metal",
+ "nux-render-api",
+ "nux-render-stream",
+ "nux-runtime",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
@@ -1403,22 +1392,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-renderer-ffi"
+name = "nux-renderer-ffi"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "cc",
- "nuxie-binary",
- "nuxie-image-codec",
- "nuxie-render-api",
- "nuxie-render-stream",
- "nuxie-renderer",
- "nuxie-runtime",
+ "nux-binary",
+ "nux-image-codec",
+ "nux-render-api",
+ "nux-render-stream",
+ "nux-renderer",
+ "nux-runtime",
  "sha2",
 ]
 
 [[package]]
-name = "nuxie-runtime"
+name = "nux-riv-convert"
+version = "0.1.0"
+dependencies = [
+ "nux-binary",
+ "nux-engine",
+ "nux-kernels",
+ "nux-render-api",
+ "nux-schema",
+]
+
+[[package]]
+name = "nux-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1426,16 +1426,16 @@ dependencies = [
  "harfrust",
  "js-sys",
  "libc",
+ "nux-audio",
+ "nux-binary",
  "nux-engine",
+ "nux-image-codec",
  "nux-kernels",
- "nuxie-audio",
- "nuxie-binary",
- "nuxie-image-codec",
- "nuxie-render-api",
- "nuxie-render-stream",
- "nuxie-schema",
- "nuxie-script-signature",
- "nuxie-sriv",
+ "nux-render-api",
+ "nux-render-stream",
+ "nux-schema",
+ "nux-script-signature",
+ "nux-sriv",
  "png",
  "serde",
  "serde_json",
@@ -1450,14 +1450,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-schema"
+name = "nux-schema"
 version = "0.1.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
-name = "nuxie-script-signature"
+name = "nux-script-signature"
 version = "0.1.0"
 dependencies = [
  "libhydrogen",
@@ -1465,43 +1465,43 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuxie-scripting"
+name = "nux-scripting"
 version = "0.1.0"
 dependencies = [
  "image-webp",
  "libhydrogen",
- "nuxie-binary",
- "nuxie-image-codec",
- "nuxie-luau-ast",
- "nuxie-luau-bytecode",
- "nuxie-luau-common",
- "nuxie-luau-compiler",
- "nuxie-luau-vm",
- "nuxie-ore-metal",
- "nuxie-render-api",
- "nuxie-renderer",
- "nuxie-runtime",
- "nuxie-schema",
- "nuxie-script-signature",
- "nuxie-sriv",
+ "nux-binary",
+ "nux-image-codec",
+ "nux-luau-ast",
+ "nux-luau-bytecode",
+ "nux-luau-common",
+ "nux-luau-compiler",
+ "nux-luau-vm",
+ "nux-ore-metal",
+ "nux-render-api",
+ "nux-renderer",
+ "nux-runtime",
+ "nux-schema",
+ "nux-script-signature",
+ "nux-sriv",
  "runtime-test-support",
  "serde_json",
  "sha2",
 ]
 
 [[package]]
-name = "nuxie-sriv"
+name = "nux-sriv"
 version = "0.1.0"
 
 [[package]]
-name = "nuxie-video-host"
+name = "nux-video-host"
 version = "0.1.0"
 dependencies = [
  "cc",
  "jni",
  "js-sys",
- "nuxie-render-api",
- "nuxie-runtime",
+ "nux-render-api",
+ "nux-runtime",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1647,7 +1647,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 name = "pixel-compare"
 version = "0.1.0"
 dependencies = [
- "nuxie-render-stream",
+ "nux-render-stream",
  "png",
  "serde",
  "sha2",
@@ -1829,11 +1829,11 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 name = "renderer-replay"
 version = "0.1.0"
 dependencies = [
- "nuxie-render-api",
- "nuxie-render-stream",
- "nuxie-renderer",
- "nuxie-renderer-ffi",
- "nuxie-sriv",
+ "nux-render-api",
+ "nux-render-stream",
+ "nux-renderer",
+ "nux-renderer-ffi",
+ "nux-sriv",
  "objc2",
  "objc2-core-foundation",
  "objc2-metal",
@@ -1848,12 +1848,12 @@ dependencies = [
 name = "runtime-test-support"
 version = "0.1.0"
 dependencies = [
- "nuxie-luau-common",
- "nuxie-luau-compiler",
- "nuxie-ore-metal",
- "nuxie-render-api",
- "nuxie-renderer",
- "nuxie-schema",
+ "nux-luau-common",
+ "nux-luau-compiler",
+ "nux-ore-metal",
+ "nux-render-api",
+ "nux-renderer",
+ "nux-schema",
  "sha2",
 ]
 
@@ -2444,8 +2444,8 @@ dependencies = [
 name = "webgl2-renderer-replay"
 version = "0.1.0"
 dependencies = [
- "nuxie-render-stream",
- "nuxie-renderer",
+ "nux-render-stream",
+ "nux-renderer",
  "png",
  "wasm-bindgen",
  "web-sys",
@@ -2455,8 +2455,8 @@ dependencies = [
 name = "webgpu-renderer-replay"
 version = "0.1.0"
 dependencies = [
- "nuxie-render-stream",
- "nuxie-renderer",
+ "nux-render-stream",
+ "nux-renderer",
  "wasm-bindgen",
 ]
 

@@ -7,11 +7,11 @@ use nux_apple_product_extension::{
     nux_product_file_import_configured, nux_product_file_register_shader,
 };
 use nux_capi::*;
-use nuxie_project_data::{
+use nux_project_data::{
     ProjectDataConverterCatalog, ProjectDataConverterDefinition, ProjectDataConverterEasing,
     ProjectDataConverterKind, ProjectDataConverterOutputType, ProjectDataConverterSpec,
 };
-use nuxie_schema::definition_by_name;
+use nux_schema::definition_by_name;
 use std::ffi::CString;
 use std::ptr;
 

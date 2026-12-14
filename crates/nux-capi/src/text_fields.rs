@@ -6,7 +6,7 @@ use super::player_driver::{
     scene_object_align,
 };
 use super::*;
-use nuxie::page_player::SceneObject;
+use nux::page_player::SceneObject;
 
 /// The most fields one read takes.
 const NUX_PLAYER_TEXT_FIELDS_MAX: usize = 4096;
@@ -315,13 +315,13 @@ pub unsafe extern "C" fn nux_player_text_fields(
                 };
                 let look = match engine.player.scene.text_field_look(field_ref, ph_ref) {
                     Ok(look) => look,
-                    Err(nuxie::engine::EngineTextFieldError::NotFound) => {
+                    Err(nux::engine::EngineTextFieldError::NotFound) => {
                         return NuxStatus::NotFound;
                     }
                     Err(
-                        nuxie::engine::EngineTextFieldError::NotATextInput
-                        | nuxie::engine::EngineTextFieldError::NotAText
-                        | nuxie::engine::EngineTextFieldError::NotText,
+                        nux::engine::EngineTextFieldError::NotATextInput
+                        | nux::engine::EngineTextFieldError::NotAText
+                        | nux::engine::EngineTextFieldError::NotText,
                     ) => return NuxStatus::InvalidArgument,
                 };
                 if ![
@@ -434,7 +434,7 @@ pub unsafe extern "C" fn nux_player_scene_text_copy(
             };
             match engine.player.scene.scene_text(obj_ref) {
                 Ok(text) => text,
-                Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+                Err(nux::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
                 Err(_) => return NuxStatus::InvalidArgument,
             }
         } else {
@@ -559,7 +559,7 @@ pub unsafe extern "C" fn nux_player_text_input_state(
         };
         let state = match engine.player.scene.text_input_state(obj_ref) {
             Ok(state) => state,
-            Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+            Err(nux::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
             Err(_) => return NuxStatus::InvalidArgument,
         };
         let (Ok(utf16_length), Ok(selection_start), Ok(selection_end)) = (
@@ -645,7 +645,7 @@ pub unsafe extern "C" fn nux_player_text_input_caret_rect(
             .text_input_caret_rect(obj_ref, utf16_offset as usize)
         {
             Ok(rect) => rect,
-            Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+            Err(nux::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
             Err(_) => return NuxStatus::InvalidArgument,
         };
         if ![rect.min_x, rect.min_y, rect.max_x, rect.max_y]
@@ -732,7 +732,7 @@ pub unsafe extern "C" fn nux_player_text_input_selection_rects(
             end_utf16 as usize,
         ) {
             Ok(rects) => rects,
-            Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+            Err(nux::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
             Err(_) => return NuxStatus::InvalidArgument,
         };
         let mut out_rects = Vec::with_capacity(rects.len());
@@ -834,7 +834,7 @@ pub unsafe extern "C" fn nux_player_text_input_offset_at(
         };
         let offset = match engine.player.scene.text_input_offset_at(obj_ref, x, y) {
             Ok(offset) => offset,
-            Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+            Err(nux::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
             Err(_) => return NuxStatus::InvalidArgument,
         };
         let Ok(offset_u32) = u32::try_from(offset) else {

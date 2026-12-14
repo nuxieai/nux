@@ -204,7 +204,7 @@ fn published_f3_field_read_uses_delivered_native_name() {
         // substituting the bound model value or normalizing it to a number.
         let property = field_string_property(&node, name).unwrap();
         assert!(
-            nuxie::runtime::generated::core_registry::CoreRegistry::set_string_handle(
+            nux::runtime::generated::core_registry::CoreRegistry::set_string_handle(
                 &property,
                 817,
                 "21.".into()

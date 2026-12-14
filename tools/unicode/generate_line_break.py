@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates the UAX #14 line break class table for crates/nuxie-render-api/src/line_break_data.rs.
+"""Generates the UAX #14 line break class table for crates/nux-render-api/src/line_break_data.rs.
 
 Usage:
   generate_line_break.py --download 17.0.0
@@ -7,7 +7,7 @@ Usage:
                                 EastAsianWidth.txt, emoji-data.txt,
                                 LineBreakTest.txt>
 
-Writes crates/nuxie-render-api/src/line_break_data.rs and the comment stripped conformance
+Writes crates/nux-render-api/src/line_break_data.rs and the comment stripped conformance
 file fixtures/unicode/LineBreakTest.txt.
 """
 
@@ -18,7 +18,7 @@ import sys
 import urllib.request
 
 RUNTIME = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
-DATA_OUT = os.path.join(RUNTIME, "crates", "nuxie-render-api", "src", "line_break_data.rs")
+DATA_OUT = os.path.join(RUNTIME, "crates", "nux-render-api", "src", "line_break_data.rs")
 TEST_OUT = os.path.join(RUNTIME, "fixtures", "unicode", "LineBreakTest.txt")
 
 UCD_FILES = {
@@ -29,7 +29,7 @@ UCD_FILES = {
     "LineBreakTest.txt": "auxiliary/LineBreakTest.txt",
 }
 
-# Must match LineBreakClass in crates/nuxie-render-api/src/line_break.rs. AI, SG, XX
+# Must match LineBreakClass in crates/nux-render-api/src/line_break.rs. AI, SG, XX
 # and SA are resolved by LB1 at generation time so they never appear.
 CLASSES = [
     "AL", "AK", "AP", "AS", "B2", "BA", "BB", "BK", "CB", "CJ", "CL", "CM",

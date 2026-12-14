@@ -1,0 +1,50 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nux-scripting"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+
+[features]
+"default" = ["android-authored-wgsl", "apple-authored-msl", "browser-audio-host", "compiler", "js-host-seed", "luau", "luau-host"]
+"strict-fp" = ["nux-runtime/strict-fp"]
+"compiler" = ["luau", "dep:nux-luau-common", "dep:nux-luau-ast", "dep:nux-luau-bytecode", "dep:nux-luau-compiler"]
+"js-host-seed" = ["nux-runtime/js-host-seed"]
+"apple-authored-msl" = ["luau"]
+"android-authored-wgsl" = ["luau"]
+"browser-audio-host" = []
+"luau" = ["luau-host", "dep:nux-luau-vm"]
+"luau-host" = ["dep:nux-image-codec", "dep:nux-render-api", "dep:nux-ore-metal"]
+
+[dependencies]
+"serde_json" = { "version" = "1" }
+"nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false, "optional" = true }
+"nux-render-api" = { "path" = "../nux-render-api", "optional" = true }
+"nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
+"nux-script-signature" = { "path" = "../nux-script-signature" }
+"nux-luau-common" = { "path" = "../nux-luau-common", "optional" = true }
+"nux-luau-vm" = { "path" = "../nux-luau-vm", "optional" = true }
+"nux-luau-ast" = { "path" = "../nux-luau-ast", "optional" = true }
+"nux-luau-bytecode" = { "path" = "../nux-luau-bytecode", "optional" = true }
+"nux-luau-compiler" = { "path" = "../nux-luau-compiler", "optional" = true }
+"nux-image-codec" = { "path" = "../nux-image-codec", "optional" = true }
+
+[dev-dependencies]
+"nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false }
+"nux-renderer" = { "path" = "../nux-renderer", "default-features" = false }
+"nux-binary" = { "path" = "../nux-binary", "features" = ["test-support"] }
+"nux-schema" = { "path" = "../nux-schema" }
+"nux-sriv" = { "path" = "../nux-sriv" }
+"libhydrogen" = { "version" = "=0.4.6" }
+"nux-luau-common" = { "path" = "../nux-luau-common" }
+"nux-luau-compiler" = { "path" = "../nux-luau-compiler" }
+"image-webp" = { "version" = "0.2.4" }
+"sha2" = { "version" = "0.10" }
+"runtime-test-support" = { "path" = "../runtime-test-support" }

@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 
-OWNER_ROOT = Path("crates/nuxie-runtime/src/mechanical_port/source")
+OWNER_ROOT = Path("crates/nux-runtime/src/mechanical_port/source")
 RENAMED_OWNERS = {
     "nested_animation": "animation/nested_animation",
     "property_recorder": "animation/property_recorder",
@@ -24,20 +24,20 @@ RENAMED_OWNERS = {
 # backend-neutral traits and native Luau implementation already own this code.
 ADAPTED_OWNERS = {
     # Browser helper extraction uses the approved Rust decoder/work-pool owner.
-    "async/browser_image_decode": Path("crates/nuxie-scripting/src/vm/lua_image_decode.rs"),
-    "lua/lua_asset_reference": Path("crates/nuxie-scripting/src/vm/lua_blob.rs"),
-    "lua/lua_atoms": Path("crates/nuxie-scripting/src/vm.rs"),
-    "lua/lua_script_backend": Path("crates/nuxie-scripting/src/vm.rs"),
-    "lua/lua_transition": Path("crates/nuxie-scripting/src/vm/lua_transition.rs"),
-    "lua/lua_scriptnet": Path("crates/nuxie-scripting/src/vm/lua_scriptnet.rs"),
-    "lua/lua_rive_file": Path("crates/nuxie-scripting/src/vm/lua_rive_file.rs"),
-    "scripted/script_backend": Path("crates/nuxie-runtime/src/scripting.rs"),
+    "async/browser_image_decode": Path("crates/nux-scripting/src/vm/lua_image_decode.rs"),
+    "lua/lua_asset_reference": Path("crates/nux-scripting/src/vm/lua_blob.rs"),
+    "lua/lua_atoms": Path("crates/nux-scripting/src/vm.rs"),
+    "lua/lua_script_backend": Path("crates/nux-scripting/src/vm.rs"),
+    "lua/lua_transition": Path("crates/nux-scripting/src/vm/lua_transition.rs"),
+    "lua/lua_scriptnet": Path("crates/nux-scripting/src/vm/lua_scriptnet.rs"),
+    "lua/lua_rive_file": Path("crates/nux-scripting/src/vm/lua_rive_file.rs"),
+    "scripted/script_backend": Path("crates/nux-runtime/src/scripting.rs"),
     # Shared by runtime and renderers, matching the upstream standalone enum.
-    "shapes/paint/layer_mask_mode": Path("crates/nuxie-render-api/src/layer_mask_mode.rs"),
-    "lua/renderer/lua_font": Path("crates/nuxie-scripting/src/vm/lua_font.rs"),
-    "lua/renderer/lua_text": Path("crates/nuxie-scripting/src/vm/lua_text.rs"),
-    "lua/renderer/lua_renderer_library": Path("crates/nuxie-scripting/src/vm/lua_renderer_library.rs"),
-    "lua/scripted_text": Path("crates/nuxie-scripting/src/vm/lua_text.rs"),
+    "shapes/paint/layer_mask_mode": Path("crates/nux-render-api/src/layer_mask_mode.rs"),
+    "lua/renderer/lua_font": Path("crates/nux-scripting/src/vm/lua_font.rs"),
+    "lua/renderer/lua_text": Path("crates/nux-scripting/src/vm/lua_text.rs"),
+    "lua/renderer/lua_renderer_library": Path("crates/nux-scripting/src/vm/lua_renderer_library.rs"),
+    "lua/scripted_text": Path("crates/nux-scripting/src/vm/lua_text.rs"),
 }
 # C++ object-layout padding across preprocessor configurations has no Rust ABI
 # counterpart. This is not an exemption for scripting lifecycle behavior.

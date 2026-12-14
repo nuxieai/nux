@@ -13,8 +13,8 @@ build = false
 path = "lib.rs"
 
 [dependencies]
-"nuxie-render-stream" = { "path" = "../nuxie-render-stream" }
+"nux-render-stream" = { "path" = "../nux-render-stream" }
 "png" = { "version" = "0.18.1" }
 "wasm-bindgen" = { "version" = "0.2" }
 "web-sys" = { "version" = "0.3", "features" = ["HtmlCanvasElement"] }
-"nuxie-renderer" = { "path" = "../nuxie-renderer", "default-features" = false, "features" = ["renderer-webgl2", "rive-decoders", "webgl2-test-support"] }
+"nux-renderer" = { "path" = "../nux-renderer", "default-features" = false, "features" = ["renderer-webgl2", "rive-decoders", "webgl2-test-support"] }

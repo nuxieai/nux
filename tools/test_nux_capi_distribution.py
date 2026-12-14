@@ -136,7 +136,7 @@ class DistributionToolTests(unittest.TestCase):
 
     def test_simulator_only_build_is_recorded_apart_from_the_release_artifacts(self) -> None:
         self.assertIn('"kind": "simulator-only"', self.builder)
-        self.assertIn('NuxieRuntime-simulator.xcframework.zip', self.builder)
+        self.assertIn('NuxRuntime-simulator.xcframework.zip', self.builder)
         self.assertIn('apple_runtime_contract.py" simulator-only', self.builder)
         # Both kinds clear each other's products from the output directory.
         cleanup = self.builder[self.builder.index('rm -rf \\'):]
@@ -200,8 +200,8 @@ class DistributionToolTests(unittest.TestCase):
             self.publisher.index('gh release download "${release_tag}"'),
             self.publisher.index('gh release edit "${release_tag}"'),
         )
-        self.assertIn('NuxieRuntime.xcframework.zip', self.publisher)
-        self.assertIn('NuxieRuntime-iOS.xcframework.zip', self.publisher)
+        self.assertIn('NuxRuntime.xcframework.zip', self.publisher)
+        self.assertIn('NuxRuntime-iOS.xcframework.zip', self.publisher)
         self.assertIn('SIZE_REPORT.json', self.publisher)
         self.assertIn('Slim-runtime size comparison', self.publisher)
         self.assertIn('deltasFromBaseline', self.publisher)
@@ -406,7 +406,7 @@ class DistributionToolTests(unittest.TestCase):
         self.assertIn("-p nux-apple-product-extension", self.apple_checker)
         self.assertIn("--features apple-runtime", self.apple_checker)
         self.assertIn("libnux_apple_product_extension.a", self.apple_checker)
-        self.assertIn("nuxie-project-data", self.apple_checker)
+        self.assertIn("nux-project-data", self.apple_checker)
         self.assertNotIn(
             "nuxie-product-scripting|nuxie-project-data", self.apple_checker
         )
@@ -419,7 +419,7 @@ class DistributionToolTests(unittest.TestCase):
         self.assertNotIn("NuxieRuntimeFFI", self.apple_checker)
 
     def test_apple_checker_rejects_luau_compiler_toolchain_leaks(self) -> None:
-        for package in ("nuxie-luau-ast", "nuxie-luau-bytecode", "nuxie-luau-compiler"):
+        for package in ("nux-luau-ast", "nux-luau-bytecode", "nux-luau-compiler"):
             self.assertIn(package, self.apple_checker)
         self.assertIn(
             "Luau source compiler toolchain leaked into bytecode-only Apple runtime",
@@ -533,9 +533,9 @@ class DistributionToolTests(unittest.TestCase):
             [
                 "nux-apple-product-extension v0.1.0",
                 "├── nux-capi v0.1.0",
-                "│   ├── nuxie-luau-vm v0.1.0",
-                "│   ├── nuxie-project-data v0.1.0",
-                "│   └── nuxie-script-signature v0.1.0",
+                "│   ├── nux-luau-vm v0.1.0",
+                "│   ├── nux-project-data v0.1.0",
+                "│   └── nux-script-signature v0.1.0",
                 "└── my-libhydrogen v0.1.0",
                 "",
             ]
@@ -557,7 +557,7 @@ class DistributionToolTests(unittest.TestCase):
 
         missing = run_guard("nux-apple-product-extension v0.1.0\n└── nux-capi v0.1.0\n")
         self.assertEqual(missing.returncode, 4)
-        self.assertIn("missing nux-capi or nuxie-project-data", missing.stderr)
+        self.assertIn("missing nux-capi or nux-project-data", missing.stderr)
 
         forbidden_cases = [
             ("nux-apple-runtime v0.1.0", "retired product/runtime package leaked"),
@@ -567,10 +567,10 @@ class DistributionToolTests(unittest.TestCase):
             ("nuxie-product-scripting v0.1.0", "retired product/runtime package leaked"),
             ("symphonia-metadata v0.5.4", "unused audio metadata/charset tables leaked"),
             ("encoding_rs v0.8.35", "unused audio metadata/charset tables leaked"),
-            ("nuxie-luau-ast v0.1.0", "Luau source compiler toolchain leaked"),
-            ("nuxie-luau-bytecode v0.1.0", "Luau source compiler toolchain leaked"),
-            ("nuxie-luau-compiler v0.1.0", "Luau source compiler toolchain leaked"),
-            ("nuxie-luau-common v0.1.0", "nuxie-luau-common leaked"),
+            ("nux-luau-ast v0.1.0", "Luau source compiler toolchain leaked"),
+            ("nux-luau-bytecode v0.1.0", "Luau source compiler toolchain leaked"),
+            ("nux-luau-compiler v0.1.0", "Luau source compiler toolchain leaked"),
+            ("nux-luau-common v0.1.0", "nux-luau-common leaked"),
             ("libhydrogen v0.4.6", "C libhydrogen leaked"),
             ("libhydrogen-sys v0.9.4", "C libhydrogen leaked"),
         ]

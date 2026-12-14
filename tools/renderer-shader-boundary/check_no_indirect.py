@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         "source_root",
         nargs="?",
         type=pathlib.Path,
-        default=pathlib.Path("crates/nuxie-renderer/src"),
+        default=pathlib.Path("crates/nux-renderer/src"),
     )
     args = parser.parse_args(argv)
     source_root = args.source_root.resolve()

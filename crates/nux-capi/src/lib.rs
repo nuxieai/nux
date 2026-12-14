@@ -86,8 +86,8 @@ pub use render_callbacks::{
     NUX_RENDER_CALLBACKS_V3_MIN_SIZE, NuxImageSampler, NuxRawPathView, NuxRenderCallbacks,
 };
 
-use nuxie::runtime::input::focusable::{Key, KeyModifiers};
-use nuxie::{FileImportLimits, PersistentFactory};
+use nux::runtime::input::focusable::{Key, KeyModifiers};
+use nux::{FileImportLimits, PersistentFactory};
 use render_callbacks::{CallbackFactory, CallbackRenderer};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -274,7 +274,7 @@ struct FileAssetMetadata {
 
 impl FileMetadataCatalog {
     fn assets_from_bytes(bytes: &[u8]) -> Result<Vec<FileAssetMetadata>, String> {
-        let decoded = nuxie_binary::read_runtime_file_with_scripting(bytes)
+        let decoded = nux_binary::read_runtime_file_with_scripting(bytes)
             .map_err(|error| format!("asset metadata decode failed: {error}"))?;
         decoded
             .scripting_file_assets_with_contents()
@@ -388,7 +388,7 @@ struct ArtboardOccurrence {
     /// renderer converts on the GPU. They go with the player.
     #[cfg(all(feature = "android-vulkan", target_os = "android"))]
     video_frame_textures:
-        RefCell<std::collections::HashMap<usize, nuxie_renderer::ExternalImageTextures>>,
+        RefCell<std::collections::HashMap<usize, nux_renderer::ExternalImageTextures>>,
     active: Cell<bool>,
     poisoned: Cell<bool>,
 }
@@ -592,7 +592,7 @@ pub enum NuxPlayerKind {
     LinearAnimation = 2,
 }
 
-use nuxie::page_player::FocusInput;
+use nux::page_player::FocusInput;
 
 /// Product-neutral selected player. This surface establishes selection,
 /// ownership, and metadata; playback operations are exposed separately.
@@ -1676,7 +1676,7 @@ impl Default for NuxPlayerEventView {
     }
 }
 
-use nuxie::page_player::{
+use nux::page_player::{
     OwnedPlayerEvent, OwnedPlayerEventProperty, OwnedPlayerEventPropertyValue, PressKind,
     SwipeDirection, SwipeReport,
 };
@@ -1710,8 +1710,8 @@ struct OwnedHostCommand {
 }
 
 fn own_scene_location(
-    path: Vec<nuxie::page_player::RuntimeGeometryHitPathSegment>,
-    rows: Vec<nuxie::page_player::RuntimeListRowKey>,
+    path: Vec<nux::page_player::RuntimeGeometryHitPathSegment>,
+    rows: Vec<nux::page_player::RuntimeListRowKey>,
 ) -> (
     Box<[NuxScenePathSegment]>,
     Box<[NuxSceneRowKey]>,
@@ -1755,7 +1755,7 @@ fn own_scene_location(
 #[derive(Debug)]
 struct OwnedPlayerSwipe {
     direction: SwipeDirection,
-    object: nuxie::page_player::ObjectRef,
+    object: nux::page_player::ObjectRef,
     path: Box<[NuxScenePathSegment]>,
     row_keys: Box<[NuxSceneRowKey]>,
     _row_key_bytes: Box<[Box<[u8]>]>,
@@ -1777,8 +1777,8 @@ impl OwnedPlayerSwipe {
 #[derive(Debug)]
 struct OwnedPlayerPress {
     kind: u32,
-    object: nuxie::page_player::ObjectRef,
-    text: Option<nuxie::page_player::FieldText>,
+    object: nux::page_player::ObjectRef,
+    text: Option<nux::page_player::FieldText>,
     path: Box<[NuxScenePathSegment]>,
     row_keys: Box<[NuxSceneRowKey]>,
     _row_key_bytes: Box<[Box<[u8]>]>,
@@ -1788,8 +1788,8 @@ struct OwnedPlayerPress {
 impl OwnedPlayerPress {
     fn from_engine(
         kind: u32,
-        object: nuxie::page_player::ObjectRef,
-        text: Option<nuxie::page_player::FieldText>,
+        object: nux::page_player::ObjectRef,
+        text: Option<nux::page_player::FieldText>,
         value: f32,
     ) -> Self {
         Self {
@@ -2092,7 +2092,7 @@ fn import_callback_file(
         true
     };
     if use_engine {
-        let factory_box: Box<dyn nuxie::Factory> = Box::new(CallbackFactory::new(callbacks));
+        let factory_box: Box<dyn nux::Factory> = Box::new(CallbackFactory::new(callbacks));
         let (engine_file, converted) =
             engine_backend::EngineFileBackend::from_riv_bytes(bytes, factory_box)?;
         let artboards = converted
@@ -2178,7 +2178,7 @@ fn check_renderer_domain_current(domain: &RendererDomainBinding) -> Result<(), N
 pub(crate) fn create_empty_file_with_factory(
     width: f32,
     height: f32,
-    factory: Box<dyn nuxie::Factory>,
+    factory: Box<dyn nux::Factory>,
     renderer_domain: RendererDomainBinding,
 ) -> Result<NuxFile, NuxStatus> {
     if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
@@ -5458,7 +5458,7 @@ fn state_machine_input_by_name(
         &mut engine_backend::EngineOccurrence,
         u64,
         &str,
-    ) -> Result<(), nuxie::engine::SmInputError>,
+    ) -> Result<(), nux::engine::SmInputError>,
 ) -> NuxStatus {
     let _state_machine_call = match enter_handle(state_machine, HandleKind::StateMachine) {
         Ok(guard) => guard,
@@ -5486,8 +5486,8 @@ fn state_machine_input_by_name(
             };
             match apply_engine(&mut engine, *motion_id, name) {
                 Ok(()) => {}
-                Err(nuxie::engine::SmInputError::NotFound) => return NuxStatus::NotFound,
-                Err(nuxie::engine::SmInputError::TypeMismatch) => {
+                Err(nux::engine::SmInputError::NotFound) => return NuxStatus::NotFound,
+                Err(nux::engine::SmInputError::TypeMismatch) => {
                     return NuxStatus::InvalidArgument;
                 }
             }
@@ -6206,8 +6206,8 @@ mod firewall_tests {
 
     #[test]
     fn engine_reported_events_are_readable_via_step_result_event() {
-        use nuxie::engine::id::ObjectRef;
-        use nuxie::engine::motion::{
+        use nux::engine::id::ObjectRef;
+        use nux::engine::motion::{
             InterpolatorDef, PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP,
             PROP_ANIM_STATE_ANIMATION_ID, PROP_EVENT_NAME, PROP_EVENT_TRIGGER, PROP_FIRE_EVENT_ID,
             PROP_FIRE_EVENT_OCCURS, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
@@ -6219,8 +6219,8 @@ mod firewall_tests {
             TYPE_PROPERTY_TRANSITION, TYPE_STATE_MACHINE, TYPE_STATE_MACHINE_FIRE_EVENT,
             TYPE_STATE_MACHINE_LAYER, TYPE_STATE_TRANSITION,
         };
-        use nuxie::engine::nxcb::NxcbBuilder;
-        use nuxie::engine::scene::{PROP_NODE_X, TYPE_LAYOUT_COMPONENT};
+        use nux::engine::nxcb::NxcbBuilder;
+        use nux::engine::scene::{PROP_NODE_X, TYPE_LAYOUT_COMPONENT};
 
         let callbacks = NuxRenderCallbacks::default();
         let mut file = ptr::null_mut();
@@ -6467,21 +6467,21 @@ mod firewall_tests {
     fn nux_scene_command_schema_digest_matches_engine() {
         assert_eq!(
             format!("{:#018x}", player_driver::NUX_SCENE_COMMAND_SCHEMA_DIGEST),
-            format!("{:#018x}", nuxie::engine::SCHEMA_DIGEST),
+            format!("{:#018x}", nux::engine::SCHEMA_DIGEST),
             "NUX_SCENE_COMMAND_SCHEMA_DIGEST must match nux_engine::SCHEMA_DIGEST"
         );
     }
 
     #[test]
     fn engine_c_driver_receives_reported_events_in_round_reports() {
-        use nuxie::engine::id::ObjectRef;
-        use nuxie::engine::motion::{
+        use nux::engine::id::ObjectRef;
+        use nux::engine::motion::{
             PROP_PROP_TRANSITION_DELAY, PROP_PROP_TRANSITION_DURATION,
             PROP_PROP_TRANSITION_END_EVENT, PROP_PROP_TRANSITION_KEY,
             PROP_PROP_TRANSITION_REDUCIBLE, TYPE_PROPERTY_TRANSITION,
         };
-        use nuxie::engine::nxcb::NxcbBuilder;
-        use nuxie::engine::scene::{PROP_NODE_X, TYPE_LAYOUT_COMPONENT};
+        use nux::engine::nxcb::NxcbBuilder;
+        use nux::engine::scene::{PROP_NODE_X, TYPE_LAYOUT_COMPONENT};
 
         struct CaptureCtx {
             rounds_seen: usize,
@@ -6610,9 +6610,9 @@ mod firewall_tests {
 
     #[test]
     fn engine_refused_batch_outcome_uses_display_format() {
-        use nuxie::engine::id::ObjectRef;
-        use nuxie::engine::nxcb::NxcbBuilder;
-        use nuxie::engine::scene::PROP_NODE_X;
+        use nux::engine::id::ObjectRef;
+        use nux::engine::nxcb::NxcbBuilder;
+        use nux::engine::scene::PROP_NODE_X;
 
         struct RefusalCtx {
             batch_bytes: Vec<u8>,
@@ -6764,9 +6764,9 @@ mod firewall_tests {
 
     #[test]
     fn engine_idle_driver_round_is_not_dirty_while_writing_driver_is_dirty() {
-        use nuxie::engine::id::ObjectRef;
-        use nuxie::engine::nxcb::NxcbBuilder;
-        use nuxie::engine::scene::TYPE_LAYOUT_COMPONENT;
+        use nux::engine::id::ObjectRef;
+        use nux::engine::nxcb::NxcbBuilder;
+        use nux::engine::scene::TYPE_LAYOUT_COMPONENT;
 
         struct ToggleCtx {
             should_write: std::cell::Cell<bool>,
@@ -6908,10 +6908,10 @@ mod firewall_tests {
 
     #[test]
     fn engine_swipe_survives_same_step_driver_drop() {
-        use nuxie::engine::id::ObjectRef;
-        use nuxie::engine::nxcb::NxcbBuilder;
-        use nuxie::engine::scene::TYPE_LAYOUT_COMPONENT;
-        use nuxie::engine::scroll::{
+        use nux::engine::id::ObjectRef;
+        use nux::engine::nxcb::NxcbBuilder;
+        use nux::engine::scene::TYPE_LAYOUT_COMPONENT;
+        use nux::engine::scroll::{
             PROP_DRAG_SOURCE_ARMED_POS, PROP_DRAG_SOURCE_AXIS, TYPE_DRAG_SOURCE,
         };
 
@@ -7094,10 +7094,10 @@ mod firewall_tests {
 
     #[test]
     fn engine_non_structural_driver_writes_mark_dirty_and_render_required() {
-        use nuxie::engine::id::ObjectRef;
-        use nuxie::engine::nxcb::NxcbBuilder;
-        use nuxie::engine::scene::TYPE_LAYOUT_COMPONENT;
-        use nuxie::engine::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nux::engine::id::ObjectRef;
+        use nux::engine::nxcb::NxcbBuilder;
+        use nux::engine::scene::TYPE_LAYOUT_COMPONENT;
+        use nux::engine::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
 
         #[derive(Clone, Copy)]
         enum Mode {

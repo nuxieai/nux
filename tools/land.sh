@@ -50,16 +50,16 @@ run_gate() {
     local rc
     case "$g" in
         # The workspace run unifies tools (silver-corpus, rust-golden-runner)
-        # and testing (nuxie-renderer) into nuxie-runtime; a bare -p build
+        # and testing (nux-renderer) into nux-runtime; a bare -p build
         # skipped every test needing those seams, which rotted unseen.
-        cargo-test-runtime)  "$repo_root/tools/bazel/runtime.py" test -p nuxie-runtime --features tools,testing > "$cache/$g.log" 2>&1; rc=$? ;;
+        cargo-test-runtime)  "$repo_root/tools/bazel/runtime.py" test -p nux-runtime --features tools,testing > "$cache/$g.log" 2>&1; rc=$? ;;
         cargo-test-scripting) "$repo_root/tools/bazel/runtime.py" test -p nuxie --features scripting > "$cache/$g.log" 2>&1; rc=$? ;;
 
         # The gate above exercises the nuxie crate's scripting feature, not
-        # the nuxie-scripting crate's own tests — those went red invisibly
+        # the nux-scripting crate's own tests — those went red invisibly
         # twice (context_init_tests via 58a077bb, gpu_canvas_tools via PR
         # #236) before this gate existed.
-        cargo-test-scripting-crate) "$repo_root/tools/bazel/runtime.py" test -p nuxie-scripting > "$cache/$g.log" 2>&1; rc=$? ;;
+        cargo-test-scripting-crate) "$repo_root/tools/bazel/runtime.py" test -p nux-scripting > "$cache/$g.log" 2>&1; rc=$? ;;
         *)                   make "$g" > "$cache/$g.log" 2>&1; rc=$? ;;
     esac
     if [[ $rc -eq 0 ]]; then

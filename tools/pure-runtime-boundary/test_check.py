@@ -42,7 +42,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         self.assertNotEqual(self.run_check().returncode, 0)
 
     def test_shader_test_include_is_exact_and_owner_scoped(self) -> None:
-        package = self.create_package("crates/nuxie-renderer", "nuxie-renderer", "")
+        package = self.create_package("crates/nux-renderer", "nux-renderer", "")
         source = package / "tests/native_metal_resource_shaders.rs"
         source.parent.mkdir()
         accepted = 'include!(concat!(env!("OUT_DIR"), "/mechanical_shader_generated/runtime_shader_exports.rs"));\n'
@@ -57,13 +57,13 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_semantic_facade_paths_are_scoped_and_fail_closed(self) -> None:
         check = BOUNDARY_TOOL.portable_abi_facade_source_errors
         owner = "crates/nux-capi/src/semantic_snapshot.rs"
-        accepted = "use nuxie::runtime::semantic::{semantic_node::{SemanticNode, SemanticNodeRef}, semantic_state::SemanticState};"
+        accepted = "use nux::runtime::semantic::{semantic_node::{SemanticNode, SemanticNodeRef}, semantic_state::SemanticState};"
         self.assertEqual(check(owner, accepted), [])
         for source in (
             accepted.replace("SemanticNodeRef", "UnknownNode"),
-            "use nuxie::runtime::semantic::semantic_node::*;",
-            "use nuxie::runtime::semantic::semantic_node::SemanticNode as Other;",
-            "let x = nuxie::runtime::product::Session::new();",
+            "use nux::runtime::semantic::semantic_node::*;",
+            "use nux::runtime::semantic::semantic_node::SemanticNode as Other;",
+            "let x = nux::runtime::product::Session::new();",
         ):
             with self.subTest(source=source):
                 self.assertTrue(check(owner, source))
@@ -72,7 +72,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_field_property_facade_paths_are_scoped_and_fail_closed(self) -> None:
         check = BOUNDARY_TOOL.portable_abi_facade_source_errors
         owner = "crates/nux-capi/src/semantic_snapshot.rs"
-        accepted = """use nuxie::runtime::{
+        accepted = """use nux::runtime::{
             artboard::Artboard, core::CoreType,
             custom_property_string::CustomPropertyString,
         };"""
@@ -88,8 +88,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 self.assertTrue(check(owner, source))
         for source in (
             accepted,
-            "use nuxie::runtime::artboard::Artboard;",
-            "use nuxie::runtime::custom_property_string::CustomPropertyString;",
+            "use nux::runtime::artboard::Artboard;",
+            "use nux::runtime::custom_property_string::CustomPropertyString;",
         ):
             with self.subTest(other_owner_source=source):
                 self.assertTrue(check("crates/nux-capi/src/other.rs", source))
@@ -114,32 +114,32 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             owner = f"crates/nux-capi/src/{filename}"
             for path in paths:
                 with self.subTest(owner=owner, path=path):
-                    source = f"use nuxie::runtime::{path};"
+                    source = f"use nux::runtime::{path};"
                     self.assertEqual(check(owner, source), [])
                     self.assertTrue(check("crates/nux-capi/src/other.rs", source))
                     module = path.rsplit("::", 1)[0]
-                    self.assertTrue(check(owner, f"use nuxie::runtime::{module}::*;"))
-                    self.assertTrue(check(owner, f"use nuxie::runtime::{module}::Unapproved;"))
-            self.assertTrue(check(owner, "use nuxie::runtime::*;"))
+                    self.assertTrue(check(owner, f"use nux::runtime::{module}::*;"))
+                    self.assertTrue(check(owner, f"use nux::runtime::{module}::Unapproved;"))
+            self.assertTrue(check(owner, "use nux::runtime::*;"))
         self.assertEqual(check("crates/nux-capi/src/text_geometry.rs",
-                               "fn geometry(owner: &nuxie::runtime::core::CoreHandle) {}"), [])
+                               "fn geometry(owner: &nux::runtime::core::CoreHandle) {}"), [])
 
     def test_video_facade_paths_are_scoped_and_fail_closed(self) -> None:
         check = BOUNDARY_TOOL.portable_abi_facade_source_errors
         owner = "crates/nux-capi/src/video_sync.rs"
-        self.assertEqual(check(owner, "use nuxie::video::{playback::Command, sync::{MediaClock, SyncError, SynchronizationGroup}};"), [])
-        self.assertEqual(check(owner, "let x = nuxie::video::playback::PlaybackError::QueueFull;"), [])
-        self.assertTrue(check(owner, "use nuxie::video::playback::*;"))
-        self.assertTrue(check(owner, "let x = nuxie::video::playback::Unknown::new();"))
-        self.assertTrue(check("crates/nux-capi/src/other.rs", "use nuxie::video::sync::MediaClock;"))
+        self.assertEqual(check(owner, "use nux::video::{playback::Command, sync::{MediaClock, SyncError, SynchronizationGroup}};"), [])
+        self.assertEqual(check(owner, "let x = nux::video::playback::PlaybackError::QueueFull;"), [])
+        self.assertTrue(check(owner, "use nux::video::playback::*;"))
+        self.assertTrue(check(owner, "let x = nux::video::playback::Unknown::new();"))
+        self.assertTrue(check("crates/nux-capi/src/other.rs", "use nux::video::sync::MediaClock;"))
 
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
-        self.members = ["crates/nuxie-runtime"]
+        self.members = ["crates/nux-runtime"]
         self.package = self.create_package(
-            "crates/nuxie-runtime", "nuxie-runtime", ""
+            "crates/nux-runtime", "nux-runtime", ""
         )
         (self.package / "src/lib.rs").write_text("// parity baseline\n")
 
@@ -183,20 +183,20 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def create_portable_abi_facade(self) -> None:
         renderer = self.create_package(
-            "crates/nuxie-renderer",
-            "nuxie-renderer",
+            "crates/nux-renderer",
+            "nux-renderer",
             "",
         )
         (renderer / "src/lib.rs").write_text("// portable renderer facade\n")
         facade = self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [features]
-            renderer = ["dep:nuxie-renderer"]
+            renderer = ["dep:nux-renderer"]
 
             [dependencies]
-            nuxie-renderer = { path = "../nuxie-renderer", optional = true }
+            nux-renderer = { path = "../nux-renderer", optional = true }
             """,
         )
         (facade / "src/lib.rs").write_text(
@@ -208,7 +208,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             textwrap.dedent(
                 f"""\
                 [package]
-                name = "nuxie-runtime"
+                name = "nux-runtime"
                 version = "0.0.0"
 
                 {body}
@@ -241,14 +241,14 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         self.write_manifest(
             """
             [dependencies]
-            nuxie = { path = "../nuxie" }
+            nux = { path = "../nux" }
             """
         )
 
         result = self.run_check()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("imports product dependency 'nuxie'", result.stderr)
+        self.assertIn("imports product dependency 'nux'", result.stderr)
 
     def test_rejects_renamed_product_dependency(self) -> None:
         self.write_manifest(
@@ -367,7 +367,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime"]
+                members = ["crates/nux-runtime"]
 
                 [dependencies]
                 nuxie-product = "1"
@@ -404,7 +404,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime", "crates/nuxie-authoring"]
+                members = ["crates/nux-runtime", "crates/nuxie-authoring"]
                 """
             )
         )
@@ -428,7 +428,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime"]
+                members = ["crates/nux-runtime"]
                 """
             )
         )
@@ -461,7 +461,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime"]
+                members = ["crates/nux-runtime"]
                 """
             )
         )
@@ -497,7 +497,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime"]
+                members = ["crates/nux-runtime"]
                 exclude = ["vendor/standalone"]
                 """
             )
@@ -523,7 +523,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime"]
+                members = ["crates/nux-runtime"]
                 exclude = ["src/hidden"]
                 """
             )
@@ -561,7 +561,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime", "crates/nuxie-authoring"]
+                members = ["crates/nux-runtime", "crates/nuxie-authoring"]
                 """
             )
         )
@@ -598,7 +598,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime", "crates/nuxie-authoring"]
+                members = ["crates/nux-runtime", "crates/nuxie-authoring"]
                 """
             )
         )
@@ -639,7 +639,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
                 [workspace]
                 members = [
-                    "crates/nuxie-runtime",
+                    "crates/nux-runtime",
                     "src/inline/nuxie-authoring",
                 ]
                 """
@@ -676,7 +676,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime", "crates/nuxie-authoring"]
+                members = ["crates/nux-runtime", "crates/nuxie-authoring"]
                 """
             )
         )
@@ -820,7 +820,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime", "crates/nuxie-authoring"]
+                members = ["crates/nux-runtime", "crates/nuxie-authoring"]
                 """
             )
         )
@@ -850,7 +850,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime", "crates/nuxie-authoring"]
+                members = ["crates/nux-runtime", "crates/nuxie-authoring"]
                 """
             )
         )
@@ -873,7 +873,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime"]
+                members = ["crates/nux-runtime"]
                 """
             )
         )
@@ -896,7 +896,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime"]
+                members = ["crates/nux-runtime"]
                 """
             )
         )
@@ -917,7 +917,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime"]
+                members = ["crates/nux-runtime"]
                 """
             )
         )
@@ -947,7 +947,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 version = "0.0.0"
 
                 [workspace]
-                members = ["crates/nuxie-runtime"]
+                members = ["crates/nux-runtime"]
 
                 [workspace.dependencies]
                 nuxie-product = "1"
@@ -1047,14 +1047,14 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_platform_or_renderer_source_in_product_layer(self) -> None:
         product_root = self.create_package(
-            "crates/nuxie-project-data", "nuxie-project-data", ""
+            "crates/nux-project-data", "nux-project-data", ""
         )
         source = product_root / "src/lib.rs"
         for forbidden in (
             "use UIKit;",
             "use CAMetalLayer;",
             "fn device(value: wgpu::Device) {}",
-            "use nuxie_renderer::WgpuFactory;",
+            "use nux_renderer::WgpuFactory;",
         ):
             with self.subTest(forbidden=forbidden):
                 source.write_text(forbidden + "\n")
@@ -1064,11 +1064,11 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_product_layer_platform_words_in_comments_and_strings_are_ignored(self) -> None:
         product_root = self.create_package(
-            "crates/nuxie-project-data", "nuxie-project-data", ""
+            "crates/nux-project-data", "nux-project-data", ""
         )
         (product_root / "src/lib.rs").write_text(
             "// UIKit and wgpu belong outside this crate\n"
-            'const NOTE: &str = "CAMetalLayer and nuxie_renderer::WgpuFactory";\n'
+            'const NOTE: &str = "CAMetalLayer and nux_renderer::WgpuFactory";\n'
         )
 
         result = self.run_check()
@@ -1077,18 +1077,18 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_allows_the_authored_data_extension_above_capi_and_project_data(self) -> None:
         self.create_package("crates/nux-capi", "nux-capi", "")
-        self.create_package("crates/nuxie-project-data", "nuxie-project-data", "")
+        self.create_package("crates/nux-project-data", "nux-project-data", "")
         extension = self.create_package(
             "crates/nux-apple-product-extension",
             "nux-apple-product-extension",
             """
             [dependencies]
             nux-capi = { path = "../nux-capi" }
-            nuxie-project-data = { path = "../nuxie-project-data" }
+            nux-project-data = { path = "../nux-project-data" }
             """,
         )
         (extension / "src/lib.rs").write_text(
-            "pub fn install() { nuxie_project_data::install_runtime_adapter(); }\n"
+            "pub fn install() { nux_project_data::install_runtime_adapter(); }\n"
         )
 
         result = self.run_check()
@@ -1096,10 +1096,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_allows_exact_android_product_data_import_boundary(self) -> None:
-        self.create_package("crates/nuxie-project-data", "nuxie-project-data", "")
+        self.create_package("crates/nux-project-data", "nux-project-data", "")
         self.create_package(
-            "crates/nuxie-project-data-scripting",
-            "nuxie-project-data-scripting",
+            "crates/nux-project-data-scripting",
+            "nux-project-data-scripting",
             "",
         )
         capi = self.create_package(
@@ -1107,13 +1107,13 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            android-authored-wgsl = ["dep:nuxie-project-data-scripting"]
+            android-authored-wgsl = ["dep:nux-project-data-scripting"]
 
             [dependencies]
-            nuxie-project-data-scripting = { path = "../nuxie-project-data-scripting", optional = true }
+            nux-project-data-scripting = { path = "../nux-project-data-scripting", optional = true }
 
             [dev-dependencies]
-            nuxie-project-data = { path = "../nuxie-project-data" }
+            nux-project-data = { path = "../nux-project-data" }
             """,
         )
         (capi / "src/lib.rs").write_text(
@@ -1126,12 +1126,12 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         )
         (capi / "src/android_product_import.rs").write_text(
             "fn adapter() {\n"
-            "    Some(nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
+            "    Some(nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
             "}\n"
         )
         (capi / "tests").mkdir()
         (capi / "tests/android_project_data_import.rs").write_text(
-            "use nuxie_project_data::{\n"
+            "use nux_project_data::{\n"
             "    ProjectDataConverterCatalog, ProjectDataConverterDefinition, "
             "ProjectDataConverterEasing,\n"
             "    ProjectDataConverterKind, ProjectDataConverterOutputType, "
@@ -1145,8 +1145,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_android_product_import_without_scripting_gate(self) -> None:
         self.create_package(
-            "crates/nuxie-project-data-scripting",
-            "nuxie-project-data-scripting",
+            "crates/nux-project-data-scripting",
+            "nux-project-data-scripting",
             "",
         )
         capi = self.create_package(
@@ -1154,10 +1154,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            android-authored-wgsl = ["dep:nuxie-project-data-scripting"]
+            android-authored-wgsl = ["dep:nux-project-data-scripting"]
 
             [dependencies]
-            nuxie-project-data-scripting = { path = "../nuxie-project-data-scripting", optional = true }
+            nux-project-data-scripting = { path = "../nux-project-data-scripting", optional = true }
             """,
         )
         (capi / "src/lib.rs").write_text(
@@ -1165,7 +1165,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         )
         (capi / "src/android_product_import.rs").write_text(
             "fn adapter() {\n"
-            "    Some(nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
+            "    Some(nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
             "}\n"
         )
 
@@ -1179,8 +1179,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_extra_android_product_data_symbol(self) -> None:
         self.create_package(
-            "crates/nuxie-project-data-scripting",
-            "nuxie-project-data-scripting",
+            "crates/nux-project-data-scripting",
+            "nux-project-data-scripting",
             "",
         )
         capi = self.create_package(
@@ -1188,10 +1188,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            android-authored-wgsl = ["dep:nuxie-project-data-scripting"]
+            android-authored-wgsl = ["dep:nux-project-data-scripting"]
 
             [dependencies]
-            nuxie-project-data-scripting = { path = "../nuxie-project-data-scripting", optional = true }
+            nux-project-data-scripting = { path = "../nux-project-data-scripting", optional = true }
             """,
         )
         (capi / "src/lib.rs").write_text(
@@ -1204,8 +1204,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         )
         (capi / "src/android_product_import.rs").write_text(
             "fn adapter() {\n"
-            "    Some(nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
-            "    nuxie_project_data_scripting::unexpected_product_call();\n"
+            "    Some(nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
+            "    nux_project_data_scripting::unexpected_product_call();\n"
             "}\n"
         )
 
@@ -1219,8 +1219,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_extra_ungated_android_product_prepare_call(self) -> None:
         self.create_package(
-            "crates/nuxie-project-data-scripting",
-            "nuxie-project-data-scripting",
+            "crates/nux-project-data-scripting",
+            "nux-project-data-scripting",
             "",
         )
         capi = self.create_package(
@@ -1228,10 +1228,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            android-authored-wgsl = ["dep:nuxie-project-data-scripting"]
+            android-authored-wgsl = ["dep:nux-project-data-scripting"]
 
             [dependencies]
-            nuxie-project-data-scripting = { path = "../nuxie-project-data-scripting", optional = true }
+            nux-project-data-scripting = { path = "../nux-project-data-scripting", optional = true }
             """,
         )
         (capi / "src/lib.rs").write_text(
@@ -1244,8 +1244,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         )
         (capi / "src/android_product_import.rs").write_text(
             "fn adapter() {\n"
-            "    Some(nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
-            "    Some(nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
+            "    Some(nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
+            "    Some(nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
             "}\n"
         )
 
@@ -1258,10 +1258,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         )
 
     def test_rejects_extra_android_product_data_import_member(self) -> None:
-        self.create_package("crates/nuxie-project-data", "nuxie-project-data", "")
+        self.create_package("crates/nux-project-data", "nux-project-data", "")
         self.create_package(
-            "crates/nuxie-project-data-scripting",
-            "nuxie-project-data-scripting",
+            "crates/nux-project-data-scripting",
+            "nux-project-data-scripting",
             "",
         )
         capi = self.create_package(
@@ -1269,13 +1269,13 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            android-authored-wgsl = ["dep:nuxie-project-data-scripting"]
+            android-authored-wgsl = ["dep:nux-project-data-scripting"]
 
             [dependencies]
-            nuxie-project-data-scripting = { path = "../nuxie-project-data-scripting", optional = true }
+            nux-project-data-scripting = { path = "../nux-project-data-scripting", optional = true }
 
             [dev-dependencies]
-            nuxie-project-data = { path = "../nuxie-project-data" }
+            nux-project-data = { path = "../nux-project-data" }
             """,
         )
         (capi / "src/lib.rs").write_text(
@@ -1288,12 +1288,12 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         )
         (capi / "src/android_product_import.rs").write_text(
             "fn adapter() {\n"
-            "    Some(nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
+            "    Some(nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),\n"
             "}\n"
         )
         (capi / "tests").mkdir()
         (capi / "tests/android_project_data_import.rs").write_text(
-            "use nuxie_project_data::{\n"
+            "use nux_project_data::{\n"
             "    ProjectDataConverterCatalog, ProjectDataConverterDefinition, "
             "ProjectDataConverterEasing,\n"
             "    ProjectDataConverterKind, ProjectDataConverterOutputType, "
@@ -1311,8 +1311,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_android_product_data_activated_outside_vulkan_feature(self) -> None:
         self.create_package(
-            "crates/nuxie-project-data-scripting",
-            "nuxie-project-data-scripting",
+            "crates/nux-project-data-scripting",
+            "nux-project-data-scripting",
             "",
         )
         self.create_package(
@@ -1320,10 +1320,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            scripting = ["dep:nuxie-project-data-scripting"]
+            scripting = ["dep:nux-project-data-scripting"]
 
             [dependencies]
-            nuxie-project-data-scripting = { path = "../nuxie-project-data-scripting", optional = true }
+            nux-project-data-scripting = { path = "../nux-project-data-scripting", optional = true }
             """,
         )
 
@@ -1331,15 +1331,15 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            "optional nuxie-project-data-scripting must be activated only by feature "
+            "optional nux-project-data-scripting must be activated only by feature "
             "'android-authored-wgsl'",
             result.stderr,
         )
 
     def test_rejects_nonoptional_android_product_data_edge(self) -> None:
         self.create_package(
-            "crates/nuxie-project-data-scripting",
-            "nuxie-project-data-scripting",
+            "crates/nux-project-data-scripting",
+            "nux-project-data-scripting",
             "",
         )
         self.create_package(
@@ -1347,10 +1347,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            android-authored-wgsl = ["dep:nuxie-project-data-scripting"]
+            android-authored-wgsl = ["dep:nux-project-data-scripting"]
 
             [dependencies]
-            nuxie-project-data-scripting = { path = "../nuxie-project-data-scripting" }
+            nux-project-data-scripting = { path = "../nux-project-data-scripting" }
             """,
         )
 
@@ -1365,7 +1365,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-apple-product-extension",
             "",
         )
-        (extension / "src/lib.rs").write_text("use nuxie_renderer::WgpuFactory;\n")
+        (extension / "src/lib.rs").write_text("use nux_renderer::WgpuFactory;\n")
 
         result = self.run_check()
 
@@ -1591,7 +1591,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         tests = package / "tests"
         tests.mkdir()
         (tests / "apple_metal.rs").write_text("fn host_commands() {}\n")
-        facade = self.create_package("crates/nuxie", "nuxie", "")
+        facade = self.create_package("crates/nux", "nux", "")
         (facade / "src/lib.rs").write_text("struct HostCommand;\n")
         scripting = self.create_package(
             "crates/nuxie-scripting", "nuxie-scripting", ""
@@ -1628,7 +1628,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
@@ -1640,11 +1640,11 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_allows_exact_portable_abi_test_support_edge(self) -> None:
         self.create_portable_abi_facade()
-        facade_manifest = self.root / "crates/nuxie/Cargo.toml"
+        facade_manifest = self.root / "crates/nux/Cargo.toml"
         facade_manifest.write_text(
             facade_manifest.read_text().replace(
-                '[features]\nrenderer = ["dep:nuxie-renderer"]',
-                '[features]\nrenderer = ["dep:nuxie-renderer"]\ntest-support = []',
+                '[features]\nrenderer = ["dep:nux-renderer"]',
+                '[features]\nrenderer = ["dep:nux-renderer"]\ntest-support = []',
             )
         )
         self.create_package(
@@ -1652,10 +1652,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
 
             [dev-dependencies]
-            nuxie = { path = "../nuxie", default-features = false, features = ["test-support"] }
+            nux = { path = "../nux", default-features = false, features = ["test-support"] }
             """,
         )
 
@@ -1670,10 +1670,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
 
             [dev-dependencies]
-            nuxie = { path = "../nuxie", default-features = false, features = ["test-support", "renderer"] }
+            nux = { path = "../nux", default-features = false, features = ["test-support", "renderer"] }
             """,
         )
 
@@ -1685,18 +1685,18 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_direct_product_dependency_from_nuxie(self) -> None:
         self.create_portable_abi_facade()
         self.create_package("crates/nuxie-product", "nuxie-product", "")
-        (self.root / "crates/nuxie/Cargo.toml").write_text(
+        (self.root / "crates/nux/Cargo.toml").write_text(
             textwrap.dedent(
                 """
                 [package]
-                name = "nuxie"
+                name = "nux"
                 version = "0.0.0"
 
                 [features]
-                renderer = ["dep:nuxie-renderer"]
+                renderer = ["dep:nux-renderer"]
 
                 [dependencies]
-                nuxie-renderer = { path = "../nuxie-renderer", optional = true }
+                nux-renderer = { path = "../nux-renderer", optional = true }
                 nuxie-product = { path = "../nuxie-product" }
                 """
             )
@@ -1706,20 +1706,20 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
         result = self.run_check()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("crates/nuxie/Cargo.toml", result.stderr)
+        self.assertIn("crates/nux/Cargo.toml", result.stderr)
         self.assertIn("nuxie-product", result.stderr)
 
     def test_rejects_transitive_product_dependency_from_nuxie(self) -> None:
         self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [dependencies]
             helper = { path = "../helper" }
@@ -1742,7 +1742,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         self.assertIn("nuxie-product", result.stderr)
 
     def test_rejects_product_source_from_nuxie(self) -> None:
-        package = self.create_package("crates/nuxie", "nuxie", "")
+        package = self.create_package("crates/nux", "nux", "")
         (package / "src/lib.rs").write_text(
             "use nuxie_product::flow_session::FlowSession;\n"
         )
@@ -1750,15 +1750,15 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         result = self.run_check()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("crates/nuxie/src/lib.rs", result.stderr)
+        self.assertIn("crates/nux/src/lib.rs", result.stderr)
         self.assertIn("product/authoring module", result.stderr)
 
     def test_rejects_target_workspace_aliased_product_dependency_from_nuxie(
         self,
     ) -> None:
         self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [target.'cfg(target_os = "ios")'.dependencies]
             bridge.workspace = true
@@ -1774,20 +1774,20 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         result = self.run_check()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("crates/nuxie/Cargo.toml", result.stderr)
+        self.assertIn("crates/nux/Cargo.toml", result.stderr)
         self.assertIn("package 'nuxie-product'", result.stderr)
         self.assertIn("target.cfg(target_os = \"ios\").dependencies", result.stderr)
 
     def test_allows_exact_nuxie_self_test_support_dependency(self) -> None:
         facade = self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [features]
             test-support = []
 
             [dev-dependencies]
-            nuxie = { path = ".", default-features = false, features = ["test-support"] }
+            nux = { path = ".", default-features = false, features = ["test-support"] }
             """,
         )
         (facade / "src/lib.rs").write_text(
@@ -1799,7 +1799,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_rejects_production_authoring_marker_in_nuxie_lib(self) -> None:
-        facade = self.create_package("crates/nuxie", "nuxie", "")
+        facade = self.create_package("crates/nux", "nux", "")
         (facade / "src/lib.rs").write_text("pub struct AuthoringRecord;\n")
 
         result = self.run_check()
@@ -1809,7 +1809,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         self.assertIn("escaped its test-only cfg module", result.stderr)
 
     def test_rejects_authoring_marker_in_compound_cfg_test_module(self) -> None:
-        facade = self.create_package("crates/nuxie", "nuxie", "")
+        facade = self.create_package("crates/nux", "nux", "")
         (facade / "src/lib.rs").write_text(
             '#[cfg(all(feature = "scripting", test))]\n'
             "#[allow(dead_code)]\n"
@@ -1822,7 +1822,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         self.assertIn("binary-authoring boundary debt spread", result.stderr)
 
     def test_rejects_authoring_marker_in_cfg_that_can_build_without_test(self) -> None:
-        facade = self.create_package("crates/nuxie", "nuxie", "")
+        facade = self.create_package("crates/nux", "nux", "")
         (facade / "src/lib.rs").write_text(
             '#[cfg(any(test, feature = "scripting"))]\n'
             "mod tests { pub struct AuthoringRecord; }\n"
@@ -1835,30 +1835,30 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_expansion_of_nuxie_self_test_support_dependency(self) -> None:
         self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [features]
             renderer = []
             test-support = []
 
             [dev-dependencies]
-            nuxie = { path = ".", default-features = false, features = ["test-support", "renderer"] }
+            nux = { path = ".", default-features = false, features = ["test-support", "renderer"] }
             """,
         )
 
         result = self.run_check()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("nuxie self edge", result.stderr)
+        self.assertIn("nux self edge", result.stderr)
         self.assertIn("only scripting and test-support", result.stderr)
 
     def test_rejects_product_dependency_through_excluded_in_repo_helper(
         self,
     ) -> None:
         self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [dependencies]
             helper = { path = "../helper" }
@@ -1883,7 +1883,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             textwrap.dedent(
                 """
                 [workspace]
-                members = ["crates/nuxie-runtime", "crates/nuxie"]
+                members = ["crates/nux-runtime", "crates/nux"]
                 exclude = ["crates/helper"]
                 resolver = "3"
                 """
@@ -1893,14 +1893,14 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         result = self.run_check()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("crates/nuxie/Cargo.toml", result.stderr)
+        self.assertIn("crates/nux/Cargo.toml", result.stderr)
         self.assertIn("in-repo path dependency", result.stderr)
         self.assertIn("outside the protected workspace scan", result.stderr)
 
     def test_rejects_unapproved_vendor_helper_outside_workspace_scan(self) -> None:
         self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [dependencies]
             helper = { path = "../../vendor/helper" }
@@ -1944,8 +1944,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_excluded_local_provider_hidden_behind_cargo_patch(self) -> None:
         self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [dependencies]
             helper = "1"
@@ -2030,8 +2030,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_scans_nonexcluded_local_cargo_patch_provider(self) -> None:
         self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [dependencies]
             helper = "1"
@@ -2068,8 +2068,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_deprecated_cargo_replace_override(self) -> None:
         self.create_package(
-            "crates/nuxie",
-            "nuxie",
+            "crates/nux",
+            "nux",
             """
             [dependencies]
             helper = "=1.0.0"
@@ -2115,7 +2115,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false, features = ["scripting"] }
+            nux = { path = "../nux", default-features = false, features = ["scripting"] }
             """,
         )
 
@@ -2130,8 +2130,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
-            duplicate = { package = "nuxie", path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
+            duplicate = { package = "nux", path = "../nux", default-features = false }
             """,
         )
 
@@ -2139,7 +2139,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("portable ABI facade edge", result.stderr)
-        self.assertIn("dependency key 'nuxie'", result.stderr)
+        self.assertIn("dependency key 'nux'", result.stderr)
 
     def test_allows_product_neutral_scripting_feature_forwarding(self) -> None:
         self.create_portable_abi_facade()
@@ -2148,10 +2148,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            scripting = ["nuxie/scripting"]
+            scripting = ["nux/scripting"]
 
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
@@ -2166,10 +2166,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            apple-authored-msl = ["nuxie/ore-metal-authored-msl"]
+            apple-authored-msl = ["nux/ore-metal-authored-msl"]
 
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
@@ -2184,10 +2184,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            android-vulkan = ["nuxie/renderer-vulkan"]
+            android-vulkan = ["nux/renderer-vulkan"]
 
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
@@ -2202,10 +2202,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            android-authored-wgsl = ["nuxie/android-authored-wgsl"]
+            android-authored-wgsl = ["nux/android-authored-wgsl"]
 
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
@@ -2220,10 +2220,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            helper = ["nuxie/renderer-vulkan"]
+            helper = ["nux/renderer-vulkan"]
 
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
@@ -2243,10 +2243,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            helper = ["nuxie/ore-metal-authored-msl"]
+            helper = ["nux/ore-metal-authored-msl"]
 
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
@@ -2266,10 +2266,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             """
             [features]
             product = ["helper"]
-            helper = ["nuxie/product-session"]
+            helper = ["nux/product-session"]
 
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
@@ -2288,10 +2288,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [features]
-            renderer = ["nuxie/renderer"]
+            renderer = ["nux/renderer"]
 
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
 
@@ -2326,13 +2326,13 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { workspace = true, features = ["scripting"] }
+            nux = { workspace = true, features = ["scripting"] }
             """,
         )
         self.write_workspace(
             """
             [workspace.dependencies]
-            nuxie = { path = "crates/nuxie", default-features = false }
+            nux = { path = "crates/nux", default-features = false }
             """
         )
 
@@ -2347,14 +2347,14 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { git = "https://example.invalid/nuxie", default-features = false }
+            nux = { git = "https://example.invalid/nuxie", default-features = false }
             """,
         )
 
         result = self.run_check()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("must resolve to local crates/nuxie", result.stderr)
+        self.assertIn("must resolve to local crates/nux", result.stderr)
 
     def test_rejects_excluded_local_portable_abi_facade(self) -> None:
         self.create_package(
@@ -2362,17 +2362,17 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { path = "../nuxie", default-features = false }
+            nux = { path = "../nux", default-features = false }
             """,
         )
-        facade = self.root / "crates/nuxie"
+        facade = self.root / "crates/nux"
         (facade / "src").mkdir(parents=True)
         (facade / "src/lib.rs").write_text("// excluded portable ABI facade\n")
         (facade / "Cargo.toml").write_text(
             textwrap.dedent(
                 """
                 [package]
-                name = "nuxie"
+                name = "nux"
                 version = "0.0.0"
                 """
             )
@@ -2381,8 +2381,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             textwrap.dedent(
                 """
                 [workspace]
-                members = ["crates/nuxie-runtime", "crates/nux-capi"]
-                exclude = ["crates/nuxie"]
+                members = ["crates/nux-runtime", "crates/nux-capi"]
+                exclude = ["crates/nux"]
                 """
             )
         )
@@ -2399,13 +2399,13 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
             "nux-capi",
             """
             [dependencies]
-            nuxie = { workspace = true, default-features = false }
+            nux = { workspace = true, default-features = false }
             """,
         )
         self.write_workspace(
             """
             [workspace.dependencies]
-            nuxie = { path = "crates/nuxie" }
+            nux = { path = "crates/nux" }
             """
         )
 
@@ -2417,7 +2417,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_explicit_product_module_path(self) -> None:
         self.write_manifest("")
         (self.package / "src/lib.rs").write_text(
-            "fn leak() { nuxie::flow_session::FlowSessionConfig::default(); }\n"
+            "fn leak() { nux::flow_session::FlowSessionConfig::default(); }\n"
         )
 
         result = self.run_check()
@@ -2428,7 +2428,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_retired_product_package_cannot_return_as_a_namespaced_owner(self) -> None:
         product = self.create_package("crates/nuxie-product", "nuxie-product", "")
         (product / "src/lib.rs").write_text(
-            "pub mod project_data { pub use nuxie_project_data::*; }\n"
+            "pub mod project_data { pub use nux_project_data::*; }\n"
         )
 
         result = self.run_check()
@@ -2441,13 +2441,13 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     ) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/lib.rs").write_text(
-            "use nuxie::{\n"
+            "use nux::{\n"
             "    File, HostCommand, HostCommandImportConfig, HostCommandLimits, HostValue,\n"
             "    LinearAnimationInstance, OwnedArtboardInstance, RuntimeEventPropertyValue,\n"
             "    RuntimeHitResult, ScriptError, ScriptExecutionLimits, ScriptHost,\n"
             "    StateMachineInstance, StateMachineReportedEvent,\n"
             "};\n"
-            "use nuxie::host_interfaces::{\n"
+            "use nux::host_interfaces::{\n"
             "    RuntimeOwnedViewModelHandle, RuntimeOwnedViewModelTransaction,\n"
             "    RuntimeViewModelLinkError,\n"
             "};\n"
@@ -2466,35 +2466,35 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         owner = "crates/nux-capi/src/renderer_layout.rs"
         for symbol in ("Aabb", "Fit", "Vec2D", "compute_alignment"):
             with self.subTest(symbol=symbol):
-                source = f"use nuxie::render_api::{symbol};"
+                source = f"use nux::render_api::{symbol};"
                 self.assertEqual(check(owner, source), [])
                 self.assertTrue(check("crates/nux-capi/src/other.rs", source))
-        self.assertTrue(check(owner, "use nuxie::render_api::UnknownMath;"))
-        self.assertTrue(check(owner, "use nuxie::render_api::*;"))
-        self.assertTrue(check(owner, "use nuxie::Aabb;"))
+        self.assertTrue(check(owner, "use nux::render_api::UnknownMath;"))
+        self.assertTrue(check(owner, "use nux::render_api::*;"))
+        self.assertTrue(check(owner, "use nux::Aabb;"))
 
     def test_borrowed_raw_path_facade_symbol_is_exact(self) -> None:
         check = BOUNDARY_TOOL.portable_abi_facade_source_errors
         owner = "crates/nux-capi/src/render_callbacks.rs"
         for source in (
-            "use nuxie::render_api::{Mat2D, RawPath, RawPathRef};",
-            "use nuxie::render_api::RawPathRef;",
-            "fn append(_: nuxie::render_api::RawPathRef<'_>) {}",
+            "use nux::render_api::{Mat2D, RawPath, RawPathRef};",
+            "use nux::render_api::RawPathRef;",
+            "fn append(_: nux::render_api::RawPathRef<'_>) {}",
         ):
             with self.subTest(source=source):
                 self.assertEqual(check(owner, source), [])
                 self.assertTrue(check(owner, source.replace("RawPathRef", "UnknownPathRef")))
-        self.assertTrue(check(owner, "use nuxie::render_api::*;"))
-        self.assertTrue(check(owner, "use nuxie::RawPathRef;"))
+        self.assertTrue(check(owner, "use nux::render_api::*;"))
+        self.assertTrue(check(owner, "use nux::RawPathRef;"))
 
     def test_allows_exact_authored_msl_apple_extension_symbols(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/apple_metal.rs").write_text(
-            "use nuxie::ore_metal_gpu_canvas::{"
+            "use nux::ore_metal_gpu_canvas::{"
             "OreMetalGpuCanvas, OreMetalGpuCanvasImage};\n"
         )
         (package / "src/lib.rs").write_text(
-            "use nuxie::File;\n"
+            "use nux::File;\n"
             "fn import() {\n"
             "    let _ = File::import_trusted_native_shader_artifact_with_host_commands;\n"
             "}\n"
@@ -2507,9 +2507,9 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_allows_exact_apple_render_canvas_symbols(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/asset_hooks.rs").write_text(
-            "use nuxie::{RenderCanvas, RenderCanvasError};\n"
-            "use nuxie::render_api::{Mat2D, OreContextHandle};\n"
-            "fn context(_: nuxie::render_api::PersistentFactoryContext) {}\n"
+            "use nux::{RenderCanvas, RenderCanvasError};\n"
+            "use nux::render_api::{Mat2D, OreContextHandle};\n"
+            "fn context(_: nux::render_api::PersistentFactoryContext) {}\n"
         )
 
         result = self.run_check()
@@ -2519,7 +2519,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_allows_exact_apple_deferred_renderer_symbols(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/apple_metal.rs").write_text(
-            "use nuxie::render_api::{\n"
+            "use nux::render_api::{\n"
             "    BlendMode, DeferredCanvasHostHandle, ImageSampler, Mat2D,\n"
             "    OreContextHandle, OreFrameDescriptor, PersistentFactoryContext, RawPath,\n"
             "    RenderCanvas, RenderCanvasError, RenderCanvasFrame, RenderCanvasHandle,\n"
@@ -2533,8 +2533,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_apple_render_canvas_symbols_outside_exact_file(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/not_asset_hooks.rs").write_text(
-            "use nuxie::{RenderCanvas, RenderCanvasError};\n"
-            "use nuxie::render_api::OreContextHandle;\n"
+            "use nux::{RenderCanvas, RenderCanvasError};\n"
+            "use nux::render_api::OreContextHandle;\n"
         )
 
         result = self.run_check()
@@ -2552,12 +2552,12 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         directory = package / "src/android_vulkan"
         directory.mkdir()
         (directory / "deferred.rs").write_text(
-            "use nuxie::render_api::{BlendMode, ImageSampler, "
+            "use nux::render_api::{BlendMode, ImageSampler, "
             "PersistentFactoryContext, RenderCanvasFrame, RenderCanvasHandle};\n"
-            "fn context(_: nuxie::render_api::OreContextHandle) {}\n"
-            "fn canvas(_: nuxie::render_api::DeferredCanvasHostHandle) {}\n"
-            "fn render(_: nuxie::render_api::RenderCanvas) {}\n"
-            "fn error(_: nuxie::render_api::RenderCanvasError) {}\n"
+            "fn context(_: nux::render_api::OreContextHandle) {}\n"
+            "fn canvas(_: nux::render_api::DeferredCanvasHostHandle) {}\n"
+            "fn render(_: nux::render_api::RenderCanvas) {}\n"
+            "fn error(_: nux::render_api::RenderCanvasError) {}\n"
         )
 
         result = self.run_check()
@@ -2567,7 +2567,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_android_deferred_symbols_outside_exact_file(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/not_android_deferred.rs").write_text(
-            "use nuxie::render_api::{PersistentFactoryContext, RenderCanvasFrame};\n"
+            "use nux::render_api::{PersistentFactoryContext, RenderCanvasFrame};\n"
         )
 
         result = self.run_check()
@@ -2578,9 +2578,9 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_authored_msl_extension_symbols_outside_exact_files(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/not_apple_metal.rs").write_text(
-            "use nuxie::ore_metal_gpu_canvas::{"
+            "use nux::ore_metal_gpu_canvas::{"
             "OreMetalGpuCanvas, OreMetalGpuCanvasImage};\n"
-            "use nuxie::File;\n"
+            "use nux::File;\n"
             "fn import() {\n"
             "    let _ = File::import_trusted_native_shader_artifact_with_host_commands;\n"
             "}\n"
@@ -2597,7 +2597,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     ) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/lib.rs").write_text(
-            "use nuxie::host_interfaces::{\n"
+            "use nux::host_interfaces::{\n"
             "    RuntimeDefaultSceneSelection, select_default_scene,\n"
             "};\n"
         )
@@ -2611,7 +2611,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     ) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/lib.rs").write_text(
-            "use nuxie::ArtboardTransaction;\n"
+            "use nux::ArtboardTransaction;\n"
         )
 
         result = self.run_check()
@@ -2621,7 +2621,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_unapproved_nested_portable_abi_facade_symbol(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/new_nested.rs").write_text(
-            "use nuxie::host_interfaces::{RuntimeOwnedViewModelHandle, RuntimeMystery};\n"
+            "use nux::host_interfaces::{RuntimeOwnedViewModelHandle, RuntimeMystery};\n"
         )
 
         result = self.run_check()
@@ -2634,15 +2634,15 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     ) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/module_import.rs").write_text(
-            "use nuxie::host_interfaces;\n"
+            "use nux::host_interfaces;\n"
             "fn leak(_: host_interfaces::RuntimeFile) {}\n"
         )
         (package / "src/grouped_module_import.rs").write_text(
-            "use nuxie::{host_interfaces};\n"
+            "use nux::{host_interfaces};\n"
             "fn leak(_: host_interfaces::RuntimeOwnedViewModelInstance) {}\n"
         )
         (package / "src/flat_host_import.rs").write_text(
-            "use nuxie::{RuntimeOwnedViewModelHandle, "
+            "use nux::{RuntimeOwnedViewModelHandle, "
             "RuntimeOwnedViewModelTransaction, RuntimeViewModelLinkError};\n"
         )
 
@@ -2654,8 +2654,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_unapproved_direct_nested_portable_abi_paths(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/direct_nested.rs").write_text(
-            "fn leak(_: nuxie::host_interfaces::RuntimeOwnedViewModelInstance) {\n"
-            "    let _ = nuxie::host_interfaces::RuntimeFile::default();\n"
+            "fn leak(_: nux::host_interfaces::RuntimeOwnedViewModelInstance) {\n"
+            "    let _ = nux::host_interfaces::RuntimeFile::default();\n"
             "}\n"
         )
 
@@ -2675,10 +2675,10 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/dynamic_path.rs").write_text(
             "macro_rules! nested { ($ty:ident) => {\n"
-            "    fn leak(_: nuxie::host_interfaces::$ty) {}\n"
+            "    fn leak(_: nux::host_interfaces::$ty) {}\n"
             "}; }\n"
             "macro_rules! root { ($ty:ident) => {\n"
-            "    fn leak_root(_: nuxie::$ty) {}\n"
+            "    fn leak_root(_: nux::$ty) {}\n"
             "}; }\n"
             "nested!(RuntimeOwnedViewModelInstance);\n"
             "root!(Scene);\n"
@@ -2781,7 +2781,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/test_support.rs").write_text(
             '#[cfg(test)]\nmod tests {\n'
-            "    use nuxie::File;\n"
+            "    use nux::File;\n"
             "    fn fixture(bytes: &[u8]) {\n"
             "        let _ = File::import_with_unsigned_scripts(bytes);\n"
             "    }\n"
@@ -2794,7 +2794,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_root_scene_reexport_from_portable_abi(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
-        (package / "src/new_scene.rs").write_text("use nuxie::Scene;\n")
+        (package / "src/new_scene.rs").write_text("use nux::Scene;\n")
 
         result = self.run_check()
 
@@ -2808,7 +2808,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     ) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/new_flow.rs").write_text(
-            "fn leak(file: &nuxie::File) { file.prepare_flow_player(); }\n"
+            "fn leak(file: &nux::File) { file.prepare_flow_player(); }\n"
         )
 
         result = self.run_check()
@@ -2821,7 +2821,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     ) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/player_driver.rs").write_text(
-            "use nuxie::page_player::{SceneObject, SceneWriteError, SceneWriter};\n"
+            "use nux::page_player::{SceneObject, SceneWriteError, SceneWriter};\n"
             "fn write(_: &mut SceneWriter<'_>, _: &SceneObject) -> Result<(), SceneWriteError> { Ok(()) }\n"
         )
 
@@ -2858,7 +2858,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_unsigned_script_import_outside_cfg_test(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/new_trust.rs").write_text(
-            "fn leak(bytes: &[u8]) { let _ = nuxie::File::import_with_unsigned_scripts(bytes); }\n"
+            "fn leak(bytes: &[u8]) { let _ = nux::File::import_with_unsigned_scripts(bytes); }\n"
         )
 
         result = self.run_check()
@@ -2889,7 +2889,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_portable_abi_facade_crate_alias(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/new_alias.rs").write_text(
-            "use nuxie as facade;\nfn leak(_: facade::Scene) {}\n"
+            "use nux as facade;\nfn leak(_: facade::Scene) {}\n"
         )
 
         result = self.run_check()
@@ -2900,7 +2900,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_rejects_portable_abi_facade_wildcard_import(self) -> None:
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/new_glob.rs").write_text(
-            "use nuxie::*;\nfn leak(_: Scene) {}\n"
+            "use nux::*;\nfn leak(_: Scene) {}\n"
         )
 
         result = self.run_check()
@@ -2910,15 +2910,15 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_other_portable_abi_facade_alias_forms(self) -> None:
         sources = (
-            "extern crate nuxie as facade;",
-            "use nuxie::File as FacadeFile;",
-            "use nuxie::{File as FacadeFile};",
-            "type FacadeFile = nuxie::File;",
-            "use {nuxie as facade};",
-            "use {nuxie::{self as facade}};",
-            "use {nuxie::*};",
-            "use nuxie::{*};",
-            "use nuxie::File as r#Facade;",
+            "extern crate nux as facade;",
+            "use nux::File as FacadeFile;",
+            "use nux::{File as FacadeFile};",
+            "type FacadeFile = nux::File;",
+            "use {nux as facade};",
+            "use {nux::{self as facade}};",
+            "use {nux::*};",
+            "use nux::{*};",
+            "use nux::File as r#Facade;",
         )
 
         for source in sources:
@@ -2932,7 +2932,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         package = self.create_package("crates/nux-capi", "nux-capi", "")
         (package / "src/new_impl.rs").write_text(
             """
-            use nuxie::File;
+            use nux::File;
             trait Local { fn f(bytes: &[u8]); }
             impl Local for File {
                 fn f(bytes: &[u8]) {
@@ -3100,7 +3100,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         capi = self.create_package("crates/nux-capi", "nux-capi", "")
         capi_tests = capi / "tests"
         capi_tests.mkdir()
-        facade = self.create_package("crates/nuxie", "nuxie", "")
+        facade = self.create_package("crates/nux", "nux", "")
         scripting = self.create_package(
             "crates/nuxie-scripting", "nuxie-scripting", ""
         )
@@ -3167,7 +3167,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_browser_presentation_debt_in_new_file(self) -> None:
         package = self.create_package(
-            "crates/nuxie-renderer", "nuxie-renderer", ""
+            "crates/nux-renderer", "nux-renderer", ""
         )
         (package / "src/new_browser_host.rs").write_text(
             "pub fn create() -> BrowserFactory { todo!() }\n"
@@ -3196,7 +3196,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_layer_ownership_and_drawable_acquisition_in_renderer(self) -> None:
         package = self.create_package(
-            "crates/nuxie-renderer", "nuxie-renderer", ""
+            "crates/nux-renderer", "nux-renderer", ""
         )
         (package / "src/product_surface.rs").write_text(
             "fn acquire(layer: CAMetalLayer) { layer.nextDrawable(); }\n"
@@ -3209,7 +3209,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_allows_apple_presentation_mechanics_in_exact_approved_files(self) -> None:
         renderer = self.create_package(
-            "crates/nuxie-renderer", "nuxie-renderer", ""
+            "crates/nux-renderer", "nux-renderer", ""
         )
         (renderer / "src/apple_surface.rs").write_text(
             "pub struct AppleSurface;\n"
@@ -3246,7 +3246,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_rejects_binary_authoring_debt_in_new_file(self) -> None:
         package = self.create_package(
-            "crates/nuxie-binary", "nuxie-binary", ""
+            "crates/nux-binary", "nux-binary", ""
         )
         (package / "src/new_builder.rs").write_text(
             "fn build(records: Vec<AuthoringRecord>) {}\n"
@@ -3260,13 +3260,13 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_binary_authoring_is_reduced_to_the_zero_shipping_compatibility_seam(self) -> None:
         self.assertEqual(
             BOUNDARY_TOOL.INTERNAL_DEBT_FILES["binary-authoring"],
-            {"crates/nuxie-binary/src/legacy_test_support.rs"},
+            {"crates/nux-binary/src/legacy_test_support.rs"},
         )
 
     def test_binary_authoring_compatibility_requires_the_test_support_gate(self) -> None:
         package = self.create_package(
-            "crates/nuxie-binary",
-            "nuxie-binary",
+            "crates/nux-binary",
+            "nux-binary",
             """
             [features]
             default = []
@@ -3285,8 +3285,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_commented_and_string_fake_gates_do_not_hide_an_unguarded_module(self) -> None:
         package = self.create_package(
-            "crates/nuxie-binary",
-            "nuxie-binary",
+            "crates/nux-binary",
+            "nux-binary",
             """
             [features]
             default = []
@@ -3311,8 +3311,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_live_test_support_gate_allows_the_compatibility_module(self) -> None:
         package = self.create_package(
-            "crates/nuxie-binary",
-            "nuxie-binary",
+            "crates/nux-binary",
+            "nux-binary",
             """
             [features]
             default = []
@@ -3332,8 +3332,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_binary_authoring_compatibility_cannot_be_a_default_feature(self) -> None:
         package = self.create_package(
-            "crates/nuxie-binary",
-            "nuxie-binary",
+            "crates/nux-binary",
+            "nux-binary",
             """
             [features]
             default = ["test-support"]
@@ -3354,8 +3354,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_binary_authoring_compatibility_cannot_hide_behind_default_alias(self) -> None:
         package = self.create_package(
-            "crates/nuxie-binary",
-            "nuxie-binary",
+            "crates/nux-binary",
+            "nux-binary",
             """
             [features]
             default = ["compatibility"]
@@ -3393,11 +3393,11 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
     def test_runtime_test_support_is_enabled_only_by_dev_dependencies(self) -> None:
         self.write_manifest("[features]\ntest-support = []\n")
         self.create_package(
-            "crates/nuxie-renderer",
-            "nuxie-renderer",
+            "crates/nux-renderer",
+            "nux-renderer",
             """
             [dev-dependencies]
-            nuxie-runtime = { path = "../nuxie-runtime", features = ["test-support"] }
+            nux-runtime = { path = "../nux-runtime", features = ["test-support"] }
             """,
         )
         self.assertEqual(self.run_check().returncode, 0, self.run_check().stderr)
@@ -3405,26 +3405,26 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         for body in (
             """
             [dependencies]
-            nuxie-runtime = { path = "../nuxie-runtime", features = ["test-support"] }
+            nux-runtime = { path = "../nux-runtime", features = ["test-support"] }
             """,
             """
             [target.'cfg(unix)'.dependencies]
-            runtime = { package = "nuxie-runtime", path = "../nuxie-runtime", features = ["test-support"] }
+            runtime = { package = "nux-runtime", path = "../nux-runtime", features = ["test-support"] }
             """,
             """
             [features]
-            fixtures = ["nuxie-runtime/test-support"]
+            fixtures = ["nux-runtime/test-support"]
 
             [dependencies]
-            nuxie-runtime = { path = "../nuxie-runtime" }
+            nux-runtime = { path = "../nux-runtime" }
             """,
         ):
             with self.subTest(body=body):
-                (self.root / "crates/nuxie-renderer/Cargo.toml").write_text(
+                (self.root / "crates/nux-renderer/Cargo.toml").write_text(
                     textwrap.dedent(
                         f"""\
                         [package]
-                        name = "nuxie-renderer"
+                        name = "nux-renderer"
                         version = "0.0.0"
 
                         {textwrap.dedent(body)}
@@ -3437,18 +3437,18 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
     def test_runtime_test_support_guard_reads_inherited_and_renamed_edges(self) -> None:
         self.write_manifest("[features]\ntest-support = []\n")
-        self.create_package("crates/nuxie-renderer", "nuxie-renderer", "")
+        self.create_package("crates/nux-renderer", "nux-renderer", "")
         inherited = """
             [workspace.dependencies]
-            nuxie-runtime = { path = "crates/nuxie-runtime", features = ["test-support"] }
+            nux-runtime = { path = "crates/nux-runtime", features = ["test-support"] }
             """
         renamed = """
             [workspace.dependencies]
-            runtime = { package = "nuxie-runtime", path = "crates/nuxie-runtime" }
+            runtime = { package = "nux-runtime", path = "crates/nux-runtime" }
             """
         cases = (
-            (inherited, "[dev-dependencies]\nnuxie-runtime = { workspace = true }\n", True),
-            (inherited, "[dependencies]\nnuxie-runtime = { workspace = true }\n", False),
+            (inherited, "[dev-dependencies]\nnux-runtime = { workspace = true }\n", True),
+            (inherited, "[dependencies]\nnux-runtime = { workspace = true }\n", False),
             (
                 "",
                 """
@@ -3456,7 +3456,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
                 fixtures = ["runtime/test-support"]
 
                 [dependencies]
-                runtime = { package = "nuxie-runtime", path = "../nuxie-runtime" }
+                runtime = { package = "nux-runtime", path = "../nux-runtime" }
                 """,
                 False,
             ),
@@ -3475,8 +3475,8 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         for workspace_dependencies, body, passes in cases:
             with self.subTest(workspace=workspace_dependencies, body=body):
                 self.write_workspace(textwrap.dedent(workspace_dependencies))
-                (self.root / "crates/nuxie-renderer/Cargo.toml").write_text(
-                    "[package]\nname = \"nuxie-renderer\"\nversion = \"0.0.0\"\n\n"
+                (self.root / "crates/nux-renderer/Cargo.toml").write_text(
+                    "[package]\nname = \"nux-renderer\"\nversion = \"0.0.0\"\n\n"
                     + textwrap.dedent(body)
                 )
                 result = self.run_check()
@@ -3536,7 +3536,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         self.write_manifest("")
         (self.package / "src/lib.rs").write_text(
             "pub struct NeutralBaseline;\n"
-            "// do not import nuxie::scene or ProjectDataConverterProgram\n"
+            "// do not import nux::scene or ProjectDataConverterProgram\n"
         )
 
         result = self.run_check()

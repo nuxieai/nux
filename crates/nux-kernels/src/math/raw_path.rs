@@ -182,8 +182,8 @@ impl RawPath {
     }
     /// Borrow the original path buffers at the renderer boundary, without
     /// replaying geometry or changing contour construction state.
-    pub fn as_render_path_ref(&self) -> nuxie_render_api::RawPathRef<'_> {
-        nuxie_render_api::RawPathRef::with_verb_counts(
+    pub fn as_render_path_ref(&self) -> nux_render_api::RawPathRef<'_> {
+        nux_render_api::RawPathRef::with_verb_counts(
             &self.verbs,
             bytemuck::cast_slice(&self.points),
             self.verb_counts,

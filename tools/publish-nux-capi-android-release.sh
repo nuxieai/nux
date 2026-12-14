@@ -28,10 +28,10 @@ if [[ "${release_tag}" != "${expected_tag}" ]]; then
     exit 3
 fi
 
-archive="${artifact_root}/NuxieRuntimeAndroid.zip"
-metadata="${artifact_root}/NuxieRuntimeAndroid.json"
-build_inputs="${artifact_root}/NuxieRuntimeAndroid-BUILD_INPUTS.json"
-size_report="${artifact_root}/NuxieRuntimeAndroid-SIZE_REPORT.json"
+archive="${artifact_root}/NuxRuntimeAndroid.zip"
+metadata="${artifact_root}/NuxRuntimeAndroid.json"
+build_inputs="${artifact_root}/NuxRuntimeAndroid-BUILD_INPUTS.json"
+size_report="${artifact_root}/NuxRuntimeAndroid-SIZE_REPORT.json"
 assets=("${archive}" "${metadata}" "${build_inputs}" "${size_report}")
 for path in "${assets[@]}"; do
     if [[ ! -f "${path}" ]]; then
@@ -81,7 +81,7 @@ python3 "${script_dir}/android_runtime_contract.py" verify \
     --release-revision "${source_revision}" \
     ${verify_cross_host_args[@]+"${verify_cross_host_args[@]}"}
 
-if gh release view "${release_tag}" --repo nuxieai/nuxie-runtime >/dev/null 2>&1; then
+if gh release view "${release_tag}" --repo nuxieai/nux >/dev/null 2>&1; then
     echo "release ${release_tag} already exists; immutable assets are never replaced" >&2
     exit 5
 fi
@@ -97,24 +97,24 @@ python3 "${script_dir}/android_runtime_contract.py" release-notes \
     --artifact-root "${artifact_root}" "${notes}"
 
 gh release create "${release_tag}" \
-    "${archive}#NuxieRuntimeAndroid.zip" \
-    "${metadata}#NuxieRuntimeAndroid.json" \
-    "${build_inputs}#NuxieRuntimeAndroid-BUILD_INPUTS.json" \
-    "${size_report}#NuxieRuntimeAndroid-SIZE_REPORT.json" \
-    --repo nuxieai/nuxie-runtime \
+    "${archive}#NuxRuntimeAndroid.zip" \
+    "${metadata}#NuxRuntimeAndroid.json" \
+    "${build_inputs}#NuxRuntimeAndroid-BUILD_INPUTS.json" \
+    "${size_report}#NuxRuntimeAndroid-SIZE_REPORT.json" \
+    --repo nuxieai/nux \
     --draft \
     --verify-tag \
-    --title "Nuxie Android runtime ${release_tag#android-runtime-v}" \
+    --title "Nux Android runtime ${release_tag#android-runtime-v}" \
     --notes-file "${notes}"
 
 for asset in \
-    NuxieRuntimeAndroid.zip \
-    NuxieRuntimeAndroid.json \
-    NuxieRuntimeAndroid-BUILD_INPUTS.json \
-    NuxieRuntimeAndroid-SIZE_REPORT.json
+    NuxRuntimeAndroid.zip \
+    NuxRuntimeAndroid.json \
+    NuxRuntimeAndroid-BUILD_INPUTS.json \
+    NuxRuntimeAndroid-SIZE_REPORT.json
 do
     gh release download "${release_tag}" \
-        --repo nuxieai/nuxie-runtime \
+        --repo nuxieai/nux \
         --dir "${downloads}" \
         --pattern "${asset}"
     cmp "${artifact_root}/${asset}" "${downloads}/${asset}"
@@ -126,6 +126,6 @@ python3 "${script_dir}/android_runtime_contract.py" verify \
     --release-revision "${source_revision}" \
     ${verify_cross_host_args[@]+"${verify_cross_host_args[@]}"}
 gh release edit "${release_tag}" \
-    --repo nuxieai/nuxie-runtime \
+    --repo nuxieai/nux \
     --draft=false
 echo "Published immutable ${release_tag} after download and independent verification"
