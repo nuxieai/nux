@@ -203,6 +203,7 @@ pub(crate) struct RenderContextWebGPUImpl {
     pub(crate) m_gaussianIntegralTextureView: ManuallyDrop<TextureView>,
     pub(crate) m_atomicPLSBackingBufferSize: u64,
     pub(crate) m_atomicPLSAllocatedBufferSize: u64,
+    pub(crate) m_maxAtomicBackingBufferSize: u64,
     pub(crate) m_atomicPLSColorBuffer: ManuallyDrop<Buffer>,
     pub(crate) m_atomicPLSClipBuffer: ManuallyDrop<Buffer>,
     pub(crate) m_atomicPLSCoverageBuffer: ManuallyDrop<Buffer>,
