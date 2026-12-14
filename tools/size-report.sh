@@ -195,7 +195,7 @@ write_symbol_breakdown() { # unstripped dylib, output
         else if (symbol ~ /nuxie_runtime/) group = "nuxie-runtime"
         else if (symbol ~ /nuxie_binary/) group = "nuxie-binary"
         else if (symbol ~ /nuxie_schema/) group = "nuxie-schema"
-        else if (symbol ~ /nuxie_scripting|luaur/) group = "scripting+Luau"
+        else if (symbol ~ /nuxie_scripting|nuxie_luau/) group = "scripting+Luau"
         else if (symbol ~ /skrifa|harfrust|read_fonts/) group = "text-shaping"
         else if (symbol ~ /taffy/) group = "taffy"
         else if (symbol ~ /alloc|core|std/) group = "Rust std/core/alloc"
@@ -291,7 +291,7 @@ build_full_link() { # profile variant features
       return 1
     fi
     local compiler_dependency
-    for compiler_dependency in luaur-ast luaur-bytecode luaur-compiler; do
+    for compiler_dependency in nuxie-luau-ast nuxie-luau-bytecode nuxie-luau-compiler nuxie-luau-common; do
       if grep -Eq "^${compiler_dependency} v" "$dependency_tree"; then
         echo "${compiler_dependency} leaked into bytecode-only ${variant} feature graph" >&2
         return 1
@@ -369,11 +369,11 @@ build_full_link() { # profile variant features
     return 1
   fi
   if [[ "$features" == *nuxie/scripting* ]]; then
-    if ! grep -Eq 'nuxie_scripting' "$linked_symbols" || ! grep -Eq 'luaur_vm' "$linked_symbols"; then
-      echo "linked scripting-on artifact does not retain nuxie-scripting + luaur-vm" >&2
+    if ! grep -Eq 'nuxie_scripting' "$linked_symbols" || ! grep -Eq 'nuxie_luau_vm' "$linked_symbols"; then
+      echo "linked scripting-on artifact does not retain nuxie-scripting + nuxie-luau-vm" >&2
       return 1
     fi
-  elif grep -Eq 'nuxie_scripting|luaur_vm' "$linked_symbols"; then
+  elif grep -Eq 'nuxie_scripting|nuxie_luau_vm' "$linked_symbols"; then
     echo "linked scripting-off artifact unexpectedly retains the scripting engine" >&2
     return 1
   fi

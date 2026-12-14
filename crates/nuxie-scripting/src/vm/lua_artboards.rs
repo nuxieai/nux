@@ -14,7 +14,7 @@ use nuxie_runtime::{
 use nuxie_runtime::source::math::raw_path::RawPath;
 
 use super::lua_mat2d::{ScriptedMat2D, create_mat2d_userdata};
-use super::lua_paint::ScriptedPaintData;
+use super::lua_paint::create_scripted_paint_data;
 use super::lua_path::{ScriptedPath, create_scripted_path};
 use super::lua_renderer::ScriptedRenderer;
 use super::lua_renderer_library::RendererBindings;
@@ -427,7 +427,7 @@ impl UserData for ScriptedNode {
         });
         fields.add_field_method_get("paint", |lua, this| {
             Ok(match this.node.paint() {
-                Some(paint) => Value::UserData(lua.create_userdata(ScriptedPaintData(paint))?),
+                Some(paint) => Value::UserData(create_scripted_paint_data(lua, paint)?),
                 None => Value::Nil,
             })
         });
@@ -449,7 +449,7 @@ impl UserData for ScriptedNode {
         });
         methods.add_method("asPaint", |lua, this, ()| {
             Ok(match this.node.paint() {
-                Some(paint) => Value::UserData(lua.create_userdata(ScriptedPaintData(paint))?),
+                Some(paint) => Value::UserData(create_scripted_paint_data(lua, paint)?),
                 None => Value::Nil,
             })
         });

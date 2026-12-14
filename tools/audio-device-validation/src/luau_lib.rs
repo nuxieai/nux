@@ -44,7 +44,7 @@ thread_local! { static CONTROLS: RefCell<BTreeMap<usize, Control>> = RefCell::ne
 
 // Test-host compilation exercises the same bytecode registration used by assets.
 fn compile_processor(source: &str) -> Result<Vec<u8>, String> {
-    use luaur_compiler::functions::luau_compile::luau_compile;
+    use nuxie_luau_compiler::functions::luau_compile::luau_compile;
     let mut size = 0;
     let pointer = luau_compile(
         source.as_ptr().cast(),

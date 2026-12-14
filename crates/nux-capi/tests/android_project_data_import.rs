@@ -7,8 +7,8 @@
     feature = "android-authored-wgsl"
 ))]
 
-use luaur_compiler::functions::luau_compile::luau_compile;
 use nux_capi::*;
+use nuxie_luau_compiler::functions::luau_compile::luau_compile;
 use nuxie_project_data::{
     ProjectDataConverterCatalog, ProjectDataConverterDefinition, ProjectDataConverterEasing,
     ProjectDataConverterKind, ProjectDataConverterOutputType, ProjectDataConverterSpec,
@@ -96,7 +96,7 @@ fn converter_payload() -> Vec<u8> {
 }
 
 fn ordinary_script_payload() -> Vec<u8> {
-    luaur_common::set_all_flags(true);
+    nuxie_luau_common::set_all_flags(true);
     let source = br#"
         return function(_context)
             return {

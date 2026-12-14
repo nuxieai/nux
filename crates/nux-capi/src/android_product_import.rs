@@ -80,7 +80,6 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use luaur_compiler::functions::luau_compile::luau_compile;
     use nuxie::render_api::RawPath;
     use nuxie::{
         ArtboardInstance, ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasShader,
@@ -88,6 +87,7 @@ mod tests {
         RenderGpuCanvasShader, RenderImage, RenderPaint, RenderPath, RenderShader,
         ScriptedDrawable,
     };
+    use nuxie_luau_compiler::functions::luau_compile::luau_compile;
     use nuxie_render_api::RecordingFactory;
     use nuxie_schema::definition_by_name;
     use sha2::{Digest, Sha256};
@@ -118,7 +118,7 @@ end
     ];
 
     fn compile_luau(source: &[u8]) -> Vec<u8> {
-        luaur_common::set_all_flags(true);
+        nuxie_luau_common::set_all_flags(true);
         let mut output_size = 0;
         let output = luau_compile(
             source.as_ptr().cast(),

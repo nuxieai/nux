@@ -40,10 +40,10 @@
 //! - **No `luaC_validate`** after the run and no `limitedstack` global (only
 //!   set upstream in ASAN/debug builds).
 
-use luaur_ast::records::parse_options::ParseOptions;
-use luaur_bytecode::records::bytecode_encoder::BytecodeEncoder;
-use luaur_compiler::functions::compile::compile_bytes as compiler_compile_bytes;
-use luaur_compiler::records::compile_options::CompileOptions;
+use nuxie_luau_ast::records::parse_options::ParseOptions;
+use nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+use nuxie_luau_compiler::functions::compile::compile_bytes as compiler_compile_bytes;
+use nuxie_luau_compiler::records::compile_options::CompileOptions;
 use nuxie_luau_vm::{GcTune, HostCtx, HostError, HostValue, RunState, Vm};
 
 /// What a script did.
@@ -112,7 +112,7 @@ pub fn run_script(name: &str, source: &[u8], verbose: bool) -> Outcome {
 
 fn run(name: &str, source: &[u8], verbose: bool) -> Result<Outcome, String> {
     // Every Luau flag on, as upstream's conformance build has them.
-    luaur_common::set_all_flags(true);
+    nuxie_luau_common::set_all_flags(true);
     let mut vm = Vm::new().map_err(|e| e.message())?;
     install_globals(&mut vm, verbose).map_err(|e| e.message())?;
     if NATIVE_HELPER_SCRIPTS.contains(&name) {

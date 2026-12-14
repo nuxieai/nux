@@ -1,11 +1,11 @@
 // Translated from:
 // /Users/levi/dev/oss/rive-runtime/src/lua/renderer/lua_path.cpp
+// Installed directly on `nuxie_luau_vm`'s tagged plain userdata + direct-field
+// `GETTABLEKS` getters + `HostCtx` functions (modeled on `lua_mat2d.rs`).
 use std::{cell::RefCell, rc::Rc};
 
-use crate::luau::{
-    AnyUserData, Error, Lua, MultiValue, Result, Table, UserData, UserDataFields, UserDataMethods,
-    Value, Vector as LuaVector,
-};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, Result, Table, Value};
 use nuxie_render_api::{Factory as RenderFactory, FillRule, RawPath as RenderRawPath, RenderPath};
 use nuxie_runtime::ScriptNode;
 use nuxie_runtime::source::{
@@ -23,7 +23,127 @@ use nuxie_runtime::source::{
 use super::ProtectedScriptCall;
 use super::host_memory_budget::{HostMemoryCharge, grown_capacity};
 use super::lua_artboards::ScriptedNode as LuaScriptedNode;
-use super::lua_mat2d::{ScriptedMat2D, number_arg};
+use super::lua_mat2d::{MAT2D_USERDATA_TAG, ScriptedMat2D};
+
+const PATH_USERDATA_TAG: u8 = 14 + 63;
+const PATH_COMMAND_USERDATA_TAG: u8 = 14 + 66;
+const CONTOUR_MEASURE_USERDATA_TAG: u8 = 14 + 68;
+const PATH_MEASURE_USERDATA_TAG: u8 = 14 + 69;
+
+const PATH_METHODS_KEY: &str = "nuxie.path.methods";
+const CONTOUR_MEASURE_METHODS_KEY: &str = "nuxie.contour_measure.methods";
+const PATH_MEASURE_METHODS_KEY: &str = "nuxie.path_measure.methods";
+
+type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
+
+struct PathTagsInstalled;
+
+fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<PathTagsInstalled>().is_some() {
+        return Ok(());
+    }
+
+    let path_methods = vm.create_table()?;
+    for (name, function) in [
+        ("moveTo", path_move_to as HostFn),
+        ("lineTo", path_line_to),
+        ("quadTo", path_quad_to),
+        ("cubicTo", path_cubic_to),
+        ("close", path_close),
+        ("reset", path_reset),
+        ("add", path_add),
+        ("contours", path_contours),
+        ("measure", path_measure),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        path_methods.set(vm, name, f)?;
+    }
+    path_methods.set_readonly(vm, true)?;
+    vm.set_named_registry_value(PATH_METHODS_KEY, &path_methods)?;
+
+    let path_mt = vm.create_table()?;
+    for (name, function) in [
+        ("__index", path_index as HostFn),
+        ("__len", path_len),
+        ("__namecall", path_namecall),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        path_mt.set(vm, name, f)?;
+    }
+    path_mt.set_readonly(vm, true)?;
+    vm.set_tag_metatable(PATH_USERDATA_TAG, Some(&path_mt))?;
+
+    let cmd_mt = vm.create_table()?;
+    for (name, function) in [
+        ("__index", path_command_index as HostFn),
+        ("__len", path_command_len),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        cmd_mt.set(vm, name, f)?;
+    }
+    cmd_mt.set_readonly(vm, true)?;
+    vm.set_tag_metatable(PATH_COMMAND_USERDATA_TAG, Some(&cmd_mt))?;
+
+    let contour_methods = vm.create_table()?;
+    for (name, function) in [
+        ("positionAndTangent", contour_position_and_tangent as HostFn),
+        ("warp", contour_warp),
+        ("extract", contour_extract),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        contour_methods.set(vm, name, f)?;
+    }
+    contour_methods.set_readonly(vm, true)?;
+    vm.set_named_registry_value(CONTOUR_MEASURE_METHODS_KEY, &contour_methods)?;
+
+    let contour_mt = vm.create_table()?;
+    for (name, function) in [
+        ("__index", contour_index as HostFn),
+        ("__namecall", contour_namecall),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        contour_mt.set(vm, name, f)?;
+    }
+    contour_mt.set_readonly(vm, true)?;
+    vm.set_tag_metatable(CONTOUR_MEASURE_USERDATA_TAG, Some(&contour_mt))?;
+    vm.register_direct_fields::<ScriptedContourMeasure>(
+        CONTOUR_MEASURE_USERDATA_TAG,
+        &[("length", |m| f64::from(m.measure().length()))],
+    )?;
+
+    let measure_methods = vm.create_table()?;
+    for (name, function) in [
+        (
+            "positionAndTangent",
+            path_measure_position_and_tangent as HostFn,
+        ),
+        ("warp", path_measure_warp),
+        ("extract", path_measure_extract),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        measure_methods.set(vm, name, f)?;
+    }
+    measure_methods.set_readonly(vm, true)?;
+    vm.set_named_registry_value(PATH_MEASURE_METHODS_KEY, &measure_methods)?;
+
+    let measure_mt = vm.create_table()?;
+    for (name, function) in [
+        ("__index", path_measure_index as HostFn),
+        ("__namecall", path_measure_namecall),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        measure_mt.set(vm, name, f)?;
+    }
+    measure_mt.set_readonly(vm, true)?;
+    vm.set_tag_metatable(PATH_MEASURE_USERDATA_TAG, Some(&measure_mt))?;
+    vm.register_direct_fields::<ScriptedPathMeasure>(
+        PATH_MEASURE_USERDATA_TAG,
+        &[("length", |m| f64::from(m.measure.length()))],
+    )?;
+
+    vm.set_app_data(PathTagsInstalled);
+    Ok(())
+}
 
 /// Host bytes a path is charged: its two `RawPath` buffers at `capacity`
 /// (verbs, points) plus the render path the renderer builds from the same
@@ -63,13 +183,6 @@ impl ScriptedPath {
         }
     }
 
-    /// A host-built path charged to the VM's budget at its current size.
-    pub(super) fn charged(lua: &Lua, raw_path: RenderRawPath) -> Result<Self> {
-        let mut path = Self::from_render_raw_path(raw_path);
-        path.charge_current(lua)?;
-        Ok(path)
-    }
-
     fn verb_and_point_counts(&self) -> (usize, usize) {
         (self.raw_path.verbs().len(), self.raw_path.points().len())
     }
@@ -80,6 +193,10 @@ impl ScriptedPath {
     /// follow append without reallocating. Running out of memory is an
     /// error, not an abort.
     pub(super) fn reserve(&mut self, lua: &Lua, verbs: usize, points: usize) -> Result<()> {
+        lua.with_vm(|vm| self.reserve_vm(vm, verbs, points))
+    }
+
+    fn reserve_vm(&mut self, vm: &mut vm::Vm, verbs: usize, points: usize) -> Result<()> {
         let (current_verbs, current_points) = self.verb_and_point_counts();
         let (verb_capacity, point_capacity) = self.raw_path.capacity();
         let capacity = (
@@ -90,7 +207,7 @@ impl ScriptedPath {
             current_verbs.saturating_add(verbs),
             current_points.saturating_add(points),
         );
-        self.charge.attach(lua)?;
+        self.charge.attach_vm(vm)?;
         self.charge.reserve_to(path_bytes(capacity, len))?;
         self.raw_path
             .try_reserve(capacity.0, capacity.1)
@@ -99,6 +216,10 @@ impl ScriptedPath {
 
     fn charge_current(&mut self, lua: &Lua) -> Result<()> {
         self.reserve(lua, 0, 0)
+    }
+
+    fn charge_current_vm(&mut self, vm: &mut vm::Vm) -> Result<()> {
+        self.reserve_vm(vm, 0, 0)
     }
 
     pub(super) fn mark_dirty(&mut self) {
@@ -202,237 +323,380 @@ impl ScriptedPathCommand {
     }
 }
 
-impl UserData for ScriptedPathCommand {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method("__len", |_, this, ()| Ok(this.points.len()));
+pub(super) fn create_scripted_path(lua: &Lua, mut path: ScriptedPath) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_path_tags(vm).map_err(Error::from))?;
+    path.charge_current(lua)?;
+    lua.create_tagged_userdata(path, PATH_USERDATA_TAG)
+}
+
+fn check_path(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+) -> std::result::Result<Rc<RefCell<ScriptedPath>>, HostError> {
+    match ctx.to_userdata_tagged::<ScriptedPath>(n, PATH_USERDATA_TAG) {
+        Some(cell) => Ok(cell),
+        None => Err(ctx.type_error(n, "Path")),
     }
 }
 
-fn userdata_metatable(lua: &Lua, userdata: AnyUserData) -> Result<Table> {
-    // Path layers C++'s numeric indexing over the userdata's ordinary method
-    // table without replacing its typed userdata cell.
-    lua.getmetatable(userdata)
+fn path_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let mut path = ScriptedPath::new();
+    path.charge_current_vm(ctx)
+        .map_err(|e| HostError::raw(e.to_string()))?;
+    let ud = ctx.create_userdata_tagged(path, PATH_USERDATA_TAG)?;
+    ctx.push(ud)?;
+    Ok(1)
 }
 
-fn lua_path_index(key: &Value) -> Result<Option<i64>> {
-    match key {
-        Value::Integer(index) => Ok(Some(*index)),
+fn path_len(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let len = cell
+        .try_borrow()
+        .map_err(|_| HostError::new("Path is in use"))?
+        .raw_path
+        .verbs()
+        .len();
+    ctx.push(len as f64)?;
+    Ok(1)
+}
+
+fn path_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let key = ctx.value(2)?;
+    let numeric = match &key {
+        vm::Value::Integer(index) => Some(*index),
         // C++ uses luaL_checkinteger, whose Luau implementation converts the
         // number to an integer rather than requiring a mathematically integral
         // value.
-        Value::Number(index) => Ok(Some(*index as i64)),
-        Value::String(_) => Ok(None),
-        _ => Err(Error::runtime("Path index must be a string or number")),
+        vm::Value::Number(index) => Some(*index as i64),
+        vm::Value::String(_) => None,
+        _ => return Err(HostError::raw("Path index must be a string or number")),
+    };
+    if let Some(index) = numeric {
+        let command = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Path is in use"))?
+            .command(index);
+        let ud = ctx.create_userdata_tagged(command, PATH_COMMAND_USERDATA_TAG)?;
+        ctx.push(ud)?;
+        return Ok(1);
     }
-}
-
-#[derive(Default)]
-struct PathMetatablePatched;
-
-#[derive(Default)]
-struct PathCommandMetatablePatched;
-
-pub(super) fn create_scripted_path(lua: &Lua, mut path: ScriptedPath) -> Result<AnyUserData> {
-    path.charge_current(lua)?;
-    let userdata = lua.create_userdata(path)?;
-    super::host_dispatch::patch_metatable_once::<PathMetatablePatched>(lua, || {
-        patch_path_metatable(lua, userdata.clone())
-    })?;
-    Ok(userdata)
-}
-
-fn patch_path_metatable(lua: &Lua, userdata: AnyUserData) -> Result<()> {
-    let metatable = userdata_metatable(lua, userdata)?;
-    if !metatable.is_readonly() {
-        let methods: Table = metatable.get("__index")?;
-        let fallback_methods = methods.clone();
-        let fallback = lua.create_function(move |lua, (userdata, key): (AnyUserData, Value)| {
-            match lua_path_index(&key)? {
-                Some(index) => {
-                    let command = {
-                        let path = userdata.borrow::<ScriptedPath>()?;
-                        path.command(index)
-                    };
-                    create_scripted_path_command(lua, command).map(Value::UserData)
-                }
-                None => fallback_methods.get(key),
-            }
-        })?;
-        // Named methods resolve in the VM; numeric keys reach the fallback.
-        let index = super::host_dispatch::methods_first_index(lua, &methods, fallback)?;
-        metatable.set("__index", index)?;
-        metatable.set_readonly(true);
+    if let Ok(vm::Value::Table(methods)) = ctx.named_registry_value(PATH_METHODS_KEY) {
+        let value: vm::Value = methods.raw_get(ctx, key)?;
+        ctx.push(value)?;
+    } else {
+        ctx.push(vm::Value::Nil)?;
     }
-    Ok(())
+    Ok(1)
 }
 
-fn create_scripted_path_command(lua: &Lua, command: ScriptedPathCommand) -> Result<AnyUserData> {
-    let userdata = lua.create_userdata(command)?;
-    super::host_dispatch::patch_metatable_once::<PathCommandMetatablePatched>(lua, || {
-        patch_path_command_metatable(lua, userdata.clone())
-    })?;
-    Ok(userdata)
+fn path_move_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let point = ctx.check_vector(2)?;
+    let mut this = cell
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Path is in use"))?;
+    this.reserve_vm(ctx, 1, 1)
+        .map_err(|e| HostError::raw(e.to_string()))?;
+    this.raw_path.move_to(point[0], point[1]);
+    this.mark_dirty();
+    Ok(0)
 }
 
-fn patch_path_command_metatable(lua: &Lua, userdata: AnyUserData) -> Result<()> {
-    let metatable = userdata_metatable(lua, userdata)?;
-    if !metatable.is_readonly() {
-        let index = lua.create_function(|_, (userdata, key): (AnyUserData, Value)| {
-            let command = userdata.borrow::<ScriptedPathCommand>()?;
-            match key {
-                Value::Integer(index) => command
-                    .points
-                    .get(index.saturating_sub(1) as usize)
-                    .map_or(Ok(Value::Nil), |point| {
-                        Ok(Value::Vector(LuaVector::new(point.x, point.y, 0.0)))
-                    }),
-                Value::Number(index) => command
-                    .points
-                    .get((index as i64).saturating_sub(1) as usize)
-                    .map_or(Ok(Value::Nil), |point| {
-                        Ok(Value::Vector(LuaVector::new(point.x, point.y, 0.0)))
-                    }),
-                Value::String(name) if name.as_bytes() == b"type" => Ok(Value::String(
-                    userdata.lua().create_string(command.command_type),
-                )),
-                Value::String(name) => Err(Error::runtime(format!(
-                    "'{}' is not a valid index of PathCommand",
-                    name.to_string_lossy()
-                ))),
-                _ => Err(Error::runtime(
-                    "PathCommand index must be a string or number",
-                )),
-            }
-        })?;
-        metatable.set("__index", index)?;
-        metatable.set_readonly(true);
+fn path_line_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let point = ctx.check_vector(2)?;
+    let mut this = cell
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Path is in use"))?;
+    this.reserve_vm(ctx, 2, 2)
+        .map_err(|e| HostError::raw(e.to_string()))?;
+    this.raw_path.line_to(point[0], point[1]);
+    this.mark_dirty();
+    Ok(0)
+}
+
+fn path_quad_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let control = ctx.check_vector(2)?;
+    let point = ctx.check_vector(3)?;
+    let mut this = cell
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Path is in use"))?;
+    this.reserve_vm(ctx, 2, 3)
+        .map_err(|e| HostError::raw(e.to_string()))?;
+    this.raw_path
+        .quad_to(control[0], control[1], point[0], point[1]);
+    this.mark_dirty();
+    Ok(0)
+}
+
+fn path_cubic_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let out = ctx.check_vector(2)?;
+    let inn = ctx.check_vector(3)?;
+    let point = ctx.check_vector(4)?;
+    let mut this = cell
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Path is in use"))?;
+    this.reserve_vm(ctx, 2, 4)
+        .map_err(|e| HostError::raw(e.to_string()))?;
+    this.raw_path
+        .cubic_to(out[0], out[1], inn[0], inn[1], point[0], point[1]);
+    this.mark_dirty();
+    Ok(0)
+}
+
+fn path_close(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let mut this = cell
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Path is in use"))?;
+    this.reserve_vm(ctx, 1, 0)
+        .map_err(|e| HostError::raw(e.to_string()))?;
+    this.raw_path.close();
+    this.mark_dirty();
+    Ok(0)
+}
+
+fn path_reset(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let mut this = cell
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Path is in use"))?;
+    // `RawPath::reset` releases both vectors' capacity. A render
+    // path already built is kept (the next draw rewinds it, the
+    // factory is not asked for another) and keeps its allocation,
+    // so then the charge stays as a high-water mark.
+    this.raw_path.reset();
+    if this.render_path.is_none() {
+        // Both buffers were released: nothing is left to charge.
+        this.charge
+            .set(0)
+            .map_err(|e| HostError::raw(e.to_string()))?;
     }
-    Ok(())
+    this.mark_dirty();
+    Ok(0)
 }
 
-impl UserData for ScriptedPath {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method("__len", |_, this, ()| Ok(this.raw_path.verbs().len()));
-        // A drawing command adds one verb and its points, plus the move a
-        // `RawPath` injects before a curve that starts no contour.
-        methods.add_method_mut("moveTo", |lua, this, point: LuaVector| {
-            this.reserve(lua, 1, 1)?;
-            this.raw_path.move_to(point.x(), point.y());
-            this.mark_dirty();
-            Ok(())
-        });
-        methods.add_method_mut("lineTo", |lua, this, point: LuaVector| {
-            this.reserve(lua, 2, 2)?;
-            this.raw_path.line_to(point.x(), point.y());
-            this.mark_dirty();
-            Ok(())
-        });
-        methods.add_method_mut(
-            "quadTo",
-            |lua, this, (control, point): (LuaVector, LuaVector)| {
-                this.reserve(lua, 2, 3)?;
-                this.raw_path
-                    .quad_to(control.x(), control.y(), point.x(), point.y());
-                this.mark_dirty();
-                Ok(())
-            },
-        );
-        methods.add_method_mut(
-            "cubicTo",
-            |lua, this, (out, inn, point): (LuaVector, LuaVector, LuaVector)| {
-                this.reserve(lua, 2, 4)?;
-                this.raw_path
-                    .cubic_to(out.x(), out.y(), inn.x(), inn.y(), point.x(), point.y());
-                this.mark_dirty();
-                Ok(())
-            },
-        );
-        methods.add_method_mut("close", |lua, this, ()| {
-            this.reserve(lua, 1, 0)?;
-            this.raw_path.close();
-            this.mark_dirty();
-            Ok(())
-        });
-        methods.add_method_mut("reset", |_, this, ()| {
-            // `RawPath::reset` releases both vectors' capacity. A render
-            // path already built is kept (the next draw rewinds it, the
-            // factory is not asked for another) and keeps its allocation,
-            // so then the charge stays as a high-water mark.
-            this.raw_path.reset();
-            if this.render_path.is_none() {
-                // Both buffers were released: nothing is left to charge.
-                this.charge.set(0)?;
-            }
-            this.mark_dirty();
-            Ok(())
-        });
-        methods.add_function("add", |lua, (userdata, args): (AnyUserData, MultiValue)| {
-            let Some(Value::UserData(path)) = args.front() else {
-                return Err(Error::runtime("Path.add expects a Path"));
-            };
-            let transform = match args.get(1) {
-                Some(Value::UserData(matrix)) => {
-                    let [a, b, c, d, x, y] = matrix.borrow::<ScriptedMat2D>()?.0.0;
-                    Some(Mat2D::new(a, b, c, d, x, y))
-                }
-                None => None,
-                _ => return Err(Error::runtime("Path.add transform must be a Mat2D")),
-            };
-            let mut this = userdata.borrow_mut::<ScriptedPath>()?;
-            if userdata.to_pointer() == path.to_pointer() {
-                // Doubles the path (`add_self_path` copies it first; the
-                // copy is transient and no larger than the charge).
-                let (verbs, points) = this.verb_and_point_counts();
-                this.reserve(lua, verbs, points)?;
-                this.raw_path.add_self_path(transform.as_ref());
-            } else {
-                let path = path.borrow::<ScriptedPath>()?;
-                let (verbs, points) = path.verb_and_point_counts();
-                this.reserve(lua, verbs, points)?;
-                this.raw_path.add_path(&path.raw_path, transform.as_ref());
-            }
-            this.mark_dirty();
-            Ok(())
-        });
-        methods.add_method("contours", |lua, this, ()| {
-            // The iterator copies the path: charged before it does.
-            let charge =
-                HostMemoryCharge::for_lua(lua, ContourMeasureIter::copy_bytes(&this.raw_path))?;
-            let iter = Rc::new(RefCell::new(ChargedContourIter {
-                iter: RefCntContourMeasureIter::new(
-                    &this.raw_path,
-                    ContourMeasureIter::DEFAULT_TOLERANCE,
-                ),
-                _charge: charge,
-            }));
-            let first = next_contour(lua, &iter)?;
-            Ok(match first {
-                None => Value::Nil,
-                Some((measure, charge)) => {
-                    Value::UserData(lua.create_userdata(ScriptedContourMeasure {
-                        measure,
-                        iter,
-                        _charge: charge,
-                    })?)
-                }
-            })
-        });
-        methods.add_method("measure", |lua, this, ()| {
-            // Each contour is charged before its tables are built.
-            let mut charge = HostMemoryCharge::default();
-            charge.attach(lua)?;
-            let measure = PathMeasure::from_path_admitted(
+fn path_add(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let this_cell = check_path(ctx, 1)?;
+    let other_cell = ctx
+        .to_userdata_tagged::<ScriptedPath>(2, PATH_USERDATA_TAG)
+        .ok_or_else(|| HostError::raw("Path.add expects a Path"))?;
+    let transform = if ctx.top() < 3 {
+        None
+    } else if let Some(matrix_cell) = ctx.to_userdata_tagged::<ScriptedMat2D>(3, MAT2D_USERDATA_TAG)
+    {
+        let [a, b, c, d, x, y] = matrix_cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Mat2D is in use"))?
+            .0
+            .0;
+        Some(Mat2D::new(a, b, c, d, x, y))
+    } else {
+        return Err(HostError::raw("Path.add transform must be a Mat2D"));
+    };
+
+    let mut this = this_cell
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Path is in use"))?;
+    if Rc::ptr_eq(&this_cell, &other_cell) {
+        // Doubles the path (`add_self_path` copies it first; the
+        // copy is transient and no larger than the charge).
+        let (verbs, points) = this.verb_and_point_counts();
+        this.reserve_vm(ctx, verbs, points)
+            .map_err(|e| HostError::raw(e.to_string()))?;
+        this.raw_path.add_self_path(transform.as_ref());
+    } else {
+        let other = other_cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        let (verbs, points) = other.verb_and_point_counts();
+        this.reserve_vm(ctx, verbs, points)
+            .map_err(|e| HostError::raw(e.to_string()))?;
+        this.raw_path.add_path(&other.raw_path, transform.as_ref());
+    }
+    this.mark_dirty();
+    Ok(0)
+}
+
+fn host_charge_vm(
+    vm: &mut vm::Vm,
+    bytes: usize,
+) -> std::result::Result<HostMemoryCharge, HostError> {
+    let mut charge = HostMemoryCharge::default();
+    charge
+        .attach_vm(vm)
+        .and_then(|()| charge.reserve_to(bytes))
+        .map_err(|e| HostError::raw(e.to_string()))?;
+    Ok(charge)
+}
+
+fn path_contours(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let copy_bytes = {
+        let this = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        ContourMeasureIter::copy_bytes(&this.raw_path)
+    };
+    // Charge before copying the path into `RefCntContourMeasureIter`.
+    let charge = host_charge_vm(ctx, copy_bytes)?;
+    let iter = {
+        let this = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        Rc::new(RefCell::new(ChargedContourIter {
+            iter: RefCntContourMeasureIter::new(
                 &this.raw_path,
                 ContourMeasureIter::DEFAULT_TOLERANCE,
-                |bytes| charge.reserve_to(bytes),
+            ),
+            _charge: charge,
+        }))
+    };
+    let first = next_contour_vm(ctx, &iter)?;
+    match first {
+        None => ctx.push(vm::Value::Nil)?,
+        Some((measure, charge)) => {
+            let ud = ctx.create_userdata_tagged(
+                ScriptedContourMeasure {
+                    measure,
+                    iter,
+                    _charge: charge,
+                },
+                CONTOUR_MEASURE_USERDATA_TAG,
             )?;
-            charge.set(measure.heap_bytes())?;
-            lua.create_userdata(ScriptedPathMeasure {
-                measure,
-                _charge: charge,
-            })
-        });
+            ctx.push(ud)?;
+        }
     }
+    Ok(1)
+}
+
+fn path_measure(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path(ctx, 1)?;
+    let mut charge = HostMemoryCharge::default();
+    charge
+        .attach_vm(ctx)
+        .map_err(|e| HostError::raw(e.to_string()))?;
+    let measure = {
+        let this = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Path is in use"))?;
+        PathMeasure::from_path_admitted(
+            &this.raw_path,
+            ContourMeasureIter::DEFAULT_TOLERANCE,
+            |bytes| charge.reserve_to(bytes),
+        )
+        .map_err(|e| HostError::raw(e.to_string()))?
+    };
+    charge
+        .set(measure.heap_bytes())
+        .map_err(|e| HostError::raw(e.to_string()))?;
+    let ud = ctx.create_userdata_tagged(
+        ScriptedPathMeasure {
+            measure,
+            _charge: charge,
+        },
+        PATH_MEASURE_USERDATA_TAG,
+    )?;
+    ctx.push(ud)?;
+    Ok(1)
+}
+
+fn path_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"moveTo" => path_move_to(ctx),
+        b"lineTo" => path_line_to(ctx),
+        b"quadTo" => path_quad_to(ctx),
+        b"cubicTo" => path_cubic_to(ctx),
+        b"close" => path_close(ctx),
+        b"reset" => path_reset(ctx),
+        b"add" => path_add(ctx),
+        b"contours" => path_contours(ctx),
+        b"measure" => path_measure(ctx),
+        other => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of Path",
+            String::from_utf8_lossy(other)
+        ))),
+    }
+}
+
+fn path_command_len(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let Some(cell) = ctx.to_userdata_tagged::<ScriptedPathCommand>(1, PATH_COMMAND_USERDATA_TAG)
+    else {
+        return Err(ctx.type_error(1, "PathCommand"));
+    };
+    let len = cell
+        .try_borrow()
+        .map_err(|_| HostError::new("PathCommand is in use"))?
+        .points
+        .len();
+    ctx.push(len as f64)?;
+    Ok(1)
+}
+
+fn path_command_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let Some(cell) = ctx.to_userdata_tagged::<ScriptedPathCommand>(1, PATH_COMMAND_USERDATA_TAG)
+    else {
+        return Err(ctx.type_error(1, "PathCommand"));
+    };
+    let key = ctx.value(2)?;
+    let command = cell
+        .try_borrow()
+        .map_err(|_| HostError::new("PathCommand is in use"))?;
+    match key {
+        vm::Value::Integer(index) => {
+            if let Some(point) = index
+                .checked_sub(1)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| command.points.get(i))
+            {
+                let (x, y) = (point.x, point.y);
+                drop(command);
+                ctx.push([x, y, 0.0_f32])?;
+            } else {
+                drop(command);
+                ctx.push(vm::Value::Nil)?;
+            }
+        }
+        vm::Value::Number(index) => {
+            if let Some(point) = (index as i64)
+                .checked_sub(1)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| command.points.get(i))
+            {
+                let (x, y) = (point.x, point.y);
+                drop(command);
+                ctx.push([x, y, 0.0_f32])?;
+            } else {
+                drop(command);
+                ctx.push(vm::Value::Nil)?;
+            }
+        }
+        vm::Value::String(ref name) => {
+            let bytes = name.as_bytes(ctx)?;
+            if bytes.as_slice() == b"type" {
+                let kind = command.command_type;
+                drop(command);
+                ctx.push(kind)?;
+            } else {
+                return Err(HostError::raw(format!(
+                    "'{}' is not a valid index of PathCommand",
+                    String::from_utf8_lossy(&bytes)
+                )));
+            }
+        }
+        _ => {
+            return Err(HostError::raw(
+                "PathCommand index must be a string or number",
+            ));
+        }
+    }
+    Ok(1)
 }
 
 /// A contour iterator, which holds a copy of the measured path, and its
@@ -444,21 +708,27 @@ struct ChargedContourIter {
 
 /// The iterator's next contour and the charge for its tables, made before
 /// they are built.
-fn next_contour(
-    lua: &Lua,
+fn next_contour_vm(
+    vm: &mut vm::Vm,
     iter: &RefCell<ChargedContourIter>,
-) -> Result<Option<(Rc<ContourMeasure>, HostMemoryCharge)>> {
+) -> std::result::Result<Option<(Rc<ContourMeasure>, HostMemoryCharge)>, HostError> {
     let mut charge = None;
-    let next = crate::SafeRefCell::safe_borrow_mut(iter)?
+    let next = iter
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("ContourMeasure iterator is in use"))?
         .iter
         .get()
         .next_admitted(|bytes| {
             // A contour of no length is built and skipped: its tables are gone
             // by now, so its charge goes before the next one's is taken.
             drop(charge.take());
-            charge = Some(HostMemoryCharge::for_lua(lua, bytes)?);
+            let mut next_charge = HostMemoryCharge::default();
+            next_charge.attach_vm(vm)?;
+            next_charge.reserve_to(bytes)?;
+            charge = Some(next_charge);
             Ok::<(), Error>(())
-        })?;
+        })
+        .map_err(|e| HostError::raw(e.to_string()))?;
     Ok(next.map(|measure| (measure, charge.unwrap_or_default())))
 }
 
@@ -474,45 +744,184 @@ impl ScriptedContourMeasure {
     }
 }
 
-impl UserData for ScriptedContourMeasure {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("length", |_, this| Ok(this.measure().length()));
-        fields.add_field_method_get("isClosed", |_, this| Ok(this.measure().is_closed()));
-        fields.add_field_method_get("next", |lua, this| {
-            let next = next_contour(lua, &this.iter)?;
-            Ok(match next {
-                Some((measure, charge)) => Value::UserData(lua.create_userdata(Self {
-                    measure,
-                    iter: Rc::clone(&this.iter),
-                    _charge: charge,
-                })?),
-                None => Value::Nil,
-            })
-        });
+fn check_contour_measure(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+) -> std::result::Result<Rc<RefCell<ScriptedContourMeasure>>, HostError> {
+    match ctx.to_userdata_tagged::<ScriptedContourMeasure>(n, CONTOUR_MEASURE_USERDATA_TAG) {
+        Some(cell) => Ok(cell),
+        None => Err(ctx.type_error(n, "ContourMeasure")),
     }
+}
 
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("positionAndTangent", |_, this, distance: f32| {
-            let sample = this.measure().get_pos_tan(distance);
-            Ok((
-                LuaVector::new(sample.pos.x, sample.pos.y, 0.0),
-                LuaVector::new(sample.tan.x, sample.tan.y, 0.0),
-            ))
-        });
-        methods.add_method("warp", |_, this, point: LuaVector| {
-            let result = this.measure().warp(Vec2D::new(point.x(), point.y()));
-            Ok(LuaVector::new(result.x, result.y, 0.0))
-        });
-        methods.add_method("extract", |lua, this, args: MultiValue| {
-            let start = number_arg(args.front(), "startDistance")?;
-            let end = number_arg(args.get(1), "endDistance")?;
-            let start_with_move = bool_arg_or(args.get(3), true)?;
-            let room = this.measure().segment_room(start, end);
-            extract_measure_segment(lua, args.get(2), room, |destination| {
-                this.measure()
-                    .get_segment(start, end, destination, start_with_move);
-            })
-        });
+fn contour_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_contour_measure(ctx, 1)?;
+    let key = ctx.value(2)?;
+    let vm::Value::String(ref s) = key else {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    };
+    let bytes = s.as_bytes(ctx)?;
+    match bytes.as_slice() {
+        b"length" => {
+            let len = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("ContourMeasure is in use"))?
+                .measure()
+                .length();
+            ctx.push(f64::from(len))?;
+        }
+        b"isClosed" => {
+            let closed = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("ContourMeasure is in use"))?
+                .measure()
+                .is_closed();
+            ctx.push(closed)?;
+        }
+        b"next" => {
+            let iter = {
+                let this = cell
+                    .try_borrow()
+                    .map_err(|_| HostError::new("ContourMeasure is in use"))?;
+                Rc::clone(&this.iter)
+            };
+            match next_contour_vm(ctx, &iter)? {
+                Some((measure, charge)) => {
+                    let ud = ctx.create_userdata_tagged(
+                        ScriptedContourMeasure {
+                            measure,
+                            iter,
+                            _charge: charge,
+                        },
+                        CONTOUR_MEASURE_USERDATA_TAG,
+                    )?;
+                    ctx.push(ud)?;
+                }
+                None => ctx.push(vm::Value::Nil)?,
+            }
+        }
+        _ => {
+            if let Ok(vm::Value::Table(methods)) =
+                ctx.named_registry_value(CONTOUR_MEASURE_METHODS_KEY)
+            {
+                let value: vm::Value = methods.raw_get(ctx, key)?;
+                ctx.push(value)?;
+            } else {
+                ctx.push(vm::Value::Nil)?;
+            }
+        }
+    }
+    Ok(1)
+}
+
+fn check_f32_arg_vm(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f32, HostError> {
+    if n > ctx.top() {
+        return Err(ctx.type_error(n, "number"));
+    }
+    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
+    match val {
+        vm::Value::Number(v) => Ok(v as f32),
+        vm::Value::Integer(v) => Ok(v as f32),
+        vm::Value::String(ref s) => {
+            let bytes = s.as_bytes(ctx)?;
+            let text = String::from_utf8_lossy(&bytes);
+            text.trim()
+                .parse::<f64>()
+                .map(|v| v as f32)
+                .map_err(|_| HostError::raw("error converting Lua string to f32"))
+        }
+        other => Err(HostError::raw(format!(
+            "error converting Lua {} to f32",
+            other.type_name()
+        ))),
+    }
+}
+
+fn number_arg_vm(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+    name: &str,
+) -> std::result::Result<f32, HostError> {
+    if n > ctx.top() {
+        return Err(HostError::raw(format!("expected numeric {name}")));
+    }
+    match ctx.value(isize::try_from(n).unwrap_or(isize::MAX))? {
+        vm::Value::Integer(value) => Ok(value as f32),
+        vm::Value::Number(value) => Ok(value as f32),
+        _ => Err(HostError::raw(format!("expected numeric {name}"))),
+    }
+}
+
+fn bool_arg_or_vm(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+    fallback: bool,
+) -> std::result::Result<bool, HostError> {
+    if n > ctx.top() {
+        return Ok(fallback);
+    }
+    match ctx.value(isize::try_from(n).unwrap_or(isize::MAX))? {
+        vm::Value::Boolean(value) => Ok(value),
+        _ => Ok(fallback),
+    }
+}
+
+fn contour_position_and_tangent(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_contour_measure(ctx, 1)?;
+    let distance = check_f32_arg_vm(ctx, 2)?;
+    let sample = cell
+        .try_borrow()
+        .map_err(|_| HostError::new("ContourMeasure is in use"))?
+        .measure()
+        .get_pos_tan(distance);
+    ctx.push([sample.pos.x, sample.pos.y, 0.0_f32])?;
+    ctx.push([sample.tan.x, sample.tan.y, 0.0_f32])?;
+    Ok(2)
+}
+
+fn contour_warp(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_contour_measure(ctx, 1)?;
+    let point = ctx.check_vector(2)?;
+    let result = cell
+        .try_borrow()
+        .map_err(|_| HostError::new("ContourMeasure is in use"))?
+        .measure()
+        .warp(Vec2D::new(point[0], point[1]));
+    ctx.push([result.x, result.y, 0.0_f32])?;
+    Ok(1)
+}
+
+fn contour_extract(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_contour_measure(ctx, 1)?;
+    let start = number_arg_vm(ctx, 2, "startDistance")?;
+    let end = number_arg_vm(ctx, 3, "endDistance")?;
+    let start_with_move = bool_arg_or_vm(ctx, 5, true)?;
+    let measure = {
+        let this = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("ContourMeasure is in use"))?;
+        Rc::clone(&this.measure)
+    };
+    let room = measure.segment_room(start, end);
+    extract_measure_segment_vm(ctx, 4, room, |destination| {
+        measure.get_segment(start, end, destination, start_with_move);
+    })?;
+    Ok(0)
+}
+
+fn contour_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"positionAndTangent" => contour_position_and_tangent(ctx),
+        b"warp" => contour_warp(ctx),
+        b"extract" => contour_extract(ctx),
+        other => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of ContourMeasure",
+            String::from_utf8_lossy(other)
+        ))),
     }
 }
 
@@ -521,38 +930,114 @@ struct ScriptedPathMeasure {
     _charge: HostMemoryCharge,
 }
 
-impl UserData for ScriptedPathMeasure {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("length", |_, this| Ok(this.measure.length()));
-        fields.add_field_method_get("isClosed", |_, this| Ok(this.measure.is_closed()));
+fn check_path_measure(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+) -> std::result::Result<Rc<RefCell<ScriptedPathMeasure>>, HostError> {
+    match ctx.to_userdata_tagged::<ScriptedPathMeasure>(n, PATH_MEASURE_USERDATA_TAG) {
+        Some(cell) => Ok(cell),
+        None => Err(ctx.type_error(n, "PathMeasure")),
     }
+}
 
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("positionAndTangent", |_, this, distance: f32| {
-            let sample = this.measure.at_distance(distance);
-            Ok((
-                LuaVector::new(sample.pos.x, sample.pos.y, 0.0),
-                LuaVector::new(sample.tan.x, sample.tan.y, 0.0),
-            ))
-        });
-        methods.add_method("warp", |_, this, point: LuaVector| {
-            let sample = this.measure.at_distance(point.x());
-            Ok(LuaVector::new(
-                sample.pos.x - sample.tan.y * point.y(),
-                sample.pos.y + sample.tan.x * point.y(),
-                0.0,
-            ))
-        });
-        methods.add_method("extract", |lua, this, args: MultiValue| {
-            let start = number_arg(args.front(), "startDistance")?;
-            let end = number_arg(args.get(1), "endDistance")?;
-            let start_with_move = bool_arg_or(args.get(3), true)?;
-            let room = this.measure.segment_room(start, end);
-            extract_measure_segment(lua, args.get(2), room, |destination| {
-                this.measure
-                    .get_segment(start, end, Some(destination), start_with_move);
-            })
-        });
+fn path_measure_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path_measure(ctx, 1)?;
+    let key = ctx.value(2)?;
+    let vm::Value::String(ref s) = key else {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    };
+    let bytes = s.as_bytes(ctx)?;
+    match bytes.as_slice() {
+        b"length" => {
+            let len = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("PathMeasure is in use"))?
+                .measure
+                .length();
+            ctx.push(f64::from(len))?;
+        }
+        b"isClosed" => {
+            let closed = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("PathMeasure is in use"))?
+                .measure
+                .is_closed();
+            ctx.push(closed)?;
+        }
+        _ => {
+            if let Ok(vm::Value::Table(methods)) =
+                ctx.named_registry_value(PATH_MEASURE_METHODS_KEY)
+            {
+                let value: vm::Value = methods.raw_get(ctx, key)?;
+                ctx.push(value)?;
+            } else {
+                ctx.push(vm::Value::Nil)?;
+            }
+        }
+    }
+    Ok(1)
+}
+
+fn path_measure_position_and_tangent(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<usize, HostError> {
+    let cell = check_path_measure(ctx, 1)?;
+    let distance = check_f32_arg_vm(ctx, 2)?;
+    let sample = cell
+        .try_borrow()
+        .map_err(|_| HostError::new("PathMeasure is in use"))?
+        .measure
+        .at_distance(distance);
+    ctx.push([sample.pos.x, sample.pos.y, 0.0_f32])?;
+    ctx.push([sample.tan.x, sample.tan.y, 0.0_f32])?;
+    Ok(2)
+}
+
+fn path_measure_warp(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path_measure(ctx, 1)?;
+    let point = ctx.check_vector(2)?;
+    let sample = cell
+        .try_borrow()
+        .map_err(|_| HostError::new("PathMeasure is in use"))?
+        .measure
+        .at_distance(point[0]);
+    ctx.push([
+        sample.pos.x - sample.tan.y * point[1],
+        sample.pos.y + sample.tan.x * point[1],
+        0.0_f32,
+    ])?;
+    Ok(1)
+}
+
+fn path_measure_extract(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_path_measure(ctx, 1)?;
+    let start = number_arg_vm(ctx, 2, "startDistance")?;
+    let end = number_arg_vm(ctx, 3, "endDistance")?;
+    let start_with_move = bool_arg_or_vm(ctx, 5, true)?;
+    let this = cell
+        .try_borrow()
+        .map_err(|_| HostError::new("PathMeasure is in use"))?;
+    let room = this.measure.segment_room(start, end);
+    extract_measure_segment_vm(ctx, 4, room, |destination| {
+        this.measure
+            .get_segment(start, end, Some(destination), start_with_move);
+    })?;
+    Ok(0)
+}
+
+fn path_measure_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"positionAndTangent" => path_measure_position_and_tangent(ctx),
+        b"warp" => path_measure_warp(ctx),
+        b"extract" => path_measure_extract(ctx),
+        other => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of PathMeasure",
+            String::from_utf8_lossy(other)
+        ))),
     }
 }
 
@@ -560,30 +1045,27 @@ impl UserData for ScriptedPathMeasure {
 /// reserved before it grows. `room` is the most verbs and points the
 /// interval appends (`segment_room`), bounded by the segments the interval
 /// covers, not the whole measured path; an empty interval needs none.
-fn extract_measure_segment(
-    lua: &Lua,
-    destination: Option<&Value>,
+fn extract_measure_segment_vm(
+    ctx: &mut HostCtx<'_>,
+    dest_arg: usize,
     room: (usize, usize),
     append: impl FnOnce(&mut RawPath),
-) -> Result<()> {
-    let Some(Value::UserData(destination)) = destination else {
-        return Err(Error::runtime(
-            "Path measure extract expects a destination Path",
-        ));
-    };
-    let mut destination = destination.borrow_mut::<ScriptedPath>()?;
-    destination.reserve(lua, room.0, room.1)?;
+) -> std::result::Result<(), HostError> {
+    let destination_cell = ctx
+        .to_userdata_tagged::<ScriptedPath>(dest_arg, PATH_USERDATA_TAG)
+        .ok_or_else(|| HostError::raw("Path measure extract expects a destination Path"))?;
+    let mut destination = destination_cell
+        .try_borrow_mut()
+        .map_err(|_| HostError::new("Path is in use"))?;
+    destination
+        .reserve_vm(ctx, room.0, room.1)
+        .map_err(|e| HostError::raw(e.to_string()))?;
     append(&mut destination.raw_path);
-    destination.charge_current(lua)?;
+    destination
+        .charge_current_vm(ctx)
+        .map_err(|e| HostError::raw(e.to_string()))?;
     destination.mark_dirty();
     Ok(())
-}
-
-fn bool_arg_or(value: Option<&Value>, fallback: bool) -> Result<bool> {
-    match value {
-        Some(Value::Boolean(value)) => Ok(*value),
-        _ => Ok(fallback),
-    }
 }
 
 /// Checked counterpart of lua_topathdata. Path.new() and the PathData passed
@@ -619,14 +1101,18 @@ pub(super) fn call_path_effect_update(
 }
 
 pub(super) fn install_path_global(lua: &Lua) -> Result<()> {
-    let table = lua.create_table();
-    table.set(
-        "new",
-        lua.create_function(|lua, ()| create_scripted_path(lua, ScriptedPath::new()))?,
-    )?;
-    table.set_readonly(true);
-    lua.globals().set("Path", table)?;
-    Ok(())
+    lua.with_vm(|vm| {
+        let mut install = || -> std::result::Result<(), vm::Error> {
+            ensure_path_tags(vm)?;
+            let table = vm.create_table()?;
+            let new_fn = vm.create_host_function("new", path_new)?;
+            table.set(vm, "new", new_fn)?;
+            table.set_readonly(vm, true)?;
+            let globals = vm.globals()?;
+            globals.set(vm, "Path", table)
+        };
+        install().map_err(Error::from)
+    })
 }
 
 #[cfg(all(test, feature = "compiler"))]

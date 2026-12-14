@@ -41,8 +41,8 @@ path = "lib.rs"
 [dev-dependencies]
 "nuxie-ore-metal" = { "path" = "../nuxie-ore-metal", "default-features" = false }
 "nuxie-renderer" = { "path" = "../nuxie-renderer", "default-features" = false }
-"luaur-common" = { "version" = "=0.1.8", "path" = "../luaur-common", "default-features" = false, "features" = ["__bazel_dependency_default"] }
-"luaur-compiler" = { "version" = "=0.1.8", "path" = "../luaur-compiler", "default-features" = false, "features" = ["__bazel_dependency_default"] }
+"nuxie-luau-common" = { "path" = "../nuxie-luau-common" }
+"nuxie-luau-compiler" = { "path" = "../nuxie-luau-compiler" }
 "ed25519-dalek" = { "version" = "2", "default-features" = false, "features" = ["std"] }
 "nuxie" = { "path" = "../nuxie", "default-features" = false, "features" = ["scripting"] }
 "nuxie-runtime" = { "path" = "../nuxie-runtime", "default-features" = false }

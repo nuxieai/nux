@@ -798,10 +798,6 @@ PORTABLE_ABI_FACADE_TEST_ONLY_FILE_ASSOCIATED_ITEMS = {
 # workspace. New entries require an architecture-policy review; a blanket
 # vendor/ prefix would let first-party helpers hide from the protected scan.
 AUDITED_UNSCANNED_THIRD_PARTY_PATHS = {
-    "vendor/luaur-ast-0.1.8",
-    "vendor/luaur-bytecode-0.1.8",
-    "vendor/luaur-common-0.1.8",
-    "vendor/luaur-compiler-0.1.8",
     "vendor/jpeg-decoder-0.3.2-rive-v9f",
     "vendor/symphonia-bundle-flac-0.5.5",
     "vendor/symphonia-bundle-mp3-0.5.5",

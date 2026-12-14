@@ -49,6 +49,7 @@ pub(super) fn numbers_first_index(
 /// stands for. The old binding crate builds one metatable per VM and type and
 /// drops it together with the VM's app data, so values created later skip the
 /// metatable lookup, an `exec_raw` call that allocates a closure each time.
+#[cfg(test)]
 pub(super) fn patch_metatable_once<Marker: Default + 'static>(
     lua: &Lua,
     patch: impl FnOnce() -> Result<()>,
@@ -182,7 +183,7 @@ mod method_dispatch_tests {
     }
 
     #[test]
-    fn path_answers_methods_in_the_vm_and_numbers_in_rust() {
+    fn path_answers_methods_and_numbers_directly_via_host_ctx() {
         let lua = rive_lua();
         let observed: Vec<String> = lua
             .load(
@@ -194,6 +195,7 @@ mod method_dispatch_tests {
                 local ok, err = pcall(function() return p[true] end)
                 return {
                     debug.info(getmetatable(p).__index, "s"),
+                    debug.info(getmetatable(p).__namecall, "s"),
                     tostring(#p),
                     type(p.lineTo),
                     tostring(p.missing),
@@ -213,18 +215,8 @@ mod method_dispatch_tests {
         assert_eq!(
             observed,
             [
-                "nuxie_host_dispatch",
-                "3",
-                "function",
-                "nil",
-                "moveTo",
-                "lineTo",
-                "10, 0, 0",
-                "lineTo",
-                "none",
-                "none",
-                "false",
-                "true",
+                "[C]", "[C]", "3", "function", "nil", "moveTo", "lineTo", "10, 0, 0", "lineTo",
+                "none", "none", "false", "true",
             ]
         );
     }
@@ -314,7 +306,7 @@ mod patch_once_tests {
     }
 
     #[test]
-    fn path_metatable_is_patched_in_every_vm() {
+    fn path_tag_metatable_is_installed_in_every_vm() {
         for _ in 0..3 {
             let lua = Lua::new();
             super::super::lua_path::install_path_global(&lua).expect("Path installs");
@@ -330,7 +322,7 @@ mod patch_once_tests {
                 .eval()
                 .expect("path script");
             assert_eq!(first, second);
-            assert_eq!(super::function_source(&lua, &first), "nuxie_host_dispatch");
+            assert_eq!(super::function_source(&lua, &first), "[C]");
             assert_eq!(command, "moveTo");
         }
     }

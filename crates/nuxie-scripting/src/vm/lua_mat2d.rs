@@ -7,10 +7,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{AnyUserData, Error, Lua, Result, Value};
+use crate::luau::{AnyUserData, Error, Lua, Result};
 use nuxie_render_api::Mat2D;
 
-const MAT2D_USERDATA_TAG: u8 = 14 + 61;
+pub(super) const MAT2D_USERDATA_TAG: u8 = 14 + 61;
 const MAT2D_METHODS_KEY: &str = "nuxie.mat2d.methods";
 
 type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
@@ -27,7 +27,7 @@ pub(super) fn create_mat2d_userdata(lua: &Lua, matrix: Mat2D) -> Result<AnyUserD
     lua.create_tagged_userdata(ScriptedMat2D(matrix), MAT2D_USERDATA_TAG)
 }
 
-fn ensure_mat2d_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+pub(super) fn ensure_mat2d_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     if vm.app_data::<Mat2DTagInstalled>().is_some() {
         return Ok(());
     }
@@ -91,7 +91,10 @@ fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     globals.set(vm, "Mat2D", table)
 }
 
-fn push_mat2d(ctx: &mut HostCtx<'_>, matrix: Mat2D) -> std::result::Result<(), HostError> {
+pub(super) fn push_mat2d(
+    ctx: &mut HostCtx<'_>,
+    matrix: Mat2D,
+) -> std::result::Result<(), HostError> {
     let ud = ctx.create_userdata_tagged(ScriptedMat2D(matrix), MAT2D_USERDATA_TAG)?;
     ctx.push(ud)
 }
@@ -398,14 +401,6 @@ fn multiply_mat2d(lhs: Mat2D, rhs: Mat2D) -> Mat2D {
     ])
 }
 
-pub(super) fn number_arg(value: Option<&Value>, name: &str) -> Result<f32> {
-    match value {
-        Some(Value::Integer(value)) => Ok(*value as f32),
-        Some(Value::Number(value)) => Ok(*value as f32),
-        _ => Err(Error::runtime(format!("expected numeric {name}"))),
-    }
-}
-
 #[cfg(test)]
 mod matrix_tests {
     use super::*;
@@ -459,7 +454,7 @@ mod matrix_tests {
 
 #[cfg(all(test, feature = "compiler"))]
 mod upstream_tests {
-    use crate::luau::Table;
+    use crate::luau::{Table, Value};
 
     use super::*;
 

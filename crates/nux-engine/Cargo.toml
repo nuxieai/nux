@@ -21,10 +21,10 @@ nuxie-schema = { path = "../nuxie-schema" }
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
 
 [dev-dependencies]
-luaur-ast = "=0.1.8"
-luaur-bytecode = "=0.1.8"
-luaur-common = "=0.1.8"
-luaur-compiler = "=0.1.8"
+nuxie-luau-ast = { path = "../nuxie-luau-ast" }
+nuxie-luau-bytecode = { path = "../nuxie-luau-bytecode" }
+nuxie-luau-common = { path = "../nuxie-luau-common" }
+nuxie-luau-compiler = { path = "../nuxie-luau-compiler" }
 
 [lints]
 workspace = true

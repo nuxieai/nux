@@ -169,10 +169,10 @@ impl UserData for ScriptedFont {
         methods.add_method("glyphPath", |lua, this, glyph: Value| {
             let glyph = super::lua_color::required_unsigned(lua, Some(&glyph), "glyph")?;
             let path = this.native()?.get_path(glyph as u16);
-            lua.create_userdata(super::lua_path::ScriptedPath::charged(
+            super::lua_path::create_scripted_path(
                 lua,
-                to_render_raw_path(&path),
-            )?)
+                super::lua_path::ScriptedPath::from_render_raw_path(to_render_raw_path(&path)),
+            )
         });
     }
 }

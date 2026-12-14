@@ -794,10 +794,10 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 name = "luau-bench"
 version = "0.1.0"
 dependencies = [
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
- "luaur-compiler",
+ "nuxie-luau-ast",
+ "nuxie-luau-bytecode",
+ "nuxie-luau-common",
+ "nuxie-luau-compiler",
  "nuxie-luau-vm",
  "serde_json",
 ]
@@ -806,10 +806,10 @@ dependencies = [
 name = "luau-conformance"
 version = "0.1.0"
 dependencies = [
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
- "luaur-compiler",
+ "nuxie-luau-ast",
+ "nuxie-luau-bytecode",
+ "nuxie-luau-common",
+ "nuxie-luau-compiler",
  "nuxie-luau-vm",
 ]
 
@@ -817,42 +817,11 @@ dependencies = [
 name = "luau-vm-diff"
 version = "0.1.0"
 dependencies = [
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
- "luaur-compiler",
+ "nuxie-luau-ast",
+ "nuxie-luau-bytecode",
+ "nuxie-luau-common",
+ "nuxie-luau-compiler",
  "nuxie-luau-vm",
-]
-
-[[package]]
-name = "luaur-ast"
-version = "0.1.8"
-dependencies = [
- "luaur-common",
-]
-
-[[package]]
-name = "luaur-bytecode"
-version = "0.1.8"
-dependencies = [
- "luaur-common",
-]
-
-[[package]]
-name = "luaur-common"
-version = "0.1.8"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "luaur-compiler"
-version = "0.1.8"
-dependencies = [
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
 ]
 
 [[package]]
@@ -994,12 +963,12 @@ version = "1.3.0"
 dependencies = [
  "cbindgen",
  "dispatch2",
- "luaur-common",
- "luaur-compiler",
  "nux-capi",
  "nuxie",
  "nuxie-binary",
  "nuxie-image-codec",
+ "nuxie-luau-common",
+ "nuxie-luau-compiler",
  "nuxie-ore-metal",
  "nuxie-project-data",
  "nuxie-project-data-scripting",
@@ -1021,11 +990,11 @@ dependencies = [
 name = "nux-engine"
 version = "0.1.0"
 dependencies = [
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
- "luaur-compiler",
  "nux-kernels",
+ "nuxie-luau-ast",
+ "nuxie-luau-bytecode",
+ "nuxie-luau-common",
+ "nuxie-luau-compiler",
  "nuxie-luau-vm",
  "nuxie-model3d",
  "nuxie-render-api",
@@ -1066,13 +1035,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
- "luaur-common",
- "luaur-compiler",
  "nux-engine",
  "nux-riv-convert",
  "nuxie",
  "nuxie-binary",
  "nuxie-image-codec",
+ "nuxie-luau-common",
+ "nuxie-luau-compiler",
  "nuxie-ore-metal",
  "nuxie-render-api",
  "nuxie-render-stream",
@@ -1131,6 +1100,41 @@ dependencies = [
  "moxcms",
  "nuxie-render-stream",
  "png",
+]
+
+[[package]]
+name = "nuxie-luau-ast"
+version = "0.1.0"
+dependencies = [
+ "nuxie-luau-common",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "nuxie-luau-bytecode"
+version = "0.1.0"
+dependencies = [
+ "nuxie-luau-common",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "nuxie-luau-common"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "wasm-bindgen",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "nuxie-luau-compiler"
+version = "0.1.0"
+dependencies = [
+ "nuxie-luau-ast",
+ "nuxie-luau-bytecode",
+ "nuxie-luau-common",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1292,12 +1296,12 @@ version = "0.1.0"
 dependencies = [
  "image-webp",
  "libhydrogen",
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
- "luaur-compiler",
  "nuxie-binary",
  "nuxie-image-codec",
+ "nuxie-luau-ast",
+ "nuxie-luau-bytecode",
+ "nuxie-luau-common",
+ "nuxie-luau-compiler",
  "nuxie-luau-vm",
  "nuxie-ore-metal",
  "nuxie-render-api",
@@ -1649,8 +1653,8 @@ dependencies = [
 name = "runtime-test-support"
 version = "0.1.0"
 dependencies = [
- "luaur-common",
- "luaur-compiler",
+ "nuxie-luau-common",
+ "nuxie-luau-compiler",
  "nuxie-ore-metal",
  "nuxie-render-api",
  "nuxie-renderer",

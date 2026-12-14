@@ -1,0 +1,26 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nuxie-luau-bytecode"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+name = "nuxie_luau_bytecode"
+
+[features]
+"cli" = ["native"]
+"default" = ["std"]
+"native" = ["std"]
+"native-codegen" = ["native"]
+"std" = []
+"wasm" = ["dep:wasm-bindgen"]
+
+[dependencies]
+"nuxie-luau-common" = { "path" = "../nuxie-luau-common" }
+"wasm-bindgen" = { "version" = "0.2", "optional" = true }

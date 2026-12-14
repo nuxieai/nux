@@ -1,0 +1,31 @@
+[package]
+name = "nuxie-luau-bytecode"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository.workspace = true
+description = "Luau bytecode format and builder (derived from luaur / Roblox Luau)."
+publish = false
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[features]
+cli = ["native"]
+default = ["std"]
+native = ["std"]
+native-codegen = ["native"]
+std = []
+wasm = ["dep:wasm-bindgen"]
+
+[lib]
+name = "nuxie_luau_bytecode"
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+nuxie-luau-common = { path = "../nuxie-luau-common" }
+wasm-bindgen = { version = "0.2", optional = true }

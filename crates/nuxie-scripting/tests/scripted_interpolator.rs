@@ -3,9 +3,9 @@ use nuxie_runtime::{NoopScriptHost, ScriptInterpolatorMethod, ScriptOptionalNumb
 use nuxie_scripting::vm::ScriptVm;
 
 fn compile_protocol(source: &str) -> Vec<u8> {
-    use luaur_compiler::functions::luau_compile::luau_compile;
+    use nuxie_luau_compiler::functions::luau_compile::luau_compile;
 
-    luaur_common::set_all_flags(true);
+    nuxie_luau_common::set_all_flags(true);
     let mut output_size = 0;
     let output = luau_compile(
         source.as_ptr().cast(),

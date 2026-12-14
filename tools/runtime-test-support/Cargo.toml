@@ -7,8 +7,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-luaur-common = "=0.1.8"
-luaur-compiler = "=0.1.8"
+nuxie-luau-common = { path = "../../crates/nuxie-luau-common" }
+nuxie-luau-compiler = { path = "../../crates/nuxie-luau-compiler" }
 nuxie-ore-metal = { path = "../../crates/nuxie-ore-metal", default-features = false }
 nuxie-render-api = { path = "../../crates/nuxie-render-api" }
 nuxie-renderer = { path = "../../crates/nuxie-renderer", default-features = false }

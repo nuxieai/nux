@@ -1,6 +1,6 @@
 use super::*;
 
-use luaur_compiler::functions::luau_compile::luau_compile;
+use nuxie_luau_compiler::functions::luau_compile::luau_compile;
 use nuxie_render_api::{PersistentFactory, RecordingFactory};
 use nuxie_runtime::source::{
     animation::linear_animation::LinearAnimation,
@@ -76,7 +76,7 @@ fn push_string(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: &str) {
 }
 
 fn compile_protocol(source: &[u8]) -> Vec<u8> {
-    luaur_common::set_all_flags(true);
+    nuxie_luau_common::set_all_flags(true);
     let mut output_size = 0;
     let output = luau_compile(
         source.as_ptr().cast(),

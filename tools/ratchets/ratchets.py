@@ -23,7 +23,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_GLOBS = ["vendor/luaur-*"]
+DEFAULT_GLOBS = ["crates/nuxie-luau-*"]
 
 UNSAFE_PATTERN = re.compile(r"unsafe (fn|\{|impl|extern)")
 
@@ -269,11 +269,10 @@ def panic_lints_command(args):
     if not targets:
         print("panic-lints: no crates to lint", file=sys.stderr)
         return 2
-    # The Bazel clippy aspect lints any rust_library, including the vendored
-    # luaur crates that cargo clippy skips (they are workspace-excluded path
-    # patches), with the pinned toolchain's clippy, so counts do not drift
-    # with the host's cargo. Lib targets only; a bare crate folder lints the
-    # default feature graph, a `:TARGET` row a named variant, one Bazel build
+    # The Bazel clippy aspect lints any rust_library with the pinned toolchain's
+    # clippy, so counts do not drift with the host's cargo. Lib targets only; a
+    # bare crate folder lints the default feature graph, a `:TARGET` row a named
+    # variant, one Bazel build
     # per platform.
     flags = [
         "--aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect",
@@ -327,7 +326,7 @@ def main():
     parser.add_argument("ratchet", choices=["unsafe", "panic-lints"])
     parser.add_argument("--update", action="store_true", help="rewrite the baseline entries for the crates checked")
     parser.add_argument("--baseline", type=Path)
-    parser.add_argument("patterns", nargs="*", help="unsafe: extra crate globs; panic-lints: crate folders, or CRATE_DIR:TARGET@PLATFORM for a named variant (default: baseline rows and vendor/luaur-*)")
+    parser.add_argument("patterns", nargs="*", help="unsafe: extra crate globs; panic-lints: crate folders, or CRATE_DIR:TARGET@PLATFORM for a named variant (default: baseline rows and crates/nuxie-luau-*)")
     args = parser.parse_args()
     if args.ratchet == "unsafe":
         args.baseline = (args.baseline or ROOT / "tests/ratchets/unsafe-baseline.txt").resolve()

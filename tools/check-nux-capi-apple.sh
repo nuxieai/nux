@@ -17,14 +17,14 @@ check_apple_dependency_tree() {
         echo "unused audio metadata/charset tables leaked into Apple runtime for $target" >&2
         return 4
     fi
-    if grep -Eq '(^| )(luaur-ast|luaur-bytecode|luaur-compiler) v' <<< "$tree_output"; then
+    if grep -Eq '(^| )(nuxie-luau-ast|nuxie-luau-bytecode|nuxie-luau-compiler) v' <<< "$tree_output"; then
         echo "Luau source compiler toolchain leaked into bytecode-only Apple runtime for $target" >&2
         return 4
     fi
-    # The device reads bytecode tables from nuxie-luau-vm; luaur-common (the
+    # The device reads bytecode tables from nuxie-luau-vm; nuxie-luau-common (the
     # compiler's flags and tables) is a host build dependency only.
-    if grep -Eq '(^| )luaur-common v' <<< "$tree_output"; then
-        echo "luaur-common leaked into the Apple device graph for $target" >&2
+    if grep -Eq '(^| )nuxie-luau-common v' <<< "$tree_output"; then
+        echo "nuxie-luau-common leaked into the Apple device graph for $target" >&2
         return 4
     fi
     if grep -Eq '(^| )libhydrogen(-sys)? v' <<< "$tree_output"; then

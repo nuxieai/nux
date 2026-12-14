@@ -1,69 +1,193 @@
 // Translated from:
 // /Users/levi/dev/oss/rive-runtime/src/lua/renderer/lua_paint.cpp
+// Installed directly on `nuxie_luau_vm`'s tagged plain userdata + direct-field
+// `GETTABLEKS` getters + `HostCtx` functions (modeled on `lua_mat2d.rs`).
 use std::{cell::RefCell, rc::Rc};
 
-use crate::luau::{Error, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, Result};
 use nuxie_render_api::{
     BlendMode, ColorInt, Factory as RenderFactory, Mat2D, RenderPaint as RenderPaintTrait,
     RenderPaintStyle, StrokeCap, StrokeJoin,
 };
 use nuxie_runtime::ScriptPaint as RuntimeScriptPaint;
 
-use super::lua_mat2d::{ScriptedMat2D, create_mat2d_userdata};
+use super::lua_mat2d::{ScriptedMat2D, ensure_mat2d_tag, push_mat2d};
 use super::lua_renderer_library::RendererBindings;
-use super::non_finite::{non_finite_matrix, report_non_finite};
-use super::renderer::ScriptedGradient;
+use super::non_finite::{non_finite_matrix, report_non_finite_vm};
+use super::renderer::{ScriptedGradient, ensure_gradient_tag, push_gradient};
+
+const PAINT_USERDATA_TAG: u8 = 14 + 64;
+const PAINT_DATA_USERDATA_TAG: u8 = 14 + 65;
+const PAINT_METHODS_KEY: &str = "nuxie.paint.methods";
+
+type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
+
+struct PaintTagInstalled;
+struct PaintDataTagInstalled;
+
+fn ensure_paint_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<PaintTagInstalled>().is_some() {
+        return Ok(());
+    }
+    ensure_mat2d_tag(vm)?;
+    ensure_gradient_tag(vm)?;
+
+    let methods = vm.create_table()?;
+    let copy_fn = vm.create_host_function("copy", paint_copy)?;
+    methods.set(vm, "copy", copy_fn)?;
+    methods.set_readonly(vm, true)?;
+    vm.set_named_registry_value(PAINT_METHODS_KEY, &methods)?;
+
+    let metatable = vm.create_table()?;
+    for (name, function) in [
+        ("__index", paint_index as HostFn),
+        ("__newindex", paint_newindex),
+        ("__namecall", paint_namecall),
+    ] {
+        let f = vm.create_host_function(name, function)?;
+        metatable.set(vm, name, f)?;
+    }
+    metatable.set_readonly(vm, true)?;
+    vm.set_tag_metatable(PAINT_USERDATA_TAG, Some(&metatable))?;
+    vm.register_direct_fields::<ScriptedPaint>(
+        PAINT_USERDATA_TAG,
+        &[
+            ("thickness", |p| f64::from(p.thickness)),
+            ("feather", |p| f64::from(p.feather)),
+            ("color", |p| f64::from(p.color)),
+        ],
+    )?;
+    vm.set_app_data(PaintTagInstalled);
+    Ok(())
+}
+
+fn ensure_paint_data_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<PaintDataTagInstalled>().is_some() {
+        return Ok(());
+    }
+    ensure_mat2d_tag(vm)?;
+
+    let metatable = vm.create_table()?;
+    let index_fn = vm.create_host_function("__index", paint_data_index)?;
+    metatable.set(vm, "__index", index_fn)?;
+    metatable.set_readonly(vm, true)?;
+    vm.set_tag_metatable(PAINT_DATA_USERDATA_TAG, Some(&metatable))?;
+    vm.register_direct_fields::<ScriptedPaintData>(
+        PAINT_DATA_USERDATA_TAG,
+        &[
+            ("thickness", |p| f64::from(p.0.thickness)),
+            ("feather", |p| f64::from(p.0.feather)),
+            ("color", |p| f64::from(p.0.color)),
+        ],
+    )?;
+    vm.set_app_data(PaintDataTagInstalled);
+    Ok(())
+}
+
+pub(super) fn create_scripted_paint_data(
+    lua: &Lua,
+    paint: RuntimeScriptPaint,
+) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_paint_data_tag(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(ScriptedPaintData(paint), PAINT_DATA_USERDATA_TAG)
+}
 
 impl RendererBindings {
     pub(super) fn install_paint_global(&self, lua: &Lua) -> Result<()> {
-        let table = lua.create_table();
-
         let bindings = self.clone();
-        table.set(
-            "new",
-            lua.create_function(move |lua, ()| {
-                let paint = bindings
-                    .with_factory(|factory| Ok(ScriptedPaint::new(factory)))?
-                    .with_context(bindings.clone());
-                lua.create_userdata(paint)
-            })?,
-        )?;
+        lua.with_vm(|vm| {
+            let install = || -> std::result::Result<(), vm::Error> {
+                ensure_paint_tag(vm)?;
+                vm.set_app_data(bindings);
 
-        let bindings = self.clone();
-        table.set(
-            "with",
-            lua.create_function(move |lua, definition: Table| {
-                let mut paint = bindings
-                    .with_factory(|factory| Ok(ScriptedPaint::new(factory)))?
-                    .with_context(bindings.clone());
-                paint.apply_definition(definition)?;
-                lua.create_userdata(paint)
-            })?,
-        )?;
-
-        table.set_readonly(true);
-        lua.globals().set("Paint", table)?;
-        Ok(())
+                let table = vm.create_table()?;
+                for (name, function) in [("new", paint_new as HostFn), ("with", paint_with)] {
+                    let f = vm.create_host_function(name, function)?;
+                    table.set(vm, name, f)?;
+                }
+                table.set_readonly(vm, true)?;
+                let globals = vm.globals()?;
+                globals.set(vm, "Paint", table)
+            };
+            install().map_err(Error::from)
+        })
     }
 }
 
 pub(super) struct ScriptedPaintData(pub(super) RuntimeScriptPaint);
 
-impl UserData for ScriptedPaintData {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("style", |_, this| Ok(style_name(this.0.style)));
-        fields.add_field_method_get("join", |_, this| Ok(join_name(this.0.join)));
-        fields.add_field_method_get("cap", |_, this| Ok(cap_name(this.0.cap)));
-        fields.add_field_method_get("thickness", |_, this| Ok(this.0.thickness));
-        fields.add_field_method_get("blendMode", |_, this| {
-            Ok(blend_mode_name(this.0.blend_mode()))
-        });
-        fields.add_field_method_get("feather", |_, this| Ok(this.0.feather));
-        fields.add_field_method_get("color", |_, this| Ok(this.0.color));
-        fields.add_field_method_get("gradientTransform", |lua, _| {
-            create_mat2d_userdata(lua, Mat2D::IDENTITY)
-        });
+fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let Some(cell) = ctx.to_userdata_tagged::<ScriptedPaintData>(1, PAINT_DATA_USERDATA_TAG) else {
+        return Err(ctx.type_error(1, "PaintData"));
+    };
+    let key = ctx.value(2)?;
+    let vm::Value::String(s) = key else {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    };
+    let bytes = s.as_bytes(ctx)?;
+    match bytes.as_slice() {
+        b"style" => {
+            let style = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("PaintData is in use"))?
+                .0
+                .style;
+            ctx.push(style_name(style))?;
+        }
+        b"join" => {
+            let join = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("PaintData is in use"))?
+                .0
+                .join;
+            ctx.push(join_name(join))?;
+        }
+        b"cap" => {
+            let cap = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("PaintData is in use"))?
+                .0
+                .cap;
+            ctx.push(cap_name(cap))?;
+        }
+        b"thickness" => {
+            let thickness = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("PaintData is in use"))?
+                .0
+                .thickness;
+            ctx.push(f64::from(thickness))?;
+        }
+        b"blendMode" => {
+            let blend_mode = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("PaintData is in use"))?
+                .0
+                .blend_mode();
+            ctx.push(blend_mode_name(blend_mode))?;
+        }
+        b"feather" => {
+            let feather = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("PaintData is in use"))?
+                .0
+                .feather;
+            ctx.push(f64::from(feather))?;
+        }
+        b"color" => {
+            let color = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("PaintData is in use"))?
+                .0
+                .color;
+            ctx.push(f64::from(color))?;
+        }
+        b"gradientTransform" => push_mat2d(ctx, Mat2D::IDENTITY)?,
+        _ => ctx.push(vm::Value::Nil)?,
     }
+    Ok(1)
 }
 
 /// The gradient a paint draws with, shared with what keeps the paint's
@@ -123,26 +247,34 @@ impl ScriptedPaint {
         copy
     }
 
-    fn apply_definition(&mut self, definition: Table) -> Result<()> {
-        let lua = definition.lua();
-        for pair in definition.pairs::<String, Value>() {
-            let (key, value) = pair?;
-            self.apply_value(&lua, &key, value)?;
+    fn apply_definition_vm(
+        &mut self,
+        ctx: &mut HostCtx<'_>,
+        definition: &vm::Table,
+    ) -> std::result::Result<(), HostError> {
+        let pairs = definition.pairs::<String, vm::Value>(ctx)?;
+        for (key, value) in pairs {
+            self.apply_value_vm(ctx, &key, &value)?;
         }
         Ok(())
     }
 
-    fn apply_value(&mut self, lua: &Lua, key: &str, value: Value) -> Result<()> {
+    fn apply_value_vm(
+        &mut self,
+        ctx: &mut HostCtx<'_>,
+        key: &str,
+        value: &vm::Value,
+    ) -> std::result::Result<(), HostError> {
         match key {
-            "style" => self.set_style(parse_style(value)?),
-            "join" => self.set_join(parse_join(value)?),
-            "cap" => self.set_cap(parse_cap(value)?),
-            "thickness" => self.set_finite_thickness(lua, number_value(value, "thickness")?),
-            "blendMode" => self.set_blend_mode(parse_blend_mode(value)?),
-            "feather" => self.set_finite_feather(lua, number_value(value, "feather")?),
-            "gradient" => self.set_gradient_value(value)?,
-            "gradientTransform" => self.set_gradient_transform_value(lua, value)?,
-            "color" => self.set_color(color_value(value)?),
+            "style" => self.set_style(parse_style_vm(ctx, value)?),
+            "join" => self.set_join(parse_join_vm(ctx, value)?),
+            "cap" => self.set_cap(parse_cap_vm(ctx, value)?),
+            "thickness" => self.set_finite_thickness_vm(ctx, number_value_vm(value, "thickness")?),
+            "blendMode" => self.set_blend_mode(parse_blend_mode_vm(ctx, value)?),
+            "feather" => self.set_finite_feather_vm(ctx, number_value_vm(value, "feather")?),
+            "gradient" => self.set_gradient_value_vm(ctx, value)?,
+            "gradientTransform" => self.set_gradient_transform_value_vm(ctx, value)?,
+            "color" => self.set_color(color_value_vm(value)?),
             _ => {}
         }
         Ok(())
@@ -171,12 +303,12 @@ impl ScriptedPaint {
 
     /// Sets a thickness from a script. A number that is not finite is
     /// reported and left out, so the paint keeps drawing with its last one.
-    fn set_finite_thickness(&mut self, lua: &Lua, thickness: f32) {
+    fn set_finite_thickness_vm(&mut self, vm: &mut vm::Vm, thickness: f32) {
         if thickness.is_finite() {
             self.set_thickness(thickness);
         } else {
-            report_non_finite(
-                lua,
+            report_non_finite_vm(
+                vm,
                 "paint.thickness",
                 "was ignored",
                 &format!("{thickness}"),
@@ -184,12 +316,12 @@ impl ScriptedPaint {
         }
     }
 
-    /// Sets a feather from a script, as `set_finite_thickness` does.
-    fn set_finite_feather(&mut self, lua: &Lua, feather: f32) {
+    /// Sets a feather from a script, as `set_finite_thickness_vm` does.
+    fn set_finite_feather_vm(&mut self, vm: &mut vm::Vm, feather: f32) {
         if feather.is_finite() {
             self.set_feather(feather);
         } else {
-            report_non_finite(lua, "paint.feather", "was ignored", &format!("{feather}"));
+            report_non_finite_vm(vm, "paint.feather", "was ignored", &format!("{feather}"));
         }
     }
 
@@ -235,18 +367,13 @@ impl ScriptedPaint {
         }
     }
 
-    fn set_gradient_value(&mut self, value: Value) -> Result<()> {
-        match value {
-            Value::UserData(gradient) => {
-                if gradient.is::<ScriptedGradient>() {
-                    let gradient = gradient.borrow::<ScriptedGradient>()?.clone();
-                    self.set_gradient(Some(gradient));
-                } else {
-                    self.set_gradient(None);
-                }
-            }
-            _ => self.set_gradient(None),
-        }
+    fn set_gradient_value_vm(
+        &mut self,
+        vm: &vm::Vm,
+        value: &vm::Value,
+    ) -> std::result::Result<(), HostError> {
+        let resolved = extract_gradient_vm(vm, value)?;
+        self.set_gradient(resolved);
         Ok(())
     }
 
@@ -257,16 +384,15 @@ impl ScriptedPaint {
         }
     }
 
-    fn set_gradient_transform_value(&mut self, lua: &Lua, value: Value) -> Result<()> {
-        let transform = match value {
-            Value::UserData(value) if value.is::<ScriptedMat2D>() => {
-                value.borrow::<ScriptedMat2D>()?.0
-            }
-            _ => Mat2D::IDENTITY,
-        };
+    fn set_gradient_transform_value_vm(
+        &mut self,
+        vm: &mut vm::Vm,
+        value: &vm::Value,
+    ) -> std::result::Result<(), HostError> {
+        let transform = extract_mat2d_vm(vm, value)?;
         if let Some(values) = non_finite_matrix(&transform) {
-            report_non_finite(
-                lua,
+            report_non_finite_vm(
+                vm,
                 "paint.gradientTransform",
                 "was ignored",
                 &format!("the matrix {values}"),
@@ -278,95 +404,349 @@ impl ScriptedPaint {
     }
 }
 
-impl UserData for ScriptedPaint {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("style", |_, this| Ok(style_name(this.style)));
-        fields.add_field_method_set("style", |_, this, value: Value| {
-            this.set_style(parse_style(value)?);
-            Ok(())
-        });
-        fields.add_field_method_get("join", |_, this| Ok(join_name(this.join)));
-        fields.add_field_method_set("join", |_, this, value: Value| {
-            this.set_join(parse_join(value)?);
-            Ok(())
-        });
-        fields.add_field_method_get("cap", |_, this| Ok(cap_name(this.cap)));
-        fields.add_field_method_set("cap", |_, this, value: Value| {
-            this.set_cap(parse_cap(value)?);
-            Ok(())
-        });
-        fields.add_field_method_get("thickness", |_, this| Ok(this.thickness));
-        fields.add_field_method_set("thickness", |lua, this, value: f32| {
-            this.set_finite_thickness(lua, value);
-            Ok(())
-        });
-        fields.add_field_method_get("blendMode", |_, this| Ok(blend_mode_name(this.blend_mode)));
-        fields.add_field_method_set("blendMode", |_, this, value: Value| {
-            this.set_blend_mode(parse_blend_mode(value)?);
-            Ok(())
-        });
-        fields.add_field_method_get("feather", |_, this| Ok(this.feather));
-        fields.add_field_method_set("feather", |lua, this, value: f32| {
-            this.set_finite_feather(lua, value);
-            Ok(())
-        });
-        fields.add_field_method_get("color", |_, this| Ok(this.color));
-        fields.add_field_method_set("color", |_, this, value: Value| {
-            this.set_color(color_value(value)?);
-            Ok(())
-        });
-        fields.add_field_method_get("gradient", |lua, this| {
-            let gradient = crate::SafeRefCell::safe_borrow(&this.gradient)?.clone();
-            Ok(match gradient {
-                Some(gradient) => Value::UserData(lua.create_userdata(gradient)?),
-                None => Value::Nil,
-            })
-        });
-        fields.add_field_method_set("gradient", |_, this, value: Value| {
-            this.set_gradient_value(value)
-        });
-        fields.add_field_method_get("gradientTransform", |lua, this| {
-            create_mat2d_userdata(lua, this.gradient_transform)
-        });
-        fields.add_field_method_set("gradientTransform", |lua, this, value: Value| {
-            this.set_gradient_transform_value(lua, value)
-        });
+fn check_paint(
+    ctx: &mut HostCtx<'_>,
+    n: usize,
+) -> std::result::Result<Rc<RefCell<ScriptedPaint>>, HostError> {
+    match ctx.to_userdata_tagged::<ScriptedPaint>(n, PAINT_USERDATA_TAG) {
+        Some(cell) => Ok(cell),
+        None => Err(ctx.type_error(n, "Paint")),
     }
+}
 
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("copy", |lua, this, definition: Option<Table>| {
-            let mut copy = this
-                .context
-                .with_factory(|factory| Ok(ScriptedPaint::copy_from(factory, this)))?;
-            if let Some(definition) = definition {
-                copy.apply_definition(definition)?;
+fn extract_gradient_vm(
+    vm: &vm::Vm,
+    value: &vm::Value,
+) -> std::result::Result<Option<ScriptedGradient>, HostError> {
+    if let vm::Value::UserData(ud) = value
+        && let Ok(cell) = ud.cell::<ScriptedGradient>(vm)
+    {
+        let gradient = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Gradient is in use"))?
+            .clone();
+        return Ok(Some(gradient));
+    }
+    Ok(None)
+}
+
+fn extract_mat2d_vm(vm: &vm::Vm, value: &vm::Value) -> std::result::Result<Mat2D, HostError> {
+    if let vm::Value::UserData(ud) = value
+        && let Ok(cell) = ud.cell::<ScriptedMat2D>(vm)
+    {
+        let matrix = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Mat2D is in use"))?
+            .0;
+        return Ok(matrix);
+    }
+    Ok(Mat2D::IDENTITY)
+}
+
+fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let bindings = ctx
+        .app_data::<RendererBindings>()
+        .map(|b| (*b).clone())
+        .unwrap_or_default();
+    let paint = bindings
+        .with_factory(|factory| Ok(ScriptedPaint::new(factory)))
+        .map_err(|e| HostError::raw(e.to_string()))?
+        .with_context(bindings);
+    let ud = ctx.create_userdata_tagged(paint, PAINT_USERDATA_TAG)?;
+    ctx.push(ud)?;
+    Ok(1)
+}
+
+fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let definition = match ctx.value(1)? {
+        vm::Value::Table(table) => table,
+        _ => return Err(ctx.type_error(1, "table")),
+    };
+    let bindings = ctx
+        .app_data::<RendererBindings>()
+        .map(|b| (*b).clone())
+        .unwrap_or_default();
+    let mut paint = bindings
+        .with_factory(|factory| Ok(ScriptedPaint::new(factory)))
+        .map_err(|e| HostError::raw(e.to_string()))?
+        .with_context(bindings);
+    paint.apply_definition_vm(ctx, &definition)?;
+    let ud = ctx.create_userdata_tagged(paint, PAINT_USERDATA_TAG)?;
+    ctx.push(ud)?;
+    Ok(1)
+}
+
+fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_paint(ctx, 1)?;
+    let definition = if ctx.top() >= 2 {
+        match ctx.value(2)? {
+            vm::Value::Nil => None,
+            vm::Value::Table(table) => Some(table),
+            _ => return Err(ctx.type_error(2, "table")),
+        }
+    } else {
+        None
+    };
+    let mut copy = {
+        let this = cell
+            .try_borrow()
+            .map_err(|_| HostError::new("Paint is in use"))?;
+        this.context
+            .with_factory(|factory| Ok(ScriptedPaint::copy_from(factory, &this)))
+            .map_err(|e| HostError::raw(e.to_string()))?
+    };
+    if let Some(definition) = definition {
+        copy.apply_definition_vm(ctx, &definition)?;
+    }
+    let ud = ctx.create_userdata_tagged(copy, PAINT_USERDATA_TAG)?;
+    ctx.push(ud)?;
+    Ok(1)
+}
+
+fn paint_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    if method.as_slice() == b"copy" {
+        return paint_copy(ctx);
+    }
+    Err(HostError::new(format!(
+        "attempt to call missing method '{}' of Paint",
+        String::from_utf8_lossy(&method)
+    )))
+}
+
+fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_paint(ctx, 1)?;
+    let key = ctx.value(2)?;
+    let vm::Value::String(ref s) = key else {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    };
+    let bytes = s.as_bytes(ctx)?;
+    match bytes.as_slice() {
+        b"style" => {
+            let style = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .style;
+            ctx.push(style_name(style))?;
+        }
+        b"join" => {
+            let join = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .join;
+            ctx.push(join_name(join))?;
+        }
+        b"cap" => {
+            let cap = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .cap;
+            ctx.push(cap_name(cap))?;
+        }
+        b"thickness" => {
+            let thickness = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .thickness;
+            ctx.push(f64::from(thickness))?;
+        }
+        b"blendMode" => {
+            let blend_mode = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .blend_mode;
+            ctx.push(blend_mode_name(blend_mode))?;
+        }
+        b"feather" => {
+            let feather = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .feather;
+            ctx.push(f64::from(feather))?;
+        }
+        b"color" => {
+            let color = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .color;
+            ctx.push(f64::from(color))?;
+        }
+        b"gradient" => {
+            let gradient = {
+                let this = cell
+                    .try_borrow()
+                    .map_err(|_| HostError::new("Paint is in use"))?;
+                let slot = this
+                    .gradient
+                    .try_borrow()
+                    .map_err(|_| HostError::new("Gradient is in use"))?;
+                slot.clone()
+            };
+            match gradient {
+                Some(gradient) => push_gradient(ctx, gradient)?,
+                None => ctx.push(vm::Value::Nil)?,
             }
-            lua.create_userdata(copy)
-        });
+        }
+        b"gradientTransform" => {
+            let transform = cell
+                .try_borrow()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .gradient_transform;
+            push_mat2d(ctx, transform)?;
+        }
+        b"copy" => {
+            if let Ok(vm::Value::Table(methods)) = ctx.named_registry_value(PAINT_METHODS_KEY) {
+                let value: vm::Value = methods.raw_get(ctx, key)?;
+                ctx.push(value)?;
+            } else {
+                ctx.push(vm::Value::Nil)?;
+            }
+        }
+        _ => ctx.push(vm::Value::Nil)?,
     }
+    Ok(1)
 }
 
-fn number_value(value: Value, name: &str) -> Result<f32> {
+fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_paint(ctx, 1)?;
+    let key = ctx.value(2)?;
+    let value = ctx.value(3)?;
+    let vm::Value::String(ref s) = key else {
+        return Err(HostError::new("unknown Paint field"));
+    };
+    let bytes = s.as_bytes(ctx)?;
+    match bytes.as_slice() {
+        b"style" => {
+            let style = parse_style_vm(ctx, &value)?;
+            cell.try_borrow_mut()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .set_style(style);
+        }
+        b"join" => {
+            let join = parse_join_vm(ctx, &value)?;
+            cell.try_borrow_mut()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .set_join(join);
+        }
+        b"cap" => {
+            let cap = parse_cap_vm(ctx, &value)?;
+            cell.try_borrow_mut()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .set_cap(cap);
+        }
+        b"thickness" => {
+            let thickness = check_f32_setter_vm(ctx, &value)?;
+            let mut this = cell
+                .try_borrow_mut()
+                .map_err(|_| HostError::new("Paint is in use"))?;
+            this.set_finite_thickness_vm(ctx, thickness);
+        }
+        b"blendMode" => {
+            let blend_mode = parse_blend_mode_vm(ctx, &value)?;
+            cell.try_borrow_mut()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .set_blend_mode(blend_mode);
+        }
+        b"feather" => {
+            let feather = check_f32_setter_vm(ctx, &value)?;
+            let mut this = cell
+                .try_borrow_mut()
+                .map_err(|_| HostError::new("Paint is in use"))?;
+            this.set_finite_feather_vm(ctx, feather);
+        }
+        b"color" => {
+            let color = color_value_vm(&value)?;
+            cell.try_borrow_mut()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .set_color(color);
+        }
+        b"gradient" => {
+            let gradient = extract_gradient_vm(ctx, &value)?;
+            cell.try_borrow_mut()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .set_gradient(gradient);
+        }
+        b"gradientTransform" => {
+            let transform = extract_mat2d_vm(ctx, &value)?;
+            if let Some(values) = non_finite_matrix(&transform) {
+                report_non_finite_vm(
+                    ctx,
+                    "paint.gradientTransform",
+                    "was ignored",
+                    &format!("the matrix {values}"),
+                );
+                return Ok(0);
+            }
+            cell.try_borrow_mut()
+                .map_err(|_| HostError::new("Paint is in use"))?
+                .set_gradient_transform(transform);
+        }
+        other => {
+            return Err(HostError::new(format!(
+                "unknown field '{}'",
+                String::from_utf8_lossy(other)
+            )));
+        }
+    }
+    Ok(0)
+}
+
+fn check_f32_setter_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<f32, HostError> {
     match value {
-        Value::Integer(value) => Ok(value as f32),
-        Value::Number(value) => Ok(value as f32),
-        _ => Err(Error::runtime(format!("expected numeric {name}"))),
+        vm::Value::Number(v) => Ok(*v as f32),
+        vm::Value::Integer(v) => Ok(*v as f32),
+        vm::Value::String(s) => {
+            let bytes = s.as_bytes(ctx)?;
+            let text = String::from_utf8_lossy(&bytes);
+            text.trim()
+                .parse::<f64>()
+                .map(|v| v as f32)
+                .map_err(|_| HostError::raw("error converting Lua string to f32"))
+        }
+        other => Err(HostError::raw(format!(
+            "error converting Lua {} to f32",
+            other.type_name()
+        ))),
     }
 }
 
-fn color_value(value: Value) -> Result<ColorInt> {
+fn number_value_vm(value: &vm::Value, name: &str) -> std::result::Result<f32, HostError> {
     match value {
-        Value::Integer(value) => Ok(value as ColorInt),
-        Value::Number(value) => Ok(value as ColorInt),
-        _ => Err(Error::runtime("expected numeric color")),
+        vm::Value::Integer(value) => Ok(*value as f32),
+        vm::Value::Number(value) => Ok(*value as f32),
+        _ => Err(HostError::raw(format!("expected numeric {name}"))),
     }
 }
 
-fn parse_style(value: Value) -> Result<RenderPaintStyle> {
-    match string_value(value)?.as_str() {
+fn color_value_vm(value: &vm::Value) -> std::result::Result<ColorInt, HostError> {
+    match value {
+        vm::Value::Integer(value) => Ok(*value as ColorInt),
+        vm::Value::Number(value) => Ok(*value as ColorInt),
+        _ => Err(HostError::raw("expected numeric color")),
+    }
+}
+
+fn string_value_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<String, HostError> {
+    match value {
+        vm::Value::String(s) => {
+            let bytes = s.as_bytes(ctx)?;
+            String::from_utf8(bytes).map_err(|_| HostError::raw("expected UTF-8 string"))
+        }
+        _ => Err(HostError::raw("expected string")),
+    }
+}
+
+fn parse_style_vm(
+    ctx: &vm::Vm,
+    value: &vm::Value,
+) -> std::result::Result<RenderPaintStyle, HostError> {
+    match string_value_vm(ctx, value)?.as_str() {
         "stroke" => Ok(RenderPaintStyle::Stroke),
         "fill" => Ok(RenderPaintStyle::Fill),
-        other => Err(Error::runtime(format!(
+        other => Err(HostError::raw(format!(
             "'{other}' is not a valid PaintStyle"
         ))),
     }
@@ -379,12 +759,12 @@ pub(super) fn style_name(style: RenderPaintStyle) -> &'static str {
     }
 }
 
-fn parse_join(value: Value) -> Result<StrokeJoin> {
-    match string_value(value)?.as_str() {
+fn parse_join_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<StrokeJoin, HostError> {
+    match string_value_vm(ctx, value)?.as_str() {
         "miter" => Ok(StrokeJoin::Miter),
         "round" => Ok(StrokeJoin::Round),
         "bevel" => Ok(StrokeJoin::Bevel),
-        other => Err(Error::runtime(format!(
+        other => Err(HostError::raw(format!(
             "'{other}' is not a valid StrokeJoin"
         ))),
     }
@@ -398,12 +778,12 @@ pub(super) fn join_name(join: StrokeJoin) -> &'static str {
     }
 }
 
-fn parse_cap(value: Value) -> Result<StrokeCap> {
-    match string_value(value)?.as_str() {
+fn parse_cap_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<StrokeCap, HostError> {
+    match string_value_vm(ctx, value)?.as_str() {
         "butt" => Ok(StrokeCap::Butt),
         "round" => Ok(StrokeCap::Round),
         "square" => Ok(StrokeCap::Square),
-        other => Err(Error::runtime(format!(
+        other => Err(HostError::raw(format!(
             "'{other}' is not a valid StrokeCap"
         ))),
     }
@@ -417,8 +797,11 @@ pub(super) fn cap_name(cap: StrokeCap) -> &'static str {
     }
 }
 
-fn parse_blend_mode(value: Value) -> Result<BlendMode> {
-    parse_blend_mode_name(&string_value(value)?)
+fn parse_blend_mode_vm(
+    ctx: &vm::Vm,
+    value: &vm::Value,
+) -> std::result::Result<BlendMode, HostError> {
+    parse_blend_mode_name(&string_value_vm(ctx, value)?).map_err(|e| HostError::raw(e.to_string()))
 }
 
 pub(super) fn parse_blend_mode_name(value: &str) -> Result<BlendMode> {
@@ -465,13 +848,6 @@ pub(super) fn blend_mode_name(blend_mode: BlendMode) -> &'static str {
         BlendMode::Saturation => "saturation",
         BlendMode::Color => "color",
         BlendMode::Luminosity => "luminosity",
-    }
-}
-
-fn string_value(value: Value) -> Result<String> {
-    match value {
-        Value::String(value) => Ok(value.to_str()?),
-        _ => Err(Error::runtime("expected string")),
     }
 }
 
