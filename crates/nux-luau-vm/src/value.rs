@@ -146,6 +146,22 @@ impl Value {
         matches!(self, Value::Nil)
     }
 
+    /// Whether this value references a garbage-collected heap object
+    /// (C++ `iscollectable`).
+    #[inline(always)]
+    pub(crate) const fn is_collectable(self) -> bool {
+        matches!(
+            self,
+            Value::String(_)
+                | Value::Table(_)
+                | Value::Function(_)
+                | Value::Thread(_)
+                | Value::Buffer(_)
+                | Value::Userdata(_)
+                | Value::UpRef(_)
+        )
+    }
+
     /// Lua truthiness: everything but `nil` and `false`.
     #[inline]
     pub(crate) fn truthy(self) -> bool {

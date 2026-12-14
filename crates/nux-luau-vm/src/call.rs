@@ -766,11 +766,11 @@ impl Core {
     ) -> VmResult<bool> {
         let (_, native) = call;
         self.check_call_depth()?;
+        let epoch_before = self.heap.alloc_epoch();
         let base = func.saturating_add(1);
         let argtop = base.saturating_add(nargs);
         self.ensure_stack(argtop.saturating_add(MIN_STACK))?;
         self.exec.top = argtop;
-        let bytes_before = self.heap.total_bytes();
         // Slots fit a `u32`: `Limits::max_stack_slots` is capped below it.
         self.frameless = u32::try_from(base).unwrap_or(0);
         let args = Args { base, nargs };
@@ -824,7 +824,7 @@ impl Core {
             }
             self.exec.top = func.saturating_add(n);
         }
-        if self.heap.total_bytes() > bytes_before {
+        if self.heap.alloc_epoch() != epoch_before {
             self.safepoint();
         }
         Ok(observed)
@@ -965,6 +965,7 @@ impl Core {
     /// function (or a host continuation) leaves the loop as
     /// [`Exit::Host`]: the driver runs it and calls [`Core::finish_native`].
     pub(crate) fn step_native(&mut self, host: &mut dyn Dispatch) -> VmResult<Flow> {
+        let epoch_before = self.heap.alloc_epoch();
         let Some(frame) = self.exec.frames.last() else {
             return Ok(Flow::Exit(Exit::Returned));
         };
@@ -1037,12 +1038,17 @@ impl Core {
                 return Err(self.runtime_error("internal error: a waiting native frame ran"));
             }
         };
-        self.finish_native(args, result)
+        self.finish_native(args, result, epoch_before)
     }
 
     /// The native on top returned `result` (its result count): pops it and
     /// hands its results on, or starts what it requested.
-    pub(crate) fn finish_native(&mut self, args: Args, result: VmResult<usize>) -> VmResult<Flow> {
+    pub(crate) fn finish_native(
+        &mut self,
+        args: Args,
+        result: VmResult<usize>,
+        epoch_before: u64,
+    ) -> VmResult<Flow> {
         let n = match result {
             Ok(n) => n,
             Err(throw) => {
@@ -1059,7 +1065,9 @@ impl Core {
             return Ok(Flow::Exit(Exit::Returned));
         };
         self.move_results(done.func(), first, n, done.nresults())?;
-        self.safepoint();
+        if self.heap.alloc_epoch() != epoch_before {
+            self.safepoint();
+        }
         self.deliver(done, pending)
     }
 
@@ -1244,7 +1252,6 @@ impl Core {
         }
         self.set(func, Value::Boolean(true));
         self.move_results(func, func, n.saturating_add(1), done.nresults())?;
-        self.safepoint();
         Ok(Some((done, pending)))
     }
 
@@ -1265,7 +1272,6 @@ impl Core {
             self.set(func, Value::Boolean(true));
             self.move_results(func, func, n.saturating_add(1), done.nresults())?;
         }
-        self.safepoint();
         self.deliver(done, pending)
     }
 

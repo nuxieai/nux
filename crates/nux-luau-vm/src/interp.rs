@@ -1090,11 +1090,15 @@ impl Core {
                             }
                         }
                         sync_pc!();
+                        let epoch_before = self.heap.alloc_epoch();
                         meta!(
                             self.set_table_step(reg!(b), reg!(c), reg!(a))?,
                             FinishKind::Discard,
                             pc
                         );
+                        if self.heap.alloc_epoch() != epoch_before {
+                            self.safepoint();
+                        }
                     }
                     op::GETTABLEKS => {
                         let insn_pc = pc.wrapping_sub(1);
@@ -1177,10 +1181,10 @@ impl Core {
                             && let Value::String(key) = kst!(aux!())
                         {
                             let v = r!(a);
-                            if let Some(slot) =
-                                self.heap.table_str_slot_mut_cached(t, key, ic.get(insn_pc))
+                            if self
+                                .heap
+                                .table_set_live_str_slot_cached(t, key, v, ic.get(insn_pc))
                             {
-                                *slot = v;
                                 pc = pc.saturating_add(1);
                                 continue;
                             }
@@ -1188,11 +1192,15 @@ impl Core {
                         sync_pc!();
                         let key = kst!(aux!());
                         pc = pc.saturating_add(1);
+                        let epoch_before = self.heap.alloc_epoch();
                         meta!(
                             self.set_table_step(reg!(b), key, reg!(a))?,
                             FinishKind::Discard,
                             pc
                         );
+                        if self.heap.alloc_epoch() != epoch_before {
+                            self.safepoint();
+                        }
                     }
                     op::GETTABLEN => {
                         if self.limits.max_meta_chain > 0
@@ -1229,11 +1237,15 @@ impl Core {
                         }
                         sync_pc!();
                         let key = Value::Number(f64::from(c) + 1.0);
+                        let epoch_before = self.heap.alloc_epoch();
                         meta!(
                             self.set_table_step(reg!(b), key, reg!(a))?,
                             FinishKind::Discard,
                             pc
                         );
+                        if self.heap.alloc_epoch() != epoch_before {
+                            self.safepoint();
+                        }
                     }
                     op::NEWCLOSURE => {
                         sync_pc!();
