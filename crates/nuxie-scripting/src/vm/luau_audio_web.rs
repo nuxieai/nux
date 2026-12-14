@@ -85,159 +85,159 @@ use std::collections::BTreeMap;
 /// Aggregate byte ceiling for all modules staged into one browser audio
 /// worklet instance before `BrowserKernel::start` builds its processor VM.
 pub(super) const MAX_STAGED_MODULE_BYTES: usize = 64 << 20;
+const MAX_STAGED_MODULES: usize = 4_096;
 
-struct StagedModules {
-    modules: BTreeMap<String, Vec<u8>>,
-    total_len: usize,
-    total_cap: usize,
+struct StagedModule {
+    chunks: Vec<Box<[u8]>>,
+    bytes: usize,
+}
+
+impl StagedModule {
+    fn into_arc(mut self) -> Result<std::sync::Arc<[u8]>, String> {
+        if self.chunks.is_empty() {
+            return Ok(std::sync::Arc::from(&[][..]));
+        }
+        if self.chunks.len() == 1
+            && let Some(only) = self.chunks.pop()
+        {
+            return Ok(std::sync::Arc::from(only));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.bytes)
+            .map_err(|_| "cannot allocate staged processor module")?;
+        for chunk in self.chunks {
+            out.extend_from_slice(&chunk);
+        }
+        Ok(std::sync::Arc::from(out))
+    }
+}
+
+pub(super) struct StagedModules {
+    modules: BTreeMap<String, StagedModule>,
+    total_bytes: usize,
 }
 
 impl StagedModules {
     const fn new() -> Self {
         Self {
             modules: BTreeMap::new(),
-            total_len: 0,
-            total_cap: 0,
+            total_bytes: 0,
         }
     }
 
     fn clear(&mut self) {
         self.modules.clear();
-        self.total_len = 0;
-        self.total_cap = 0;
+        self.total_bytes = 0;
     }
 
-    fn take(&mut self) -> BTreeMap<String, Vec<u8>> {
-        self.total_len = 0;
-        self.total_cap = 0;
+    fn take(&mut self) -> BTreeMap<String, StagedModule> {
+        self.total_bytes = 0;
         std::mem::take(&mut self.modules)
     }
 
-    fn reclaim_spare_except(&mut self, keep: &str) {
-        let mut new_cap = 0usize;
-        for (key, buf) in &mut self.modules {
-            if key.as_str() != keep && buf.capacity() > buf.len() {
-                buf.shrink_to_fit();
-            }
-            new_cap = new_cap.saturating_add(buf.capacity());
+    /// Charge both payload bytes and per-chunk metadata so neither many tiny
+    /// chunks nor oversized module names can bypass `MAX_STAGED_MODULE_BYTES`.
+    fn chunk_charge(len: usize) -> Option<usize> {
+        if len == 0 {
+            Some(0)
+        } else {
+            len.checked_add(std::mem::size_of::<Box<[u8]>>())
         }
-        self.total_cap = new_cap;
     }
 
-    fn stage(
-        &mut self,
-        name: &str,
-        chunk: &[u8],
-        reset: bool,
-        total_bytes_hint: Option<usize>,
-    ) -> Result<(), String> {
-        let (old_len, old_cap) = self
-            .modules
-            .get(name)
-            .map_or((0, 0), |buf| (buf.len(), buf.capacity()));
-        let other_len = self.total_len.saturating_sub(old_len);
-        let mut other_cap = self.total_cap.saturating_sub(old_cap);
+    fn stage(&mut self, name: &str, chunk: Vec<u8>, reset: bool) -> Result<(), String> {
+        let existing_charge = self.modules.get(name).map_or(0, |m| {
+            m.bytes.saturating_add(
+                m.chunks
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Box<[u8]>>()),
+            )
+        });
+        let is_new = !self.modules.contains_key(name);
+        if is_new && self.modules.len() >= MAX_STAGED_MODULES {
+            return Err("too many staged processor modules".into());
+        }
+        let add_charge = Self::chunk_charge(chunk.len())
+            .ok_or("staged processor modules exceed 64 MiB limit")?;
+        let name_charge = if is_new { name.len() } else { 0 };
+        let base_total = if reset {
+            self.total_bytes.saturating_sub(existing_charge)
+        } else {
+            self.total_bytes
+        };
+        let next_total = base_total
+            .checked_add(name_charge)
+            .and_then(|n| n.checked_add(add_charge))
+            .filter(|&n| n <= MAX_STAGED_MODULE_BYTES)
+            .ok_or("staged processor modules exceed 64 MiB limit")?;
+
+        let boxed = if chunk.is_empty() {
+            None
+        } else {
+            Some(chunk.into_boxed_slice())
+        };
 
         if reset {
-            let target_cap = total_bytes_hint.unwrap_or(chunk.len()).max(chunk.len());
-            if target_cap > MAX_STAGED_MODULE_BYTES.saturating_sub(other_len) {
-                return Err("staged processor modules exceed 64 MiB limit".into());
-            }
-            if target_cap > MAX_STAGED_MODULE_BYTES.saturating_sub(other_cap) {
-                self.reclaim_spare_except(name);
-                other_cap = self.total_cap.saturating_sub(old_cap);
-            }
-            let remaining = MAX_STAGED_MODULE_BYTES.saturating_sub(other_cap);
-            if target_cap > remaining {
-                return Err("staged processor modules exceed 64 MiB limit".into());
-            }
-            if let Some(existing) = self.modules.get_mut(name) {
-                // Grow fallibly before clearing so OOM preserves prior bytes,
-                // and reuse the existing buffer in place when it already fits.
-                if existing.capacity() < target_cap {
-                    let additional = target_cap.saturating_sub(existing.len());
-                    existing
-                        .try_reserve_exact(additional)
-                        .map_err(|_| "cannot allocate staged processor module")?;
-                    if existing.capacity() > remaining {
-                        existing.shrink_to_fit();
-                        self.total_cap = other_cap.saturating_add(existing.capacity());
-                        return Err("staged processor modules exceed 64 MiB limit".into());
-                    }
-                }
-                existing.clear();
-                existing.extend_from_slice(chunk);
-                self.total_len = other_len.saturating_add(existing.len());
-                self.total_cap = other_cap.saturating_add(existing.capacity());
-                return Ok(());
-            }
-            let mut fresh = Vec::new();
-            fresh
-                .try_reserve_exact(target_cap)
-                .map_err(|_| "cannot allocate staged processor module")?;
-            if fresh.capacity() > remaining {
-                return Err("staged processor modules exceed 64 MiB limit".into());
-            }
-            fresh.extend_from_slice(chunk);
-            self.total_len = other_len.saturating_add(fresh.len());
-            self.total_cap = other_cap.saturating_add(fresh.capacity());
-            self.modules.insert(name.to_owned(), fresh);
+            let mut chunks = Vec::new();
+            let bytes = if let Some(b) = boxed {
+                let len = b.len();
+                chunks
+                    .try_reserve_exact(1)
+                    .map_err(|_| "cannot allocate staged processor module")?;
+                chunks.push(b);
+                len
+            } else {
+                0
+            };
+            self.modules
+                .insert(name.to_owned(), StagedModule { chunks, bytes });
+            self.total_bytes = next_total;
             return Ok(());
         }
 
-        let required_len = old_len
-            .checked_add(chunk.len())
-            .ok_or("staged processor modules exceed 64 MiB limit")?;
-        if required_len > MAX_STAGED_MODULE_BYTES.saturating_sub(other_len) {
-            return Err("staged processor modules exceed 64 MiB limit".into());
-        }
-        let spare = old_cap.saturating_sub(old_len);
-        let min_extra = chunk.len().saturating_sub(spare);
-        if min_extra > MAX_STAGED_MODULE_BYTES.saturating_sub(self.total_cap) {
-            self.reclaim_spare_except(name);
-            other_cap = self.total_cap.saturating_sub(old_cap);
-        }
-        let remaining_budget = MAX_STAGED_MODULE_BYTES.saturating_sub(self.total_cap);
-        if min_extra > remaining_budget {
-            return Err("staged processor modules exceed 64 MiB limit".into());
-        }
-        let max_entry_cap = MAX_STAGED_MODULE_BYTES.saturating_sub(other_cap);
         if let Some(existing) = self.modules.get_mut(name) {
-            if min_extra > 0 {
-                let desired_cap = total_bytes_hint
-                    .unwrap_or_else(|| old_cap.saturating_mul(2))
-                    .max(required_len);
-                let target_cap = desired_cap.min(max_entry_cap);
-                let additional = target_cap.saturating_sub(old_len);
+            if let Some(b) = boxed {
+                let len = b.len();
                 existing
-                    .try_reserve_exact(additional)
+                    .chunks
+                    .try_reserve(1)
                     .map_err(|_| "cannot allocate staged processor module")?;
-                if existing.capacity() > max_entry_cap {
-                    existing.shrink_to_fit();
-                    self.total_cap = other_cap.saturating_add(existing.capacity());
-                    return Err("staged processor modules exceed 64 MiB limit".into());
-                }
+                existing.chunks.push(b);
+                existing.bytes = existing.bytes.saturating_add(len);
             }
-            existing.extend_from_slice(chunk);
-            self.total_len = other_len.saturating_add(existing.len());
-            self.total_cap = other_cap.saturating_add(existing.capacity());
         } else {
-            let desired_cap = total_bytes_hint.unwrap_or(chunk.len()).max(chunk.len());
-            let target_cap = desired_cap.min(max_entry_cap);
-            let mut fresh = Vec::new();
-            fresh
-                .try_reserve_exact(target_cap)
-                .map_err(|_| "cannot allocate staged processor module")?;
-            if fresh.capacity() > max_entry_cap {
-                return Err("staged processor modules exceed 64 MiB limit".into());
-            }
-            fresh.extend_from_slice(chunk);
-            self.total_len = other_len.saturating_add(fresh.len());
-            self.total_cap = other_cap.saturating_add(fresh.capacity());
-            self.modules.insert(name.to_owned(), fresh);
+            let mut chunks = Vec::new();
+            let bytes = if let Some(b) = boxed {
+                let len = b.len();
+                chunks
+                    .try_reserve_exact(1)
+                    .map_err(|_| "cannot allocate staged processor module")?;
+                chunks.push(b);
+                len
+            } else {
+                0
+            };
+            self.modules
+                .insert(name.to_owned(), StagedModule { chunks, bytes });
         }
+        self.total_bytes = next_total;
         Ok(())
     }
+}
+
+pub(super) fn take_staged_as_arcs(
+    staged: BTreeMap<String, StagedModule>,
+) -> Result<(BTreeMap<String, std::sync::Arc<[u8]>>, usize), String> {
+    let mut total_bytes = 0usize;
+    let mut out = BTreeMap::new();
+    for (name, module) in staged {
+        total_bytes = total_bytes
+            .checked_add(module.bytes)
+            .filter(|&n| n <= MAX_STAGED_MODULE_BYTES)
+            .ok_or("processor modules exceed 64 MiB limit")?;
+        out.insert(name, module.into_arc()?);
+    }
+    Ok((out, total_bytes))
 }
 
 thread_local! {
@@ -278,19 +278,11 @@ fn run_kernel_request(bytes: &[u8]) -> *const u8 {
                         .get("reset")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let total_bytes_hint = match request.get("totalBytes") {
-                        None | Some(Value::Null) => None,
-                        Some(v) => Some(
-                            v.as_u64()
-                                .and_then(|n| usize::try_from(n).ok())
-                                .ok_or("invalid staged module totalBytes")?,
-                        ),
-                    };
                     STAGED_MODULES.with(|staged| {
                         let mut staged = staged
                             .try_borrow_mut()
                             .map_err(|_| "processor module staging is busy")?;
-                        staged.stage(name, &chunk, reset, total_bytes_hint)?;
+                        staged.stage(name, chunk, reset)?;
                         Ok(Value::Null)
                     })
                 }
@@ -304,7 +296,8 @@ fn run_kernel_request(bytes: &[u8]) -> *const u8 {
                             .map(|mut staged| staged.take())
                             .map_err(|_| "processor module staging is busy".to_owned())
                     })?;
-                    *slot = Some(BrowserKernel::start(&request, staged)?);
+                    let (staged_arcs, staged_bytes) = take_staged_as_arcs(staged)?;
+                    *slot = Some(BrowserKernel::start(&request, staged_arcs, staged_bytes)?);
                     Ok(Value::Null)
                 }
                 Some("poll") => Ok(slot.as_ref().map(BrowserKernel::poll).unwrap_or_else(
