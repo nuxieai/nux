@@ -1129,17 +1129,36 @@ fn invalidate_cached_flush_bind_groups(context: &RenderContextWebGPUImpl) {
 
 const MAX_CACHED_FLUSH_BIND_GROUPS: usize = 64;
 
+enum MaybeCachedBindGroup {
+    /// Borrowed raw handle owned by `context.m_cachedFlushBindGroups` (which
+    /// only trims excess entries at the start of `flush`, never mid-flush).
+    Cached(super::webgpu_decl::WGPUBindGroup),
+    /// Uncached one-shot bind group released on drop.
+    Owned(BindGroup),
+}
+
+impl MaybeCachedBindGroup {
+    fn get(&self) -> super::webgpu_decl::WGPUBindGroup {
+        match self {
+            Self::Cached(raw) => *raw,
+            Self::Owned(group) => group.Get(),
+        }
+    }
+}
+
 fn cached_flush_bind_group(
     context: &RenderContextWebGPUImpl,
     layout: super::webgpu_decl::WGPUBindGroupLayout,
     entries: &[WGPUBindGroupEntry],
-) -> BindGroup {
+) -> MaybeCachedBindGroup {
     if entries.len() > 9 {
         let mut descriptor = WGPUBindGroupDescriptor::default();
         descriptor.layout = layout;
         descriptor.entryCount = entries.len();
         descriptor.entries = entries.as_ptr();
-        return unsafe { context.m_device.CreateBindGroup(&descriptor) };
+        return MaybeCachedBindGroup::Owned(unsafe {
+            context.m_device.CreateBindGroup(&descriptor)
+        });
     }
     let mut key_entries = [(0u32, 0usize, 0u64, 0u64, 0usize, 0usize); 9];
     for (idx, entry) in entries.iter().enumerate() {
@@ -1156,7 +1175,7 @@ fn cached_flush_bind_group(
     {
         let cache = context.m_cachedFlushBindGroups.borrow();
         if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
-            return existing.clone();
+            return MaybeCachedBindGroup::Cached(existing.Get());
         }
     }
     let mut descriptor = WGPUBindGroupDescriptor::default();
@@ -1165,11 +1184,14 @@ fn cached_flush_bind_group(
     descriptor.entries = entries.as_ptr();
     let created = unsafe { context.m_device.CreateBindGroup(&descriptor) };
     let mut cache = context.m_cachedFlushBindGroups.borrow_mut();
-    if cache.len() >= MAX_CACHED_FLUSH_BIND_GROUPS {
-        cache.remove(0);
+    // Never evict mid-flush while earlier cached handles may still be live.
+    if cache.len() < MAX_CACHED_FLUSH_BIND_GROUPS + 8 {
+        let raw = created.Get();
+        cache.push((key, created));
+        MaybeCachedBindGroup::Cached(raw)
+    } else {
+        MaybeCachedBindGroup::Owned(created)
     }
-    cache.push((key, created.clone()));
-    created
 }
 
 fn next_atomic_backing_allocation(
@@ -2711,7 +2733,7 @@ impl DrawRenderPassApi for PLSDrawRenderPass {
 
 struct AtomicDrawRenderPass {
     base: std::mem::ManuallyDrop<DrawRenderPassBase>,
-    m_plsBindings: std::mem::ManuallyDrop<BindGroup>,
+    m_plsBindings: std::mem::ManuallyDrop<MaybeCachedBindGroup>,
 }
 
 impl AtomicDrawRenderPass {
@@ -2725,7 +2747,9 @@ impl AtomicDrawRenderPass {
             base: std::mem::ManuallyDrop::new(unsafe {
                 DrawRenderPassBase::new(implementation, descriptor, commandEncoder)
             }),
-            m_plsBindings: std::mem::ManuallyDrop::new(BindGroup::default()),
+            m_plsBindings: std::mem::ManuallyDrop::new(MaybeCachedBindGroup::Owned(
+                BindGroup::default(),
+            )),
         };
         let desc = unsafe { &*descriptor };
         let implementation = unsafe { &mut *implementation };
@@ -2811,7 +2835,7 @@ impl AtomicDrawRenderPass {
         unsafe {
             self.base.m_encoder.SetBindGroup(
                 PLS_TEXTURE_BINDINGS_SET as u32,
-                self.m_plsBindings.Get(),
+                self.m_plsBindings.get(),
                 0,
                 std::ptr::null(),
             )
@@ -3917,7 +3941,7 @@ unsafe fn encodeOffscreenPasses(
                 (desc.firstGradSpan * std::mem::size_of::<gpu::GradientSpan>()) as u64,
                 super::webgpu_decl::WGPU_WHOLE_SIZE,
             );
-            pass.SetBindGroup(0, group.Get(), 0, std::ptr::null());
+            pass.SetBindGroup(0, group.get(), 0, std::ptr::null());
             pass.Draw(
                 gpu::GRAD_SPAN_TRI_STRIP_VERTEX_COUNT,
                 desc.gradSpanCount,
@@ -3971,7 +3995,7 @@ unsafe fn encodeOffscreenPasses(
             );
             pass.SetBindGroup(
                 PER_FLUSH_BINDINGS_SET as u32,
-                group.Get(),
+                group.get(),
                 0,
                 std::ptr::null(),
             );
@@ -4034,7 +4058,7 @@ unsafe fn encodeOffscreenPasses(
             );
             pass.SetBindGroup(
                 PER_FLUSH_BINDINGS_SET as u32,
-                group.Get(),
+                group.get(),
                 0,
                 std::ptr::null(),
             );
@@ -4111,7 +4135,7 @@ unsafe fn executeDrawList(
     rings: FlushBufferRings,
     renderPass: &mut dyn DrawRenderPassApi,
     drawEncoder: &mut super::webgpu_cpp_decl::RenderPassEncoder,
-    perFlushBindings: &BindGroup,
+    perFlushBindings: &MaybeCachedBindGroup,
 ) {
     use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::{
         self as gpu, BarrierFlags, DrawType, InterlockMode, LoadAction, ShaderMiscFlags,
@@ -4139,7 +4163,7 @@ unsafe fn executeDrawList(
             unsafe {
                 drawEncoder.SetBindGroup(
                     PER_FLUSH_BINDINGS_SET as u32,
-                    perFlushBindings.Get(),
+                    perFlushBindings.get(),
                     0,
                     std::ptr::null(),
                 )
@@ -4511,6 +4535,12 @@ pub(crate) unsafe fn flush(
     if context.m_lastFlushRingPtrs.get() != ring_ptrs {
         invalidate_cached_flush_bind_groups(context);
         context.m_lastFlushRingPtrs.set(ring_ptrs);
+    } else {
+        let mut cache = context.m_cachedFlushBindGroups.borrow_mut();
+        if cache.len() > MAX_CACHED_FLUSH_BIND_GROUPS {
+            let excess = cache.len() - MAX_CACHED_FLUSH_BIND_GROUPS;
+            cache.drain(..excess);
+        }
     }
 
     if context.m_capabilities.polyfillVertexStorageBuffers {
@@ -4731,7 +4761,7 @@ pub(crate) unsafe fn flush(
         groupDescriptor.layout = perFlushLayout;
         groupDescriptor.entryCount = perFlushEntries.len();
         groupDescriptor.entries = perFlushEntries.as_ptr();
-        unsafe { context.m_device.CreateBindGroup(&groupDescriptor) }
+        MaybeCachedBindGroup::Owned(unsafe { context.m_device.CreateBindGroup(&groupDescriptor) })
     };
 
     executeDrawList(
