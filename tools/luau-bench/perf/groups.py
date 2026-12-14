@@ -81,12 +81,21 @@ GROUPS = {
 
 def load(path):
     doc = json.load(open(path))
-    return {b: min(e["pass_medians_ms"]) for b, e in doc["benches"].items() if e.get("status") == "ok"}
+    ok = {}
+    failed = []
+    for b, e in doc["benches"].items():
+        if e.get("status") == "ok":
+            ok[b] = min(e["pass_medians_ms"])
+        else:
+            failed.append(b)
+    return ok, sorted(failed)
 
 
 NUXIE_ONLY_GROUPS = {"audio processor block kernels"}
 
-nuxie, luaur = load(sys.argv[1]), load(sys.argv[2])
+(nuxie, nuxie_failed), (luaur, _) = load(sys.argv[1]), load(sys.argv[2])
+if nuxie_failed:
+    sys.exit(f"non-ok nuxie benchmarks: {nuxie_failed}")
 all_assigned = [b for members in GROUPS.values() for b in members]
 paired_assigned = [
     b

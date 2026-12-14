@@ -36,6 +36,16 @@ fn drive_riv(data: &[u8], pointer_events: &[EnginePointerEvent]) -> Option<()> {
     let (engine_file, _converted) =
         convert_riv_to_engine_file(data, &ConvertOptions::default()).ok()?;
     let mut player = engine_file.instantiate(0).ok()?;
+    // Activate the authored default state machine (falling back to the first
+    // state machine or first linear animation) so stepping and pointer events
+    // exercise state transitions and pointer-driven property mutations.
+    let started_sm = player
+        .default_state_machine_index()
+        .and_then(|idx| player.start_state_machine(idx))
+        .or_else(|| player.start_state_machine(0));
+    if started_sm.is_none() {
+        let _ = player.start_animation(0);
+    }
     let mut factory = NullFactory::new();
     let mut renderer = factory.make_renderer();
 
