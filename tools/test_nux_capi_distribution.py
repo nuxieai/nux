@@ -527,6 +527,64 @@ class DistributionToolTests(unittest.TestCase):
         self.assertIn("second", result.stdout)
         self.assertIn("2 of 2 checks failed", result.stderr)
 
+    def test_apple_dependency_guards_accept_clean_trees_and_reject_forbidden_crates(self) -> None:
+        script = str(REPO_ROOT / "tools/check-nux-capi-apple.sh")
+        clean_tree = "\n".join(
+            [
+                "nux-apple-product-extension v0.1.0",
+                "├── nux-capi v0.1.0",
+                "│   ├── nuxie-luau-vm v0.1.0",
+                "│   ├── nuxie-project-data v0.1.0",
+                "│   └── nuxie-script-signature v0.1.0",
+                "└── my-libhydrogen v0.1.0",
+                "",
+            ]
+        )
+
+        def run_guard(tree: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [script, "--check-tree", "aarch64-apple-ios"],
+                input=tree,
+                cwd=REPO_ROOT,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+            )
+
+        ok = run_guard(clean_tree)
+        self.assertEqual(ok.returncode, 0, f"clean tree rejected: {ok.stderr}")
+        self.assertEqual(ok.stderr, "")
+
+        missing = run_guard("nux-apple-product-extension v0.1.0\n└── nux-capi v0.1.0\n")
+        self.assertEqual(missing.returncode, 4)
+        self.assertIn("missing nux-capi or nuxie-project-data", missing.stderr)
+
+        forbidden_cases = [
+            ("nux-apple-runtime v0.1.0", "retired product/runtime package leaked"),
+            ("nux-container v0.1.0", "retired product/runtime package leaked"),
+            ("nuxie-apple-adapter v0.1.0", "retired product/runtime package leaked"),
+            ("nuxie-product v0.1.0", "retired product/runtime package leaked"),
+            ("nuxie-product-scripting v0.1.0", "retired product/runtime package leaked"),
+            ("symphonia-metadata v0.5.4", "unused audio metadata/charset tables leaked"),
+            ("encoding_rs v0.8.35", "unused audio metadata/charset tables leaked"),
+            ("luaur-ast v0.1.8", "Luau source compiler toolchain leaked"),
+            ("luaur-bytecode v0.1.8", "Luau source compiler toolchain leaked"),
+            ("luaur-compiler v0.1.8", "Luau source compiler toolchain leaked"),
+            ("luaur-common v0.1.8", "luaur-common leaked"),
+            ("libhydrogen v0.4.6", "C libhydrogen leaked"),
+            ("libhydrogen-sys v0.9.4", "C libhydrogen leaked"),
+        ]
+        for crate_line, expected_error in forbidden_cases:
+            for prefix in ("├── ", "└── ", ""):
+                res = run_guard(f"{clean_tree}{prefix}{crate_line}\n")
+                self.assertEqual(
+                    res.returncode,
+                    4,
+                    f"expected exit 4 for {prefix}{crate_line!r}, got {res.returncode} ({res.stderr!r})",
+                )
+                self.assertIn(expected_error, res.stderr)
+                self.assertNotIn("warning:", res.stderr.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,47 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+check_apple_dependency_tree() {
+    local target="$1"
+    local tree_output="$2"
+    if ! grep -Eq '(^| )nux-capi v' <<< "$tree_output" \
+        || ! grep -Eq '(^| )nuxie-project-data v' <<< "$tree_output"; then
+        echo "authored-data distribution is missing nux-capi or nuxie-project-data for $target" >&2
+        return 4
+    fi
+    if grep -Eq '(^| )(nux-apple-runtime|nux-container|nuxie-apple-adapter|nuxie-product|nuxie-product-scripting) v' <<< "$tree_output"; then
+        echo "retired product/runtime package leaked into authored-data distribution for $target" >&2
+        return 4
+    fi
+    if grep -Eq '(^| )(symphonia-metadata|encoding_rs) v' <<< "$tree_output"; then
+        echo "unused audio metadata/charset tables leaked into Apple runtime for $target" >&2
+        return 4
+    fi
+    if grep -Eq '(^| )(luaur-ast|luaur-bytecode|luaur-compiler) v' <<< "$tree_output"; then
+        echo "Luau source compiler toolchain leaked into bytecode-only Apple runtime for $target" >&2
+        return 4
+    fi
+    # The device reads bytecode tables from nuxie-luau-vm; luaur-common (the
+    # compiler's flags and tables) is a host build dependency only.
+    if grep -Eq '(^| )luaur-common v' <<< "$tree_output"; then
+        echo "luaur-common leaked into the Apple device graph for $target" >&2
+        return 4
+    fi
+    if grep -Eq '(^| )libhydrogen(-sys)? v' <<< "$tree_output"; then
+        echo "C libhydrogen leaked into the pure-Rust Apple device graph for $target" >&2
+        return 4
+    fi
+}
+
+if [[ "${1:-}" == "--check-tree" ]]; then
+    if [[ "$#" -ne 2 || -z "$2" ]]; then
+        echo "usage: $0 --check-tree <target>" >&2
+        exit 64
+    fi
+    check_apple_dependency_tree "$2" "$(cat)"
+    exit $?
+fi
+
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 runtime_dir="${NUX_RUNTIME_DIR:-${RIVE_RUNTIME_DIR:-/Users/levi/dev/oss/rive-runtime}}"
 fixture="$runtime_dir/tests/unit_tests/assets/in_band_asset.riv"
@@ -111,33 +152,7 @@ for target in "${targets[@]}"; do
     tree_output=$("${cargo_cmd[@]}" tree --locked --manifest-path "$repo_dir/Cargo.toml" \
         -p nux-apple-product-extension --no-default-features --features apple-runtime \
         --target "$target" --edges normal)
-    if ! grep -Eq '(^| )nux-capi v' <<< "$tree_output" \
-        || ! grep -Eq '(^| )nuxie-project-data v' <<< "$tree_output"; then
-        echo "authored-data distribution is missing nux-capi or nuxie-project-data for $target" >&2
-        exit 4
-    fi
-    if grep -Eq '(^| )(?:nux-apple-runtime|nux-container|nuxie-apple-adapter|nuxie-product|nuxie-product-scripting) v' <<< "$tree_output"; then
-        echo "retired product/runtime package leaked into authored-data distribution for $target" >&2
-        exit 4
-    fi
-    if grep -Eq '(^| )(?:symphonia-metadata|encoding_rs) v' <<< "$tree_output"; then
-        echo "unused audio metadata/charset tables leaked into Apple runtime for $target" >&2
-        exit 4
-    fi
-    if grep -Eq '(^| )(?:luaur-ast|luaur-bytecode|luaur-compiler) v' <<< "$tree_output"; then
-        echo "Luau source compiler toolchain leaked into bytecode-only Apple runtime for $target" >&2
-        exit 4
-    fi
-    # The device reads bytecode tables from nuxie-luau-vm; luaur-common (the
-    # compiler's flags and tables) is a host build dependency only.
-    if grep -Eq '(^| )luaur-common v' <<< "$tree_output"; then
-        echo "luaur-common leaked into the Apple device graph for $target" >&2
-        exit 4
-    fi
-    if grep -Eq '(^| )libhydrogen(?:-sys)? v' <<< "$tree_output"; then
-        echo "C libhydrogen leaked into the pure-Rust Apple device graph for $target" >&2
-        exit 4
-    fi
+    check_apple_dependency_tree "$target" "$tree_output"
 
     sdk_path=$(xcrun --sdk "$sdk" --show-sdk-path)
     c_output="$work_dir/capi-metal-$target"
