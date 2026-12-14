@@ -264,6 +264,7 @@ fn register_sources(sources: &[(&'static str, &str)]) -> Vec<(bool, Option<Strin
         .map(|(bytecode, name)| ScriptAssetRegistration {
             name,
             bytecode,
+            signature: None,
             is_protocol: false,
             missing_dependencies: Vec::new(),
         })

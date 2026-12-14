@@ -293,8 +293,9 @@ fn attempt(
     let registered = (|| -> Result<Option<RuntimeScriptProgram>> {
         let cached = vm.registered_module(script.name)?;
         let value = if matches!(cached, Value::Nil) {
-            // ScriptAsset has already stripped/verified the signed envelope.
-            let chunk = vm.load_module(script.name, script.bytecode)?;
+            // Enforce the VM's BytecodeTrustPolicy (accepting verified signed
+            // assets and rejecting unsigned/forged ones under RequireVerified).
+            let chunk = vm.load_verified_module(script.name, script.bytecode, script.signature)?;
             vm.reset_execution_budget();
             let value: Value = vm.execute_module(script.name, chunk)?;
             if !script.is_protocol {

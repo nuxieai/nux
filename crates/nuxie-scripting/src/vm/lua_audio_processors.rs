@@ -1186,6 +1186,7 @@ mod tests {
             &[nuxie_runtime::ScriptAssetRegistration {
                 name: "proc_mod",
                 bytecode: &v1,
+                signature: None,
                 is_protocol: false,
                 missing_dependencies: Vec::new(),
             }],
@@ -1205,6 +1206,7 @@ mod tests {
             &[nuxie_runtime::ScriptAssetRegistration {
                 name: "proc_mod",
                 bytecode: &v2,
+                signature: None,
                 is_protocol: false,
                 missing_dependencies: Vec::new(),
             }],

@@ -1218,6 +1218,7 @@ mod lifecycle_tests {
             &[nuxie_runtime::ScriptAssetRegistration {
                 name: "batch_unsigned",
                 bytecode: &bytecode,
+                signature: None,
                 is_protocol: false,
                 missing_dependencies: Vec::new(),
             }],
@@ -1229,6 +1230,60 @@ mod lifecycle_tests {
         assert!(
             lua_audio_processors::module_bytecode(vm_ctor.lua(), "batch_unsigned").is_none(),
             "rejected batch script must not be retained for audio processors"
+        );
+
+        let bad_sig = [0xCDu8; crate::envelope::SIGNATURE_SIZE];
+        let bad_batch = RuntimeScriptingVm::register_script_assets(
+            &vm_ctor,
+            &[nuxie_runtime::ScriptAssetRegistration {
+                name: "batch_bad_sig",
+                bytecode: &bytecode,
+                signature: Some(&bad_sig),
+                is_protocol: false,
+                missing_dependencies: Vec::new(),
+            }],
+        );
+        assert!(
+            !bad_batch[0].completed && bad_batch[0].error.is_some(),
+            "register_script_assets must reject forged signatures under RequireVerified"
+        );
+
+        let protocol_bytecode = crate::luau::compile(b"return function() return {} end")?;
+        let signed_batch = RuntimeScriptingVm::register_script_assets(
+            &vm_ctor,
+            &[
+                nuxie_runtime::ScriptAssetRegistration {
+                    name: "batch_signed_util",
+                    bytecode: &bytecode,
+                    signature: Some(&expected_sig),
+                    is_protocol: false,
+                    missing_dependencies: Vec::new(),
+                },
+                nuxie_runtime::ScriptAssetRegistration {
+                    name: "batch_signed_proto",
+                    bytecode: &protocol_bytecode,
+                    signature: Some(&expected_sig),
+                    is_protocol: true,
+                    missing_dependencies: Vec::new(),
+                },
+            ],
+        );
+        assert!(
+            signed_batch[0].completed && signed_batch[0].error.is_none(),
+            "signed utility module must register under RequireVerified: {:?}",
+            signed_batch[0].error
+        );
+        assert_eq!(
+            lua_audio_processors::module_bytecode(vm_ctor.lua(), "batch_signed_util").as_deref(),
+            Some(bytecode.as_slice()),
+            "verified utility module must be retained for audio processors"
+        );
+        assert!(
+            signed_batch[1].completed
+                && signed_batch[1].program.is_some()
+                && signed_batch[1].error.is_none(),
+            "signed protocol module must return RuntimeScriptProgram under RequireVerified: {:?}",
+            signed_batch[1].error
         );
 
         // Oversized payloads must be rejected by `max_bytecode_bytes` before
@@ -3180,27 +3235,36 @@ impl ScriptVm {
     pub fn load_script_asset_payload(&self, name: &str, payload: &[u8]) -> Result<Thread> {
         let envelope = SignedContent::parse(payload)
             .map_err(|e| Error::runtime(format!("ScriptAsset '{name}': {e}")))?;
+        self.load_verified_module(name, envelope.content, envelope.signature)
+    }
+
+    pub(super) fn load_verified_module(
+        &self,
+        name: &str,
+        bytecode: &[u8],
+        signature: Option<&[u8; crate::envelope::SIGNATURE_SIZE]>,
+    ) -> Result<Thread> {
         let max_bytecode_bytes = self.lua.with_vm(|vm| Ok(vm.limits().max_bytecode_bytes))?;
-        if envelope.content.len() > max_bytecode_bytes {
+        if bytecode.len() > max_bytecode_bytes {
             return self.track_resource_result(Err(Error::runtime(format!(
                 "ScriptAsset '{name}': bytecode size {} exceeds limit {max_bytecode_bytes}",
-                envelope.content.len()
+                bytecode.len()
             ))));
         }
         let policy = crate::SafeRefCell::safe_borrow(&self.trust_policy)?.clone();
         if let BytecodeTrustPolicy::RequireVerified(verify) = policy {
-            let Some(signature) = envelope.signature else {
+            let Some(signature) = signature else {
                 return Err(Error::runtime(format!(
                     "ScriptAsset '{name}': unsigned bytecode rejected by trust policy"
                 )));
             };
-            if !verify(signature, envelope.content) {
+            if !verify(signature, bytecode) {
                 return Err(Error::runtime(format!(
                     "ScriptAsset '{name}': bytecode signature verification failed"
                 )));
             }
         }
-        self.load_module_after_policy(name, envelope.content)
+        self.load_module_after_policy(name, bytecode)
     }
 
     /// The registered-module cache table (stored in the Lua named registry,
