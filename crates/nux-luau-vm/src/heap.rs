@@ -1774,6 +1774,28 @@ impl Heap {
         tables.get_mut(id.0).resize_array(size, budget)
     }
 
+    /// Swaps two array slots inside `id` without a write barrier: permuting
+    /// values already held by one table introduces no new GC references.
+    #[inline]
+    pub(crate) fn table_swap_array(&mut self, id: TableId, i: usize, j: usize) {
+        self.tables.get_mut(id.0).swap_array(i, j);
+    }
+
+    /// Split-borrows `&mut table.array[..n]` alongside `&Arena<StrObj>` for
+    /// in-place permutation (`table.sort`) with no write barrier.
+    #[inline]
+    pub(crate) fn table_array_for_sort(
+        &mut self,
+        id: TableId,
+        n: usize,
+    ) -> Option<(&mut [Value], &Arena<StrObj>)> {
+        let Heap {
+            tables, strings, ..
+        } = self;
+        let slice = tables.get_mut(id.0).array_prefix_mut_for_permute(n)?;
+        Some((slice, strings))
+    }
+
     #[inline]
     pub(crate) fn function(&self, id: FnId) -> &Function {
         self.functions.get(id.0)

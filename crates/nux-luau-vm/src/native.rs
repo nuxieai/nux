@@ -116,6 +116,10 @@ pub(crate) enum NativeFn {
     /// `__tostring` metamethod or error occurs; otherwise falls back to the
     /// resumable framed entry.
     Format(ResumableFn),
+    /// `table.sort`: runs framelessly in-place on `CALL` for homogeneous
+    /// numeric or string arrays without a custom predicate; otherwise falls
+    /// back to the resumable framed `Sorter`.
+    Sort(ResumableFn),
     Interruptible(InterruptibleFn),
     /// Host entry `id` (a plain host function) with the host's `data`.
     HostPlain(HostFnId, u32),

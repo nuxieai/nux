@@ -293,15 +293,20 @@ impl Table {
         &self.array
     }
 
-    /// The array part as a slice: its values may change, its size cannot.
-    /// Direct slice access can introduce holes, sparse elements, or
-    /// collectable references, so it invalidates `aboundary` and marks
-    /// `has_gc_array` conservatively.
+    /// Swaps two in-bounds array slots without invalidating `aboundary` or
+    /// `has_gc_array` (permuting existing slots introduces no new references).
     #[inline]
-    pub(crate) fn array_mut(&mut self) -> &mut [Value] {
-        self.aboundary = ABOUNDARY_INVALID;
-        self.has_gc_array = true;
-        &mut self.array
+    pub(crate) fn swap_array(&mut self, i: usize, j: usize) {
+        if i < self.array.len() && j < self.array.len() {
+            self.array.swap(i, j);
+        }
+    }
+
+    /// Mutable prefix `array[..n]` strictly for in-place permutation (`table.sort`)
+    /// of existing non-nil slots `0..n`, preserving `aboundary` and `has_gc_array`.
+    #[inline]
+    pub(crate) fn array_prefix_mut_for_permute(&mut self, n: usize) -> Option<&mut [Value]> {
+        self.array.get_mut(..n)
     }
 
     #[inline(always)]

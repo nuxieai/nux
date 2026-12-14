@@ -7,7 +7,7 @@ use crate::error::VmResult;
 use crate::hosted::Dispatch;
 use crate::libs::append;
 use crate::meta::{Meta, Post};
-use crate::native::{Args, interruptible, plain, resumable};
+use crate::native::{Args, NativeFn, interruptible, plain, resumable};
 use crate::table::{MAXSIZE, TableError};
 use crate::value::{TableId, Value};
 use crate::vm::{Core, MIN_STACK, Tm};
@@ -25,7 +25,7 @@ pub(crate) fn open(vm: &mut Core) -> VmResult<()> {
             ("maxn", plain(maxn)),
             ("insert", plain(insert)),
             ("remove", plain(remove)),
-            ("sort", resumable(crate::libs::sort::sort)),
+            ("sort", NativeFn::Sort(crate::libs::sort::sort)),
             ("pack", plain(pack)),
             ("unpack", plain(unpack)),
             ("move", interruptible(tmove)),

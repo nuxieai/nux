@@ -17,6 +17,260 @@ use crate::native::Args;
 use crate::value::{TableId, Value};
 use crate::vm::{Core, MIN_STACK};
 
+/// Frameless fast path for `table.sort` called from `op::CALL`: handles
+/// writable homogeneous numeric or string arrays with no custom predicate and
+/// `array.len() >= n`. Returns `Some(())` when done, `None` to fall back to
+/// framed `sort`.
+pub(crate) fn sort_fast(vm: &mut Core, callee: usize, nargs: usize) -> Option<()> {
+    if nargs == 0 {
+        return None;
+    }
+    let base = callee.saturating_add(1);
+    let Value::Table(t) = vm.exec.stack.get(base).copied()? else {
+        return None;
+    };
+    if nargs >= 2
+        && !vm
+            .exec
+            .stack
+            .get(base.saturating_add(1))
+            .is_some_and(|v| v.is_nil())
+    {
+        return None;
+    }
+    let table = vm.heap.table(t);
+    // Readonly check MUST precede `n <= 1` so `table.sort(table.freeze({}))` errors.
+    if table.readonly {
+        return None;
+    }
+    let n = table.len();
+    if n <= 1 {
+        return Some(());
+    }
+    if table.array().len() < n {
+        return None;
+    }
+    sort_homogeneous(vm, t, n)
+}
+
+/// Attempts a direct in-place sort of `t`'s `0..n` array prefix when every
+/// element is a `Value::Number` or every element is a `Value::String`.
+fn sort_homogeneous(vm: &mut Core, t: TableId, n: usize) -> Option<()> {
+    let slice = vm.heap.table(t).array().get(..n)?;
+    match slice.first().copied()? {
+        Value::Number(_) => {
+            let mut has_special = false;
+            for &v in slice {
+                match v {
+                    Value::Number(x) => {
+                        if x.is_nan() || x.to_bits() == (-0.0f64).to_bits() {
+                            has_special = true;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            let (slice, _) = vm.heap.table_array_for_sort(t, n)?;
+            if !has_special {
+                slice.sort_unstable_by(|a, b| {
+                    let na = match *a {
+                        Value::Number(x) => x,
+                        _ => 0.0,
+                    };
+                    let nb = match *b {
+                        Value::Number(x) => x,
+                        _ => 0.0,
+                    };
+                    na.total_cmp(&nb)
+                });
+                Some(())
+            } else if introsort_numbers_raw(slice) {
+                Some(())
+            } else {
+                None
+            }
+        }
+        Value::String(_) => {
+            if !slice.iter().all(|v| matches!(v, Value::String(_))) {
+                return None;
+            }
+            let (slice, strings) = vm.heap.table_array_for_sort(t, n)?;
+            slice.sort_unstable_by(|a, b| {
+                let sa = match *a {
+                    Value::String(id) => strings.get(id.index).bytes.as_bytes(),
+                    _ => b"",
+                };
+                let sb = match *b {
+                    Value::String(id) => strings.get(id.index).bytes.as_bytes(),
+                    _ => b"",
+                };
+                sa.cmp(sb)
+            });
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn num_lt(a: &[Value], i: usize, j: usize) -> bool {
+    match (a.get(i), a.get(j)) {
+        (Some(Value::Number(x)), Some(Value::Number(y))) => x < y,
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn swap_safe(a: &mut [Value], i: usize, j: usize) {
+    if i < a.len() && j < a.len() {
+        a.swap(i, j);
+    }
+}
+
+fn sift_down_num(a: &mut [Value], l: usize, u: usize, mut root: usize) {
+    let count = u.saturating_sub(l).saturating_add(1);
+    while root.saturating_mul(2).saturating_add(2) < count {
+        let left = root.saturating_mul(2).saturating_add(1);
+        let right = left.saturating_add(1);
+        let mut next = root;
+        if num_lt(a, l.saturating_add(next), l.saturating_add(left)) {
+            next = left;
+        }
+        if num_lt(a, l.saturating_add(next), l.saturating_add(right)) {
+            next = right;
+        }
+        if next == root {
+            break;
+        }
+        swap_safe(a, l.saturating_add(root), l.saturating_add(next));
+        root = next;
+    }
+    let last_left = root.saturating_mul(2).saturating_add(1);
+    if last_left == count.saturating_sub(1)
+        && num_lt(a, l.saturating_add(root), l.saturating_add(last_left))
+    {
+        swap_safe(a, l.saturating_add(root), l.saturating_add(last_left));
+    }
+}
+
+fn heap_sort_num(a: &mut [Value], l: usize, u: usize) {
+    let count = u.saturating_sub(l).saturating_add(1);
+    if let Some(mut r) = (count / 2).checked_sub(1) {
+        loop {
+            sift_down_num(a, l, u, r);
+            match r.checked_sub(1) {
+                Some(prev) => r = prev,
+                None => break,
+            }
+        }
+    }
+    let mut i = u.saturating_sub(l);
+    while i > 0 {
+        let top = l.saturating_add(i);
+        swap_safe(a, l, top);
+        sift_down_num(a, l, top.saturating_sub(1), 0);
+        i = i.saturating_sub(1);
+    }
+}
+
+/// Direct non-state-machine Luau introsort for numeric arrays containing `NaN`
+/// or `-0.0`, preserving exact IEEE `<` behavior and `-0.0` sign bits.
+fn introsort_numbers_raw(a: &mut [Value]) -> bool {
+    let n = a.len();
+    if n <= 1 {
+        return true;
+    }
+    let mut stack = [(0usize, 0usize, 0usize); 64];
+    let mut sp = 0usize;
+    let mut l = 0usize;
+    let mut u = n.saturating_sub(1);
+    let mut limit = n;
+    loop {
+        if l >= u {
+            if sp == 0 {
+                return true;
+            }
+            sp = sp.saturating_sub(1);
+            if let Some(&(nl, nu, nlim)) = stack.get(sp) {
+                l = nl;
+                u = nu;
+                limit = nlim;
+            }
+            continue;
+        }
+        if limit == 0 {
+            heap_sort_num(a, l, u);
+            l = u;
+            continue;
+        }
+        if num_lt(a, u, l) {
+            swap_safe(a, u, l);
+        }
+        if u.saturating_sub(l) == 1 {
+            l = u;
+            continue;
+        }
+        let m = l.saturating_add(u.saturating_sub(l) >> 1);
+        if num_lt(a, m, l) {
+            swap_safe(a, m, l);
+        } else if num_lt(a, u, m) {
+            swap_safe(a, m, u);
+        }
+        if u.saturating_sub(l) == 2 {
+            l = u;
+            continue;
+        }
+        let p = u.saturating_sub(1);
+        swap_safe(a, m, p);
+        let mut i = l;
+        let mut j = p;
+        loop {
+            loop {
+                i = i.saturating_add(1);
+                if !num_lt(a, i, p) {
+                    break;
+                }
+                if i >= u {
+                    return false;
+                }
+            }
+            loop {
+                j = j.saturating_sub(1);
+                if !num_lt(a, p, j) {
+                    break;
+                }
+                if j <= l {
+                    return false;
+                }
+            }
+            if j < i {
+                break;
+            }
+            swap_safe(a, i, j);
+        }
+        swap_safe(a, p, i);
+        limit = (limit >> 1).saturating_add(limit >> 2);
+        if i.saturating_sub(l) < u.saturating_sub(i) {
+            if let Some(slot) = stack.get_mut(sp) {
+                *slot = (i.saturating_add(1), u, limit);
+                sp = sp.saturating_add(1);
+            }
+            match i.checked_sub(1) {
+                Some(upper) => u = upper,
+                None => l = u,
+            }
+        } else {
+            if let Some(upper) = i.checked_sub(1)
+                && let Some(slot) = stack.get_mut(sp)
+            {
+                *slot = (l, upper, limit);
+                sp = sp.saturating_add(1);
+            }
+            l = i.saturating_add(1);
+        }
+    }
+}
+
 pub(crate) fn sort(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
     let t = vm.check_table(args, 1)?;
     let n = vm.heap.table(t).len();
@@ -28,13 +282,16 @@ pub(crate) fn sort(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
         Some(Value::Function(_)) => true,
         Some(_) => return Err(vm.arg_type_error(args, 2, "function")),
     };
-    if n == 0 {
+    if n <= 1 {
         return Ok(0);
     }
     // C++ reads the border's elements straight from the array part; a border
     // that reaches into the hash part (C++ asserts there) moves them over.
     if vm.heap.table(t).array().len() < n {
         vm.resize_array(t, n)?;
+    }
+    if !has_pred && sort_homogeneous(vm, t, n).is_some() {
+        return Ok(0);
     }
     let sorter = Sorter {
         t,
@@ -48,7 +305,8 @@ pub(crate) fn sort(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
         i: 0,
         j: 0,
         p: 0,
-        pending: Vec::new(),
+        pending: [(0, 0, 0); 64],
+        pending_len: 0,
         heap_root: None,
         heap_i: 0,
         sift: Sift::default(),
@@ -126,8 +384,9 @@ struct Sorter {
     i: usize,
     j: usize,
     p: usize,
-    /// Ranges (`l`, `u`, `limit`) still to sort.
-    pending: Vec<(usize, usize, usize)>,
+    /// Ranges (`l`, `u`, `limit`) still to sort (`<= log2(MAXSIZE) + 1 <= 27`).
+    pending: [(usize, usize, usize); 64],
+    pending_len: usize,
     heap_root: Option<usize>,
     heap_i: usize,
     sift: Sift,
@@ -165,11 +424,24 @@ impl Sorter {
         Ok(answer)
     }
 
+    #[inline]
     fn swap(&self, vm: &mut Core, i: usize, j: usize) {
-        let array = vm.heap.table_mut(self.t).array_mut();
-        if i < array.len() && j < array.len() {
-            array.swap(i, j);
+        vm.heap.table_swap_array(self.t, i, j);
+    }
+
+    #[inline]
+    fn push_pending(&mut self, entry: (usize, usize, usize)) {
+        if let Some(slot) = self.pending.get_mut(self.pending_len) {
+            *slot = entry;
+            self.pending_len = self.pending_len.saturating_add(1);
         }
+    }
+
+    #[inline]
+    fn pop_pending(&mut self) -> Option<(usize, usize, usize)> {
+        let next = self.pending_len.checked_sub(1)?;
+        self.pending_len = next;
+        self.pending.get(next).copied()
     }
 
     /// C++ `sort_less`: `a[i] < a[j]` now, or `None` when the comparison
@@ -220,7 +492,7 @@ impl Sorter {
         loop {
             let yes = answer.take().unwrap_or(false);
             match self.at {
-                At::Pop => match self.pending.pop() {
+                At::Pop => match self.pop_pending() {
                     Some((l, u, limit)) => {
                         (self.l, self.u, self.limit) = (l, u, limit);
                         self.at = At::Loop;
@@ -407,7 +679,7 @@ impl Sorter {
         self.limit = (self.limit >> 1).saturating_add(self.limit >> 2);
         let (l, u, i, limit) = (self.l, self.u, self.i, self.limit);
         if i.saturating_sub(l) < u.saturating_sub(i) {
-            self.pending.push((i.saturating_add(1), u, limit));
+            self.push_pending((i.saturating_add(1), u, limit));
             match i.checked_sub(1) {
                 Some(upper) => self.u = upper,
                 None => {
@@ -417,7 +689,7 @@ impl Sorter {
             }
         } else {
             if let Some(upper) = i.checked_sub(1) {
-                self.pending.push((l, upper, limit));
+                self.push_pending((l, upper, limit));
             }
             self.l = i.saturating_add(1);
         }

@@ -790,6 +790,7 @@ impl Core {
             NativeFn::Resumable(_)
             | NativeFn::Pcall(_)
             | NativeFn::Format(_)
+            | NativeFn::Sort(_)
             | NativeFn::HostFull(..) => {
                 Err(self.runtime_error("internal error: a framed native ran frameless"))
             }
@@ -997,9 +998,10 @@ impl Core {
                 };
                 match native.func {
                     NativeFn::Plain(f) => f(self, args),
-                    NativeFn::Resumable(f) | NativeFn::Pcall(f) | NativeFn::Format(f) => {
-                        f(&mut Resume { vm: self, host }, args)
-                    }
+                    NativeFn::Resumable(f)
+                    | NativeFn::Pcall(f)
+                    | NativeFn::Format(f)
+                    | NativeFn::Sort(f) => f(&mut Resume { vm: self, host }, args),
                     NativeFn::Interruptible(f) => f(self, host, args),
                     NativeFn::HostPlain(id, data) => host
                         .call_plain(self, id, data, args)
