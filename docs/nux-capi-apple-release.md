@@ -68,7 +68,7 @@ The final command performs the five target builds once, strips embedded LLVM
 bitcode, constructs both XCFrameworks, links clean C and pure-Swift consumers
 for both the baseline and product entrypoints, and writes:
 
-- `target/nux-capi-apple/artifact-set.json` (schema 6 provenance and checksums)
+- `target/nux-capi-apple/artifact-set.json` (schema 7 provenance, Luau bytecode version bounds, and checksums)
 - `target/nux-capi-apple/SIZE_REPORT.json` (schema 2 exact compressed,
   expanded, per-slice, and representative linked sizes, plus signed deltas
   from the immutable v0.4.0 baseline)

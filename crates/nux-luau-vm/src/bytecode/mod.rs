@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use crate::value::{ProtoId, StrId, Value};
 
+// Read by `tools/luau_bytecode_contract.py` when emitting Apple and Android release receipts.
 pub const VERSION_MIN: u8 = 3;
 pub const VERSION_MAX: u8 = 11;
 

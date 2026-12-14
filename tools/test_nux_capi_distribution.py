@@ -138,6 +138,10 @@ class DistributionToolTests(unittest.TestCase):
         self.assertIn('"kind": "simulator-only"', self.builder)
         self.assertIn('Nux-simulator.xcframework.zip', self.builder)
         self.assertIn('apple_runtime_contract.py" simulator-only', self.builder)
+        self.assertIn('apple_runtime_contract.py" luau-bytecode-bounds', self.builder)
+        self.assertEqual(self.builder.count('"schemaVersion": 7,'), 2)
+        self.assertEqual(self.builder.count('"luauBytecodeVersionMin": int(luau_min)'), 2)
+        self.assertEqual(self.builder.count('"luauBytecodeVersionMax": int(luau_max)'), 2)
         # Both kinds clear each other's products from the output directory.
         cleanup = self.builder[self.builder.index('rm -rf \\'):]
         cleanup = cleanup[:cleanup.index('\nif ')]
@@ -374,18 +378,20 @@ class DistributionToolTests(unittest.TestCase):
         ])
         self.assertEqual(calls[-1]['rive'], '')
         for required_input in (
-            "build-nux-capi-xcframeworks.sh",
-            "publish-nux-capi-release.sh",
-            "verify-nux-capi-xcframeworks.sh",
-            "report-all.sh",
-            "check-nux-capi-exports.sh",
-            "test_nux_capi_distribution.py",
-            "test_apple_runtime_contract.py",
-            "test_apple_runtime_input_digest.py",
-            "test_slim_runtime_distribution.py",
+            "tools/build-nux-capi-xcframeworks.sh",
+            "tools/publish-nux-capi-release.sh",
+            "tools/verify-nux-capi-xcframeworks.sh",
+            "tools/report-all.sh",
+            "tools/check-nux-capi-exports.sh",
+            "tools/luau_bytecode_contract.py",
+            "tools/test_nux_capi_distribution.py",
+            "tools/test_apple_runtime_contract.py",
+            "tools/test_apple_runtime_input_digest.py",
+            "tools/test_slim_runtime_distribution.py",
+            "crates/nux-luau-vm/src/bytecode/mod.rs",
         ):
             with self.subTest(required_input=required_input):
-                self.assertTrue(self.changed_input_matches('tools/' + required_input, c_abi_lane['if_changed']))
+                self.assertTrue(self.changed_input_matches(required_input, c_abi_lane['if_changed']))
         self.assertTrue(self.changed_input_matches('.buildkite/lanes.json', c_abi_lane['if_changed']))
         self.assertTrue(self.changed_input_matches('tools/bazel/pipeline.py', c_abi_lane['if_changed']))
 

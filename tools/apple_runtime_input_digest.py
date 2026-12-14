@@ -11,10 +11,12 @@ import sys
 
 try:
     from .bazel_runtime_build import APPLE_LABEL, BazelRuntime, canonical, digest
+    from .luau_bytecode_contract import luau_bytecode_version_bounds
 except ImportError:
     from bazel_runtime_build import APPLE_LABEL, BazelRuntime, canonical, digest
+    from luau_bytecode_contract import luau_bytecode_version_bounds
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ROOT_PACKAGE = "nux-apple-product-extension"
 DEFAULT_FEATURES = ("apple-runtime",)
 DEFAULT_TARGETS = (
@@ -42,12 +44,14 @@ PACKAGING_INPUTS = (
     "crates/nux-apple-product-extension/include/nux_product_extension.h",
     "crates/nux-apple-product-extension/smoke/product_extension_consumer.c",
     "crates/nux-apple-product-extension/smoke/product_extension_consumer.swift",
+    "crates/nux-luau-vm/src/bytecode/mod.rs",
     "tools/apple_runtime_contract.py",
     "tools/apple_runtime_input_digest.py",
     "tools/build-nux-capi-xcframeworks.sh",
     "tools/check-nux-capi-surface.py",
     "tools/check-nux-capi-layout.py",
     "tools/json-scalar.py",
+    "tools/luau_bytecode_contract.py",
     "tools/publish-nux-capi-release.sh",
     "tools/verify-nux-capi-xcframeworks.sh",
 )
@@ -56,8 +60,13 @@ class InputDigestError(ValueError):
     pass
 
 
-def build_manifest(repo_root, configuration, *, bazel=None):
+def build_manifest(repo_root, configuration, *, bazel=None, luau_bytecode_bounds=None):
     bazel = bazel or BazelRuntime(repo_root)
+    luau_min, luau_max = (
+        luau_bytecode_bounds
+        if luau_bytecode_bounds is not None
+        else luau_bytecode_version_bounds(Path(repo_root), error_cls=InputDigestError)
+    )
     evidence = bazel.evidence(APPLE_LABEL, DEFAULT_TARGETS, PACKAGING_INPUTS,
                               ios=configuration["minimumIOSVersion"],
                               macos=configuration["minimumMacOSVersion"])
@@ -73,6 +82,8 @@ def build_manifest(repo_root, configuration, *, bazel=None):
             "toolBinaries": tools,
         },
         "features": list(DEFAULT_FEATURES), "files": evidence["files"],
+        "luauBytecodeVersionMin": luau_min,
+        "luauBytecodeVersionMax": luau_max,
         "packages": evidence["packages"], "rootPackage": ROOT_PACKAGE,
         "schemaVersion": SCHEMA_VERSION, "targets": sorted(DEFAULT_TARGETS),
     }

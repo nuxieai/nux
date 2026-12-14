@@ -93,6 +93,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "${plan_only}" -eq 1 ]]; then
+    luau_bounds_json="$(python3 "${script_dir}/android_runtime_contract.py" luau-bytecode-bounds --repo-root "${repo_root}")"
+    luau_bounds_range="$(printf '%s' "${luau_bounds_json}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(str(d["luauBytecodeVersionMin"]) + "..=" + str(d["luauBytecodeVersionMax"]))')"
     printf '%s\n' \
         'artifact: NuxAndroid.zip' \
         "release-tag: $(python3 "${script_dir}/android_runtime_contract.py" release-tag)" \
@@ -105,6 +107,7 @@ if [[ "${plan_only}" -eq 1 ]]; then
         'targets: aarch64-linux-android x86_64-linux-android' \
         'abis: arm64-v8a x86_64' \
         'features: android-vulkan,scripting,android-authored-wgsl' \
+        "luau-bytecode-versions: ${luau_bounds_range}" \
         'archive-tree: include/nux_capi.generated.h plus libnux_capi.so and libc++_shared.so for each ABI' \
         'qualification: ABI4 layout/header/exports, ELF architecture/DT_NEEDED/16-KiB LOAD alignment, provenance, checksums, size budget'
     exit 0

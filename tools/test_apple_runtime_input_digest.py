@@ -38,15 +38,24 @@ class InputDigestTests(unittest.TestCase):
             "packagingTools": {"lipo": "e" * 64},
         }
 
-    def manifest(self):
-        return build_manifest(Path("/runtime"), self.configuration, bazel=self.graph)
+    def manifest(self, *, luau_bytecode_bounds=(3, 11)):
+        return build_manifest(
+            Path("/runtime"),
+            self.configuration,
+            bazel=self.graph,
+            luau_bytecode_bounds=luau_bytecode_bounds,
+        )
 
     def test_queries_exact_shipping_root_platforms_and_deployment_versions(self):
         manifest = self.manifest()
         self.assertEqual(self.graph.calls, [
             ((APPLE_LABEL, DEFAULT_TARGETS, PACKAGING_INPUTS), {"ios": "15.0", "macos": "12.0"})
         ])
-        self.assertEqual(manifest["schemaVersion"], 2)
+        self.assertEqual(manifest["schemaVersion"], 3)
+        self.assertEqual(manifest["luauBytecodeVersionMin"], 3)
+        self.assertEqual(manifest["luauBytecodeVersionMax"], 11)
+        self.assertIn("tools/luau_bytecode_contract.py", PACKAGING_INPUTS)
+        self.assertIn("crates/nux-luau-vm/src/bytecode/mod.rs", PACKAGING_INPUTS)
         self.assertEqual(manifest["features"], ["apple-runtime"])
         self.assertEqual(manifest["rootPackage"], "nux-apple-product-extension")
         self.assertEqual(manifest["targets"], sorted(DEFAULT_TARGETS))
@@ -75,8 +84,15 @@ class InputDigestTests(unittest.TestCase):
             with self.subTest(key=key):
                 graph = ConfiguredGraph()
                 graph.evidence_document[key] = value
-                changed = build_manifest(Path("/runtime"), self.configuration, bazel=graph)
+                changed = build_manifest(
+                    Path("/runtime"),
+                    self.configuration,
+                    bazel=graph,
+                    luau_bytecode_bounds=(3, 11),
+                )
                 self.assertNotEqual(canonical(changed), baseline)
+        changed_bounds = self.manifest(luau_bytecode_bounds=(3, 12))
+        self.assertNotEqual(canonical(changed_bounds), baseline)
 
     def test_same_configured_graph_produces_identical_canonical_bytes(self):
         self.assertEqual(canonical(self.manifest()), canonical(self.manifest()))

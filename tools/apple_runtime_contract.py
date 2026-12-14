@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import hashlib
 import json
 import pathlib
@@ -8,11 +10,28 @@ import sys
 import tempfile
 import unicodedata
 
+try:
+    from .luau_bytecode_contract import (
+        LUAU_BYTECODE_VERSION_SOURCE,
+        expected_luau_bytecode_bounds_for_build_inputs as _shared_expected_bounds_for_build_inputs,
+        luau_bytecode_version_bounds as _shared_luau_bytecode_version_bounds,
+        validate_luau_bytecode_version_bounds as _shared_validate_luau_bytecode_version_bounds,
+    )
+except ImportError:
+    from luau_bytecode_contract import (  # type: ignore[no-redef]
+        LUAU_BYTECODE_VERSION_SOURCE,
+        expected_luau_bytecode_bounds_for_build_inputs as _shared_expected_bounds_for_build_inputs,
+        luau_bytecode_version_bounds as _shared_luau_bytecode_version_bounds,
+        validate_luau_bytecode_version_bounds as _shared_validate_luau_bytecode_version_bounds,
+    )
+
 
 BUILD_INPUT_KEYS = {
     "configuration",
     "features",
     "files",
+    "luauBytecodeVersionMin",
+    "luauBytecodeVersionMax",
     "packages",
     "rootPackage",
     "schemaVersion",
@@ -46,9 +65,9 @@ RETIRED_PACKAGES = {
     "nuxie-product",
     "nuxie-product-scripting",
 }
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 IMMUTABLE_V04_BASELINE_PATH = (
-    pathlib.Path(__file__).resolve().parents[1]
-    / "crates/nux-capi/size-baseline-apple-runtime-v0.4.0.json"
+    REPO_ROOT / "crates/nux-capi/size-baseline-apple-runtime-v0.4.0.json"
 )
 IMMUTABLE_V04_BASELINE_DOCUMENT_SHA256 = (
     "0a42068e520e038ad17d11127d7b8e35eef12f2d48c9c1908645b3beeb19fea4"
@@ -66,6 +85,26 @@ def _string(document: dict[str, object], key: str) -> str:
     if any(unicodedata.category(character) == "Cc" for character in value):
         raise ContractError(f"{key} contains a control character")
     return value
+
+
+def luau_bytecode_version_bounds(repo_root: pathlib.Path | None = None) -> tuple[int, int]:
+    """Read (VERSION_MIN, VERSION_MAX) directly from nux-luau-vm."""
+    return _shared_luau_bytecode_version_bounds(
+        REPO_ROOT if repo_root is None else repo_root,
+        error_cls=ContractError,
+    )
+
+
+def _validate_luau_bytecode_version_bounds(
+    document: dict[str, object],
+    *,
+    expected_bounds: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    return _shared_validate_luau_bytecode_version_bounds(
+        document,
+        expected_bounds=expected_bounds,
+        error_cls=ContractError,
+    )
 
 
 def validate_symbol_partitions(
@@ -150,11 +189,17 @@ def validate_slice_provenance(
     metadata: object,
     build_inputs: object,
     target: str,
+    *,
+    expected_luau_bytecode_bounds: tuple[int, int] | None = None,
 ) -> None:
     """Bind one thin archive's embedded schema-6 identity to its build evidence."""
-    validate_artifact_set(metadata)
     if not isinstance(build_inputs, dict):
         raise ContractError("build inputs must be an object")
+    input_bounds = _validate_luau_bytecode_version_bounds(
+        build_inputs,
+        expected_bounds=expected_luau_bytecode_bounds,
+    )
+    validate_artifact_set(metadata, expected_luau_bytecode_bounds=input_bounds)
     occurrences = re.findall(
         r'\{"schemaVersion":6,"rootPackage":"[^"]+"[^{}]*\}', strings_output
     )
@@ -209,7 +254,11 @@ def validate_slice_provenance(
         raise ContractError(f"{target} provenance differs from release evidence: {differing}")
 
 
-def _validate_artifact_set_identity(document: object) -> None:
+def _validate_artifact_set_identity(
+    document: object,
+    *,
+    expected_luau_bytecode_bounds: tuple[int, int] | None = None,
+) -> None:
     if not isinstance(document, dict):
         raise ContractError("distribution metadata must be a top-level object")
     expected_keys = {
@@ -220,12 +269,14 @@ def _validate_artifact_set_identity(document: object) -> None:
         "runtimeIdentity",
         "contractFingerprint",
         "buildInputsHash",
+        "luauBytecodeVersionMin",
+        "luauBytecodeVersionMax",
         "artifacts",
     }
     if set(document) != expected_keys:
         raise ContractError("distribution metadata has an incomplete or unknown schema")
-    if document["schemaVersion"] != 6:
-        raise ContractError("distribution schemaVersion must be exactly 6")
+    if document["schemaVersion"] != 7 or isinstance(document["schemaVersion"], bool):
+        raise ContractError("distribution schemaVersion must be exactly 7")
     runtime_version = _string(document, "runtimeVersion")
     build_revision = _string(document, "buildSourceRevision")
     release_revision = _string(document, "releaseRevision")
@@ -240,6 +291,9 @@ def _validate_artifact_set_identity(document: object) -> None:
     for key in ("contractFingerprint", "buildInputsHash"):
         if not isinstance(document[key], str) or SHA256.fullmatch(document[key]) is None:
             raise ContractError(f"{key} must be a lowercase SHA-256")
+    _validate_luau_bytecode_version_bounds(
+        document, expected_bounds=expected_luau_bytecode_bounds
+    )
 
 
 def _validate_artifact_record(artifact: object, archive_name: str, targets: set[str]) -> None:
@@ -264,8 +318,14 @@ def _validate_artifact_record(artifact: object, archive_name: str, targets: set[
         raise ContractError(f"{kind} does not contain its exact target set")
 
 
-def validate_distribution_metadata(document: object) -> None:
-    _validate_artifact_set_identity(document)
+def validate_distribution_metadata(
+    document: object,
+    *,
+    expected_luau_bytecode_bounds: tuple[int, int] | None = None,
+) -> None:
+    _validate_artifact_set_identity(
+        document, expected_luau_bytecode_bounds=expected_luau_bytecode_bounds
+    )
     assert isinstance(document, dict)
     artifacts = document["artifacts"]
     if not isinstance(artifacts, list) or len(artifacts) != 2:
@@ -299,9 +359,15 @@ def validate_distribution_metadata(document: object) -> None:
         raise ContractError("distribution artifacts must have distinct archive checksums")
 
 
-def validate_simulator_only_metadata(document: object) -> None:
+def validate_simulator_only_metadata(
+    document: object,
+    *,
+    expected_luau_bytecode_bounds: tuple[int, int] | None = None,
+) -> None:
     """A local build of the arm64 simulator slice alone; never a release."""
-    _validate_artifact_set_identity(document)
+    _validate_artifact_set_identity(
+        document, expected_luau_bytecode_bounds=expected_luau_bytecode_bounds
+    )
     assert isinstance(document, dict)
     artifacts = document["artifacts"]
     if (
@@ -316,7 +382,11 @@ def validate_simulator_only_metadata(document: object) -> None:
     )
 
 
-def validate_artifact_set(document: object) -> None:
+def validate_artifact_set(
+    document: object,
+    *,
+    expected_luau_bytecode_bounds: tuple[int, int] | None = None,
+) -> None:
     """Accept the release distribution or a simulator-only local build."""
     artifacts = document.get("artifacts") if isinstance(document, dict) else None
     if (
@@ -325,9 +395,13 @@ def validate_artifact_set(document: object) -> None:
         and isinstance(artifacts[0], dict)
         and artifacts[0].get("kind") == "simulator-only"
     ):
-        validate_simulator_only_metadata(document)
+        validate_simulator_only_metadata(
+            document, expected_luau_bytecode_bounds=expected_luau_bytecode_bounds
+        )
     else:
-        validate_distribution_metadata(document)
+        validate_distribution_metadata(
+            document, expected_luau_bytecode_bounds=expected_luau_bytecode_bounds
+        )
 
 
 def validate_layout_oracle(document: object) -> None:
@@ -509,8 +583,12 @@ def validate_size_report(report: object, budgets: object, *, release: bool) -> N
 def validate_build_inputs(document: object, encoded: bytes, expected_hash: str) -> None:
     if not isinstance(document, dict) or set(document) != BUILD_INPUT_KEYS:
         raise ContractError("build-input manifest has an incomplete or unknown schema")
-    if document["schemaVersion"] != 2:
-        raise ContractError("build-input manifest schemaVersion must be exactly 2")
+    if (
+        isinstance(document["schemaVersion"], bool)
+        or document["schemaVersion"] != 3
+    ):
+        raise ContractError("build-input manifest schemaVersion must be exactly 3")
+    _validate_luau_bytecode_version_bounds(document)
     root_package = document["rootPackage"]
     features = document["features"]
     if root_package != SHIPPING_ROOT_PACKAGE:
@@ -625,6 +703,10 @@ def validate_build_inputs(document: object, encoded: bytes, expected_hash: str) 
         paths.append(path)
     if paths != sorted(set(paths)):
         raise ContractError("build-input manifest file paths are not unique and sorted")
+    if LUAU_BYTECODE_VERSION_SOURCE not in paths:
+        raise ContractError(
+            f"build-input manifest is missing required Luau source {LUAU_BYTECODE_VERSION_SOURCE}"
+        )
 
     packages = document["packages"]
     if not isinstance(packages, list) or not packages:
@@ -707,9 +789,16 @@ def _load_json(path: pathlib.Path) -> object:
         raise ContractError(f"cannot read {path}: {error}") from error
 
 
-def qualify_release_metadata(path: pathlib.Path, release_revision: str) -> None:
+def qualify_release_metadata(
+    path: pathlib.Path,
+    release_revision: str,
+    *,
+    expected_luau_bytecode_bounds: tuple[int, int] | None = None,
+) -> None:
     document = _load_json(path)
-    validate_distribution_metadata(document)
+    validate_distribution_metadata(
+        document, expected_luau_bytecode_bounds=expected_luau_bytecode_bounds
+    )
     if re.fullmatch(r"[0-9a-f]{40}", release_revision) is None:
         raise ContractError("release revision is not an exact clean source identity")
     assert isinstance(document, dict)
@@ -731,8 +820,30 @@ def qualify_release_metadata(path: pathlib.Path, release_revision: str) -> None:
 
 
 def main(arguments: list[str]) -> int:
+    if len(arguments) in {1, 3} and arguments[0] == "luau-bytecode-bounds":
+        if len(arguments) == 3:
+            if arguments[1] != "--repo-root":
+                raise ContractError("luau-bytecode-bounds accepts only --repo-root <path>")
+            repo_root = pathlib.Path(arguments[2]).resolve()
+        else:
+            repo_root = REPO_ROOT
+        version_min, version_max = luau_bytecode_version_bounds(repo_root)
+        print(
+            json.dumps(
+                {
+                    "luauBytecodeVersionMin": version_min,
+                    "luauBytecodeVersionMax": version_max,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
     if len(arguments) == 3 and arguments[0] == "release":
-        qualify_release_metadata(pathlib.Path(arguments[1]), arguments[2])
+        qualify_release_metadata(
+            pathlib.Path(arguments[1]),
+            arguments[2],
+            expected_luau_bytecode_bounds=luau_bytecode_version_bounds(REPO_ROOT),
+        )
         return 0
     if len(arguments) >= 4 and arguments[0] == "symbol-partitions":
         try:
@@ -777,13 +888,41 @@ def main(arguments: list[str]) -> int:
             raise ContractError(f"cannot read slice provenance inputs: {error}") from error
         validate_artifact_set(metadata)
         validate_build_inputs(inputs, inputs_encoded, metadata.get("buildInputsHash", ""))
-        validate_slice_provenance(strings_output, metadata, inputs, arguments[4])
+        expected_bounds = _shared_expected_bounds_for_build_inputs(
+            metadata,
+            inputs,
+            REPO_ROOT,
+            error_cls=ContractError,
+        )
+        validate_slice_provenance(
+            strings_output,
+            metadata,
+            inputs,
+            arguments[4],
+            expected_luau_bytecode_bounds=expected_bounds,
+        )
         return 0
-    if len(arguments) == 2 and arguments[0] == "distribution":
-        validate_distribution_metadata(_load_json(pathlib.Path(arguments[1])))
+    if len(arguments) in {2, 3} and arguments[0] == "distribution":
+        if len(arguments) == 3 and arguments[2] != "--match-checkout":
+            raise ContractError("distribution accepts only the optional --match-checkout flag")
+        expected_bounds = (
+            luau_bytecode_version_bounds(REPO_ROOT) if len(arguments) == 3 else None
+        )
+        validate_distribution_metadata(
+            _load_json(pathlib.Path(arguments[1])),
+            expected_luau_bytecode_bounds=expected_bounds,
+        )
         return 0
-    if len(arguments) == 2 and arguments[0] == "simulator-only":
-        validate_simulator_only_metadata(_load_json(pathlib.Path(arguments[1])))
+    if len(arguments) in {2, 3} and arguments[0] == "simulator-only":
+        if len(arguments) == 3 and arguments[2] != "--match-checkout":
+            raise ContractError("simulator-only accepts only the optional --match-checkout flag")
+        expected_bounds = (
+            luau_bytecode_version_bounds(REPO_ROOT) if len(arguments) == 3 else None
+        )
+        validate_simulator_only_metadata(
+            _load_json(pathlib.Path(arguments[1])),
+            expected_luau_bytecode_bounds=expected_bounds,
+        )
         return 0
     if len(arguments) == 2 and arguments[0] == "layout":
         validate_layout_oracle(_load_json(pathlib.Path(arguments[1])))
@@ -808,12 +947,14 @@ def main(arguments: list[str]) -> int:
         return 0
     raise ContractError(
         "usage: apple_runtime_contract.py "
+        "luau-bytecode-bounds [--repo-root <path>] | "
         "release <artifact.json> <revision> | "
         "inputs <BUILD_INPUTS.json> <sha256> | "
         "symbol-partitions <nm-output> NAME=<manifest>... | "
         "header-symbols <header> NAME=<manifest>... | "
         "slice-provenance <strings> <artifact-set.json> <BUILD_INPUTS.json> <target> | "
-        "distribution <artifact-set.json> | simulator-only <artifact-set.json> | "
+        "distribution <artifact-set.json> [--match-checkout] | "
+        "simulator-only <artifact-set.json> [--match-checkout] | "
         "layout <layout.json> | "
         "sizes <report.json> <budgets.json> [--release]"
     )

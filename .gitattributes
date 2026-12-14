@@ -13,3 +13,6 @@ crates/nux-renderer/tests/fixtures/native_metal/background_shader_sources/*.meta
 # Mechanical renderer-port snapshots preserve the pinned upstream bytes,
 # including authored trailing spaces used by the source-hash authority.
 crates/nux-renderer/src/mechanical_port/shader-build-authority/source/* whitespace=-blank-at-eol
+
+# Pin canonical LF bytes so clean checkouts match Git blob hashes across core.autocrlf settings.
+crates/nux-luau-vm/src/bytecode/mod.rs text eol=lf
