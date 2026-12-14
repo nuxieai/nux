@@ -1,5 +1,5 @@
 {
-  "checksum": "c9d85f71e64d67fec1622649931da53ca51c1e1cbcdc23d49a11d76bf5a8e956",
+  "checksum": "ea75a06d1ddcdb3bdb894899285dde4d524d0bd46f62fa48a5ebdaae711626ad",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4697,7 +4697,12 @@
           "std"
         ],
         "deps": {
-          "common": [],
+          "common": [
+            {
+              "id": "smallvec 1.15.2",
+              "target": "smallvec"
+            }
+          ],
           "selects": {
             "cfg(unix)": [
               {
@@ -7614,6 +7619,9 @@
     },
     "smallvec 1.15.2": {
       "common_attrs": {
+        "crate_features": [
+          "const_generics"
+        ],
         "edition": "2018"
       },
       "library_target_name": "smallvec",

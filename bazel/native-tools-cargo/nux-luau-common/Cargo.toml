@@ -22,6 +22,7 @@ name = "nux_luau_common"
 "wasm" = ["dep:wasm-bindgen"]
 
 [dependencies]
+"smallvec" = { "version" = "1.15.2", "features" = ["const_generics"] }
 "wasm-bindgen" = { "version" = "0.2", "optional" = true }
 
 [target."cfg(unix)".dependencies]

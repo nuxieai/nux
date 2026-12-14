@@ -21,7 +21,7 @@ impl ThreadContext {
         self.events.push(Event {
             r#type: EventType::ArgName,
             token: 0,
-            data: EventData { microsec: pos },
+            data: EventData::DataPos(pos),
         });
 
         let pos = self.data.len() as u32;
@@ -36,7 +36,7 @@ impl ThreadContext {
         self.events.push(Event {
             r#type: EventType::ArgValue,
             token: 0,
-            data: EventData { microsec: pos },
+            data: EventData::DataPos(pos),
         });
 
         if self.events.len() > Self::kEventFlushLimit {

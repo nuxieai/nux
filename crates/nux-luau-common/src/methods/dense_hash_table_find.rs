@@ -25,7 +25,9 @@ where
     let mut bucket = (table.hasher.hash(key) & hashmod) as usize;
 
     for probe in 0..=hashmod as usize {
-        let probe_item = unsafe { table.data.get_unchecked(bucket) };
+        let Some(probe_item) = table.data.get(bucket) else {
+            return core::ptr::null();
+        };
         let probe_key = Iface::get_key(probe_item);
 
         if table.eq.eq(probe_key, key) {

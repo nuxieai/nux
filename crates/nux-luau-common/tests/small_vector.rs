@@ -129,3 +129,17 @@ fn from_iter_and_equality() {
     assert_ne!(a, c);
     assert_eq!(a.as_slice(), &[0, 1, 2, 3, 4, 5, 6]);
 }
+
+#[test]
+fn keeps_short_lists_inline_without_spilling() {
+    let mut sv: SmallVector<u32, 4> = SmallVector::new();
+    assert!(!sv.is_spilled());
+    assert_eq!(sv.capacity(), 4);
+    for i in 0..4u32 {
+        sv.push_back(i);
+        assert!(!sv.is_spilled(), "len={} must remain inline", sv.size());
+    }
+    sv.push_back(4);
+    assert!(sv.is_spilled(), "5th element must spill to heap");
+    assert_eq!(sv.as_slice(), &[0, 1, 2, 3, 4]);
+}

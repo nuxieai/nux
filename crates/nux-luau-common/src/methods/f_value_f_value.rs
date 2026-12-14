@@ -5,19 +5,30 @@
 //! `list = this` side effect is [`FValue::register`] (see the deviation note in
 //! [`crate::records::f_value`]).
 
-use core::cell::UnsafeCell;
-use core::ffi::c_char;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 
 use crate::records::f_value::FValue;
 
-impl<T: Copy> FValue<T> {
-    pub const fn new(name: *const c_char, def: T, dynamic: bool) -> Self {
+impl FValue<bool> {
+    pub const fn new(name: &'static str, def: bool, dynamic: bool) -> Self {
         FValue {
-            value: UnsafeCell::new(def),
+            value: AtomicBool::new(def),
             dynamic,
             name,
-            next: UnsafeCell::new(core::ptr::null()),
-            version: UnsafeCell::new(0),
+            registered: AtomicBool::new(false),
+            version: AtomicU32::new(0),
+        }
+    }
+}
+
+impl FValue<i32> {
+    pub const fn new(name: &'static str, def: i32, dynamic: bool) -> Self {
+        FValue {
+            value: AtomicI32::new(def),
+            dynamic,
+            name,
+            registered: AtomicBool::new(false),
+            version: AtomicU32::new(0),
         }
     }
 }

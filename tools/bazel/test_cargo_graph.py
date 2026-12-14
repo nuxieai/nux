@@ -298,6 +298,52 @@ class CargoGraphTest(unittest.TestCase):
         self.assertEqual(branches["//bazel:macos"], ["//dep:dep"])
         self.assertEqual(branches["//bazel:linux"], [])
 
+    def test_native_dependency_hoists_unconditional_deps_for_default_fallback(self):
+        manifests = [
+            self.package(
+                "root",
+                '[dependencies]\nshared = { path = "../shared" }\n'
+                '[target.\'cfg(unix)\'.dependencies]\nunix_only = { path = "../unix_only" }\n'
+                '[target.\'cfg(windows)\'.dependencies]\nwin_only = { path = "../win_only" }\n',
+            ),
+            self.package("shared", ""),
+            self.package("unix_only", ""),
+            self.package("win_only", ""),
+        ]
+        packages = collect_packages(manifests)
+        graph = resolve_native_features(packages, {"root": []})
+        expression = dependency_expression(
+            graph.dependencies("root"), "", lambda name, _: "//" + name + ":" + name,
+            "bazel/cargo", "root", "@runtime_crates",
+        )
+        # Evaluate the fallback ("//conditions:default", e.g. wasm) branch.
+        wasm_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//conditions:default"]})
+        macos_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//bazel:macos"]})
+        win_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//bazel:windows"]})
+        self.assertEqual(wasm_deps, ["//shared:shared"])
+        self.assertEqual(macos_deps, ["//shared:shared", "//unix_only:unix_only"])
+        self.assertEqual(win_deps, ["//shared:shared", "//win_only:win_only"])
+
+    def test_native_dependency_deduplicates_overlapping_unconditional_and_platform_edges(self):
+        manifests = [
+            self.package(
+                "root",
+                '[dependencies]\nshared = { path = "../shared" }\n'
+                '[target.\'cfg(target_os = "macos")\'.dependencies]\nshared = { path = "../shared", features = ["apple"] }\n',
+            ),
+            self.package("shared", '[features]\napple = []\n'),
+        ]
+        packages = collect_packages(manifests)
+        graph = resolve_native_features(packages, {"root": []})
+        expression = dependency_expression(
+            graph.dependencies("root"), "", lambda name, _: "//" + name + ":" + name,
+            "bazel/cargo", "root", "@runtime_crates",
+        )
+        macos_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//bazel:macos"]})
+        wasm_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//conditions:default"]})
+        self.assertEqual(macos_deps, ["//shared:shared"])
+        self.assertEqual(wasm_deps, ["//shared:shared"])
+
     def test_registry_vendor_defaults_and_unused_features_do_not_pollute_product(self):
         manifests = [
             self.package("root", '[features]\nruntime = []\nunused = ["vendor/linked"]\n[dependencies]\nvendor = { path = "../vendor", default-features = false, features = ["loaded"] }\n'),

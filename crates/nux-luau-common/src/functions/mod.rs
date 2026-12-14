@@ -8,8 +8,6 @@ pub mod edit_distance;
 pub mod equals_lower;
 pub mod escape;
 pub mod flush_events;
-pub mod fn_visit_r;
-pub mod fn_visit_v;
 pub mod format;
 pub mod format_append;
 pub mod format_g;

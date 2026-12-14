@@ -1,11 +1,7 @@
 //! `FValue<T>::operator T() const` — reads the flag's current value. Reference:
 //! `luau/Common/include/Luau/Common.h` (`LUAU_FORCEINLINE operator T()`).
-//!
-//! Modelled as `get()` rather than a `From`/`Deref` conversion: the value lives
-//! behind `UnsafeCell` (so a `static` flag stays mutable), so it is returned by
-//! copy, not by reference.
 
-use crate::records::f_value::{overrides_active, FValue, FValueOverridable};
+use crate::records::f_value::{overrides_active, FValue, FValueAtomic, FValueOverridable};
 
 impl<T: FValueOverridable> FValue<T> {
     pub fn get(&self) -> T {
@@ -18,6 +14,6 @@ impl<T: FValueOverridable> FValue<T> {
                 return v;
             }
         }
-        unsafe { *self.value.get() }
+        T::load_atomic(&self.value)
     }
 }

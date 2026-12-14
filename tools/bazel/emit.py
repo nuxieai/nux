@@ -74,12 +74,50 @@ def feature_expression(graph, package, conditions_repo=""):
 
 def dependency_expression(dependencies, variant, label_for, registry_prefix, package, registry_repo, conditions_repo="", host=False):
     if hasattr(dependencies, "platforms"):
+        # Hoist unconditional dependencies present on every native platform
+        # outside the platform select so non-native targets (such as Wasm)
+        # still receive unconditional crate dependencies while platform-gated
+        # edges remain inside the select.
+        def emitted_key(dep):
+            if dep.local == package:
+                return None
+            if dep.package in PROC_MACROS and dep.local is None:
+                return None
+            return ("local", dep.local) if dep.local else ("ext", dep.alias)
+
+        platform_lists = list(dependencies.platforms.values())
+        unconditional_keys = (
+            set.intersection(*({k for dep in selected if dep.condition is None and (k := emitted_key(dep)) is not None}
+                               for selected in platform_lists))
+            if platform_lists else set()
+        )
+        common_deps = []
+        seen_common = set()
+        for dep in (platform_lists[0] if platform_lists else ()):
+            key = emitted_key(dep)
+            if dep.condition is None and key in unconditional_keys and key not in seen_common:
+                common_deps.append(dep)
+                seen_common.add(key)
+        common_expr = dependency_expression(common_deps, variant, label_for, registry_prefix,
+                                            package, registry_repo, conditions_repo, host)
         # Each platform graph already evaluated the original Cargo predicate.
         # Bazel select branches must be concrete lists, so do not nest the
         # original edge select inside the encompassing platform select.
-        return native_select({platform: dependency_expression([replace(dep, condition=None) for dep in selected], variant, label_for, registry_prefix,
-                                                             package, registry_repo, conditions_repo, host)
-                              for platform, selected in dependencies.platforms.items()}, conditions_repo)
+        # Subtract every hoisted label from every branch (even if a platform
+        # also carries a platform-gated duplicate of the same dependency).
+        platform_expr = native_select({
+            platform: dependency_expression(
+                [replace(dep, condition=None) for dep in selected
+                 if emitted_key(dep) not in unconditional_keys],
+                variant, label_for, registry_prefix, package, registry_repo, conditions_repo, host,
+            )
+            for platform, selected in dependencies.platforms.items()
+        }, conditions_repo)
+        if common_expr == "[]":
+            return platform_expr
+        if platform_expr == "[]":
+            return common_expr
+        return f"{common_expr} + {platform_expr}"
     groups = {}
     for dep in dependencies:
         if dep.local == package:

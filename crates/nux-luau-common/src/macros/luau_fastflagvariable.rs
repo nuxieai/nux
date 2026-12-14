@@ -13,11 +13,7 @@ macro_rules! LUAU_FASTFLAGVARIABLE {
     ($flag:ident) => {
         #[allow(non_upper_case_globals)]
         pub static $flag: $crate::records::f_value::FValue<bool> =
-            $crate::records::f_value::FValue::new(
-                concat!(stringify!($flag), "\0").as_ptr() as *const core::ffi::c_char,
-                false,
-                false,
-            );
+            $crate::records::f_value::FValue::<bool>::new(stringify!($flag), false, false);
     };
 }
 
