@@ -5,10 +5,10 @@
 //! resource/step consumption: the runtime ships inside customer apps under
 //! `panic = "abort"`, so a reachable panic or hang is a host-app kill.
 
-use nux_engine::{EnginePointerEvent, EngineStepInput};
-use nux_riv_convert::{convert_riv_to_engine_file, ConvertOptions};
 use nux_binary::read_runtime_file;
+use nux_engine::{EnginePointerEvent, EngineStepInput};
 use nux_render_api::{NullFactory, PersistentFactory};
+use nux_riv_convert::{ConvertOptions, convert_riv_to_engine_file};
 
 /// Parser-hardening target: raw bytes -> `nux_binary::read_runtime_file`.
 #[inline]
@@ -132,12 +132,7 @@ fn derive_pointer_events(data: &[u8]) -> Vec<EnginePointerEvent> {
     events
 }
 
-/// Bytecode validator + safe VM execution target: raw bytes -> validate -> load -> run
-/// with strict memory and instruction budgets. Must never panic or hang.
-pub fn run_luau_bytecode(data: &[u8]) {
-    if nux_luau_vm::validate_bytecode(data).is_err() {
-        return;
-    }
+fn run_validated_luau_bytecode(data: &[u8]) {
     let limits = nux_luau_vm::Limits {
         max_memory_bytes: Some(4 << 20),
         max_calls: 256,
@@ -162,6 +157,15 @@ pub fn run_luau_bytecode(data: &[u8]) {
         let _ = func.call::<(), nux_luau_vm::MultiValue>(&mut vm, ());
     }
     vm.collect();
+}
+
+/// Bytecode validator + safe VM execution target: raw bytes -> validate -> load -> run
+/// with strict memory and instruction budgets. Must never panic or hang.
+pub fn run_luau_bytecode(data: &[u8]) {
+    if nux_luau_vm::validate_bytecode(data).is_err() {
+        return;
+    }
+    run_validated_luau_bytecode(data);
 }
 
 /// Envelope parser + signature verification target. Must never panic.
@@ -201,7 +205,12 @@ pub fn run_luau_compile(data: &[u8]) {
         return;
     }
     match nux_scripting::luau::compile(data) {
-        Ok(bytecode) => run_luau_bytecode(&bytecode),
+        Ok(bytecode) => {
+            nux_luau_vm::validate_bytecode(&bytecode).unwrap_or_else(|err| {
+                panic!("Luau compiler produced bytecode rejected by validate_bytecode: {err:?}")
+            });
+            run_validated_luau_bytecode(&bytecode);
+        }
         Err(nux_scripting::luau::Error::SyntaxError { .. }) => {}
         Err(err) => panic!("unexpected internal Luau compiler failure: {err}"),
     }
@@ -353,10 +362,9 @@ mod tests {
 
         // 1. Luau compiler -> bytecode validator -> VM
         let mut compile_seeds = read_seed_dir(&root.join("fuzz_luau_compile"));
-        for snippet in [
-            b"" as &[u8],
+        let valid_compile_seeds: &[&[u8]] = &[
+            b"",
             b"\0",
-            b"\xff\xfe\xfd",
             b"return 1/0, 0/0, -0, 2^1024, -math.huge",
             b"local a = `hi {1 + 2} {true} {nil} {\"x\"}`\nreturn a, #a",
             b"local v = vector.create(1, 2, 3)\nreturn v + v * 2 - vector.create(0/0, 1/0, -1/0)",
@@ -365,9 +373,40 @@ mod tests {
             b"local function f(x) return function(y) return x + y end end; return f(3)(4)",
             b"repeat local x = 1 until x == 1; while false do break end",
             b"local a = ((((((((((((((((((((1)))))))))))))))))))) return a",
-            b"return \"\xff\x00\\u{10ffff}\\x41\\z  abc\"",
+            b"return \"\xff\\0\\u{10ffff}\\x41\\z  abc\"",
+        ];
+        let malformed_compile_seeds: &[&[u8]] = &[
+            b"\xff\xfe\xfd",
+            b"return \"\xff\x00\"",
             b"local = ; end if then else elseif function(",
-        ] {
+        ];
+
+        let mut bytecode_seeds = read_seed_dir(&root.join("fuzz_luau_bytecode_run"));
+        for &snippet in valid_compile_seeds {
+            let bc = nux_scripting::luau::compile(snippet).unwrap_or_else(|err| {
+                panic!(
+                    "known-good smoke seed failed to compile: {err} (source={:?})",
+                    String::from_utf8_lossy(snippet)
+                )
+            });
+            nux_luau_vm::validate_bytecode(&bc).unwrap_or_else(|err| {
+                panic!(
+                    "known-good smoke seed failed bytecode validation: {err:?} (source={:?})",
+                    String::from_utf8_lossy(snippet)
+                )
+            });
+            run_luau_bytecode(&bc);
+            bytecode_seeds.push(bc);
+            compile_seeds.push(snippet.to_vec());
+        }
+        for &snippet in malformed_compile_seeds {
+            assert!(
+                matches!(
+                    nux_scripting::luau::compile(snippet),
+                    Err(nux_scripting::luau::Error::SyntaxError { .. })
+                ),
+                "malformed smoke seed must produce SyntaxError, not succeed or panic"
+            );
             compile_seeds.push(snippet.to_vec());
         }
         for seed in &compile_seeds {
@@ -380,12 +419,6 @@ mod tests {
         }
 
         // 2. Luau bytecode validator + VM
-        let mut bytecode_seeds = read_seed_dir(&root.join("fuzz_luau_bytecode_run"));
-        for snippet in &compile_seeds {
-            if let Ok(bc) = nux_scripting::luau::compile(snippet) {
-                bytecode_seeds.push(bc);
-            }
-        }
         run_luau_bytecode(&[]);
         for b in 0u8..=16 {
             run_luau_bytecode(&[b]);
@@ -417,12 +450,22 @@ mod tests {
             b"local t = {}; for i = 1, 100000 do t[i] = string.rep('x', 1024) end",
             b"return { init = function() return true end }",
         ] {
-            if let Ok(bc) = nux_scripting::luau::compile(src) {
-                let mut unsigned = vec![0u8];
-                unsigned.extend_from_slice(&bc);
-                hostile_seeds.push(unsigned);
-                hostile_seeds.push(bc);
-            }
+            let bc = nux_scripting::luau::compile(src).unwrap_or_else(|err| {
+                panic!(
+                    "known-good hostile smoke seed failed to compile: {err} (source={:?})",
+                    String::from_utf8_lossy(src)
+                )
+            });
+            nux_luau_vm::validate_bytecode(&bc).unwrap_or_else(|err| {
+                panic!(
+                    "known-good hostile smoke seed failed bytecode validation: {err:?} (source={:?})",
+                    String::from_utf8_lossy(src)
+                )
+            });
+            let mut unsigned = vec![0u8];
+            unsigned.extend_from_slice(&bc);
+            hostile_seeds.push(unsigned);
+            hostile_seeds.push(bc);
         }
         run_luau_scriptvm_hostile(&[]);
         for seed in &hostile_seeds {

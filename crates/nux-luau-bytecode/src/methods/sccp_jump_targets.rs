@@ -14,7 +14,7 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
             (inst.op, inst.ops.clone())
         };
         match op {
-            LuauOpcode::LOP_JUMP | LuauOpcode::LOP_JUMPBACK => {
+            LuauOpcode::LOP_JUMP | LuauOpcode::LOP_JUMPBACK | LuauOpcode::LOP_JUMPX => {
                 LUAU_ASSERT!(ops[0].kind == BcOpKind::Block);
                 vec![JumpTarget {
                     dead: false,
@@ -67,10 +67,6 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
             }
             LuauOpcode::LOP_CMPPROTO => {
                 self.conditional_targets(inst_op, ops[2], ConditionState::Unknown, true)
-            }
-            LuauOpcode::LOP_JUMPX => {
-                LUAU_ASSERT!(false, "Should have never parsed this");
-                Vec::new()
             }
             _ => Vec::new(),
         }

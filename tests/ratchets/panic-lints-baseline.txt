@@ -13,7 +13,7 @@ crates/nux-luau-ast clippy::unwrap_in_result 0
 crates/nux-luau-ast clippy::unwrap_used 25
 crates/nux-luau-bytecode clippy::arithmetic_side_effects 330
 crates/nux-luau-bytecode clippy::expect_used 38
-crates/nux-luau-bytecode clippy::indexing_slicing 565
+crates/nux-luau-bytecode clippy::indexing_slicing 564
 crates/nux-luau-bytecode clippy::panic 0
 crates/nux-luau-bytecode clippy::unreachable 0
 crates/nux-luau-bytecode clippy::unwrap_in_result 0

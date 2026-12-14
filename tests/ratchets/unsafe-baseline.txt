@@ -2,7 +2,7 @@
 # under the crate folder. Checked by tools/ratchets/unsafe-count.sh (make ratchet-unsafe).
 # Counts may only go down; regenerate with tools/ratchets/unsafe-count.sh --update.
 crates/nux-luau-ast 597
-crates/nux-luau-bytecode 96
+crates/nux-luau-bytecode 88
 crates/nux-luau-common 48
 crates/nux-luau-compiler 486
 crates/nux-luau-vm 0

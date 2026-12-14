@@ -84,8 +84,15 @@ pub fn to_function_bytecode_bytecode_builder_comp_time_bc_function(
         bcb.add_child_function(*fid);
     }
 
-    let mut serializer = CompTimeBytecodeGraphSerializer::comp_time_bytecode_graph_serializer_comp_time_bytecode_graph_serializer(bcb, fn_, &mut consts);
-    let insns_pc = serializer.emit_bytecode();
+    let (insns_pc, serializer_error) = {
+        let mut serializer = CompTimeBytecodeGraphSerializer::comp_time_bytecode_graph_serializer_comp_time_bytecode_graph_serializer(bcb, fn_, &mut consts);
+        let insns_pc = serializer.emit_bytecode();
+        (insns_pc, serializer.error())
+    };
+    if serializer_error {
+        bcb.abort_function();
+        return Vec::new();
+    }
 
     for local in &fn_.local_types {
         let startpc = if local.startpc < insns_pc.len() as u32 {
@@ -118,11 +125,11 @@ pub fn to_function_bytecode_bytecode_builder_comp_time_bc_function(
 
     bcb.fold_jumps();
     bcb.expand_jumps();
-    bcb.end_function(fn_.maxstacksize, fn_.nups, fn_.flags, 0);
-
-    if serializer.error() {
+    if bcb.has_jump_overflow() {
+        bcb.abort_function();
         return Vec::new();
     }
+    bcb.end_function(fn_.maxstacksize, fn_.nups, fn_.flags, 0);
 
     bcb.get_function_data(function_id)
 }

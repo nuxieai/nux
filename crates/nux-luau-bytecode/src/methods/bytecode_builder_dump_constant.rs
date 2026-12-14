@@ -4,10 +4,27 @@ use crate::functions::printable_string_constant::printableStringConstant;
 use crate::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash;
 use crate::records::bytecode_builder::BytecodeBuilder;
 use alloc::string::String;
-use core::cmp;
 use nux_luau_common::functions::format_append::formatAppend;
 use nux_luau_common::functions::format_g::format_g;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
+
+fn format_escaped_bytes(result: &mut String, bytes: &[u8]) {
+    for &b in bytes {
+        if b < b' ' || b >= 0x7f {
+            formatAppend(result, format_args!("\\x{:02X}", b));
+        } else {
+            formatAppend(result, format_args!("{}", b as char));
+        }
+    }
+}
+
+fn format_utf8_or_escaped(result: &mut String, bytes: &[u8]) {
+    if let Ok(text) = core::str::from_utf8(bytes) {
+        formatAppend(result, format_args!("{}", text));
+    } else {
+        format_escaped_bytes(result, bytes);
+    }
+}
 
 impl BytecodeBuilder {
     pub fn dump_constant(&self, result: &mut String, k: i32, detailed: bool) {
@@ -112,34 +129,26 @@ impl BytecodeBuilder {
             Type::Type_String => {
                 let str_idx = data.value.as_string();
                 let str = &self.debug_strings[str_idx as usize - 1];
-                let bytes =
-                    unsafe { core::slice::from_raw_parts(str.data as *const u8, str.length) };
+                let bytes = str.as_bytes();
                 if printableStringConstant(bytes) {
-                    if str.length < 32 {
-                        formatAppend(
-                            result,
-                            format_args!("'{:.*}'", str.length, unsafe {
-                                core::str::from_utf8_unchecked(bytes)
-                            }),
-                        );
+                    if let Ok(text) = core::str::from_utf8(bytes) {
+                        if str.length < 32 {
+                            formatAppend(result, format_args!("'{:.*}'", str.length, text));
+                        } else {
+                            formatAppend(result, format_args!("'{:.*}'...", 32, text));
+                        }
                     } else {
-                        formatAppend(
-                            result,
-                            format_args!("'{:.*}'...", 32, unsafe {
-                                core::str::from_utf8_unchecked(bytes)
-                            }),
-                        );
+                        formatAppend(result, format_args!("'"));
+                        format_escaped_bytes(result, bytes.get(..32).unwrap_or(bytes));
+                        if str.length >= 32 {
+                            formatAppend(result, format_args!("'..."));
+                        } else {
+                            formatAppend(result, format_args!("'"));
+                        }
                     }
                 } else {
                     formatAppend(result, format_args!("'"));
-                    for i in 0..cmp::min(str.length, 32) {
-                        let b = bytes[i];
-                        if b < b' ' {
-                            formatAppend(result, format_args!("\\x{:02X}", b));
-                        } else {
-                            formatAppend(result, format_args!("{}", b as char));
-                        }
-                    }
+                    format_escaped_bytes(result, bytes.get(..32).unwrap_or(bytes));
                     if str.length >= 32 {
                         formatAppend(result, format_args!("'..."));
                     } else {
@@ -165,15 +174,7 @@ impl BytecodeBuilder {
                             && id_str as usize <= self.debug_strings.len()
                     );
                     let str = &self.debug_strings[id_str as usize - 1];
-                    formatAppend(
-                        result,
-                        format_args!("{}", unsafe {
-                            core::str::from_utf8_unchecked(core::slice::from_raw_parts(
-                                str.data as *const u8,
-                                str.length,
-                            ))
-                        }),
-                    );
+                    format_utf8_or_escaped(result, str.as_bytes());
 
                     if count > 1 {
                         let id = self.constants[id1 as usize];
@@ -183,15 +184,8 @@ impl BytecodeBuilder {
                                 && id_str as usize <= self.debug_strings.len()
                         );
                         let str = &self.debug_strings[id_str as usize - 1];
-                        formatAppend(
-                            result,
-                            format_args!(".{}", unsafe {
-                                core::str::from_utf8_unchecked(core::slice::from_raw_parts(
-                                    str.data as *const u8,
-                                    str.length,
-                                ))
-                            }),
-                        );
+                        formatAppend(result, format_args!("."));
+                        format_utf8_or_escaped(result, str.as_bytes());
                     }
 
                     if count > 2 {
@@ -202,15 +196,8 @@ impl BytecodeBuilder {
                                 && id_str as usize <= self.debug_strings.len()
                         );
                         let str = &self.debug_strings[id_str as usize - 1];
-                        formatAppend(
-                            result,
-                            format_args!(".{}", unsafe {
-                                core::str::from_utf8_unchecked(core::slice::from_raw_parts(
-                                    str.data as *const u8,
-                                    str.length,
-                                ))
-                            }),
-                        );
+                        formatAppend(result, format_args!("."));
+                        format_utf8_or_escaped(result, str.as_bytes());
                     }
                 }
             }
@@ -289,19 +276,14 @@ impl BytecodeBuilder {
                         && class_name_str as usize <= self.debug_strings.len()
                 );
                 let str = &self.debug_strings[class_name_str as usize - 1];
-                LUAU_ASSERT!(printableStringConstant(unsafe {
-                    core::slice::from_raw_parts(str.data as *const u8, str.length)
-                }));
+                let bytes = str.as_bytes();
+                LUAU_ASSERT!(printableStringConstant(bytes));
+                formatAppend(result, format_args!("class "));
+                format_utf8_or_escaped(result, bytes);
                 formatAppend(
                     result,
                     format_args!(
-                        "class {} (props: {}, methods: {})",
-                        unsafe {
-                            core::str::from_utf8_unchecked(core::slice::from_raw_parts(
-                                str.data as *const u8,
-                                str.length,
-                            ))
-                        },
+                        " (props: {}, methods: {})",
                         cs.propertyNames.len(),
                         cs.methodNames.len()
                     ),

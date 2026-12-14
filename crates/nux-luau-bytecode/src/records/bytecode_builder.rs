@@ -39,6 +39,7 @@ pub struct BytecodeBuilder {
     pub(crate) fb_slots: Vec<u32>,
 
     pub(crate) has_long_jumps: bool,
+    pub(crate) jump_overflow: bool,
 
     pub(crate) constant_map:
         DenseHashMap<ConstantKey, i32, DenseHashDefault<ConstantKey>, DenseEqDefault<ConstantKey>>,
@@ -60,6 +61,10 @@ pub struct BytecodeBuilder {
         DenseHashMap<StringRef, u32, DenseHashDefault<StringRef>, DenseEqDefault<StringRef>>,
     pub(crate) debug_strings: Vec<StringRef>,
     pub(crate) owned_strings: alloc::collections::BTreeSet<alloc::sync::Arc<[u8]>>,
+    pub(crate) function_string_count: usize,
+    pub(crate) function_debug_strings_len: usize,
+    pub(crate) function_dump_remarks_len: usize,
+    pub(crate) pending_owned_strings: Vec<alloc::sync::Arc<[u8]>>,
 
     pub(crate) debug_remarks: Vec<(u32, u32)>,
     pub(crate) debug_remark_buffer: String,
@@ -106,6 +111,10 @@ impl BytecodeBuilder {
             data: owned.as_ptr().cast(),
             length: owned.len(),
         };
+        if self.current_function != u32::MAX {
+            self.pending_owned_strings
+                .push(alloc::sync::Arc::clone(&owned));
+        }
         self.owned_strings.insert(owned);
         sref
     }
@@ -130,8 +139,101 @@ impl BytecodeBuilder {
             data: owned.as_ptr().cast(),
             length: owned.len(),
         };
+        if self.current_function != u32::MAX {
+            self.pending_owned_strings
+                .push(alloc::sync::Arc::clone(&owned));
+        }
         self.owned_strings.insert(owned);
         sref
+    }
+
+    /// Encode a signed 24-bit `E` operand for `LOP_JUMPX`, returning `None`
+    /// when `offset` falls outside `[-2^23, 2^23 - 1]`.
+    #[inline]
+    pub(crate) fn encode_jumpx_offset(offset: i32) -> Option<u32> {
+        const MIN_E: i32 = -(1 << 23);
+        const MAX_E: i32 = (1 << 23) - 1;
+        if !(MIN_E..=MAX_E).contains(&offset) {
+            return None;
+        }
+        Some(((offset as u32) & 0x00ff_ffff) << 8)
+    }
+
+    #[inline]
+    pub(crate) fn has_jump_overflow(&self) -> bool {
+        self.jump_overflow
+    }
+
+    /// Discard the currently open function without committing a prototype into `self.functions`
+    /// and restore chunk-level string state to before `begin_function`.
+    pub(crate) fn abort_function(&mut self) {
+        if self.current_function == u32::MAX {
+            return;
+        }
+        let current = self.current_function as usize;
+        if current.checked_add(1) == Some(self.functions.len()) {
+            self.functions.pop();
+        }
+        self.debug_strings.truncate(self.function_debug_strings_len);
+        self.dump_remarks.truncate(self.function_dump_remarks_len);
+        if self.string_table.size() > self.function_string_count {
+            let kept: Vec<(StringRef, u32)> = self
+                .string_table
+                .iter()
+                .filter_map(|(&key, &idx)| {
+                    ((idx as usize) <= self.function_string_count).then_some((key, idx))
+                })
+                .collect();
+            self.string_table.clear();
+            for (key, idx) in kept {
+                self.string_table.try_insert(key, idx);
+            }
+        }
+        for owned in self.pending_owned_strings.drain(..) {
+            self.owned_strings.remove(&owned);
+        }
+        self.current_function = u32::MAX;
+        self.has_long_jumps = false;
+        self.jump_overflow = false;
+        self.debug_line = 0;
+        self.class_shapes.clear();
+        self.temp_type_info.clear();
+        self.clear_state();
+    }
+
+    /// Patch the signed 24-bit `E` target offset of an emitted `LOP_JUMPX` instruction.
+    pub(crate) fn patch_jump_e(&mut self, jump_label: usize, target_label: usize) -> bool {
+        let insns_len = self.insns.len();
+        if target_label >= insns_len {
+            self.jump_overflow = true;
+            return false;
+        }
+        let Some(insn) = self.insns.get_mut(jump_label) else {
+            self.jump_overflow = true;
+            return false;
+        };
+        if (*insn & 0xff) != (nux_luau_common::enums::luau_opcode::LuauOpcode::LOP_JUMPX as u32) {
+            self.jump_overflow = true;
+            return false;
+        }
+        let Ok(target_i32) = i32::try_from(target_label) else {
+            self.jump_overflow = true;
+            return false;
+        };
+        let Ok(jump_i32) = i32::try_from(jump_label) else {
+            self.jump_overflow = true;
+            return false;
+        };
+        let Some(encoded) = target_i32
+            .checked_sub(jump_i32)
+            .and_then(|diff| diff.checked_sub(1))
+            .and_then(Self::encode_jumpx_offset)
+        else {
+            self.jump_overflow = true;
+            return false;
+        };
+        *insn = (*insn & 0xff) | encoded;
+        true
     }
 
     pub const DUMP_CODE: u32 = DumpFlags::Dump_Code as u32;
@@ -177,6 +279,7 @@ impl Default for BytecodeBuilder {
             class_shapes: Vec::new(),
             fb_slots: Vec::new(),
             has_long_jumps: false,
+            jump_overflow: false,
             constant_map: DenseHashMap::new(ConstantKey {
                 r#type: Type::Type_Nil,
                 value: 0,
@@ -200,6 +303,10 @@ impl Default for BytecodeBuilder {
             string_table: DenseHashMap::new(StringRef::default()),
             debug_strings: Vec::new(),
             owned_strings: alloc::collections::BTreeSet::new(),
+            function_string_count: 0,
+            function_debug_strings_len: 0,
+            function_dump_remarks_len: 0,
+            pending_owned_strings: Vec::new(),
             debug_remarks: Vec::new(),
             debug_remark_buffer: String::new(),
             encoder: None,
