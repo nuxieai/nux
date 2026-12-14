@@ -297,7 +297,10 @@ impl Table {
     /// `has_gc_array` (permuting existing slots introduces no new references).
     #[inline]
     pub(crate) fn swap_array(&mut self, i: usize, j: usize) {
-        if i < self.array.len() && j < self.array.len() {
+        if let (Some(&a), Some(&b)) = (self.array.get(i), self.array.get(j)) {
+            if a.is_nil() || b.is_nil() {
+                self.aboundary = ABOUNDARY_INVALID;
+            }
             self.array.swap(i, j);
         }
     }
@@ -409,18 +412,15 @@ impl Table {
         let dst = self.array.get_mut(start..end)?;
         dst.copy_from_slice(src);
         let mut any_gc = false;
-        let mut all_non_nil = true;
+        let mut any_nil = false;
         for &v in src {
-            if v.is_nil() {
-                all_non_nil = false;
-            } else if v.is_collectable() {
-                any_gc = true;
-            }
+            any_nil |= v.is_nil();
+            any_gc |= v.is_collectable();
         }
         self.has_gc_array |= any_gc;
         if self.aboundary != ABOUNDARY_INVALID {
             let ab = self.aboundary as usize;
-            if start <= ab && all_non_nil {
+            if start <= ab && !any_nil {
                 self.set_aboundary(ab.max(end));
             } else {
                 self.aboundary = ABOUNDARY_INVALID;
@@ -566,10 +566,6 @@ impl Table {
     /// on non-colliding chains never leave the fast path.
     #[inline(always)]
     pub(crate) fn get_str_cached(&self, key: StrId, cache: Option<&AtomicU16>) -> Value {
-        let len = self.nodes.len();
-        if len == 0 {
-            return Value::Nil;
-        }
         if let Some(slot) = cache {
             let idx = usize::from(slot.load(Ordering::Relaxed));
             if let Some(node) = self.nodes.get(idx)
@@ -579,6 +575,10 @@ impl Table {
             {
                 return node.val;
             }
+        }
+        let len = self.nodes.len();
+        if len == 0 {
+            return Value::Nil;
         }
         let mp = hash_str(key) & len.wrapping_sub(1);
         if let Some(node) = self.nodes.get(mp) {

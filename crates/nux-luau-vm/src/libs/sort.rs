@@ -57,8 +57,14 @@ pub(crate) fn sort_fast(vm: &mut Core, callee: usize, nargs: usize) -> Option<()
 /// element is a `Value::Number` or every element is a `Value::String`.
 fn sort_homogeneous(vm: &mut Core, t: TableId, n: usize) -> Option<()> {
     let slice = vm.heap.table(t).array().get(..n)?;
-    match slice.first().copied()? {
+    let first = slice.first().copied()?;
+    let last = slice.last().copied()?;
+    let mid = slice.get(n.saturating_sub(1) >> 1).copied()?;
+    match first {
         Value::Number(_) => {
+            if !matches!(last, Value::Number(_)) || !matches!(mid, Value::Number(_)) {
+                return None;
+            }
             let mut has_special = false;
             for &v in slice {
                 match v {
@@ -91,6 +97,9 @@ fn sort_homogeneous(vm: &mut Core, t: TableId, n: usize) -> Option<()> {
             }
         }
         Value::String(_) => {
+            if !matches!(last, Value::String(_)) || !matches!(mid, Value::String(_)) {
+                return None;
+            }
             if !slice.iter().all(|v| matches!(v, Value::String(_))) {
                 return None;
             }
@@ -287,10 +296,11 @@ pub(crate) fn sort(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
     }
     // C++ reads the border's elements straight from the array part; a border
     // that reaches into the hash part (C++ asserts there) moves them over.
-    if vm.heap.table(t).array().len() < n {
+    let resized = vm.heap.table(t).array().len() < n;
+    if resized {
         vm.resize_array(t, n)?;
     }
-    if !has_pred && sort_homogeneous(vm, t, n).is_some() {
+    if resized && !has_pred && sort_homogeneous(vm, t, n).is_some() {
         return Ok(0);
     }
     let sorter = Sorter {
@@ -305,8 +315,7 @@ pub(crate) fn sort(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
         i: 0,
         j: 0,
         p: 0,
-        pending: [(0, 0, 0); 64],
-        pending_len: 0,
+        pending: Vec::new(),
         heap_root: None,
         heap_i: 0,
         sift: Sift::default(),
@@ -385,8 +394,9 @@ struct Sorter {
     j: usize,
     p: usize,
     /// Ranges (`l`, `u`, `limit`) still to sort (`<= log2(MAXSIZE) + 1 <= 27`).
-    pending: [(usize, usize, usize); 64],
-    pending_len: usize,
+    /// Kept out-of-line in a `Vec` so boxing `SortCont` on each Lua comparator
+    /// call moves only a 24-byte header instead of copying 64 triples.
+    pending: Vec<(usize, usize, usize)>,
     heap_root: Option<usize>,
     heap_i: usize,
     sift: Sift,
@@ -431,17 +441,12 @@ impl Sorter {
 
     #[inline]
     fn push_pending(&mut self, entry: (usize, usize, usize)) {
-        if let Some(slot) = self.pending.get_mut(self.pending_len) {
-            *slot = entry;
-            self.pending_len = self.pending_len.saturating_add(1);
-        }
+        self.pending.push(entry);
     }
 
     #[inline]
     fn pop_pending(&mut self) -> Option<(usize, usize, usize)> {
-        let next = self.pending_len.checked_sub(1)?;
-        self.pending_len = next;
-        self.pending.get(next).copied()
+        self.pending.pop()
     }
 
     /// C++ `sort_less`: `a[i] < a[j]` now, or `None` when the comparison

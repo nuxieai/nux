@@ -78,6 +78,55 @@ impl Frames {
         self.list.push(frame);
     }
 
+    /// Pushes `frame` with `Frame::PENDING` set and `Pending { wait, restore: None }`.
+    #[inline]
+    pub(in crate::protocol) fn push_pending(&mut self, mut frame: Frame, wait: Wait) {
+        frame.set(Frame::PENDING);
+        self.list.push(frame);
+        self.pending.push(crate::frames::Pending {
+            wait,
+            restore: None,
+        });
+    }
+
+    /// The top two frames `(below, top)`, if at least two frames are live.
+    #[inline]
+    pub(in crate::protocol) fn top_two(&self) -> Option<(&Frame, &Frame)> {
+        let [.., below, top] = self.list.as_slice() else {
+            return None;
+        };
+        Some((below, top))
+    }
+
+    /// Immutable view of the innermost frame's pending entry, if it has one.
+    #[inline]
+    pub(in crate::protocol) fn top_pending_ref(&self) -> Option<&Pending> {
+        if self.list.last()?.has(Frame::PENDING) {
+            self.pending.last()
+        } else {
+            None
+        }
+    }
+
+    /// Clears both vectors for reuse in `Heap::exec_pool`, dropping any buffer
+    /// whose capacity exceeds `max_cap`.
+    pub(crate) fn clear_for_pool(&mut self, max_cap: usize) {
+        self.list.clear();
+        self.pending.clear();
+        if self.list.capacity() > max_cap {
+            self.list = Vec::new();
+        }
+        if self.pending.capacity() > max_cap {
+            self.pending = Vec::new();
+        }
+    }
+
+    /// Trims excess vector capacity when a memory limit is installed.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.list.shrink_to_fit();
+        self.pending.shrink_to_fit();
+    }
+
     /// Removes the innermost frame and its pending entry, if it has one.
     pub(in crate::protocol) fn pop(&mut self) -> Option<(Frame, Option<Pending>)> {
         let frame = self.list.pop()?;

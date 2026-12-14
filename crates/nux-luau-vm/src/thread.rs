@@ -32,10 +32,11 @@ use std::mem;
 
 use crate::call::{Cont, Exit, Flow, LibCont, Outcome, Wait};
 use crate::error::{ErrorKind, Throw, VmResult};
-use crate::heap::Upval;
+use crate::frames::Pending;
+use crate::heap::{Function, Upval};
 pub(crate) use crate::value::ThreadId;
-use crate::value::{TableId, UpvalId, Value};
-use crate::vm::{Core, Frame, MIN_STACK, MULTRET};
+use crate::value::{FnId, TableId, UpvalId, Value};
+use crate::vm::{Core, Frame, MIN_STACK, MULTRET, WINDOW};
 
 /// Where a thread is in its life (C++ `lua_Status` plus `lua_costatus`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -90,13 +91,13 @@ pub(crate) struct Thread {
 }
 
 impl Thread {
-    /// A swept thread's slot back to a fresh thread's state, in place (the
-    /// collector allocates nothing).
-    pub(crate) fn reset(&mut self) {
-        self.exec = Exec::default();
+    /// A swept thread's slot back to a fresh thread's state, returning its
+    /// [`Exec`] so the heap can recycle the allocated buffers.
+    pub(crate) fn reset(&mut self) -> Exec {
         self.status = ThreadStatus::default();
         self.resumer = None;
         self.error = Value::Nil;
+        mem::take(&mut self.exec)
     }
 
     /// Visits every value this thread roots; see the module comment.
@@ -169,6 +170,15 @@ impl CoStatus {
     }
 }
 
+/// Outcome of finishing a thread's base frame inside [`Core::deliver`].
+pub(in crate::protocol) enum ThreadFinish {
+    /// The resumer's `coroutine.resume` or wrap frame was popped and its
+    /// results moved into place; `deliver` continues iteratively with it.
+    Popped(Frame, Option<Pending>),
+    /// Main thread finished, or a non-resume requester is ready to run.
+    Flow(Flow),
+}
+
 impl Core {
     /// Swaps the running thread's checked-out state with `id`'s parked
     /// state: one swap of [`Exec`].
@@ -187,24 +197,28 @@ impl Core {
     }
 
     /// A new thread whose stack holds `f` in slot 0 (C++ `lua_newthread`
-    /// then `lua_xpush`).
+    /// then `lua_xpush`). Reuses pooled `Exec` buffers when available.
     pub(crate) fn new_coroutine(&mut self, f: Value) -> VmResult<ThreadId> {
-        let mut stack = vec![Value::Nil; MIN_STACK.saturating_mul(2)];
-        if let Some(slot) = stack.first_mut() {
+        let initial_slots = MIN_STACK.saturating_mul(2);
+        let needed = crate::heap::THREAD_BYTES
+            .saturating_add(initial_slots.saturating_mul(std::mem::size_of::<Value>()));
+        self.heap.check_alloc(needed)?;
+        let mut exec = self.heap.take_pooled_exec();
+        exec.stack.resize(initial_slots, Value::Nil);
+        if let Some(slot) = exec.stack.first_mut() {
             *slot = f;
         }
-        self.heap.new_thread(Thread {
-            exec: Exec {
-                stack,
-                top: 1,
-                // C++ `lua_newthread`: the creator's globals.
-                globals: self.exec.globals,
-                ..Exec::default()
-            },
+        exec.top = 1;
+        // C++ `lua_newthread`: the creator's globals.
+        exec.globals = self.exec.globals;
+        let id = self.heap.new_thread(Thread {
+            exec,
             status: ThreadStatus::Fresh,
             resumer: None,
             error: Value::Nil,
-        })
+        })?;
+        self.heap.reserve_exec_pool();
+        Ok(id)
     }
 
     /// C++ `lua_costatus` as the running thread sees `co`.
@@ -401,13 +415,487 @@ impl Core {
         self.ready_requester(Outcome::Ok)
     }
 
+    /// Fast `CALL` of `coroutine.resume` (`wrap == false`) or a `coroutine.wrap`
+    /// closure (`wrap == true`) directly from the Lua dispatch loop: pushes the
+    /// normal `resume`/`wrap` native frame on the caller (preserving `debug.info`
+    /// and `debug.traceback`), transfers arguments directly into the target
+    /// coroutine's stack, switches threads, and returns `(target_lua_frame, pc)`.
+    /// Returns `None` without mutating state on any edge case (dead/running/normal
+    /// thread, non-thread arg, `c_calls` / call-depth / `MAX_C_STACK` / stack
+    /// growth / OOM / vararg fresh body / `YieldThen`), letting the slow path run.
+    #[inline]
+    pub(in crate::protocol) fn enter_co_resume(
+        &mut self,
+        (callee, id, nargs, nresults): (usize, FnId, usize, i32),
+        savedpc: usize,
+        wrap: bool,
+    ) -> Option<(Frame, usize)> {
+        if self.exec.frames.len().saturating_add(1) >= self.limits.max_calls {
+            return None;
+        }
+        let c_calls = self.exec.c_calls;
+        if c_calls >= self.limits.max_c_calls {
+            return None;
+        }
+        let base = callee.saturating_add(1);
+        let (co, first, co_nargs) = if wrap {
+            let Function::Native(native) = self.heap.function(id) else {
+                return None;
+            };
+            let Some(&Value::Thread(co)) = native.upvals.first() else {
+                return None;
+            };
+            (co, base, nargs)
+        } else {
+            if nargs < 1 {
+                return None;
+            }
+            let Value::Thread(co) = self.get(base) else {
+                return None;
+            };
+            (co, base.saturating_add(1), nargs.saturating_sub(1))
+        };
+        let from = self.current;
+        if co == from {
+            return None;
+        }
+        let argtop = base.saturating_add(nargs);
+        let from_need = argtop.saturating_add(MIN_STACK);
+        if from_need > self.exec.stack.len() || from_need > self.limits.max_stack_slots {
+            return None;
+        }
+        let co_status = self.heap.thread(co).status;
+        match co_status {
+            ThreadStatus::Suspended => {
+                let co_thread = self.heap.thread(co);
+                let (co_lua, co_yield) = co_thread.exec.frames.top_two()?;
+                if !co_lua.has(Frame::LUA) || co_lua.has(Frame::PENDING) {
+                    return None;
+                }
+                if co_yield.has(Frame::LUA)
+                    || co_yield.has(Frame::BOUNDARY)
+                    || co_yield.has(Frame::THREAD_BASE)
+                {
+                    return None;
+                }
+                let pending = co_thread.exec.frames.top_pending_ref()?;
+                if !matches!(pending.wait, Wait::Yield) || pending.restore.is_some() {
+                    return None;
+                }
+                let co_base = co_yield.base();
+                let co_top = co_thread.exec.top;
+                let used = co_top.saturating_sub(co_base);
+                if co_nargs > MAX_C_STACK || used.saturating_add(co_nargs) > MAX_C_STACK {
+                    return None;
+                }
+                let y_func = co_yield.func();
+                let y_nresults = co_yield.nresults();
+                let co_lua = *co_lua;
+                let co_need_push = co_top.saturating_add(co_nargs).saturating_add(MIN_STACK);
+                let co_need_res = usize::try_from(y_nresults)
+                    .map_or(y_func.saturating_add(co_nargs), |w| {
+                        y_func.saturating_add(w)
+                    });
+                let co_need = co_need_push.max(co_need_res);
+                let co_window = co_lua.base().saturating_add(WINDOW);
+                if co_need > self.limits.max_stack_slots
+                    || co_need.max(co_window) > co_thread.exec.stack.len()
+                {
+                    return None;
+                }
+                // Commit on `from`: save caller pc, push normal resume/wrap frame.
+                if let Some(caller) = self.exec.frames.last_mut()
+                    && caller.has(Frame::LUA)
+                {
+                    caller.set_savedpc(savedpc);
+                }
+                self.exec.frames.push_pending(
+                    Frame::native(callee, base, from_need, nresults, id, nargs),
+                    Wait::Native(Cont::Lib(LibCont::Resume(
+                        crate::libs::coroutine::ResumeCont::new(first, wrap),
+                    ))),
+                );
+                self.exec.top = first;
+                // Transfer arguments straight into `co`'s yield result slots.
+                {
+                    let Core { exec, heap, .. } = self;
+                    let src_stack = &mut exec.stack;
+                    let co_thread = heap.thread_mut(co);
+                    let dst_stack = &mut co_thread.exec.stack;
+                    if let Ok(want) = usize::try_from(y_nresults) {
+                        if want == 1 {
+                            let v = if co_nargs >= 1 {
+                                src_stack.get(first).copied().unwrap_or_default()
+                            } else {
+                                Value::Nil
+                            };
+                            if let Some(slot) = dst_stack.get_mut(y_func) {
+                                *slot = v;
+                            }
+                        } else if want > 1 {
+                            let copy = co_nargs.min(want);
+                            for i in 0..copy {
+                                let v = src_stack
+                                    .get(first.saturating_add(i))
+                                    .copied()
+                                    .unwrap_or_default();
+                                if let Some(slot) = dst_stack.get_mut(y_func.saturating_add(i)) {
+                                    *slot = v;
+                                }
+                            }
+                            if let Some(tail) = dst_stack
+                                .get_mut(y_func.saturating_add(copy)..y_func.saturating_add(want))
+                            {
+                                tail.fill(Value::Nil);
+                            }
+                        }
+                        co_thread.exec.top = co_lua.top();
+                    } else {
+                        for i in 0..co_nargs {
+                            let v = src_stack
+                                .get(first.saturating_add(i))
+                                .copied()
+                                .unwrap_or_default();
+                            if let Some(slot) = dst_stack.get_mut(y_func.saturating_add(i)) {
+                                *slot = v;
+                            }
+                        }
+                        co_thread.exec.top = y_func.saturating_add(co_nargs);
+                    }
+                    // Clear consumed argument slots on `from` so a later fast
+                    // yield with `r_nresults == 0` never re-roots them when
+                    // `from`'s frame top is restored.
+                    if let Some(consumed) = src_stack.get_mut(first..first.saturating_add(co_nargs))
+                    {
+                        consumed.fill(Value::Nil);
+                    }
+                    co_thread.exec.frames.pop();
+                    let next_c = c_calls.saturating_add(1);
+                    co_thread.exec.c_calls = next_c;
+                    co_thread.exec.base_c_calls = next_c;
+                    co_thread.exec.resume_calls = next_c;
+                    co_thread.exec.epoch = co_thread.exec.epoch.wrapping_add(1);
+                    co_thread.status = ThreadStatus::Running;
+                    co_thread.resumer = Some(from);
+                }
+                self.heap.thread_mut(from).status = ThreadStatus::Normal;
+                self.switch_to(co);
+                Some((co_lua, co_lua.savedpc()))
+            }
+            ThreadStatus::Fresh => {
+                if 1usize >= self.limits.max_calls {
+                    return None;
+                }
+                let co_thread = self.heap.thread(co);
+                if co_thread.exec.top != 1 || !co_thread.exec.frames.is_empty() {
+                    return None;
+                }
+                if co_nargs > MAX_C_STACK || 1usize.saturating_add(co_nargs) > MAX_C_STACK {
+                    return None;
+                }
+                let Value::Function(co_fn) = co_thread.exec.stack.first().copied()? else {
+                    return None;
+                };
+                let co_stack_len = co_thread.exec.stack.len();
+                let Function::Lua(co_lua_cl) = self.heap.function(co_fn) else {
+                    return None;
+                };
+                let co_proto_id = co_lua_cl.proto_id;
+                let co_proto = self.heap.proto(co_proto_id);
+                if co_proto.is_vararg {
+                    return None;
+                }
+                let numparams = usize::from(co_proto.numparams);
+                let maxstack = usize::from(co_proto.maxstacksize);
+                let argtop_co = 1usize.saturating_add(co_nargs.max(numparams));
+                let need = argtop_co
+                    .saturating_add(numparams)
+                    .saturating_add(maxstack)
+                    .saturating_add(MIN_STACK);
+                if need > self.limits.max_stack_slots {
+                    return None;
+                }
+                let push_need = 1usize.saturating_add(co_nargs).saturating_add(MIN_STACK);
+                let after_push = if push_need > co_stack_len {
+                    crate::vm::grown_len(co_stack_len, push_need, self.limits.max_stack_slots)
+                } else {
+                    co_stack_len
+                };
+                let physical = need.max(1usize.saturating_add(WINDOW));
+                let grown = if physical > after_push {
+                    crate::vm::grown_len(
+                        after_push,
+                        physical,
+                        self.limits.max_stack_slots.saturating_add(WINDOW),
+                    )
+                } else {
+                    after_push
+                };
+                let extra_bytes = grown.saturating_sub(co_stack_len).saturating_mul(16);
+                if extra_bytes > 0 {
+                    if !self.heap.budget.would_fit(extra_bytes) {
+                        return None;
+                    }
+                    if self.heap.charge_external(extra_bytes).is_err() {
+                        return None;
+                    }
+                }
+                // Commit on `from`: save caller pc, push normal resume/wrap frame.
+                if let Some(caller) = self.exec.frames.last_mut()
+                    && caller.has(Frame::LUA)
+                {
+                    caller.set_savedpc(savedpc);
+                }
+                self.exec.frames.push_pending(
+                    Frame::native(callee, base, from_need, nresults, id, nargs),
+                    Wait::Native(Cont::Lib(LibCont::Resume(
+                        crate::libs::coroutine::ResumeCont::new(first, wrap),
+                    ))),
+                );
+                self.exec.top = first;
+                let frame_top = 1usize.saturating_add(maxstack);
+                let mut frame = Frame::lua(0, 1, frame_top, MULTRET, co_fn, co_proto_id);
+                frame.set(Frame::THREAD_BASE);
+                {
+                    let Core { exec, heap, .. } = self;
+                    let src_stack = &mut exec.stack;
+                    let co_thread = heap.thread_mut(co);
+                    let dst_stack = &mut co_thread.exec.stack;
+                    if grown > co_stack_len {
+                        dst_stack.resize(grown, Value::Nil);
+                    }
+                    let copy = co_nargs.min(numparams);
+                    for i in 0..copy {
+                        let v = src_stack
+                            .get(first.saturating_add(i))
+                            .copied()
+                            .unwrap_or_default();
+                        if let Some(slot) = dst_stack.get_mut(1usize.saturating_add(i)) {
+                            *slot = v;
+                        }
+                    }
+                    if let Some(consumed) = src_stack.get_mut(first..first.saturating_add(co_nargs))
+                    {
+                        consumed.fill(Value::Nil);
+                    }
+                    let nil_end = frame_top.min(co_stack_len);
+                    if let Some(tail) = dst_stack.get_mut(1usize.saturating_add(copy)..nil_end) {
+                        tail.fill(Value::Nil);
+                    }
+                    co_thread.exec.frames.push(frame);
+                    co_thread.exec.top = frame_top;
+                    let next_c = c_calls.saturating_add(1);
+                    co_thread.exec.c_calls = next_c;
+                    co_thread.exec.base_c_calls = next_c;
+                    co_thread.exec.resume_calls = next_c;
+                    co_thread.exec.epoch = co_thread.exec.epoch.wrapping_add(1);
+                    co_thread.status = ThreadStatus::Running;
+                    co_thread.resumer = Some(from);
+                }
+                self.heap.thread_mut(from).status = ThreadStatus::Normal;
+                self.switch_to(co);
+                Some((frame, 0))
+            }
+            _ => None,
+        }
+    }
+
+    /// Fast `CALL` of `coroutine.yield` directly from the Lua dispatch loop:
+    /// pushes the normal `yield` native frame with `Wait::Yield` on `self`
+    /// (preserving `debug.info`/`debug.traceback` while suspended), copies
+    /// yielded values directly into the resumer's result slots, pops the
+    /// resumer's `resume`/`wrap` frame, switches threads, and returns
+    /// `(resumer_lua_frame, pc)`. Returns `None` without mutating state on any
+    /// edge case (non-yieldable, main thread, stack growth, `MAX_C_STACK`,
+    /// non-resume requester), letting the slow path run.
+    #[inline]
+    pub(in crate::protocol) fn enter_co_yield(
+        &mut self,
+        (callee, id, nargs, nresults): (usize, FnId, usize, i32),
+        savedpc: usize,
+    ) -> Option<(Frame, usize)> {
+        if !self.yieldable() {
+            return None;
+        }
+        if self.exec.frames.len().saturating_add(1) >= self.limits.max_calls {
+            return None;
+        }
+        let co = self.current;
+        let resumer = self.heap.thread(co).resumer?;
+        let y_base = callee.saturating_add(1);
+        let y_argtop = y_base.saturating_add(nargs);
+        let y_need = y_argtop.saturating_add(MIN_STACK);
+        if y_need > self.exec.stack.len() || y_need > self.limits.max_stack_slots {
+            return None;
+        }
+        let resumer_thread = self.heap.thread(resumer);
+        let (resumer_lua, resumer_resume) = resumer_thread.exec.frames.top_two()?;
+        if !resumer_lua.has(Frame::LUA) || resumer_lua.has(Frame::PENDING) {
+            return None;
+        }
+        if resumer_resume.has(Frame::LUA)
+            || resumer_resume.has(Frame::BOUNDARY)
+            || resumer_resume.has(Frame::THREAD_BASE)
+        {
+            return None;
+        }
+        let pending = resumer_thread.exec.frames.top_pending_ref()?;
+        if pending.restore.is_some() {
+            return None;
+        }
+        let Wait::Native(Cont::Lib(LibCont::Resume(cont))) = &pending.wait else {
+            return None;
+        };
+        let (_at, wrap) = cont.parts();
+        let r_top = resumer_thread.exec.top;
+        let need_c = nargs.saturating_add(1);
+        if need_c > MIN_STACK {
+            let r_base = resumer_resume.base();
+            if need_c > MAX_C_STACK
+                || r_top.saturating_sub(r_base).saturating_add(need_c) > MAX_C_STACK
+            {
+                return None;
+            }
+        }
+        let r_func = resumer_resume.func();
+        let r_nresults = resumer_resume.nresults();
+        let resumer_lua = *resumer_lua;
+        let r_need_push = r_top.saturating_add(nargs).saturating_add(MIN_STACK);
+        let out_n = if wrap { nargs } else { nargs.saturating_add(1) };
+        let r_need_res = usize::try_from(r_nresults)
+            .map_or(r_func.saturating_add(out_n), |w| r_func.saturating_add(w));
+        let r_need = r_need_push.max(r_need_res);
+        let r_window = resumer_lua.base().saturating_add(WINDOW);
+        if r_need > self.limits.max_stack_slots
+            || r_need.max(r_window) > resumer_thread.exec.stack.len()
+        {
+            return None;
+        }
+        // Commit on `co`: save Lua frame pc, push `yield` frame with `Wait::Yield`.
+        if let Some(caller) = self.exec.frames.last_mut()
+            && caller.has(Frame::LUA)
+        {
+            caller.set_savedpc(savedpc);
+        }
+        self.exec.frames.push_pending(
+            Frame::native(callee, y_base, y_need, nresults, id, nargs),
+            Wait::Yield,
+        );
+        self.exec.top = y_base;
+        // Transfer yielded values directly into `resumer`'s result slots.
+        {
+            let Core { exec, heap, .. } = self;
+            let src_stack = &mut exec.stack;
+            let resumer_thread = heap.thread_mut(resumer);
+            let dst_stack = &mut resumer_thread.exec.stack;
+            if let Ok(want) = usize::try_from(r_nresults) {
+                if !wrap {
+                    if want >= 1 {
+                        if let Some(slot) = dst_stack.get_mut(r_func) {
+                            *slot = Value::Boolean(true);
+                        }
+                        let dst0 = r_func.saturating_add(1);
+                        let copy = nargs.min(want.saturating_sub(1));
+                        for i in 0..copy {
+                            let v = src_stack
+                                .get(y_base.saturating_add(i))
+                                .copied()
+                                .unwrap_or_default();
+                            if let Some(slot) = dst_stack.get_mut(dst0.saturating_add(i)) {
+                                *slot = v;
+                            }
+                        }
+                        if let Some(tail) = dst_stack
+                            .get_mut(dst0.saturating_add(copy)..r_func.saturating_add(want))
+                        {
+                            tail.fill(Value::Nil);
+                        }
+                    }
+                } else if want == 1 {
+                    let v = if nargs >= 1 {
+                        src_stack.get(y_base).copied().unwrap_or_default()
+                    } else {
+                        Value::Nil
+                    };
+                    if let Some(slot) = dst_stack.get_mut(r_func) {
+                        *slot = v;
+                    }
+                } else if want > 1 {
+                    let copy = nargs.min(want);
+                    for i in 0..copy {
+                        let v = src_stack
+                            .get(y_base.saturating_add(i))
+                            .copied()
+                            .unwrap_or_default();
+                        if let Some(slot) = dst_stack.get_mut(r_func.saturating_add(i)) {
+                            *slot = v;
+                        }
+                    }
+                    if let Some(tail) =
+                        dst_stack.get_mut(r_func.saturating_add(copy)..r_func.saturating_add(want))
+                    {
+                        tail.fill(Value::Nil);
+                    }
+                }
+                resumer_thread.exec.top = resumer_lua.top();
+            } else if !wrap {
+                if let Some(slot) = dst_stack.get_mut(r_func) {
+                    *slot = Value::Boolean(true);
+                }
+                let dst0 = r_func.saturating_add(1);
+                for i in 0..nargs {
+                    let v = src_stack
+                        .get(y_base.saturating_add(i))
+                        .copied()
+                        .unwrap_or_default();
+                    if let Some(slot) = dst_stack.get_mut(dst0.saturating_add(i)) {
+                        *slot = v;
+                    }
+                }
+                resumer_thread.exec.top = dst0.saturating_add(nargs);
+            } else {
+                for i in 0..nargs {
+                    let v = src_stack
+                        .get(y_base.saturating_add(i))
+                        .copied()
+                        .unwrap_or_default();
+                    if let Some(slot) = dst_stack.get_mut(r_func.saturating_add(i)) {
+                        *slot = v;
+                    }
+                }
+                resumer_thread.exec.top = r_func.saturating_add(nargs);
+            }
+            // Clear consumed yield slots on `co` so a subsequent fast resume
+            // with `y_nresults == 0` never re-roots them when `co`'s top is restored.
+            if let Some(consumed) = src_stack.get_mut(y_base..y_base.saturating_add(nargs)) {
+                consumed.fill(Value::Nil);
+            }
+            resumer_thread.exec.frames.pop();
+            resumer_thread.status = ThreadStatus::Running;
+        }
+        {
+            let co_thread = self.heap.thread_mut(co);
+            co_thread.status = ThreadStatus::Suspended;
+            co_thread.resumer = None;
+        }
+        self.switch_to(resumer);
+        self.safepoint();
+        Some((resumer_lua, resumer_lua.savedpc()))
+    }
+
     /// The running thread's function returned its results to `func ..`.
-    pub(crate) fn thread_finished(&mut self, func: usize) -> VmResult<Flow> {
+    /// When the resumer is waiting on `coroutine.resume` or a wrap closure,
+    /// pops its frame and moves its results into place so [`Core::deliver`]
+    /// continues iteratively without recursing on the Rust stack.
+    pub(in crate::protocol) fn finish_thread_step(
+        &mut self,
+        func: usize,
+    ) -> VmResult<ThreadFinish> {
         let co = self.current;
         let n = self.exec.top.saturating_sub(func);
         let Some(resumer) = self.heap.thread(co).resumer else {
             self.heap.thread_mut(co).status = ThreadStatus::Finished;
-            return Ok(Flow::Exit(Exit::Finished));
+            return Ok(ThreadFinish::Flow(Flow::Exit(Exit::Finished)));
         };
         self.heap.thread_mut(co).resumer = None;
         self.switch_to(resumer);
@@ -418,11 +906,47 @@ impl Core {
             self.heap.thread_mut(co).status = ThreadStatus::Fresh;
             return Err(throw);
         }
-        // C++ moves the results out, leaving the dead thread empty.
-        let thread = self.heap.thread_mut(co);
-        thread.status = ThreadStatus::Finished;
-        thread.exec.top = 0;
-        self.ready_requester(Outcome::Ok)
+        // C++ moves the results out, leaving the dead thread empty. Release
+        // its stack back to the pool right away (keeping `globals`) and
+        // credit its external bytes so short-lived coroutines do not hold
+        // dead stack debt until the next sweep.
+        let recycled = {
+            let thread = self.heap.thread_mut(co);
+            thread.status = ThreadStatus::Finished;
+            thread.exec.top = 0;
+            if thread.exec.frames.is_empty() && thread.exec.open_upvals.is_empty() {
+                let exec = mem::take(&mut thread.exec);
+                thread.exec.globals = exec.globals;
+                Some(exec)
+            } else {
+                None
+            }
+        };
+        if let Some(exec) = recycled {
+            self.heap
+                .credit_external(exec.stack.len().saturating_mul(16));
+            self.heap.recycle_exec(exec);
+        }
+        if let Some(pending) = self.exec.frames.top_pending()
+            && let Wait::Native(Cont::Lib(LibCont::Resume(cont))) = &pending.wait
+        {
+            let (at, wrap) = cont.parts();
+            let count = self.exec.top.saturating_sub(at);
+            let Some((done, pending)) = self.exec.frames.pop() else {
+                return Ok(ThreadFinish::Flow(Flow::Exit(Exit::Returned)));
+            };
+            let res_func = done.func();
+            if wrap {
+                self.move_results(res_func, at, count, done.nresults())?;
+            } else {
+                self.copy_slots(at, res_func.saturating_add(1), count);
+                self.set(res_func, Value::Boolean(true));
+                self.move_results(res_func, res_func, count.saturating_add(1), done.nresults())?;
+            }
+            self.safepoint();
+            return Ok(ThreadFinish::Popped(done, pending));
+        }
+        self.ready_requester(Outcome::Ok).map(ThreadFinish::Flow)
     }
 
     /// An error no frame of the running coroutine catches: it dies, and its
@@ -455,6 +979,7 @@ impl Core {
         }
         self.heap
             .credit_external(exec.stack.len().saturating_mul(16));
+        self.heap.recycle_exec(exec);
         let thread = self.heap.thread_mut(co);
         thread.status = ThreadStatus::Finished;
         thread.resumer = None;

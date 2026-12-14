@@ -719,9 +719,9 @@ impl Core {
                             set_r!(
                                 $a,
                                 Value::Vector([
-                                    (x0 / x1).floor(),
-                                    (y0 / y1).floor(),
-                                    (z0 / z1).floor(),
+                                    crate::meta::vidiv(x0, x1),
+                                    crate::meta::vidiv(y0, y1),
+                                    crate::meta::vidiv(z0, z1),
                                 ])
                             );
                             continue;
@@ -731,9 +731,9 @@ impl Core {
                             set_r!(
                                 $a,
                                 Value::Vector([
-                                    (x0 / n).floor(),
-                                    (y0 / n).floor(),
-                                    (z0 / n).floor(),
+                                    crate::meta::vidiv(x0, n),
+                                    crate::meta::vidiv(y0, n),
+                                    crate::meta::vidiv(z0, n),
                                 ])
                             );
                             continue;
@@ -743,9 +743,9 @@ impl Core {
                             set_r!(
                                 $a,
                                 Value::Vector([
-                                    (n / x0).floor(),
-                                    (n / y0).floor(),
-                                    (n / z0).floor(),
+                                    crate::meta::vidiv(n, x0),
+                                    crate::meta::vidiv(n, y0),
+                                    crate::meta::vidiv(n, z0),
                                 ])
                             );
                             continue;
@@ -1416,7 +1416,6 @@ impl Core {
                             proto_id: child_id,
                             env: env_id,
                             upvals: Upvals::nil(nups),
-                            preload: false,
                         };
                         let f = self.heap.new_function(Function::Lua(closure_value))?;
                         // As upstream: the closure is in its register before the
@@ -1477,7 +1476,6 @@ impl Core {
                             && let Function::Lua(kc) = self.heap.function(kid)
                             && kc.env == env_id
                             && kc.upvals.is_empty()
-                            && !kc.preload
                         {
                             set_r!(a, Value::Function(kid));
                             continue;
@@ -1487,7 +1485,9 @@ impl Core {
                             return Err(self.runtime_error("invalid closure constant"));
                         };
                         let (kproto_id, kenv, nups, kpreload) = match self.heap.function(kid) {
-                            Function::Lua(kc) => (kc.proto_id, kc.env, kc.upvals.len(), kc.preload),
+                            Function::Lua(kc) => {
+                                (kc.proto_id, kc.env, kc.upvals.len(), kc.upvals.is_preload())
+                            }
                             Function::Native(_) => {
                                 return Err(self.runtime_error("invalid closure constant"));
                             }
@@ -1497,12 +1497,17 @@ impl Core {
                                 proto_id: kproto_id,
                                 env: env_id,
                                 upvals: Upvals::nil(nups),
-                                preload: false,
                             };
                             vm.heap.new_function(Function::Lua(c))
                         };
                         let mut ncl = if kenv == env_id { kid } else { fresh(self)? };
                         set_reg!(a, Value::Function(ncl));
+                        if ncl == kid
+                            && kpreload
+                            && let Function::Lua(c) = self.heap.function_mut_if(ncl, false)
+                        {
+                            c.upvals.materialize_preload();
+                        }
                         let mut ui = 0usize;
                         while ui < nups {
                             let capture = code.get(pc.saturating_add(ui)).copied().unwrap_or(0);
@@ -1528,12 +1533,6 @@ impl Core {
                                 *slot = uv;
                             }
                             ui = ui.saturating_add(1);
-                        }
-                        if ncl == kid
-                            && kpreload
-                            && let Function::Lua(c) = self.heap.function_mut_if(ncl, false)
-                        {
-                            c.preload = false;
                         }
                         pc = pc.saturating_add(nups);
                         if ncl != kid {
@@ -1709,9 +1708,14 @@ impl Core {
                                         continue;
                                     }
                                     NativeFn::Format(_) => {
-                                        let epoch_before = self.heap.alloc_epoch();
+                                        let need = callee
+                                            .saturating_add(1)
+                                            .saturating_add(nargs)
+                                            .saturating_add(MIN_STACK);
                                         if self.exec.frames.len().saturating_add(1)
                                             < self.limits.max_calls
+                                            && need <= self.exec.stack.len()
+                                            && need <= self.limits.max_stack_slots
                                             && let Some(str_id) = crate::libs::string::format_fast(
                                                 self, callee, nargs,
                                             )
@@ -1731,16 +1735,20 @@ impl Core {
                                                 self.set(callee, Value::String(str_id));
                                                 self.exec.top = callee.saturating_add(1);
                                             }
-                                            if self.heap.alloc_epoch() != epoch_before {
-                                                self.safepoint();
-                                            }
+                                            self.safepoint();
                                             regs = window!();
                                             continue;
                                         }
                                     }
                                     NativeFn::Sort(_) => {
+                                        let need = callee
+                                            .saturating_add(1)
+                                            .saturating_add(nargs)
+                                            .saturating_add(MIN_STACK);
                                         if self.exec.frames.len().saturating_add(1)
                                             < self.limits.max_calls
+                                            && need <= self.exec.stack.len()
+                                            && need <= self.limits.max_stack_slots
                                             && crate::libs::sort::sort_fast(self, callee, nargs)
                                                 .is_some()
                                         {
@@ -1755,6 +1763,7 @@ impl Core {
                                             } else {
                                                 self.exec.top = callee;
                                             }
+                                            self.safepoint();
                                             regs = window!();
                                             continue;
                                         }
@@ -1763,13 +1772,69 @@ impl Core {
                                         if nargs >= 1
                                             && let Value::Function(f) =
                                                 self.get(callee.saturating_add(1))
-                                            && matches!(self.heap.function(f), Function::Lua(_))
+                                            && let Function::Lua(lua) = self.heap.function(f)
                                         {
-                                            sync_pc!();
-                                            self.exec.top =
-                                                callee.saturating_add(1).saturating_add(nargs);
-                                            self.enter_pcall(callee, id, nargs, nresults)?;
-                                            continue 'frame;
+                                            let proto_id = lua.proto_id;
+                                            let callee_env = lua.env;
+                                            let callee_proto = protos.get(proto_id);
+                                            let frame = self.enter_pcall(
+                                                (callee, id, nargs, nresults),
+                                                (f, proto_id),
+                                                callee_proto,
+                                                pc,
+                                            )?;
+                                            switch_to!(frame, callee_proto, callee_env, 0);
+                                            regs = window!();
+                                            continue;
+                                        }
+                                    }
+                                    NativeFn::CoResume(_) => {
+                                        if let Some((frame, next_pc)) = self.enter_co_resume(
+                                            (callee, id, nargs, nresults),
+                                            pc,
+                                            false,
+                                        ) {
+                                            let co_env = self.closure_env(frame.closure);
+                                            switch_to!(
+                                                frame,
+                                                protos.get(frame.lua_proto()),
+                                                co_env,
+                                                next_pc
+                                            );
+                                            regs = window!();
+                                            continue;
+                                        }
+                                    }
+                                    NativeFn::CoWrap(_) => {
+                                        if let Some((frame, next_pc)) = self.enter_co_resume(
+                                            (callee, id, nargs, nresults),
+                                            pc,
+                                            true,
+                                        ) {
+                                            let co_env = self.closure_env(frame.closure);
+                                            switch_to!(
+                                                frame,
+                                                protos.get(frame.lua_proto()),
+                                                co_env,
+                                                next_pc
+                                            );
+                                            regs = window!();
+                                            continue;
+                                        }
+                                    }
+                                    NativeFn::CoYield(_) => {
+                                        if let Some((frame, next_pc)) =
+                                            self.enter_co_yield((callee, id, nargs, nresults), pc)
+                                        {
+                                            let resumer_env = self.closure_env(frame.closure);
+                                            switch_to!(
+                                                frame,
+                                                protos.get(frame.lua_proto()),
+                                                resumer_env,
+                                                next_pc
+                                            );
+                                            regs = window!();
+                                            continue;
                                         }
                                     }
                                     NativeFn::Resumable(_) | NativeFn::HostFull(..) => {}
@@ -1856,9 +1921,14 @@ impl Core {
                                         continue;
                                     }
                                     NativeFn::Format(_) => {
-                                        let epoch_before = self.heap.alloc_epoch();
+                                        let need = callee
+                                            .saturating_add(1)
+                                            .saturating_add(nargs)
+                                            .saturating_add(MIN_STACK);
                                         if self.exec.frames.len().saturating_add(1)
                                             < self.limits.max_calls
+                                            && need <= self.exec.stack.len()
+                                            && need <= self.limits.max_stack_slots
                                             && let Some(str_id) = crate::libs::string::format_fast(
                                                 self, callee, nargs,
                                             )
@@ -1878,16 +1948,20 @@ impl Core {
                                                 self.set(callee, Value::String(str_id));
                                                 self.exec.top = callee.saturating_add(1);
                                             }
-                                            if self.heap.alloc_epoch() != epoch_before {
-                                                self.safepoint();
-                                            }
+                                            self.safepoint();
                                             regs = window!();
                                             continue;
                                         }
                                     }
                                     NativeFn::Sort(_) => {
+                                        let need = callee
+                                            .saturating_add(1)
+                                            .saturating_add(nargs)
+                                            .saturating_add(MIN_STACK);
                                         if self.exec.frames.len().saturating_add(1)
                                             < self.limits.max_calls
+                                            && need <= self.exec.stack.len()
+                                            && need <= self.limits.max_stack_slots
                                             && crate::libs::sort::sort_fast(self, callee, nargs)
                                                 .is_some()
                                         {
@@ -1902,6 +1976,7 @@ impl Core {
                                             } else {
                                                 self.exec.top = callee;
                                             }
+                                            self.safepoint();
                                             regs = window!();
                                             continue;
                                         }
@@ -1910,13 +1985,69 @@ impl Core {
                                         if nargs >= 1
                                             && let Value::Function(f) =
                                                 self.get(callee.saturating_add(1))
-                                            && matches!(self.heap.function(f), Function::Lua(_))
+                                            && let Function::Lua(lua) = self.heap.function(f)
                                         {
-                                            sync_pc!();
-                                            self.exec.top =
-                                                callee.saturating_add(1).saturating_add(nargs);
-                                            self.enter_pcall(callee, id, nargs, nresults)?;
-                                            continue 'frame;
+                                            let proto_id = lua.proto_id;
+                                            let callee_env = lua.env;
+                                            let callee_proto = protos.get(proto_id);
+                                            let frame = self.enter_pcall(
+                                                (callee, id, nargs, nresults),
+                                                (f, proto_id),
+                                                callee_proto,
+                                                pc,
+                                            )?;
+                                            switch_to!(frame, callee_proto, callee_env, 0);
+                                            regs = window!();
+                                            continue;
+                                        }
+                                    }
+                                    NativeFn::CoResume(_) => {
+                                        if let Some((frame, next_pc)) = self.enter_co_resume(
+                                            (callee, id, nargs, nresults),
+                                            pc,
+                                            false,
+                                        ) {
+                                            let co_env = self.closure_env(frame.closure);
+                                            switch_to!(
+                                                frame,
+                                                protos.get(frame.lua_proto()),
+                                                co_env,
+                                                next_pc
+                                            );
+                                            regs = window!();
+                                            continue;
+                                        }
+                                    }
+                                    NativeFn::CoWrap(_) => {
+                                        if let Some((frame, next_pc)) = self.enter_co_resume(
+                                            (callee, id, nargs, nresults),
+                                            pc,
+                                            true,
+                                        ) {
+                                            let co_env = self.closure_env(frame.closure);
+                                            switch_to!(
+                                                frame,
+                                                protos.get(frame.lua_proto()),
+                                                co_env,
+                                                next_pc
+                                            );
+                                            regs = window!();
+                                            continue;
+                                        }
+                                    }
+                                    NativeFn::CoYield(_) => {
+                                        if let Some((frame, next_pc)) =
+                                            self.enter_co_yield((callee, id, nargs, nresults), pc)
+                                        {
+                                            let resumer_env = self.closure_env(frame.closure);
+                                            switch_to!(
+                                                frame,
+                                                protos.get(frame.lua_proto()),
+                                                resumer_env,
+                                                next_pc
+                                            );
+                                            regs = window!();
+                                            continue;
                                         }
                                     }
                                     NativeFn::Resumable(_) | NativeFn::HostFull(..) => {}
@@ -1993,7 +2124,23 @@ impl Core {
                         self.move_results(done.func(), ra, n, done.nresults())?;
                         match self.deliver(done, pending)? {
                             Flow::Exit(exit) => return Ok(exit),
-                            Flow::Inline | Flow::Continue => continue 'frame,
+                            Flow::Inline => {
+                                if let Some(caller) = self.exec.frames.last().copied()
+                                    && caller.has(Frame::LUA)
+                                {
+                                    let caller_env = self.closure_env(caller.closure);
+                                    switch_to!(
+                                        caller,
+                                        protos.get(caller.lua_proto()),
+                                        caller_env,
+                                        caller.savedpc()
+                                    );
+                                    regs = window!();
+                                    continue;
+                                }
+                                continue 'frame;
+                            }
+                            Flow::Continue => continue 'frame,
                         }
                     }
                     op::JUMP => {

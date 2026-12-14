@@ -1637,3 +1637,1064 @@ fn table_sort_fast_handles_nan_neg_zero_strings_and_readonly_empty() -> TestResu
     }
     Ok(())
 }
+
+#[test]
+fn coroutine_fast_yield_preserves_debug_traceback_info_and_pcall_unwind() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let mut vm = Vm::new()?;
+    let co_lib: Table = vm.globals()?.get(&mut vm, "coroutine")?;
+    let co_create: Function = co_lib.get(&mut vm, "create")?;
+    let co_resume: Function = co_lib.get(&mut vm, "resume")?;
+    let co_yield: Function = co_lib.get(&mut vm, "yield")?;
+    let pcall_fn: Function = vm.globals()?.get(&mut vm, "pcall")?;
+    let debug_lib: Table = vm.globals()?.get(&mut vm, "debug")?;
+    let dbg_info: Function = debug_lib.get(&mut vm, "info")?;
+    let dbg_tb: Function = debug_lib.get(&mut vm, "traceback")?;
+
+    // Inner Lua function: `local r = coroutine.yield(x); return r + 10`
+    // Globals/args: r0 = coroutine.yield, r1 = x.
+    // CALL r0, b=2 (1 arg), c=2 (1 result) -> r0 = resume arg
+    // ADDK r0, r0, k0 (10.0) -> RETURN r0, b=2 (1 result)
+    let mut k_ten = vec![crate::bytecode::tag::CONSTANT_NUMBER];
+    k_ten.extend_from_slice(&10.0f64.to_le_bytes());
+    let inner_chunk = v3_chunk(
+        &[],
+        4,
+        2,
+        &[
+            insn_abc(op::CALL, 0, 2, 2),
+            insn_abc(op::ADDK, 0, 0, 0),
+            insn_abc(op::RETURN, 0, 2, 0),
+        ],
+        &k_ten,
+        1,
+    );
+    let inner_fn = vm.load(b"yield_inner", &inner_chunk)?;
+
+    // Coroutine body: `local ok, v = pcall(inner, yield_fn, x); return ok, v`
+    // Params: r0 = pcall, r1 = inner, r2 = yield_fn, r3 = x.
+    // CALL r0, b=4 (3 args), c=3 (2 results -> r0, r1)
+    // RETURN r0, b=3 (2 results)
+    let body_chunk = v3_chunk(
+        &[],
+        6,
+        4,
+        &[insn_abc(op::CALL, 0, 4, 3), insn_abc(op::RETURN, 0, 3, 0)],
+        &[],
+        0,
+    );
+    let body_fn = vm.load(b"pcall_yield_body", &body_chunk)?;
+
+    // Driver: `return resume_fn(co, a1, a2, a3, a4)` via `op::CALL` so `CoResume` fast path runs.
+    // Params: r0 = resume_fn, r1 = co, r2..r5 = args (5 args to resume -> b=6, c=0 MULTRET)
+    let resume5_chunk = v3_chunk(
+        &[],
+        8,
+        6,
+        &[insn_abc(op::CALL, 0, 6, 0), insn_abc(op::RETURN, 0, 0, 0)],
+        &[],
+        0,
+    );
+    let resume5 = vm.load(b"resume5_driver", &resume5_chunk)?;
+
+    // Driver 2: `return resume_fn(co, val)` (2 args to resume -> b=3, c=0 MULTRET)
+    let resume2_chunk = v3_chunk(
+        &[],
+        6,
+        3,
+        &[insn_abc(op::CALL, 0, 3, 0), insn_abc(op::RETURN, 0, 0, 0)],
+        &[],
+        0,
+    );
+    let resume2 = vm.load(b"resume2_driver", &resume2_chunk)?;
+
+    // Outer Lua wrapper `outer(f, ...) -> return f(...)` so the inner Lua
+    // driver frame has `!Frame::PENDING` and exercises the direct
+    // `enter_co_yield` fast path (not only the `BOUNDARY` fallback).
+    let wrap_call_chunk = v3_chunk(
+        &[],
+        10,
+        7,
+        &[insn_abc(op::CALL, 0, 7, 0), insn_abc(op::RETURN, 0, 0, 0)],
+        &[],
+        0,
+    );
+    let wrap_call = vm.load(b"outer_driver", &wrap_call_chunk)?;
+
+    // Create coroutine and run first resume -> yields `7.0` from inside `pcall`.
+    let co: crate::Thread = co_create.call(&mut vm, &body_fn)?;
+    let first: crate::MultiValue = wrap_call.call(
+        &mut vm,
+        (
+            &resume5, &co_resume, &co, &pcall_fn, &inner_fn, &co_yield, 7.0f64,
+        ),
+    )?;
+    check(first.len() == 2, "first resume returns ok, yielded")?;
+    check(
+        matches!(first.0.first(), Some(Value::Boolean(true))),
+        "first resume succeeded",
+    )?;
+    check(
+        matches!(first.0.get(1), Some(Value::Number(n)) if *n == 7.0),
+        "yielded value is 7",
+    )?;
+
+    // While suspended after fast `enter_co_yield`, `debug.info(co, 0, "n")`
+    // must see `yield`, and `debug.traceback(co)` must include `yield_inner`
+    // and `pcall_yield_body`.
+    let (level0_fn, level0_name): (Function, crate::LuaString) =
+        dbg_info.call(&mut vm, (&co, 0i64, "fn"))?;
+    check(
+        level0_name.as_bytes(&vm)? == b"yield",
+        "level 0 while suspended must be coroutine.yield",
+    )?;
+    let _ = level0_fn;
+    let tb: crate::LuaString = dbg_tb.call(&mut vm, &co)?;
+    let tb_bytes = tb.as_bytes(&vm)?;
+    check(
+        tb_bytes
+            .windows(b"yield_inner".len())
+            .any(|w| w == b"yield_inner"),
+        "traceback contains yield_inner",
+    )?;
+    check(
+        tb_bytes
+            .windows(b"pcall_yield_body".len())
+            .any(|w| w == b"pcall_yield_body"),
+        "traceback contains pcall_yield_body",
+    )?;
+
+    // Second resume passes `32.0` -> inner returns `42.0` through `pcall` -> body returns `true, 42.0`.
+    let second: crate::MultiValue = resume2.call(&mut vm, (&co_resume, &co, 32.0f64))?;
+    check(second.len() == 3, "second resume returns true, true, 42")?;
+    check(
+        matches!(second.0.first(), Some(Value::Boolean(true))),
+        "resume ok",
+    )?;
+    check(
+        matches!(second.0.get(1), Some(Value::Boolean(true))),
+        "pcall ok",
+    )?;
+    check(
+        matches!(second.0.get(2), Some(Value::Number(n)) if *n == 42.0),
+        "pcall result is 42",
+    )?;
+    check(vm.accounting_drift() == 0, "no drift")
+}
+
+#[test]
+fn coroutine_exec_pooling_and_accounting_drift_zero() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let mut vm = Vm::new()?;
+    let co_lib: Table = vm.globals()?.get(&mut vm, "coroutine")?;
+    let co_create: Function = co_lib.get(&mut vm, "create")?;
+    let co_resume: Function = co_lib.get(&mut vm, "resume")?;
+    let co_wrap: Function = co_lib.get(&mut vm, "wrap")?;
+    let co_yield: Function = co_lib.get(&mut vm, "yield")?;
+    let co_close: Function = co_lib.get(&mut vm, "close")?;
+
+    // Body: `local f, x = ...; f(x); return x` (call placed above live locals r0, r1).
+    let body_chunk = v3_chunk(
+        &[],
+        6,
+        2,
+        &[
+            insn_abc(op::MOVE, 2, 0, 0),
+            insn_abc(op::MOVE, 3, 1, 0),
+            insn_abc(op::CALL, 2, 2, 1),
+            insn_abc(op::RETURN, 1, 2, 0),
+        ],
+        &[],
+        0,
+    );
+    let body_fn = vm.load(b"pool_body", &body_chunk)?;
+
+    // Fast Lua caller for `wrap(yield_fn, x)` / `resume(co, yield_fn, x)`.
+    let call2_chunk = v3_chunk(
+        &[],
+        6,
+        3,
+        &[insn_abc(op::CALL, 0, 3, 0), insn_abc(op::RETURN, 0, 0, 0)],
+        &[],
+        0,
+    );
+    let call2 = vm.load(b"pool_call2", &call2_chunk)?;
+    let call3_chunk = v3_chunk(
+        &[],
+        6,
+        4,
+        &[insn_abc(op::CALL, 0, 4, 0), insn_abc(op::RETURN, 0, 0, 0)],
+        &[],
+        0,
+    );
+    let call3 = vm.load(b"pool_call3", &call3_chunk)?;
+
+    // Round 1: create, resume, yield, close half & finish half, then sweep into pool.
+    for i in 0..40i64 {
+        if i % 2 == 0 {
+            let co: crate::Thread = co_create.call(&mut vm, &body_fn)?;
+            let _: crate::MultiValue =
+                call3.call(&mut vm, (&co_resume, &co, &co_yield, i as f64))?;
+            let (closed,): (bool,) = co_close.call(&mut vm, &co)?;
+            check(closed, "coroutine.close succeeded")?;
+        } else {
+            let wrapped: Function = co_wrap.call(&mut vm, &body_fn)?;
+            let y: f64 = call2.call(&mut vm, (&wrapped, &co_yield, i as f64))?;
+            check(y == i as f64, "wrap yield value")?;
+            let done: f64 = call2.call(&mut vm, (&wrapped, &co_yield, i as f64))?;
+            check(done == i as f64, "wrap return value")?;
+        }
+    }
+    check(vm.accounting_drift() == 0, "drift 0 after round 1")?;
+
+    // Trigger incremental steps, then recreate coroutines (reusing pooled Exec buffers).
+    let _ = vm.gc_step(64);
+    check(vm.accounting_drift() == 0, "drift 0 after gc_step")?;
+
+    for i in 0..40i64 {
+        let wrapped: Function = co_wrap.call(&mut vm, &body_fn)?;
+        let y: f64 = call2.call(&mut vm, (&wrapped, &co_yield, i as f64))?;
+        check(y == i as f64, "pooled wrap yield value")?;
+        let done: f64 = call2.call(&mut vm, (&wrapped, &co_yield, i as f64))?;
+        check(done == i as f64, "pooled wrap return value")?;
+    }
+    check(vm.accounting_drift() == 0, "drift 0 after pooled round 2")?;
+
+    // Full GC drains `exec_pool` cleanly with zero drift.
+    let _ = vm.full_gc();
+    check(vm.accounting_drift() == 0, "drift 0 after full_gc")
+}
+
+#[test]
+fn coroutine_fast_resume_enforces_max_c_calls_and_iterative_finish() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let insn_ad = |o: u8, a: u8, d: i16| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(d as u16) << 16)
+    };
+    let limits = Limits {
+        max_c_calls: 12,
+        ..Limits::default()
+    };
+    let mut vm = Vm::with_limits(limits)?;
+    let co_lib: Table = vm.globals()?.get(&mut vm, "coroutine")?;
+    let co_create: Function = co_lib.get(&mut vm, "create")?;
+    let co_resume: Function = co_lib.get(&mut vm, "resume")?;
+
+    // Recursive nested coroutine:
+    // fn(self_fn, create_fn, resume_fn, depth):
+    //   if depth <= 0 then return 99 end
+    //   local co = create_fn(self_fn)
+    //   return resume_fn(co, self_fn, create_fn, resume_fn, depth - 1)
+    let mut k_bytes = vec![crate::bytecode::tag::CONSTANT_NUMBER];
+    k_bytes.extend_from_slice(&0.0f64.to_le_bytes());
+    k_bytes.push(crate::bytecode::tag::CONSTANT_NUMBER);
+    k_bytes.extend_from_slice(&1.0f64.to_le_bytes());
+    k_bytes.push(crate::bytecode::tag::CONSTANT_NUMBER);
+    k_bytes.extend_from_slice(&99.0f64.to_le_bytes());
+    let nested_chunk = v3_chunk(
+        &[],
+        12,
+        4,
+        &[
+            // r4 = 0.0; if not (r3 <= r4) goto +3 (skips aux + LOADK + RETURN)
+            insn_ad(op::LOADK, 4, 0),
+            insn_ad(op::JUMPIFNOTLE, 3, 3),
+            4,
+            // return 99.0
+            insn_ad(op::LOADK, 5, 2),
+            insn_abc(op::RETURN, 5, 2, 0),
+            // r5 = create_fn(self_fn) -> r5 = co
+            insn_abc(op::MOVE, 5, 1, 0),
+            insn_abc(op::MOVE, 6, 0, 0),
+            insn_abc(op::CALL, 5, 2, 2),
+            // r6 = resume_fn, r7 = co, r8 = self_fn, r9 = create_fn, r10 = resume_fn, r11 = depth - 1
+            insn_abc(op::MOVE, 6, 2, 0),
+            insn_abc(op::MOVE, 7, 5, 0),
+            insn_abc(op::MOVE, 8, 0, 0),
+            insn_abc(op::MOVE, 9, 1, 0),
+            insn_abc(op::MOVE, 10, 2, 0),
+            insn_abc(op::SUBK, 11, 3, 1),
+            insn_abc(op::CALL, 6, 6, 0),
+            insn_abc(op::RETURN, 6, 0, 0),
+        ],
+        &k_bytes,
+        3,
+    );
+    let nested_fn = vm.load(b"nested_co", &nested_chunk)?;
+
+    // Depth 8 fits under max_c_calls = 12 and unwinds iteratively across all 8 levels.
+    let ok_vals: crate::MultiValue =
+        nested_fn.call(&mut vm, (&nested_fn, &co_create, &co_resume, 8.0f64))?;
+    check(
+        matches!(ok_vals.0.last(), Some(Value::Number(n)) if *n == 99.0),
+        "depth 8 nested coroutine returns 99",
+    )?;
+    check(
+        ok_vals
+            .0
+            .iter()
+            .take(8)
+            .all(|v| matches!(v, Value::Boolean(true))),
+        "all 8 resume frames returned true",
+    )?;
+
+    // Depth 15 hits max_c_calls = 12 inside the innermost `coroutine.resume`,
+    // which must fall back and return `false, "C stack overflow"`.
+    let ovf_vals: crate::MultiValue =
+        nested_fn.call(&mut vm, (&nested_fn, &co_create, &co_resume, 15.0f64))?;
+    let saw_overflow = ovf_vals.0.iter().any(|v| match v {
+        Value::String(s) => s.as_bytes(&vm).is_ok_and(|b| {
+            b.windows(b"C stack overflow".len())
+                .any(|w| w == b"C stack overflow")
+        }),
+        _ => false,
+    });
+    check(
+        saw_overflow,
+        "fast resume enforces max_c_calls C stack overflow",
+    )?;
+    check(
+        vm.accounting_drift() == 0,
+        "drift 0 after nested coroutines",
+    )
+}
+
+#[test]
+fn review_regressions_sort_nil_swap_format_memory_and_stack_limit() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let insn_ad = |o: u8, a: u8, d: i16| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(d as u16) << 16)
+    };
+
+    // 1. Custom `table.sort` comparator that writes `nil` into the array before
+    // `table_swap_array` swaps it must invalidate `aboundary` so `#t` matches Luau.
+    {
+        let mut vm = Vm::new()?;
+        let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+        let sort_fn: Function = table_lib.get(&mut vm, "sort")?;
+        let t = vm.create_table()?;
+        t.raw_set(&mut vm, 1i64, 2.0f64)?;
+        t.raw_set(&mut vm, 2i64, 1.0f64)?;
+        let t_handle = t.clone();
+        let cmp = vm.create_function("nil_mut_cmp", move |vm, (a, b): (f64, f64)| {
+            t_handle.raw_set(vm, 2i64, Value::Nil)?;
+            Ok(a < b)
+        })?;
+        sort_fn.call::<_, ()>(&mut vm, (&t, &cmp))?;
+        check(
+            t.raw_len(&vm)? == 2,
+            "table.sort nil swap invalidates aboundary so #t == 2",
+        )?;
+        check(
+            matches!(t.raw_get::<_, Value>(&mut vm, 1i64)?, Value::Nil),
+            "t[1] is nil after swap",
+        )?;
+        check(
+            t.raw_get::<_, f64>(&mut vm, 2i64)? == 2.0,
+            "t[2] is 2.0 after swap",
+        )?;
+    }
+
+    // 2. `format_fast` formatting an already-interned short string under a tiny
+    // remaining memory limit must NOT falsely trip `memory_exhausted`.
+    {
+        let mut vm = Vm::new()?;
+        let str_lib: Table = vm.globals()?.get(&mut vm, "string")?;
+        let format_fn: Function = str_lib.get(&mut vm, "format")?;
+        let _keep = vm.create_string(b"1.000000")?;
+        let call2_chunk = v3_chunk(
+            &[],
+            6,
+            3,
+            &[insn_abc(op::CALL, 0, 3, 2), insn_abc(op::RETURN, 0, 2, 0)],
+            &[],
+            0,
+        );
+        let call2 = vm.load(b"fmt_tight_mem", &call2_chunk)?;
+        let fmt_s = vm.create_string(b"%f")?;
+        // Warm up the main stack once so entering `call2` does not grow the stack.
+        let _: crate::LuaString = call2.call(&mut vm, (&format_fn, &fmt_s, 1.0f64))?;
+        let used = vm.used_memory();
+        vm.set_memory_limit(Some(used.saturating_add(4)));
+        let res: crate::LuaString = call2.call(&mut vm, (&format_fn, &fmt_s, 1.0f64))?;
+        check(res.as_bytes(&vm)? == b"1.000000", "formatted 1.000000")?;
+        check(
+            !vm.memory_exhausted(),
+            "format_fast on already-interned string must not trip memory_exhausted",
+        )?;
+    }
+
+    // 3. `format_fast` must enforce `max_stack_slots` (`base + nargs + MIN_STACK`),
+    // matching `push_native` when called with many arguments.
+    {
+        let limits = Limits {
+            max_stack_slots: 107,
+            ..Limits::default()
+        };
+        let mut vm = Vm::with_limits(limits)?;
+        let str_lib: Table = vm.globals()?.get(&mut vm, "string")?;
+        let format_fn: Function = str_lib.get(&mut vm, "format")?;
+        let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+        let unpack_fn: Function = table_lib.get(&mut vm, "unpack")?;
+        let empty = vm.create_table()?;
+        let mut k_bytes = vec![crate::bytecode::tag::CONSTANT_NUMBER];
+        k_bytes.extend_from_slice(&1.0f64.to_le_bytes());
+        k_bytes.push(crate::bytecode::tag::CONSTANT_NUMBER);
+        k_bytes.extend_from_slice(&100.0f64.to_le_bytes());
+        // r0 = format_fn, r1 = "constant", r2 = unpack_fn, r3 = empty
+        // r4 = 1, r5 = 100 -> CALL r2, b=4, c=0 (MULTRET into r2..r101)
+        // CALL r0, b=0 (MULTRET args r1..r101 = 101 args), c=2
+        // RETURN r0, b=2
+        let chunk = v3_chunk(
+            &[],
+            8,
+            4,
+            &[
+                insn_ad(op::LOADK, 4, 0),
+                insn_ad(op::LOADK, 5, 1),
+                insn_abc(op::CALL, 2, 4, 0),
+                insn_abc(op::CALL, 0, 0, 2),
+                insn_abc(op::RETURN, 0, 2, 0),
+            ],
+            &k_bytes,
+            2,
+        );
+        let f = vm.load(b"fmt_stack_limit", &chunk)?;
+        let res = f.call::<_, Value>(&mut vm, (&format_fn, "constant", &unpack_fn, &empty));
+        check(
+            res.is_err(),
+            "format_fast with 101 args at max_stack_slots=107 must raise stack overflow",
+        )?;
+    }
+
+    // 4. `format_fast` `%s` enforces the same budget check as framed `format`
+    // even for short already-interned strings when allocations are blocked.
+    {
+        let mut vm = Vm::new()?;
+        let str_lib: Table = vm.globals()?.get(&mut vm, "string")?;
+        let format_fn: Function = str_lib.get(&mut vm, "format")?;
+        let fmt_s = vm.create_string(b"%s")?;
+        let hello = vm.create_string(b"hello")?;
+        let call2_chunk = v3_chunk(
+            &[],
+            6,
+            3,
+            &[insn_abc(op::CALL, 0, 3, 2), insn_abc(op::RETURN, 0, 2, 0)],
+            &[],
+            0,
+        );
+        let call2 = vm.load(b"fmt_s_budget", &call2_chunk)?;
+        let _: crate::LuaString = call2.call(&mut vm, (&format_fn, &fmt_s, &hello))?;
+        let used = vm.used_memory();
+        vm.set_memory_limit(Some(used.saturating_add(2)));
+        let res = call2.call::<_, Value>(&mut vm, (&format_fn, &fmt_s, &hello));
+        check(
+            res.is_err(),
+            "format_fast %s must match framed format budget error on 5-byte append with 2-byte budget",
+        )?;
+    }
+
+    // 5. GC debt carries across native error throws caught by `pcall` so a loop
+    // catching thousands of distinct error strings collects them under a budget.
+    {
+        let mut vm = Vm::new()?;
+        let pcall_fn: Function = vm.globals()?.get(&mut vm, "pcall")?;
+        let err_fn: Function = vm.globals()?.get(&mut vm, "error")?;
+        let chunk = v3_chunk(
+            &[],
+            6,
+            3,
+            &[insn_abc(op::CALL, 0, 3, 3), insn_abc(op::RETURN, 0, 2, 0)],
+            &[],
+            0,
+        );
+        let run_pcall = vm.load(b"pcall_err_gc", &chunk)?;
+        let _: Value = run_pcall.call(&mut vm, (&pcall_fn, &err_fn, 0.0f64))?;
+        let base_used = vm.used_memory();
+        vm.set_memory_limit(Some(base_used.saturating_add(128 * 1024)));
+        for i in 1..=5000i64 {
+            let ok: bool = run_pcall.call(&mut vm, (&pcall_fn, &err_fn, i as f64))?;
+            check(!ok, "pcall caught error")?;
+        }
+        check(
+            vm.used_memory() < base_used.saturating_add(128 * 1024),
+            "caught error strings must be collected by safepoint_if_allocated",
+        )?;
+        check(vm.accounting_drift() == 0, "drift 0 after error GC loop")?;
+    }
+
+    // 6. `format_fast` literal runs, numeric `%s` coercion, and `string.rep(s, 1)`
+    // all preserve budget errors identically to framed calls under tight limits.
+    {
+        let mut vm = Vm::new()?;
+        let str_lib: Table = vm.globals()?.get(&mut vm, "string")?;
+        let format_fn: Function = str_lib.get(&mut vm, "format")?;
+        let rep_fn: Function = str_lib.get(&mut vm, "rep")?;
+        let lit = vm.create_string(b"literal output")?;
+        let fmt_s_bang = vm.create_string(b"%s!")?;
+        let _keep_42 = vm.create_string(b"42!")?;
+        let unrelated = vm.create_string(b"unrelated")?;
+
+        let call1_chunk = v3_chunk(
+            &[],
+            4,
+            2,
+            &[insn_abc(op::CALL, 0, 2, 2), insn_abc(op::RETURN, 0, 2, 0)],
+            &[],
+            0,
+        );
+        let call2_chunk = v3_chunk(
+            &[],
+            6,
+            3,
+            &[insn_abc(op::CALL, 0, 3, 2), insn_abc(op::RETURN, 0, 2, 0)],
+            &[],
+            0,
+        );
+        let call1 = vm.load(b"fmt_lit_budget", &call1_chunk)?;
+        let call2 = vm.load(b"fmt_num_s_budget", &call2_chunk)?;
+        let _: crate::LuaString = call1.call(&mut vm, (&format_fn, &lit))?;
+        let _: crate::LuaString = call2.call(&mut vm, (&rep_fn, &unrelated, 1.0f64))?;
+
+        let used = vm.used_memory();
+        vm.set_memory_limit(Some(used.saturating_add(2)));
+        check(
+            call1.call::<_, Value>(&mut vm, (&format_fn, &lit)).is_err(),
+            "literal format_fast must fail under 2-byte budget",
+        )?;
+        check(
+            call2
+                .call::<_, Value>(&mut vm, (&rep_fn, &unrelated, 1.0f64))
+                .is_err(),
+            "string.rep(s, 1) must fail under 2-byte budget",
+        )?;
+        vm.set_memory_limit(Some(used.saturating_add(16)));
+        check(
+            call2
+                .call::<_, Value>(&mut vm, (&format_fn, &fmt_s_bang, 42.0f64))
+                .is_err(),
+            "numeric %s format_fast must preserve coerce_to_str budget check",
+        )?;
+    }
+
+    // 7. Fast `pcall` return advances an in-progress GC cycle after restart.
+    {
+        let mut vm = Vm::new()?;
+        let pcall_fn: Function = vm.globals()?.get(&mut vm, "pcall")?;
+        let noop = vm.load(
+            b"noop",
+            &v3_chunk(&[], 2, 0, &[insn_abc(op::RETURN, 0, 1, 0)], &[], 0),
+        )?;
+        let run_pcall = vm.load(
+            b"run_pcall_gc",
+            &v3_chunk(
+                &[],
+                4,
+                2,
+                &[insn_abc(op::CALL, 0, 2, 1), insn_abc(op::RETURN, 0, 1, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        vm.set_gc_running(false);
+        let weak = vm.create_table()?;
+        let mt = vm.create_table()?;
+        mt.raw_set(&mut vm, "__mode", "v")?;
+        weak.set_metatable(&mut vm, Some(&mt))?;
+        {
+            let ephemeral = vm.create_table()?;
+            weak.raw_set(&mut vm, 1i64, &ephemeral)?;
+        }
+        vm.gc_tune(crate::GcTune::StepMul, 10_000_000);
+        vm.set_gc_running(true);
+        for _ in 0..16 {
+            run_pcall.call::<_, ()>(&mut vm, (&pcall_fn, &noop))?;
+        }
+        check(
+            matches!(weak.raw_get::<_, Value>(&mut vm, 1i64)?, Value::Nil),
+            "pcall fast return must step GC after restart",
+        )?;
+    }
+
+    // 8. `format_fast` falls back cleanly under tight `%*` budget, lowered
+    // over-budget memory limit (`string.format("x")`), and small `max_string_bytes`.
+    {
+        let mut vm = Vm::new()?;
+        let str_lib: Table = vm.globals()?.get(&mut vm, "string")?;
+        let format_fn: Function = str_lib.get(&mut vm, "format")?;
+        let fmt_star = vm.create_string(b"%*!")?;
+        let _keep_star = vm.create_string(b"1234.25!")?;
+        let x_lit = vm.create_string(b"x")?;
+        let call1 = vm.load(
+            b"fmt_over_budget",
+            &v3_chunk(
+                &[],
+                4,
+                2,
+                &[insn_abc(op::CALL, 0, 2, 2), insn_abc(op::RETURN, 0, 2, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        let call2 = vm.load(
+            b"fmt_star_budget",
+            &v3_chunk(
+                &[],
+                6,
+                3,
+                &[insn_abc(op::CALL, 0, 3, 2), insn_abc(op::RETURN, 0, 2, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        let _: crate::LuaString = call1.call(&mut vm, (&format_fn, &x_lit))?;
+        let used = vm.used_memory();
+        vm.set_memory_limit(Some(used.saturating_add(16)));
+        check(
+            call2
+                .call::<_, Value>(&mut vm, (&format_fn, &fmt_star, 1234.25f64))
+                .is_err(),
+            "%* numeric format must fail under 16-byte budget when uninterned",
+        )?;
+        vm.set_memory_limit(Some(used.saturating_sub(1)));
+        check(
+            call1
+                .call::<_, Value>(&mut vm, (&format_fn, &x_lit))
+                .is_err(),
+            "literal format must fail when memory limit is below current usage",
+        )?;
+
+        let small_limits = Limits {
+            max_string_bytes: 20,
+            ..Limits::default()
+        };
+        let mut small_vm = Vm::with_limits(small_limits)?;
+        let small_str: Table = small_vm.globals()?.get(&mut small_vm, "string")?;
+        let small_fmt: Function = small_str.get(&mut small_vm, "format")?;
+        let trunc_spec = small_vm.create_string(b"%.1s")?;
+        let small_call2 = small_vm.load(
+            b"fmt_small_str_limit",
+            &v3_chunk(
+                &[],
+                6,
+                3,
+                &[insn_abc(op::CALL, 0, 3, 2), insn_abc(op::RETURN, 0, 2, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        check(
+            small_call2
+                .call::<_, Value>(
+                    &mut small_vm,
+                    (&small_fmt, &trunc_spec, -2.225_073_858_507_201_4e-308_f64),
+                )
+                .is_err(),
+            "%.1s numeric format must enforce max_string_bytes before truncating",
+        )?;
+    }
+
+    // 9. Vector floor division preserves double-precision intermediate division
+    // (`vector(0.5, 0, 0) // 0.1` -> `4.0`, not `5.0`).
+    {
+        let mut vm = Vm::new()?;
+        let idiv_chunk = v3_chunk(
+            &[],
+            4,
+            2,
+            &[insn_abc(op::IDIV, 2, 0, 1), insn_abc(op::RETURN, 2, 2, 0)],
+            &[],
+            0,
+        );
+        let idiv_fn = vm.load(b"vec_idiv_prec", &idiv_chunk)?;
+        let out: [f32; 3] = idiv_fn.call(&mut vm, ([0.5f32, 0.0, 0.0], 0.1f64))?;
+        check(
+            out == [4.0, 0.0, 0.0],
+            "vector(0.5, 0, 0) // 0.1 must preserve f64 division precision (4.0)",
+        )?;
+    }
+
+    // 10. Fresh coroutine fast-path stack growth matches slow-path two-step growth
+    // when `max_stack_slots = 260` and 28 args already grow the stack to 260 slots.
+    {
+        let limits = Limits {
+            max_stack_slots: 260,
+            ..Limits::default()
+        };
+        let mut vm = Vm::with_limits(limits)?;
+        let co_lib: Table = vm.globals()?.get(&mut vm, "coroutine")?;
+        let co_create: Function = co_lib.get(&mut vm, "create")?;
+        let co_resume: Function = co_lib.get(&mut vm, "resume")?;
+        let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+        let unpack_fn: Function = table_lib.get(&mut vm, "unpack")?;
+        let args_tbl = vm.create_table()?;
+        for i in 1..=28i64 {
+            args_tbl.raw_set(&mut vm, i, i as f64)?;
+        }
+        let co_body = vm.load(
+            b"co_28",
+            &v3_chunk(&[], 4, 2, &[insn_abc(op::RETURN, 1, 2, 0)], &[], 0),
+        )?;
+        let mut k_bytes = vec![crate::bytecode::tag::CONSTANT_NUMBER];
+        k_bytes.extend_from_slice(&1.0f64.to_le_bytes());
+        k_bytes.push(crate::bytecode::tag::CONSTANT_NUMBER);
+        k_bytes.extend_from_slice(&28.0f64.to_le_bytes());
+        // r0 = resume, r1 = co, r2 = unpack, r3 = args_tbl, r4 = 1, r5 = 28
+        // CALL r2, b=4, c=0 (MULTRET into r2..r29) -> CALL r0, b=0, c=0 -> RETURN r0, b=0
+        let driver = vm.load(
+            b"resume_28",
+            &v3_chunk(
+                &[],
+                8,
+                4,
+                &[
+                    insn_ad(op::LOADK, 4, 0),
+                    insn_ad(op::LOADK, 5, 1),
+                    insn_abc(op::CALL, 2, 4, 0),
+                    insn_abc(op::CALL, 0, 0, 0),
+                    insn_abc(op::RETURN, 0, 0, 0),
+                ],
+                &k_bytes,
+                2,
+            ),
+        )?;
+        let co1: crate::Thread = co_create.call(&mut vm, &co_body)?;
+        let _: crate::MultiValue =
+            driver.call(&mut vm, (&co_resume, &co1, &unpack_fn, &args_tbl))?;
+        let co2: crate::Thread = co_create.call(&mut vm, &co_body)?;
+        let used_before = vm.used_memory();
+        // Slow path grows co2 stack from 40 -> 260 (+220 slots = +3520 B), not 296 (+4096 B).
+        vm.set_memory_limit(Some(used_before.saturating_add(220 * 16)));
+        let res: crate::MultiValue =
+            driver.call(&mut vm, (&co_resume, &co2, &unpack_fn, &args_tbl))?;
+        check(
+            matches!(res.0.first(), Some(Value::Boolean(true)))
+                && matches!(res.0.get(1), Some(Value::Number(n)) if *n == 2.0),
+            "fresh coroutine fast path must match slow-path 260-slot growth budget",
+        )?;
+        check(vm.accounting_drift() == 0, "drift 0 after 260-slot resume")?;
+    }
+
+    // 11. `enter_lua_fixed` clears surplus ignored arguments past `top` so
+    // temporary objects passed past `maxstacksize` do not stay rooted.
+    {
+        let mut vm = Vm::new()?;
+        let weak = vm.create_table()?;
+        let mt = vm.create_table()?;
+        mt.raw_set(&mut vm, "__mode", "v")?;
+        weak.set_metatable(&mut vm, Some(&mt))?;
+        let buf_lib: Table = vm.globals()?.get(&mut vm, "buffer")?;
+        let buf_create: Function = buf_lib.get(&mut vm, "create")?;
+        // 0-param, 2-register callee (`top = base + 2`): ignores all passed args.
+        let noop = vm.load(
+            b"noop_small",
+            &v3_chunk(&[], 2, 0, &[insn_abc(op::RETURN, 0, 1, 0)], &[], 0),
+        )?;
+        // Caller (maxstacksize = 10):
+        // r0 = noop, r1 = buf_create, r2 = weak, r3 = 1024
+        // r5 = buf_create(1024); weak[1] = r5;
+        // call noop(nil, nil, nil, nil, r5) -> r5 is surplus arg at offset 4 (>= callee maxstack 2!)
+        // clear r5; return
+        let mut k_bytes = vec![crate::bytecode::tag::CONSTANT_NUMBER];
+        k_bytes.extend_from_slice(&1024.0f64.to_le_bytes());
+        let collect_fn = vm.create_function("do_gc", |ctx, _: ()| {
+            ctx.collect();
+            Ok(())
+        })?;
+        let caller = vm.load(
+            b"surplus_arg_caller",
+            &v3_chunk(
+                &[],
+                12,
+                4,
+                &[
+                    // params: r0=noop, r1=buf_create, r2=weak, r3=collect_fn
+                    insn_abc(op::MOVE, 4, 1, 0),
+                    insn_ad(op::LOADK, 5, 0),
+                    insn_abc(op::CALL, 4, 2, 2),      // r4 = buffer(1024)
+                    insn_abc(op::SETTABLEN, 4, 2, 0), // weak[1] = r4
+                    insn_abc(op::MOVE, 9, 4, 0), // r9 = buf (5th arg at offset 4 >= noop maxstack 2)
+                    insn_abc(op::LOADNIL, 4, 0, 0),
+                    insn_abc(op::MOVE, 4, 0, 0), // r4 = noop
+                    insn_abc(op::CALL, 4, 6, 1), // noop(r5..r9) -> r9 must be cleared!
+                    insn_abc(op::MOVE, 4, 3, 0), // r4 = collect_fn
+                    insn_abc(op::CALL, 4, 1, 1), // collect_fn() while caller is still on stack!
+                    insn_abc(op::RETURN, 0, 1, 0),
+                ],
+                &k_bytes,
+                1,
+            ),
+        )?;
+        caller.call::<_, ()>(&mut vm, (&noop, &buf_create, &weak, &collect_fn))?;
+        check(
+            matches!(weak.raw_get::<_, Value>(&mut vm, 1i64)?, Value::Nil),
+            "surplus ignored argument past callee top must be cleared and collectable",
+        )?;
+    }
+
+    // 12. Fast coroutine resume + yield clears consumed argument slots so an
+    // ignored temporary passed to `coroutine.resume` (with `r_nresults == 0`)
+    // is not re-rooted when the caller's top is restored.
+    {
+        let mut vm = Vm::new()?;
+        let weak = vm.create_table()?;
+        let mt = vm.create_table()?;
+        mt.raw_set(&mut vm, "__mode", "v")?;
+        weak.set_metatable(&mut vm, Some(&mt))?;
+        let co_lib: Table = vm.globals()?.get(&mut vm, "coroutine")?;
+        let co_create: Function = co_lib.get(&mut vm, "create")?;
+        let co_resume: Function = co_lib.get(&mut vm, "resume")?;
+        let co_yield: Function = co_lib.get(&mut vm, "yield")?;
+        let make_tmp = vm.create_function("make_tmp", {
+            let weak = weak.clone();
+            move |ctx, _: ()| {
+                let tmp = ctx.create_table()?;
+                weak.raw_set(ctx, 1i64, &tmp)?;
+                Ok(tmp)
+            }
+        })?;
+        let collect_fn = vm.create_function("do_gc_co", |ctx, _: ()| {
+            ctx.collect();
+            Ok(())
+        })?;
+        // Coroutine body: `function(yield_fn) yield_fn(1) end` (ignores 2nd arg!).
+        let mut k_one = vec![crate::bytecode::tag::CONSTANT_NUMBER];
+        k_one.extend_from_slice(&1.0f64.to_le_bytes());
+        let co_body = vm.load(
+            b"co_ignore_arg",
+            &v3_chunk(
+                &[],
+                4,
+                1,
+                &[
+                    insn_abc(op::MOVE, 1, 0, 0),
+                    insn_ad(op::LOADK, 2, 0),
+                    insn_abc(op::CALL, 1, 2, 1),
+                    insn_abc(op::RETURN, 0, 1, 0),
+                ],
+                &k_one,
+                1,
+            ),
+        )?;
+        let co: crate::Thread = co_create.call(&mut vm, &co_body)?;
+        // Inner Lua frame (non-BOUNDARY so `enter_co_yield` fast path runs):
+        // params: r0=resume, r1=co, r2=yield_fn, r3=make_tmp, r4=collect_fn
+        // r5 = resume, r6 = co, r7 = yield_fn, r8 = make_tmp() -> CALL r5, b=4, c=1 (0 results!)
+        // then CALL collect_fn while still in inner frame!
+        let inner = vm.load(
+            b"co_retain_inner",
+            &v3_chunk(
+                &[],
+                10,
+                5,
+                &[
+                    insn_abc(op::MOVE, 5, 0, 0),
+                    insn_abc(op::MOVE, 6, 1, 0),
+                    insn_abc(op::MOVE, 7, 2, 0),
+                    insn_abc(op::MOVE, 8, 3, 0),
+                    insn_abc(op::CALL, 8, 1, 2), // r8 = make_tmp()
+                    insn_abc(op::CALL, 5, 4, 1), // resume(co, yield_fn, tmp), discarding results!
+                    insn_abc(op::MOVE, 5, 4, 0),
+                    insn_abc(op::CALL, 5, 1, 1), // collect_fn() while r8 would be in frame top!
+                    insn_abc(op::RETURN, 0, 1, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let outer = vm.load(
+            b"co_retain_outer",
+            &v3_chunk(
+                &[],
+                8,
+                6,
+                &[insn_abc(op::CALL, 0, 6, 1), insn_abc(op::RETURN, 0, 1, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        outer.call::<_, ()>(
+            &mut vm,
+            (&inner, &co_resume, &co, &co_yield, &make_tmp, &collect_fn),
+        )?;
+        check(
+            matches!(weak.raw_get::<_, Value>(&mut vm, 1i64)?, Value::Nil),
+            "consumed resume argument must not stay rooted after fast yield",
+        )?;
+    }
+
+    // 13. Incompatible trailing element in `table.sort` fails via endpoint check
+    // without double-scanning, and `utf8.codes` keeps zero accounting drift.
+    {
+        let mut vm = Vm::new()?;
+        let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+        let sort_fn: Function = table_lib.get(&mut vm, "sort")?;
+        let utf8_lib: Table = vm.globals()?.get(&mut vm, "utf8")?;
+        let codes_fn: Function = utf8_lib.get(&mut vm, "codes")?;
+        let call1 = vm.load(
+            b"sort_reject_tail",
+            &v3_chunk(
+                &[],
+                4,
+                2,
+                &[insn_abc(op::CALL, 0, 2, 1), insn_abc(op::RETURN, 0, 1, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        let bad = vm.create_table()?;
+        for i in 1i64..=16 {
+            bad.raw_set(&mut vm, i, i as f64)?;
+        }
+        bad.raw_set(&mut vm, 17i64, true)?;
+        check(
+            call1.call::<_, ()>(&mut vm, (&sort_fn, &bad)).is_err(),
+            "table.sort with trailing boolean must raise a comparison error",
+        )?;
+        let retained = vm.create_table()?;
+        for i in 1i64..=8 {
+            let (iter_fn, _, _): (Function, Value, Value) = codes_fn.call(&mut vm, "abc")?;
+            retained.raw_set(&mut vm, i, &iter_fn)?;
+        }
+        check(
+            vm.accounting_drift() == 0,
+            "unboxed utf8.codes closures must have zero accounting drift",
+        )?;
+    }
+
+    // 14. Large `string.format("%s%q", ...)` falls back without spilling,
+    // blocked `coroutine.create` leaves zero accounting drift, and
+    // `DUPCLOSURE` with >=3 captures materializes its preloaded upvalue slice
+    // without allocating.
+    {
+        let mut vm = Vm::new()?;
+        let str_lib: Table = vm.globals()?.get(&mut vm, "string")?;
+        let format_fn: Function = str_lib.get(&mut vm, "format")?;
+        let call3 = vm.load(
+            b"fmt_large_fallback",
+            &v3_chunk(
+                &[],
+                6,
+                4,
+                &[insn_abc(op::CALL, 0, 4, 2), insn_abc(op::RETURN, 0, 2, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        let big = vm.create_string([b'a'; 512])?;
+        let res: crate::LuaString = call3.call(&mut vm, (&format_fn, "%s%q", &big, "z"))?;
+        let mut expected = vec![b'a'; 512];
+        expected.extend_from_slice(b"\"z\"");
+        check(
+            res.as_bytes(&vm)? == expected.as_slice(),
+            "format_fast >256B prefix falls back cleanly to framed format",
+        )?;
+        let mixed: crate::LuaString =
+            call3.call(&mut vm, (&format_fn, "%.2f %q", 12.34f64, "label"))?;
+        check(
+            mixed.as_bytes(&vm)? == b"12.34 \"label\"",
+            "format_fast mixed float + %q falls back cleanly",
+        )?;
+        let call2 = vm.load(
+            b"fmt_float_check",
+            &v3_chunk(
+                &[],
+                5,
+                3,
+                &[insn_abc(op::CALL, 0, 3, 2), insn_abc(op::RETURN, 0, 2, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        for (fmt_s, v, exp) in [
+            ("%.2f", 12.34f64, &b"12.34"[..]),
+            ("%#.0f", 3.5f64, &b"4."[..]),
+            ("%+.2e", 0.0045f64, &b"+4.50e-03"[..]),
+            ("%#.2E", 1.2e12f64, &b"1.20E+12"[..]),
+            ("%.4g", 12.30f64, &b"12.3"[..]),
+            ("%#.4g", 12.30f64, &b"12.30"[..]),
+            ("%.3G", 0.0000123f64, &b"1.23E-05"[..]),
+            ("%+06.1f", f64::NEG_INFINITY, &b"  -inf"[..]),
+            ("%6f", f64::NAN, &b"   nan"[..]),
+            ("%6E", f64::NAN, &b"   NAN"[..]),
+        ] {
+            let got: crate::LuaString = call2.call(&mut vm, (&format_fn, fmt_s, v))?;
+            check(
+                got.as_bytes(&vm)? == exp,
+                "stack-buffered float formatting must match framed format",
+            )?;
+        }
+        let co_lib: Table = vm.globals()?.get(&mut vm, "coroutine")?;
+        let co_create: Function = co_lib.get(&mut vm, "create")?;
+        let body = vm.load(
+            b"blocked_co_body",
+            &v3_chunk(&[], 2, 0, &[insn_abc(op::RETURN, 0, 1, 0)], &[], 0),
+        )?;
+        vm.core.heap.set_blocked(true);
+        let co_err = co_create.call::<_, Value>(&mut vm, &body).is_err();
+        vm.core.heap.set_blocked(false);
+        check(
+            co_err && vm.accounting_drift() == 0,
+            "blocked coroutine.create must fail cleanly with zero drift",
+        )?;
+
+        // Two-proto v3 chunk: proto 0 sums 3 upvalues, proto 1 runs
+        // `DUPCLOSURE` + 3 `CAPTURE VAL` and calls the resulting closure.
+        let insn_ad = |o: u8, a: u8, d: u16| -> u32 {
+            u32::from(o) | (u32::from(a) << 8) | (u32::from(d) << 16)
+        };
+        let p0_code = [
+            insn_abc(op::GETUPVAL, 0, 0, 0),
+            insn_abc(op::GETUPVAL, 1, 1, 0),
+            insn_abc(op::ADD, 0, 0, 1),
+            insn_abc(op::GETUPVAL, 1, 2, 0),
+            insn_abc(op::ADD, 0, 0, 1),
+            insn_abc(op::RETURN, 0, 2, 0),
+        ];
+        let p1_code = [
+            insn_ad(op::DUPCLOSURE, 3, 0),
+            insn_abc(op::CAPTURE, 0, 0, 0), // CAPTURE_VAL r0
+            insn_abc(op::CAPTURE, 0, 1, 0), // CAPTURE_VAL r1
+            insn_abc(op::CAPTURE, 0, 2, 0), // CAPTURE_VAL r2
+            insn_abc(op::CALL, 3, 1, 2),
+            insn_abc(op::RETURN, 3, 2, 0),
+        ];
+        let mut dup_chunk = vec![3u8, 0u8, 2u8]; // v3, 0 strings, 2 protos
+        // Proto 0: maxstack=2, numparams=0, nups=3, is_vararg=0
+        dup_chunk.extend_from_slice(&[2, 0, 3, 0, p0_code.len() as u8]);
+        for &w in &p0_code {
+            dup_chunk.extend_from_slice(&w.to_le_bytes());
+        }
+        dup_chunk.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // sizek, sizep, linedefined, debugname, lineinfo, debuginfo
+        // Proto 1: maxstack=4, numparams=3, nups=0, is_vararg=0
+        dup_chunk.extend_from_slice(&[4, 3, 0, 0, p1_code.len() as u8]);
+        for &w in &p1_code {
+            dup_chunk.extend_from_slice(&w.to_le_bytes());
+        }
+        dup_chunk.extend_from_slice(&[1, crate::bytecode::tag::CONSTANT_CLOSURE, 0]); // sizek=1, closure proto 0
+        dup_chunk.extend_from_slice(&[0, 0, 0, 0, 0, 1]); // sizep, linedefined, debugname, lineinfo, debuginfo, mainid=1
+        let dup_fn = vm.load(b"dupclosure_3ups_zero_alloc", &dup_chunk)?;
+        vm.core.heap.set_blocked(true);
+        let sum: f64 = dup_fn.call(&mut vm, (10.0f64, 20.0f64, 30.0f64))?;
+        let sum2: f64 = dup_fn.call(&mut vm, (10.0f64, 20.0f64, 30.0f64))?;
+        vm.core.heap.set_blocked(false);
+        check(
+            sum == 60.0 && sum2 == 60.0 && vm.accounting_drift() == 0,
+            "DUPCLOSURE with >=3 captures must materialize preload without allocating",
+        )?;
+    }
+
+    Ok(())
+}

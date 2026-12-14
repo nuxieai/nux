@@ -17,11 +17,9 @@
 //! native, the core lists `(id, data)` ([`Heap::take_freed_natives`](crate::heap::Heap::take_freed_natives)) for
 //! the host to release.
 
-use std::borrow::Cow;
-
 use crate::call::{CallMode, Exit, Flow, HostCall};
 use crate::error::{Error, ErrorKind, Throw, VmResult};
-use crate::heap::{Function, NativeClosure, Upvals};
+use crate::heap::{Function, NativeClosure};
 use crate::host::{CallStatus, HostError, HostedCtx};
 use crate::limits::Limits;
 use crate::meta::Meta;
@@ -519,7 +517,6 @@ impl<H: Host> HostedVm<H> {
     /// Runs the host entry the core left its loop for, then finishes the
     /// native frame.
     fn run_host_call(&mut self, call: HostCall, loan: Lent<'_, H>) -> VmResult<Flow> {
-        let epoch_before = self.core.heap.alloc_epoch();
         let args = match call {
             HostCall::Call { args, .. } | HostCall::Cont { args, .. } => args,
         };
@@ -529,7 +526,7 @@ impl<H: Host> HostedVm<H> {
         self.core.host_depth = self.core.host_depth.saturating_sub(1);
         let result = result.map_err(|e| self.core.raise_host_error(e));
         self.core.host_errors.truncate(pending);
-        self.core.finish_native(args, result, epoch_before)
+        self.core.finish_native(args, result)
     }
 
     fn invoke_host(&mut self, call: HostCall, loan: Lent<'_, H>) -> Result<usize, HostError> {
@@ -738,8 +735,8 @@ impl Core {
     pub(crate) fn new_host_closure(&mut self, name: &str, func: NativeFn) -> VmResult<FnId> {
         self.heap.new_function(Function::Native(NativeClosure {
             func,
-            name: Cow::Owned(name.to_owned()),
-            upvals: Upvals::default(),
+            name: Box::from(name),
+            upvals: Box::default(),
         }))
     }
 }

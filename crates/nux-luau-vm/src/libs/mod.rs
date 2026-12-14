@@ -22,10 +22,8 @@ pub(crate) mod table;
 pub(crate) mod utf8;
 pub(crate) mod vector;
 
-use std::borrow::Cow;
-
 use crate::error::{Throw, VmResult};
-use crate::heap::{Function, NativeClosure, Upvals};
+use crate::heap::{Function, NativeClosure};
 use crate::native::{Args, NativeFn};
 use crate::value::{StrId, TableId, Value};
 use crate::vm::Core;
@@ -192,8 +190,8 @@ impl Core {
     ) -> VmResult<Value> {
         let id = self.heap.new_function(Function::Native(NativeClosure {
             func: f,
-            name: Cow::Borrowed(name),
-            upvals: Upvals::from_slice(upvals),
+            name: Box::from(name),
+            upvals: Box::from(upvals),
         }))?;
         Ok(Value::Function(id))
     }

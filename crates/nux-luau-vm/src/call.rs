@@ -656,10 +656,13 @@ impl Core {
             self.exec.pc = savedpc;
             self.ensure_frame(need, base)?;
         }
-        // `enter_lua` nils the missing parameters, then every register
-        // above the parameters; for a fixed frame that is one range.
-        self.fill_nil(base.wrapping_add(nargs.min(numparams)), top);
-        if let Some(caller) = self.exec.frames.last_mut() {
+        // `enter_lua` nils the missing parameters, every register above the
+        // parameters, and any surplus arguments above `top` so ignored
+        // arguments do not remain rooted when the caller's `top` is restored.
+        self.fill_nil(base.wrapping_add(nargs.min(numparams)), top.max(argtop));
+        if let Some(caller) = self.exec.frames.last_mut()
+            && caller.has(Frame::LUA)
+        {
             caller.set_savedpc(savedpc);
         }
         let frame = Frame::lua(func, base, top, nresults, id, proto_id);
@@ -773,11 +776,11 @@ impl Core {
     ) -> VmResult<bool> {
         let (_, native) = call;
         self.check_call_depth()?;
-        let epoch_before = self.heap.alloc_epoch();
         let base = func.saturating_add(1);
         let argtop = base.saturating_add(nargs);
         self.ensure_stack(argtop.saturating_add(MIN_STACK))?;
         self.exec.top = argtop;
+        let epoch_before = self.heap.alloc_epoch();
         // Slots fit a `u32`: `Limits::max_stack_slots` is capped below it.
         self.frameless = u32::try_from(base).unwrap_or(0);
         let args = Args { base, nargs };
@@ -791,6 +794,9 @@ impl Core {
             | NativeFn::Pcall(_)
             | NativeFn::Format(_)
             | NativeFn::Sort(_)
+            | NativeFn::CoResume(_)
+            | NativeFn::CoWrap(_)
+            | NativeFn::CoYield(_)
             | NativeFn::HostFull(..) => {
                 Err(self.runtime_error("internal error: a framed native ran frameless"))
             }
@@ -976,7 +982,6 @@ impl Core {
     /// function (or a host continuation) leaves the loop as
     /// [`Exit::Host`]: the driver runs it and calls [`Core::finish_native`].
     pub(crate) fn step_native(&mut self, host: &mut dyn Dispatch) -> VmResult<Flow> {
-        let epoch_before = self.heap.alloc_epoch();
         let Some(frame) = self.exec.frames.last() else {
             return Ok(Flow::Exit(Exit::Returned));
         };
@@ -1001,7 +1006,10 @@ impl Core {
                     NativeFn::Resumable(f)
                     | NativeFn::Pcall(f)
                     | NativeFn::Format(f)
-                    | NativeFn::Sort(f) => f(&mut Resume { vm: self, host }, args),
+                    | NativeFn::Sort(f)
+                    | NativeFn::CoResume(f)
+                    | NativeFn::CoWrap(f)
+                    | NativeFn::CoYield(f) => f(&mut Resume { vm: self, host }, args),
                     NativeFn::Interruptible(f) => f(self, host, args),
                     NativeFn::HostPlain(id, data) => host
                         .call_plain(self, id, data, args)
@@ -1050,17 +1058,12 @@ impl Core {
                 return Err(self.runtime_error("internal error: a waiting native frame ran"));
             }
         };
-        self.finish_native(args, result, epoch_before)
+        self.finish_native(args, result)
     }
 
     /// The native on top returned `result` (its result count): pops it and
     /// hands its results on, or starts what it requested.
-    pub(crate) fn finish_native(
-        &mut self,
-        args: Args,
-        result: VmResult<usize>,
-        epoch_before: u64,
-    ) -> VmResult<Flow> {
+    pub(crate) fn finish_native(&mut self, args: Args, result: VmResult<usize>) -> VmResult<Flow> {
         let n = match result {
             Ok(n) => n,
             Err(throw) => {
@@ -1077,9 +1080,7 @@ impl Core {
             return Ok(Flow::Exit(Exit::Returned));
         };
         self.move_results(done.func(), first, n, done.nresults())?;
-        if self.heap.alloc_epoch() != epoch_before {
-            self.safepoint();
-        }
+        self.safepoint();
         self.deliver(done, pending)
     }
 
@@ -1175,7 +1176,14 @@ impl Core {
                 return Ok(Flow::Exit(Exit::Returned));
             }
             if done.has(Frame::THREAD_BASE) {
-                return self.thread_finished(done.func());
+                match self.finish_thread_step(done.func())? {
+                    crate::thread::ThreadFinish::Popped(d, p) => {
+                        done = d;
+                        pending = p;
+                        continue;
+                    }
+                    crate::thread::ThreadFinish::Flow(flow) => return Ok(flow),
+                }
             }
             let Some(caller) = self.exec.frames.last() else {
                 return Ok(Flow::Exit(Exit::Returned));
@@ -1226,24 +1234,70 @@ impl Core {
     /// 4.7): leaves exactly the frames the native leaves after its request
     /// (`pcall` in libs/base.rs, then `begin_request`), without running it:
     /// `pcall`'s native frame waiting on its `Protected` continuation, which
-    /// is what catches, and the callee's frame above it.
+    /// is what catches, and the callee's frame above it. Uses
+    /// [`Core::enter_lua_fixed`] when the callee is not vararg and returns
+    /// the callee's frame so the dispatch loop can `switch_to!` directly.
+    #[inline]
     pub(crate) fn enter_pcall(
         &mut self,
-        func: usize,
-        id: FnId,
-        nargs: usize,
-        nresults: i32,
-    ) -> VmResult<()> {
-        self.push_native(func, id, nargs, nresults)?;
+        (func, id, nargs, nresults): (usize, FnId, usize, i32),
+        callee_fn: (FnId, ProtoId),
+        callee_proto: &Proto,
+        savedpc: usize,
+    ) -> VmResult<Frame> {
+        self.exec.pc = savedpc;
+        self.check_call_depth()?;
+        if let Some(caller) = self.exec.frames.last_mut()
+            && caller.has(Frame::LUA)
+        {
+            caller.set_savedpc(savedpc);
+        }
+        let base = func.saturating_add(1);
+        let argtop = base.saturating_add(nargs);
+        let need = argtop.saturating_add(MIN_STACK);
+        if need > self.exec.stack.len() || need > self.limits.max_stack_slots {
+            self.ensure_stack(need)?;
+        }
         let saved = self.saved_calls();
         let mode = crate::libs::base::protected_mode(self);
-        let callee = func.saturating_add(1);
-        if let Some(pending) = self.exec.frames.top_pending_or_insert() {
-            pending.wait = Wait::Native(Cont::Lib(LibCont::Protected(
-                crate::libs::base::Protected::pcall(callee, saved),
-            )));
+        self.exec.frames.push_pending(
+            Frame::native(func, base, need, nresults, id, nargs),
+            Wait::Native(Cont::Lib(LibCont::Protected(
+                crate::libs::base::Protected::pcall(base, saved),
+            ))),
+        );
+        self.exec.top = argtop;
+        match mode {
+            CallMode::Plain => {}
+            CallMode::Checked => self.check_c_stack(self.exec.c_calls.saturating_add(1))?,
+            CallMode::Counted | CallMode::CountedYieldable => {
+                self.exec.c_calls = self.exec.c_calls.saturating_add(1);
+                self.check_c_stack(self.exec.c_calls)?;
+                if mode == CallMode::CountedYieldable {
+                    self.exec.base_c_calls = self.exec.base_c_calls.saturating_add(1);
+                }
+            }
         }
-        self.push_call(callee, nargs.saturating_sub(1), crate::vm::MULTRET, mode)
+        let callee_nargs = nargs.saturating_sub(1);
+        let frame = if !callee_proto.is_vararg {
+            self.enter_lua_fixed(
+                base,
+                callee_fn,
+                callee_proto,
+                callee_nargs,
+                crate::vm::MULTRET,
+                savedpc,
+            )?
+        } else {
+            self.enter_lua(base, callee_fn.0, callee_nargs, crate::vm::MULTRET)?;
+            self.exec.frames.last().copied().unwrap_or_default()
+        };
+        if matches!(mode, CallMode::Counted | CallMode::CountedYieldable)
+            && let Some(pending) = self.exec.frames.top_pending_or_insert()
+        {
+            pending.restore = Some(saved);
+        }
+        Ok(frame)
     }
 
     /// `pcall`'s callee returned its results to `callee ..` (the slot
@@ -1264,6 +1318,7 @@ impl Core {
         }
         self.set(func, Value::Boolean(true));
         self.move_results(func, func, n.saturating_add(1), done.nresults())?;
+        self.safepoint();
         Ok(Some((done, pending)))
     }
 
@@ -1284,6 +1339,7 @@ impl Core {
             self.set(func, Value::Boolean(true));
             self.move_results(func, func, n.saturating_add(1), done.nresults())?;
         }
+        self.safepoint();
         self.deliver(done, pending)
     }
 

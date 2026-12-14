@@ -255,7 +255,6 @@ pub(crate) fn load(
         proto_id: main_id,
         env,
         upvals: Upvals::default(),
-        preload: false,
     };
     vm.heap
         .new_function(Function::Lua(closure))
@@ -356,12 +355,11 @@ fn read_proto(
                     .get(fid)
                     .copied()
                     .ok_or_else(|| malformed("closure constant names a later proto"))?;
-                let nups = usize::from(vm.heap.proto(proto_id).nups);
+                let nups = vm.heap.proto(proto_id).nups;
                 let closure = LuaClosure {
                     proto_id,
                     env,
-                    upvals: Upvals::nil(nups),
-                    preload: nups > 0,
+                    upvals: Upvals::preload(nups),
                 };
                 Value::Function(
                     vm.heap

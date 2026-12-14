@@ -17,7 +17,6 @@
 //! plus the short source, which it interns (charged by `Heap::intern`).
 
 use crate::error::VmResult;
-use std::borrow::Cow;
 
 use crate::heap::Function;
 use crate::libs::append;
@@ -29,7 +28,7 @@ use crate::vm::Core;
 /// A function's name, shared rather than copied.
 enum Name {
     Interned(StrId),
-    Native(Cow<'static, str>),
+    Native(Box<str>),
 }
 
 /// C++ `LUA_IDSIZE`: the short-source buffer.
