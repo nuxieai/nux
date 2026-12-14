@@ -1,10 +1,14 @@
+from __future__ import annotations
+
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from tools.apple_runtime_contract import ContractError
+from tools.apple_runtime_contract import luau_bytecode_version_bounds
 from tools.apple_runtime_contract import qualify_release_metadata
 from tools.apple_runtime_contract import validate_build_inputs
 from tools.apple_runtime_contract import validate_distribution_metadata
@@ -53,7 +57,12 @@ def valid_build_inputs() -> tuple[dict[str, object], bytes, str]:
         },
         "features": ["apple-runtime"],
         "files": [
-            {"kind": "bazel-input", "path": "Cargo.lock", "sha256": "a" * 64}
+            {"kind": "bazel-input", "path": "Cargo.lock", "sha256": "a" * 64},
+            {
+                "kind": "bazel-input",
+                "path": "crates/nux-luau-vm/src/bytecode/mod.rs",
+                "sha256": "b" * 64,
+            },
         ],
         "packages": [
             {
@@ -89,8 +98,10 @@ def valid_build_inputs() -> tuple[dict[str, object], bytes, str]:
                 "version": "0.10.0",
             },
         ],
+        "luauBytecodeVersionMin": luau_bytecode_version_bounds()[0],
+        "luauBytecodeVersionMax": luau_bytecode_version_bounds()[1],
         "rootPackage": "nux-apple-product-extension",
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "targets": APPLE_TARGETS,
     }
     encoded = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
@@ -99,14 +110,17 @@ def valid_build_inputs() -> tuple[dict[str, object], bytes, str]:
 
 def valid_distribution_metadata() -> dict[str, object]:
     revision = "a" * 40
+    luau_min, luau_max = luau_bytecode_version_bounds()
     return {
-        "schemaVersion": 6,
+        "schemaVersion": 7,
         "runtimeVersion": "0.10.0",
         "buildSourceRevision": revision,
         "releaseRevision": revision,
         "runtimeIdentity": f"0.10.0@{revision}",
         "contractFingerprint": "b" * 64,
         "buildInputsHash": "c" * 64,
+        "luauBytecodeVersionMin": luau_min,
+        "luauBytecodeVersionMax": luau_max,
         "artifacts": [
             {
                 "kind": "full-apple",
@@ -290,9 +304,12 @@ class DistributionContractTests(unittest.TestCase):
 
     def test_slice_provenance_uses_only_shipping_features(self) -> None:
         metadata = valid_distribution_metadata()
+        luau_min, luau_max = luau_bytecode_version_bounds()
         target = "aarch64-apple-ios"
         build_inputs = {
             "configuration": {"buildProfile": "release-apple", "rustc": "rustc 1.94.1 (abc) host: aarch64-apple-darwin"},
+            "luauBytecodeVersionMin": luau_min,
+            "luauBytecodeVersionMax": luau_max,
             "packages": [
                 {
                     "name": "nux-apple-product-extension",
@@ -334,6 +351,391 @@ class DistributionContractTests(unittest.TestCase):
             qualify_release_metadata(path, "f" * 40)
             self.assertEqual(json.loads(path.read_text())["releaseRevision"], "f" * 40)
 
+    def test_luau_bytecode_version_bounds_derived_from_vm_and_strictly_validated(
+        self,
+    ) -> None:
+        live_min, live_max = luau_bytecode_version_bounds()
+        self.assertGreaterEqual(live_min, 1)
+        self.assertLessEqual(live_min, live_max)
+        self.assertLessEqual(live_max, 255)
+
+        metadata = valid_distribution_metadata()
+        self.assertEqual(metadata["schemaVersion"], 7)
+        validate_distribution_metadata(
+            metadata, expected_luau_bytecode_bounds=(live_min, live_max)
+        )
+        legacy_schema = valid_distribution_metadata()
+        legacy_schema["schemaVersion"] = 6
+        with self.assertRaisesRegex(ContractError, "schemaVersion must be exactly 7"):
+            validate_distribution_metadata(legacy_schema)
+        different_max = live_max + 1 if live_max < 255 else live_max - 1
+        with self.assertRaisesRegex(ContractError, "do not match"):
+            validate_distribution_metadata(
+                metadata,
+                expected_luau_bytecode_bounds=(
+                    min(live_min, different_max),
+                    max(live_min, different_max),
+                ),
+            )
+
+        for key in ("luauBytecodeVersionMin", "luauBytecodeVersionMax"):
+            with self.subTest(missing=key):
+                missing = valid_distribution_metadata()
+                del missing[key]
+                with self.assertRaisesRegex(ContractError, "incomplete or unknown schema"):
+                    validate_distribution_metadata(missing)
+
+        for field, bad_value in (
+            ("luauBytecodeVersionMin", 0),
+            ("luauBytecodeVersionMin", -1),
+            ("luauBytecodeVersionMin", 256),
+            ("luauBytecodeVersionMin", True),
+            ("luauBytecodeVersionMin", "3"),
+            ("luauBytecodeVersionMax", 0),
+            ("luauBytecodeVersionMax", False),
+            ("luauBytecodeVersionMax", 256),
+            ("luauBytecodeVersionMax", 11.0),
+        ):
+            with self.subTest(field=field, bad_value=bad_value):
+                mutated = valid_distribution_metadata()
+                mutated[field] = bad_value
+                with self.assertRaisesRegex(ContractError, field):
+                    validate_distribution_metadata(mutated)
+
+        inverted = valid_distribution_metadata()
+        inverted["luauBytecodeVersionMin"] = 12
+        inverted["luauBytecodeVersionMax"] = 11
+        with self.assertRaisesRegex(ContractError, "must be <="):
+            validate_distribution_metadata(inverted)
+
+        # Missing or malformed crates/nux-luau-vm/src/bytecode/mod.rs fails closed.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(ContractError, "missing or not a regular file"):
+                luau_bytecode_version_bounds(root)
+            mod_rs = root / "crates/nux-luau-vm/src/bytecode/mod.rs"
+            mod_rs.parent.mkdir(parents=True)
+            mod_rs.write_text("pub const VERSION_MIN: u8 = 12;\npub const VERSION_MAX: u8 = 11;\n")
+            with self.assertRaisesRegex(ContractError, "invalid Luau bytecode version bounds"):
+                luau_bytecode_version_bounds(root)
+            mod_rs.write_text("pub const VERSION_MIN: u8 = 3;\n")
+            with self.assertRaisesRegex(ContractError, "exactly one VERSION_MIN and one VERSION_MAX"):
+                luau_bytecode_version_bounds(root)
+            # Trailing line comments, nested block comments, commented-out duplicates,
+            # char literals, and string/raw-string literals are ignored cleanly.
+            mod_rs.write_text(
+                "\n".join(
+                    [
+                        "// pub const VERSION_MIN: u8 = 99;",
+                        "/* nested /* comment */ pub const VERSION_MAX: u8 = 99; */",
+                        'const QUOTE: char = \'"\';',
+                        'const DOC: &str = "pub const VERSION_MIN: u8 = 98;";',
+                        'const RAW: &str = r#"/* still raw */ pub const VERSION_MAX: u8 = 98;"#;',
+                        "pub const VERSION_MIN: u8 /* inline */ = 4; // floor",
+                        "pub const VERSION_MAX: u8 = /* nested /* ok */ */ 12; /* ceiling */",
+                    ]
+                )
+                + "\n"
+            )
+            self.assertEqual(luau_bytecode_version_bounds(root), (4, 12))
+            # Rust integer literal spellings (hex, binary, octal, underscores, u8 suffix) are supported.
+            mod_rs.write_text(
+                "pub const VERSION_MIN: u8 = 0b0011_u8;\npub const VERSION_MAX: u8 = 0x0b_u8;\n"
+            )
+            self.assertEqual(luau_bytecode_version_bounds(root), (3, 11))
+            mod_rs.write_text(
+                "pub const VERSION_MIN: u8 = 0o03;\npub const VERSION_MAX: u8 = 1_1u8;\n"
+            )
+            self.assertEqual(luau_bytecode_version_bounds(root), (3, 11))
+            mod_rs.write_text(
+                "pub const VERSION_MIN: u8 = 1 + 2;\npub const VERSION_MAX: u8 = 11;\n"
+            )
+            with self.assertRaisesRegex(ContractError, "simple Rust u8 integer literal"):
+                luau_bytecode_version_bounds(root)
+            mod_rs.write_bytes(
+                b"pub const VERSION_MIN: u8 = 3;\r\npub const VERSION_MAX: u8 = 11;\n"
+            )
+            with self.assertRaisesRegex(ContractError, "canonical LF line endings"):
+                luau_bytecode_version_bounds(root)
+            mod_rs.write_text("/* unterminated\npub const VERSION_MIN: u8 = 3;\npub const VERSION_MAX: u8 = 11;\n")
+            with self.assertRaisesRegex(ContractError, "unterminated block comment"):
+                luau_bytecode_version_bounds(root)
+
+        from tools import apple_runtime_contract as contract
+        from unittest.mock import patch
+        import subprocess
+
+        # Standalone distribution / simulator-only / slice-provenance verification
+        # must not falsely reject a historical (3, 11) receipt against a (3, 12) checkout,
+        # while --match-checkout and digest-matched BUILD_INPUTS.json fail closed.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mod_rs = root / "crates/nux-luau-vm/src/bytecode/mod.rs"
+            mod_rs.parent.mkdir(parents=True)
+            v3_11_bytes = b"pub const VERSION_MIN: u8 = 3;\npub const VERSION_MAX: u8 = 11;\n"
+            v3_12_bytes = b"pub const VERSION_MIN: u8 = 3;\npub const VERSION_MAX: u8 = 12;\n"
+            git_env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("GIT_")
+            }
+            git_env["GIT_CONFIG_GLOBAL"] = os.devnull
+            git_env["GIT_CONFIG_SYSTEM"] = os.devnull
+            git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+            git_env["GIT_TERMINAL_PROMPT"] = "0"
+
+            def run_git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", str(root), *args],
+                    check=True,
+                    env=git_env,
+                    stdout=subprocess.DEVNULL,
+                )
+
+            def git_output(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", str(root), *args],
+                    text=True,
+                    env=git_env,
+                ).strip()
+
+            run_git("init", "--object-format=sha1", "-q")
+            run_git("config", "user.email", "test@example.com")
+            run_git("config", "user.name", "Test")
+            run_git("config", "core.autocrlf", "false")
+            run_git("config", "core.safecrlf", "false")
+            run_git("config", "core.hooksPath", os.devnull)
+            run_git("config", "commit.gpgsign", "false")
+            readme = root / "README.md"
+            readme.write_text("empty\n")
+            run_git("add", "README.md")
+            run_git("commit", "--no-verify", "--no-gpg-sign", "-q", "-m", "no-vm")
+            no_vm_rev = git_output("rev-parse", "HEAD")
+            mod_rs.write_bytes(v3_11_bytes)
+            run_git("add", str(mod_rs.relative_to(root)))
+            run_git("commit", "--no-verify", "--no-gpg-sign", "-q", "-m", "v3..11")
+            hist_rev = git_output("rev-parse", "HEAD")
+            # Move ambient checkout forward to (3, 12).
+            mod_rs.write_bytes(v3_12_bytes)
+
+            def write_bundle(
+                build_rev: str,
+                file_sha: str,
+                receipt_bounds: tuple[int, int],
+                inputs_bounds: tuple[int, int] | None = None,
+            ) -> tuple[Path, Path, Path]:
+                inputs_doc, _, _ = valid_build_inputs()
+                inputs_doc["files"] = [
+                    {
+                        "kind": "bazel-input",
+                        "path": "crates/nux-luau-vm/src/bytecode/mod.rs",
+                        "sha256": file_sha,
+                    }
+                ]
+                ib_min, ib_max = receipt_bounds if inputs_bounds is None else inputs_bounds
+                inputs_doc["luauBytecodeVersionMin"] = ib_min
+                inputs_doc["luauBytecodeVersionMax"] = ib_max
+                inputs_bytes = (json.dumps(inputs_doc, sort_keys=True, separators=(",", ":")) + "\n").encode()
+                inputs_hash = hashlib.sha256(inputs_bytes).hexdigest()
+                meta = valid_distribution_metadata()
+                meta["buildSourceRevision"] = build_rev
+                meta["releaseRevision"] = build_rev
+                meta["runtimeIdentity"] = f"{meta['runtimeVersion']}@{build_rev}"
+                meta["buildInputsHash"] = inputs_hash
+                meta["luauBytecodeVersionMin"], meta["luauBytecodeVersionMax"] = receipt_bounds
+                target = "aarch64-apple-ios"
+                prov = json.dumps(
+                    {
+                        "schemaVersion": 6,
+                        "rootPackage": "nux-apple-product-extension",
+                        "runtimeVersion": meta["runtimeVersion"],
+                        "buildSourceRevision": build_rev,
+                        "target": target,
+                        "profile": "release-apple",
+                        "features": "apple-runtime",
+                        "rustc": inputs_doc["configuration"]["rustc"],
+                        "buildInputsHash": inputs_hash,
+                        "contractFingerprint": meta["contractFingerprint"],
+                    },
+                    separators=(",", ":"),
+                )
+                meta_path = root / "artifact-set.json"
+                inputs_path = root / "BUILD_INPUTS.json"
+                strings_path = root / "strings.txt"
+                meta_path.write_text(json.dumps(meta))
+                inputs_path.write_bytes(inputs_bytes)
+                strings_path.write_text(prov + "\n")
+                return meta_path, inputs_path, strings_path
+
+            hist_sha = hashlib.sha256(v3_11_bytes).hexdigest()
+            cur_sha = hashlib.sha256(v3_12_bytes).hexdigest()
+
+            with patch.object(contract, "REPO_ROOT", root):
+                # 1. Historical (3, 11) artifact verified against (3, 12) checkout passes standalone
+                # across nested export dirs and local git replace refs.
+                meta_path, inputs_path, strings_path = write_bundle(hist_rev, hist_sha, (3, 11))
+                self.assertEqual(contract.main(["distribution", str(meta_path)]), 0)
+                self.assertEqual(
+                    contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"]),
+                    0,
+                )
+                nested_export = root / "nested-export"
+                nested_export.mkdir()
+                with patch.object(contract, "REPO_ROOT", nested_export):
+                    self.assertEqual(
+                        contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"]),
+                        0,
+                    )
+                run_git("replace", hist_rev, no_vm_rev)
+                try:
+                    self.assertEqual(
+                        contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"]),
+                        0,
+                    )
+                finally:
+                    run_git("replace", "-d", hist_rev)
+                # --match-checkout still rejects mismatch against current checkout.
+                with self.assertRaisesRegex(ContractError, "do not match"):
+                    contract.main(["distribution", str(meta_path), "--match-checkout"])
+
+                # 2. Tampered historical receipt claiming (3, 12) when buildSourceRevision had (3, 11) fails closed!
+                meta_path, inputs_path, strings_path = write_bundle(hist_rev, hist_sha, (3, 12))
+                with self.assertRaisesRegex(ContractError, "do not match"):
+                    contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"])
+
+                # 2b. Clean buildSourceRevision with forged file hash and forged (3, 12) bounds also fails closed!
+                meta_path, inputs_path, strings_path = write_bundle(hist_rev, "0" * 64, (3, 12))
+                with self.assertRaisesRegex(ContractError, "does not match clean buildSourceRevision"):
+                    contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"])
+
+                # 2c. Locally known commit lacking the VM source file fails closed!
+                meta_path, inputs_path, strings_path = write_bundle(no_vm_rev, "0" * 64, (3, 11))
+                with self.assertRaisesRegex(ContractError, "does not contain"):
+                    contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"])
+
+                # 2d. Offline partial clone (tree has entry, blob unavailable) falls back to BUILD_INPUTS.json.
+                meta_path, inputs_path, strings_path = write_bundle(hist_rev, hist_sha, (3, 11), (3, 11))
+                real_run = subprocess.run
+
+                def partial_clone_run(cmd, *args, **kwargs):
+                    if isinstance(cmd, list) and "show" in cmd:
+                        return subprocess.CompletedProcess(cmd, 128, stdout=b"", stderr=b"missing blob")
+                    return real_run(cmd, *args, **kwargs)
+
+                from tools import luau_bytecode_contract
+
+                with patch.object(luau_bytecode_contract.subprocess, "run", side_effect=partial_clone_run):
+                    self.assertEqual(
+                        contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"]),
+                        0,
+                    )
+                    # Even in an offline partial clone, checkout bytes contradicting the ls-tree blob ID fail closed!
+                    forged_meta, forged_inputs, forged_strings = write_bundle(hist_rev, cur_sha, (3, 12), (3, 12))
+                    with self.assertRaisesRegex(ContractError, "contradicts clean buildSourceRevision"):
+                        contract.main(["slice-provenance", str(forged_strings), str(forged_meta), str(forged_inputs), "aarch64-apple-ios"])
+
+                # 2e. Partial clone without --no-lazy-fetch skips git lookup cleanly (even with non-ASCII remote names),
+                # while a Git supporting --no-lazy-fetch performs offline lookup with GIT_NO_LAZY_FETCH=1,
+                # and inherited GIT_DIR cannot redirect lookups away from repo_root.
+                meta_path, inputs_path, strings_path = write_bundle(hist_rev, hist_sha, (3, 11), (3, 11))
+
+                def older_git_partial_clone_run(cmd, *args, **kwargs):
+                    if isinstance(cmd, list) and "config" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd, 0, stdout=b"remote.d\xc3\xa9p\xc3\xb4t.promisor true\n", stderr=b""
+                        )
+                    if isinstance(cmd, list) and cmd == ["git", "--no-lazy-fetch", "--version"]:
+                        return subprocess.CompletedProcess(
+                            cmd, 129, stdout=b"", stderr=b"unknown option: --no-lazy-fetch\n"
+                        )
+                    if isinstance(cmd, list) and ("show" in cmd or "cat-file" in cmd or "ls-tree" in cmd):
+                        raise AssertionError(f"must not invoke git object lookup without --no-lazy-fetch: {cmd}")
+                    return real_run(cmd, *args, **kwargs)
+
+                with patch.object(luau_bytecode_contract.subprocess, "run", side_effect=older_git_partial_clone_run):
+                    self.assertEqual(
+                        contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"]),
+                        0,
+                    )
+
+                git_lookup_seen = False
+
+                def supported_partial_clone_run(cmd, *args, **kwargs):
+                    nonlocal git_lookup_seen
+                    if isinstance(cmd, list) and "config" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd, 0, stdout=b"remote.origin.promisor true\n", stderr=b""
+                        )
+                    if isinstance(cmd, list) and cmd == ["git", "--no-lazy-fetch", "--version"]:
+                        return subprocess.CompletedProcess(
+                            cmd, 0, stdout=b"git version 2.45.0\n", stderr=b""
+                        )
+                    if isinstance(cmd, list) and "show" in cmd:
+                        git_lookup_seen = True
+                        self.assertEqual(kwargs.get("env", {}).get("GIT_NO_LAZY_FETCH"), "1")
+                    return real_run(cmd, *args, **kwargs)
+
+                with patch.object(luau_bytecode_contract.subprocess, "run", side_effect=supported_partial_clone_run):
+                    self.assertEqual(
+                        contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"]),
+                        0,
+                    )
+                self.assertTrue(git_lookup_seen)
+
+                # Inherited GIT_DIR / GIT_CONFIG overrides must not bypass root's historical verification.
+                forged_meta, forged_inputs, forged_strings = write_bundle(hist_rev, "0" * 64, (3, 12), (3, 12))
+                with patch.dict(
+                    os.environ,
+                    {
+                        "GIT_DIR": str(Path(__file__).resolve().parents[1] / ".git"),
+                        "GIT_CONFIG": str(root / "nonexistent-gitconfig"),
+                    },
+                ):
+                    with self.assertRaisesRegex(ContractError, "does not match clean buildSourceRevision"):
+                        contract.main(["slice-provenance", str(forged_strings), str(forged_meta), str(forged_inputs), "aarch64-apple-ios"])
+
+                # 2f. Schema-3 BUILD_INPUTS.json omitting crates/nux-luau-vm/src/bytecode/mod.rs fails closed.
+                missing_vm_doc, _, _ = valid_build_inputs()
+                missing_vm_doc["files"] = [
+                    {"kind": "bazel-input", "path": "Cargo.lock", "sha256": "a" * 64}
+                ]
+                missing_vm_bytes = (
+                    json.dumps(missing_vm_doc, sort_keys=True, separators=(",", ":")) + "\n"
+                ).encode()
+                with self.assertRaisesRegex(ContractError, "missing required Luau source"):
+                    validate_build_inputs(
+                        missing_vm_doc,
+                        missing_vm_bytes,
+                        hashlib.sha256(missing_vm_bytes).hexdigest(),
+                    )
+
+                # 3. Current-checkout BUILD_INPUTS.json mismatching receipt fails closed!
+                meta_path, inputs_path, strings_path = write_bundle("e" * 40, cur_sha, (3, 11))
+                with self.assertRaisesRegex(ContractError, "do not match"):
+                    contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"])
+
+                # 3b. Checkout fallback rejects CRLF bytes even when SHA-256 matches BUILD_INPUTS.json.
+                crlf_bytes = b"pub const VERSION_MIN: u8 = 3;\r\npub const VERSION_MAX: u8 = 12;\r\n"
+                crlf_sha = hashlib.sha256(crlf_bytes).hexdigest()
+                meta_path, inputs_path, strings_path = write_bundle("e" * 40, crlf_sha, (3, 12), (3, 12))
+                mod_rs.write_bytes(crlf_bytes)
+                try:
+                    with self.assertRaisesRegex(ContractError, "canonical LF line endings"):
+                        contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"])
+                finally:
+                    mod_rs.write_bytes(v3_12_bytes)
+
+                # 4. Unreachable foreign revision digest succeeds when receipt matches attested BUILD_INPUTS.json...
+                meta_path, inputs_path, strings_path = write_bundle("f" * 40, "0" * 64, (3, 11), (3, 11))
+                self.assertEqual(
+                    contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"]),
+                    0,
+                )
+                # ...and FAILS CLOSED when receipt diverges from attested BUILD_INPUTS.json even without Git history!
+                meta_path, inputs_path, strings_path = write_bundle("f" * 40, "0" * 64, (3, 12), (3, 11))
+                with self.assertRaisesRegex(ContractError, "do not match"):
+                    contract.main(["slice-provenance", str(strings_path), str(meta_path), str(inputs_path), "aarch64-apple-ios"])
+
     def test_simulator_only_metadata_is_never_a_release_distribution(self) -> None:
         simulator = valid_simulator_only_metadata()
         validate_simulator_only_metadata(simulator)
@@ -364,8 +766,11 @@ class DistributionContractTests(unittest.TestCase):
 
     def test_slice_provenance_accepts_the_simulator_only_build(self) -> None:
         target = "aarch64-apple-ios-sim"
+        luau_min, luau_max = luau_bytecode_version_bounds()
         build_inputs = {
             "configuration": {"buildProfile": "release-apple", "rustc": "rustc 1.94.1 (abc) host: aarch64-apple-darwin"},
+            "luauBytecodeVersionMin": luau_min,
+            "luauBytecodeVersionMax": luau_max,
             "packages": [
                 {
                     "name": "nux-apple-product-extension",

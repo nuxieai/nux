@@ -38,6 +38,21 @@ except ImportError:
     )
 from collections.abc import Sequence
 
+try:
+    from .luau_bytecode_contract import (
+        LUAU_BYTECODE_VERSION_SOURCE,
+        luau_bytecode_version_bounds as _shared_luau_bytecode_version_bounds,
+        luau_bytecode_version_bounds_matching_build_inputs as _shared_luau_bounds_matching_build_inputs,
+        validate_luau_bytecode_version_bounds as _shared_validate_luau_bytecode_version_bounds,
+    )
+except ImportError:
+    from luau_bytecode_contract import (  # type: ignore[no-redef]
+        LUAU_BYTECODE_VERSION_SOURCE,
+        luau_bytecode_version_bounds as _shared_luau_bytecode_version_bounds,
+        luau_bytecode_version_bounds_matching_build_inputs as _shared_luau_bounds_matching_build_inputs,
+        validate_luau_bytecode_version_bounds as _shared_validate_luau_bytecode_version_bounds,
+    )
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 ARTIFACT_NAME = "NuxAndroid.zip"
@@ -94,8 +109,10 @@ DISTRIBUTION_INPUTS = (
     "crates/nux-capi/build.rs",
     "crates/nux-capi/cbindgen.toml",
     *CONTRACT_INPUTS,
+    LUAU_BYTECODE_VERSION_SOURCE,
     "tools/android-runtime-size-budget-v4.json",
     "tools/android_runtime_contract.py",
+    "tools/luau_bytecode_contract.py",
     "tools/build-nux-capi-android.sh",
     "tools/publish-nux-capi-android-release.sh",
 )
@@ -180,6 +197,26 @@ def require_semver(value: object, label: str) -> str:
     if not isinstance(value, str) or SEMVER.fullmatch(value) is None:
         raise ContractError(f"{label} must be canonical SemVer")
     return value
+
+
+def luau_bytecode_version_bounds(repo_root: pathlib.Path | None = None) -> tuple[int, int]:
+    """Read (VERSION_MIN, VERSION_MAX) directly from nux-luau-vm."""
+    return _shared_luau_bytecode_version_bounds(
+        REPO_ROOT if repo_root is None else repo_root,
+        error_cls=ContractError,
+    )
+
+
+def validate_luau_bytecode_version_bounds(
+    document: dict[str, object],
+    *,
+    expected_bounds: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    return _shared_validate_luau_bytecode_version_bounds(
+        document,
+        expected_bounds=expected_bounds,
+        error_cls=ContractError,
+    )
 
 
 def contract_records(repo_root: pathlib.Path) -> list[dict[str, str]]:
@@ -679,7 +716,11 @@ def metadata_document(
     build_inputs_hash: str,
     archive: pathlib.Path,
     records: list[dict[str, object]],
+    luau_bytecode_bounds: tuple[int, int] | None = None,
 ) -> dict[str, object]:
+    if luau_bytecode_bounds is None:
+        luau_bytecode_bounds = luau_bytecode_version_bounds(REPO_ROOT)
+    version_min, version_max = luau_bytecode_bounds
     return {
         "android": {
             "abis": ABIS,
@@ -698,11 +739,13 @@ def metadata_document(
         "buildInputsHash": build_inputs_hash,
         "buildSourceRevision": source_revision,
         "contractFingerprint": fingerprint,
+        "luauBytecodeVersionMax": version_max,
+        "luauBytecodeVersionMin": version_min,
         "releaseRevision": source_revision,
         "releaseTag": RELEASE_TAG,
         "runtimeIdentity": f"{runtime_version}@{source_revision}",
         "runtimeVersion": runtime_version,
-        "schemaVersion": 1,
+        "schemaVersion": 2,
     }
 
 
@@ -715,6 +758,7 @@ def validate_metadata(
     build_inputs_hash: str,
     fingerprint: str,
     release_revision: str | None,
+    expected_luau_bytecode_bounds: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     value = require_exact_keys(
         document,
@@ -725,6 +769,8 @@ def validate_metadata(
             "buildInputsHash",
             "buildSourceRevision",
             "contractFingerprint",
+            "luauBytecodeVersionMax",
+            "luauBytecodeVersionMin",
             "releaseRevision",
             "releaseTag",
             "runtimeIdentity",
@@ -734,11 +780,15 @@ def validate_metadata(
         "Android artifact metadata",
     )
     if (
-        value["schemaVersion"] != 1
+        isinstance(value["schemaVersion"], bool)
+        or value["schemaVersion"] != 2
         or value["artifactVersion"] != ARTIFACT_VERSION
         or value["releaseTag"] != RELEASE_TAG
     ):
         raise ContractError("Android artifact metadata has the wrong schema or release identity")
+    validate_luau_bytecode_version_bounds(
+        value, expected_bounds=expected_luau_bytecode_bounds
+    )
     runtime_version = require_semver(value["runtimeVersion"], "metadata runtimeVersion")
     source_revision = require_source_revision(
         value["buildSourceRevision"], "metadata buildSourceRevision"
@@ -1492,6 +1542,9 @@ def verify_artifact(
         build_inputs_hash=sha256_bytes(input_bytes),
         fingerprint=fingerprint,
         release_revision=release_revision,
+        expected_luau_bytecode_bounds=_shared_luau_bounds_matching_build_inputs(
+            build_inputs, repo_root, error_cls=ContractError
+        ),
     )
     budget_bytes = budget_path.read_bytes()
     budget = validate_budget(json.loads(budget_bytes))
@@ -1625,6 +1678,9 @@ def package_artifact(
     inputs = validate_build_inputs(json.loads(input_bytes), input_bytes)
     if inputs["sourceRevision"] != source_revision or inputs["runtimeVersion"] != runtime_version:
         raise ContractError("package source/version differs from build-input identity")
+    luau_bounds = _shared_luau_bounds_matching_build_inputs(
+        inputs, repo_root, error_cls=ContractError
+    )
     artifact_root.mkdir(parents=True, exist_ok=True)
     archive = artifact_root / ARTIFACT_NAME
     create_deterministic_zip(prebuilt_root, archive)
@@ -1640,6 +1696,7 @@ def package_artifact(
         build_inputs_hash=sha256_bytes(input_bytes),
         archive=archive,
         records=records,
+        luau_bytecode_bounds=luau_bounds,
     )
     report = size_report(
         archive, records, budget, sha256_bytes(budget_bytes)
@@ -1661,6 +1718,7 @@ def release_notes(
     build-input schema change fails here, before a release draft exists.
     """
     configuration = validate_build_inputs(build_inputs)["configuration"]
+    luau_min, luau_max = validate_luau_bytecode_version_bounds(metadata)
     measurements = sizes["measurements"]
     lines = [
         f"Nux Android runtime {metadata['artifactVersion']}",
@@ -1676,6 +1734,7 @@ def release_notes(
         f"- Android API {configuration['androidApiLevel']}",
         f"- ABIs: {', '.join(metadata['android']['abis'])}",
         f"- Features: {', '.join(metadata['android']['features'])}",
+        f"- Luau bytecode versions: {luau_min}..={luau_max}",
         "",
         f"Archive bytes: {measurements['archiveBytes']}",
         f"Expanded bytes: {measurements['expandedBytes']}",
@@ -1689,6 +1748,9 @@ def create_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("release-tag")
+
+    luau_bounds = subparsers.add_parser("luau-bytecode-bounds")
+    luau_bounds.add_argument("--repo-root", type=pathlib.Path, default=REPO_ROOT)
 
     notes = subparsers.add_parser("release-notes")
     notes.add_argument("output", type=pathlib.Path)
@@ -1728,6 +1790,17 @@ def main(arguments: Sequence[str]) -> int:
     parsed = create_parser().parse_args(arguments)
     if parsed.command == "release-tag":
         print(RELEASE_TAG)
+    elif parsed.command == "luau-bytecode-bounds":
+        version_min, version_max = luau_bytecode_version_bounds(parsed.repo_root.resolve())
+        print(
+            json.dumps(
+                {
+                    "luauBytecodeVersionMin": version_min,
+                    "luauBytecodeVersionMax": version_max,
+                },
+                sort_keys=True,
+            )
+        )
     elif parsed.command == "release-notes":
         root = parsed.artifact_root
         parsed.output.write_text(release_notes(

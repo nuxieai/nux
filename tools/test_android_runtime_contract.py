@@ -36,6 +36,7 @@ from tools.android_runtime_contract import create_deterministic_zip
 from tools.android_runtime_contract import export_partitions
 from tools.android_runtime_contract import file_records
 from tools.android_runtime_contract import layout_assertions
+from tools.android_runtime_contract import luau_bytecode_version_bounds
 from tools.android_runtime_contract import metadata_document
 from tools.android_runtime_contract import parse_needed
 from tools.android_runtime_contract import parse_nm_symbols
@@ -519,6 +520,150 @@ class EvidenceContractTests(unittest.TestCase):
                 release_revision=None,
             )
 
+    def test_metadata_emits_and_validates_luau_bytecode_version_bounds(self) -> None:
+        live_min, live_max = luau_bytecode_version_bounds(REPO_ROOT)
+        self.assertGreaterEqual(live_min, 1)
+        self.assertLessEqual(live_min, live_max)
+        self.assertLessEqual(live_max, 255)
+        self.assertEqual(self.metadata["luauBytecodeVersionMin"], live_min)
+        self.assertEqual(self.metadata["luauBytecodeVersionMax"], live_max)
+        self.assertEqual(self.metadata["schemaVersion"], 2)
+        validate_metadata(
+            self.metadata,
+            archive=self.archive,
+            records=self.records,
+            build_inputs=self.inputs,
+            build_inputs_hash=sha256_bytes(self.input_bytes),
+            fingerprint=self.fingerprint,
+            release_revision="a" * 40,
+            expected_luau_bytecode_bounds=(live_min, live_max),
+        )
+        legacy_schema = copy.deepcopy(self.metadata)
+        legacy_schema["schemaVersion"] = 1
+        with self.assertRaisesRegex(ContractError, "wrong schema"):
+            validate_metadata(
+                legacy_schema,
+                archive=self.archive,
+                records=self.records,
+                build_inputs=self.inputs,
+                build_inputs_hash=sha256_bytes(self.input_bytes),
+                fingerprint=self.fingerprint,
+                release_revision=None,
+            )
+        different_max = live_max + 1 if live_max < 255 else live_max - 1
+        with self.assertRaisesRegex(ContractError, "do not match"):
+            validate_metadata(
+                self.metadata,
+                archive=self.archive,
+                records=self.records,
+                build_inputs=self.inputs,
+                build_inputs_hash=sha256_bytes(self.input_bytes),
+                fingerprint=self.fingerprint,
+                release_revision="a" * 40,
+                expected_luau_bytecode_bounds=(
+                    min(live_min, different_max),
+                    max(live_min, different_max),
+                ),
+            )
+        for key in ("luauBytecodeVersionMin", "luauBytecodeVersionMax"):
+            with self.subTest(missing=key):
+                missing = copy.deepcopy(self.metadata)
+                del missing[key]
+                with self.assertRaisesRegex(ContractError, "incomplete or unknown schema"):
+                    validate_metadata(
+                        missing,
+                        archive=self.archive,
+                        records=self.records,
+                        build_inputs=self.inputs,
+                        build_inputs_hash=sha256_bytes(self.input_bytes),
+                        fingerprint=self.fingerprint,
+                        release_revision=None,
+                    )
+        for field, bad_value in (
+            ("luauBytecodeVersionMin", 0),
+            ("luauBytecodeVersionMin", -1),
+            ("luauBytecodeVersionMin", 256),
+            ("luauBytecodeVersionMin", True),
+            ("luauBytecodeVersionMin", "3"),
+            ("luauBytecodeVersionMax", 0),
+            ("luauBytecodeVersionMax", False),
+            ("luauBytecodeVersionMax", 256),
+            ("luauBytecodeVersionMax", 11.0),
+        ):
+            with self.subTest(field=field, bad_value=bad_value):
+                mutated = copy.deepcopy(self.metadata)
+                mutated[field] = bad_value
+                with self.assertRaisesRegex(ContractError, field):
+                    validate_metadata(
+                        mutated,
+                        archive=self.archive,
+                        records=self.records,
+                        build_inputs=self.inputs,
+                        build_inputs_hash=sha256_bytes(self.input_bytes),
+                        fingerprint=self.fingerprint,
+                        release_revision=None,
+                    )
+        inverted = copy.deepcopy(self.metadata)
+        inverted["luauBytecodeVersionMin"] = 12
+        inverted["luauBytecodeVersionMax"] = 11
+        with self.assertRaisesRegex(ContractError, "must be <="):
+            validate_metadata(
+                inverted,
+                archive=self.archive,
+                records=self.records,
+                build_inputs=self.inputs,
+                build_inputs_hash=sha256_bytes(self.input_bytes),
+                fingerprint=self.fingerprint,
+                release_revision=None,
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            mod_rs = root / "crates/nux-luau-vm/src/bytecode/mod.rs"
+            mod_rs.parent.mkdir(parents=True)
+            mod_rs.write_text(
+                "\n".join(
+                    [
+                        "// pub const VERSION_MIN: u8 = 99;",
+                        "/* nested /* comment */ pub const VERSION_MAX: u8 = 99; */",
+                        'const QUOTE: char = \'"\';',
+                        'const DOC: &str = "pub const VERSION_MIN: u8 = 98;";',
+                        'const RAW: &str = r#"/* still raw */ pub const VERSION_MAX: u8 = 98;"#;',
+                        "pub const VERSION_MIN: u8 /* inline */ = 4; // floor",
+                        "pub const VERSION_MAX: u8 = /* nested /* ok */ */ 12; /* ceiling */",
+                    ]
+                )
+                + "\n"
+            )
+            self.assertEqual(luau_bytecode_version_bounds(root), (4, 12))
+            mod_rs.write_text(
+                "/* unterminated\npub const VERSION_MIN: u8 = 3;\npub const VERSION_MAX: u8 = 11;\n"
+            )
+            with self.assertRaisesRegex(ContractError, "unterminated block comment"):
+                luau_bytecode_version_bounds(root)
+        self.assertIn(
+            "tools/luau_bytecode_contract.py",
+            android_runtime_contract.DISTRIBUTION_INPUTS,
+        )
+        self.assertIn(
+            "crates/nux-luau-vm/src/bytecode/mod.rs",
+            android_runtime_contract.DISTRIBUTION_INPUTS,
+        )
+        # package_artifact must refuse stale BUILD_INPUTS.json whose VM source hash differs from checkout
+        # before creating any archive or receipt files.
+        stale_inputs_path = self.root / "stale-build-inputs.json"
+        stale_inputs_path.write_bytes(self.input_bytes)
+        out_dir = self.root / "stale-package-out"
+        with self.assertRaisesRegex(ContractError, "does not match checkout"):
+            android_runtime_contract.package_artifact(
+                repo_root=REPO_ROOT,
+                artifact_root=out_dir,
+                prebuilt_root=self.root / "prebuilt",
+                build_inputs_path=stale_inputs_path,
+                source_revision=self.inputs["sourceRevision"],
+                runtime_version=self.inputs["runtimeVersion"],
+            )
+        self.assertFalse(out_dir.exists())
+
     def test_size_budget_reports_headroom_and_fails_overage(self) -> None:
         budget = validate_budget(self.budget)
         encoded_budget = (json.dumps(budget) + "\n").encode()
@@ -585,6 +730,7 @@ class EvidenceContractTests(unittest.TestCase):
     def test_release_notes_render_from_the_current_build_input_schema(self) -> None:
         sizes = self.release_evidence()
         notes = release_notes(self.metadata, self.inputs, sizes)
+        luau_min, luau_max = luau_bytecode_version_bounds(REPO_ROOT)
         for expected in (
             f"Nux Android runtime {self.metadata['artifactVersion']}",
             f"Source: `{'a' * 40}`",
@@ -594,6 +740,7 @@ class EvidenceContractTests(unittest.TestCase):
             f"- Android API {ANDROID_API_LEVEL}",
             f"- ABIs: {', '.join(ABIS)}",
             f"- Features: {', '.join(FEATURES)}",
+            f"- Luau bytecode versions: {luau_min}..={luau_max}",
             f"Archive bytes: {self.archive.stat().st_size}",
             f"Archive SHA-256: `{self.metadata['artifact']['sha256']}`",
         ):
@@ -642,6 +789,7 @@ class PipelineContractTests(unittest.TestCase):
             capture_output=True,
             text=True,
         ).stdout
+        luau_min, luau_max = luau_bytecode_version_bounds(REPO_ROOT)
         for expected in (
             "NuxAndroid.zip",
             RELEASE_TAG,
@@ -653,6 +801,7 @@ class PipelineContractTests(unittest.TestCase):
             "android-api: 23",
             "arm64-v8a x86_64",
             "android-vulkan,scripting,android-authored-wgsl",
+            f"luau-bytecode-versions: {luau_min}..={luau_max}",
             "ABI4",
             "DT_NEEDED",
         ):

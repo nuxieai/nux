@@ -101,6 +101,9 @@ clang_path="$(xcrun --find clang)"
 strip_path="$(xcrun --find strip)"
 runtime_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${repo_root}/crates/nux-apple-product-extension/Cargo.toml" | head -1)"
 source_revision="$(git -C "${repo_root}" rev-parse --verify HEAD)"
+luau_bytecode_bounds_json="$(python3 "${script_dir}/apple_runtime_contract.py" luau-bytecode-bounds --repo-root "${repo_root}")"
+luau_bytecode_version_min="$(printf '%s' "${luau_bytecode_bounds_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["luauBytecodeVersionMin"])')"
+luau_bytecode_version_max="$(printf '%s' "${luau_bytecode_bounds_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["luauBytecodeVersionMax"])')"
 
 if [[ -n "$(git -C "${repo_root}" status --porcelain --untracked-files=all)" ]]; then
     echo "refusing to package a dirty runtime tree" >&2
@@ -241,20 +244,23 @@ if [[ "${simulator_only}" -eq 1 ]]; then
     simulator_checksum="$(swift package compute-checksum "${simulator_archive}")"
 
     python3 - "${metadata_path}" "${runtime_version}" "${source_revision}" \
-        "${contract_fingerprint}" "${build_inputs_hash}" "${simulator_checksum}" <<'PY'
+        "${contract_fingerprint}" "${build_inputs_hash}" "${simulator_checksum}" \
+        "${luau_bytecode_version_min}" "${luau_bytecode_version_max}" <<'PY'
 import json
 import pathlib
 import sys
 
-path, version, revision, fingerprint, inputs, checksum = sys.argv[1:]
+path, version, revision, fingerprint, inputs, checksum, luau_min, luau_max = sys.argv[1:]
 document = {
-    "schemaVersion": 6,
+    "schemaVersion": 7,
     "runtimeVersion": version,
     "buildSourceRevision": revision,
     "releaseRevision": revision,
     "runtimeIdentity": f"{version}@{revision}",
     "contractFingerprint": fingerprint,
     "buildInputsHash": inputs,
+    "luauBytecodeVersionMin": int(luau_min),
+    "luauBytecodeVersionMax": int(luau_max),
     "artifacts": [
         {
             "kind": "simulator-only",
@@ -272,7 +278,7 @@ PY
     # the metadata, archive, layout, architecture, symbol partitions,
     # headers, build inputs and embedded provenance. Size budgets and the
     # consumer links cover the release artifacts and stay with them.
-    python3 "${script_dir}/apple_runtime_contract.py" simulator-only "${metadata_path}"
+    python3 "${script_dir}/apple_runtime_contract.py" simulator-only "${metadata_path}" --match-checkout
     test "${simulator_checksum}" = "$(swift package compute-checksum "${simulator_archive}")"
     verification_root="$(mktemp -d "${TMPDIR:-/tmp}/nux-capi-simulator.XXXXXX")"
     trap 'rm -rf "${verification_root}"' EXIT
@@ -343,12 +349,23 @@ full_checksum="$(swift package compute-checksum "${full_archive}")"
 ios_checksum="$(swift package compute-checksum "${ios_archive}")"
 
 python3 - "${metadata_path}" "${runtime_version}" "${source_revision}" \
-    "${contract_fingerprint}" "${build_inputs_hash}" "${full_checksum}" "${ios_checksum}" <<'PY'
+    "${contract_fingerprint}" "${build_inputs_hash}" "${full_checksum}" "${ios_checksum}" \
+    "${luau_bytecode_version_min}" "${luau_bytecode_version_max}" <<'PY'
 import json
 import pathlib
 import sys
 
-path, version, revision, fingerprint, inputs, full_checksum, ios_checksum = sys.argv[1:]
+(
+    path,
+    version,
+    revision,
+    fingerprint,
+    inputs,
+    full_checksum,
+    ios_checksum,
+    luau_min,
+    luau_max,
+) = sys.argv[1:]
 full_targets = sorted([
     "aarch64-apple-darwin", "aarch64-apple-ios", "aarch64-apple-ios-sim",
     "x86_64-apple-darwin", "x86_64-apple-ios",
@@ -357,13 +374,15 @@ ios_targets = sorted([
     "aarch64-apple-ios", "aarch64-apple-ios-sim", "x86_64-apple-ios",
 ])
 document = {
-    "schemaVersion": 6,
+    "schemaVersion": 7,
     "runtimeVersion": version,
     "buildSourceRevision": revision,
     "releaseRevision": revision,
     "runtimeIdentity": f"{version}@{revision}",
     "contractFingerprint": fingerprint,
     "buildInputsHash": inputs,
+    "luauBytecodeVersionMin": int(luau_min),
+    "luauBytecodeVersionMax": int(luau_max),
     "artifacts": [
         {
             "kind": "full-apple",
@@ -384,7 +403,7 @@ document = {
 pathlib.Path(path).write_text(json.dumps(document, indent=2) + "\n")
 PY
 
-python3 "${script_dir}/apple_runtime_contract.py" distribution "${metadata_path}"
+python3 "${script_dir}/apple_runtime_contract.py" distribution "${metadata_path}" --match-checkout
 "${script_dir}/verify-nux-capi-xcframeworks.sh" \
     "${output_root}" "${metadata_path}" "${build_inputs_hash}" "${size_report_path}"
 
