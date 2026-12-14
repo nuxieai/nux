@@ -2868,7 +2868,7 @@ mod fill_tessellation_cache_tests {
         .expect("sighting 1");
         assert_eq!(render_path.m_fillCacheHits.get(), 0);
         assert!(render_path.m_cachedFillTessellation.borrow().is_none());
-        assert_eq!(f1.path.matrix_translate, [10.0, 20.0]);
+        assert_eq!(f1.path.matrix, [1.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
 
         // Sighting 2 populates scale-invariant cache entry (`scale_octave == None`).
         let m2 = Mat2D([1.0, 0.0, 0.0, 1.0, 45.0, -15.0]);
@@ -2888,7 +2888,7 @@ mod fill_tessellation_cache_tests {
             .expect("cached entry")
             .scale_octave
             .is_none());
-        assert_eq!(f2.path.matrix_translate, [45.0, -15.0]);
+        assert_eq!(f2.path.matrix, [1.0, 0.0, 0.0, 1.0, 45.0, -15.0]);
 
         // Sighting 3+ hits cache across pan AND extreme zoom scales, stamping live matrix.
         for (scale, tx, ty) in [(0.25, 100.0, 50.0), (1.0, -30.0, 12.0), (8.0, 420.0, -80.0)] {
@@ -2901,8 +2901,7 @@ mod fill_tessellation_cache_tests {
                 &mut batch,
             )
             .expect("cached hit");
-            assert_eq!(f.path.matrix_translate, [tx, ty]);
-            assert_eq!(f.path.matrix_2x2, [scale, 0.0, 0.0, scale]);
+            assert_eq!(f.path.matrix, [scale, 0.0, 0.0, scale, tx, ty]);
             assert_eq!(f.spans.len(), f2.spans.len());
         }
         assert_eq!(render_path.m_fillCacheHits.get(), 3);
@@ -2953,7 +2952,7 @@ mod fill_tessellation_cache_tests {
             &mut batch,
         )
         .unwrap();
-        assert_eq!(hit_a.path.matrix_translate, [300.0, -40.0]);
+        assert_eq!(hit_a.path.matrix, [1.5, 0.0, 0.0, 1.5, 300.0, -40.0]);
         let _ = build_or_reuse_fill_tessellation(
             &render_path,
             render_path.getRawPath(),

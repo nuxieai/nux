@@ -59,10 +59,15 @@ never_called! {
     wgpuBindGroupRelease(WGPUBindGroup);
     wgpuBufferAddRef(WGPUBuffer);
     wgpuBufferRelease(WGPUBuffer);
+    wgpuCommandBufferRelease(WGPUCommandBuffer);
     wgpuCommandEncoderBeginRenderPass(
         WGPUCommandEncoder,
         *const WGPURenderPassDescriptor
     ) -> WGPURenderPassEncoder;
+    wgpuCommandEncoderFinish(
+        WGPUCommandEncoder,
+        *const WGPUCommandBufferDescriptor
+    ) -> WGPUCommandBuffer;
     wgpuCommandEncoderRelease(WGPUCommandEncoder);
     wgpuDeviceAddRef(WGPUDevice);
     wgpuDeviceCreateBindGroup(WGPUDevice, *const WGPUBindGroupDescriptor) -> WGPUBindGroup;
@@ -71,6 +76,10 @@ never_called! {
         *const WGPUBindGroupLayoutDescriptor
     ) -> WGPUBindGroupLayout;
     wgpuDeviceCreateBuffer(WGPUDevice, *const WGPUBufferDescriptor) -> WGPUBuffer;
+    wgpuDeviceCreateCommandEncoder(
+        WGPUDevice,
+        *const WGPUCommandEncoderDescriptor
+    ) -> WGPUCommandEncoder;
     wgpuDeviceCreatePipelineLayout(
         WGPUDevice,
         *const WGPUPipelineLayoutDescriptor
@@ -91,6 +100,7 @@ never_called! {
     wgpuPipelineLayoutRelease(WGPUPipelineLayout);
     wgpuQueueAddRef(WGPUQueue);
     wgpuQueueRelease(WGPUQueue);
+    wgpuQueueSubmit(WGPUQueue, usize, *const WGPUCommandBuffer);
     wgpuQueueWriteBuffer(WGPUQueue, WGPUBuffer, u64, *const c_void, usize);
     wgpuQueueWriteTexture(
         WGPUQueue,
