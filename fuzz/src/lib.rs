@@ -39,20 +39,55 @@ fn drive_riv(data: &[u8], pointer_events: &[EnginePointerEvent]) -> Option<()> {
     let mut factory = NullFactory::new();
     let mut renderer = factory.make_renderer();
 
-    let _ = player.step(&EngineStepInput {
-        dt: 0.0,
-        ..Default::default()
-    });
-    let _ = player.draw(&mut renderer, &mut factory);
-
-    let _ = player.step(&EngineStepInput {
-        dt: 0.016,
-        pointer_events: pointer_events.to_vec(),
-        ..Default::default()
-    });
-    let _ = player.draw(&mut renderer, &mut factory);
+    for (step, &dt) in [0.0f32, 0.016f32].iter().enumerate() {
+        let _ = player.step(&EngineStepInput {
+            dt,
+            ..Default::default()
+        });
+        if step == 0 {
+            // Replay pointer events directly against the scene *after* advance
+            // and *before* draw (without an intervening settle/step) so
+            // stale-draw regressions after pointer-driven mutations remain
+            // exercised.
+            for &event in pointer_events {
+                apply_pointer_event(&mut player.scene, event);
+            }
+        }
+        let _ = player.draw(&mut renderer, &mut factory);
+    }
 
     Some(())
+}
+
+fn apply_pointer_event(scene: &mut nux_engine::Scene, event: EnginePointerEvent) {
+    match event {
+        EnginePointerEvent::Down { x, y, pointer_id } => {
+            let _ = scene.pointer_down_with_id(x, y, pointer_id);
+        }
+        EnginePointerEvent::Move {
+            x,
+            y,
+            dt,
+            pointer_id,
+        } => {
+            let _ = scene.pointer_move_with_id(x, y, dt, pointer_id);
+        }
+        EnginePointerEvent::Up { x, y, pointer_id } => {
+            let _ = scene.pointer_up_with_id(x, y, pointer_id);
+        }
+        EnginePointerEvent::Cancel { pointer_id } => {
+            let _ = scene.pointer_cancel_with_id(pointer_id);
+        }
+        EnginePointerEvent::UpWithIdle {
+            x,
+            y,
+            idle_dt,
+            pointer_id,
+        } => {
+            let _ = scene.pointer_up_with_id_and_idle(x, y, pointer_id, idle_dt);
+        }
+        EnginePointerEvent::Wheel { .. } => {}
+    }
 }
 
 /// Derive up to four pointer events from the tail of the input so that

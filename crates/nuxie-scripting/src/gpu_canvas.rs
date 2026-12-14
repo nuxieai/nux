@@ -2040,18 +2040,20 @@ impl UserData for GpuRenderPass {
                 per_copy_bytes = per_copy_bytes
                     .saturating_add(crate::SafeRefCell::safe_borrow(&*buffer.bytes)?.len() as u64);
             }
-            let max_copies: usize = if state
+            let initial_copies: usize = if state
                 .completed
                 .as_ref()
                 .is_none_or(|completed| completed.pipelines.is_empty())
             {
                 3
             } else {
-                2
+                // Only one temporary candidate copy is needed until the
+                // deduplication check misses and requires a second retained copy.
+                1
             };
-            let mut copy_charges = Vec::with_capacity(max_copies);
+            let mut copy_charges = Vec::with_capacity(initial_copies.max(2));
             if per_copy_bytes > 0 {
-                for _ in 0..max_copies {
+                for _ in 0..initial_copies {
                     copy_charges.push(ore::charge_gpu_bytes(lua, per_copy_bytes)?);
                 }
             }
@@ -2177,6 +2179,12 @@ impl UserData for GpuRenderPass {
                 let target_index = existing_index.unwrap_or(completed.pipelines.len());
                 let pipeline_index = u32::try_from(target_index)
                     .map_err(|_| Error::runtime("GPU pipeline index overflow"))?;
+                if existing_index.is_none() && !completed.pipelines.is_empty() && per_copy_bytes > 0
+                {
+                    // Deduplication missed: charge the second retained copy
+                    // before cloning `pipeline_plan` or consuming pass state.
+                    copy_charges.push(ore::charge_gpu_bytes(lua, per_copy_bytes)?);
+                }
                 for draw in &mut draws {
                     draw.pipeline_index = pipeline_index;
                 }
@@ -3743,15 +3751,16 @@ mod tests {
             "failed finish must roll back upfront copy reservations"
         );
 
-        // With 6144 bytes (1024 texture + 3072 retained first pass + 2048 peak
-        // check on second pass), first pass succeeds and retains 3 * 1024 = 3072
-        // bytes, while an identical second pass deduplicates and refunds all
-        // upfront copy reservations back to 4096 bytes total.
-        let vm = make_vm(6144);
+        // With 5120 bytes (1024 texture + 3072 retained first pass + 1024
+        // temporary candidate), an identical second pass must succeed without
+        // requiring a second copy reservation and refund back to 4096 bytes.
+        // A distinct second pass (requiring 4096 + 2048 = 6144 bytes) must fail
+        // on the deduplication miss and roll back cleanly to 4096 bytes.
+        let vm = make_vm(5120);
         vm.eval_bytecode::<()>("setup_dedup", &compile_source(build_pass))
             .expect("setup fits");
         vm.eval_bytecode::<()>("finish_first", &compile_source("pass:finish()"))
-            .expect("first pass fits within 6144-byte budget");
+            .expect("first pass fits within 5120-byte budget");
         assert_eq!(used_bytes(&vm), 4096);
 
         let second_pass = r#"
@@ -3762,11 +3771,39 @@ mod tests {
             p2:finish()
         "#;
         vm.eval_bytecode::<()>("finish_dedup", &compile_source(second_pass))
-            .expect("deduplicated second pass fits and refunds reservations");
+            .expect("deduplicated second pass fits under 5120-byte budget and refunds candidate");
         assert_eq!(
             used_bytes(&vm),
             4096,
-            "deduplicated pipeline must refund upfront reservations"
+            "deduplicated pipeline must refund candidate reservation"
+        );
+
+        let distinct_pass = r#"
+            local pipe2 = GPUPipeline.new({
+                vertex = { module = shader, entryPoint = "vs" },
+                fragment = { module = shader, entryPoint = "fs" },
+                vertexLayout = {},
+                colorTargets = { { format = "rgba8unorm" } },
+                bindGroupLayouts = { layout },
+                cullMode = "back",
+            })
+            local p3 = canvas:beginRenderPass({ color = { { storeOp = "store" } } })
+            p3:setPipeline(pipe2)
+            p3:setBindGroup(0, bg)
+            p3:draw(3)
+            p3:finish()
+        "#;
+        let err = vm
+            .eval_bytecode::<()>(
+                "finish_distinct_over_budget",
+                &compile_source(distinct_pass),
+            )
+            .expect_err("distinct second pass needs two retained copies and must fail under 5120");
+        assert!(err.to_string().contains("budget"), "{err}");
+        assert_eq!(
+            used_bytes(&vm),
+            4096,
+            "failed deduplication miss must roll back candidate reservation"
         );
     }
 

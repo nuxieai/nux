@@ -999,6 +999,9 @@ impl RuntimeScriptProgram {
 pub struct ScriptAssetRegistration<'a> {
     pub name: &'a str,
     pub bytecode: &'a [u8],
+    /// Optional 64-byte signed-content signature from the asset envelope,
+    /// verified when the VM's [`BytecodeTrustPolicy`] requires signed modules.
+    pub signature: Option<&'a [u8; 64]>,
     pub is_protocol: bool,
     pub missing_dependencies: Vec<String>,
 }

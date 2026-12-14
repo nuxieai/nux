@@ -1012,6 +1012,7 @@ mod registration_tests {
         let scripts = ["left", "middle", "right"].map(|name| ScriptAssetRegistration {
             name,
             bytecode: &[255],
+            signature: None,
             is_protocol: false,
             missing_dependencies: Vec::new(),
         });
