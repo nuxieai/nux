@@ -1,4 +1,7 @@
 #![allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    clippy::uninit_vec,
+    clippy::useless_attribute,
     dead_code,
     dropping_references,
     irrefutable_let_patterns,
