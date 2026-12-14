@@ -3,10 +3,13 @@
 //! processors consume framed PCM through the shared reader without decoding.
 use super::luau_audio_samples::PcmStreamDescriptor;
 use super::luau_audio_shared::{DecodeReservation, MAX_SHARED_BYTES, SharedBlob, SharedBudget};
-use super::{lua_audio_processors, lua_image_decode, lua_promise};
-use crate::luau::{
-    AnyUserData, Error, Lua, RegistryKey, Result, UserData, UserDataFields, UserDataMethods, Value,
+use super::userdata_tags::{
+    self, HostFn, borrow_tagged, check_tagged_userdata, get_arg, install_methods_and_meta_tag,
+    push_cached_method,
 };
+use super::{lua_audio_processors, lua_image_decode, lua_promise};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, RegistryKey, Result, Value, with_lent_lua_result};
 use nux_runtime::{
     AudioReader, AudioSource, WorkCallbacks, WorkCancellationHandle, WorkPool, WorkStatusHandle,
     WorkTask, get_global_work_pool,
@@ -479,63 +482,198 @@ impl Drop for StreamController {
         self.release();
     }
 }
-impl UserData for StreamController {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("sampleRate", |_, this| {
-            let stream = this.stream()?;
-            Ok(crate::SafeRefCell::safe_borrow(&*stream)?
+
+struct StreamControllerTagInstalled;
+
+const STREAM_CONTROLLER_METHODS_KEY: &str = "nuxie.audio_stream_controller.methods";
+
+fn ensure_stream_controller_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<StreamControllerTagInstalled>().is_some() {
+        return Ok(());
+    }
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::AUDIO_STREAM_CONTROLLER,
+        STREAM_CONTROLLER_METHODS_KEY,
+        &[
+            ("reader", stream_controller_reader as HostFn),
+            ("seekFrame", stream_controller_seek_frame),
+            ("release", stream_controller_release),
+        ],
+        &[
+            ("__index", stream_controller_index as HostFn),
+            ("__newindex", stream_controller_newindex),
+            ("__namecall", stream_controller_namecall),
+        ],
+    )?;
+    vm.set_app_data(StreamControllerTagInstalled);
+    Ok(())
+}
+
+fn create_stream_controller(lua: &Lua, controller: StreamController) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_stream_controller_tag(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(controller, userdata_tags::AUDIO_STREAM_CONTROLLER)
+}
+
+fn check_stream_controller(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<StreamController>>, HostError> {
+    check_tagged_userdata::<StreamController>(
+        ctx,
+        1,
+        userdata_tags::AUDIO_STREAM_CONTROLLER,
+        "StreamController",
+    )
+}
+
+fn stream_controller_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_stream_controller(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"sampleRate".len())? else {
+        return push_cached_method(ctx, STREAM_CONTROLLER_METHODS_KEY, key);
+    };
+    match key_bytes.as_slice() {
+        b"sampleRate" => {
+            let stream = borrow_tagged(&cell, "StreamController")?
+                .stream()
+                .map_err(Error::into_host)?;
+            let rate = crate::SafeRefCell::safe_borrow(&*stream)
+                .map_err(Error::into_host)?
                 .reader
-                .sample_rate())
-        });
-        fields.add_field_method_get("channels", |_, this| {
-            let stream = this.stream()?;
-            Ok(crate::SafeRefCell::safe_borrow(&*stream)?.reader.channels())
-        });
-        fields.add_field_method_get("ended", |_, this| {
-            let stream = this.stream()?;
-            Ok(crate::SafeRefCell::safe_borrow(&*stream)?.ended)
-        });
-        fields.add_field_method_get("loop", |_, this| {
-            let stream = this.stream()?;
-            Ok(crate::SafeRefCell::safe_borrow(&*stream)?.looping)
-        });
-        fields.add_field_method_set("loop", |_, this, value: bool| {
-            let stream = this.stream()?;
-            crate::SafeRefCell::safe_borrow_mut(&*stream)?
+                .sample_rate();
+            ctx.push(f64::from(rate))?;
+            Ok(1)
+        }
+        b"channels" => {
+            let stream = borrow_tagged(&cell, "StreamController")?
+                .stream()
+                .map_err(Error::into_host)?;
+            let channels = crate::SafeRefCell::safe_borrow(&*stream)
+                .map_err(Error::into_host)?
+                .reader
+                .channels();
+            ctx.push(f64::from(channels))?;
+            Ok(1)
+        }
+        b"ended" => {
+            let stream = borrow_tagged(&cell, "StreamController")?
+                .stream()
+                .map_err(Error::into_host)?;
+            let ended = crate::SafeRefCell::safe_borrow(&*stream)
+                .map_err(Error::into_host)?
+                .ended;
+            ctx.push(ended)?;
+            Ok(1)
+        }
+        b"loop" => {
+            let stream = borrow_tagged(&cell, "StreamController")?
+                .stream()
+                .map_err(Error::into_host)?;
+            let looping = crate::SafeRefCell::safe_borrow(&*stream)
+                .map_err(Error::into_host)?
+                .looping;
+            ctx.push(looping)?;
+            Ok(1)
+        }
+        b"descriptor" => {
+            let descriptor = {
+                let stream = borrow_tagged(&cell, "StreamController")?
+                    .stream()
+                    .map_err(Error::into_host)?;
+                crate::SafeRefCell::safe_borrow(&*stream)
+                    .map_err(Error::into_host)?
+                    .descriptor
+                    .clone()
+            };
+            let value = with_lent_lua_result(ctx, |lua| {
+                let value = lua_audio_processors::descriptor_value(lua, &descriptor)?;
+                lua.to_vm_value(&value)
+            })?;
+            ctx.push(value)?;
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, STREAM_CONTROLLER_METHODS_KEY, key),
+    }
+}
+
+fn stream_controller_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_stream_controller(ctx)?;
+    let key_bytes = get_arg::<Vec<u8>>(ctx, 2)?;
+    match key_bytes.as_slice() {
+        b"loop" => {
+            let value = get_arg::<bool>(ctx, 3)?;
+            let stream = borrow_tagged(&cell, "StreamController")?
+                .stream()
+                .map_err(Error::into_host)?;
+            crate::SafeRefCell::safe_borrow_mut(&*stream)
+                .map_err(Error::into_host)?
                 .set_loop(value)
-                .map_err(Error::runtime)
-        });
-        fields.add_field_method_get("descriptor", |lua, this| {
-            let stream = this.stream()?;
-            let descriptor = crate::SafeRefCell::safe_borrow(&*stream)?
-                .descriptor
-                .clone();
-            lua_audio_processors::descriptor_value(lua, &descriptor)
-        });
+                .map_err(HostError::new)?;
+            Ok(0)
+        }
+        _ => Err(HostError::new(format!(
+            "cannot assign to property '{}' of StreamController",
+            String::from_utf8_lossy(&key_bytes)
+        ))),
     }
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("reader", |lua, this, ()| {
-            let stream = this.stream()?;
-            let descriptor = crate::SafeRefCell::safe_borrow(&*stream)?
-                .descriptor
-                .clone();
-            lua_audio_processors::stream_reader_value(lua, descriptor)
-        });
-        methods.add_method("seekFrame", |_, this, frame: f64| {
-            let stream = this.stream()?;
-            crate::SafeRefCell::safe_borrow_mut(&*stream)?
-                .restart(if frame > 0.0 {
-                    frame.min(1.8e19) as u64
-                } else {
-                    0
-                })
-                .map_err(Error::runtime)
-        });
-        methods.add_method("release", |_, this, ()| {
-            this.release();
-            Ok(())
-        });
+}
+
+fn stream_controller_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"reader" => stream_controller_reader(ctx),
+        b"seekFrame" => stream_controller_seek_frame(ctx),
+        b"release" => stream_controller_release(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of StreamController",
+            String::from_utf8_lossy(&method)
+        ))),
     }
+}
+
+fn stream_controller_reader(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_stream_controller(ctx)?;
+    let descriptor = {
+        let stream = borrow_tagged(&cell, "StreamController")?
+            .stream()
+            .map_err(Error::into_host)?;
+        crate::SafeRefCell::safe_borrow(&*stream)
+            .map_err(Error::into_host)?
+            .descriptor
+            .clone()
+    };
+    let value = with_lent_lua_result(ctx, |lua| {
+        let value = lua_audio_processors::stream_reader_value(lua, descriptor)?;
+        lua.to_vm_value(&value)
+    })?;
+    ctx.push(value)?;
+    Ok(1)
+}
+
+fn stream_controller_seek_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_stream_controller(ctx)?;
+    let frame = get_arg::<f64>(ctx, 2)?;
+    let stream = borrow_tagged(&cell, "StreamController")?
+        .stream()
+        .map_err(Error::into_host)?;
+    let ok = crate::SafeRefCell::safe_borrow_mut(&*stream)
+        .map_err(Error::into_host)?
+        .restart(if frame > 0.0 {
+            frame.min(1.8e19) as u64
+        } else {
+            0
+        })
+        .map_err(HostError::new)?;
+    ctx.push(ok)?;
+    Ok(1)
+}
+
+fn stream_controller_release(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_stream_controller(ctx)?;
+    borrow_tagged(&cell, "StreamController")?.release();
+    Ok(0)
 }
 pub(super) fn stream(
     lua: &Lua,
@@ -737,10 +875,13 @@ pub(super) fn poll(lua: &Lua, limit: usize) -> Result<bool> {
                 (s.live, s.controller)
             };
             if live && controller {
-                let controller = lua.create_userdata(StreamController {
-                    stream: Rc::downgrade(&wait.stream),
-                    released: Cell::new(false),
-                })?;
+                let controller = create_stream_controller(
+                    lua,
+                    StreamController {
+                        stream: Rc::downgrade(&wait.stream),
+                        released: Cell::new(false),
+                    },
+                )?;
                 outcomes.push((promise, Ok(Value::UserData(controller))));
             } else if controller {
                 outcomes.push((

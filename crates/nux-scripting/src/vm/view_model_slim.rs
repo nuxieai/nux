@@ -9,8 +9,50 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::gpu_canvas::GpuCanvasContextBindings;
-use crate::luau::{Buffer, Error, Lua, Result, Table, UserData, UserDataMethods, Value};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, Result, Table, reborrow_loan, with_lent_lua_result};
 use nux_runtime::{ScriptViewModel, ScriptedContextSource};
+
+use super::userdata_tags::{
+    self, HostFn, borrow_tagged, check_tagged_userdata, from_vm_arg, get_string_arg,
+    install_method_table_tag, table_get_lent,
+};
+
+struct ContextTagInstalled;
+
+fn ensure_context_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<ContextTagInstalled>().is_some() {
+        return Ok(());
+    }
+    install_method_table_tag(
+        vm,
+        userdata_tags::CONTEXT,
+        &[
+            ("viewModel", context_view_model as HostFn),
+            ("rootViewModel", context_root_view_model),
+            ("dataContext", context_data_context),
+            ("markNeedsUpdate", context_mark_needs_update),
+            ("image", context_image),
+            ("blob", context_blob),
+            ("decodeImage", context_decode_image),
+            ("audio", context_audio),
+            ("canvas", context_canvas),
+            ("gpuCanvas", context_gpu_canvas),
+            ("pixelRatio", context_pixel_ratio),
+            ("gpuTarget", context_gpu_target),
+            ("features", context_features),
+            ("shader", context_shader),
+        ],
+        &[("__namecall", context_namecall)],
+    )?;
+    vm.set_app_data(ContextTagInstalled);
+    Ok(())
+}
+
+pub(super) fn create_scripted_context(lua: &Lua, context: ScriptedContext) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_context_tag(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(context, userdata_tags::CONTEXT)
+}
 
 #[derive(Clone, Default)]
 pub(super) struct ScriptedPropertyListenerOwner {
@@ -174,133 +216,287 @@ impl ScriptedContext {
     }
 }
 
-impl UserData for ScriptedContext {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("viewModel", |_, this, ()| {
-            this.require_live("viewModel")?;
-            Ok(Value::Nil)
-        });
-        methods.add_method("rootViewModel", |_, this, ()| {
-            this.require_live("rootViewModel")?;
-            Ok(Value::Nil)
-        });
-        methods.add_method("dataContext", |_, this, ()| {
-            this.require_live("dataContext")?;
-            Ok(Value::Nil)
-        });
-        methods.add_method("markNeedsUpdate", |_, this, ()| {
-            this.require_live("markNeedsUpdate")?;
-            this.mark_needs_update_requested.set(true);
-            Ok(())
-        });
-        methods.add_method("image", |lua, this, name: String| {
-            this.require_live("image")?;
-            let Some(identity) = super::lua_image::script_image_asset_named(lua, &name) else {
-                super::lua_image::report_image_lookup_miss(lua, &name, false);
-                return Ok(Value::Nil);
-            };
-            match super::lua_image::create_asset_image(lua, identity)? {
-                Some(ud) => Ok(Value::UserData(ud)),
-                None => {
-                    super::lua_image::report_image_lookup_miss(lua, &name, true);
-                    Ok(Value::Nil)
-                }
-            }
-        });
-        methods.add_method("blob", |lua, this, name: String| {
-            this.require_live("blob")?;
-            super::lua_blob::ScriptedBlobAssets::lookup(lua, &name)
-        });
-        methods.add_method("decodeImage", |lua, this, encoded: Buffer| {
-            this.require_live("decodeImage")?;
-            super::lua_image_decode::start(lua, encoded)
-        });
-        methods.add_method("audio", |lua, this, name: String| {
-            this.require_live("audio")?;
-            super::lua_audio::ScriptedAudioAssets::lookup(lua, &name)
-        });
-        methods.add_method_lent(
-            "canvas",
-            |lua, this, mut loan, descriptor: Option<Table>| {
-                this.require_live("canvas")?;
-                let bindings = super::lua_renderer_library::RendererBindings::for_lua(lua)
-                    .ok_or_else(|| {
-                        Error::runtime(
-                            "context:canvas() requires a RenderContext — call setRenderContext() first",
-                        )
-                    })?;
-                let (width, height) = match descriptor {
-                    Some(descriptor) => (
-                        descriptor
-                            .get_with::<Option<u32>>(
-                                crate::luau::reborrow_loan(&mut loan),
-                                "width",
-                            )?
-                            .unwrap_or(0),
-                        descriptor
-                            .get_with::<Option<u32>>(
-                                crate::luau::reborrow_loan(&mut loan),
-                                "height",
-                            )?
-                            .unwrap_or(0),
-                    ),
-                    None => (0, 0),
-                };
-                super::lua_canvas::ScriptedCanvas::create(lua, bindings, width, height)
-                    .map(Value::UserData)
-            },
-        );
-        methods.add_method_lent(
-            "gpuCanvas",
-            |lua, this, mut loan, descriptor: Option<Table>| {
-                this.require_live("gpuCanvas")?;
-                let gpu_canvas = this
-                    .gpu_canvas
-                    .as_ref()
-                    .ok_or_else(|| Error::runtime("GPU-canvas context is unavailable"))?;
-                let (width, height) = match descriptor {
-                    Some(descriptor) => (
-                        descriptor
-                            .get_with::<Option<u32>>(
-                                crate::luau::reborrow_loan(&mut loan),
-                                "width",
-                            )?
-                            .unwrap_or(0),
-                        descriptor
-                            .get_with::<Option<u32>>(
-                                crate::luau::reborrow_loan(&mut loan),
-                                "height",
-                            )?
-                            .unwrap_or(0),
-                    ),
-                    None => (0, 0),
-                };
-                gpu_canvas.canvas_userdata_with_size(lua, width, height)
-            },
-        );
-        methods.add_method("pixelRatio", |lua, this, ()| {
-            this.require_live("pixelRatio")?;
-            Ok(super::script_pixel_ratio(lua))
-        });
-        methods.add_method("gpuTarget", |lua, this, ()| {
-            this.require_live("gpuTarget")?;
-            crate::gpu_canvas::ore::target_userdata(lua)
-        });
-        methods.add_method("features", |lua, this, ()| {
-            this.require_live("features")?;
-            super::lua_renderer_library::RendererBindings::for_lua(lua)
-                .unwrap_or_default()
-                .gpu_features(lua)
-        });
-        methods.add_method("shader", |lua, this, name: String| {
-            this.require_live("shader")?;
-            let gpu_canvas = this
-                .gpu_canvas
-                .as_ref()
-                .ok_or_else(|| Error::runtime("GPU-canvas context is unavailable"))?;
-            gpu_canvas.shader_userdata(lua, name)
-        });
+fn check_context(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedContext>>, HostError> {
+    check_tagged_userdata::<ScriptedContext>(ctx, 1, userdata_tags::CONTEXT, "Context")
+}
+
+fn context_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"viewModel" => context_view_model(ctx),
+        b"rootViewModel" => context_root_view_model(ctx),
+        b"dataContext" => context_data_context(ctx),
+        b"markNeedsUpdate" => context_mark_needs_update(ctx),
+        b"image" => context_image(ctx),
+        b"blob" => context_blob(ctx),
+        b"decodeImage" => context_decode_image(ctx),
+        b"audio" => context_audio(ctx),
+        b"canvas" => context_canvas(ctx),
+        b"gpuCanvas" => context_gpu_canvas(ctx),
+        b"pixelRatio" => context_pixel_ratio(ctx),
+        b"gpuTarget" => context_gpu_target(ctx),
+        b"features" => context_features(ctx),
+        b"shader" => context_shader(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of Context",
+            String::from_utf8_lossy(&method)
+        ))),
     }
+}
+
+fn context_view_model(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("viewModel")
+        .map_err(Error::into_host)?;
+    ctx.push(vm::Value::Nil)?;
+    Ok(1)
+}
+
+fn context_root_view_model(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("rootViewModel")
+        .map_err(Error::into_host)?;
+    ctx.push(vm::Value::Nil)?;
+    Ok(1)
+}
+
+fn context_data_context(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("dataContext")
+        .map_err(Error::into_host)?;
+    ctx.push(vm::Value::Nil)?;
+    Ok(1)
+}
+
+fn context_mark_needs_update(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let this = borrow_tagged(&cell, "Context")?;
+    this.require_live("markNeedsUpdate")
+        .map_err(Error::into_host)?;
+    this.mark_needs_update_requested.set(true);
+    Ok(0)
+}
+
+fn context_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let name = get_string_arg(ctx, 2)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("image")
+        .map_err(Error::into_host)?;
+    let result = with_lent_lua_result(ctx, |lua| {
+        let Some(identity) = super::lua_image::script_image_asset_named(lua, &name) else {
+            super::lua_image::report_image_lookup_miss(lua, &name, false);
+            return Ok(vm::Value::Nil);
+        };
+        match super::lua_image::create_asset_image(lua, identity)? {
+            Some(ud) => Ok(vm::Value::UserData(ud.raw().clone())),
+            None => {
+                super::lua_image::report_image_lookup_miss(lua, &name, true);
+                Ok(vm::Value::Nil)
+            }
+        }
+    })?;
+    ctx.push(result)?;
+    Ok(1)
+}
+
+fn context_blob(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let name = get_string_arg(ctx, 2)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("blob")
+        .map_err(Error::into_host)?;
+    let result = with_lent_lua_result(ctx, |lua| {
+        let val = super::lua_blob::ScriptedBlobAssets::lookup(lua, &name)?;
+        lua.to_vm_value(&val)
+    })?;
+    ctx.push(result)?;
+    Ok(1)
+}
+
+fn context_decode_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let encoded = ctx.get::<vm::Buffer>(2)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("decodeImage")
+        .map_err(Error::into_host)?;
+    let result = with_lent_lua_result(ctx, |lua| {
+        let buffer = crate::luau::Buffer::wrap(lua, encoded);
+        let promise = super::lua_image_decode::start(lua, buffer)?;
+        Ok(promise.raw().clone())
+    })?;
+    ctx.push(result)?;
+    Ok(1)
+}
+
+fn context_audio(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let name = get_string_arg(ctx, 2)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("audio")
+        .map_err(Error::into_host)?;
+    let result = with_lent_lua_result(ctx, |lua| {
+        let val = super::lua_audio::ScriptedAudioAssets::lookup(lua, &name)?;
+        lua.to_vm_value(&val)
+    })?;
+    ctx.push(result)?;
+    Ok(1)
+}
+
+fn context_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let descriptor = match ctx.value(2)? {
+        vm::Value::Nil => None,
+        vm::Value::Table(table) => Some(table),
+        _ => return Err(ctx.type_error(2, "table")),
+    };
+    borrow_tagged(&cell, "Context")?
+        .require_live("canvas")
+        .map_err(Error::into_host)?;
+    let (vm, mut loan) = ctx.vm_and_loan();
+    let bindings =
+        crate::luau::facade_app_data::<super::lua_renderer_library::RendererBindings>(vm)
+            .ok_or_else(|| {
+                Error::runtime(
+                    "context:canvas() requires a RenderContext — call setRenderContext() first",
+                )
+                .into_host()
+            })?;
+    let (width, height) = match descriptor {
+        Some(descriptor) => {
+            let width_val =
+                table_get_lent::<_, vm::Value>(&descriptor, vm, reborrow_loan(&mut loan), "width")?;
+            let width = from_vm_arg::<Option<u32>>(vm, width_val)?.unwrap_or(0);
+            let height_val = table_get_lent::<_, vm::Value>(
+                &descriptor,
+                vm,
+                reborrow_loan(&mut loan),
+                "height",
+            )?;
+            let height = from_vm_arg::<Option<u32>>(vm, height_val)?.unwrap_or(0);
+            (width, height)
+        }
+        None => (0, 0),
+    };
+    let canvas = with_lent_lua_result(vm, |lua| {
+        Ok(
+            super::lua_canvas::ScriptedCanvas::create(lua, bindings, width, height)?
+                .raw()
+                .clone(),
+        )
+    })?;
+    ctx.push(canvas)?;
+    Ok(1)
+}
+
+fn context_gpu_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let descriptor = match ctx.value(2)? {
+        vm::Value::Nil => None,
+        vm::Value::Table(table) => Some(table),
+        _ => return Err(ctx.type_error(2, "table")),
+    };
+    let gpu_canvas = {
+        let this = borrow_tagged(&cell, "Context")?;
+        this.require_live("gpuCanvas").map_err(Error::into_host)?;
+        this.gpu_canvas
+            .clone()
+            .ok_or_else(|| Error::runtime("GPU-canvas context is unavailable").into_host())?
+    };
+    let (vm, mut loan) = ctx.vm_and_loan();
+    let (width, height) = match descriptor {
+        Some(descriptor) => {
+            let width_val =
+                table_get_lent::<_, vm::Value>(&descriptor, vm, reborrow_loan(&mut loan), "width")?;
+            let width = from_vm_arg::<Option<u32>>(vm, width_val)?.unwrap_or(0);
+            let height_val = table_get_lent::<_, vm::Value>(
+                &descriptor,
+                vm,
+                reborrow_loan(&mut loan),
+                "height",
+            )?;
+            let height = from_vm_arg::<Option<u32>>(vm, height_val)?.unwrap_or(0);
+            (width, height)
+        }
+        None => (0, 0),
+    };
+    let canvas = with_lent_lua_result(vm, |lua| {
+        Ok(gpu_canvas
+            .canvas_userdata_with_size(lua, width, height)?
+            .raw()
+            .clone())
+    })?;
+    ctx.push(canvas)?;
+    Ok(1)
+}
+
+fn context_pixel_ratio(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("pixelRatio")
+        .map_err(Error::into_host)?;
+    let ratio = super::script_pixel_ratio_vm(ctx);
+    ctx.push(f64::from(ratio))?;
+    Ok(1)
+}
+
+fn context_gpu_target(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("gpuTarget")
+        .map_err(Error::into_host)?;
+    let target = with_lent_lua_result(ctx, |lua| {
+        Ok(crate::gpu_canvas::ore::target_userdata(lua)?
+            .map(|ud| vm::Value::UserData(ud.raw().clone()))
+            .unwrap_or(vm::Value::Nil))
+    })?;
+    ctx.push(target)?;
+    Ok(1)
+}
+
+fn context_features(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live("features")
+        .map_err(Error::into_host)?;
+    let bindings =
+        crate::luau::facade_app_data::<super::lua_renderer_library::RendererBindings>(ctx)
+            .unwrap_or_default();
+    let table = with_lent_lua_result(ctx, |lua| Ok(bindings.gpu_features(lua)?.raw()?.clone()))?;
+    ctx.push(table)?;
+    Ok(1)
+}
+
+fn context_shader(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let name = get_string_arg(ctx, 2)?;
+    let gpu_canvas = {
+        let this = borrow_tagged(&cell, "Context")?;
+        this.require_live("shader").map_err(Error::into_host)?;
+        this.gpu_canvas
+            .clone()
+            .ok_or_else(|| Error::runtime("GPU-canvas context is unavailable").into_host())?
+    };
+    let values = with_lent_lua_result(ctx, |lua| {
+        let results = gpu_canvas.shader_userdata(lua, name)?;
+        let mut out = Vec::with_capacity(results.len());
+        for value in results {
+            out.push(lua.to_vm_value(&value)?);
+        }
+        Ok(out)
+    })?;
+    let count = values.len();
+    for value in values {
+        ctx.push(value)?;
+    }
+    Ok(count)
 }
 
 pub(super) fn create_scripted_view_model(_lua: &Lua, _model: ScriptViewModel) -> Result<Table> {

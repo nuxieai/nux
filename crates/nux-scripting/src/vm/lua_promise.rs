@@ -7,12 +7,35 @@
 //! ownership of that graph, while terminal transitions eagerly sever the same
 //! parent/consumer/callback links as `src/lua/lua_promise.cpp`.
 
-use crate::luau::{
-    AnyUserData, Function, IntoLuaMulti, Loan, Lua, MultiValue, Result, Table, UserData,
-    UserDataMethods, Value,
-};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Function, IntoLuaMulti, Lua, Result, Table, Value};
+
+use super::userdata_tags::{self, HostFn, install_method_table_tag, push_tagged_userdata};
 
 const PROMISE_ENGINE_REGISTRY_KEY: &str = "rive_scripting_promise_engine";
+
+struct PromiseTagInstalled;
+
+fn ensure_promise_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<PromiseTagInstalled>().is_some() {
+        return Ok(());
+    }
+    install_method_table_tag(
+        vm,
+        userdata_tags::PROMISE,
+        &[
+            ("andThen", promise_and_then as HostFn),
+            ("catch", promise_catch),
+            ("finally", promise_finally),
+            ("cancel", promise_cancel),
+            ("onCancel", promise_on_cancel),
+            ("getStatus", promise_get_status),
+        ],
+        &[("__namecall", promise_namecall)],
+    )?;
+    vm.set_app_data(PromiseTagInstalled);
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ScriptedPromise;
@@ -21,10 +44,64 @@ struct ScriptedPromise;
 /// carries: a handler the engine runs synchronously (a settled promise's
 /// `andThen`, a `cancel`) reaches what the caller could, such as a draw
 /// call's renderer.
-fn dispatch(lua: &Lua, loan: Loan<'_>, method: &str, args: MultiValue) -> Result<MultiValue> {
-    let engine: Table = lua.named_registry_value(PROMISE_ENGINE_REGISTRY_KEY)?;
-    let function: Function = engine.get(method)?;
-    function.call_with(loan, args)
+fn dispatch_vm(ctx: &mut HostCtx<'_>, method: &str) -> std::result::Result<usize, HostError> {
+    crate::luau::run_in_script_boundary(|| {
+        let args: vm::MultiValue = ctx.args()?;
+        let (vm, loan) = ctx.vm_and_loan();
+        let engine = match vm.named_registry_value(PROMISE_ENGINE_REGISTRY_KEY)? {
+            vm::Value::Table(table) => table,
+            _ => return Err(HostError::raw("missing promise engine")),
+        };
+        let function: vm::Function = engine.get(vm, method)?;
+        let results: vm::MultiValue = match loan {
+            Some(loan) => function.call_lent(vm, loan, args),
+            None => function.call(vm, args),
+        }
+        .map_err(|err| userdata_tags::raise_vm_error(vm, err))?;
+        ctx.push_results(results)
+    })
+}
+
+fn promise_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"andThen" => dispatch_vm(ctx, "andThen"),
+        b"catch" => dispatch_vm(ctx, "catch"),
+        b"finally" => dispatch_vm(ctx, "finally"),
+        b"cancel" => dispatch_vm(ctx, "cancel"),
+        b"onCancel" => dispatch_vm(ctx, "onCancel"),
+        b"getStatus" => dispatch_vm(ctx, "getStatus"),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of Promise",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+fn promise_and_then(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    dispatch_vm(ctx, "andThen")
+}
+
+fn promise_catch(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    dispatch_vm(ctx, "catch")
+}
+
+fn promise_finally(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    dispatch_vm(ctx, "finally")
+}
+
+fn promise_cancel(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    dispatch_vm(ctx, "cancel")
+}
+
+fn promise_on_cancel(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    dispatch_vm(ctx, "onCancel")
+}
+
+fn promise_get_status(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    dispatch_vm(ctx, "getStatus")
 }
 
 fn call_engine<R: crate::luau::FromLuaMulti>(
@@ -53,27 +130,9 @@ pub(super) fn set_on_cancel(lua: &Lua, promise: AnyUserData, callback: Function)
     call_engine(lua, "onCancel", (promise, callback))
 }
 
-impl UserData for ScriptedPromise {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_function_lent("andThen", |lua, loan, args: MultiValue| {
-            dispatch(lua, loan, "andThen", args)
-        });
-        methods.add_function_lent("catch", |lua, loan, args: MultiValue| {
-            dispatch(lua, loan, "catch", args)
-        });
-        methods.add_function_lent("finally", |lua, loan, args: MultiValue| {
-            dispatch(lua, loan, "finally", args)
-        });
-        methods.add_function_lent("cancel", |lua, loan, args: MultiValue| {
-            dispatch(lua, loan, "cancel", args)
-        });
-        methods.add_function_lent("onCancel", |lua, loan, args: MultiValue| {
-            dispatch(lua, loan, "onCancel", args)
-        });
-        methods.add_function_lent("getStatus", |lua, loan, args: MultiValue| {
-            dispatch(lua, loan, "getStatus", args)
-        });
-    }
+fn new_promise_fn(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ensure_promise_tag(ctx)?;
+    push_tagged_userdata(ctx, ScriptedPromise, userdata_tags::PROMISE)
 }
 
 /// `create_async_thread` on the safe VM (seam row R3): the thread data
@@ -98,7 +157,11 @@ fn new_async_thread_function(lua: &Lua) -> Result<Function> {
 }
 
 pub(super) fn install_promise_globals(lua: &Lua) -> Result<()> {
-    let new_promise = lua.create_function(|lua, ()| lua.create_userdata(ScriptedPromise))?;
+    let raw_new_promise = lua.with_vm(|vm| {
+        userdata_tags::create_guarded_host_function(vm, "newPromise", new_promise_fn)
+            .map_err(Error::from)
+    })?;
+    let new_promise = lua.wrap_vm_function(raw_new_promise);
     let new_async_thread = new_async_thread_function(lua)?;
     let install: Function = super::embedded_chunk::EmbeddedChunk::PromiseLibrary.run(lua)?;
     let exports: Table =
@@ -1404,5 +1467,60 @@ mod upstream_promise_tests {
                     "#,
         );
         assert_eq!(actual, true);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn nested_promise_dispatch_catches_panicking_userdata_drop() {
+        struct PanicOnDrop(std::rc::Rc<std::cell::Cell<bool>>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                if self.0.get() {
+                    panic!("promise drop boom");
+                }
+            }
+        }
+
+        let armed = std::rc::Rc::new(std::cell::Cell::new(true));
+        let vm = crate::vm::ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        vm.lua()
+            .with_vm(|vm| {
+                let ud = vm.create_userdata(PanicOnDrop(std::rc::Rc::clone(&armed)))?;
+                vm.globals()?.set(vm, "doomed", ud)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let (ok, msg): (bool, String) = vm
+            .lua()
+            .load(
+                r#"
+                local p = Promise.resolve(1)
+                doomed = nil
+                local ok, err = pcall(function()
+                    p:andThen(function()
+                        -- Trigger collection inside the nested promise call so
+                        -- `protect()`'s `drain_freed()` drops `doomed`.
+                        local junk = {}
+                        for i = 1, 5000 do
+                            junk[i] = string.rep("x", 64) .. tostring(i)
+                        end
+                    end)
+                end)
+                return ok, tostring(err)
+                "#,
+            )
+            .eval()
+            .unwrap();
+        armed.set(false);
+        assert!(
+            !ok,
+            "panicking drop inside promise dispatch must raise a Lua error"
+        );
+        assert!(
+            msg.contains("rust panic: promise drop boom"),
+            "expected rust panic error, got: {msg}"
+        );
     }
 }

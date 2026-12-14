@@ -6,14 +6,62 @@ pub(super) struct Pipeline {
     pub sample_count: u32,
     pub auto_layouts: Vec<Option<Layout>>,
 }
-impl UserData for Pipeline {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("getBindGroupLayout",|lua,this,group:u32| {
-            if this.auto_layouts.is_empty() { return Err(Error::runtime("getBindGroupLayout: pipeline was built with explicit bindGroupLayouts; reuse the layout you supplied")); }
-            let layout=this.auto_layouts.get(group as usize).and_then(Clone::clone).ok_or_else(||Error::runtime(format!("getBindGroupLayout: group {group} is not bound by the pipeline's entry points")))?;
-            lua.create_userdata(layout)
-        });
+pub(super) fn install_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    install_method_table_tag(
+        vm,
+        userdata_tags::ORE_PIPELINE,
+        &[(
+            "getBindGroupLayout",
+            ore_pipeline_get_bind_group_layout as HostFn,
+        )],
+        &[("__namecall", ore_pipeline_namecall)],
+    )?;
+    install_marker_tag(vm, userdata_tags::ORE_BIND_GROUP)?;
+    Ok(())
+}
+
+fn check_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<Rc<RefCell<Pipeline>>, HostError> {
+    check_tagged_userdata::<Pipeline>(ctx, 1, userdata_tags::ORE_PIPELINE, "GPUPipeline")
+}
+
+fn ore_pipeline_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"getBindGroupLayout" => ore_pipeline_get_bind_group_layout(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of GPUPipeline",
+            String::from_utf8_lossy(&method)
+        ))),
     }
+}
+
+fn ore_pipeline_get_bind_group_layout(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<usize, HostError> {
+    let cell = check_pipeline(ctx)?;
+    let group = get_arg::<u32>(ctx, 2)?;
+    let layout = {
+        let this = borrow_tagged(&cell, "GPUPipeline")?;
+        if this.auto_layouts.is_empty() {
+            return Err(HostError::new(
+                "getBindGroupLayout: pipeline was built with explicit bindGroupLayouts; reuse the layout you supplied",
+            ));
+        }
+        this.auto_layouts
+            .get(group as usize)
+            .and_then(Clone::clone)
+            .ok_or_else(|| {
+                HostError::new(format!(
+                    "getBindGroupLayout: group {group} is not bound by the pipeline's entry points"
+                ))
+            })?
+    };
+    super::ensure_ore_tags(ctx)?;
+    let ud = userdata_tags::create_tagged_userdata(ctx, layout, userdata_tags::ORE_LAYOUT)?;
+    ctx.push(ud)?;
+    Ok(1)
 }
 pub(super) struct BindGroup {
     pub resource: AnyResourceHandle,
@@ -27,35 +75,40 @@ pub(super) struct BindGroup {
 struct BindGroupInputs {
     layout: AnyResourceHandle,
     ubos: Vec<(u32, AnyResourceHandle, u32, u32)>,
-    textures: Vec<(u32, AnyUserData)>,
+    textures: Vec<(u32, Rc<RefCell<TextureView>>)>,
     samplers: Vec<(u32, AnyResourceHandle)>,
 }
 impl BindGroup {
     /// Make the group again if a video it samples shows a new frame.
-    pub(super) fn follow(lua: &Lua, group: &AnyUserData) -> Result<()> {
-        let views = match &group.borrow::<BindGroup>()?.remake {
+    pub(super) fn follow_cell(lua: &Lua, group: &Rc<RefCell<BindGroup>>) -> Result<()> {
+        let views = match &crate::SafeRefCell::safe_borrow(&**group)?.remake {
             Some(inputs) => inputs
                 .textures
                 .iter()
-                .map(|(_, view)| view.clone())
+                .map(|(_, view)| Rc::clone(view))
                 .collect::<Vec<_>>(),
             None => return Ok(()),
         };
         let mut moved = false;
         for view in &views {
-            moved |= TextureView::follow(lua, view)?;
+            moved |= TextureView::follow_cell(lua, view)?;
         }
         if !moved {
             return Ok(());
         }
-        let mut this = group.borrow_mut::<BindGroup>()?;
+        let mut this = crate::SafeRefCell::safe_borrow_mut(&**group)?;
         let Some(inputs) = this.remake.as_ref() else {
             return Ok(());
         };
         let textures = inputs
             .textures
             .iter()
-            .map(|(slot, view)| Ok((*slot, view.borrow::<TextureView>()?.resource.clone())))
+            .map(|(slot, view)| {
+                Ok((
+                    *slot,
+                    crate::SafeRefCell::safe_borrow(&**view)?.resource.clone(),
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         let resource = make_bind_group(
             lua,
@@ -114,7 +167,6 @@ fn make_bind_group(
     let value = ctx.makeBindGroup(&desc);
     resource_result(&*ctx, value, "GPUBindGroup.new", "bind group")
 }
-impl UserData for BindGroup {}
 
 fn tables(table: &Table, loan: &mut Loan<'_>, key: &str, max: usize) -> Result<Vec<Table>> {
     let Some(values) = optional_table(table, loan, key)? else {
@@ -201,13 +253,14 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 )));
             }
             let view: AnyUserData = entry.get_with(reborrow_loan(loan), "view")?;
+            let view_cell = view.shared_cell::<TextureView>()?;
             let (resource, follows) = {
-                let view = view.borrow::<TextureView>()?;
+                let view = crate::SafeRefCell::safe_borrow(&*view_cell)?;
                 charges.extend(view.charge.clone());
                 (view.resource.clone(), view.follows.is_some())
             };
             textures.push((slot, resource));
-            views.push((slot, view, follows));
+            views.push((slot, view_cell, follows));
         }
         let mut samplers = Vec::new();
         for entry in tables(&table, loan, "samplers", 8)? {
@@ -233,11 +286,15 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                     .collect(),
                 samplers,
             });
-        lua.create_userdata(BindGroup {
-            resource,
-            remake,
-            charges: charges.into(),
-        })
+        create_ore_userdata(
+            lua,
+            BindGroup {
+                resource,
+                remake,
+                charges: charges.into(),
+            },
+            userdata_tags::ORE_BIND_GROUP,
+        )
     })?;
     constructor(lua, "GPUPipeline", |lua, loan, table| {
         let context = context(lua)?;
@@ -450,10 +507,14 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         // Release the context before allocating in the VM: a collection step there
         // can drop other GPU userdata, which must find the context free.
         drop(ctx);
-        lua.create_userdata(Pipeline {
-            resource,
-            sample_count: desc.sampleCount,
-            auto_layouts: if auto { layouts } else { Vec::new() },
-        })
+        create_ore_userdata(
+            lua,
+            Pipeline {
+                resource,
+                sample_count: desc.sampleCount,
+                auto_layouts: if auto { layouts } else { Vec::new() },
+            },
+            userdata_tags::ORE_PIPELINE,
+        )
     })
 }

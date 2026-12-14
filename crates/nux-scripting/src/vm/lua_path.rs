@@ -25,10 +25,10 @@ use super::host_memory_budget::{HostMemoryCharge, grown_capacity};
 use super::lua_artboards::ScriptedNode as LuaScriptedNode;
 use super::lua_mat2d::{MAT2D_USERDATA_TAG, ScriptedMat2D};
 
-const PATH_USERDATA_TAG: u8 = 14 + 63;
-const PATH_COMMAND_USERDATA_TAG: u8 = 14 + 66;
-const CONTOUR_MEASURE_USERDATA_TAG: u8 = 14 + 68;
-const PATH_MEASURE_USERDATA_TAG: u8 = 14 + 69;
+const PATH_USERDATA_TAG: u8 = super::userdata_tags::PATH;
+const PATH_COMMAND_USERDATA_TAG: u8 = super::userdata_tags::PATH_COMMAND;
+const CONTOUR_MEASURE_USERDATA_TAG: u8 = super::userdata_tags::CONTOUR_MEASURE;
+const PATH_MEASURE_USERDATA_TAG: u8 = super::userdata_tags::PATH_MEASURE;
 
 const PATH_METHODS_KEY: &str = "nuxie.path.methods";
 const CONTOUR_MEASURE_METHODS_KEY: &str = "nuxie.contour_measure.methods";
@@ -71,7 +71,7 @@ fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         path_mt.set(vm, name, f)?;
     }
     path_mt.set_readonly(vm, true)?;
-    vm.set_tag_metatable(PATH_USERDATA_TAG, Some(&path_mt))?;
+    super::userdata_tags::install_builtin_tag_metatable(vm, PATH_USERDATA_TAG, &path_mt)?;
 
     let cmd_mt = vm.create_table()?;
     for (name, function) in [
@@ -82,7 +82,7 @@ fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         cmd_mt.set(vm, name, f)?;
     }
     cmd_mt.set_readonly(vm, true)?;
-    vm.set_tag_metatable(PATH_COMMAND_USERDATA_TAG, Some(&cmd_mt))?;
+    super::userdata_tags::install_builtin_tag_metatable(vm, PATH_COMMAND_USERDATA_TAG, &cmd_mt)?;
 
     let contour_methods = vm.create_table()?;
     for (name, function) in [
@@ -105,7 +105,11 @@ fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         contour_mt.set(vm, name, f)?;
     }
     contour_mt.set_readonly(vm, true)?;
-    vm.set_tag_metatable(CONTOUR_MEASURE_USERDATA_TAG, Some(&contour_mt))?;
+    super::userdata_tags::install_builtin_tag_metatable(
+        vm,
+        CONTOUR_MEASURE_USERDATA_TAG,
+        &contour_mt,
+    )?;
     vm.register_direct_fields::<ScriptedContourMeasure>(
         CONTOUR_MEASURE_USERDATA_TAG,
         &[("length", |m| f64::from(m.measure().length()))],
@@ -135,7 +139,11 @@ fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         measure_mt.set(vm, name, f)?;
     }
     measure_mt.set_readonly(vm, true)?;
-    vm.set_tag_metatable(PATH_MEASURE_USERDATA_TAG, Some(&measure_mt))?;
+    super::userdata_tags::install_builtin_tag_metatable(
+        vm,
+        PATH_MEASURE_USERDATA_TAG,
+        &measure_mt,
+    )?;
     vm.register_direct_fields::<ScriptedPathMeasure>(
         PATH_MEASURE_USERDATA_TAG,
         &[("length", |m| f64::from(m.measure.length()))],
@@ -192,11 +200,17 @@ impl ScriptedPath {
     /// amortized) before reserving exactly that, so the commands that
     /// follow append without reallocating. Running out of memory is an
     /// error, not an abort.
+    #[allow(dead_code)]
     pub(super) fn reserve(&mut self, lua: &Lua, verbs: usize, points: usize) -> Result<()> {
         lua.with_vm(|vm| self.reserve_vm(vm, verbs, points))
     }
 
-    fn reserve_vm(&mut self, vm: &mut vm::Vm, verbs: usize, points: usize) -> Result<()> {
+    pub(super) fn reserve_vm(
+        &mut self,
+        vm: &mut vm::Vm,
+        verbs: usize,
+        points: usize,
+    ) -> Result<()> {
         let (current_verbs, current_points) = self.verb_and_point_counts();
         let (verb_capacity, point_capacity) = self.raw_path.capacity();
         let capacity = (
@@ -327,6 +341,15 @@ pub(super) fn create_scripted_path(lua: &Lua, mut path: ScriptedPath) -> Result<
     lua.with_vm(|vm| ensure_path_tags(vm).map_err(Error::from))?;
     path.charge_current(lua)?;
     lua.create_tagged_userdata(path, PATH_USERDATA_TAG)
+}
+
+pub(super) fn create_scripted_path_vm(
+    vm: &mut vm::Vm,
+    mut path: ScriptedPath,
+) -> std::result::Result<vm::AnyUserData, HostError> {
+    ensure_path_tags(vm)?;
+    path.charge_current_vm(vm).map_err(Error::into_host)?;
+    super::userdata_tags::create_tagged_userdata_vm(vm, path, PATH_USERDATA_TAG)
 }
 
 fn check_path(
@@ -1125,7 +1148,8 @@ pub(super) fn call_path_effect_update(
     let lua = table.lua();
     let function: crate::luau::Function = table.get_field("update")?;
     let source = create_scripted_path(&lua, ScriptedPath::from_render_raw_path(source))?;
-    let node = lua.create_userdata(LuaScriptedNode::new(node))?;
+    let node =
+        super::lua_artboards::create_scripted_node_userdata(&lua, LuaScriptedNode::new(node))?;
     let _property_owner = owner.map(|owner| {
         super::view_model::ScriptViewModelFrameContext::for_lua(&lua).enter_owner(owner)
     });

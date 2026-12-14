@@ -1,7 +1,7 @@
 //! [`Lua`]: the VM owner, the lend slot, host callbacks and the VM-wide
 //! services (registry, app data, interrupt, memory limit, loading).
 
-use std::any::{Any, TypeId};
+use std::any::TypeId;
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -11,9 +11,35 @@ use super::error::{Error, Result};
 use super::handles::{Buffer, Function, LuaString, Table, Thread};
 use super::loan::Loan;
 use super::multi::MultiValue;
-use super::userdata::{AnyUserData, UserData};
+use super::userdata::AnyUserData;
 use super::value::{self, Value};
 use super::vm;
+
+/// First userdata tag allocated dynamically by [`Lua::reserve_userdata_tag`].
+///
+/// Userdata tags in `1..vm::UTAG_LIMIT` are partitioned into three disjoint ranges:
+/// - `1..FIRST_RESERVED_HOST_USERDATA_TAG` (`1..=31`): manual host-extension tags.
+/// - `FIRST_RESERVED_HOST_USERDATA_TAG..FIRST_BUILTIN_USERDATA_TAG` (`32..=63`):
+///   dynamically reserved host-extension tags ([`Lua::reserve_userdata_tag`]),
+///   which also skips any tag in that range already claimed on the VM.
+/// - `FIRST_BUILTIN_USERDATA_TAG..vm::UTAG_LIMIT` (`64..128`): built-in
+///   `nux-scripting` bindings.
+pub const FIRST_RESERVED_HOST_USERDATA_TAG: u8 = 32;
+
+/// First userdata tag claimed by `nux-scripting`'s built-in bindings.
+///
+/// Tags `1..FIRST_BUILTIN_USERDATA_TAG` (`1..=63`) are reserved for external
+/// Rust host extensions and will never be overwritten by built-in bindings
+/// (`FIRST_BUILTIN_USERDATA_TAG..vm::UTAG_LIMIT`). Hosts that pick manual tag
+/// numbers should use `1..FIRST_RESERVED_HOST_USERDATA_TAG` (`1..=31`); hosts
+/// that allocate tags dynamically should call [`Lua::reserve_userdata_tag`].
+pub const FIRST_BUILTIN_USERDATA_TAG: u8 = 64;
+
+const _: () = {
+    assert!(FIRST_RESERVED_HOST_USERDATA_TAG > 1);
+    assert!(FIRST_RESERVED_HOST_USERDATA_TAG < FIRST_BUILTIN_USERDATA_TAG);
+    assert!(FIRST_BUILTIN_USERDATA_TAG < vm::UTAG_LIMIT);
+};
 
 /// The VM and what the facade keeps beside it.
 pub(crate) struct Shared {
@@ -25,15 +51,18 @@ pub(crate) struct Shared {
     /// the slot, a callback frame and this pool by pointer.
     #[allow(clippy::vec_box)]
     spares: RefCell<Vec<Box<vm::Vm>>>,
-    /// The old binding crate's app data: per-VM host state by type.
-    app_data: RefCell<HashMap<TypeId, Box<dyn Any>>>,
-    /// The metatable built for each `UserData` type (`userdata.rs`).
-    pub(crate) userdata_metatables: RefCell<HashMap<TypeId, vm::Table>>,
     /// The message `Thread::resume_module` puts on a module thread's top before
     /// its error hook runs, keyed by the thread's identity (the old binding
     /// crate pushes it onto the thread; the safe VM's thread stack is not the
     /// host's to push on).
     pub(crate) module_error_tops: RefCell<HashMap<usize, Value>>,
+    /// The facade's single shared per-VM app-data store. Reached directly by
+    /// `Lua::*app_data*` (including from interrupt callbacks while the VM is
+    /// out of `slot`) and by direct `HostCtx` callbacks via `facade_app_data`.
+    app_data: RefCell<HashMap<TypeId, Box<dyn std::any::Any>>>,
+    /// Next host-extension userdata tag considered by [`Lua::reserve_userdata_tag`],
+    /// scanning upward across `FIRST_RESERVED_HOST_USERDATA_TAG..FIRST_BUILTIN_USERDATA_TAG`.
+    next_host_userdata_tag: std::cell::Cell<u8>,
     /// Set when the last owning [`Lua`] is dropped and the VM with it.
     closed: std::cell::Cell<bool>,
 }
@@ -77,21 +106,18 @@ impl Shared {
             .spares
             .try_borrow_mut()
             .map(|mut s| std::mem::take(&mut *s));
-        let app_data = self
-            .app_data
-            .try_borrow_mut()
-            .map(|mut a| std::mem::take(&mut *a));
-        let metatables = self
-            .userdata_metatables
-            .try_borrow_mut()
-            .map(|mut m| std::mem::take(&mut *m));
         let tops = self
             .module_error_tops
             .try_borrow_mut()
             .map(|mut t| std::mem::take(&mut *t));
-        // Dropped outside the borrows: a payload's `Drop` may reach the
-        // facade again.
-        drop((vm, spares, app_data, metatables, tops));
+        let app_data = self
+            .app_data
+            .try_borrow_mut()
+            .map(|mut a| std::mem::take(&mut *a));
+        // Drop everything outside the borrows in case a payload's `Drop`
+        // reaches the facade again, keeping `vm` dropped before `app_data` to
+        // match the original teardown ordering.
+        drop((vm, spares, tops, app_data));
     }
 
     fn spare(&self) -> Result<Box<vm::Vm>> {
@@ -227,6 +253,17 @@ pub struct Lua(pub(crate) Rc<Shared>, Option<Rc<Owner>>);
 /// `Lua` state.
 struct FacadeHandle(Weak<Shared>);
 
+#[cfg(panic = "unwind")]
+fn catch_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "host callback panicked".to_owned()
+    }
+}
+
 /// Runs `f` inside the same panic-to-`HostError` boundary used by the facade
 /// callback trampoline so a host panic never unwinds past the interpreter's
 /// frame restoration in unwind builds.
@@ -236,16 +273,10 @@ pub(crate) fn run_in_script_boundary<R>(
 ) -> std::result::Result<R, vm::HostError> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(result) => result,
-        Err(payload) => {
-            let message = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "host callback panicked".to_owned()
-            };
-            Err(vm::HostError::raw(format!("rust panic: {message}")))
-        }
+        Err(payload) => Err(vm::HostError::raw(format!(
+            "rust panic: {}",
+            catch_panic_message(payload)
+        ))),
     }
 }
 
@@ -254,6 +285,42 @@ pub(crate) fn run_in_script_boundary<R>(
     f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
 ) -> std::result::Result<R, vm::HostError> {
     f()
+}
+
+#[cfg(panic = "unwind")]
+fn run_in_lua_boundary<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => Err(Error::RuntimeError(format!(
+            "rust panic: {}",
+            catch_panic_message(payload)
+        ))),
+    }
+}
+
+#[cfg(not(panic = "unwind"))]
+fn run_in_lua_boundary<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
+    f()
+}
+
+/// Reads `T` from the owning `Lua` facade's shared `app_data` store without
+/// borrowing the VM slot, falling back to `vm.app_data::<T>()` when absent
+/// from the facade store, when the facade store is currently mutably borrowed
+/// by a host caller, or on a bare `vm::Vm` with no attached facade.
+pub(crate) fn facade_app_data<T: 'static + Clone>(vm: &vm::Vm) -> Option<T> {
+    if let Some(shared) = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade()) {
+        if shared.closed.get() {
+            return None;
+        }
+        if let Ok(map) = shared.app_data.try_borrow()
+            && let Some(typed) = map
+                .get(&TypeId::of::<T>())
+                .and_then(|entry| entry.downcast_ref::<T>())
+        {
+            return Some(typed.clone());
+        }
+    }
+    vm.app_data::<T>().map(|rc| (*rc).clone())
 }
 
 /// Temporarily parks `vm` in its owning `Lua` facade slot while `f` runs, so
@@ -293,6 +360,23 @@ pub(crate) fn with_lent_vm(
     with_lent_vm_result(vm, || {
         f();
         Ok(())
+    })
+}
+
+/// Temporarily parks `vm` in its owning `Lua` facade slot and passes a
+/// non-owning `&Lua` to `f` inside the script panic boundary, so direct
+/// `HostCtx` callbacks can delegate to existing `&Lua`-based helpers cleanly.
+pub(crate) fn with_lent_lua_result<R>(
+    vm: &mut vm::Vm,
+    f: impl FnOnce(&Lua) -> Result<R>,
+) -> std::result::Result<R, vm::HostError> {
+    let Some(shared) = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade()) else {
+        return Err(vm::HostError::raw("Lua facade is unavailable"));
+    };
+    let lua = Lua::borrowed(Rc::clone(&shared));
+    run_in_script_boundary(|| match lend(&shared, vm, || f(&lua)) {
+        Ok(result) => result.map_err(|err| err.raise(vm)),
+        Err(err) => Err(err.into_host()),
     })
 }
 
@@ -369,9 +453,9 @@ impl Drop for InterruptGuard {
 #[derive(Debug)]
 pub struct RegistryKey(pub(crate) vm::RegistryKey);
 
-/// Shared borrow of app data.
+/// Shared borrow of VM app data.
 pub type AppDataRef<'a, T> = Ref<'a, T>;
-/// Exclusive borrow of app data.
+/// Exclusive borrow of VM app data.
 pub type AppDataRefMut<'a, T> = RefMut<'a, T>;
 
 /// What `inspect_stack` reports for a frame (the old binding crate's `Debug`).
@@ -440,9 +524,9 @@ impl Lua {
         let shared = Rc::new(Shared {
             slot: RefCell::new(vm),
             spares: RefCell::new(Vec::new()),
-            app_data: RefCell::new(HashMap::new()),
-            userdata_metatables: RefCell::new(HashMap::new()),
             module_error_tops: RefCell::new(HashMap::new()),
+            app_data: RefCell::new(HashMap::new()),
+            next_host_userdata_tag: std::cell::Cell::new(FIRST_RESERVED_HOST_USERDATA_TAG),
             closed: std::cell::Cell::new(false),
         });
         let _ = shared.with_vm(|vm| {
@@ -462,6 +546,36 @@ impl Lua {
     /// such as tagged userdata).
     pub fn with_vm<R>(&self, f: impl FnOnce(&mut vm::Vm) -> Result<R>) -> Result<R> {
         self.0.with_vm(f)
+    }
+
+    /// Reserves a host-extension userdata tag in
+    /// `FIRST_RESERVED_HOST_USERDATA_TAG..FIRST_BUILTIN_USERDATA_TAG` (`32..=63`),
+    /// disjoint from both manually chosen low host tags (`1..=31`) and built-in
+    /// `nux-scripting` userdata tags (`64..vm::UTAG_LIMIT`).
+    ///
+    /// Also inspects the VM and skips any tag in `32..=63` that already has a
+    /// tag metatable or direct-field getters installed via `Lua::with_vm`.
+    pub fn reserve_userdata_tag(&self) -> Result<u8> {
+        if self.0.closed.get() {
+            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
+        }
+        self.0.with_vm(|vm| {
+            let mut next = self.0.next_host_userdata_tag.get();
+            while next < FIRST_BUILTIN_USERDATA_TAG {
+                let candidate = next;
+                next = next.saturating_add(1);
+                if !vm.is_tag_in_use(candidate) {
+                    self.0.next_host_userdata_tag.set(next);
+                    return Ok(candidate);
+                }
+            }
+            self.0
+                .next_host_userdata_tag
+                .set(FIRST_BUILTIN_USERDATA_TAG);
+            Err(Error::runtime(
+                "no free host userdata tags remaining below FIRST_BUILTIN_USERDATA_TAG",
+            ))
+        })
     }
 
     pub fn weak(&self) -> WeakLua {
@@ -614,15 +728,11 @@ impl Lua {
             .map(|f| Function::wrap(self, f))
     }
 
-    pub fn create_userdata<T: UserData + 'static>(&self, data: T) -> Result<AnyUserData> {
-        super::userdata::create_userdata(self, data)
-    }
-
     pub fn create_tagged_userdata<T: 'static>(&self, data: T, tag: u8) -> Result<AnyUserData> {
         self.0.with_vm(|vm| {
-            let raw = vm
-                .create_userdata_tagged(data, tag)
-                .map_err(Error::from_vm)?;
+            let raw = run_in_lua_boundary(|| {
+                vm.create_userdata_tagged(data, tag).map_err(Error::from_vm)
+            })?;
             Ok(AnyUserData::wrap(self, vm, raw))
         })
     }
@@ -1008,35 +1118,40 @@ impl Lua {
 
     // ---- app data --------------------------------------------------------
 
-    /// Stores `data`. While any app data is borrowed the store cannot
-    /// change; then this does nothing (the old binding crate panics).
+    /// Stores `data` in the shared per-VM app-data store so facade handles,
+    /// interrupt callbacks, and direct `HostCtx` callbacks (via
+    /// `facade_app_data`) all read one authoritative store.
     pub fn set_app_data<T: 'static>(&self, data: T) {
         let _ = self.try_set_app_data(data);
     }
 
     pub fn try_set_app_data<T: 'static>(&self, data: T) -> Result<Option<T>> {
-        let mut map = self
-            .0
-            .app_data
-            .try_borrow_mut()
-            .map_err(|_| Error::runtime("cannot mutably borrow app data container"))?;
-        let old = map.insert(TypeId::of::<T>(), Box::new(data));
+        if self.0.closed.get() {
+            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
+        }
+        let old = {
+            let mut map = self
+                .0
+                .app_data
+                .try_borrow_mut()
+                .map_err(|_| Error::runtime("cannot mutably borrow app data container"))?;
+            map.insert(TypeId::of::<T>(), Box::new(data))
+        };
+        // Unwrap/drop the previous entry outside the `RefCell` borrow in case
+        // `T::drop` touches the facade.
         Ok(old.and_then(|b| b.downcast::<T>().ok()).map(|b| *b))
     }
 
     pub fn app_data_ref<T: 'static>(&self) -> Option<AppDataRef<'_, T>> {
-        let map = self.0.app_data.try_borrow().ok()?;
-        Ref::filter_map(map, |m| {
-            m.get(&TypeId::of::<T>())
-                .and_then(|b| b.downcast_ref::<T>())
-        })
-        .ok()
+        self.try_app_data_ref().ok().flatten()
     }
 
-    /// `Ok(None)` when absent and an error while the store is mutably borrowed.
-    /// The old binding crate borrows each entry on its own, so there only a
-    /// mutable borrow of `T` itself errors; here one of any entry does.
+    /// `Ok(None)` when absent and an error when the VM was dropped or the
+    /// container is mutably borrowed.
     pub fn try_app_data_ref<T: 'static>(&self) -> Result<Option<AppDataRef<'_, T>>> {
+        if self.0.closed.get() {
+            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
+        }
         let map = self
             .0
             .app_data
@@ -1050,19 +1165,36 @@ impl Lua {
     }
 
     pub fn app_data_mut<T: 'static>(&self) -> Option<AppDataRefMut<'_, T>> {
-        let map = self.0.app_data.try_borrow_mut().ok()?;
-        RefMut::filter_map(map, |m| {
+        self.try_app_data_mut().ok().flatten()
+    }
+
+    /// `Ok(None)` when absent and an error when the VM was dropped or the
+    /// container is already borrowed.
+    pub fn try_app_data_mut<T: 'static>(&self) -> Result<Option<AppDataRefMut<'_, T>>> {
+        if self.0.closed.get() {
+            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
+        }
+        let map = self
+            .0
+            .app_data
+            .try_borrow_mut()
+            .map_err(|_| Error::runtime("cannot mutably borrow app data container"))?;
+        Ok(RefMut::filter_map(map, |m| {
             m.get_mut(&TypeId::of::<T>())
                 .and_then(|b| b.downcast_mut::<T>())
         })
-        .ok()
+        .ok())
     }
 
     pub fn remove_app_data<T: 'static>(&self) -> Option<T> {
-        let mut map = self.0.app_data.try_borrow_mut().ok()?;
-        map.remove(&TypeId::of::<T>())
-            .and_then(|b| b.downcast::<T>().ok())
-            .map(|b| *b)
+        if self.0.closed.get() {
+            return None;
+        }
+        let old = {
+            let mut map = self.0.app_data.try_borrow_mut().ok()?;
+            map.remove(&TypeId::of::<T>())?
+        };
+        old.downcast::<T>().ok().map(|b| *b)
     }
 }
 
@@ -1101,14 +1233,10 @@ fn trampoline(
     })) {
         Ok(result) => result.map_err(Error::into_host)?,
         Err(payload) => {
-            let message = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "host callback panicked".to_owned()
-            };
-            return Err(vm::HostError::raw(format!("rust panic: {message}")));
+            return Err(vm::HostError::raw(format!(
+                "rust panic: {}",
+                catch_panic_message(payload)
+            )));
         }
     };
     #[cfg(not(panic = "unwind"))]

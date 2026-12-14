@@ -114,6 +114,9 @@ pub struct Compat<L: LoanFamily = NoLoan> {
     pub(crate) app_data: HashMap<TypeId, Rc<dyn Any>>,
     /// Direct-field getters per userdata tag.
     pub(crate) direct_fields: Vec<Option<Rc<DirectFields>>>,
+    /// Bitmask of userdata tags (`1..UTAG_LIMIT`) claimed on this VM by tag
+    /// metatables, direct fields, or tagged userdata allocations.
+    pub(crate) used_userdata_tags: u128,
     /// The interrupt; the core's `interrupt_on` says whether there is one.
     pub(crate) interrupt: Option<Box<InterruptFn>>,
     /// Roots of dropped handles, released at the next drain.
@@ -136,6 +139,7 @@ impl<L: LoanFamily> Default for Compat<L> {
             type_metas: HashMap::new(),
             app_data: HashMap::new(),
             direct_fields: Vec::new(),
+            used_userdata_tags: 0,
             interrupt: None,
             release_queue: Rc::default(),
             handle_roots: 0,

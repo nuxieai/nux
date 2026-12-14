@@ -182,6 +182,14 @@ impl HostMemoryCharge {
         Ok(charge)
     }
 
+    /// A charge of `bytes` against the VM's budget directly from `vm::Vm`.
+    pub(crate) fn for_vm(vm: &mut crate::luau::vm::Vm, bytes: usize) -> Result<Self> {
+        let mut charge = Self::default();
+        charge.attach_vm(vm)?;
+        charge.reserve_to(bytes)?;
+        Ok(charge)
+    }
+
     /// Gives a detached charge the VM's budget, charging what it records.
     pub(crate) fn attach(&mut self, lua: &Lua) -> Result<()> {
         if self.budget.is_some() {

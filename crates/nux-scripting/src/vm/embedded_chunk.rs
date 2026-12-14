@@ -10,7 +10,6 @@ use crate::luau::{FromLuaMulti, Function, IntoLuaMulti, Lua, Result, VmState};
 #[derive(Clone, Copy, Debug)]
 pub(super) enum EmbeddedChunk {
     PromiseLibrary,
-    DataValueMetatable,
     HostDispatch,
     VectorConstructors,
 }
@@ -19,7 +18,6 @@ impl EmbeddedChunk {
     fn name(self) -> &'static str {
         match self {
             Self::PromiseLibrary => "rive_promise",
-            Self::DataValueMetatable => "rive_data_value_metatable",
             Self::HostDispatch => "nuxie_host_dispatch",
             Self::VectorConstructors => "nuxie_vector_constructors",
         }
@@ -28,9 +26,6 @@ impl EmbeddedChunk {
     pub(super) fn bytecode(self) -> &'static [u8] {
         match self {
             Self::PromiseLibrary => include_bytes!("embedded/promise-library.luau-bytecode"),
-            Self::DataValueMetatable => {
-                include_bytes!("embedded/data-value-metatable.luau-bytecode")
-            }
             Self::HostDispatch => include_bytes!("embedded/host-dispatch.luau-bytecode"),
             Self::VectorConstructors => {
                 include_bytes!("embedded/vector-constructors.luau-bytecode")
@@ -75,11 +70,6 @@ mod tests {
                 "promise-library.luau-bytecode",
                 crate::vm::lua_promise::PROMISE_LIBRARY,
                 EmbeddedChunk::PromiseLibrary.bytecode(),
-            ),
-            (
-                "data-value-metatable.luau-bytecode",
-                crate::vm::lua_data_value::DATA_VALUE_METATABLE_PATCHER_SOURCE,
-                EmbeddedChunk::DataValueMetatable.bytecode(),
             ),
             (
                 "host-dispatch.luau-bytecode",

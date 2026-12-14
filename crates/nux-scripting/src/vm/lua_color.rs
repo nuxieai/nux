@@ -3,7 +3,7 @@
 //! callback trampoline.
 
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{Error, Lua, Result, Value};
+use crate::luau::{Error, Lua, Result};
 use nux_render_api::ColorInt;
 use nux_runtime::source::shapes::paint::color::color_lerp;
 
@@ -164,13 +164,16 @@ fn rgba(red: u32, green: u32, blue: u32, alpha: u32) -> ColorInt {
     ((alpha & 0xff) << 24) | ((red & 0xff) << 16) | ((green & 0xff) << 8) | (blue & 0xff)
 }
 
-pub(super) fn required_unsigned(lua: &Lua, value: Option<&Value>, name: &str) -> Result<u32> {
-    let value = value
-        .cloned()
-        .ok_or_else(|| Error::runtime(format!("expected numeric {name}")))?;
-    lua.coerce_number(value)?
+pub(super) fn required_unsigned_vm(
+    vm: &mut vm::Vm,
+    value: Option<&vm::Value>,
+    name: &str,
+) -> std::result::Result<u32, HostError> {
+    let value =
+        value.ok_or_else(|| Error::runtime(format!("expected numeric {name}")).into_host())?;
+    vm.coerce_number(value)?
         .map(|value| (value as i64) as u32)
-        .ok_or_else(|| Error::runtime(format!("expected numeric {name}")))
+        .ok_or_else(|| Error::runtime(format!("expected numeric {name}")).into_host())
 }
 
 fn color_component(color: ColorInt, shift: u32) -> u32 {

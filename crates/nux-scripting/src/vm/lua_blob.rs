@@ -4,8 +4,35 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::luau::{Lua, Result, UserData, UserDataFields, Value};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, Result, Value};
 use nux_runtime::RuntimeBlobAsset;
+
+use super::userdata_tags::{self, borrow_tagged, check_tagged_userdata};
+
+struct BlobTagInstalled;
+
+fn ensure_blob_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<BlobTagInstalled>().is_some() {
+        return Ok(());
+    }
+    let mt = vm.create_table()?;
+    let index_fn = userdata_tags::create_guarded_host_function(vm, "Blob.__index", blob_index)?;
+    mt.raw_set(vm, "__index", index_fn)?;
+    mt.set_readonly(vm, true)?;
+    userdata_tags::install_builtin_tag_metatable(vm, userdata_tags::BLOB, &mt)?;
+    vm.register_direct_fields::<ScriptedBlob>(
+        userdata_tags::BLOB,
+        &[("size", |blob| blob.0.bytes().len() as f64)],
+    )?;
+    vm.set_app_data(BlobTagInstalled);
+    Ok(())
+}
+
+pub(super) fn create_scripted_blob(lua: &Lua, asset: Arc<RuntimeBlobAsset>) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_blob_tag(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(ScriptedBlob::from_asset(asset), userdata_tags::BLOB)
+}
 
 #[derive(Debug)]
 struct ScriptedBlobData {
@@ -18,22 +45,44 @@ struct ScriptedBlobData {
 /// bytes itself (`RuntimeBlobAsset::host_owner`).
 pub(super) struct ScriptedBlob(Arc<RuntimeBlobAsset>);
 
-impl UserData for ScriptedBlob {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("size", |_, this| Ok(this.0.bytes().len() as f64));
-        fields.add_field_method_get("name", |_, this| Ok(this.0.name().to_owned()));
-        fields.add_field_method_get("data", |lua, this| {
-            if this.0.bytes().is_empty() {
-                return Ok(Value::Nil);
-            }
-            lua.create_buffer(this.0.bytes()).map(Value::Buffer)
-        });
-    }
-}
-
 impl ScriptedBlob {
     pub(super) fn from_asset(asset: Arc<RuntimeBlobAsset>) -> Self {
         Self(asset)
+    }
+}
+
+fn blob_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_tagged_userdata::<ScriptedBlob>(ctx, 1, userdata_tags::BLOB, "Blob")?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"size".len())? else {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    };
+    let asset = Arc::clone(&borrow_tagged(&cell, "Blob")?.0);
+    match key_bytes.as_slice() {
+        b"size" => {
+            ctx.push(asset.bytes().len() as f64)?;
+            Ok(1)
+        }
+        b"name" => {
+            let name = ctx.create_string(asset.name().as_bytes())?;
+            ctx.push(name)?;
+            Ok(1)
+        }
+        b"data" => {
+            let bytes = asset.bytes();
+            if bytes.is_empty() {
+                ctx.push(vm::Value::Nil)?;
+            } else {
+                let buf = ctx.create_buffer_from(bytes)?;
+                ctx.push(buf)?;
+            }
+            Ok(1)
+        }
+        _ => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
+        }
     }
 }
 
@@ -79,9 +128,7 @@ impl ScriptedBlobAssets {
         }
         match asset {
             // Pinned Context:blob deliberately rejects zero-byte BlobAssets.
-            Some(asset) => lua
-                .create_userdata(ScriptedBlob::from_asset(asset))
-                .map(Value::UserData),
+            Some(asset) => create_scripted_blob(lua, asset).map(Value::UserData),
             _ => Ok(Value::Nil),
         }
     }

@@ -2,12 +2,10 @@
 //! old binding crate (the vendored VM's binding layer, deleted in Phase 3; see
 //! `super`).
 //!
-//! The scripting bindings are written against that shape: handles that
-//! carry their VM (`table.get(k)`, no VM argument), host callbacks that get
-//! `&Lua`, `UserData` registration through `add_methods`/`add_fields`. The
-//! safe VM's API passes the VM explicitly instead (`table.get(vm, k)`,
-//! callbacks get `&mut HostCtx`). This module bridges the two without
-//! `unsafe`:
+//! Host handles carry their VM (`table.get(k)`, no VM argument) and host
+//! callbacks receive `&Lua`, while script-visible userdata types register
+//! directly on `nux_luau_vm` via tagged userdata and `HostCtx` callbacks
+//! (`vm::userdata_tags`). This module bridges the handle layer without `unsafe`:
 //!
 //! - **The lend slot.** [`Lua`] owns the [`vm::Vm`] in a slot. A handle
 //!   operation takes the VM out of the slot, runs, and puts it back
@@ -26,10 +24,6 @@
 //!   callback's `Err` reaches Lua as its `Display` text, `Error::lua_l_runtime`
 //!   is positioned like `luaL_error`, an interrupt's runtime error is raised
 //!   bare.
-//! - **Userdata** keeps the old binding crate's per-type metatable with getters,
-//!   setters and methods, dispatched in the order the old binding crate's Luau
-//!   dispatcher uses by the VM's native dispatchers (`Vm::userdata_dispatchers`,
-//!   `userdata.rs`).
 //!
 //! Where this differs from the old binding crate, the item says so. The lane 7
 //! evidence doc lists the differences that tests observe.
@@ -60,13 +54,15 @@ pub use handles::{Buffer, Function, LuaString, Table, Thread, ThreadStatus};
 pub use loan::{Loan, ScriptLoan, ScriptLoans, reborrow as reborrow_loan};
 pub use multi::{MultiValue, Variadic};
 pub use state::{
-    AppDataRef, AppDataRefMut, Debug, DebugWhat, InterruptGuard, Lua, RegistryKey, Scope, VmState,
-    WeakLua, luau_direct_field_get, set_luau_direct_field_get,
+    AppDataRef, AppDataRefMut, Debug, DebugWhat, FIRST_BUILTIN_USERDATA_TAG,
+    FIRST_RESERVED_HOST_USERDATA_TAG, InterruptGuard, Lua, RegistryKey, Scope, VmState, WeakLua,
+    luau_direct_field_get, set_luau_direct_field_get,
 };
-pub(crate) use state::{run_in_script_boundary, with_lent_vm, with_lent_vm_result};
-pub use userdata::{
-    AnyUserData, MetaMethod, UserData, UserDataFields, UserDataMethods, UserDataRef, UserDataRefMut,
+pub(crate) use state::{
+    facade_app_data, run_in_script_boundary, with_lent_lua_result, with_lent_vm,
+    with_lent_vm_result,
 };
+pub use userdata::AnyUserData;
 pub use value::{Integer, LightUserData, Nil, Number, Value, Vector};
 
 pub use conversion::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti};
@@ -75,9 +71,8 @@ pub use conversion::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti};
 #[cfg(feature = "compiler")]
 pub use state::{Chunk, compile, compile_raw};
 
-/// The safe VM itself, for the code that needs what the old binding crate
-/// exposed only through raw hatches (seam rows R24 to R29: tagged plain-data
-/// userdata with direct fields). Reached through [`Lua::with_vm`]. Its `Vm`
+/// The safe VM itself, for the code that needs direct tagged userdata, direct
+/// fields, and `HostCtx` callbacks. Reached through [`Lua::with_vm`]. Its `Vm`
 /// and `HostCtx` are the lending ones the facade holds ([`ScriptLoans`]).
 pub mod vm {
     pub use nux_luau_vm::*;

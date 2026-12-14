@@ -1,15 +1,45 @@
 //! Live `src/lua/renderer/lua_gpu.cpp` owners at e949498e.
 //! These userdata issue ORE operations; the separate direct-host plan collector
 //! is not used to execute imported script GPU work.
+use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{
-    AnyUserData, Buffer as LuaBuffer, Error, Loan, Lua, Result, Table, UserData, UserDataFields,
-    UserDataMethods, Value, reborrow_loan,
+    AnyUserData, Buffer as LuaBuffer, Error, Loan, Lua, Result, Table, Value, reborrow_loan,
+    with_lent_lua_result, with_lent_vm_result,
 };
 use crate::vm::RendererBindings;
 use crate::vm::host_memory_budget::HostMemoryCharge;
+use crate::vm::userdata_tags::{
+    self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata, get_arg,
+    install_marker_tag, install_method_table_tag, install_methods_and_meta_tag, push_cached_method,
+};
 use nux_ore_metal::{context::ContextApi, gpu_resource::AnyResourceHandle, types::*};
 use nux_render_api::OreContextHandle;
 use std::{cell::RefCell, rc::Rc};
+
+struct OreTagsInstalled;
+
+pub(super) fn ensure_ore_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<OreTagsInstalled>().is_some() {
+        return Ok(());
+    }
+    canvas::install_tag(vm)?;
+    pass::install_tag(vm)?;
+    pipeline::install_tags(vm)?;
+    resources::install_tags(vm)?;
+    shader::install_tags(vm)?;
+    target::install_tag(vm)?;
+    vm.set_app_data(OreTagsInstalled);
+    Ok(())
+}
+
+pub(super) fn create_ore_userdata<T: 'static>(lua: &Lua, value: T, tag: u8) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_ore_tags(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(value, tag)
+}
+
+pub(crate) fn create_texture_view(lua: &Lua, view: TextureView) -> Result<AnyUserData> {
+    create_ore_userdata(lua, view, userdata_tags::ORE_TEXTURE_VIEW)
+}
 
 mod canvas;
 mod enums;
@@ -86,6 +116,12 @@ pub(crate) type GpuCharge = Rc<HostMemoryCharge>;
 pub(crate) fn charge_gpu_bytes(lua: &Lua, bytes: u64) -> Result<GpuCharge> {
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     HostMemoryCharge::for_lua(lua, bytes).map(Rc::new)
+}
+
+/// Direct `vm::Vm` counterpart of [`charge_gpu_bytes`] for `HostCtx` bindings.
+pub(crate) fn charge_gpu_bytes_vm(vm: &mut crate::luau::vm::Vm, bytes: u64) -> Result<GpuCharge> {
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    HostMemoryCharge::for_vm(vm, bytes).map(Rc::new)
 }
 
 /// Hands `charge` to the context's frame recording, which keeps it for as
@@ -284,21 +320,9 @@ pub(super) fn shader_userdata(
     shader: crate::gpu_canvas::GpuShader,
 ) -> Result<Option<AnyUserData>> {
     match shader::shader_from_existing(shader) {
-        Ok(shader) => lua.create_userdata(shader).map(Some),
+        Ok(shader) => create_ore_userdata(lua, shader, userdata_tags::ORE_SHADER).map(Some),
         Err(_) => Ok(None),
     }
-}
-
-pub(crate) fn image_view(
-    lua: &Lua,
-    image: Rc<dyn nux_render_api::RenderImage>,
-    source_canvas: Option<&nux_render_api::RenderCanvasHandle>,
-    cached: &RefCell<Option<AnyResourceHandle>>,
-    charge: Option<GpuCharge>,
-) -> Result<AnyUserData> {
-    let mut view = image_texture_view(lua, image, source_canvas, cached)?;
-    view.charge = charge;
-    lua.create_userdata(view)
 }
 
 pub(crate) fn image_texture_view(

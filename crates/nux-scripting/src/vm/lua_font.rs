@@ -1,11 +1,11 @@
 //! Direct retained owner for scripted Font values.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::luau::{
-    AnyUserData, Buffer, Error, Function, Lua, MultiValue, Result, Table, UserData, UserDataFields,
-    UserDataMethods, Value,
-};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{Error, Lua, Result, with_lent_vm_result};
 use nux_runtime::source::{
     renderer::to_render_raw_path,
     text::font_hb::HbFont,
@@ -14,6 +14,9 @@ use nux_runtime::source::{
 use nux_runtime::{HostOwnerToken, RuntimeFontAssetOwners, ScriptFont};
 
 use super::host_memory_budget::HostMemoryCharge;
+use super::userdata_tags::{
+    self, borrow_tagged, check_tagged_userdata, create_tagged_userdata_vm, get_arg,
+};
 
 #[derive(Clone, Default)]
 struct ScriptedFontAssetOwners {
@@ -26,6 +29,24 @@ impl ScriptedFontAssetOwners {
             _owners: Some(owners),
         });
     }
+}
+
+struct FontTagInstalled;
+
+fn ensure_font_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<FontTagInstalled>().is_some() {
+        return Ok(());
+    }
+    let mt = vm.create_table()?;
+    let index_fn = userdata_tags::create_guarded_host_function(vm, "Font.__index", font_index)?;
+    let namecall_fn =
+        userdata_tags::create_guarded_host_function(vm, "Font.__namecall", font_namecall)?;
+    mt.raw_set(vm, "__index", index_fn)?;
+    mt.raw_set(vm, "__namecall", namecall_fn)?;
+    mt.set_readonly(vm, true)?;
+    userdata_tags::install_builtin_tag_metatable(vm, userdata_tags::FONT, &mt)?;
+    vm.set_app_data(FontTagInstalled);
+    Ok(())
 }
 
 /// Lua's opaque Font extern type. The Arc is the Rust counterpart of the
@@ -45,6 +66,7 @@ impl ScriptedFont {
             .native_font()
             .ok_or_else(|| Error::runtime("Font is empty."))
     }
+
     pub(super) fn from_native(font: FontRef) -> Self {
         Self {
             font: ScriptFont::from_native_font(font),
@@ -52,268 +74,358 @@ impl ScriptedFont {
     }
 }
 
-fn tag(value: crate::luau::LuaString) -> Result<u32> {
-    let bytes = value.as_bytes();
-    let bytes: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
-        Error::runtime(format!(
+fn check_font(ctx: &mut HostCtx<'_>) -> std::result::Result<Rc<RefCell<ScriptedFont>>, HostError> {
+    check_tagged_userdata::<ScriptedFont>(ctx, 1, userdata_tags::FONT, "Font")
+}
+
+fn tag_from_bytes(bytes: &[u8]) -> std::result::Result<u32, HostError> {
+    let bytes: [u8; 4] = bytes.try_into().map_err(|_| {
+        HostError::new(format!(
             "'{}' is not a four letter tag",
-            value.to_string_lossy()
+            String::from_utf8_lossy(bytes)
         ))
     })?;
     Ok(u32::from_be_bytes(bytes))
 }
-fn tag_table(lua: &Lua, table: Option<Table>) -> Result<Vec<(u32, f64)>> {
+
+fn tag_table(
+    vm: &mut vm::Vm,
+    table: Option<vm::Table>,
+) -> std::result::Result<Vec<(u32, f64)>, HostError> {
     let mut values = Vec::new();
     if let Some(table) = table {
-        for pair in table.pairs::<Value, Value>() {
-            let (key, value) = pair?;
-            let Value::String(key) = key else {
-                return Err(Error::runtime("font tags are four letter strings"));
+        for (key, value) in table.pairs::<vm::Value, vm::Value>(vm)? {
+            let vm::Value::String(key) = key else {
+                return Err(HostError::new("font tags are four letter strings"));
             };
-            let tag = tag(key)?;
-            let value = lua
-                .coerce_number(value)?
-                .ok_or_else(|| Error::runtime("expected number"))?;
+            let key_bytes = key.as_bytes(vm)?;
+            let tag = tag_from_bytes(&key_bytes)?;
+            let value = vm
+                .coerce_number(&value)?
+                .ok_or_else(|| HostError::new("expected number"))?;
             values.push((tag, value));
         }
     }
     Ok(values)
 }
-impl UserData for ScriptedFont {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("ascent", |_, this| Ok(this.native()?.line_metrics().ascent));
-        fields.add_field_method_get("descent", |_, this| {
-            Ok(this.native()?.line_metrics().descent)
-        });
-        fields.add_field_method_get("capHeight", |_, this| {
-            Ok(this.native()?.line_metrics().cap_height)
-        });
-        fields.add_field_method_get("xHeight", |_, this| {
-            Ok(this.native()?.line_metrics().x_height)
-        });
-        fields.add_field_method_get("weight", |_, this| Ok(this.native()?.get_weight()));
-        fields.add_field_method_get("isItalic", |_, this| Ok(this.native()?.is_italic()));
-        fields.add_field_method_get("axes", |lua, this| {
-            let font = this.native()?;
-            let axes = lua.create_table();
-            for i in 0..font.get_axis_count() {
-                let axis = font.get_axis(i);
-                let row = lua.create_table();
-                row.set("tag", lua.create_string(axis.tag.to_be_bytes()))?;
-                row.set("min", axis.min)?;
-                row.set("default", axis.def)?;
-                row.set("max", axis.max)?;
-                axes.raw_push(row)?;
+
+fn font_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_font(ctx)?;
+    let key_bytes = get_arg::<Vec<u8>>(ctx, 2)?;
+    let font = borrow_tagged(&cell, "Font")?
+        .native()
+        .map_err(Error::into_host)?;
+    match key_bytes.as_slice() {
+        b"ascent" => {
+            let ascent = with_lent_vm_result(ctx, move || Ok(font.line_metrics().ascent))?;
+            ctx.push(f64::from(ascent))?;
+            Ok(1)
+        }
+        b"descent" => {
+            let descent = with_lent_vm_result(ctx, move || Ok(font.line_metrics().descent))?;
+            ctx.push(f64::from(descent))?;
+            Ok(1)
+        }
+        b"capHeight" => {
+            let cap_height = with_lent_vm_result(ctx, move || Ok(font.line_metrics().cap_height))?;
+            ctx.push(f64::from(cap_height))?;
+            Ok(1)
+        }
+        b"xHeight" => {
+            let x_height = with_lent_vm_result(ctx, move || Ok(font.line_metrics().x_height))?;
+            ctx.push(f64::from(x_height))?;
+            Ok(1)
+        }
+        b"weight" => {
+            let weight = with_lent_vm_result(ctx, move || Ok(font.get_weight()))?;
+            ctx.push(f64::from(weight))?;
+            Ok(1)
+        }
+        b"isItalic" => {
+            let is_italic = with_lent_vm_result(ctx, move || Ok(font.is_italic()))?;
+            ctx.push(is_italic)?;
+            Ok(1)
+        }
+        b"axes" => {
+            let axes_data = with_lent_vm_result(ctx, move || {
+                let count = font.get_axis_count();
+                let mut out = Vec::with_capacity(usize::from(count));
+                for i in 0..count {
+                    out.push(font.get_axis(i));
+                }
+                Ok(out)
+            })?;
+            let axes = ctx.create_table()?;
+            for axis in axes_data {
+                let row = ctx.create_table()?;
+                let tag_str = ctx.create_string(axis.tag.to_be_bytes())?;
+                row.raw_set(ctx, "tag", tag_str)?;
+                row.raw_set(ctx, "min", f64::from(axis.min))?;
+                row.raw_set(ctx, "default", f64::from(axis.def))?;
+                row.raw_set(ctx, "max", f64::from(axis.max))?;
+                axes.raw_push(ctx, row)?;
             }
-            Ok(axes)
-        });
-        fields.add_field_method_get("features", |lua, this| {
-            let table = lua.create_table();
-            for feature in this.native()?.features() {
-                table.raw_push(lua.create_string(feature.to_be_bytes()))?;
+            ctx.push(axes)?;
+            Ok(1)
+        }
+        b"features" => {
+            let feature_tags = with_lent_vm_result(ctx, move || Ok(font.features()))?;
+            let table = ctx.create_table()?;
+            for feature in feature_tags {
+                let tag_str = ctx.create_string(feature.to_be_bytes())?;
+                table.raw_push(ctx, tag_str)?;
             }
-            Ok(table)
-        });
+            ctx.push(table)?;
+            Ok(1)
+        }
+        _ => {
+            with_lent_vm_result(ctx, move || {
+                drop(font);
+                Ok(())
+            })?;
+            Err(HostError::new(format!(
+                "'{}' is not a valid index of Font",
+                String::from_utf8_lossy(&key_bytes)
+            )))
+        }
     }
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("lineHeight", |_, this, size: f32| {
-            let font = this.native()?;
-            Ok(font.descent(size) - font.ascent(size))
-        });
-        methods.add_method("hasGlyph", |lua, this, value: Value| {
-            Ok(this
-                .native()?
-                .has_glyph(super::lua_color::required_unsigned(
-                    lua,
-                    Some(&value),
-                    "codepoint",
-                )?))
-        });
-        methods.add_method("axisValue", |_, this, value: crate::luau::LuaString| {
-            Ok(this.native()?.get_axis_value(tag(value)?))
-        });
-        methods.add_method(
-            "withOptions",
-            |lua, this, (coords, features): (Option<Table>, Option<Table>)| {
-                let coords: Vec<_> = tag_table(lua, coords)?
+}
+
+fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx.namecall_method().unwrap_or_default();
+    let cell = check_font(ctx)?;
+    let font = borrow_tagged(&cell, "Font")?
+        .native()
+        .map_err(Error::into_host)?;
+    match method.as_slice() {
+        b"lineHeight" => {
+            let size = match get_arg::<f32>(ctx, 2) {
+                Ok(size) => size,
+                Err(error) => {
+                    let _ = with_lent_vm_result(ctx, || {
+                        drop(font);
+                        Ok(())
+                    });
+                    return Err(error);
+                }
+            };
+            let height =
+                with_lent_vm_result(ctx, move || Ok(font.descent(size) - font.ascent(size)))?;
+            ctx.push(f64::from(height))?;
+            Ok(1)
+        }
+        b"hasGlyph" => {
+            let value = match ctx.value(2) {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = with_lent_vm_result(ctx, || {
+                        drop(font);
+                        Ok(())
+                    });
+                    return Err(error);
+                }
+            };
+            let codepoint =
+                match super::lua_color::required_unsigned_vm(ctx, Some(&value), "codepoint") {
+                    Ok(codepoint) => codepoint,
+                    Err(error) => {
+                        let _ = with_lent_vm_result(ctx, || {
+                            drop(font);
+                            Ok(())
+                        });
+                        return Err(error);
+                    }
+                };
+            let has = with_lent_vm_result(ctx, move || Ok(font.has_glyph(codepoint)))?;
+            ctx.push(has)?;
+            Ok(1)
+        }
+        b"axisValue" => {
+            let bytes = match get_arg::<Vec<u8>>(ctx, 2) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = with_lent_vm_result(ctx, || {
+                        drop(font);
+                        Ok(())
+                    });
+                    return Err(error);
+                }
+            };
+            let axis_tag = match tag_from_bytes(&bytes) {
+                Ok(axis_tag) => axis_tag,
+                Err(error) => {
+                    let _ = with_lent_vm_result(ctx, || {
+                        drop(font);
+                        Ok(())
+                    });
+                    return Err(error);
+                }
+            };
+            let axis_val = with_lent_vm_result(ctx, move || Ok(font.get_axis_value(axis_tag)))?;
+            ctx.push(f64::from(axis_val))?;
+            Ok(1)
+        }
+        b"withOptions" => {
+            let parsed = (|| -> std::result::Result<(Vec<Coord>, Vec<Feature>), HostError> {
+                let coords_table = match ctx.value(2)? {
+                    vm::Value::Nil => None,
+                    vm::Value::Table(table) => Some(table),
+                    _ => return Err(ctx.type_error(2, "table")),
+                };
+                let features_table = match ctx.value(3)? {
+                    vm::Value::Nil => None,
+                    vm::Value::Table(table) => Some(table),
+                    _ => return Err(ctx.type_error(3, "table")),
+                };
+                let coords = tag_table(ctx, coords_table)?
                     .into_iter()
                     .map(|(axis, value)| Coord {
                         axis,
                         value: value as f32,
                     })
                     .collect();
-                let features: Vec<_> = tag_table(lua, features)?
+                let features = tag_table(ctx, features_table)?
                     .into_iter()
                     .map(|(tag, value)| Feature {
                         tag,
                         value: (value as i64) as u32,
                     })
                     .collect();
-                let source = this.native()?;
-                let variant = match source.as_any().downcast_ref::<HbFont>() {
+                Ok((coords, features))
+            })();
+            let (coords, features) = match parsed {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let _ = with_lent_vm_result(ctx, || {
+                        drop(font);
+                        Ok(())
+                    });
+                    return Err(error);
+                }
+            };
+            let variant_bytes = font
+                .as_any()
+                .downcast_ref::<HbFont>()
+                .map(|hb| hb.variant_bytes_bound(coords.len(), features.len()));
+            let charge = match variant_bytes {
+                Some(bytes) => match HostMemoryCharge::for_vm(ctx, bytes) {
+                    Ok(charge) => Some(charge),
+                    Err(error) => {
+                        let _ = with_lent_vm_result(ctx, || {
+                            drop(font);
+                            Ok(())
+                        });
+                        return Err(error.into_host());
+                    }
+                },
+                None => None,
+            };
+            let variant = with_lent_vm_result(ctx, || {
+                let variant = match (font.as_any().downcast_ref::<HbFont>(), charge) {
                     // The variant's own axis and feature tables are charged
                     // before it is made, and kept with it alone; the bytes'
                     // owner it shares with its source is kept beside it.
-                    Some(hb) => {
-                        let charge = HostMemoryCharge::for_lua(
-                            lua,
-                            hb.variant_bytes_bound(coords.len(), features.len()),
-                        )?;
+                    (Some(hb), Some(charge)) => {
                         hb.with_options_owned(&coords, &features, HostOwnerToken::new(charge))
                     }
-                    None => source.with_options(&coords, &features),
+                    _ => font.with_options(&coords, &features),
                 };
-                push_font(lua, variant)
-            },
-        );
-        methods.add_method("glyphPath", |lua, this, glyph: Value| {
-            let glyph = super::lua_color::required_unsigned(lua, Some(&glyph), "glyph")?;
-            let path = this.native()?.get_path(glyph as u16);
-            super::lua_path::create_scripted_path(
-                lua,
-                super::lua_path::ScriptedPath::from_render_raw_path(to_render_raw_path(&path)),
-            )
-        });
+                drop(font);
+                Ok(variant)
+            })?;
+            let ud = push_font_vm(ctx, variant)?;
+            ctx.push(ud)?;
+            Ok(1)
+        }
+        b"glyphPath" => {
+            let glyph = (|| -> std::result::Result<u32, HostError> {
+                let value = ctx.value(2)?;
+                super::lua_color::required_unsigned_vm(ctx, Some(&value), "glyph")
+            })();
+            let glyph = match glyph {
+                Ok(glyph) => glyph,
+                Err(error) => {
+                    let _ = with_lent_vm_result(ctx, || {
+                        drop(font);
+                        Ok(())
+                    });
+                    return Err(error);
+                }
+            };
+            let raw_path = with_lent_vm_result(ctx, || {
+                let path = font.get_path(glyph as u16);
+                let raw = to_render_raw_path(&path);
+                drop(font);
+                Ok(raw)
+            })?;
+            let ud = super::lua_path::create_scripted_path_vm(
+                ctx,
+                super::lua_path::ScriptedPath::from_render_raw_path(raw_path),
+            )?;
+            ctx.push(ud)?;
+            Ok(1)
+        }
+        _ => {
+            with_lent_vm_result(ctx, || {
+                drop(font);
+                Ok(())
+            })?;
+            Err(HostError::new(format!(
+                "{} is not a valid method of Font",
+                String::from_utf8_lossy(&method)
+            )))
+        }
+    }
+}
+
+fn font_decode(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let buffer = ctx.get::<vm::Buffer>(1)?;
+    let len = buffer.len(ctx)?;
+    // The decoded face keeps the font's bytes; charged before they
+    // are copied out of the buffer, and kept by the face.
+    let charge = HostMemoryCharge::for_vm(ctx, len).map_err(Error::into_host)?;
+    let bytes = buffer.to_vec(ctx)?;
+    let font = with_lent_vm_result(ctx, || {
+        Ok(HbFont::decode_with_owner(
+            &bytes,
+            HostOwnerToken::new(charge),
+        ))
+    })?;
+    match font {
+        Some(font) => {
+            let ud = push_font_vm(ctx, font)?;
+            ctx.push(ud)?;
+            Ok(1)
+        }
+        None => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
+        }
     }
 }
 
 pub(super) fn register(lua: &Lua) -> Result<()> {
-    let table = lua.create_table();
-    table.set(
-        "decode",
-        lua.create_function(|lua, buffer: Buffer| {
-            // The decoded face keeps the font's bytes; charged before they
-            // are copied out of the buffer, and kept by the face.
-            let charge = HostMemoryCharge::for_lua(lua, buffer.len())?;
-            HbFont::decode_with_owner(&buffer.to_vec(), HostOwnerToken::new(charge))
-                .map(|font| push_font(lua, font))
-                .transpose()
-        })?,
-    )?;
-    lua.globals().set("Font", table)
+    lua.with_vm(|vm| {
+        let table = vm.create_table()?;
+        let decode_fn =
+            userdata_tags::create_guarded_host_function(vm, "Font.decode", font_decode)?;
+        table.raw_set(vm, "decode", decode_fn)?;
+        vm.globals()?.raw_set(vm, "Font", table)?;
+        Ok(())
+    })
 }
 
 pub(super) fn set_font_asset_owners(lua: &Lua, owners: Arc<RuntimeFontAssetOwners>) {
     ScriptedFontAssetOwners::set(lua, owners);
 }
 
-pub(super) fn push_font(lua: &Lua, font: FontRef) -> Result<AnyUserData> {
-    let userdata = lua.create_userdata(ScriptedFont::from_native(font))?;
-    prepare_font(lua, &userdata)?;
-    Ok(userdata)
-}
-fn prepare_font(lua: &Lua, userdata: &AnyUserData) -> Result<()> {
-    source_metatable(
-        lua,
-        userdata,
-        "Font",
-        &[
-            "ascent",
-            "descent",
-            "capHeight",
-            "xHeight",
-            "weight",
-            "isItalic",
-            "axes",
-            "features",
-        ],
-        &[
-            "lineHeight",
-            "hasGlyph",
-            "axisValue",
-            "withOptions",
-            "glyphPath",
-        ],
-        None,
-        |userdata| {
-            userdata.borrow::<ScriptedFont>()?.native()?;
+fn push_font_vm(vm: &mut vm::Vm, font: FontRef) -> std::result::Result<vm::AnyUserData, HostError> {
+    if let Err(error) = ensure_font_tag(vm) {
+        let _ = with_lent_vm_result(vm, || {
+            drop(font);
             Ok(())
-        },
-    )
-}
-
-// Keep typed luaur storage while matching upstream's strict index and
-// namecall-only method surface. The original dispatcher is retained privately.
-fn source_dispatcher(lua: &Lua, userdata: &AnyUserData, key: &str) -> Result<Function> {
-    let metatable: Table = lua.getmetatable(userdata.clone())?;
-    metatable.raw_get(key)
-}
-
-pub(super) fn source_metatable(
-    lua: &Lua,
-    userdata: &AnyUserData,
-    name: &'static str,
-    fields: &'static [&'static str],
-    methods: &'static [&'static str],
-    setters: Option<&'static [&'static str]>,
-    validate: fn(&AnyUserData) -> Result<()>,
-) -> Result<()> {
-    let metatable: Table = lua.getmetatable(userdata.clone())?;
-    if metatable.is_readonly() {
-        return Ok(());
+        });
+        return Err(error.into());
     }
-    let index: Function = metatable.get("__index")?;
-    // Lua owns these references. Capturing a strong luaur Function in a Rust
-    // callback would retain the VM (and the originating coroutine) in a cycle.
-    metatable.raw_set("__rive_source_index", index)?;
-    metatable.set(
-        "__index",
-        lua.create_function_lent(move |lua, loan, (userdata, key): (AnyUserData, Value)| {
-            let key: crate::luau::LuaString = lua.unpack(key)?;
-            validate(&userdata)?;
-            let key = key.to_string_lossy();
-            if !fields.contains(&key.as_str()) {
-                return Err(Error::runtime(format!(
-                    "'{key}' is not a valid index of {name}"
-                )));
-            }
-            source_dispatcher(lua, &userdata, "__rive_source_index")?
-                .call_with::<Value>(loan, (userdata, key))
-        })?,
-    )?;
-    metatable.set(
-        "__namecall",
-        // The dispatchers pass on the loan their call carries: `Text:draw`
-        // reaches the draw call's renderer through this `__namecall`.
-        lua.create_function_lent(move |lua, mut loan, mut args: MultiValue| {
-            // Seam rows R21 to R23: the running namecall method.
-            let method = lua
-                .namecall_method()
-                .map(|m| String::from_utf8_lossy(&m).into_owned())
-                .unwrap_or_default();
-            let userdata: AnyUserData = lua.unpack(args.front().cloned().unwrap_or(Value::Nil))?;
-            validate(&userdata)?;
-            if !methods.contains(&method.as_str()) {
-                return Err(Error::runtime(format!(
-                    "{method} is not a valid method of {name}"
-                )));
-            }
-            let function: Function = source_dispatcher(lua, &userdata, "__rive_source_index")?
-                .call_with(crate::luau::reborrow_loan(&mut loan), (userdata, method))?;
-            function.call_with::<MultiValue>(loan, std::mem::take(&mut args))
-        })?,
-    )?;
-    if let Some(setters) = setters {
-        let setter: Function = metatable.get("__newindex")?;
-        metatable.raw_set("__rive_source_newindex", setter)?;
-        metatable.set(
-            "__newindex",
-            lua.create_function_lent(
-                move |lua, loan, (userdata, key, value): (AnyUserData, Value, Value)| {
-                    let key: crate::luau::LuaString = lua.unpack(key)?;
-                    let key = key.to_string_lossy();
-                    validate(&userdata)?;
-                    if !setters.contains(&key.as_str()) {
-                        return Err(Error::runtime(format!(
-                            "'{key}' is not a valid index of {name}"
-                        )));
-                    }
-                    source_dispatcher(lua, &userdata, "__rive_source_newindex")?
-                        .call_with::<()>(loan, (userdata, key, value))
-                },
-            )?,
-        )?;
-    }
-    metatable.set_readonly(true);
-    Ok(())
+    create_tagged_userdata_vm(vm, ScriptedFont::from_native(font), userdata_tags::FONT)
 }

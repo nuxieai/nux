@@ -19,8 +19,8 @@ use super::lua_renderer_library::RendererBindings;
 use super::non_finite::{non_finite_matrix, report_non_finite_vm};
 use super::renderer::{ScriptedGradient, ensure_gradient_tag, push_gradient};
 
-const PAINT_USERDATA_TAG: u8 = 14 + 64;
-const PAINT_DATA_USERDATA_TAG: u8 = 14 + 65;
+const PAINT_USERDATA_TAG: u8 = super::userdata_tags::PAINT;
+const PAINT_DATA_USERDATA_TAG: u8 = super::userdata_tags::PAINT_DATA;
 const PAINT_METHODS_KEY: &str = "nuxie.paint.methods";
 
 type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
@@ -51,7 +51,7 @@ fn ensure_paint_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         metatable.set(vm, name, f)?;
     }
     metatable.set_readonly(vm, true)?;
-    vm.set_tag_metatable(PAINT_USERDATA_TAG, Some(&metatable))?;
+    super::userdata_tags::install_builtin_tag_metatable(vm, PAINT_USERDATA_TAG, &metatable)?;
     vm.register_direct_fields::<ScriptedPaint>(
         PAINT_USERDATA_TAG,
         &[
@@ -74,7 +74,7 @@ fn ensure_paint_data_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> 
     let index_fn = vm.create_host_function("__index", paint_data_index)?;
     metatable.set(vm, "__index", index_fn)?;
     metatable.set_readonly(vm, true)?;
-    vm.set_tag_metatable(PAINT_DATA_USERDATA_TAG, Some(&metatable))?;
+    super::userdata_tags::install_builtin_tag_metatable(vm, PAINT_DATA_USERDATA_TAG, &metatable)?;
     vm.register_direct_fields::<ScriptedPaintData>(
         PAINT_DATA_USERDATA_TAG,
         &[
@@ -87,12 +87,25 @@ fn ensure_paint_data_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> 
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) fn create_scripted_paint_data(
     lua: &Lua,
     paint: RuntimeScriptPaint,
 ) -> Result<AnyUserData> {
     lua.with_vm(|vm| ensure_paint_data_tag(vm).map_err(Error::from))?;
     lua.create_tagged_userdata(ScriptedPaintData(paint), PAINT_DATA_USERDATA_TAG)
+}
+
+pub(super) fn create_scripted_paint_data_vm(
+    vm: &mut vm::Vm,
+    paint: RuntimeScriptPaint,
+) -> std::result::Result<vm::AnyUserData, HostError> {
+    ensure_paint_data_tag(vm)?;
+    super::userdata_tags::create_tagged_userdata_vm(
+        vm,
+        ScriptedPaintData(paint),
+        PAINT_DATA_USERDATA_TAG,
+    )
 }
 
 impl RendererBindings {
@@ -601,10 +614,7 @@ fn push_scripted_paint(
 }
 
 fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let bindings = ctx
-        .app_data::<RendererBindings>()
-        .map(|b| (*b).clone())
-        .unwrap_or_default();
+    let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
     let render_paint = crate::luau::with_lent_vm_result(ctx, || {
         bindings
             .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
@@ -629,10 +639,7 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         vm::Value::Table(table) => table,
         _ => return Err(ctx.type_error(1, "table")),
     };
-    let bindings = ctx
-        .app_data::<RendererBindings>()
-        .map(|b| (*b).clone())
-        .unwrap_or_default();
+    let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
     let render_paint = crate::luau::with_lent_vm_result(ctx, || {
         bindings
             .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))

@@ -12,9 +12,13 @@ use super::luau_audio_shared::{
     SHARED_HANDLE_BYTES, SHARED_NIL_BYTES, SHARED_NUMBER_BYTES, SharedBlob, SharedBudget,
     SharedRegion, SharedValueBudget, shared_bytes_size,
 };
-use crate::luau::{
-    Error, Lua, MultiValue, Result, Table, UserData, UserDataFields, UserDataMethods, Value,
+use super::userdata_tags::{
+    self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata,
+    create_tagged_userdata_vm, get_arg, install_method_table_tag, install_methods_and_meta_tag,
+    push_cached_method,
 };
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, MultiValue, Result, Table, Value};
 #[cfg(not(target_arch = "wasm32"))]
 use nux_runtime::AudioEngine;
 
@@ -169,9 +173,7 @@ pub(super) fn poll(lua: &Lua) -> bool {
                 .unwrap_or_default()
         })
         .collect();
-    let logging = lua
-        .app_data_ref::<super::logging_scripting_context::LoggingScriptingContext>()
-        .map(|logging| logging.clone());
+    let logging = super::logging_scripting_context::LoggingScriptingContext::for_lua(lua);
     let mut changed = false;
     for processor in processors {
         changed |= processor.handle.poll_notification();
@@ -291,81 +293,323 @@ pub(super) fn module_bytecode(lua: &Lua, name: &str) -> Option<Arc<[u8]>> {
         .and_then(|modules| modules.0.borrow().get(name).cloned())
 }
 
-struct ScriptedProcessor(ProcessorHandle);
-impl UserData for ScriptedProcessor {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("state", |_, this| Ok(this.0.state()));
-        fields.add_field_method_get("failed", |_, this| Ok(this.0.error()));
+struct AudioProcessorTagsInstalled;
+
+const AUDIO_PROCESSOR_METHODS_KEY: &str = "nuxie.audio_processor.methods";
+const AUDIO_PCM_READER_METHODS_KEY: &str = "nuxie.audio_pcm_reader.methods";
+const AUDIO_BLOB_METHODS_KEY: &str = "nuxie.audio_blob.methods";
+const AUDIO_REGION_METHODS_KEY: &str = "nuxie.audio_region.methods";
+
+fn ensure_audio_processor_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<AudioProcessorTagsInstalled>().is_some() {
+        return Ok(());
     }
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("stop", |_, this, args: MultiValue| {
-            arity(&args, 0, 0)?;
-            this.0.stop();
-            Ok(())
-        });
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::AUDIO_PROCESSOR,
+        AUDIO_PROCESSOR_METHODS_KEY,
+        &[("stop", processor_stop as HostFn)],
+        &[
+            ("__index", processor_index as HostFn),
+            ("__namecall", processor_namecall),
+        ],
+    )?;
+    install_method_table_tag(
+        vm,
+        userdata_tags::AUDIO_RING,
+        &[
+            ("send", ring_send as HostFn),
+            ("receive", ring_receive),
+            ("receiveInto", ring_receive_into),
+        ],
+        &[("__namecall", ring_namecall)],
+    )?;
+    install_method_table_tag(
+        vm,
+        userdata_tags::AUDIO_SNAPSHOT,
+        &[
+            ("publish", snapshot_publish as HostFn),
+            ("latest", snapshot_latest),
+        ],
+        &[("__namecall", snapshot_namecall)],
+    )?;
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::AUDIO_PCM_READER,
+        AUDIO_PCM_READER_METHODS_KEY,
+        &[("readInto", pcm_reader_read_into as HostFn)],
+        &[
+            ("__index", pcm_reader_index as HostFn),
+            ("__namecall", pcm_reader_namecall),
+        ],
+    )?;
+    vm.register_direct_fields::<ScriptedPcmReader>(
+        userdata_tags::AUDIO_PCM_READER,
+        &[
+            ("frame", |reader| reader.reader.frame()),
+            ("channels", |reader| {
+                f64::from(reader.reader.descriptor().channels)
+            }),
+            ("sampleRate", |reader| {
+                f64::from(reader.reader.descriptor().sample_rate)
+            }),
+        ],
+    )?;
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::AUDIO_BLOB,
+        AUDIO_BLOB_METHODS_KEY,
+        &[
+            ("read", audio_blob_read as HostFn),
+            ("toBuffer", audio_blob_to_buffer),
+        ],
+        &[
+            ("__index", audio_blob_index as HostFn),
+            ("__namecall", audio_blob_namecall),
+        ],
+    )?;
+    vm.register_direct_fields::<ScriptedBlob>(
+        userdata_tags::AUDIO_BLOB,
+        &[("size", |blob| blob.0.size() as f64)],
+    )?;
+    install_method_table_tag(
+        vm,
+        userdata_tags::AUDIO_REGION_VIEW,
+        &[
+            ("read", region_view_read as HostFn),
+            ("write", region_view_write),
+            ("getU32", region_view_get_u32),
+            ("setU32", region_view_set_u32),
+        ],
+        &[("__namecall", region_view_namecall)],
+    )?;
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::AUDIO_REGION,
+        AUDIO_REGION_METHODS_KEY,
+        &[
+            ("atomicLoad", region_atomic_load as HostFn),
+            ("atomicStore", region_atomic_store),
+            ("atomicAdd", region_atomic_add),
+            ("atomicCas", region_atomic_cas),
+            ("tryExclusive", region_try_exclusive),
+        ],
+        &[
+            ("__index", region_index as HostFn),
+            ("__namecall", region_namecall),
+        ],
+    )?;
+    vm.register_direct_fields::<ScriptedRegion>(
+        userdata_tags::AUDIO_REGION,
+        &[("size", |region| region.0.size() as f64)],
+    )?;
+    vm.set_app_data(AudioProcessorTagsInstalled);
+    Ok(())
+}
+
+fn create_audio_tagged<T: 'static>(lua: &Lua, data: T, tag: u8) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_audio_processor_tags(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(data, tag)
+}
+
+fn check_arity_host(got: usize, min: usize, max: usize) -> std::result::Result<(), HostError> {
+    if got < min || got > max {
+        return Err(HostError::new(format!(
+            "expected {min}..={max} arguments, got {got}"
+        )));
+    }
+    Ok(())
+}
+
+struct ScriptedProcessor(ProcessorHandle);
+
+fn check_processor(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedProcessor>>, HostError> {
+    check_tagged_userdata::<ScriptedProcessor>(
+        ctx,
+        1,
+        userdata_tags::AUDIO_PROCESSOR,
+        "AudioProcessor",
+    )
+}
+
+fn processor_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_processor(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"failed".len())? else {
+        return push_cached_method(ctx, AUDIO_PROCESSOR_METHODS_KEY, key);
+    };
+    match key_bytes.as_slice() {
+        b"state" => {
+            let state = borrow_tagged(&cell, "AudioProcessor")?.0.state();
+            let s = ctx.create_string(state.as_bytes())?;
+            ctx.push(s)?;
+            Ok(1)
+        }
+        b"failed" => {
+            let err = borrow_tagged(&cell, "AudioProcessor")?.0.error();
+            match err {
+                Some(text) => {
+                    let s = ctx.create_string(text.as_bytes())?;
+                    ctx.push(s)?;
+                }
+                None => ctx.push(vm::Value::Nil)?,
+            }
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, AUDIO_PROCESSOR_METHODS_KEY, key),
     }
 }
 
+fn processor_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"stop" => processor_stop(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of AudioProcessor",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+fn processor_stop(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_processor(ctx)?;
+    check_arity_host(ctx.top().saturating_sub(1), 0, 0)?;
+    borrow_tagged(&cell, "AudioProcessor")?.0.stop();
+    Ok(0)
+}
+
 struct ScriptedRing(Arc<SharedRing>);
-impl UserData for ScriptedRing {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("send", |_, this, args: MultiValue| {
-            this.0
-                .send(shared_value(single(&args)?)?)
-                .map_err(Error::runtime)
-        });
-        methods.add_method("receive", |lua, this, args: MultiValue| {
-            arity(&args, 0, 0)?;
-            this.0
-                .try_receive()
-                .map_err(Error::runtime)?
-                .map_or(Ok(Value::Nil), |value| from_shared(lua, value))
-        });
-        methods.add_method("receiveInto", |lua, this, target: Table| {
-            let Some(value) = this.0.try_receive().map_err(Error::runtime)? else {
-                return Ok(false);
-            };
-            fill_table(lua, &target, value)?;
-            Ok(true)
-        });
+
+fn check_ring(ctx: &mut HostCtx<'_>) -> std::result::Result<Rc<RefCell<ScriptedRing>>, HostError> {
+    check_tagged_userdata::<ScriptedRing>(ctx, 1, userdata_tags::AUDIO_RING, "AudioRing")
+}
+
+fn ring_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"send" => ring_send(ctx),
+        b"receive" => ring_receive(ctx),
+        b"receiveInto" => ring_receive_into(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of AudioRing",
+            String::from_utf8_lossy(&method)
+        ))),
     }
 }
+
+fn ring_send(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_ring(ctx)?;
+    check_arity_host(ctx.top().saturating_sub(1), 1, 1)?;
+    let arg = ctx.value(2)?;
+    let shared = shared_value_vm(ctx, &arg)?;
+    let ring = Arc::clone(&borrow_tagged(&cell, "AudioRing")?.0);
+    let sent = ring.send(shared).map_err(HostError::new)?;
+    ctx.push(sent)?;
+    Ok(1)
+}
+
+fn ring_receive(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_ring(ctx)?;
+    check_arity_host(ctx.top().saturating_sub(1), 0, 0)?;
+    let ring = Arc::clone(&borrow_tagged(&cell, "AudioRing")?.0);
+    let value = match ring.try_receive().map_err(HostError::new)? {
+        Some(value) => from_shared_vm(ctx, value)?,
+        None => vm::Value::Nil,
+    };
+    ctx.push(value)?;
+    Ok(1)
+}
+
+fn ring_receive_into(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_ring(ctx)?;
+    let target = ctx.get::<vm::Table>(2)?;
+    let ring = Arc::clone(&borrow_tagged(&cell, "AudioRing")?.0);
+    let Some(value) = ring.try_receive().map_err(HostError::new)? else {
+        ctx.push(false)?;
+        return Ok(1);
+    };
+    fill_table_vm(ctx, &target, value)?;
+    ctx.push(true)?;
+    Ok(1)
+}
+
 struct ScriptedSnapshot(Arc<SharedSnapshot>);
-impl UserData for ScriptedSnapshot {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("publish", |_, this, args: MultiValue| {
-            this.0
-                .publish(shared_value(single(&args)?)?)
-                .map_err(Error::runtime)
-        });
-        methods.add_method("latest", |lua, this, args: MultiValue| {
-            arity(&args, 0, 0)?;
-            let Some((sequence, value)) = this.0.try_latest().map_err(Error::runtime)? else {
-                return Ok(Value::Nil);
-            };
-            let table = lua.create_table();
-            table.raw_set("sequence", sequence as f64)?;
-            table.raw_set("value", from_shared(lua, value)?)?;
-            Ok(Value::Table(table))
-        });
+
+fn check_snapshot(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedSnapshot>>, HostError> {
+    check_tagged_userdata::<ScriptedSnapshot>(
+        ctx,
+        1,
+        userdata_tags::AUDIO_SNAPSHOT,
+        "AudioSnapshot",
+    )
+}
+
+fn snapshot_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"publish" => snapshot_publish(ctx),
+        b"latest" => snapshot_latest(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of AudioSnapshot",
+            String::from_utf8_lossy(&method)
+        ))),
     }
 }
-fn fill_table(lua: &Lua, target: &Table, value: SharedValue) -> Result<()> {
-    let Value::Table(source) = from_shared(lua, value)? else {
-        return Err(Error::runtime(
+
+fn snapshot_publish(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_snapshot(ctx)?;
+    check_arity_host(ctx.top().saturating_sub(1), 1, 1)?;
+    let arg = ctx.value(2)?;
+    let shared = shared_value_vm(ctx, &arg)?;
+    let snapshot = Arc::clone(&borrow_tagged(&cell, "AudioSnapshot")?.0);
+    let published = snapshot.publish(shared).map_err(HostError::new)?;
+    ctx.push(published)?;
+    Ok(1)
+}
+
+fn snapshot_latest(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_snapshot(ctx)?;
+    check_arity_host(ctx.top().saturating_sub(1), 0, 0)?;
+    let snapshot = Arc::clone(&borrow_tagged(&cell, "AudioSnapshot")?.0);
+    let Some((sequence, value)) = snapshot.try_latest().map_err(HostError::new)? else {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    };
+    let table = ctx.create_table()?;
+    table.raw_set(ctx, "sequence", sequence as f64)?;
+    let converted = from_shared_vm(ctx, value)?;
+    table.raw_set(ctx, "value", converted)?;
+    ctx.push(table)?;
+    Ok(1)
+}
+
+fn fill_table_vm(
+    vm: &mut vm::Vm,
+    target: &vm::Table,
+    value: SharedValue,
+) -> std::result::Result<(), HostError> {
+    let vm::Value::Table(source) = from_shared_vm(vm, value)? else {
+        return Err(HostError::new(
             "receiveInto requires a record or array message",
         ));
     };
-    let keys: Vec<Value> = target
-        .pairs::<Value, Value>()
-        .map(|pair| pair.map(|(key, _)| key))
-        .collect::<Result<_>>()?;
-    for key in keys {
-        target.raw_set(key, Value::Nil)?;
+    let existing = target.pairs::<vm::Value, vm::Value>(vm)?;
+    for (key, _) in existing {
+        target.raw_set(vm, key, vm::Value::Nil)?;
     }
-    for pair in source.pairs::<Value, Value>() {
-        let (key, value) = pair?;
-        target.raw_set(key, value)?;
+    let entries = source.pairs::<vm::Value, vm::Value>(vm)?;
+    for (key, value) in entries {
+        target.raw_set(vm, key, value)?;
     }
     Ok(())
 }
@@ -393,7 +637,11 @@ pub(super) fn shared_budget(lua: &Lua) -> Result<Arc<SharedBudget>> {
         .ok_or_else(|| Error::runtime("shared audio budget is not installed"))
 }
 pub(super) fn blob_value(lua: &Lua, blob: Arc<SharedBlob>) -> Result<Value> {
-    Ok(Value::UserData(lua.create_userdata(ScriptedBlob(blob))?))
+    Ok(Value::UserData(create_audio_tagged(
+        lua,
+        ScriptedBlob(blob),
+        userdata_tags::AUDIO_BLOB,
+    )?))
 }
 pub(super) fn descriptor_value(
     lua: &Lua,
@@ -421,11 +669,15 @@ pub(super) fn stream_reader_value(
         .try_reserve_exact(size)
         .map_err(|_| Error::runtime("cannot allocate PCM reader buffer"))?;
     scratch.resize(size, 0);
-    Ok(Value::UserData(lua.create_userdata(ScriptedPcmReader {
-        reader,
-        scratch,
-        _reservation: reservation,
-    })?))
+    Ok(Value::UserData(create_audio_tagged(
+        lua,
+        ScriptedPcmReader {
+            reader,
+            scratch,
+            _reservation: reservation,
+        },
+        userdata_tags::AUDIO_PCM_READER,
+    )?))
 }
 struct ScriptedPcmReader {
     reader: super::luau_audio_samples::PcmStreamReader,
@@ -512,22 +764,75 @@ impl ScriptedPcmReader {
         Ok(written / frame_bytes)
     }
 }
-impl UserData for ScriptedPcmReader {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("frame", |_, this| Ok(this.reader.frame()));
-        fields.add_field_method_get("ended", |_, this| Ok(this.reader.ended()));
-        fields.add_field_method_get("channels", |_, this| Ok(this.reader.descriptor().channels));
-        fields.add_field_method_get("sampleRate", |_, this| {
-            Ok(this.reader.descriptor().sample_rate)
-        });
+fn check_pcm_reader(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedPcmReader>>, HostError> {
+    check_tagged_userdata::<ScriptedPcmReader>(ctx, 1, userdata_tags::AUDIO_PCM_READER, "PcmReader")
+}
+
+fn pcm_reader_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_pcm_reader(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"sampleRate".len())? else {
+        return push_cached_method(ctx, AUDIO_PCM_READER_METHODS_KEY, key);
+    };
+    match key_bytes.as_slice() {
+        b"frame" => {
+            let frame = borrow_tagged(&cell, "PcmReader")?.reader.frame();
+            ctx.push(frame)?;
+            Ok(1)
+        }
+        b"ended" => {
+            let ended = borrow_tagged(&cell, "PcmReader")?.reader.ended();
+            ctx.push(ended)?;
+            Ok(1)
+        }
+        b"channels" => {
+            let channels = borrow_tagged(&cell, "PcmReader")?
+                .reader
+                .descriptor()
+                .channels;
+            ctx.push(f64::from(channels))?;
+            Ok(1)
+        }
+        b"sampleRate" => {
+            let rate = borrow_tagged(&cell, "PcmReader")?
+                .reader
+                .descriptor()
+                .sample_rate;
+            ctx.push(f64::from(rate))?;
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, AUDIO_PCM_READER_METHODS_KEY, key),
     }
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method_mut("readInto", |_, this, buffer: crate::luau::Buffer| {
-            this.read_into(buffer.len(), |offset, bytes| {
-                buffer.write_bytes(offset, bytes)
-            })
-        });
+}
+
+fn pcm_reader_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"readInto" => pcm_reader_read_into(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of PcmReader",
+            String::from_utf8_lossy(&method)
+        ))),
     }
+}
+
+fn pcm_reader_read_into(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_pcm_reader(ctx)?;
+    let buffer = ctx.get::<vm::Buffer>(2)?;
+    let len = buffer.len(ctx)?;
+    let mut this = borrow_tagged_mut(&cell, "PcmReader")?;
+    let frames = this
+        .read_into(len, |offset, bytes| {
+            let _ = buffer.write_bytes(ctx, offset, bytes);
+        })
+        .map_err(Error::into_host)?;
+    drop(this);
+    ctx.push(frames as f64)?;
+    Ok(1)
 }
 
 pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
@@ -585,7 +890,11 @@ pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
             };
             let value =
                 SharedBlob::with_budget(&bytes, shared_budget(lua)?).map_err(Error::runtime)?;
-            lua.create_userdata(ScriptedBlob(Arc::new(value)))
+            create_audio_tagged(
+                lua,
+                ScriptedBlob(Arc::new(value)),
+                userdata_tags::AUDIO_BLOB,
+            )
         })?,
     )?;
     audio.raw_set("Blob", blob)?;
@@ -596,7 +905,11 @@ pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
             let value =
                 SharedRegion::with_budget(byte_capacity(&args, false)?, shared_budget(lua)?)
                     .map_err(Error::runtime)?;
-            lua.create_userdata(ScriptedRegion(Arc::new(value)))
+            create_audio_tagged(
+                lua,
+                ScriptedRegion(Arc::new(value)),
+                userdata_tags::AUDIO_REGION,
+            )
         })?,
     )?;
     audio.raw_set("Region", region)?;
@@ -606,7 +919,7 @@ pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
         lua.create_function(|lua, args: MultiValue| {
             let ring = SharedRing::with_budget(byte_capacity(&args, false)?, shared_budget(lua)?)
                 .map_err(Error::runtime)?;
-            lua.create_userdata(ScriptedRing(Arc::new(ring)))
+            create_audio_tagged(lua, ScriptedRing(Arc::new(ring)), userdata_tags::AUDIO_RING)
         })?,
     )?;
     audio.raw_set("Ring", ring)?;
@@ -617,7 +930,11 @@ pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
             let snapshot =
                 SharedSnapshot::with_budget(byte_capacity(&args, true)?, shared_budget(lua)?)
                     .map_err(Error::runtime)?;
-            lua.create_userdata(ScriptedSnapshot(Arc::new(snapshot)))
+            create_audio_tagged(
+                lua,
+                ScriptedSnapshot(Arc::new(snapshot)),
+                userdata_tags::AUDIO_SNAPSHOT,
+            )
         })?,
     )?;
     audio.raw_set("Snapshot", snapshot)?;
@@ -701,7 +1018,11 @@ pub(super) fn install(lua: &Lua, audio: &Table) -> Result<()> {
             } else {
                 lua.set_app_data(VmOwners(RefCell::new(vec![owner.downgrade()])));
             }
-            lua.create_userdata(ScriptedProcessor(processor))
+            create_audio_tagged(
+                lua,
+                ScriptedProcessor(processor),
+                userdata_tags::AUDIO_PROCESSOR,
+            )
         })?,
     )
 }
@@ -718,17 +1039,183 @@ fn arity(args: &MultiValue, min: usize, max: usize) -> Result<()> {
     }
     Ok(())
 }
-/// The one argument of a method that takes exactly one.
-fn single(args: &MultiValue) -> Result<&Value> {
-    let mut values = args.iter();
-    match (values.next(), values.next()) {
-        (Some(value), None) => Ok(value),
-        _ => Err(arity_error(args, 1, 1)),
-    }
-}
 /// A script value as a shared value, within the shared-value limit set.
 fn shared_value(value: &Value) -> Result<SharedValue> {
     to_shared(value, &mut Vec::new(), &mut SharedValueBudget::default())
+}
+
+fn shared_value_vm(
+    vm: &mut vm::Vm,
+    value: &vm::Value,
+) -> std::result::Result<SharedValue, HostError> {
+    to_shared_vm(
+        vm,
+        value,
+        &mut Vec::new(),
+        &mut SharedValueBudget::default(),
+    )
+}
+
+fn to_shared_vm(
+    vm: &mut vm::Vm,
+    value: &vm::Value,
+    ancestors: &mut Vec<u64>,
+    budget: &mut SharedValueBudget,
+) -> std::result::Result<SharedValue, HostError> {
+    if let vm::Value::String(value) = value {
+        let len = vm.objlen(&vm::Value::String(value.clone()))?;
+        budget
+            .value(shared_bytes_size(len))
+            .map_err(HostError::new)?;
+        let bytes = value.as_bytes(vm)?;
+        return Ok(SharedValue::Bytes(bytes));
+    }
+    budget
+        .value(match value {
+            vm::Value::Nil => SHARED_NIL_BYTES,
+            vm::Value::Boolean(_) => SHARED_BOOLEAN_BYTES,
+            vm::Value::Integer(_) | vm::Value::Number(_) => SHARED_NUMBER_BYTES,
+            vm::Value::Table(_) => SHARED_CONTAINER_BYTES,
+            _ => SHARED_HANDLE_BYTES,
+        })
+        .map_err(HostError::new)?;
+    Ok(match value {
+        vm::Value::Nil => SharedValue::Nil,
+        vm::Value::Boolean(value) => SharedValue::Boolean(*value),
+        vm::Value::Integer(value) => SharedValue::Number(*value as f64),
+        vm::Value::Number(value) => SharedValue::Number(if *value == 0.0 { 0.0 } else { *value }),
+        vm::Value::UserData(ud) if ud.is::<ScriptedBlob>(vm)? => {
+            let cell = ud.cell::<ScriptedBlob>(vm)?;
+            SharedValue::Blob(borrow_tagged(&cell, "AudioBlob")?.0.clone())
+        }
+        vm::Value::UserData(ud) if ud.is::<ScriptedRegion>(vm)? => {
+            let cell = ud.cell::<ScriptedRegion>(vm)?;
+            SharedValue::Region(borrow_tagged(&cell, "AudioRegion")?.0.clone())
+        }
+        vm::Value::UserData(ud) if ud.is::<ScriptedRing>(vm)? => {
+            let cell = ud.cell::<ScriptedRing>(vm)?;
+            SharedValue::Ring(borrow_tagged(&cell, "AudioRing")?.0.clone())
+        }
+        vm::Value::UserData(ud) if ud.is::<ScriptedSnapshot>(vm)? => {
+            let cell = ud.cell::<ScriptedSnapshot>(vm)?;
+            SharedValue::Snapshot(borrow_tagged(&cell, "AudioSnapshot")?.0.clone())
+        }
+        vm::Value::Table(table) => {
+            let pointer = table.to_pointer(vm)?;
+            if ancestors.contains(&pointer) {
+                return Err(HostError::new(
+                    "audio messages cannot contain cyclic tables",
+                ));
+            }
+            if ancestors.len() >= MAX_SHARED_DEPTH {
+                return Err(HostError::new(format!(
+                    "audio message nesting exceeds {MAX_SHARED_DEPTH} tables"
+                )));
+            }
+            ancestors.push(pointer);
+            let mut object = BTreeMap::new();
+            let mut array = BTreeMap::new();
+            let pairs = table.pairs::<vm::Value, vm::Value>(vm)?;
+            for (key, value) in pairs {
+                let value = to_shared_vm(vm, &value, ancestors, budget)?;
+                match key {
+                    vm::Value::String(key) => {
+                        let len = vm.objlen(&vm::Value::String(key.clone()))?;
+                        budget.key(len).map_err(HostError::new)?;
+                        let key = key.as_bytes(vm)?;
+                        let key = String::from_utf8(key)
+                            .map_err(|_| HostError::new("audio record keys must be UTF-8"))?;
+                        object.insert(key, value);
+                    }
+                    vm::Value::Integer(key) if key > 0 => {
+                        let Ok(index) = usize::try_from(key) else {
+                            ancestors.pop();
+                            return Err(HostError::new(
+                                "audio tables must be string-keyed records or dense arrays",
+                            ));
+                        };
+                        array.insert(index, value);
+                    }
+                    vm::Value::Number(key)
+                        if key > 0.0 && key.fract() == 0.0 && key <= usize::MAX as f64 =>
+                    {
+                        array.insert(key as usize, value);
+                    }
+                    _ => {
+                        ancestors.pop();
+                        return Err(HostError::new(
+                            "audio tables must be string-keyed records or dense arrays",
+                        ));
+                    }
+                }
+            }
+            ancestors.pop();
+            if array.is_empty() {
+                SharedValue::Object(object)
+            } else {
+                if !object.is_empty() || array.keys().copied().ne(1..=array.len()) {
+                    return Err(HostError::new(
+                        "audio tables must be string-keyed records or dense arrays",
+                    ));
+                }
+                SharedValue::Array(array.into_values().collect())
+            }
+        }
+        _ => {
+            return Err(HostError::new(
+                "audio data supports nil, booleans, numbers, strings, records and arrays",
+            ));
+        }
+    })
+}
+
+fn from_shared_vm(
+    vm: &mut vm::Vm,
+    value: SharedValue,
+) -> std::result::Result<vm::Value, HostError> {
+    ensure_audio_processor_tags(vm)?;
+    Ok(match value {
+        SharedValue::Blob(value) => vm::Value::UserData(create_tagged_userdata_vm(
+            vm,
+            ScriptedBlob(value),
+            userdata_tags::AUDIO_BLOB,
+        )?),
+        SharedValue::Region(value) => vm::Value::UserData(create_tagged_userdata_vm(
+            vm,
+            ScriptedRegion(value),
+            userdata_tags::AUDIO_REGION,
+        )?),
+        SharedValue::Ring(value) => vm::Value::UserData(create_tagged_userdata_vm(
+            vm,
+            ScriptedRing(value),
+            userdata_tags::AUDIO_RING,
+        )?),
+        SharedValue::Snapshot(value) => vm::Value::UserData(create_tagged_userdata_vm(
+            vm,
+            ScriptedSnapshot(value),
+            userdata_tags::AUDIO_SNAPSHOT,
+        )?),
+        SharedValue::Nil => vm::Value::Nil,
+        SharedValue::Boolean(value) => vm::Value::Boolean(value),
+        SharedValue::Number(value) => vm::Value::Number(value),
+        SharedValue::Bytes(value) => vm::Value::String(vm.create_string(&value)?),
+        SharedValue::Array(values) => {
+            let table = vm.create_table()?;
+            for (index, value) in (1usize..).zip(values) {
+                let converted = from_shared_vm(vm, value)?;
+                table.raw_set(vm, index as f64, converted)?;
+            }
+            vm::Value::Table(table)
+        }
+        SharedValue::Object(values) => {
+            let table = vm.create_table()?;
+            for (key, value) in values {
+                let converted = from_shared_vm(vm, value)?;
+                table.raw_set(vm, key.as_str(), converted)?;
+            }
+            vm::Value::Table(table)
+        }
+    })
 }
 fn to_shared(
     value: &Value,
@@ -835,12 +1322,26 @@ fn to_shared(
 }
 fn from_shared(lua: &Lua, value: SharedValue) -> Result<Value> {
     Ok(match value {
-        SharedValue::Blob(value) => Value::UserData(lua.create_userdata(ScriptedBlob(value))?),
-        SharedValue::Region(value) => Value::UserData(lua.create_userdata(ScriptedRegion(value))?),
-        SharedValue::Ring(value) => Value::UserData(lua.create_userdata(ScriptedRing(value))?),
-        SharedValue::Snapshot(value) => {
-            Value::UserData(lua.create_userdata(ScriptedSnapshot(value))?)
-        }
+        SharedValue::Blob(value) => Value::UserData(create_audio_tagged(
+            lua,
+            ScriptedBlob(value),
+            userdata_tags::AUDIO_BLOB,
+        )?),
+        SharedValue::Region(value) => Value::UserData(create_audio_tagged(
+            lua,
+            ScriptedRegion(value),
+            userdata_tags::AUDIO_REGION,
+        )?),
+        SharedValue::Ring(value) => Value::UserData(create_audio_tagged(
+            lua,
+            ScriptedRing(value),
+            userdata_tags::AUDIO_RING,
+        )?),
+        SharedValue::Snapshot(value) => Value::UserData(create_audio_tagged(
+            lua,
+            ScriptedSnapshot(value),
+            userdata_tags::AUDIO_SNAPSHOT,
+        )?),
         SharedValue::Nil => Value::Nil,
         SharedValue::Boolean(value) => Value::Boolean(value),
         SharedValue::Number(value) => Value::Number(value),
@@ -1563,152 +2064,463 @@ mod tests {
             .exec()
             .unwrap();
     }
+
+    #[test]
+    fn ring_send_and_snapshot_publish_accept_native_luau_integers() {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        vm.lua()
+            .load(
+                r#"
+                local ring = Audio.Ring.create(1024)
+                local snap = Audio.Snapshot.create(1024)
+                local b = buffer.create(8)
+                buffer.writei32(b, 0, 1)
+                local k1 = buffer.readinteger(b, 0)
+                buffer.writei32(b, 0, 2)
+                local k2 = buffer.readinteger(b, 0)
+                buffer.writei32(b, 0, 42)
+                local v42 = buffer.readinteger(b, 0)
+                assert(typeof(v42) == 'integer', 'expected native integer, got ' .. typeof(v42))
+
+                assert(ring:send(v42))
+                assert(ring:receive() == 42)
+
+                local arr = {}
+                arr[k1] = v42
+                arr[k2] = k2
+                assert(ring:send(arr))
+                local got = ring:receive()
+                assert(got[1] == 42 and got[2] == 2)
+
+                snap:publish({ value = v42, list = arr })
+                local latest = snap:latest()
+                assert(latest.value.value == 42)
+                assert(latest.value.list[1] == 42 and latest.value.list[2] == 2)
+                "#,
+            )
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn region_try_exclusive_preserves_structured_callback_destructed_error() {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        vm.lua()
+            .scope(|scope| {
+                let revoked = scope.create_function(|_, ()| Ok(()))?;
+                vm.lua().globals().set("revoked_cb", revoked)
+            })
+            .unwrap();
+        let err = vm
+            .lua()
+            .load(
+                r#"
+                local region = Audio.Region.create(64)
+                region:tryExclusive(revoked_cb, 1)
+                "#,
+            )
+            .exec()
+            .unwrap_err();
+        let crate::luau::Error::CallbackError { cause, .. } = &err else {
+            panic!("expected structured CallbackDestructed error, got: {err:?}");
+        };
+        assert_eq!(*cause, crate::luau::CallbackCause::CallbackDestructed);
+    }
+
+    #[test]
+    fn expired_region_view_rejects_read_and_write() {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        vm.lua()
+            .load(
+                r#"
+                local region = Audio.Region.create(64)
+                local saved
+                assert(region:tryExclusive(function(view)
+                    saved = view
+                    local src = buffer.create(4)
+                    buffer.writeu32(src, 0, 0x12345678)
+                    view:write(0, src)
+                    local dst = buffer.create(4)
+                    view:read(0, dst)
+                    assert(buffer.readu32(dst, 0) == 0x12345678)
+                end, 1))
+                local buf = buffer.create(4)
+                local ok_r, err_r = pcall(function() saved:read(0, buf) end)
+                assert(not ok_r and string.find(tostring(err_r), 'expired', 1, true), tostring(err_r))
+                local ok_w, err_w = pcall(function() saved:write(0, buf) end)
+                assert(not ok_w and string.find(tostring(err_w), 'expired', 1, true), tostring(err_w))
+                "#,
+            )
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn audio_messages_normalize_negative_zero_to_positive_zero() {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        let (ring_scalar, ring_arr, ring_rec, snap_scalar, snap_rec): (f64, f64, f64, f64, f64) =
+            vm.lua()
+                .load(
+                    r#"
+                    local ring = Audio.Ring.create(1024)
+                    assert(ring:send(-0.0))
+                    assert(ring:send({ -0.0 }))
+                    assert(ring:send({ v = -0.0 }))
+                    local s = ring:receive()
+                    local a = ring:receive()
+                    local r = ring:receive()
+
+                    local snap = Audio.Snapshot.create(1024)
+                    snap:publish(-0.0)
+                    local ss = snap:latest().value
+                    snap:publish({ v = -0.0 })
+                    local sr = snap:latest().value
+                    return 1 / s, 1 / a[1], 1 / r.v, 1 / ss, 1 / sr.v
+                    "#,
+                )
+                .eval()
+                .unwrap();
+        for (name, inv) in [
+            ("ring scalar", ring_scalar),
+            ("ring array", ring_arr),
+            ("ring record", ring_rec),
+            ("snapshot scalar", snap_scalar),
+            ("snapshot record", snap_rec),
+        ] {
+            assert!(
+                inv.is_infinite() && inv.is_sign_positive(),
+                "{name} must normalize -0.0 to +0.0 (1 / x == +inf), got {inv}"
+            );
+        }
+    }
 }
 
 struct ScriptedBlob(Arc<SharedBlob>);
-impl UserData for ScriptedBlob {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("size", |_, this| Ok(this.0.size()));
-    }
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method(
-            "read",
-            |_, this, (offset, buffer): (usize, crate::luau::Buffer)| {
-                let mut bytes = vec![0; buffer.len()];
-                let count = this.0.read(offset, &mut bytes);
-                bytes.truncate(count);
-                buffer.write_bytes(0, &bytes);
-                Ok(count)
-            },
-        );
-        methods.add_method("toBuffer", |lua, this, (): ()| {
-            let mut bytes = vec![0; this.0.size()];
-            this.0.read(0, &mut bytes);
-            lua.create_buffer(bytes)
-        });
+
+fn check_audio_blob(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedBlob>>, HostError> {
+    check_tagged_userdata::<ScriptedBlob>(ctx, 1, userdata_tags::AUDIO_BLOB, "AudioBlob")
+}
+
+fn audio_blob_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_blob(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"size".len())? else {
+        return push_cached_method(ctx, AUDIO_BLOB_METHODS_KEY, key);
+    };
+    match key_bytes.as_slice() {
+        b"size" => {
+            let size = borrow_tagged(&cell, "AudioBlob")?.0.size();
+            ctx.push(size as f64)?;
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, AUDIO_BLOB_METHODS_KEY, key),
     }
 }
+
+fn audio_blob_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"read" => audio_blob_read(ctx),
+        b"toBuffer" => audio_blob_to_buffer(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of AudioBlob",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+fn audio_blob_read(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_blob(ctx)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let buffer = ctx.get::<vm::Buffer>(3)?;
+    let blob = Arc::clone(&borrow_tagged(&cell, "AudioBlob")?.0);
+    let count = buffer.with_bytes_mut(ctx, |bytes| blob.read(offset, bytes))?;
+    ctx.push(count as f64)?;
+    Ok(1)
+}
+
+fn audio_blob_to_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_audio_blob(ctx)?;
+    let blob = Arc::clone(&borrow_tagged(&cell, "AudioBlob")?.0);
+    let buffer = ctx.create_buffer(blob.size())?;
+    buffer.with_bytes_mut(ctx, |bytes| {
+        blob.read(0, bytes);
+    })?;
+    ctx.push(buffer)?;
+    Ok(1)
+}
+
 struct ScriptedRegion(Arc<SharedRegion>);
 #[derive(Default)]
 struct RegionHeld(Cell<bool>);
-struct ScriptedRegionView(Rc<RefCell<Option<RegionGuard>>>);
-impl UserData for ScriptedRegionView {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method(
-            "read",
-            |_, this, (offset, buffer): (usize, crate::luau::Buffer)| {
-                let guard = this.0.borrow();
-                let guard = guard
-                    .as_ref()
-                    .ok_or_else(|| Error::runtime("region view has expired"))?;
-                let mut bytes = vec![0; buffer.len()];
-                guard.read(offset, &mut bytes).map_err(Error::runtime)?;
-                buffer.write_bytes(0, &bytes);
-                Ok(())
-            },
-        );
-        methods.add_method(
-            "write",
-            |_, this, (offset, buffer): (usize, crate::luau::Buffer)| {
-                let guard = this.0.borrow();
-                guard
-                    .as_ref()
-                    .ok_or_else(|| Error::runtime("region view has expired"))?
-                    .write(offset, &buffer.to_vec())
-                    .map_err(Error::runtime)
-            },
-        );
-        methods.add_method("getU32", |_, this, offset: usize| {
-            let guard = this.0.borrow();
-            let mut bytes = [0; 4];
-            guard
-                .as_ref()
-                .ok_or_else(|| Error::runtime("region view has expired"))?
-                .read(offset, &mut bytes)
-                .map_err(Error::runtime)?;
-            Ok(u32::from_le_bytes(bytes))
-        });
-        methods.add_method("setU32", |_, this, (offset, value): (usize, u32)| {
-            let guard = this.0.borrow();
-            guard
-                .as_ref()
-                .ok_or_else(|| Error::runtime("region view has expired"))?
-                .write(offset, &value.to_le_bytes())
-                .map_err(Error::runtime)
-        });
+
+struct RegionHeldGuard(Rc<RegionHeld>);
+impl Drop for RegionHeldGuard {
+    fn drop(&mut self) {
+        self.0.0.set(false);
     }
 }
-fn region_exclusive(
-    lua: &Lua,
-    region: &Arc<SharedRegion>,
-    callback: crate::luau::Function,
-    timeout: f64,
-) -> Result<bool> {
-    if !timeout.is_finite() || timeout < 0.0 {
-        return Err(Error::runtime("invalid region timeout"));
-    }
-    let nested = lua
-        .app_data_ref::<RegionHeld>()
-        .map(|held| held.0.replace(true));
-    match nested {
-        Some(true) => return Err(Error::runtime("nested region locking is forbidden")),
-        Some(false) => {}
-        None => lua.set_app_data(RegionHeld(Cell::new(true))),
-    }
-    let result = (|| {
-        let Some(guard) = region
-            .try_lock(std::time::Duration::try_from_secs_f64(timeout).map_err(Error::runtime)?)
-            .map_err(Error::runtime)?
-        else {
-            return Ok(false);
-        };
-        let scoped = Rc::new(RefCell::new(Some(guard)));
-        let view = lua.create_userdata(ScriptedRegionView(scoped.clone()))?;
-        let called = callback.call::<()>(view);
-        if called.is_err()
-            && let Some(guard) = scoped.borrow().as_ref()
-        {
-            guard.poison();
+
+struct ScopedRegionGuard {
+    scoped: Rc<RefCell<Option<RegionGuard>>>,
+    poison_on_drop: bool,
+}
+impl Drop for ScopedRegionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.scoped.try_borrow_mut() {
+            if self.poison_on_drop
+                && let Some(guard) = slot.as_ref()
+            {
+                guard.poison();
+            }
+            slot.take();
         }
-        scoped.borrow_mut().take();
-        called?;
-        Ok(true)
-    })();
-    if let Some(held) = lua.app_data_ref::<RegionHeld>() {
-        held.0.set(false);
     }
-    result
 }
-impl UserData for ScriptedRegion {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("size", |_, this| Ok(this.0.size()));
-        fields.add_field_method_get("poisoned", |_, this| Ok(this.0.poisoned()));
+
+struct ScriptedRegionView(Rc<RefCell<Option<RegionGuard>>>);
+
+fn check_region_view(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedRegionView>>, HostError> {
+    check_tagged_userdata::<ScriptedRegionView>(
+        ctx,
+        1,
+        userdata_tags::AUDIO_REGION_VIEW,
+        "AudioRegionView",
+    )
+}
+
+fn region_view_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"read" => region_view_read(ctx),
+        b"write" => region_view_write(ctx),
+        b"getU32" => region_view_get_u32(ctx),
+        b"setU32" => region_view_set_u32(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of AudioRegionView",
+            String::from_utf8_lossy(&method)
+        ))),
     }
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("atomicLoad", |_, this, offset: usize| {
-            this.0.atomic_load(offset).map_err(Error::runtime)
-        });
-        methods.add_method("atomicStore", |_, this, (offset, value): (usize, u32)| {
-            this.0.atomic_store(offset, value).map_err(Error::runtime)
-        });
-        methods.add_method("atomicAdd", |_, this, (offset, value): (usize, u32)| {
-            this.0.atomic_add(offset, value).map_err(Error::runtime)
-        });
-        methods.add_method(
-            "atomicCas",
-            |_, this, (offset, expected, desired): (usize, u32, u32)| {
-                this.0
-                    .atomic_cas(offset, expected, desired)
-                    .map_err(Error::runtime)
-            },
-        );
-        // Public upstream host primitive takes seconds. Do not guess private
-        // AssemblyScript helper defaults: this Luau adapter requires a timeout.
-        methods.add_method(
-            "tryExclusive",
-            |lua, this, (callback, timeout_seconds): (crate::luau::Function, f64)| {
-                region_exclusive(lua, &this.0, callback, timeout_seconds)
-            },
-        );
+}
+
+fn region_view_read(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region_view(ctx)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let buffer = ctx.get::<vm::Buffer>(3)?;
+    let scoped = Rc::clone(&borrow_tagged(&cell, "AudioRegionView")?.0);
+    let guard = crate::SafeRefCell::safe_borrow(&*scoped).map_err(Error::into_host)?;
+    let guard = guard
+        .as_ref()
+        .ok_or_else(|| HostError::new("region view has expired"))?;
+    buffer
+        .with_bytes_mut(ctx, |bytes| guard.read(offset, bytes))?
+        .map_err(HostError::new)?;
+    Ok(0)
+}
+
+fn region_view_write(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region_view(ctx)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let buffer = ctx.get::<vm::Buffer>(3)?;
+    let scoped = Rc::clone(&borrow_tagged(&cell, "AudioRegionView")?.0);
+    let guard = crate::SafeRefCell::safe_borrow(&*scoped).map_err(Error::into_host)?;
+    let guard = guard
+        .as_ref()
+        .ok_or_else(|| HostError::new("region view has expired"))?;
+    buffer
+        .with_bytes(ctx, |bytes| guard.write(offset, bytes))?
+        .map_err(HostError::new)?;
+    Ok(0)
+}
+
+fn region_view_get_u32(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region_view(ctx)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let scoped = Rc::clone(&borrow_tagged(&cell, "AudioRegionView")?.0);
+    let mut bytes = [0; 4];
+    {
+        let guard = crate::SafeRefCell::safe_borrow(&*scoped).map_err(Error::into_host)?;
+        guard
+            .as_ref()
+            .ok_or_else(|| HostError::new("region view has expired"))?
+            .read(offset, &mut bytes)
+            .map_err(HostError::new)?;
     }
+    ctx.push(f64::from(u32::from_le_bytes(bytes)))?;
+    Ok(1)
+}
+
+fn region_view_set_u32(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region_view(ctx)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let value = get_arg::<u32>(ctx, 3)?;
+    let scoped = Rc::clone(&borrow_tagged(&cell, "AudioRegionView")?.0);
+    let guard = crate::SafeRefCell::safe_borrow(&*scoped).map_err(Error::into_host)?;
+    guard
+        .as_ref()
+        .ok_or_else(|| HostError::new("region view has expired"))?
+        .write(offset, &value.to_le_bytes())
+        .map_err(HostError::new)?;
+    Ok(0)
+}
+
+fn check_region(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedRegion>>, HostError> {
+    check_tagged_userdata::<ScriptedRegion>(ctx, 1, userdata_tags::AUDIO_REGION, "AudioRegion")
+}
+
+fn region_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"poisoned".len())? else {
+        return push_cached_method(ctx, AUDIO_REGION_METHODS_KEY, key);
+    };
+    match key_bytes.as_slice() {
+        b"size" => {
+            let size = borrow_tagged(&cell, "AudioRegion")?.0.size();
+            ctx.push(size as f64)?;
+            Ok(1)
+        }
+        b"poisoned" => {
+            let poisoned = borrow_tagged(&cell, "AudioRegion")?.0.poisoned();
+            ctx.push(poisoned)?;
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, AUDIO_REGION_METHODS_KEY, key),
+    }
+}
+
+fn region_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"atomicLoad" => region_atomic_load(ctx),
+        b"atomicStore" => region_atomic_store(ctx),
+        b"atomicAdd" => region_atomic_add(ctx),
+        b"atomicCas" => region_atomic_cas(ctx),
+        b"tryExclusive" => region_try_exclusive(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of AudioRegion",
+            String::from_utf8_lossy(&method)
+        ))),
+    }
+}
+
+fn region_atomic_load(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region(ctx)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let value = borrow_tagged(&cell, "AudioRegion")?
+        .0
+        .atomic_load(offset)
+        .map_err(HostError::new)?;
+    ctx.push(f64::from(value))?;
+    Ok(1)
+}
+
+fn region_atomic_store(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region(ctx)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let value = get_arg::<u32>(ctx, 3)?;
+    let prev = borrow_tagged(&cell, "AudioRegion")?
+        .0
+        .atomic_store(offset, value)
+        .map_err(HostError::new)?;
+    ctx.push(f64::from(prev))?;
+    Ok(1)
+}
+
+fn region_atomic_add(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region(ctx)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let value = get_arg::<u32>(ctx, 3)?;
+    let prev = borrow_tagged(&cell, "AudioRegion")?
+        .0
+        .atomic_add(offset, value)
+        .map_err(HostError::new)?;
+    ctx.push(f64::from(prev))?;
+    Ok(1)
+}
+
+fn region_atomic_cas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region(ctx)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let expected = get_arg::<u32>(ctx, 3)?;
+    let desired = get_arg::<u32>(ctx, 4)?;
+    let prev = borrow_tagged(&cell, "AudioRegion")?
+        .0
+        .atomic_cas(offset, expected, desired)
+        .map_err(HostError::new)?;
+    ctx.push(f64::from(prev))?;
+    Ok(1)
+}
+
+// Public upstream host primitive takes seconds. Do not guess private
+// AssemblyScript helper defaults: this Luau adapter requires a timeout.
+fn region_try_exclusive(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_region(ctx)?;
+    let callback = ctx.get::<vm::Function>(2)?;
+    let timeout = get_arg::<f64>(ctx, 3)?;
+    if !timeout.is_finite() || timeout < 0.0 {
+        return Err(HostError::new("invalid region timeout"));
+    }
+    let duration = std::time::Duration::try_from_secs_f64(timeout)
+        .map_err(|error| HostError::new(error.to_string()))?;
+    let region = Arc::clone(&borrow_tagged(&cell, "AudioRegion")?.0);
+    let (vm, loan) = ctx.vm_and_loan();
+    let held = match vm.app_data::<RegionHeld>() {
+        Some(held) => held,
+        None => {
+            vm.set_app_data(RegionHeld(Cell::new(false)));
+            vm.app_data::<RegionHeld>()
+                .ok_or_else(|| HostError::new("failed to initialize region lock state"))?
+        }
+    };
+    if held.0.replace(true) {
+        return Err(HostError::new("nested region locking is forbidden"));
+    }
+    let _held_guard = RegionHeldGuard(held);
+    let Some(guard) = region.try_lock(duration).map_err(HostError::new)? else {
+        ctx.push(false)?;
+        return Ok(1);
+    };
+    let scoped = Rc::new(RefCell::new(Some(guard)));
+    let mut scoped_guard = ScopedRegionGuard {
+        scoped: Rc::clone(&scoped),
+        poison_on_drop: false,
+    };
+    ensure_audio_processor_tags(vm)?;
+    let view = create_tagged_userdata_vm(
+        vm,
+        ScriptedRegionView(scoped),
+        userdata_tags::AUDIO_REGION_VIEW,
+    )?;
+    scoped_guard.poison_on_drop = true;
+    let called: std::result::Result<(), HostError> = crate::luau::run_in_script_boundary(|| {
+        let res: std::result::Result<(), vm::Error> = match loan {
+            Some(loan) => callback.call_lent(vm, loan, view),
+            None => callback.call(vm, view),
+        };
+        res.map_err(|err| userdata_tags::raise_vm_error(vm, err))
+    });
+    if called.is_ok() {
+        scoped_guard.poison_on_drop = false;
+    }
+    drop(scoped_guard);
+    called?;
+    ctx.push(true)?;
+    Ok(1)
 }

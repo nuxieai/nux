@@ -1,11 +1,12 @@
 // Translated from:
 // /Users/levi/dev/oss/rive-runtime/src/lua/renderer/lua_renderer_library.cpp
-use crate::luau::{AnyUserData, Lua, Result};
+use crate::luau::{Lua, Result};
 use nux_render_api::Factory as RenderFactory;
 use nux_render_api::{DeferredCanvasHostHandle, OreContextHandle, PersistentFactoryContext};
 use std::{cell::RefCell, rc::Rc};
 
 use super::command_server::PersistentRenderContext;
+use super::lua_canvas::ScriptedCanvas;
 use super::view_model::ScriptViewModelFrameContext;
 
 #[derive(Clone, Default)]
@@ -22,7 +23,7 @@ struct ScriptingRouting {
 
 struct OpenCanvasFrame {
     token: u64,
-    canvas: AnyUserData,
+    canvas: Rc<RefCell<ScriptedCanvas>>,
 }
 
 struct OpenCanvasFrames {
@@ -52,7 +53,7 @@ impl RendererBindings {
         self.render_context.install(factory)
     }
 
-    pub(crate) fn register_open_canvas_frame(&self, canvas: AnyUserData) {
+    pub(crate) fn register_open_canvas_frame(&self, canvas: Rc<RefCell<ScriptedCanvas>>) {
         if let Ok(mut open) = self.open_canvas_frames.try_borrow_mut() {
             let token = open.next_token;
             open.next_token = token.wrapping_add(1);
@@ -60,9 +61,12 @@ impl RendererBindings {
         }
     }
 
-    pub(crate) fn unregister_open_canvas_frame(&self, canvas: &AnyUserData) {
+    pub(crate) fn unregister_open_canvas_frame(&self, canvas: &Rc<RefCell<ScriptedCanvas>>) {
         if let Ok(mut open) = self.open_canvas_frames.try_borrow_mut()
-            && let Some(index) = open.frames.iter().position(|frame| &frame.canvas == canvas)
+            && let Some(index) = open
+                .frames
+                .iter()
+                .position(|frame| Rc::ptr_eq(&frame.canvas, canvas))
         {
             open.frames.remove(index);
         }
@@ -81,12 +85,15 @@ impl RendererBindings {
             .map_or(0, |open| open.next_token)
     }
 
-    pub(crate) fn take_open_canvas_frames_from(&self, token: u64) -> Vec<AnyUserData> {
+    pub(crate) fn take_open_canvas_frames_from(
+        &self,
+        token: u64,
+    ) -> Vec<Rc<RefCell<ScriptedCanvas>>> {
         let mut taken = Vec::new();
         if let Ok(mut open) = self.open_canvas_frames.try_borrow_mut() {
             open.frames.retain(|frame| {
                 if frame.token >= token {
-                    taken.push(frame.canvas.clone());
+                    taken.push(Rc::clone(&frame.canvas));
                     false
                 } else {
                     true
@@ -102,6 +109,10 @@ impl RendererBindings {
 
     pub(crate) fn install(&self, lua: &Lua) -> Result<()> {
         lua.set_app_data(self.clone());
+        lua.with_vm(|vm| {
+            vm.set_app_data(self.clone());
+            Ok(())
+        })?;
         super::lua_color::install_color_global(lua)?;
         super::lua_mat2d::install_mat2d_global(lua)?;
         super::lua_path::install_path_global(lua)?;
@@ -114,7 +125,13 @@ impl RendererBindings {
     }
 
     pub(crate) fn for_lua(lua: &Lua) -> Option<Self> {
-        lua.app_data_ref::<Self>().map(|bindings| bindings.clone())
+        lua.app_data_ref::<Self>()
+            .map(|bindings| bindings.clone())
+            .or_else(|| {
+                lua.with_vm(|vm| Ok(vm.app_data::<Self>().map(|bindings| (*bindings).clone())))
+                    .ok()
+                    .flatten()
+            })
     }
 
     pub(crate) fn with_factory<R>(

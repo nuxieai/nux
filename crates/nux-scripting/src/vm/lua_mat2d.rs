@@ -7,10 +7,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{AnyUserData, Error, Lua, Result};
+use crate::luau::{Error, Lua, Result};
 use nux_render_api::Mat2D;
 
-pub(super) const MAT2D_USERDATA_TAG: u8 = 14 + 61;
+pub(super) const MAT2D_USERDATA_TAG: u8 = super::userdata_tags::MAT2D;
 const MAT2D_METHODS_KEY: &str = "nuxie.mat2d.methods";
 
 type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
@@ -19,13 +19,6 @@ struct Mat2DTagInstalled;
 
 #[derive(Clone, Copy)]
 pub(super) struct ScriptedMat2D(pub(super) Mat2D);
-
-/// Create a tagged `Mat2D` userdata (with shared tag metatable and direct
-/// `xx`/`xy`/`yx`/`yy`/`tx`/`ty` fields) from facade-hosted bindings.
-pub(super) fn create_mat2d_userdata(lua: &Lua, matrix: Mat2D) -> Result<AnyUserData> {
-    lua.with_vm(|vm| ensure_mat2d_tag(vm).map_err(Error::from))?;
-    lua.create_tagged_userdata(ScriptedMat2D(matrix), MAT2D_USERDATA_TAG)
-}
 
 pub(super) fn ensure_mat2d_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     if vm.app_data::<Mat2DTagInstalled>().is_some() {
@@ -51,7 +44,7 @@ pub(super) fn ensure_mat2d_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::E
         metatable.set(vm, name, f)?;
     }
     metatable.set_readonly(vm, true)?;
-    vm.set_tag_metatable(MAT2D_USERDATA_TAG, Some(&metatable))?;
+    super::userdata_tags::install_builtin_tag_metatable(vm, MAT2D_USERDATA_TAG, &metatable)?;
     vm.register_direct_fields::<ScriptedMat2D>(
         MAT2D_USERDATA_TAG,
         &[

@@ -116,6 +116,55 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         }
     }
 
+    /// `luaL_tolstring` for raising a `luaL_error` formatted as
+    /// `<where><prefix><tostring(arg n)><suffix>`.
+    ///
+    /// Checks `string_limit` and the VM heap memory budget for the full message
+    /// before copying the key bytes out of the VM heap so oversized keys or
+    /// `__tostring` results fail with the VM's memory error without allocating
+    /// unbounded host copies.
+    pub fn tostring_value_error(&mut self, n: usize, prefix: &str, suffix: &str) -> HostError {
+        let v = self.vm.arg_or_nil(self.args, n);
+        let (depth, top, saved) = (
+            self.vm.frames_observed().len(),
+            self.vm.exec.top,
+            self.vm.saved_calls(),
+        );
+        let loan = crate::hosted::reborrow::<Compat<L>>(&mut self.loan);
+        let id = match self.vm.tostring_value(v, loan) {
+            Ok(id) => id,
+            Err(t) => {
+                self.vm.unwind(depth, top, saved);
+                self.vm.exec.top = top;
+                return self.throw(t);
+            }
+        };
+        let where_prefix = self.vm.where_prefix(1);
+        let key_len = self.vm.heap.str_bytes(id).len();
+        let total = where_prefix
+            .len()
+            .saturating_add(prefix.len())
+            .saturating_add(key_len)
+            .saturating_add(suffix.len());
+        if total > self.vm.heap.string_limit || self.vm.heap.check_alloc(total).is_err() {
+            let memory = self.vm.heap.memory_error();
+            return self.throw(memory);
+        }
+        let mut text = Vec::new();
+        if text.try_reserve_exact(total).is_err() {
+            let memory = self.vm.heap.memory_error();
+            return self.throw(memory);
+        }
+        text.extend_from_slice(&where_prefix);
+        text.extend_from_slice(prefix.as_bytes());
+        text.extend_from_slice(self.vm.heap.str_bytes(id));
+        text.extend_from_slice(suffix.as_bytes());
+        let throw = self
+            .vm
+            .throw_string(&text, crate::error::ErrorKind::Runtime);
+        self.throw(throw)
+    }
+
     /// Pushes a copy of argument `n` (objects included).
     pub fn push_arg(&mut self, n: usize) -> Result<(), HostError> {
         let v = self.vm.arg_or_nil(self.args, n);

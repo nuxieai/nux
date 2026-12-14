@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::luau::{AnyUserData, Lua, Result, UserData, UserDataFields, UserDataMethods, Value};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, Result, with_lent_vm_result};
 use nux_render_api::{
     BlendMode, DeferredCanvasHostHandle, Factory, ImageSampler, Mat2D, PersistentFactoryContext,
     RenderBuffer, RenderCanvasError, RenderCanvasFrame, RenderCanvasHandle, RenderImage,
@@ -14,19 +15,71 @@ use nux_render_api::{
 use super::lua_image::ScriptedImage;
 use super::lua_renderer::ScriptedRenderer;
 use super::lua_renderer_library::RendererBindings;
-use crate::gpu_canvas::ore::{GpuCharge, canvas_bytes, charge_gpu_bytes, check_gpu_size};
+use super::userdata_tags::{
+    self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata, get_arg,
+    install_methods_and_meta_tag, push_cached_method,
+};
+use crate::gpu_canvas::ore::{GpuCharge, canvas_bytes, charge_gpu_bytes_vm, check_gpu_size};
 
-pub(super) struct ScriptedCanvas {
+const CANVAS_METHODS_KEY: &str = "nuxie.canvas.methods";
+
+struct CanvasTagInstalled;
+
+fn ensure_canvas_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<CanvasTagInstalled>().is_some() {
+        return Ok(());
+    }
+    install_methods_and_meta_tag(
+        vm,
+        userdata_tags::CANVAS,
+        CANVAS_METHODS_KEY,
+        &[
+            ("resize", canvas_resize as HostFn),
+            ("beginFrame", canvas_begin_frame),
+            ("endFrame", canvas_end_frame),
+        ],
+        &[
+            ("__index", canvas_index as HostFn),
+            ("__namecall", canvas_namecall),
+        ],
+    )?;
+    vm.set_app_data(CanvasTagInstalled);
+    Ok(())
+}
+
+pub(crate) struct ScriptedCanvas {
     bindings: RendererBindings,
     canvas: Option<RenderCanvasHandle>,
     render_context: Option<PersistentFactoryContext>,
     pending_width: u32,
     pending_height: u32,
-    image: Option<AnyUserData>,
+    image: Option<vm::AnyUserData>,
     /// [`canvas_bytes`] of the backing, shared with its image.
     charge: Option<GpuCharge>,
     frame: Option<OpenFrame>,
-    renderer: Option<AnyUserData>,
+    frame_busy: bool,
+    backing_busy: bool,
+    renderer: Option<Rc<RefCell<ScriptedRenderer>>>,
+}
+
+struct FrameBusyGuard(Rc<RefCell<ScriptedCanvas>>);
+
+impl Drop for FrameBusyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut canvas) = self.0.try_borrow_mut() {
+            canvas.frame_busy = false;
+        }
+    }
+}
+
+struct BackingBusyGuard(Rc<RefCell<ScriptedCanvas>>);
+
+impl Drop for BackingBusyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut canvas) = self.0.try_borrow_mut() {
+            canvas.backing_busy = false;
+        }
+    }
 }
 
 /// A frame between `beginFrame` and `endFrame`.
@@ -75,22 +128,44 @@ impl OpenFrame {
 
 /// A new backing canvas, the `Image` userdata that shows it, and its
 /// charge, made before the canvas is allocated.
-fn new_backing(
-    lua: &Lua,
+fn new_backing_vm(
+    vm: &mut vm::Vm,
     bindings: &RendererBindings,
     context: &mut PersistentFactoryContext,
     width: u32,
     height: u32,
     caller: &str,
-) -> Result<(RenderCanvasHandle, AnyUserData, GpuCharge)> {
-    let charge = charge_gpu_bytes(lua, canvas_bytes(width, height))?;
-    let canvas = allocate_script_render_canvas(bindings, context, width, height).map_err(|_| {
-        crate::luau::Error::runtime(format!("{caller} failed to create RenderCanvas"))
+) -> std::result::Result<(RenderCanvasHandle, vm::AnyUserData, GpuCharge), HostError> {
+    let charge = charge_gpu_bytes_vm(vm, canvas_bytes(width, height)).map_err(Error::into_host)?;
+    let canvas = with_lent_vm_result(vm, || {
+        allocate_script_render_canvas(bindings, context, width, height).map_err(|_| {
+            Error::runtime(format!("{caller} failed to create RenderCanvas")).into_host()
+        })
     })?;
-    let image = lua.create_userdata(ScriptedImage::from_render_canvas(
-        Rc::clone(&canvas),
-        Some(Rc::clone(&charge)),
-    )?)?;
+    let scripted_image = with_lent_vm_result(vm, || {
+        ScriptedImage::from_render_canvas(Rc::clone(&canvas), Some(Rc::clone(&charge)))
+            .map_err(Error::into_host)
+    });
+    let scripted_image = match scripted_image {
+        Ok(image) => image,
+        Err(err) => {
+            let _ = with_lent_vm_result(vm, move || {
+                drop(canvas);
+                Ok(())
+            });
+            return Err(err);
+        }
+    };
+    let image = match super::lua_image::create_scripted_image_vm(vm, scripted_image) {
+        Ok(image) => image,
+        Err(err) => {
+            let _ = with_lent_vm_result(vm, move || {
+                drop(canvas);
+                Ok(())
+            });
+            return Err(err);
+        }
+    };
     Ok((canvas, image, charge))
 }
 
@@ -101,6 +176,7 @@ impl ScriptedCanvas {
         width: u32,
         height: u32,
     ) -> Result<AnyUserData> {
+        lua.with_vm(|vm| ensure_canvas_tag(vm).map_err(Error::from))?;
         let render_context = bindings.render_context();
         let mut canvas = Self {
             bindings,
@@ -111,23 +187,33 @@ impl ScriptedCanvas {
             image: None,
             charge: None,
             frame: None,
+            frame_busy: false,
+            backing_busy: false,
             renderer: None,
         };
         if width != 0 && height != 0 {
             check_gpu_size("context:canvas()", width, height, 1)?;
             if let Some(context) = canvas.render_context.as_mut() {
-                let backing = new_backing(
+                let charge =
+                    crate::gpu_canvas::ore::charge_gpu_bytes(lua, canvas_bytes(width, height))?;
+                let render_canvas =
+                    allocate_script_render_canvas(&canvas.bindings, context, width, height)
+                        .map_err(|_| {
+                            Error::runtime("context:canvas() failed to create RenderCanvas")
+                        })?;
+                let image = super::lua_image::create_scripted_image(
                     lua,
-                    &canvas.bindings,
-                    context,
-                    width,
-                    height,
-                    "context:canvas()",
-                )?;
-                canvas.set_backing(backing);
+                    ScriptedImage::from_render_canvas(
+                        Rc::clone(&render_canvas),
+                        Some(Rc::clone(&charge)),
+                    )?,
+                )?
+                .raw()
+                .clone();
+                canvas.set_backing((render_canvas, image, charge));
             } else {
                 if canvas.bindings.deferred_canvas_host().is_none() {
-                    return Err(crate::luau::Error::runtime(
+                    return Err(Error::runtime(
                         "context:canvas() requires a RenderContext — call setRenderContext() first",
                     ));
                 }
@@ -135,12 +221,12 @@ impl ScriptedCanvas {
                 canvas.pending_height = height;
             }
         }
-        lua.create_userdata(canvas)
+        lua.create_tagged_userdata(canvas, userdata_tags::CANVAS)
     }
 
     fn set_backing(
         &mut self,
-        (canvas, image, charge): (RenderCanvasHandle, AnyUserData, GpuCharge),
+        (canvas, image, charge): (RenderCanvasHandle, vm::AnyUserData, GpuCharge),
     ) {
         self.image = Some(image);
         self.charge = Some(charge);
@@ -149,41 +235,99 @@ impl ScriptedCanvas {
         self.pending_height = 0;
     }
 
-    fn satisfy_pending(&mut self, lua: &Lua) -> Result<()> {
-        if self.pending_width == 0 || self.pending_height == 0 {
-            return Ok(());
-        }
-        let Some(context) = self.bindings.render_context() else {
-            return Ok(());
-        };
-        let context = self.render_context.insert(context);
-        let backing = new_backing(
-            lua,
-            &self.bindings,
-            context,
-            self.pending_width,
-            self.pending_height,
-            "Canvas:resize()",
-        )?;
-        self.set_backing(backing);
-        Ok(())
-    }
-
     /// Ends `frame`, the one this canvas held open (taken out of
     /// `self.frame` by the caller).
-    fn end_frame(&mut self, userdata: &AnyUserData, frame: OpenFrame) -> Result<()> {
-        self.bindings.unregister_open_canvas_frame(userdata);
+    fn end_frame(&mut self, cell: &Rc<RefCell<Self>>, frame: OpenFrame) -> Result<()> {
+        self.bindings.unregister_open_canvas_frame(cell);
         self.end_renderer();
         frame.finish()
     }
 
     fn end_renderer(&mut self) {
         if let Some(renderer) = self.renderer.take()
-            && let Ok(renderer) = renderer.borrow::<ScriptedRenderer>()
+            && let Ok(renderer) = renderer.try_borrow()
         {
             renderer.end(None);
         }
     }
+}
+
+fn acquire_backing_busy(
+    cell: &Rc<RefCell<ScriptedCanvas>>,
+) -> std::result::Result<BackingBusyGuard, HostError> {
+    let mut this = borrow_tagged_mut(cell, "Canvas")?;
+    if this.backing_busy {
+        return Err(Error::runtime("Canvas is in use").into_host());
+    }
+    this.backing_busy = true;
+    Ok(BackingBusyGuard(Rc::clone(cell)))
+}
+
+fn satisfy_pending_locked_vm(
+    vm: &mut vm::Vm,
+    cell: &Rc<RefCell<ScriptedCanvas>>,
+) -> std::result::Result<(), HostError> {
+    let (bindings, pending_width, pending_height) = {
+        let this = borrow_tagged(cell, "Canvas")?;
+        if this.pending_width == 0
+            || this.pending_height == 0
+            || this.frame.is_some()
+            || this.frame_busy
+        {
+            return Ok(());
+        }
+        (
+            this.bindings.clone(),
+            this.pending_width,
+            this.pending_height,
+        )
+    };
+    let Some(mut context) = with_lent_vm_result(vm, || Ok(bindings.render_context()))? else {
+        return Ok(());
+    };
+    let backing = new_backing_vm(
+        vm,
+        &bindings,
+        &mut context,
+        pending_width,
+        pending_height,
+        "Canvas:resize()",
+    )?;
+    let old_canvas = {
+        let mut this = borrow_tagged_mut(cell, "Canvas")?;
+        if this.pending_width == pending_width
+            && this.pending_height == pending_height
+            && this.frame.is_none()
+            && !this.frame_busy
+        {
+            let old = this.canvas.take();
+            this.render_context = Some(context);
+            this.set_backing(backing);
+            old
+        } else {
+            drop(this);
+            with_lent_vm_result(vm, move || {
+                drop(backing);
+                Ok(())
+            })?;
+            return Ok(());
+        }
+    };
+    if let Some(old_canvas) = old_canvas {
+        with_lent_vm_result(vm, move || {
+            drop(old_canvas);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn satisfy_pending_vm(
+    vm: &mut vm::Vm,
+    cell: &Rc<RefCell<ScriptedCanvas>>,
+) -> std::result::Result<(), HostError> {
+    let _backing_guard = acquire_backing_busy(cell)?;
+    satisfy_pending_locked_vm(vm, cell)
 }
 
 /// `allocScriptRenderCanvas`: the deferred host owns canvas retirement.
@@ -212,10 +356,10 @@ pub(crate) fn allocate_script_render_canvas(
 pub(crate) fn close_orphan_canvas_frames(bindings: &RendererBindings, token: u64) -> Result<bool> {
     let frames = bindings.take_open_canvas_frames_from(token);
     let had_orphans = !frames.is_empty();
-    for userdata in frames {
-        let mut canvas = userdata.borrow_mut::<ScriptedCanvas>()?;
+    for cell in frames {
+        let mut canvas = crate::SafeRefCell::safe_borrow_mut(&cell)?;
         if let Some(frame) = canvas.frame.take() {
-            canvas.end_frame(&userdata, frame)?;
+            canvas.end_frame(&cell, frame)?;
         }
     }
     Ok(had_orphans)
@@ -393,131 +537,299 @@ impl Drop for ScriptedCanvas {
     }
 }
 
-impl UserData for ScriptedCanvas {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_function_get("image", |lua, userdata| {
-            let mut this = userdata.borrow_mut::<Self>()?;
-            this.satisfy_pending(lua)?;
-            Ok(this
-                .image
-                .clone()
-                .map(Value::UserData)
-                .unwrap_or(Value::Nil))
-        });
-        fields.add_field_function_get("width", |lua, userdata| {
-            let mut this = userdata.borrow_mut::<Self>()?;
-            this.satisfy_pending(lua)?;
-            match this.canvas.as_ref() {
-                Some(canvas) => Ok(crate::SafeRefCell::safe_borrow(&**canvas)?.width()),
-                None => Ok(this.pending_width),
-            }
-        });
-        fields.add_field_function_get("height", |lua, userdata| {
-            let mut this = userdata.borrow_mut::<Self>()?;
-            this.satisfy_pending(lua)?;
-            match this.canvas.as_ref() {
-                Some(canvas) => Ok(crate::SafeRefCell::safe_borrow(&**canvas)?.height()),
-                None => Ok(this.pending_height),
-            }
-        });
-    }
+fn check_canvas(
+    ctx: &mut HostCtx<'_>,
+) -> std::result::Result<Rc<RefCell<ScriptedCanvas>>, HostError> {
+    check_tagged_userdata::<ScriptedCanvas>(ctx, 1, userdata_tags::CANVAS, "Canvas")
+}
 
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method_mut("resize", |lua, this, (width, height): (u32, u32)| {
-            if this.frame.is_some() {
-                return Err(crate::luau::Error::runtime(
-                    "Canvas:resize() called during an active frame",
-                ));
-            }
-            if width == 0 || height == 0 {
-                this.image = None;
-                this.canvas = None;
-                this.charge = None;
-                this.pending_width = 0;
-                this.pending_height = 0;
-                return Ok(());
-            }
-            if let Some(canvas) = this.canvas.as_ref() {
-                let canvas = crate::SafeRefCell::safe_borrow(&**canvas)?;
-                if canvas.width() == width && canvas.height() == height {
-                    return Ok(());
-                }
-            }
-            check_gpu_size("Canvas:resize()", width, height, 1)?;
-            this.pending_width = width;
-            this.pending_height = height;
-            this.satisfy_pending(lua)
-        });
-        methods.add_function_lent(
-            "beginFrame",
-            |lua, loan, (userdata, descriptor): (AnyUserData, Option<Value>)| {
-                let mut this = userdata.borrow_mut::<Self>()?;
-                this.satisfy_pending(lua)?;
-                if this.render_context.is_none() {
-                    return Err(crate::luau::Error::runtime("Canvas: renderCtx not initialized"));
-                }
-                let recording = match this.bindings.ore_context() {
-                    Some(context) => crate::SafeRefCell::safe_borrow(&*context)?.isRecording(),
-                    None => false,
-                };
-                if !recording {
-                    return Err(crate::luau::Error::runtime(
-                        "Canvas:beginFrame() requires the deferred recorder",
-                    ));
-                }
-                if this.frame.is_some() {
-                    return Err(crate::luau::Error::runtime(
-                        "Canvas:beginFrame() called during an active frame",
-                    ));
-                }
-                let canvas = this.canvas.clone().ok_or_else(|| {
-                    crate::luau::Error::runtime(
-                        "Canvas:beginFrame() called on a zero-sized canvas; call canvas:resize(w, h) first",
-                    )
-                })?;
-                let clear_color = match descriptor {
-                    Some(Value::Table(descriptor)) => {
-                        lua.coerce_number(descriptor.get_with::<Value>(loan, "clearColor")?)?
-                            .unwrap_or(0.0) as u32
-                    }
-                    _ => 0,
-                };
-                let frame = if let Some(host) = this.bindings.deferred_canvas_host() {
-                    let renderer = crate::SafeRefCell::safe_borrow_mut(&*host)?
-                        .begin_canvas_content(Rc::clone(&canvas), clear_color);
-                    match renderer {
-                        Some(renderer) => OpenFrame::drawing(Box::new(DeferredCanvasFrame { host, canvas, renderer })),
-                        None => OpenFrame::WithoutRenderer { host, canvas },
-                    }
-                } else {
-                    OpenFrame::drawing(
-                        crate::SafeRefCell::safe_borrow_mut(&*canvas)?
-                            .begin_frame(clear_color)
-                            .map_err(|error| crate::luau::Error::runtime(error.to_string()))?,
-                    )
-                };
-                let drawing = frame.drawing_target();
-                this.frame = Some(frame);
-                this.bindings.register_open_canvas_frame(userdata.clone());
-                let renderer = ScriptedRenderer::create_canvas_userdata(
-                    lua,
-                    drawing,
-                    this.bindings.clone(),
-                )?;
-                this.renderer = Some(renderer.clone());
-                Ok(renderer)
-            },
-        );
-        methods.add_function("endFrame", |_, userdata: AnyUserData| {
-            let mut this = userdata.borrow_mut::<Self>()?;
-            let Some(frame) = this.frame.take() else {
-                return Err(crate::luau::Error::runtime(
-                    "Canvas:endFrame() called without beginFrame()",
-                ));
-            };
-            this.end_frame(&userdata, frame)
-        });
+fn canvas_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let method = ctx
+        .namecall_method()
+        .ok_or_else(|| HostError::new("missing method name"))?;
+    match method.as_slice() {
+        b"resize" => canvas_resize(ctx),
+        b"beginFrame" => canvas_begin_frame(ctx),
+        b"endFrame" => canvas_end_frame(ctx),
+        _ => Err(HostError::new(format!(
+            "attempt to call missing method '{}' of Canvas",
+            String::from_utf8_lossy(&method)
+        ))),
     }
+}
+
+fn canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_canvas(ctx)?;
+    let key = ctx.value(2)?;
+    let Some(bytes) = userdata_tags::short_key_bytes(ctx, &key, b"height".len())? else {
+        return push_cached_method(ctx, CANVAS_METHODS_KEY, key);
+    };
+    match bytes.as_slice() {
+        b"image" => {
+            satisfy_pending_vm(ctx, &cell)?;
+            let image = borrow_tagged(&cell, "Canvas")?.image.clone();
+            match image {
+                Some(image) => ctx.push(image)?,
+                None => ctx.push(vm::Value::Nil)?,
+            }
+            Ok(1)
+        }
+        b"width" => {
+            let _backing_guard = acquire_backing_busy(&cell)?;
+            satisfy_pending_locked_vm(ctx, &cell)?;
+            let (canvas, pending_width) = {
+                let this = borrow_tagged(&cell, "Canvas")?;
+                (this.canvas.clone(), this.pending_width)
+            };
+            let width = match canvas {
+                Some(canvas) => with_lent_vm_result(ctx, || {
+                    Ok(crate::SafeRefCell::safe_borrow(&*canvas)
+                        .map_err(Error::into_host)?
+                        .width())
+                })?,
+                None => pending_width,
+            };
+            ctx.push(f64::from(width))?;
+            Ok(1)
+        }
+        b"height" => {
+            let _backing_guard = acquire_backing_busy(&cell)?;
+            satisfy_pending_locked_vm(ctx, &cell)?;
+            let (canvas, pending_height) = {
+                let this = borrow_tagged(&cell, "Canvas")?;
+                (this.canvas.clone(), this.pending_height)
+            };
+            let height = match canvas {
+                Some(canvas) => with_lent_vm_result(ctx, || {
+                    Ok(crate::SafeRefCell::safe_borrow(&*canvas)
+                        .map_err(Error::into_host)?
+                        .height())
+                })?,
+                None => pending_height,
+            };
+            ctx.push(f64::from(height))?;
+            Ok(1)
+        }
+        _ => push_cached_method(ctx, CANVAS_METHODS_KEY, key),
+    }
+}
+
+fn canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_canvas(ctx)?;
+    let width = get_arg::<u32>(ctx, 2)?;
+    let height = get_arg::<u32>(ctx, 3)?;
+    let _backing_guard = acquire_backing_busy(&cell)?;
+    let existing = {
+        let mut this = borrow_tagged_mut(&cell, "Canvas")?;
+        if this.frame.is_some() || this.frame_busy {
+            return Err(
+                Error::runtime("Canvas:resize() called during an active frame").into_host(),
+            );
+        }
+        if width == 0 || height == 0 {
+            this.image = None;
+            let old_canvas = this.canvas.take();
+            this.charge = None;
+            this.pending_width = 0;
+            this.pending_height = 0;
+            drop(this);
+            if let Some(old_canvas) = old_canvas {
+                with_lent_vm_result(ctx, move || {
+                    drop(old_canvas);
+                    Ok(())
+                })?;
+            }
+            return Ok(0);
+        }
+        this.canvas.clone()
+    };
+    if let Some(canvas) = existing {
+        let same_size = with_lent_vm_result(ctx, || {
+            let canvas = crate::SafeRefCell::safe_borrow(&*canvas).map_err(Error::into_host)?;
+            Ok(canvas.width() == width && canvas.height() == height)
+        })?;
+        if same_size {
+            return Ok(0);
+        }
+    }
+    check_gpu_size("Canvas:resize()", width, height, 1).map_err(Error::into_host)?;
+    {
+        let mut this = borrow_tagged_mut(&cell, "Canvas")?;
+        if this.frame.is_some() || this.frame_busy {
+            return Err(
+                Error::runtime("Canvas:resize() called during an active frame").into_host(),
+            );
+        }
+        this.pending_width = width;
+        this.pending_height = height;
+    }
+    satisfy_pending_locked_vm(ctx, &cell)?;
+    Ok(0)
+}
+
+fn finish_abandoned_frame(vm: &mut vm::Vm, frame: OpenFrame) {
+    let _ = with_lent_vm_result(vm, move || {
+        let _ = frame.finish();
+        Ok(())
+    });
+}
+
+fn canvas_begin_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_canvas(ctx)?;
+    let descriptor = ctx.value(2)?;
+    let (vm, loan) = ctx.vm_and_loan();
+    let backing_guard = acquire_backing_busy(&cell)?;
+    satisfy_pending_locked_vm(vm, &cell)?;
+    let bindings = {
+        let this = borrow_tagged(&cell, "Canvas")?;
+        if this.render_context.is_none() {
+            return Err(Error::runtime("Canvas: renderCtx not initialized").into_host());
+        }
+        this.bindings.clone()
+    };
+    let recording = with_lent_vm_result(vm, || {
+        Ok(match bindings.ore_context() {
+            Some(context) => crate::SafeRefCell::safe_borrow(&*context)
+                .map_err(Error::into_host)?
+                .isRecording(),
+            None => false,
+        })
+    })?;
+    if !recording {
+        return Err(
+            Error::runtime("Canvas:beginFrame() requires the deferred recorder").into_host(),
+        );
+    }
+    // Mark the canvas frame busy before releasing the backing guard, reading
+    // frame options, or opening the host pass so neither `Factory::ore()` nor a
+    // descriptor `__index` or re-entrant host callback can resize or open/close
+    // a frame underneath us.
+    let (bindings, canvas, opened_canvas) = {
+        let mut this = borrow_tagged_mut(&cell, "Canvas")?;
+        if this.frame.is_some() || this.frame_busy {
+            return Err(
+                Error::runtime("Canvas:beginFrame() called during an active frame").into_host(),
+            );
+        }
+        let canvas = this.canvas.clone().ok_or_else(|| {
+            Error::runtime(
+                "Canvas:beginFrame() called on a zero-sized canvas; call canvas:resize(w, h) first",
+            )
+            .into_host()
+        })?;
+        this.frame_busy = true;
+        let opened_canvas = Rc::clone(&canvas);
+        (this.bindings.clone(), canvas, opened_canvas)
+    };
+    let _busy_guard = FrameBusyGuard(Rc::clone(&cell));
+    drop(backing_guard);
+    let clear_color = match descriptor {
+        vm::Value::Table(descriptor) => {
+            let value: vm::Value =
+                userdata_tags::table_get_lent(&descriptor, vm, loan, "clearColor")?;
+            vm.coerce_number(&value)?.unwrap_or(0.0) as u32
+        }
+        _ => 0,
+    };
+    // Allocate the renderer userdata before opening the host canvas frame so a
+    // VM allocation failure never leaves an unclosed `begin_canvas_content`
+    // pass behind.
+    let (renderer_ud, renderer_cell) =
+        ScriptedRenderer::create_canvas_userdata_vm(vm, None, bindings.clone())?;
+    let frame = with_lent_vm_result(vm, || {
+        let frame = if let Some(host) = bindings.deferred_canvas_host() {
+            let renderer = crate::SafeRefCell::safe_borrow_mut(&*host)
+                .map_err(Error::into_host)?
+                .begin_canvas_content(Rc::clone(&canvas), clear_color);
+            match renderer {
+                Some(renderer) => OpenFrame::drawing(Box::new(DeferredCanvasFrame {
+                    host,
+                    canvas,
+                    renderer,
+                })),
+                None => OpenFrame::WithoutRenderer { host, canvas },
+            }
+        } else {
+            OpenFrame::drawing(
+                crate::SafeRefCell::safe_borrow_mut(&*canvas)
+                    .map_err(Error::into_host)?
+                    .begin_frame(clear_color)
+                    .map_err(|error| Error::runtime(error.to_string()).into_host())?,
+            )
+        };
+        Ok(frame)
+    })?;
+    if let Err(err) = ctx.push(renderer_ud) {
+        finish_abandoned_frame(ctx, frame);
+        return Err(err);
+    }
+    let mut this = match borrow_tagged_mut(&cell, "Canvas") {
+        Ok(this)
+            if this.frame.is_none()
+                && this
+                    .canvas
+                    .as_ref()
+                    .is_some_and(|current| Rc::ptr_eq(current, &opened_canvas)) =>
+        {
+            this
+        }
+        Ok(this) => {
+            let message = if this.frame.is_some() {
+                "Canvas:beginFrame() called during an active frame"
+            } else {
+                "Canvas backing changed while opening a frame"
+            };
+            drop(this);
+            finish_abandoned_frame(ctx, frame);
+            return Err(Error::runtime(message).into_host());
+        }
+        Err(err) => {
+            finish_abandoned_frame(ctx, frame);
+            return Err(err);
+        }
+    };
+    let drawing = frame.drawing_target();
+    if let Err(err) = borrow_tagged(&renderer_cell, "Renderer")
+        .and_then(|renderer| renderer.set_canvas_frame(drawing))
+    {
+        drop(this);
+        finish_abandoned_frame(ctx, frame);
+        return Err(err);
+    }
+    this.frame = Some(frame);
+    this.frame_busy = false;
+    this.renderer = Some(renderer_cell);
+    this.bindings.register_open_canvas_frame(Rc::clone(&cell));
+    Ok(1)
+}
+
+fn canvas_end_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_canvas(ctx)?;
+    let (bindings, frame, renderer) = {
+        let mut this = borrow_tagged_mut(&cell, "Canvas")?;
+        if this.backing_busy {
+            return Err(Error::runtime("Canvas is in use").into_host());
+        }
+        let Some(frame) = this.frame.take() else {
+            return Err(
+                Error::runtime("Canvas:endFrame() called without beginFrame()").into_host(),
+            );
+        };
+        this.frame_busy = true;
+        let renderer = this.renderer.take();
+        (this.bindings.clone(), frame, renderer)
+    };
+    let _busy_guard = FrameBusyGuard(Rc::clone(&cell));
+    bindings.unregister_open_canvas_frame(&cell);
+    with_lent_vm_result(ctx, move || {
+        if let Some(renderer) = renderer
+            && let Ok(renderer) = renderer.try_borrow()
+        {
+            renderer.end(None);
+        }
+        frame.finish().map_err(Error::into_host)
+    })?;
+    Ok(0)
 }
 
 #[cfg(all(test, feature = "compiler"))]
@@ -661,6 +973,7 @@ mod tests {
         events: Rc<RefCell<Vec<String>>>,
         ore: Option<OreContextHandle>,
         host: Option<DeferredCanvasHostHandle>,
+        on_ore: Option<Box<dyn FnMut()>>,
     }
 
     impl TestCanvasFactory {
@@ -670,6 +983,7 @@ mod tests {
                 events,
                 ore: None,
                 host: None,
+                on_ore: None,
             }
         }
     }
@@ -682,6 +996,9 @@ mod tests {
             true
         }
         fn ore(&mut self) -> Option<OreContextHandle> {
+            if let Some(callback) = self.on_ore.as_mut() {
+                callback();
+            }
             self.ore.clone()
         }
         fn make_render_buffer(
@@ -1054,7 +1371,11 @@ mod tests {
         let preserved = canvas.borrow::<ScriptedCanvas>().unwrap();
         assert_eq!(preserved.canvas.as_ref().unwrap().borrow().width(), 4);
         let first_image: AnyUserData = vm.lua().globals().get("firstImage").unwrap();
-        assert_eq!(preserved.image.as_ref(), Some(&first_image));
+        let preserved_ptr = vm
+            .lua()
+            .with_vm(|raw| Ok(preserved.image.as_ref().unwrap().to_pointer(raw).unwrap()))
+            .unwrap();
+        assert_eq!(preserved_ptr, first_image.to_pointer() as u64);
         drop(preserved);
 
         vm.lua().load("canvas:resize(0, 8)").exec().unwrap();
@@ -1192,5 +1513,704 @@ mod tests {
             2,
             "a refused charge never reaches the factory"
         );
+    }
+
+    #[test]
+    fn begin_frame_leaves_no_unclosed_deferred_pass_on_vm_oom() {
+        struct Host {
+            canvas: RenderCanvasHandle,
+            begins: Rc<RefCell<usize>>,
+            ends: Rc<RefCell<usize>>,
+        }
+        impl nux_render_api::DeferredCanvasHost for Host {
+            fn make_content_canvas(&mut self, _: u32, _: u32) -> Option<RenderCanvasHandle> {
+                Some(self.canvas.clone())
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                *self.begins.borrow_mut() += 1;
+                None
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {
+                *self.ends.borrow_mut() += 1;
+            }
+        }
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let begins = Rc::new(RefCell::new(0));
+        let ends = Rc::new(RefCell::new(0));
+        let backing: RenderCanvasHandle = Rc::new(RefCell::new(Box::new(TestCanvas {
+            width: 4,
+            height: 4,
+            image: Rc::new(TestCanvasImage {
+                size_state: Default::default(),
+                identity: Rc::new(()),
+                width: 4,
+                height: 4,
+            }),
+            events: events.clone(),
+        })));
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(TestCanvasFactory::new(events.clone()));
+        factory.borrow_mut().host = Some(Rc::new(RefCell::new(Host {
+            canvas: backing,
+            begins: begins.clone(),
+            ends: ends.clone(),
+        })));
+        factory.borrow_mut().ore = Some(Rc::new(RefCell::new(
+            nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext::fromReal(None),
+        )));
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let canvas = ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 4, 4).unwrap();
+        vm.lua().globals().set("canvas", canvas).unwrap();
+        let begin_fn: crate::luau::Function = vm
+            .lua()
+            .load("return function() return canvas:beginFrame() end")
+            .eval()
+            .unwrap();
+
+        // Tighten the VM memory limit right before invoking `beginFrame()` so
+        // allocating the renderer userdata inside `canvas:beginFrame()` fails;
+        // `begin_canvas_content` must never be left open without a matching
+        // `end_canvas_content`.
+        let used = vm.lua().used_memory();
+        vm.lua().set_memory_limit(used).unwrap();
+        let err = begin_fn.call::<()>(()).unwrap_err();
+        assert!(
+            err.to_string().contains("memory"),
+            "expected VM memory limit error, got: {err}"
+        );
+        vm.lua().set_memory_limit(16 * 1024 * 1024).unwrap();
+        assert_eq!(
+            *begins.borrow(),
+            *ends.borrow(),
+            "every deferred begin_canvas_content must be closed on error"
+        );
+    }
+
+    #[test]
+    fn begin_frame_rejects_reentrant_resize_from_deferred_host() {
+        struct ReentrantHost {
+            canvas: RenderCanvasHandle,
+            lua: Lua,
+            resize_error: Rc<RefCell<Option<String>>>,
+        }
+        impl nux_render_api::DeferredCanvasHost for ReentrantHost {
+            fn make_content_canvas(&mut self, _: u32, _: u32) -> Option<RenderCanvasHandle> {
+                Some(self.canvas.clone())
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                let err = self
+                    .lua
+                    .load("canvas:resize(0, 0)")
+                    .exec()
+                    .err()
+                    .map(|e| e.to_string());
+                *self.resize_error.borrow_mut() = err;
+                None
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+        }
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let resize_error = Rc::new(RefCell::new(None));
+        let backing: RenderCanvasHandle = Rc::new(RefCell::new(Box::new(TestCanvas {
+            width: 4,
+            height: 4,
+            image: Rc::new(TestCanvasImage {
+                size_state: Default::default(),
+                identity: Rc::new(()),
+                width: 4,
+                height: 4,
+            }),
+            events: events.clone(),
+        })));
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(TestCanvasFactory::new(events));
+        factory.borrow_mut().host = Some(Rc::new(RefCell::new(ReentrantHost {
+            canvas: backing,
+            lua: vm.lua().clone(),
+            resize_error: resize_error.clone(),
+        })));
+        factory.borrow_mut().ore = Some(Rc::new(RefCell::new(
+            nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext::fromReal(None),
+        )));
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let canvas = ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 4, 4).unwrap();
+        vm.lua().globals().set("canvas", canvas).unwrap();
+        vm.lua()
+            .load(
+                r#"
+                local r = canvas:beginFrame()
+                assert(r ~= nil)
+                assert(canvas.width == 4 and canvas.height == 4)
+                canvas:endFrame()
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let err = resize_error
+            .borrow()
+            .clone()
+            .expect("re-entrant canvas:resize(0, 0) during begin_canvas_content must fail");
+        assert!(
+            err.contains("active frame"),
+            "expected active-frame error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn end_frame_rejects_reentrant_begin_and_resize_during_renderer_restore() {
+        struct ReentrantRestoreRenderer {
+            lua: Lua,
+            begin_error: Rc<RefCell<Option<String>>>,
+            resize_error: Rc<RefCell<Option<String>>>,
+        }
+        impl Renderer for ReentrantRestoreRenderer {
+            fn save(&mut self) {}
+            fn restore(&mut self) {
+                *self.begin_error.borrow_mut() = self
+                    .lua
+                    .load("canvas:beginFrame()")
+                    .exec()
+                    .err()
+                    .map(|e| e.to_string());
+                *self.resize_error.borrow_mut() = self
+                    .lua
+                    .load("canvas:resize(8, 8)")
+                    .exec()
+                    .err()
+                    .map(|e| e.to_string());
+            }
+            fn transform(&mut self, _: Mat2D) {}
+            fn draw_path(&mut self, _: &dyn RenderPath, _: &dyn RenderPaint) {}
+            fn clip_path(&mut self, _: &dyn RenderPath) {}
+            fn draw_image(
+                &mut self,
+                _: Option<&dyn RenderImage>,
+                _: ImageSampler,
+                _: BlendMode,
+                _: f32,
+            ) {
+            }
+            fn modulate_opacity(&mut self, _: f32) {}
+            fn draw_image_mesh(
+                &mut self,
+                _: Option<&dyn RenderImage>,
+                _: ImageSampler,
+                _: Option<&dyn RenderBuffer>,
+                _: Option<&dyn RenderBuffer>,
+                _: Option<&dyn RenderBuffer>,
+                _: u32,
+                _: u32,
+                _: BlendMode,
+                _: f32,
+            ) {
+            }
+        }
+        struct Host {
+            canvas: RenderCanvasHandle,
+            lua: Lua,
+            begin_error: Rc<RefCell<Option<String>>>,
+            resize_error: Rc<RefCell<Option<String>>>,
+        }
+        impl nux_render_api::DeferredCanvasHost for Host {
+            fn make_content_canvas(&mut self, _: u32, _: u32) -> Option<RenderCanvasHandle> {
+                Some(self.canvas.clone())
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                Some(Box::new(ReentrantRestoreRenderer {
+                    lua: self.lua.clone(),
+                    begin_error: self.begin_error.clone(),
+                    resize_error: self.resize_error.clone(),
+                }))
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+        }
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let begin_error = Rc::new(RefCell::new(None));
+        let resize_error = Rc::new(RefCell::new(None));
+        let backing: RenderCanvasHandle = Rc::new(RefCell::new(Box::new(TestCanvas {
+            width: 4,
+            height: 4,
+            image: Rc::new(TestCanvasImage {
+                size_state: Default::default(),
+                identity: Rc::new(()),
+                width: 4,
+                height: 4,
+            }),
+            events: events.clone(),
+        })));
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(TestCanvasFactory::new(events));
+        factory.borrow_mut().host = Some(Rc::new(RefCell::new(Host {
+            canvas: backing,
+            lua: vm.lua().clone(),
+            begin_error: begin_error.clone(),
+            resize_error: resize_error.clone(),
+        })));
+        factory.borrow_mut().ore = Some(Rc::new(RefCell::new(
+            nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext::fromReal(None),
+        )));
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let canvas = ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 4, 4).unwrap();
+        vm.lua().globals().set("canvas", canvas).unwrap();
+        vm.lua()
+            .load(
+                r#"
+                local r = canvas:beginFrame()
+                r:save()
+                canvas:endFrame()
+                -- Once endFrame completes, the canvas is usable again.
+                canvas:resize(8, 8)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let begin_err = begin_error
+            .borrow()
+            .clone()
+            .expect("re-entrant beginFrame during endFrame restore must fail");
+        let resize_err = resize_error
+            .borrow()
+            .clone()
+            .expect("re-entrant resize during endFrame restore must fail");
+        assert!(begin_err.contains("active frame"), "{begin_err}");
+        assert!(resize_err.contains("active frame"), "{resize_err}");
+    }
+
+    #[test]
+    fn begin_frame_validates_canvas_before_reading_descriptor() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(TestCanvasFactory::new(events));
+        factory.borrow_mut().ore = Some(Rc::new(RefCell::new(
+            nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext::fromReal(None),
+        )));
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let canvas = ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 4, 4).unwrap();
+        vm.lua().globals().set("canvas", canvas).unwrap();
+        vm.lua()
+            .load(
+                r#"
+                local getter_ran = false
+                local desc = setmetatable({}, {
+                    __index = function(_, key)
+                        getter_ran = true
+                        if key == 'clearColor' then
+                            canvas:endFrame()
+                            return 0
+                        end
+                        return nil
+                    end,
+                })
+                local r = canvas:beginFrame()
+                assert(r ~= nil)
+                local ok, err = pcall(function()
+                    return canvas:beginFrame(desc)
+                end)
+                assert(not ok and string.find(tostring(err), 'active frame', 1, true), tostring(err))
+                assert(not getter_ran, 'descriptor __index must not run when canvas already has an open frame')
+                canvas:endFrame()
+
+                -- On an idle canvas, a descriptor __index must not be able to resize the canvas.
+                local resize_ok, resize_err
+                local resize_desc = setmetatable({}, {
+                    __index = function(_, key)
+                        if key == 'clearColor' then
+                            resize_ok, resize_err = pcall(function()
+                                canvas:resize(0, 0)
+                            end)
+                            return 0
+                        end
+                        return nil
+                    end,
+                })
+                local r2 = canvas:beginFrame(resize_desc)
+                assert(r2 ~= nil)
+                assert(not resize_ok and string.find(tostring(resize_err), 'active frame', 1, true), tostring(resize_err))
+                assert(canvas.width == 4 and canvas.height == 4)
+                canvas:endFrame()
+                "#,
+            )
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn satisfy_pending_rejects_reentrant_access_during_backing_allocation() {
+        struct ReentrantImageCanvas {
+            width: u32,
+            height: u32,
+            image: Rc<TestCanvasImage>,
+            lua: Lua,
+            reentrant_error: Rc<RefCell<Option<String>>>,
+        }
+        impl RenderCanvas for ReentrantImageCanvas {
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                if self.reentrant_error.borrow().is_none() {
+                    let err = self
+                        .lua
+                        .load("return canvas.width")
+                        .eval::<u32>()
+                        .err()
+                        .map(|e| e.to_string());
+                    *self.reentrant_error.borrow_mut() = err;
+                }
+                self.image.clone()
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: nux_render_api::RenderCanvasFrameMode,
+            ) -> std::result::Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::new("unused"))
+            }
+        }
+        struct Host {
+            lua: Lua,
+            allocations: Rc<RefCell<usize>>,
+            reentrant_error: Rc<RefCell<Option<String>>>,
+        }
+        impl nux_render_api::DeferredCanvasHost for Host {
+            fn make_content_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Option<RenderCanvasHandle> {
+                *self.allocations.borrow_mut() += 1;
+                Some(Rc::new(RefCell::new(Box::new(ReentrantImageCanvas {
+                    width,
+                    height,
+                    image: Rc::new(TestCanvasImage {
+                        size_state: nux_render_api::RenderImageSizeState::default(),
+                        identity: Rc::new(()),
+                        width,
+                        height,
+                    }),
+                    lua: self.lua.clone(),
+                    reentrant_error: Rc::clone(&self.reentrant_error),
+                }))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                None
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+        }
+
+        let allocations = Rc::new(RefCell::new(0usize));
+        let reentrant_error = Rc::new(RefCell::new(None));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(TestCanvasFactory::new(events));
+        factory.borrow_mut().host = Some(Rc::new(RefCell::new(Host {
+            lua: vm.lua().clone(),
+            allocations: Rc::clone(&allocations),
+            reentrant_error: Rc::clone(&reentrant_error),
+        })));
+        factory.borrow_mut().ore = Some(Rc::new(RefCell::new(
+            nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext::fromReal(None),
+        )));
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let canvas = ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 0, 0).unwrap();
+        vm.lua().globals().set("canvas", canvas).unwrap();
+        let (width, height): (u32, u32) = vm
+            .lua()
+            .load(
+                r#"
+                canvas:resize(8, 6)
+                return canvas.width, canvas.height
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!((width, height), (8, 6));
+        assert_eq!(
+            *allocations.borrow(),
+            1,
+            "single resize must allocate backing exactly once even if render_image re-enters Lua"
+        );
+        let err = reentrant_error
+            .borrow()
+            .clone()
+            .expect("re-entrant canvas.width during backing allocation must fail");
+        assert!(
+            err.contains("in use"),
+            "expected Canvas-in-use error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn canvas_resize_rejects_reentrant_resize_during_size_check() {
+        struct ReentrantWidthCanvas {
+            width: u32,
+            height: u32,
+            image: Rc<TestCanvasImage>,
+            lua: Lua,
+            reentrant_error: Rc<RefCell<Option<String>>>,
+        }
+        impl RenderCanvas for ReentrantWidthCanvas {
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn width(&self) -> u32 {
+                if self.reentrant_error.borrow().is_none() {
+                    let err = self
+                        .lua
+                        .load("canvas:resize(0, 0)")
+                        .exec()
+                        .err()
+                        .map(|e| e.to_string());
+                    *self.reentrant_error.borrow_mut() = err;
+                }
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                self.image.clone()
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: nux_render_api::RenderCanvasFrameMode,
+            ) -> std::result::Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::new("unused"))
+            }
+        }
+        struct Host {
+            lua: Lua,
+            reentrant_error: Rc<RefCell<Option<String>>>,
+        }
+        impl nux_render_api::DeferredCanvasHost for Host {
+            fn make_content_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Option<RenderCanvasHandle> {
+                Some(Rc::new(RefCell::new(Box::new(ReentrantWidthCanvas {
+                    width,
+                    height,
+                    image: Rc::new(TestCanvasImage {
+                        size_state: nux_render_api::RenderImageSizeState::default(),
+                        identity: Rc::new(()),
+                        width,
+                        height,
+                    }),
+                    lua: self.lua.clone(),
+                    reentrant_error: Rc::clone(&self.reentrant_error),
+                }))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                None
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+        }
+
+        let reentrant_error = Rc::new(RefCell::new(None));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(TestCanvasFactory::new(events));
+        factory.borrow_mut().host = Some(Rc::new(RefCell::new(Host {
+            lua: vm.lua().clone(),
+            reentrant_error: Rc::clone(&reentrant_error),
+        })));
+        factory.borrow_mut().ore = Some(Rc::new(RefCell::new(
+            nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext::fromReal(None),
+        )));
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let canvas = ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 4, 4).unwrap();
+        vm.lua().globals().set("canvas", canvas).unwrap();
+        let (width, height): (u32, u32) = vm
+            .lua()
+            .load(
+                r#"
+                canvas:resize(4, 4)
+                return canvas.width, canvas.height
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!((width, height), (4, 4));
+        let err = reentrant_error
+            .borrow()
+            .clone()
+            .expect("re-entrant canvas:resize(0, 0) during size check must fail");
+        assert!(
+            err.contains("in use"),
+            "expected Canvas-in-use error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn begin_frame_rejects_reentrant_resize_during_ore_query() {
+        let reentrant_error = Rc::new(RefCell::new(None));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let vm = ScriptVm::new();
+        let lua_for_hook = vm.lua().clone();
+        let err_for_hook = Rc::clone(&reentrant_error);
+        let mut factory = PersistentFactory::new(TestCanvasFactory::new(events));
+        factory.borrow_mut().ore = Some(Rc::new(RefCell::new(
+            nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext::fromReal(None),
+        )));
+        factory.borrow_mut().on_ore = Some(Box::new(move || {
+            if err_for_hook.borrow().is_none() {
+                let err = lua_for_hook
+                    .load("canvas:resize(0, 0)")
+                    .exec()
+                    .err()
+                    .map(|e| e.to_string());
+                *err_for_hook.borrow_mut() = err;
+            }
+        }));
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let canvas = ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 4, 4).unwrap();
+        vm.lua().globals().set("canvas", canvas).unwrap();
+        vm.lua()
+            .load(
+                r#"
+                local r = canvas:beginFrame()
+                assert(r ~= nil)
+                assert(canvas.width == 4 and canvas.height == 4)
+                canvas:endFrame()
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let err = reentrant_error
+            .borrow()
+            .clone()
+            .expect("re-entrant canvas:resize(0, 0) during Factory::ore() must fail");
+        assert!(
+            err.contains("in use"),
+            "expected Canvas-in-use error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn getters_defer_pending_resize_while_begin_frame_is_opening() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let vm = ScriptVm::new();
+        let mut factory = PersistentFactory::new(TestCanvasFactory::new(events));
+        factory.borrow_mut().ore = Some(Rc::new(RefCell::new(
+            nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext::fromReal(None),
+        )));
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let canvas = ScriptedCanvas::create(vm.lua(), vm.renderer_bindings.clone(), 4, 4).unwrap();
+        let canvas_for_cb = canvas.clone();
+        let arm_pending = vm
+            .lua()
+            .create_function(move |_, (): ()| {
+                let mut state = canvas_for_cb.borrow_mut::<ScriptedCanvas>()?;
+                state.pending_width = 8;
+                state.pending_height = 8;
+                Ok(())
+            })
+            .unwrap();
+        vm.lua().globals().set("canvas", canvas).unwrap();
+        vm.lua().globals().set("arm_pending", arm_pending).unwrap();
+
+        let (w_during, h_during, has_img_during, w_after, h_after): (u32, u32, bool, u32, u32) = vm
+            .lua()
+            .load(
+                r#"
+                local w_during, h_during, has_img_during
+                local desc = setmetatable({}, {
+                    __index = function(_, key)
+                        if key == "clearColor" then
+                            arm_pending()
+                            w_during = canvas.width
+                            h_during = canvas.height
+                            has_img_during = canvas.image ~= nil
+                            return 0
+                        end
+                        return nil
+                    end,
+                })
+                local r = canvas:beginFrame(desc)
+                assert(r ~= nil)
+                canvas:endFrame()
+                return w_during, h_during, has_img_during, canvas.width, canvas.height
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        assert_eq!(
+            w_during, 4,
+            "pending resize must not replace backing during beginFrame"
+        );
+        assert_eq!(
+            h_during, 4,
+            "pending resize must not replace backing during beginFrame"
+        );
+        assert!(has_img_during);
+        assert_eq!(w_after, 8, "pending resize must apply once frame finishes");
+        assert_eq!(h_after, 8, "pending resize must apply once frame finishes");
     }
 }
