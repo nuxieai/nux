@@ -106,12 +106,18 @@ test('processor.start falls back when crypto.getRandomValues throws without leak
     const host=createAudioHost('unused',{module:{}});
     try {
         const owner=host.call({op:'owner.create'}),ring=host.call({op:'ring.create',owner,capacity:64});
+        const memory=new WebAssembly.Memory({initial:1}),bridge=createImports(()=>memory,host.call,host.shared);
+        const references=()=>bridge.shared_raw(5,ring.owner,ring.id,0,0,0,0);
+        assert.equal(references(),1);
         const p=host.call({op:'processor.start',name:'tone',modules:{tone:[1]},input:{bytes:[0],holds:[ring]}});
+        assert.equal(references(),2);
         await settle();
         const message=nodes.at(-1).messages.find(m=>m.kind==='start');
         assert.equal(message.id,p.id);
         assert.equal(message.request.hashSeed.length,4);
         assert.equal(message.request.hashSeed.every(w=>Number.isInteger(w)&&w>=0&&w<=0xffffffff),true);
+        host.call({op:'processor.release',id:p.id});
+        assert.equal(references(),1);
     }finally{
         host.dispose();
         Object.assign(globalThis,original);
