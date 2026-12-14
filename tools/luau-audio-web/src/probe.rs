@@ -15,9 +15,9 @@ struct Probe {
 }
 thread_local! { static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) }; }
 fn compile(source: &str) -> Result<Vec<u8>, String> {
-    luaur_common::set_all_flags(true);
+    nuxie_luau_common::set_all_flags(true);
     let mut length = 0;
-    let pointer = luaur_compiler::functions::luau_compile::luau_compile(
+    let pointer = nuxie_luau_compiler::functions::luau_compile::luau_compile(
         source.as_ptr().cast(),
         source.len(),
         std::ptr::null_mut(),

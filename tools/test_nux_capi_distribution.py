@@ -419,7 +419,7 @@ class DistributionToolTests(unittest.TestCase):
         self.assertNotIn("NuxieRuntimeFFI", self.apple_checker)
 
     def test_apple_checker_rejects_luau_compiler_toolchain_leaks(self) -> None:
-        for package in ("luaur-ast", "luaur-bytecode", "luaur-compiler"):
+        for package in ("nuxie-luau-ast", "nuxie-luau-bytecode", "nuxie-luau-compiler"):
             self.assertIn(package, self.apple_checker)
         self.assertIn(
             "Luau source compiler toolchain leaked into bytecode-only Apple runtime",
@@ -567,10 +567,10 @@ class DistributionToolTests(unittest.TestCase):
             ("nuxie-product-scripting v0.1.0", "retired product/runtime package leaked"),
             ("symphonia-metadata v0.5.4", "unused audio metadata/charset tables leaked"),
             ("encoding_rs v0.8.35", "unused audio metadata/charset tables leaked"),
-            ("luaur-ast v0.1.8", "Luau source compiler toolchain leaked"),
-            ("luaur-bytecode v0.1.8", "Luau source compiler toolchain leaked"),
-            ("luaur-compiler v0.1.8", "Luau source compiler toolchain leaked"),
-            ("luaur-common v0.1.8", "luaur-common leaked"),
+            ("nuxie-luau-ast v0.1.0", "Luau source compiler toolchain leaked"),
+            ("nuxie-luau-bytecode v0.1.0", "Luau source compiler toolchain leaked"),
+            ("nuxie-luau-compiler v0.1.0", "Luau source compiler toolchain leaked"),
+            ("nuxie-luau-common v0.1.0", "nuxie-luau-common leaked"),
             ("libhydrogen v0.4.6", "C libhydrogen leaked"),
             ("libhydrogen-sys v0.9.4", "C libhydrogen leaked"),
         ]

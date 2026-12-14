@@ -142,19 +142,19 @@ impl BenchVm for Nuxie {
 
 struct NoopEncoder;
 
-impl luaur_bytecode::records::bytecode_encoder::BytecodeEncoder for NoopEncoder {
+impl nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder for NoopEncoder {
     fn encode(&mut self, _data: &mut [u32]) {}
 }
 
 fn nuxie_compile(source: &str) -> Result<Vec<u8>, String> {
-    use luaur_bytecode::records::bytecode_encoder::BytecodeEncoder;
-    luaur_common::set_all_flags(true);
-    let options = luaur_compiler::records::compile_options::CompileOptions::default();
+    use nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+    nuxie_luau_common::set_all_flags(true);
+    let options = nuxie_luau_compiler::records::compile_options::CompileOptions::default();
     let mut encoder = NoopEncoder;
-    let bytes = luaur_compiler::functions::compile::compile(
+    let bytes = nuxie_luau_compiler::functions::compile::compile(
         &source.to_owned(),
         &options,
-        &luaur_ast::records::parse_options::ParseOptions::default(),
+        &nuxie_luau_ast::records::parse_options::ParseOptions::default(),
         &mut encoder as *mut dyn BytecodeEncoder,
     )
     .into_bytes();

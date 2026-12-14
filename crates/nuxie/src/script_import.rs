@@ -1076,9 +1076,9 @@ mod registration_tests {
         };
 
         fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
-            luaur_common::set_all_flags(true);
+            nuxie_luau_common::set_all_flags(true);
             let mut output_size = 0;
-            let output = luaur_compiler::functions::luau_compile::luau_compile(
+            let output = nuxie_luau_compiler::functions::luau_compile::luau_compile(
                 source.as_ptr().cast(),
                 source.len(),
                 std::ptr::null_mut(),
@@ -1301,9 +1301,9 @@ end
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
-            luaur_common::set_all_flags(true);
+            nuxie_luau_common::set_all_flags(true);
             let mut output_size = 0;
-            let output = luaur_compiler::functions::luau_compile::luau_compile(
+            let output = nuxie_luau_compiler::functions::luau_compile::luau_compile(
                 source.as_ptr().cast(),
                 source.len(),
                 std::ptr::null_mut(),
@@ -1532,9 +1532,9 @@ end
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
-            luaur_common::set_all_flags(true);
+            nuxie_luau_common::set_all_flags(true);
             let mut output_size = 0;
-            let output = luaur_compiler::functions::luau_compile::luau_compile(
+            let output = nuxie_luau_compiler::functions::luau_compile::luau_compile(
                 source.as_ptr().cast(),
                 source.len(),
                 std::ptr::null_mut(),
@@ -1712,9 +1712,9 @@ end
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
-            luaur_common::set_all_flags(true);
+            nuxie_luau_common::set_all_flags(true);
             let mut output_size = 0;
-            let output = luaur_compiler::functions::luau_compile::luau_compile(
+            let output = nuxie_luau_compiler::functions::luau_compile::luau_compile(
                 source.as_ptr().cast(),
                 source.len(),
                 std::ptr::null_mut(),
@@ -1909,9 +1909,9 @@ end
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
-            luaur_common::set_all_flags(true);
+            nuxie_luau_common::set_all_flags(true);
             let mut output_size = 0;
-            let output = luaur_compiler::functions::luau_compile::luau_compile(
+            let output = nuxie_luau_compiler::functions::luau_compile::luau_compile(
                 source.as_ptr().cast(),
                 source.len(),
                 std::ptr::null_mut(),
@@ -2098,9 +2098,9 @@ return { sum = g.v + (ok0 and p0.v or 0) + (ok7 and p7.v or 0) }
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
-            luaur_common::set_all_flags(true);
+            nuxie_luau_common::set_all_flags(true);
             let mut output_size = 0;
-            let output = luaur_compiler::functions::luau_compile::luau_compile(
+            let output = nuxie_luau_compiler::functions::luau_compile::luau_compile(
                 source.as_ptr().cast(),
                 source.len(),
                 std::ptr::null_mut(),
@@ -2318,9 +2318,9 @@ return { total = res.v + 1 }
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
-            luaur_common::set_all_flags(true);
+            nuxie_luau_common::set_all_flags(true);
             let mut output_size = 0;
-            let output = luaur_compiler::functions::luau_compile::luau_compile(
+            let output = nuxie_luau_compiler::functions::luau_compile::luau_compile(
                 source.as_ptr().cast(),
                 source.len(),
                 std::ptr::null_mut(),
@@ -2454,9 +2454,9 @@ return { version = (ok and d.bonus or 10) + c.val }
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
-            luaur_common::set_all_flags(true);
+            nuxie_luau_common::set_all_flags(true);
             let mut output_size = 0;
-            let output = luaur_compiler::functions::luau_compile::luau_compile(
+            let output = nuxie_luau_compiler::functions::luau_compile::luau_compile(
                 source.as_ptr().cast(),
                 source.len(),
                 std::ptr::null_mut(),
@@ -2769,9 +2769,9 @@ fn fs_main() -> @location(0) vec4<f32> {
         }
 
         fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
-            luaur_common::set_all_flags(true);
+            nuxie_luau_common::set_all_flags(true);
             let mut size = 0;
-            let output = luaur_compiler::functions::luau_compile::luau_compile(
+            let output = nuxie_luau_compiler::functions::luau_compile::luau_compile(
                 source.as_ptr().cast(),
                 source.len(),
                 std::ptr::null_mut(),

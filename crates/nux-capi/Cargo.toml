@@ -32,8 +32,8 @@ nuxie-ore-metal = { path = "../nuxie-ore-metal", default-features = false }
 nux-capi = { path = ".", features = ["scripting"] }
 nuxie-video-host = { path = "../nuxie-video-host" }
 nuxie-binary = { path = "../nuxie-binary", features = ["test-support"] }
-luaur-common = "=0.1.8"
-luaur-compiler = "=0.1.8"
+nuxie-luau-common = { path = "../nuxie-luau-common" }
+nuxie-luau-compiler = { path = "../nuxie-luau-compiler" }
 nuxie = { path = "../nuxie", default-features = false }
 nuxie-render-api = { path = "../nuxie-render-api" }
 nuxie-runtime = { path = "../nuxie-runtime", default-features = false }

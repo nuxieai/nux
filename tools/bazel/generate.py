@@ -38,8 +38,8 @@ def main():
         "nuxie-binary": ["test-support"], "nuxie-ore-metal": ["with-rive-tools"],
         "nuxie-renderer": [], "nuxie-render-stream": [], "nuxie-sriv": [],
         "nuxie-project-data": [], "nuxie-project-data-scripting": [],
-        "luaur-compiler": ["default"], "luaur-ast": ["default"],
-        "luaur-bytecode": ["default"], "luaur-common": ["default"],
+        "nuxie-luau-compiler": ["default"], "nuxie-luau-ast": ["default"],
+        "nuxie-luau-bytecode": ["default"], "nuxie-luau-common": ["default"],
     }
     browser = {
         "nuxie": ["scripting"], "nuxie-scripting": ["luau", "js-host-seed", "browser-audio-host"],

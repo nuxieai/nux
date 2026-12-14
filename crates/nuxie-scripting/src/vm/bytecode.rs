@@ -49,7 +49,7 @@ mod hostile_input_tests {
 /// name and length and every tag the validator reads agree.
 #[cfg(all(test, feature = "compiler"))]
 mod compiler_table_tests {
-    use luaur_common::enums::{
+    use nuxie_luau_common::enums::{
         luau_bytecode_tag::{
             LBC_CONSTANT__COUNT, LBC_CONSTANT_BOOLEAN, LBC_CONSTANT_CLASS_SHAPE,
             LBC_CONSTANT_CLOSURE, LBC_CONSTANT_IMPORT, LBC_CONSTANT_INTEGER, LBC_CONSTANT_NIL,
@@ -61,7 +61,7 @@ mod compiler_table_tests {
         luau_feedback_type::LuauFeedbackType,
         luau_opcode::LuauOpcode,
     };
-    use luaur_common::functions::get_op_length::getOpLength;
+    use nuxie_luau_common::functions::get_op_length::getOpLength;
     use nuxie_luau_vm::bytecode_format::{Opcode, op, tag};
 
     #[test]

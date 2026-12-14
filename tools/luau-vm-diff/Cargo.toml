@@ -8,8 +8,8 @@ description = "Differential harness: runs Luau bytecode on nuxie-luau-vm and com
 publish = false
 
 [dependencies]
-luaur-ast = "=0.1.8"
-luaur-bytecode = "=0.1.8"
-luaur-common = "=0.1.8"
-luaur-compiler = "=0.1.8"
+nuxie-luau-ast = { path = "../../crates/nuxie-luau-ast" }
+nuxie-luau-bytecode = { path = "../../crates/nuxie-luau-bytecode" }
+nuxie-luau-common = { path = "../../crates/nuxie-luau-common" }
+nuxie-luau-compiler = { path = "../../crates/nuxie-luau-compiler" }
 nuxie-luau-vm = { path = "../../crates/nuxie-luau-vm" }

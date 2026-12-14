@@ -15,7 +15,7 @@ path = "lib.rs"
 [features]
 "default" = ["android-authored-wgsl", "apple-authored-msl", "browser-audio-host", "compiler", "js-host-seed", "luau", "luau-host"]
 "strict-fp" = ["nuxie-runtime/strict-fp"]
-"compiler" = ["luau", "dep:luaur-common", "dep:luaur-ast", "dep:luaur-bytecode", "dep:luaur-compiler"]
+"compiler" = ["luau", "dep:nuxie-luau-common", "dep:nuxie-luau-ast", "dep:nuxie-luau-bytecode", "dep:nuxie-luau-compiler"]
 "js-host-seed" = ["nuxie-runtime/js-host-seed"]
 "apple-authored-msl" = ["luau"]
 "android-authored-wgsl" = ["luau"]
@@ -29,11 +29,11 @@ path = "lib.rs"
 "nuxie-render-api" = { "path" = "../nuxie-render-api", "optional" = true }
 "nuxie-runtime" = { "path" = "../nuxie-runtime", "default-features" = false }
 "nuxie-script-signature" = { "path" = "../nuxie-script-signature" }
-"luaur-common" = { "version" = "=0.1.8", "optional" = true, "path" = "../luaur-common", "default-features" = false, "features" = ["__bazel_dependency_default"] }
+"nuxie-luau-common" = { "path" = "../nuxie-luau-common", "optional" = true }
 "nuxie-luau-vm" = { "path" = "../nuxie-luau-vm", "optional" = true }
-"luaur-ast" = { "version" = "=0.1.8", "optional" = true, "path" = "../luaur-ast", "default-features" = false, "features" = ["__bazel_dependency_default"] }
-"luaur-bytecode" = { "version" = "=0.1.8", "optional" = true, "path" = "../luaur-bytecode", "default-features" = false, "features" = ["__bazel_dependency_default"] }
-"luaur-compiler" = { "version" = "=0.1.8", "optional" = true, "path" = "../luaur-compiler", "default-features" = false, "features" = ["__bazel_dependency_default"] }
+"nuxie-luau-ast" = { "path" = "../nuxie-luau-ast", "optional" = true }
+"nuxie-luau-bytecode" = { "path" = "../nuxie-luau-bytecode", "optional" = true }
+"nuxie-luau-compiler" = { "path" = "../nuxie-luau-compiler", "optional" = true }
 "nuxie-image-codec" = { "path" = "../nuxie-image-codec", "optional" = true }
 
 [dev-dependencies]
@@ -43,8 +43,8 @@ path = "lib.rs"
 "nuxie-schema" = { "path" = "../nuxie-schema" }
 "nuxie-sriv" = { "path" = "../nuxie-sriv" }
 "libhydrogen" = { "version" = "=0.4.6" }
-"luaur-common" = { "version" = "=0.1.8", "path" = "../luaur-common", "default-features" = false, "features" = ["__bazel_dependency_default"] }
-"luaur-compiler" = { "version" = "=0.1.8", "path" = "../luaur-compiler", "default-features" = false, "features" = ["__bazel_dependency_default"] }
+"nuxie-luau-common" = { "path" = "../nuxie-luau-common" }
+"nuxie-luau-compiler" = { "path" = "../nuxie-luau-compiler" }
 "image-webp" = { "version" = "0.2.4" }
 "sha2" = { "version" = "0.10" }
 "runtime-test-support" = { "path" = "../runtime-test-support" }

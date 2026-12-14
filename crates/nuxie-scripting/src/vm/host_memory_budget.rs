@@ -86,23 +86,30 @@ impl HostMemoryBudget {
     /// Installs the VM's budget with `limit`, or sets the limit of the one
     /// already installed (charges already made are kept).
     pub(crate) fn install(lua: &Lua, limit: usize) -> Result<()> {
-        if let Some(budget) = lua.try_app_data_ref::<Self>()? {
-            budget.0.limit.store(limit, Ordering::Relaxed);
-            return Ok(());
-        }
-        lua.try_set_app_data(Self::new(limit))?;
-        Ok(())
+        lua.with_vm(|vm| {
+            if let Some(budget) = vm.app_data::<Self>() {
+                budget.0.limit.store(limit, Ordering::Relaxed);
+            } else {
+                vm.set_app_data(Self::new(limit));
+            }
+            Ok(())
+        })
     }
 
     /// The VM's budget. A `Lua` that no `ScriptVm` set up (a test's bare
     /// state) gets the default budget on first use.
     pub(crate) fn for_lua(lua: &Lua) -> Result<Self> {
-        if let Some(budget) = lua.try_app_data_ref::<Self>()? {
-            return Ok(budget.clone());
+        lua.with_vm(|vm| Ok(Self::for_vm(vm)))
+    }
+
+    /// The VM's budget directly from `&mut vm::Vm` (for `HostCtx` bindings).
+    pub(crate) fn for_vm(vm: &mut crate::luau::vm::Vm) -> Self {
+        if let Some(budget) = vm.app_data::<Self>() {
+            return (*budget).clone();
         }
         let budget = Self::new(DEFAULT_SCRIPT_HOST_MEMORY_BYTES);
-        lua.try_set_app_data(budget.clone())?;
-        Ok(budget)
+        vm.set_app_data(budget.clone());
+        budget
     }
 
     pub(crate) fn limit(&self) -> usize {
@@ -181,6 +188,17 @@ impl HostMemoryCharge {
             return Ok(());
         }
         let budget = HostMemoryBudget::for_lua(lua)?;
+        budget.charge(self.bytes)?;
+        self.budget = Some(budget);
+        Ok(())
+    }
+
+    /// Gives a detached charge the VM's budget directly from `vm::Vm`.
+    pub(crate) fn attach_vm(&mut self, vm: &mut crate::luau::vm::Vm) -> Result<()> {
+        if self.budget.is_some() {
+            return Ok(());
+        }
+        let budget = HostMemoryBudget::for_vm(vm);
         budget.charge(self.bytes)?;
         self.budget = Some(budget);
         Ok(())

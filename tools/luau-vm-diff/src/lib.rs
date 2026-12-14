@@ -35,11 +35,11 @@ use std::sync::{Arc, Mutex};
 
 pub mod host_surface;
 
-use luaur_ast::records::parse_options::ParseOptions;
-use luaur_bytecode::records::bytecode_encoder::BytecodeEncoder;
-use luaur_common::ScopedAllFlags;
-use luaur_compiler::functions::compile::compile as compiler_compile;
-use luaur_compiler::records::compile_options::CompileOptions;
+use nuxie_luau_ast::records::parse_options::ParseOptions;
+use nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+use nuxie_luau_common::ScopedAllFlags;
+use nuxie_luau_compiler::functions::compile::compile as compiler_compile;
+use nuxie_luau_compiler::records::compile_options::CompileOptions;
 
 /// The compiler configurations every case runs under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

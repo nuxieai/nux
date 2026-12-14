@@ -53,12 +53,25 @@ pub(super) fn report_skipped_call(lua: &Lua, call: &'static str, what: &str) {
 /// Logs, once per script line and call, what became of `call` because
 /// `what` holds a number that is not finite.
 pub(super) fn report_non_finite(lua: &Lua, call: &'static str, outcome: &str, what: &str) {
-    let location = caller_location(lua);
-    let reports = match lua.app_data_ref::<NonFiniteReports>() {
-        Some(reports) => reports.clone(),
+    let _ = lua.with_vm(|vm| {
+        report_non_finite_vm(vm, call, outcome, what);
+        Ok(())
+    });
+}
+
+/// Direct `vm::Vm` counterpart of [`report_non_finite`] for `HostCtx` bindings.
+pub(super) fn report_non_finite_vm(
+    vm: &mut crate::luau::vm::Vm,
+    call: &'static str,
+    outcome: &str,
+    what: &str,
+) {
+    let location = caller_location_vm(vm);
+    let reports = match vm.app_data::<NonFiniteReports>() {
+        Some(reports) => (*reports).clone(),
         None => {
             let reports = NonFiniteReports::default();
-            lua.set_app_data(reports.clone());
+            vm.set_app_data(reports.clone());
             reports
         }
     };
@@ -70,10 +83,7 @@ pub(super) fn report_non_finite(lua: &Lua, call: &'static str, outcome: &str, wh
             return;
         }
     }
-    let Some(logging) = lua
-        .app_data_ref::<LoggingScriptingContext>()
-        .map(|logging| logging.clone())
-    else {
+    let Some(logging) = vm.app_data::<LoggingScriptingContext>() else {
         return;
     };
     let message = format!(
@@ -86,24 +96,23 @@ pub(super) fn report_non_finite(lua: &Lua, call: &'static str, outcome: &str, wh
 
 /// `script:line` of the Lua code that made the current renderer call, or
 /// the script alone when the line is unknown.
-fn caller_location(lua: &Lua) -> String {
+fn caller_location_vm(vm: &mut crate::luau::vm::Vm) -> String {
     for level in 1..=32 {
-        let Some(frame) = lua.inspect_stack(level) else {
+        let Some(frame) = vm.inspect_stack(level) else {
             break;
         };
-        let Some(source) = frame.source() else {
-            continue;
-        };
+        let source = String::from_utf8_lossy(&frame.source);
         let source = source
             .strip_prefix('=')
             .or_else(|| source.strip_prefix('@'))
-            .unwrap_or(source);
+            .unwrap_or(&source);
         if source == "[C]" {
             continue;
         }
-        return match frame.current_line() {
-            Some(line) if line > 0 => format!("{source}:{line}"),
-            _ => source.to_owned(),
+        return if frame.current_line > 0 {
+            format!("{source}:{}", frame.current_line)
+        } else {
+            source.to_owned()
         };
     }
     "a script".to_owned()

@@ -308,37 +308,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
-name = "luaur-ast"
-version = "0.1.8"
-dependencies = [
- "luaur-common",
-]
-
-[[package]]
-name = "luaur-bytecode"
-version = "0.1.8"
-dependencies = [
- "luaur-common",
-]
-
-[[package]]
-name = "luaur-common"
-version = "0.1.8"
-dependencies = [
- "libc",
- "windows-sys",
-]
-
-[[package]]
-name = "luaur-compiler"
-version = "0.1.8"
-dependencies = [
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -456,6 +425,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "nuxie-luau-ast"
+version = "0.1.0"
+dependencies = [
+ "nuxie-luau-common",
+]
+
+[[package]]
+name = "nuxie-luau-bytecode"
+version = "0.1.0"
+dependencies = [
+ "nuxie-luau-common",
+]
+
+[[package]]
+name = "nuxie-luau-common"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
+name = "nuxie-luau-compiler"
+version = "0.1.0"
+dependencies = [
+ "nuxie-luau-ast",
+ "nuxie-luau-bytecode",
+ "nuxie-luau-common",
+]
+
+[[package]]
 name = "nuxie-luau-vm"
 version = "0.1.0"
 
@@ -523,11 +523,11 @@ version = "0.1.0"
 name = "nuxie-scripting"
 version = "0.1.0"
 dependencies = [
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
- "luaur-compiler",
  "nuxie-image-codec",
+ "nuxie-luau-ast",
+ "nuxie-luau-bytecode",
+ "nuxie-luau-common",
+ "nuxie-luau-compiler",
  "nuxie-luau-vm",
  "nuxie-ore-metal",
  "nuxie-render-api",

@@ -12,20 +12,20 @@ description = "Scripting for the Rive Rust runtime on the safe Luau VM (nuxie-lu
 # and the editor ProductHost exercise the same VM. Build with
 # `--no-default-features` for the envelope-parsing target/runtime subset.
 # Embedded Luau helpers are committed as precompiled bytecode under
-# `src/vm/embedded/` so builds without `compiler` never compile `luaur-*`.
+# `src/vm/embedded/` so builds without `compiler` never compile `nuxie-luau-{common,ast,bytecode,compiler}`.
 default = ["luau", "compiler", "js-host-seed"]
 # Explicit upstream --no_ffp_contract mode for shared native Color arithmetic.
 strict-fp = ["nuxie-runtime/strict-fp"]
-# Source compilation for tests and tooling: the vendored compiler (a
+# Source compilation for tests and tooling: the in-workspace compiler (a
 # compiler, not a VM) compiles and the safe VM loads the bytecode. The
-# compiler crates and luaur-common (their flags and tables) stay out of the
-# device graph (tools/check-nux-capi-apple.sh rejects them there).
+# compiler crates and nuxie-luau-common (their flags and tables) stay out of
+# the device graph (tools/check-nux-capi-apple.sh rejects them there).
 compiler = [
     "luau",
-    "dep:luaur-common",
-    "dep:luaur-ast",
-    "dep:luaur-bytecode",
-    "dep:luaur-compiler",
+    "dep:nuxie-luau-common",
+    "dep:nuxie-luau-ast",
+    "dep:nuxie-luau-bytecode",
+    "dep:nuxie-luau-compiler",
 ]
 js-host-seed = ["nuxie-runtime/js-host-seed"]
 apple-authored-msl = ["luau"]
@@ -50,15 +50,14 @@ nuxie-ore-metal = { path = "../nuxie-ore-metal", default-features = false, optio
 nuxie-render-api = { path = "../nuxie-render-api", optional = true }
 nuxie-runtime = { path = "../nuxie-runtime", default-features = false }
 nuxie-script-signature = { path = "../nuxie-script-signature" }
-# Pinned exactly: luaur-common 0.1.8 (docs/luau-fork.md), the compiler's
-# flags, under `compiler` only. The bytecode validator takes its tables from
-# nuxie-luau-vm.
-luaur-common = { version = "=0.1.8", optional = true }
+# In-workspace Luau compiler flags and tables, under `compiler` only.
+# The bytecode validator takes its tables from nuxie-luau-vm.
+nuxie-luau-common = { path = "../nuxie-luau-common", optional = true }
 nuxie-luau-vm = { path = "../nuxie-luau-vm", optional = true }
 # The source compiler behind `compiler` on the safe VM (tests and tooling).
-luaur-ast = { version = "=0.1.8", optional = true }
-luaur-bytecode = { version = "=0.1.8", optional = true }
-luaur-compiler = { version = "=0.1.8", optional = true }
+nuxie-luau-ast = { path = "../nuxie-luau-ast", optional = true }
+nuxie-luau-bytecode = { path = "../nuxie-luau-bytecode", optional = true }
+nuxie-luau-compiler = { path = "../nuxie-luau-compiler", optional = true }
 nuxie-image-codec = { path = "../nuxie-image-codec", optional = true }
 
 [dev-dependencies]
@@ -71,8 +70,8 @@ nuxie-binary = { path = "../nuxie-binary", features = ["test-support"] }
 nuxie-schema = { path = "../nuxie-schema" }
 nuxie-sriv = { path = "../nuxie-sriv" }
 libhydrogen = "=0.4.6"
-luaur-common = "=0.1.8"
-luaur-compiler = "=0.1.8"
+nuxie-luau-common = { path = "../nuxie-luau-common" }
+nuxie-luau-compiler = { path = "../nuxie-luau-compiler" }
 image-webp = "0.2.4"
 sha2 = "0.10"
 runtime-test-support = { path = "../../tools/runtime-test-support" }

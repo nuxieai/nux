@@ -1,0 +1,40 @@
+[package]
+name = "nuxie-luau-common"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository.workspace = true
+description = "Foundational data structures and flags for the Nuxie Luau-in-Rust toolchain (derived from luaur / Roblox Luau)."
+publish = false
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[features]
+cli = ["native"]
+default = ["std"]
+native = ["std"]
+native-codegen = ["native"]
+std = []
+wasm = ["dep:wasm-bindgen"]
+
+[lib]
+name = "nuxie_luau_common"
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[[test]]
+name = "small_vector"
+path = "tests/small_vector.rs"
+
+[dependencies]
+wasm-bindgen = { version = "0.2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Performance"] }

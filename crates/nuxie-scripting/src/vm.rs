@@ -6128,7 +6128,7 @@ mod context_init_tests {
 #[cfg(test)]
 mod bytecode_validation_tests {
     use super::*;
-    use luaur_common::{
+    use nuxie_luau_common::{
         FFlag, ScopedAllFlags,
         enums::luau_bytecode_tag::{LBC_TYPE_VERSION_MAX, LBC_VERSION_MAX, LBC_VERSION_MIN},
     };

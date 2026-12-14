@@ -1748,17 +1748,17 @@ mod tests {
 
     #[cfg(feature = "scripting-luau")]
     fn compile_luau_envelope_for_test(source: &str) -> Vec<u8> {
-        use luaur_ast::records::parse_options::ParseOptions;
-        use luaur_bytecode::records::bytecode_encoder::BytecodeEncoder;
-        use luaur_compiler::functions::compile::compile_bytes;
-        use luaur_compiler::records::compile_options::CompileOptions;
+        use nuxie_luau_ast::records::parse_options::ParseOptions;
+        use nuxie_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+        use nuxie_luau_compiler::functions::compile::compile_bytes;
+        use nuxie_luau_compiler::records::compile_options::CompileOptions;
 
         struct NoopEncoder;
         impl BytecodeEncoder for NoopEncoder {
             fn encode(&mut self, _data: &mut [u32]) {}
         }
 
-        luaur_common::set_all_flags(true);
+        nuxie_luau_common::set_all_flags(true);
         let mut encoder = NoopEncoder;
         let bc = compile_bytes(
             source.as_bytes(),

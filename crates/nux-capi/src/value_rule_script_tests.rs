@@ -77,11 +77,11 @@ fn script_set_returns_synchronously_and_preserves_ordered_reports() {
         operation: Some(Rc::clone(&operation)),
     });
     let _guard = Guard(ACTIVE.with(|slot| slot.replace(Some(Rc::clone(&context)))));
-    let _flags = luaur_common::ScopedAllFlags::enter(true);
+    let _flags = nuxie_luau_common::ScopedAllFlags::enter(true);
     let source =
         b"return function(root, path, value) return require('bridge').set(root, path, value) end";
     let mut size = 0;
-    let code = luaur_compiler::functions::luau_compile::luau_compile(
+    let code = nuxie_luau_compiler::functions::luau_compile::luau_compile(
         source.as_ptr().cast(),
         source.len(),
         std::ptr::null_mut(),
@@ -247,9 +247,9 @@ impl Step {
 
     fn compile(&self, body: &str) -> Vec<u8> {
         let source = format!("local bridge = require('bridge')\nreturn function()\n{body}\nend");
-        let _flags = luaur_common::ScopedAllFlags::enter(true);
+        let _flags = nuxie_luau_common::ScopedAllFlags::enter(true);
         let mut size = 0;
-        let code = luaur_compiler::functions::luau_compile::luau_compile(
+        let code = nuxie_luau_compiler::functions::luau_compile::luau_compile(
             source.as_ptr().cast(),
             source.len(),
             std::ptr::null_mut(),

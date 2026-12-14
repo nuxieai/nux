@@ -2,7 +2,8 @@
 // binding, whose upstream row is outside owner-split cluster C4.
 use std::rc::Rc;
 
-use crate::luau::{Lua, Result, Table, UserData, Value, Vector as LuaVector};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{AnyUserData, Error, Lua, Result, Table, Value, Vector as LuaVector};
 use nuxie_render_api::{ColorInt, RenderShader};
 
 use super::host_memory_budget::{HostMemoryCharge, bytes_of, grown_capacity};
@@ -54,10 +55,13 @@ impl RendererBindings {
                     if let Some(what) = non_finite {
                         report_non_finite(lua, "Gradient.linear", "draws nothing", &what);
                     }
-                    lua.create_userdata(ScriptedGradient {
-                        shader: Rc::from(shader),
-                        _charge: Rc::new(charge),
-                    })
+                    create_gradient_userdata(
+                        lua,
+                        ScriptedGradient {
+                            shader: Rc::from(shader),
+                            _charge: Rc::new(charge),
+                        },
+                    )
                 },
             )?,
         )?;
@@ -98,10 +102,13 @@ impl RendererBindings {
                     if let Some(what) = non_finite {
                         report_non_finite(lua, "Gradient.radial", "draws nothing", &what);
                     }
-                    lua.create_userdata(ScriptedGradient {
-                        shader: Rc::from(shader),
-                        _charge: Rc::new(charge),
-                    })
+                    create_gradient_userdata(
+                        lua,
+                        ScriptedGradient {
+                            shader: Rc::from(shader),
+                            _charge: Rc::new(charge),
+                        },
+                    )
                 },
             )?,
         )?;
@@ -142,7 +149,37 @@ fn non_finite_gradient(values: &[(&str, f32)], positions: &[f32]) -> Option<Stri
         })
 }
 
-impl UserData for ScriptedGradient {}
+pub(super) const GRADIENT_USERDATA_TAG: u8 = 14 + 67;
+
+struct GradientTagInstalled;
+
+pub(super) fn ensure_gradient_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    if vm.app_data::<GradientTagInstalled>().is_some() {
+        return Ok(());
+    }
+    let metatable = vm.create_table()?;
+    metatable.set_readonly(vm, true)?;
+    vm.set_tag_metatable(GRADIENT_USERDATA_TAG, Some(&metatable))?;
+    vm.set_app_data(GradientTagInstalled);
+    Ok(())
+}
+
+pub(super) fn create_gradient_userdata(
+    lua: &Lua,
+    gradient: ScriptedGradient,
+) -> Result<AnyUserData> {
+    lua.with_vm(|vm| ensure_gradient_tag(vm).map_err(Error::from))?;
+    lua.create_tagged_userdata(gradient, GRADIENT_USERDATA_TAG)
+}
+
+pub(super) fn push_gradient(
+    ctx: &mut HostCtx<'_>,
+    gradient: ScriptedGradient,
+) -> std::result::Result<(), HostError> {
+    ensure_gradient_tag(ctx)?;
+    let ud = ctx.create_userdata_tagged(gradient, GRADIENT_USERDATA_TAG)?;
+    ctx.push(ud)
+}
 
 /// What a shader of `stops` stops keeps: a color and a position per stop.
 fn gradient_bytes(stops: usize) -> usize {

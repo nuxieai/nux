@@ -13,8 +13,8 @@ build = false
 path = "lib.rs"
 
 [dependencies]
-"luaur-common" = { "version" = "=0.1.8", "path" = "../luaur-common", "default-features" = false, "features" = ["__bazel_dependency_default"] }
-"luaur-compiler" = { "version" = "=0.1.8", "path" = "../luaur-compiler", "default-features" = false, "features" = ["__bazel_dependency_default"] }
+"nuxie-luau-common" = { "path" = "../nuxie-luau-common" }
+"nuxie-luau-compiler" = { "path" = "../nuxie-luau-compiler" }
 "nuxie-ore-metal" = { "path" = "../nuxie-ore-metal", "default-features" = false }
 "nuxie-render-api" = { "path" = "../nuxie-render-api" }
 "nuxie-renderer" = { "path" = "../nuxie-renderer", "default-features" = false }

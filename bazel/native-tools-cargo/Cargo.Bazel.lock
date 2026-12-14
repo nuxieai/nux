@@ -1,5 +1,5 @@
 {
-  "checksum": "2eb471f9ab41527c06f7b0a8dc17efc9da2f069a219cc380d645ad1f06fbdb96",
+  "checksum": "fa8472c50bfb754e3fda103793407045d0f11608b24cd509162b0beec91fde2f",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4246,111 +4246,6 @@
       ],
       "version": "0.1.0"
     },
-    "luaur-ast 0.1.8": {
-      "common_attrs": {
-        "crate_features": [
-          "__bazel_dependency_default",
-          "default",
-          "std"
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "luaur_ast",
-      "name": "luaur-ast",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "luaur_ast",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.8"
-    },
-    "luaur-bytecode 0.1.8": {
-      "common_attrs": {
-        "crate_features": [
-          "__bazel_dependency_default",
-          "default",
-          "std"
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "luaur_bytecode",
-      "name": "luaur-bytecode",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "luaur_bytecode",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.8"
-    },
-    "luaur-common 0.1.8": {
-      "common_attrs": {
-        "crate_features": [
-          "__bazel_dependency_default",
-          "default",
-          "std"
-        ],
-        "deps": {
-          "common": [],
-          "selects": {
-            "cfg(unix)": [
-              {
-                "id": "libc 0.2.186",
-                "target": "libc"
-              }
-            ],
-            "cfg(windows)": [
-              {
-                "id": "windows-sys 0.52.0",
-                "target": "windows_sys"
-              }
-            ]
-          }
-        },
-        "edition": "2021"
-      },
-      "library_target_name": "luaur_common",
-      "name": "luaur-common",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "luaur_common",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.8"
-    },
-    "luaur-compiler 0.1.8": {
-      "common_attrs": {
-        "crate_features": [
-          "__bazel_dependency_default",
-          "default",
-          "std"
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "luaur_compiler",
-      "name": "luaur-compiler",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "luaur_compiler",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.8"
-    },
     "mach2 0.4.3": {
       "common_attrs": {
         "crate_features": [
@@ -5432,6 +5327,107 @@
         {
           "Library": {
             "crate_name": "nuxie_image_codec",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nuxie-luau-ast 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "std"
+        ],
+        "edition": "2021"
+      },
+      "library_target_name": "nuxie_luau_ast",
+      "name": "nuxie-luau-ast",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nuxie_luau_ast",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nuxie-luau-bytecode 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "std"
+        ],
+        "edition": "2021"
+      },
+      "library_target_name": "nuxie_luau_bytecode",
+      "name": "nuxie-luau-bytecode",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nuxie_luau_bytecode",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nuxie-luau-common 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "std"
+        ],
+        "deps": {
+          "common": [],
+          "selects": {
+            "cfg(unix)": [
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
+              }
+            ],
+            "cfg(windows)": [
+              {
+                "id": "windows-sys 0.52.0",
+                "target": "windows_sys"
+              }
+            ]
+          }
+        },
+        "edition": "2021"
+      },
+      "library_target_name": "nuxie_luau_common",
+      "name": "nuxie-luau-common",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nuxie_luau_common",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nuxie-luau-compiler 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "std"
+        ],
+        "edition": "2021"
+      },
+      "library_target_name": "nuxie_luau_compiler",
+      "name": "nuxie-luau-compiler",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nuxie_luau_compiler",
             "crate_root": "lib.rs"
           }
         }
@@ -11774,10 +11770,6 @@
     "luau-bench 0.1.0": "bazel/native-tools-cargo/luau-bench",
     "luau-conformance 0.1.0": "bazel/native-tools-cargo/luau-conformance",
     "luau-vm-diff 0.1.0": "bazel/native-tools-cargo/luau-vm-diff",
-    "luaur-ast 0.1.8": "bazel/native-tools-cargo/luaur-ast",
-    "luaur-bytecode 0.1.8": "bazel/native-tools-cargo/luaur-bytecode",
-    "luaur-common 0.1.8": "bazel/native-tools-cargo/luaur-common",
-    "luaur-compiler 0.1.8": "bazel/native-tools-cargo/luaur-compiler",
     "nux-apple-product-extension 1.3.0": "bazel/native-tools-cargo/nux-apple-product-extension",
     "nux-capi 1.3.0": "bazel/native-tools-cargo/nux-capi",
     "nux-engine 0.1.0": "bazel/native-tools-cargo/nux-engine",
@@ -11788,6 +11780,10 @@
     "nuxie-binary 0.1.0": "bazel/native-tools-cargo/nuxie-binary",
     "nuxie-codegen 0.1.0": "bazel/native-tools-cargo/nuxie-codegen",
     "nuxie-image-codec 0.1.0": "bazel/native-tools-cargo/nuxie-image-codec",
+    "nuxie-luau-ast 0.1.0": "bazel/native-tools-cargo/nuxie-luau-ast",
+    "nuxie-luau-bytecode 0.1.0": "bazel/native-tools-cargo/nuxie-luau-bytecode",
+    "nuxie-luau-common 0.1.0": "bazel/native-tools-cargo/nuxie-luau-common",
+    "nuxie-luau-compiler 0.1.0": "bazel/native-tools-cargo/nuxie-luau-compiler",
     "nuxie-luau-vm 0.1.0": "bazel/native-tools-cargo/nuxie-luau-vm",
     "nuxie-model3d 0.1.0": "bazel/native-tools-cargo/nuxie-model3d",
     "nuxie-ore-metal 0.1.0": "bazel/native-tools-cargo/nuxie-ore-metal",

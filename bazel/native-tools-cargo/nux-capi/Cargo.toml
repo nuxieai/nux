@@ -33,8 +33,8 @@ path = "lib.rs"
 "nux-capi" = { "path" = "../nux-capi", "features" = ["scripting"] }
 "nuxie-video-host" = { "path" = "../nuxie-video-host" }
 "nuxie-binary" = { "path" = "../nuxie-binary", "features" = ["test-support"] }
-"luaur-common" = { "version" = "=0.1.8", "path" = "../luaur-common", "default-features" = false, "features" = ["__bazel_dependency_default"] }
-"luaur-compiler" = { "version" = "=0.1.8", "path" = "../luaur-compiler", "default-features" = false, "features" = ["__bazel_dependency_default"] }
+"nuxie-luau-common" = { "path" = "../nuxie-luau-common" }
+"nuxie-luau-compiler" = { "path" = "../nuxie-luau-compiler" }
 "nuxie" = { "path" = "../nuxie", "default-features" = false }
 "nuxie-render-api" = { "path" = "../nuxie-render-api" }
 "nuxie-runtime" = { "path" = "../nuxie-runtime", "default-features" = false }
