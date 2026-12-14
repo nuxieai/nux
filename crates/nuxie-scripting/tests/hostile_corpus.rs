@@ -682,6 +682,9 @@ fn judge(case: &str, header: &Header) -> Verdict {
     let mut killed = None;
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for the case") {
+            if status.success() && started.elapsed() > header.within {
+                killed = Some(Kind::Timeout);
+            }
             break Some(status);
         }
         let (_, rss) = match tree(pid) {
@@ -741,7 +744,9 @@ fn judge(case: &str, header: &Header) -> Verdict {
             }
             break None;
         }
-        std::thread::sleep(SAMPLE_INTERVAL);
+        if let Some(remaining) = header.within.checked_sub(started.elapsed()) {
+            std::thread::sleep(SAMPLE_INTERVAL.min(remaining));
+        }
     };
     let elapsed = started.elapsed();
     let output = format!(
@@ -775,7 +780,17 @@ fn judge(case: &str, header: &Header) -> Verdict {
                 format!("RSS {peak_kib} KiB past {MEMORY_CEILING_KIB} KiB"),
             )));
         }
-        (Some(kind), _) => {
+        (Some(kind), Some(_)) => {
+            return verdict(Some((
+                kind,
+                format!(
+                    "exceeded {:.1}s limit ({:.2}s)",
+                    header.within.as_secs_f64(),
+                    elapsed.as_secs_f64()
+                ),
+            )));
+        }
+        (Some(kind), None) => {
             return verdict(Some((
                 kind,
                 format!("killed after {:.1}s", elapsed.as_secs_f64()),

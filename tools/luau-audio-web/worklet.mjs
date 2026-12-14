@@ -14,6 +14,20 @@ function request(exports,value) {
     }finally{exports.nuxie_audio_free(ptr,input.length);}
 }
 
+// Stage modules across bounded JSON chunks so a large VM module registry
+// never exceeds the kernel's single-request allocation ceiling.
+export const MODULE_STAGE_CHUNK_BYTES = 512 * 1024;
+
+export function stageModules(exports,modules,chunkBytes=MODULE_STAGE_CHUNK_BYTES) {
+    for(const [name,raw] of Object.entries(modules??{})) {
+        const bytes=Array.isArray(raw)?raw:Array.from(raw??[]);
+        if(bytes.length===0){request(exports,{op:'stage_module',name,bytes:[],reset:true});continue;}
+        for(let offset=0;offset<bytes.length;offset+=chunkBytes) {
+            request(exports,{op:'stage_module',name,bytes:bytes.slice(offset,offset+chunkBytes),reset:offset===0});
+        }
+    }
+}
+
 export class LuauAudioMixer {
     constructor(post,counter) {this.post=post;this.counter=counter;this.lanes=new Map();this.order=[];this.frame=null;}
     relist(){this.order=[...this.lanes.entries()];}
@@ -41,7 +55,8 @@ export class LuauAudioMixer {
             for(const h of start.input?.holds??[]){const key=`${h.owner}:${h.id}`;if(seen.has(key))store.retain(h);else seen.add(key);}
             const imports=createImports(()=>exports.memory,r=>store.call(r),store);
             exports=new WebAssembly.Instance(module,{nuxie_audio:imports}).exports;
-            request(exports,{...start,op:'start'});
+            stageModules(exports,start.modules);
+            request(exports,{...start,modules:{},op:'start'});
             this.lanes.set(id,{exports,store,format:start.format});this.relist();
             this.post({id,kind:'running'});
             this.deliver(id,exports);

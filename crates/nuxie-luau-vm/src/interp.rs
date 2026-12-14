@@ -914,7 +914,9 @@ impl Core {
                     op::GETGLOBAL => {
                         let insn_pc = pc.wrapping_sub(1);
                         let key = kst!(aux!());
-                        if let Value::String(key_id) = key {
+                        if self.limits.max_meta_chain > 0
+                            && let Value::String(key_id) = key
+                        {
                             let v = self
                                 .heap
                                 .table(env_id)
@@ -927,7 +929,11 @@ impl Core {
                         }
                         sync_pc!();
                         pc = pc.saturating_add(1);
-                        let v = self.heap.table(env_id).get(key);
+                        let v = if self.limits.max_meta_chain > 0 {
+                            self.heap.table(env_id).get(key)
+                        } else {
+                            Value::Nil
+                        };
                         let v = if v.is_nil() {
                             meta!(
                                 self.get_table_step(Value::Table(env_id), key)?,
@@ -1031,7 +1037,9 @@ impl Core {
                     // value (or nil on a table without a metatable), or an
                     // in-place store, directly in the register window.
                     op::GETTABLE => {
-                        if let Value::Table(t) = r!(b) {
+                        if self.limits.max_meta_chain > 0
+                            && let Value::Table(t) = r!(b)
+                        {
                             let table = self.heap.table(t);
                             let key = r!(c);
                             if let Value::Number(n) = key {
@@ -1060,7 +1068,9 @@ impl Core {
                         set_reg!(a, v);
                     }
                     op::SETTABLE => {
-                        if let Value::Table(t) = r!(b) {
+                        if self.limits.max_meta_chain > 0
+                            && let Value::Table(t) = r!(b)
+                        {
                             let v = r!(a);
                             let key = r!(c);
                             if let Value::Number(n) = key {
@@ -1093,7 +1103,7 @@ impl Core {
                         let mut missed = None;
                         if let Value::String(key_id) = key {
                             match rb {
-                                Value::Table(t) => {
+                                Value::Table(t) if self.limits.max_meta_chain > 0 => {
                                     let table = self.heap.table(t);
                                     let v = table.get_str_cached(key_id, ic.get(insn_pc));
                                     if !v.is_nil() {
@@ -1162,7 +1172,8 @@ impl Core {
                     }
                     op::SETTABLEKS => {
                         let insn_pc = pc.wrapping_sub(1);
-                        if let Value::Table(t) = r!(b)
+                        if self.limits.max_meta_chain > 0
+                            && let Value::Table(t) = r!(b)
                             && let Value::String(key) = kst!(aux!())
                         {
                             let v = r!(a);
@@ -1184,7 +1195,9 @@ impl Core {
                         );
                     }
                     op::GETTABLEN => {
-                        if let Value::Table(t) = r!(b) {
+                        if self.limits.max_meta_chain > 0
+                            && let Value::Table(t) = r!(b)
+                        {
                             let table = self.heap.table(t);
                             let idx = usize::from(c);
                             if let Some(&v) = table.array().get(idx) {
@@ -1206,7 +1219,9 @@ impl Core {
                         set_reg!(a, v);
                     }
                     op::SETTABLEN => {
-                        if let Value::Table(t) = r!(b) {
+                        if self.limits.max_meta_chain > 0
+                            && let Value::Table(t) = r!(b)
+                        {
                             let v = r!(a);
                             if self.heap.table_set_live_array_slot(t, usize::from(c), v) {
                                 continue;
@@ -1321,7 +1336,9 @@ impl Core {
                         let kidx = aux!();
                         let key = kst!(kidx);
                         let rb = r!(b);
-                        if let (Value::Table(t), Value::String(key_id)) = (rb, key) {
+                        if self.limits.max_meta_chain > 0
+                            && let (Value::Table(t), Value::String(key_id)) = (rb, key)
+                        {
                             let table = self.heap.table(t);
                             let mut v = table.get_str_cached(key_id, ic.get(insn_pc));
                             if v.is_nil()
@@ -1341,7 +1358,9 @@ impl Core {
                         sync_pc!();
                         pc = pc.saturating_add(1);
                         let rb = reg!(b);
-                        if let Value::Table(t) = rb {
+                        if self.limits.max_meta_chain > 0
+                            && let Value::Table(t) = rb
+                        {
                             let v = self.heap.table(t).get(key);
                             set_reg!(usize::from(a).saturating_add(1), rb);
                             let v = if v.is_nil() {
