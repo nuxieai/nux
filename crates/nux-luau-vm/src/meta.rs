@@ -181,8 +181,9 @@ pub(crate) enum ConcatStep {
 }
 
 /// C++ `luai_numidiv` on a vector component.
+#[inline(always)]
 fn vidiv(a: f32, b: f32) -> f32 {
-    (f64::from(a) / f64::from(b)).floor() as f32
+    (a / b).floor()
 }
 
 impl Core {

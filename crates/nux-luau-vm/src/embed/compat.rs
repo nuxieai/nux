@@ -25,11 +25,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use std::borrow::Cow;
+
 use super::DirectFields;
 use super::HostCtx;
 use super::handle::{Handle, ReleaseQueue};
 use crate::error::{Error, VmResult};
-use crate::heap::{Function, NativeClosure};
+use crate::heap::{Function, NativeClosure, Upvals};
 use crate::host::{CallStatus, HostError};
 use crate::hosted::{Host, HostEntry, HostedVm, LoanFamily, NoLoan};
 use crate::native::{HostFnId, NativeFn};
@@ -424,8 +426,8 @@ impl<L: LoanFamily> Vm<L> {
         };
         let native = Function::Native(NativeClosure {
             func: NativeFn::HostFull(id, slot),
-            name: Box::from(name),
-            upvals: Box::default(),
+            name: Cow::Owned(name.to_owned()),
+            upvals: Upvals::default(),
         });
         match self.core.heap.new_function(native) {
             Ok(fid) => Ok(fid),

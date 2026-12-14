@@ -631,8 +631,13 @@ impl Core {
         proto: &Proto,
         nargs: usize,
         nresults: i32,
+        savedpc: usize,
     ) -> VmResult<Frame> {
-        self.check_call_depth()?;
+        let infos = self.exec.frames.len().saturating_add(1);
+        if infos >= self.limits.max_calls {
+            self.exec.pc = savedpc;
+            self.call_depth_exceeded(infos)?;
+        }
         // Slots are below `u32::MAX` (`Limits::max_stack_slots` is capped
         // there) and the rest are bytes, so these sums are exact.
         let numparams = usize::from(proto.numparams);
@@ -642,18 +647,20 @@ impl Core {
         let top = base.wrapping_add(maxstack);
         // As `enter_lua`, so the stack limit binds at the same depth; the
         // register window is physical only.
-        self.ensure_frame(
-            argtop
-                .wrapping_add(numparams)
-                .wrapping_add(maxstack)
-                .wrapping_add(MIN_STACK),
-            base,
-        )?;
+        let need = argtop
+            .wrapping_add(numparams)
+            .wrapping_add(maxstack)
+            .wrapping_add(MIN_STACK);
+        let physical = need.max(base.wrapping_add(crate::vm::WINDOW));
+        if physical > self.exec.stack.len() || need > self.limits.max_stack_slots {
+            self.exec.pc = savedpc;
+            self.ensure_frame(need, base)?;
+        }
         // `enter_lua` nils the missing parameters, then every register
         // above the parameters; for a fixed frame that is one range.
-        self.fill_nil(base.wrapping_add(nargs.min(numparams)), top.max(argtop));
+        self.fill_nil(base.wrapping_add(nargs.min(numparams)), top);
         if let Some(caller) = self.exec.frames.last_mut() {
-            caller.set_savedpc(self.exec.pc);
+            caller.set_savedpc(savedpc);
         }
         let frame = Frame::lua(func, base, top, nresults, id, proto_id);
         self.exec.frames.push(frame);

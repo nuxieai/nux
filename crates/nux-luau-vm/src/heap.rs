@@ -50,6 +50,7 @@
 //! loop holds the table (`reap_protos`: a load, a full collection from the
 //! host), always before the id is handed out again.
 
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
@@ -239,6 +240,92 @@ impl<T: Default> Arena<T> {
     }
 }
 
+/// Inline 2-slot upvalue storage for Lua and native closures, avoiding a heap
+/// allocation for the common 0/1/2-upvalue case.
+pub(crate) enum Upvals {
+    Inline { len: u8, vals: [Value; 2] },
+    Heap(Box<[Value]>),
+}
+
+impl Default for Upvals {
+    #[inline]
+    fn default() -> Upvals {
+        Upvals::Inline {
+            len: 0,
+            vals: [Value::Nil; 2],
+        }
+    }
+}
+
+impl Upvals {
+    #[inline]
+    pub(crate) fn nil(n: usize) -> Upvals {
+        if n <= 2 {
+            Upvals::Inline {
+                len: n as u8,
+                vals: [Value::Nil; 2],
+            }
+        } else {
+            Upvals::Heap(vec![Value::Nil; n].into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(src: &[Value]) -> Upvals {
+        match src {
+            [] => Upvals::default(),
+            [a] => Upvals::Inline {
+                len: 1,
+                vals: [*a, Value::Nil],
+            },
+            [a, b] => Upvals::Inline {
+                len: 2,
+                vals: [*a, *b],
+            },
+            _ => Upvals::Heap(Box::from(src)),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Upvals::Inline { len, .. } => usize::from(*len),
+            Upvals::Heap(b) => b.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[Value] {
+        match self {
+            Upvals::Inline { len, vals } => vals.get(..usize::from(*len)).unwrap_or(&[]),
+            Upvals::Heap(b) => b,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [Value] {
+        match self {
+            Upvals::Inline { len, vals } => vals.get_mut(..usize::from(*len)).unwrap_or(&mut []),
+            Upvals::Heap(b) => b,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, i: usize) -> Option<&Value> {
+        self.as_slice().get(i)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self, i: usize) -> Option<&mut Value> {
+        self.as_mut_slice().get_mut(i)
+    }
+}
+
 /// A Lua closure: a prototype, its environment and its upvalue slots. A
 /// slot holds the captured value itself (by-value capture, `LCT_VAL`) or
 /// `Value::UpRef` for a by-reference capture (`LCT_REF`).
@@ -246,7 +333,7 @@ impl<T: Default> Arena<T> {
 pub(crate) struct LuaClosure {
     pub(crate) proto_id: ProtoId,
     pub(crate) env: TableId,
-    pub(crate) upvals: Vec<Value>,
+    pub(crate) upvals: Upvals,
     /// Set on closures created at load time for `DUPCLOSURE` constants until
     /// their upvalues are first filled (C++ `preload`).
     pub(crate) preload: bool,
@@ -256,9 +343,9 @@ pub(crate) struct LuaClosure {
 pub(crate) struct NativeClosure {
     pub(crate) func: NativeFn,
     /// The debug name used in argument errors (C++ `debugname`).
-    pub(crate) name: Box<str>,
+    pub(crate) name: Cow<'static, str>,
     /// A builtin's upvalues (C++ `lua_pushcclosure` with `nup > 0`).
-    pub(crate) upvals: Box<[Value]>,
+    pub(crate) upvals: Upvals,
 }
 
 pub(crate) enum Function {
@@ -1411,6 +1498,24 @@ impl Heap {
         self.functions.get_mut(id.0)
     }
 
+    /// A function for an in-place change whose barrier is gated on `barrier`
+    /// (e.g., storing a value that may or may not be collectable, or clearing
+    /// a non-GC flag like `preload`).
+    #[inline]
+    pub(crate) fn function_mut_if(&mut self, id: FnId, barrier: bool) -> &mut Function {
+        if barrier {
+            self.barrier(GcRef::Function(id.0));
+        }
+        self.functions.get_mut(id.0)
+    }
+
+    /// Mutable access to a freshly allocated (guaranteed white) closure before
+    /// the next safepoint (`NEWCLOSURE`).
+    #[inline]
+    pub(crate) fn function_mut_unbarriered(&mut self, id: FnId) -> &mut Function {
+        self.functions.get_mut(id.0)
+    }
+
     #[inline]
     pub(crate) fn upval(&self, id: UpvalId) -> Upval {
         *self.upvals.get(id.0)
@@ -1874,7 +1979,7 @@ impl Heap {
                 let cost = if let Some(function) = functions.items.get(id as usize) {
                     match function {
                         Function::Lua(closure) => {
-                            for &v in &closure.upvals {
+                            for &v in closure.upvals.as_slice() {
                                 if v.is_collectable() {
                                     marker.mark_value(v);
                                 }
@@ -1883,7 +1988,7 @@ impl Heap {
                             marker.mark_proto(closure.proto_id);
                         }
                         Function::Native(native) => {
-                            for &v in &native.upvals {
+                            for &v in native.upvals.as_slice() {
                                 if v.is_collectable() {
                                     marker.mark_value(v);
                                 }

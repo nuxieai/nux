@@ -22,6 +22,7 @@
 //! The table library (`libs/table.rs`) builds on `new`, `resize_array`,
 //! `len`, `next_from`, `clear` and `max_number_key` here.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use crate::budget::Budget;
@@ -45,8 +46,16 @@ pub(crate) struct Node {
 }
 
 const ABOUNDARY_INVALID: u32 = u32::MAX;
+const TM_SLOT_NONE: u16 = u16::MAX;
 
-#[derive(Clone, Default)]
+/// Negative metamethod cache bits (`Table::tm_flags`). A set bit guarantees
+/// that the corresponding metamethod key is absent (or nil/dead) in `nodes`.
+pub(crate) const TM_FLAG_INDEX: u8 = 1 << 0;
+pub(crate) const TM_FLAG_NEWINDEX: u8 = 1 << 1;
+pub(crate) const TM_FLAG_NAMECALL: u8 = 1 << 2;
+pub(crate) const TM_FLAG_TOSTRING: u8 = 1 << 3;
+
+#[derive(Clone)]
 pub(crate) struct Table {
     /// Private, with `nodes`: the parts grow only through the methods that
     /// take a `Budget` (budget.rs, rule 2). `array_mut` lends a slice,
@@ -60,6 +69,12 @@ pub(crate) struct Table {
     /// all nil), or `ABOUNDARY_INVALID` once any hole or sparse element has
     /// been written. Fits in existing struct padding beside `readonly`/`safeenv`.
     aboundary: u32,
+    /// Cached node index of `"__index"` when this table is used as a metatable
+    /// (`TM_SLOT_NONE` when unpopulated). Always verified on hit.
+    tm_index_slot: Cell<u16>,
+    /// Negative cache of absent metamethods (`TM_FLAG_*`), cleared on any
+    /// string-key write to `nodes`.
+    tm_flags: Cell<u8>,
     pub(crate) readonly: bool,
     /// C++ `safeenv`: imports and builtin fast paths may assume the
     /// environment's library functions are the original ones.
@@ -68,6 +83,23 @@ pub(crate) struct Table {
     /// references (`Value::is_collectable`), so `Table::trace` skips the
     /// array scan in O(1) and `copy_table_array_slice` can skip barriers.
     pub(crate) has_gc_array: bool,
+}
+
+impl Default for Table {
+    fn default() -> Table {
+        Table {
+            array: Vec::new(),
+            nodes: Vec::new(),
+            lastfree: 0,
+            meta: None,
+            aboundary: 0,
+            tm_index_slot: Cell::new(TM_SLOT_NONE),
+            tm_flags: Cell::new(0),
+            readonly: false,
+            safeenv: false,
+            has_gc_array: false,
+        }
+    }
 }
 
 /// Why a raw store failed.
@@ -469,6 +501,8 @@ impl Table {
     fn set_sizenode(&mut self, n: usize) {
         self.nodes = vec![Node::default(); n];
         self.lastfree = n;
+        self.tm_index_slot.set(TM_SLOT_NONE);
+        self.tm_flags.set(0);
     }
 
     #[inline]
@@ -522,10 +556,13 @@ impl Table {
             .map_or(Value::Nil, |n| n.val)
     }
 
-    /// String lookup accelerated by a per-instruction inline slot cache.
+    /// String lookup accelerated by a per-instruction inline slot cache, with
+    /// an inline single-probe miss on the key's main position so absent keys
+    /// on non-colliding chains never leave the fast path.
     #[inline(always)]
     pub(crate) fn get_str_cached(&self, key: StrId, cache: Option<&AtomicU16>) -> Value {
-        if self.nodes.is_empty() {
+        let len = self.nodes.len();
+        if len == 0 {
             return Value::Nil;
         }
         if let Some(slot) = cache {
@@ -538,7 +575,72 @@ impl Table {
                 return node.val;
             }
         }
+        let mp = hash_str(key) & len.wrapping_sub(1);
+        if let Some(node) = self.nodes.get(mp) {
+            if let Value::String(s) = node.key
+                && s == key
+                && !node.dead
+            {
+                if let (Some(slot), Ok(idx)) = (cache, u16::try_from(mp)) {
+                    slot.store(idx, Ordering::Relaxed);
+                }
+                return node.val;
+            }
+            if node.next == 0 {
+                return Value::Nil;
+            }
+        }
         self.get_str_cached_miss(key, cache)
+    }
+
+    /// `__index` lookup on a metatable accelerated by `tm_index_slot` and
+    /// `TM_FLAG_INDEX`.
+    #[inline(always)]
+    pub(crate) fn get_str_hint(&self, key: StrId) -> Value {
+        if self.nodes.is_empty() || (self.tm_flags.get() & TM_FLAG_INDEX) != 0 {
+            return Value::Nil;
+        }
+        let idx = usize::from(self.tm_index_slot.get());
+        if let Some(node) = self.nodes.get(idx)
+            && let Value::String(s) = node.key
+            && s == key
+            && !node.dead
+        {
+            if !node.val.is_nil() {
+                return node.val;
+            }
+            self.tm_flags.set(self.tm_flags.get() | TM_FLAG_INDEX);
+            return Value::Nil;
+        }
+        self.get_str_hint_miss(key)
+    }
+
+    #[inline(never)]
+    fn get_str_hint_miss(&self, key: StrId) -> Value {
+        if let Some(i) = self.find_str(key)
+            && let Some(node) = self.nodes.get(i)
+            && !node.val.is_nil()
+        {
+            if let Ok(idx) = u16::try_from(i) {
+                self.tm_index_slot.set(idx);
+            }
+            return node.val;
+        }
+        self.tm_flags.set(self.tm_flags.get() | TM_FLAG_INDEX);
+        Value::Nil
+    }
+
+    /// Metamethod lookup with negative caching under `flag` (`TM_FLAG_*`).
+    #[inline(always)]
+    pub(crate) fn get_tm_cached(&self, key: StrId, flag: u8) -> Value {
+        if self.nodes.is_empty() || (self.tm_flags.get() & flag) != 0 {
+            return Value::Nil;
+        }
+        let v = self.get_str(key);
+        if v.is_nil() {
+            self.tm_flags.set(self.tm_flags.get() | flag);
+        }
+        v
     }
 
     #[inline(never)]
@@ -605,6 +707,9 @@ impl Table {
         }
         if let Some(slot) = self.hash_slot_mut(key) {
             *slot = val;
+            if matches!(key, Value::String(_)) {
+                self.tm_flags.set(0);
+            }
             return Ok(());
         }
         let key = Self::new_key(key)?;
@@ -657,6 +762,9 @@ impl Table {
             && (!entry.is_nil() || no_meta)
         {
             *entry = val;
+            if matches!(key, Value::String(_)) {
+                self.tm_flags.set(0);
+            }
             return true;
         }
         false
@@ -704,6 +812,7 @@ impl Table {
                 && (!node.val.is_nil() || no_meta)
             {
                 node.val = val;
+                self.tm_flags.set(0);
                 return true;
             }
         }
@@ -717,6 +826,7 @@ impl Table {
             && (!node.val.is_nil() || no_meta)
         {
             node.val = val;
+            self.tm_flags.set(0);
             return true;
         }
         false
@@ -757,6 +867,9 @@ impl Table {
         }
         if let Some(node) = self.find_node(key).and_then(|i| self.nodes.get_mut(i)) {
             node.val = val;
+            if matches!(key, Value::String(_)) {
+                self.tm_flags.set(0);
+            }
             return Ok(());
         }
         if !self.insert_node(key, val) {
@@ -855,6 +968,9 @@ impl Table {
             node.key = key;
             node.val = val;
             node.dead = false;
+        }
+        if matches!(key, Value::String(_)) {
+            self.tm_flags.set(0);
         }
         true
     }
@@ -1115,6 +1231,8 @@ impl Table {
     pub(crate) fn clear(&mut self) {
         self.aboundary = 0;
         self.has_gc_array = false;
+        self.tm_index_slot.set(TM_SLOT_NONE);
+        self.tm_flags.set(0);
         self.array.fill(Value::Nil);
         self.nodes.fill(Node::default());
         self.lastfree = self.nodes.len();
@@ -1365,5 +1483,48 @@ mod tests {
         t.trace(false, false, |_| visited = visited.saturating_add(1));
         assert_eq!(visited, 0);
         assert!(!t.has_gc_array);
+    }
+
+    #[test]
+    fn tm_flags_and_hint_invalidate_on_nil_dead_clear_and_reinsert() {
+        let mut budget = Budget::new(None);
+        let mut mt = Table::new(0, 4);
+        let k_index = crate::value::StrId::new(1, b"__index");
+        let k_namecall = crate::value::StrId::new(2, b"__namecall");
+
+        // Initially absent -> negative flags populated.
+        assert!(mt.get_str_hint(k_index).is_nil());
+        assert_ne!(mt.tm_flags.get() & super::TM_FLAG_INDEX, 0);
+        assert!(
+            mt.get_tm_cached(k_namecall, super::TM_FLAG_NAMECALL)
+                .is_nil()
+        );
+        assert_ne!(mt.tm_flags.get() & super::TM_FLAG_NAMECALL, 0);
+
+        // Insert `__index` -> negative bit cleared, hint caches slot.
+        let v1 = Value::Table(crate::value::TableId(7));
+        assert!(mt.set(Value::String(k_index), v1, &mut budget).is_ok());
+        assert!(mt.get_str_hint(k_index).raw_eq(v1));
+        assert_ne!(mt.tm_index_slot.get(), super::TM_SLOT_NONE);
+
+        // Overwrite `__index` to nil via `set_live_str_slot_cached` -> returns nil.
+        assert!(mt.set_live_str_slot_cached(k_index, Value::Nil, None));
+        assert!(mt.get_str_hint(k_index).is_nil());
+        assert_ne!(mt.tm_flags.get() & super::TM_FLAG_INDEX, 0);
+
+        // GC trace marks the nil entry dead; re-inserting must find the new slot.
+        mt.trace(false, false, |_| {});
+        let v2 = Value::Table(crate::value::TableId(9));
+        assert!(mt.set(Value::String(k_index), v2, &mut budget).is_ok());
+        assert!(mt.get_str_hint(k_index).raw_eq(v2));
+
+        // Clear resets hint and flags cleanly.
+        mt.clear();
+        assert!(mt.get_str_hint(k_index).is_nil());
+        assert!(mt.set(Value::String(k_namecall), v2, &mut budget).is_ok());
+        assert!(
+            mt.get_tm_cached(k_namecall, super::TM_FLAG_NAMECALL)
+                .raw_eq(v2)
+        );
     }
 }

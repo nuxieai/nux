@@ -22,8 +22,10 @@ pub(crate) mod table;
 pub(crate) mod utf8;
 pub(crate) mod vector;
 
+use std::borrow::Cow;
+
 use crate::error::{Throw, VmResult};
-use crate::heap::{Function, NativeClosure};
+use crate::heap::{Function, NativeClosure, Upvals};
 use crate::native::{Args, NativeFn};
 use crate::value::{StrId, TableId, Value};
 use crate::vm::Core;
@@ -184,14 +186,14 @@ impl Core {
     /// A native closure value.
     pub(crate) fn new_builtin(
         &mut self,
-        name: &str,
+        name: &'static str,
         f: NativeFn,
         upvals: &[Value],
     ) -> VmResult<Value> {
         let id = self.heap.new_function(Function::Native(NativeClosure {
             func: f,
-            name: Box::from(name),
-            upvals: Box::from(upvals),
+            name: Cow::Borrowed(name),
+            upvals: Upvals::from_slice(upvals),
         }))?;
         Ok(Value::Function(id))
     }
@@ -228,7 +230,7 @@ impl Core {
     pub(crate) fn register_builtins(
         &mut self,
         table: TableId,
-        functions: &[(&str, NativeFn)],
+        functions: &[(&'static str, NativeFn)],
     ) -> VmResult<()> {
         for &(name, f) in functions {
             let v = self.new_builtin(name, f, &[])?;
@@ -241,7 +243,7 @@ impl Core {
     pub(crate) fn open_lib(
         &mut self,
         name: &str,
-        functions: &[(&str, NativeFn)],
+        functions: &[(&'static str, NativeFn)],
     ) -> VmResult<TableId> {
         let t = self.new_table(0, functions.len())?;
         self.register_builtins(t, functions)?;

@@ -310,6 +310,9 @@ pub struct Core {
     tm_names: Vec<StrId>,
     /// The interned type names, in `Value::type_index` order (GC roots).
     type_names: Vec<StrId>,
+    /// The 6 vector component keys (`x`, `X`, `y`, `Y`, `z`, `Z`), interned
+    /// once and rooted so `GETTABLEKS` compares `StrId`s directly.
+    pub(crate) vec_keys: [StrId; 6],
     /// The running thread and the main thread.
     pub(crate) current: ThreadId,
     pub(crate) main_thread: ThreadId,
@@ -398,6 +401,14 @@ impl Core {
         for name in crate::value::TYPE_NAMES {
             type_names.push(heap.intern(name.as_bytes())?);
         }
+        let vec_keys = [
+            heap.intern(b"x")?,
+            heap.intern(b"X")?,
+            heap.intern(b"y")?,
+            heap.intern(b"Y")?,
+            heap.intern(b"z")?,
+            heap.intern(b"Z")?,
+        ];
         // The main thread's initial stack, an external buffer like every
         // thread stack (budget.rs, rule 4).
         heap.charge_external(INITIAL_STACK.saturating_mul(16))?;
@@ -421,6 +432,7 @@ impl Core {
             vector_meta: None,
             tm_names,
             type_names,
+            vec_keys,
             current: main_thread,
             main_thread,
             frameless: 0,
@@ -582,10 +594,17 @@ impl Core {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn fill_nil(&mut self, from: usize, to: usize) {
         let to = to.min(self.exec.stack.len());
         if let Some(slots) = self.exec.stack.get_mut(from..to) {
-            slots.fill(Value::Nil);
+            if slots.len() <= 16 {
+                for slot in slots {
+                    *slot = Value::Nil;
+                }
+            } else {
+                slots.fill(Value::Nil);
+            }
         }
     }
 
@@ -892,7 +911,15 @@ impl Core {
     /// C++ `fasttm`: the metamethod in `mt`, if present and not nil.
     #[inline]
     pub(crate) fn fast_tm(&self, mt: Option<TableId>, tm: Tm) -> Option<Value> {
-        let v = self.heap.table(mt?).get_str(self.tm(tm));
+        let table = self.heap.table(mt?);
+        let key = self.tm(tm);
+        let v = match tm {
+            Tm::Index => table.get_str_hint(key),
+            Tm::NewIndex => table.get_tm_cached(key, crate::table::TM_FLAG_NEWINDEX),
+            Tm::NameCall => table.get_tm_cached(key, crate::table::TM_FLAG_NAMECALL),
+            Tm::ToString => table.get_tm_cached(key, crate::table::TM_FLAG_TOSTRING),
+            _ => table.get_str(key),
+        };
         if v.is_nil() { None } else { Some(v) }
     }
 

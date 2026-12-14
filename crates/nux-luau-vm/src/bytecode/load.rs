@@ -18,7 +18,7 @@ use super::tag::{
 use super::verify::verify;
 use super::{LineInfo, Proto, VERSION_MAX, VERSION_MIN};
 use crate::error::{Error, ErrorKind, LoadError};
-use crate::heap::{Function, LuaClosure, MEMORY_ERROR_MESSAGE};
+use crate::heap::{Function, LuaClosure, MEMORY_ERROR_MESSAGE, Upvals};
 use crate::table::TableError;
 use crate::value::{FnId, ProtoId, StrId, TableId, Value};
 use crate::vm::Core;
@@ -254,7 +254,7 @@ pub(crate) fn load(
     let closure = LuaClosure {
         proto_id: main_id,
         env,
-        upvals: Vec::new(),
+        upvals: Upvals::default(),
         preload: false,
     };
     vm.heap
@@ -360,7 +360,7 @@ fn read_proto(
                 let closure = LuaClosure {
                     proto_id,
                     env,
-                    upvals: vec![Value::Nil; nups],
+                    upvals: Upvals::nil(nups),
                     preload: nups > 0,
                 };
                 Value::Function(

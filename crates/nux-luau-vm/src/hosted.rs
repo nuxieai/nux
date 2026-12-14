@@ -17,9 +17,11 @@
 //! native, the core lists `(id, data)` ([`Heap::take_freed_natives`](crate::heap::Heap::take_freed_natives)) for
 //! the host to release.
 
+use std::borrow::Cow;
+
 use crate::call::{CallMode, Exit, Flow, HostCall};
 use crate::error::{Error, ErrorKind, Throw, VmResult};
-use crate::heap::{Function, NativeClosure};
+use crate::heap::{Function, NativeClosure, Upvals};
 use crate::host::{CallStatus, HostError, HostedCtx};
 use crate::limits::Limits;
 use crate::meta::Meta;
@@ -736,8 +738,8 @@ impl Core {
     pub(crate) fn new_host_closure(&mut self, name: &str, func: NativeFn) -> VmResult<FnId> {
         self.heap.new_function(Function::Native(NativeClosure {
             func,
-            name: Box::from(name),
-            upvals: Box::default(),
+            name: Cow::Owned(name.to_owned()),
+            upvals: Upvals::default(),
         }))
     }
 }
