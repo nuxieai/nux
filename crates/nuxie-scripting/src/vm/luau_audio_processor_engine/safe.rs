@@ -314,6 +314,33 @@ impl SafeProcessor {
         hard_blocks: u32,
         memory_limit: usize,
     ) -> Result<Self, String> {
+        Self::new_with_hash_seed(
+            shared,
+            name,
+            modules,
+            input,
+            sample_rate,
+            channels,
+            max_frames,
+            hard_blocks,
+            memory_limit,
+            nuxie_runtime::host_entropy_seed(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_hash_seed(
+        shared: Arc<Shared>,
+        name: String,
+        modules: BTreeMap<String, Arc<[u8]>>,
+        input: SharedValue,
+        sample_rate: u32,
+        channels: u32,
+        max_frames: u32,
+        hard_blocks: u32,
+        memory_limit: usize,
+        hash_seed: Option<(u64, u64)>,
+    ) -> Result<Self, String> {
         // The execution deadlines below read the host clock; without the browser
         // audio host they could never expire, so processor code never runs.
         #[cfg(target_arch = "wasm32")]
@@ -344,6 +371,7 @@ impl SafeProcessor {
         };
         let limits = Limits {
             max_memory_bytes: Some(memory_limit),
+            hash_seed,
             ..Limits::default()
         };
         let mut vm = HostedVm::with_host(limits, host)

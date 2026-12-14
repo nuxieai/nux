@@ -81,6 +81,9 @@ test('host retirement revokes imported PCM leases without a worklet acknowledgme
         assert.equal(references(),3); // owner plus both queued input occurrences
         await settle();
         const node=nodes.at(-1),message=node.messages.find(m=>m.kind==='start');
+        assert.equal(Array.isArray(message.request.hashSeed),true);
+        assert.equal(message.request.hashSeed.length,4);
+        assert.equal(message.request.hashSeed.every(w=>Number.isInteger(w)&&w>=0&&w<=0xffffffff),true);
         lane.import(message.shared);lane.retain(ring); // duplicate input occurrence
         assert.equal(references(),3); // lane borrows, never adds an irrevocable hold
         node.port.onmessage({data:{id:p.id,kind:'running'}});

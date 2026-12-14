@@ -77,7 +77,24 @@ impl BrowserKernel {
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
             .ok_or("invalid memoryLimit")?;
-        let processor = Processor::new(
+        let hash_seed = match value.get("hashSeed") {
+            Some(Value::Array(words)) if words.len() == 4 => {
+                let mut parsed = [0u32; 4];
+                for (slot, word) in parsed.iter_mut().zip(words.iter()) {
+                    *slot = word
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or("invalid hashSeed")?;
+                }
+                let [w0, w1, w2, w3] = parsed;
+                let k0 = u64::from(w0) | (u64::from(w1) << 32);
+                let k1 = u64::from(w2) | (u64::from(w3) << 32);
+                Some((k0, k1))
+            }
+            Some(_) => return Err("invalid hashSeed".into()),
+            None => nuxie_runtime::host_entropy_seed(),
+        };
+        let processor = Processor::new_with_hash_seed(
             Arc::new(Shared::new(RUNNING)),
             name,
             modules,
@@ -87,6 +104,7 @@ impl BrowserKernel {
             max_frames,
             hard_blocks,
             memory_limit,
+            hash_seed,
         )?;
         Ok(Self { processor, output })
     }

@@ -90,6 +90,12 @@ export function createAudioHost(kernelURL,options={}) {
         if(!Number.isInteger(format.channels)||format.channels<1||format.channels>32||!Number.isInteger(format.maxFrames)||format.maxFrames<1||format.maxFrames>1024)throw Error('invalid audio processor format');
         return format;
     }
+    function hashSeed() {
+        const words=new Uint32Array(4);
+        if(globalThis.crypto?.getRandomValues)globalThis.crypto.getRandomValues(words);
+        else for(let i=0;i<4;i++)words[i]=(Math.random()*0x100000000)>>>0;
+        return Array.from(words);
+    }
     function call(r) {
         if(!r.op.startsWith('processor.'))return shared.call(r);
         const action=r.op.slice(10);
@@ -107,7 +113,7 @@ export function createAudioHost(kernelURL,options={}) {
             const format=processorFormat(o,r.format);
             const holds=r.input?.holds??[];holds.forEach(h=>shared.get(h));holds.forEach(h=>shared.retain(h));
             const id=nextId++,p={id,generation:o.generation,state:'starting',error:null,logs:[],logBytes:0,holds,owner:r.owner};processors.set(id,p);
-            const request={...r,format};delete request.op;
+            const request={...r,format,hashSeed:r.hashSeed??hashSeed()};delete request.op;
             o.ready.then(module=>{
                 if(!module||p.state!=='starting'||disposed||o.ended||output!==o)return;
                 o.node.port.postMessage({kind:'start',id,module,shared:shared.export(holds),request});
