@@ -22,11 +22,12 @@ use std::sync::atomic::AtomicU16;
 use crate::bytecode::{insn_a, insn_b, insn_c, insn_d, insn_e, insn_op, op};
 use crate::call::{CallMode, Exit, Flow, Wait};
 use crate::error::VmResult;
-use crate::heap::{Function, Heap, LuaClosure, Upval};
+use crate::heap::{Function, LuaClosure, Upval, Upvals};
 use crate::hosted::Dispatch;
 use crate::meta::{Arith, ConcatStep, Meta, MetaCall, Post};
 use crate::native::NativeFn;
-use crate::value::{FnId, LU_TAG_ITERATOR, StrId, TableId, UdId, Value};
+use crate::table::TM_FLAG_NAMECALL;
+use crate::value::{FnId, LU_TAG_ITERATOR, ProtoId, StrId, TableId, UdId, Value};
 use crate::vm::{Core, Frame, MIN_STACK, WINDOW};
 
 /// The rest of an instruction that waits on a metamethod call: where its
@@ -90,13 +91,19 @@ fn number(v: Value) -> f64 {
     }
 }
 
-#[inline]
-fn vector_component_str(heap: &Heap, v: [f32; 3], key: StrId) -> Option<f64> {
-    let index = match heap.str_bytes(key) {
-        [c] => usize::from((c | b' ').checked_sub(b'x')?),
-        _ => return None,
-    };
-    v.get(index).map(|&c| f64::from(c))
+#[inline(always)]
+fn vector_component_id(vec_keys: [StrId; 6], v: [f32; 3], key: StrId) -> Option<f64> {
+    let [kx, k_upper_x, ky, k_upper_y, kz, k_upper_z] = vec_keys;
+    let [vx, vy, vz] = v;
+    if key == kx || key == k_upper_x {
+        Some(f64::from(vx))
+    } else if key == ky || key == k_upper_y {
+        Some(f64::from(vy))
+    } else if key == kz || key == k_upper_z {
+        Some(f64::from(vz))
+    } else {
+        None
+    }
 }
 
 impl Core {
@@ -107,7 +114,7 @@ impl Core {
         let Value::String(key) = key else {
             return None;
         };
-        vector_component_str(&self.heap, v, key)
+        vector_component_id(self.vec_keys, v, key)
     }
 
     /// The `GETTABLEKS` direct-field read: `Some` when `ud`'s tag has
@@ -480,6 +487,8 @@ impl Core {
         // the loop runs adds one, but a newer table is picked up anyway.
         let mut protos = std::sync::Arc::clone(self.heap.proto_table());
         let tm_index = self.tm(crate::vm::Tm::Index);
+        let tm_namecall = self.tm(crate::vm::Tm::NameCall);
+        let vec_keys = self.vec_keys;
         'frame: loop {
             let Some(frame) = self.exec.frames.last() else {
                 return Ok(Exit::Returned);
@@ -508,21 +517,23 @@ impl Core {
             let mut code: &[u32] = &proto.code;
             let mut ic: &[AtomicU16] = &proto.ic;
             let mut k: &[Value] = &proto.k;
+            let mut children: &[ProtoId] = &proto.children;
 
-            // Switches the locals to frame `$frame` running `$proto` from
-            // `$pc`.
+            // Switches the locals to frame `$frame` running `$proto` with
+            // environment `$env` from `$pc`.
             macro_rules! switch_to {
-                ($frame:expr, $proto:expr, $pc:expr) => {{
+                ($frame:expr, $proto:expr, $env:expr, $pc:expr) => {{
                     let frame: Frame = $frame;
                     let proto = $proto;
                     closure = frame.closure;
-                    env_id = self.closure_env(closure);
+                    env_id = $env;
                     base = frame.base();
                     frame_top = frame.top();
                     pc = $pc;
                     code = &proto.code;
                     ic = &proto.ic;
                     k = &proto.k;
+                    children = &proto.children;
                 }};
             }
             // The running frame (the frame on top) as it is stored.
@@ -632,14 +643,114 @@ impl Core {
                     self.exec.pc = pc
                 };
             }
-            // An arithmetic register arm: numbers in the window, anything
-            // else a tail (`Core::arith_tail`: vectors first, then string
-            // coercion, a metamethod or an error).
-            macro_rules! arith {
+            // Arithmetic register arms:
+            // - `arith_num!`: numbers only (`MOD`, `POW`, `MODK`).
+            // - `arith_vv!`: numbers + vector-vector (`ADD`, `SUB`, `ADDK`, `SUBK`, `SUBRK`).
+            // - `arith_vvn!`: numbers + vector-vector + vector-number + number-vector (`MUL`, `DIV`, ...).
+            // - `arith_idiv!`: same operands as `arith_vvn!` for `IDIV` / `IDIVK`.
+            macro_rules! arith_num {
                 ($insn:ident, $a:ident, $op:expr, $x:expr, $y:expr) => {{
                     if let (Value::Number(p), Value::Number(q)) = ($x, $y) {
                         set_r!($a, Value::Number($op.number(p, q)));
                         continue;
+                    }
+                    sync_pc!();
+                    if !self.arith_tail($insn, k, pc)? {
+                        continue 'frame;
+                    }
+                }};
+            }
+            macro_rules! arith_vv {
+                ($insn:ident, $a:ident, $op:tt, $x:expr, $y:expr) => {{
+                    match ($x, $y) {
+                        (Value::Number(p), Value::Number(q)) => {
+                            set_r!($a, Value::Number(p $op q));
+                            continue;
+                        }
+                        (Value::Vector([x0, y0, z0]), Value::Vector([x1, y1, z1])) => {
+                            set_r!($a, Value::Vector([x0 $op x1, y0 $op y1, z0 $op z1]));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    sync_pc!();
+                    if !self.arith_tail($insn, k, pc)? {
+                        continue 'frame;
+                    }
+                }};
+            }
+            macro_rules! arith_vvn {
+                ($insn:ident, $a:ident, $op:tt, $x:expr, $y:expr) => {{
+                    match ($x, $y) {
+                        (Value::Number(p), Value::Number(q)) => {
+                            set_r!($a, Value::Number(p $op q));
+                            continue;
+                        }
+                        (Value::Vector([x0, y0, z0]), Value::Vector([x1, y1, z1])) => {
+                            set_r!($a, Value::Vector([x0 $op x1, y0 $op y1, z0 $op z1]));
+                            continue;
+                        }
+                        (Value::Vector([x0, y0, z0]), Value::Number(n)) => {
+                            let n = n as f32;
+                            set_r!($a, Value::Vector([x0 $op n, y0 $op n, z0 $op n]));
+                            continue;
+                        }
+                        (Value::Number(n), Value::Vector([x0, y0, z0])) => {
+                            let n = n as f32;
+                            set_r!($a, Value::Vector([n $op x0, n $op y0, n $op z0]));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    sync_pc!();
+                    if !self.arith_tail($insn, k, pc)? {
+                        continue 'frame;
+                    }
+                }};
+            }
+            macro_rules! arith_idiv {
+                ($insn:ident, $a:ident, $x:expr, $y:expr) => {{
+                    match ($x, $y) {
+                        (Value::Number(p), Value::Number(q)) => {
+                            set_r!($a, Value::Number((p / q).floor()));
+                            continue;
+                        }
+                        (Value::Vector([x0, y0, z0]), Value::Vector([x1, y1, z1])) => {
+                            set_r!(
+                                $a,
+                                Value::Vector([
+                                    (x0 / x1).floor(),
+                                    (y0 / y1).floor(),
+                                    (z0 / z1).floor(),
+                                ])
+                            );
+                            continue;
+                        }
+                        (Value::Vector([x0, y0, z0]), Value::Number(n)) => {
+                            let n = n as f32;
+                            set_r!(
+                                $a,
+                                Value::Vector([
+                                    (x0 / n).floor(),
+                                    (y0 / n).floor(),
+                                    (z0 / n).floor(),
+                                ])
+                            );
+                            continue;
+                        }
+                        (Value::Number(n), Value::Vector([x0, y0, z0])) => {
+                            let n = n as f32;
+                            set_r!(
+                                $a,
+                                Value::Vector([
+                                    (n / x0).floor(),
+                                    (n / y0).floor(),
+                                    (n / z0).floor(),
+                                ])
+                            );
+                            continue;
+                        }
+                        _ => {}
                     }
                     sync_pc!();
                     if !self.arith_tail($insn, k, pc)? {
@@ -1001,7 +1112,8 @@ impl Core {
                                 }
                             },
                             _ => {
-                                if let Function::Lua(c) = self.heap.function_mut(closure)
+                                if let Function::Lua(c) =
+                                    self.heap.function_mut_if(closure, v.is_collectable())
                                     && let Some(slot) = c.upvals.get_mut(usize::from(b))
                                 {
                                     *slot = v;
@@ -1015,14 +1127,41 @@ impl Core {
                         self.close_upvals(base.saturating_add(usize::from(a)));
                     }
                     op::GETIMPORT => {
+                        let insn_pc = pc.wrapping_sub(1);
                         let kv = kst!(insn_d(insn));
-                        if !kv.is_nil() && self.heap.table(env_id).safeenv {
+                        let env_tbl = self.heap.table(env_id);
+                        if !kv.is_nil() && env_tbl.safeenv {
                             set_r!(a, kv);
                             pc = pc.saturating_add(1);
                             continue;
                         }
-                        sync_pc!();
                         let aux = aux!();
+                        if self.limits.max_meta_chain > 0 {
+                            let count = aux >> 30;
+                            if count == 1
+                                && let Value::String(k0) = kst!(import_key(aux, 0))
+                            {
+                                let v = env_tbl.get_str_cached(k0, ic.get(insn_pc));
+                                if !v.is_nil() {
+                                    set_r!(a, v);
+                                    pc = pc.saturating_add(1);
+                                    continue;
+                                }
+                            } else if count == 2
+                                && let Value::String(k0) = kst!(import_key(aux, 0))
+                                && let Value::Table(t1) =
+                                    env_tbl.get_str_cached(k0, ic.get(insn_pc))
+                                && let Value::String(k1) = kst!(import_key(aux, 1))
+                            {
+                                let v = self.heap.table(t1).get_str_cached(k1, ic.get(pc));
+                                if !v.is_nil() {
+                                    set_r!(a, v);
+                                    pc = pc.saturating_add(1);
+                                    continue;
+                                }
+                            }
+                        }
+                        sync_pc!();
                         pc = pc.saturating_add(1);
                         // C++ `luaV_getimport` with `propagatenil` false.
                         match self.import_steps(k, aux, 0, Value::Table(env_id))? {
@@ -1121,20 +1260,37 @@ impl Core {
                                             pc = pc.saturating_add(1);
                                             continue;
                                         }
-                                        Some(mt) => {
-                                            if self.limits.max_meta_chain > 1
-                                                && let Value::Table(idx_t) =
-                                                    self.heap.table(mt).get_str(tm_index)
-                                            {
-                                                let mv = self
-                                                    .heap
-                                                    .table(idx_t)
-                                                    .get_str_cached(key_id, ic.get(pc));
-                                                if !mv.is_nil() {
-                                                    set_r!(a, mv);
-                                                    pc = pc.saturating_add(1);
-                                                    continue;
+                                        Some(mut cur_mt) => {
+                                            let mut resolved = None;
+                                            for _ in 1..self.limits.max_meta_chain.min(4) {
+                                                let idx =
+                                                    self.heap.table(cur_mt).get_str_hint(tm_index);
+                                                match idx {
+                                                    Value::Nil => {
+                                                        resolved = Some(Value::Nil);
+                                                        break;
+                                                    }
+                                                    Value::Table(idx_t) => {
+                                                        let next_tbl = self.heap.table(idx_t);
+                                                        let mv = next_tbl
+                                                            .get_str_cached(key_id, ic.get(pc));
+                                                        if !mv.is_nil() {
+                                                            resolved = Some(mv);
+                                                            break;
+                                                        }
+                                                        let Some(next_mt) = next_tbl.meta else {
+                                                            resolved = Some(Value::Nil);
+                                                            break;
+                                                        };
+                                                        cur_mt = next_mt;
+                                                    }
+                                                    _ => break,
                                                 }
+                                            }
+                                            if let Some(mv) = resolved {
+                                                set_r!(a, mv);
+                                                pc = pc.saturating_add(1);
+                                                continue;
                                             }
                                             missed = Some(t);
                                         }
@@ -1143,7 +1299,7 @@ impl Core {
                                 Value::Vector(vec) => {
                                     // C++ GETTABLEKS reads x/y/z (either case)
                                     // before any metatable.
-                                    if let Some(x) = vector_component_str(&self.heap, vec, key_id) {
+                                    if let Some(x) = vector_component_id(vec_keys, vec, key_id) {
                                         set_r!(a, Value::Number(x));
                                         pc = pc.saturating_add(1);
                                         continue;
@@ -1251,62 +1407,101 @@ impl Core {
                         sync_pc!();
                         let Some(&child_id) = usize::try_from(insn_d(insn))
                             .ok()
-                            .and_then(|i| protos.get(top_frame!().lua_proto()).children.get(i))
+                            .and_then(|i| children.get(i))
                         else {
                             return Err(self.runtime_error("invalid child prototype"));
                         };
                         let nups = usize::from(protos.get(child_id).nups);
-                        let env = self.closure_env(closure);
                         let closure_value = LuaClosure {
                             proto_id: child_id,
-                            env,
-                            upvals: vec![Value::Nil; nups],
+                            env: env_id,
+                            upvals: Upvals::nil(nups),
                             preload: false,
                         };
                         let f = self.heap.new_function(Function::Lua(closure_value))?;
                         // As upstream: the closure is in its register before the
                         // captures run, so a local function that captures itself
-                        // by value sees itself.
+                        // by value sees itself and stays rooted across `find_upval`.
                         set_reg!(a, Value::Function(f));
-                        for ui in 0..nups {
-                            let capture = aux!();
-                            pc = pc.saturating_add(1);
-                            let ub = insn_b(capture);
-                            let uv = match insn_a(capture) {
-                                CAPTURE_VAL => reg!(ub),
-                                CAPTURE_REF => Value::UpRef(
-                                    self.find_upval(base.saturating_add(usize::from(ub)))?,
-                                ),
-                                _ => self.closure_upval_raw(closure, usize::from(ub)),
-                            };
-                            if let Some(slot) = self.closure_upval_slot(f, ui) {
-                                *slot = uv;
+                        if nups > 0 {
+                            if nups <= 8 {
+                                let mut captured = [Value::Nil; 8];
+                                for ui in 0..nups {
+                                    let capture = aux!();
+                                    pc = pc.saturating_add(1);
+                                    let ub = insn_b(capture);
+                                    let uv = match insn_a(capture) {
+                                        CAPTURE_VAL => reg!(ub),
+                                        CAPTURE_REF => Value::UpRef(
+                                            self.find_upval(base.saturating_add(usize::from(ub)))?,
+                                        ),
+                                        _ => self.closure_upval_raw(closure, usize::from(ub)),
+                                    };
+                                    if let Some(slot) = captured.get_mut(ui) {
+                                        *slot = uv;
+                                    }
+                                }
+                                if let Function::Lua(c) = self.heap.function_mut_unbarriered(f)
+                                    && let (Some(dst), Some(src)) = (
+                                        c.upvals.as_mut_slice().get_mut(..nups),
+                                        captured.get(..nups),
+                                    )
+                                {
+                                    dst.copy_from_slice(src);
+                                }
+                            } else {
+                                for ui in 0..nups {
+                                    let capture = aux!();
+                                    pc = pc.saturating_add(1);
+                                    let ub = insn_b(capture);
+                                    let uv = match insn_a(capture) {
+                                        CAPTURE_VAL => reg!(ub),
+                                        CAPTURE_REF => Value::UpRef(
+                                            self.find_upval(base.saturating_add(usize::from(ub)))?,
+                                        ),
+                                        _ => self.closure_upval_raw(closure, usize::from(ub)),
+                                    };
+                                    if let Function::Lua(c) = self.heap.function_mut_unbarriered(f)
+                                        && let Some(slot) = c.upvals.get_mut(ui)
+                                    {
+                                        *slot = uv;
+                                    }
+                                }
                             }
                         }
                         self.safepoint();
                     }
                     op::DUPCLOSURE => {
+                        let kv = kst!(insn_d(insn));
+                        if let Value::Function(kid) = kv
+                            && let Function::Lua(kc) = self.heap.function(kid)
+                            && kc.env == env_id
+                            && kc.upvals.is_empty()
+                            && !kc.preload
+                        {
+                            set_r!(a, Value::Function(kid));
+                            continue;
+                        }
                         sync_pc!();
-                        let Value::Function(kid) = kst!(insn_d(insn)) else {
+                        let Value::Function(kid) = kv else {
                             return Err(self.runtime_error("invalid closure constant"));
                         };
-                        let (kproto_id, kenv, nups) = match self.heap.function(kid) {
-                            Function::Lua(kc) => (kc.proto_id, kc.env, kc.upvals.len()),
+                        let (kproto_id, kenv, nups, kpreload) = match self.heap.function(kid) {
+                            Function::Lua(kc) => (kc.proto_id, kc.env, kc.upvals.len(), kc.preload),
                             Function::Native(_) => {
                                 return Err(self.runtime_error("invalid closure constant"));
                             }
                         };
-                        let env = self.closure_env(closure);
                         let fresh = |vm: &mut Core| {
                             let c = LuaClosure {
                                 proto_id: kproto_id,
-                                env,
-                                upvals: vec![Value::Nil; nups],
+                                env: env_id,
+                                upvals: Upvals::nil(nups),
                                 preload: false,
                             };
                             vm.heap.new_function(Function::Lua(c))
                         };
-                        let mut ncl = if kenv == env { kid } else { fresh(self)? };
+                        let mut ncl = if kenv == env_id { kid } else { fresh(self)? };
                         set_reg!(a, Value::Function(ncl));
                         let mut ui = 0usize;
                         while ui < nups {
@@ -1322,8 +1517,7 @@ impl Core {
                                     ui = ui.saturating_add(1);
                                     continue;
                                 }
-                                let preload = matches!(self.heap.function(kid), Function::Lua(kc) if kc.preload);
-                                if !preload {
+                                if !kpreload {
                                     ncl = fresh(self)?;
                                     set_reg!(a, Value::Function(ncl));
                                     ui = 0;
@@ -1335,7 +1529,10 @@ impl Core {
                             }
                             ui = ui.saturating_add(1);
                         }
-                        if let Function::Lua(c) = self.heap.function_mut(ncl) {
+                        if ncl == kid
+                            && kpreload
+                            && let Function::Lua(c) = self.heap.function_mut_if(ncl, false)
+                        {
                             c.preload = false;
                         }
                         pc = pc.saturating_add(nups);
@@ -1348,23 +1545,61 @@ impl Core {
                         let kidx = aux!();
                         let key = kst!(kidx);
                         let rb = r!(b);
-                        if self.limits.max_meta_chain > 0
-                            && let (Value::Table(t), Value::String(key_id)) = (rb, key)
-                        {
-                            let table = self.heap.table(t);
-                            let mut v = table.get_str_cached(key_id, ic.get(insn_pc));
-                            if v.is_nil()
-                                && self.limits.max_meta_chain > 1
-                                && let Some(mt) = table.meta
-                                && let Value::Table(idx_t) = self.heap.table(mt).get_str(tm_index)
-                            {
-                                v = self.heap.table(idx_t).get_str_cached(key_id, ic.get(pc));
-                            }
-                            if !v.is_nil() {
-                                set_r!(a.wrapping_add(1), rb);
-                                set_r!(a, v);
-                                pc = pc.saturating_add(1);
-                                continue;
+                        if let Value::String(key_id) = key {
+                            match rb {
+                                Value::Table(t) if self.limits.max_meta_chain > 0 => {
+                                    let table = self.heap.table(t);
+                                    let mut v = table.get_str_cached(key_id, ic.get(insn_pc));
+                                    if v.is_nil()
+                                        && let Some(mut cur_mt) = table.meta
+                                    {
+                                        for _ in 1..self.limits.max_meta_chain.min(4) {
+                                            let Value::Table(idx_t) =
+                                                self.heap.table(cur_mt).get_str_hint(tm_index)
+                                            else {
+                                                break;
+                                            };
+                                            let next_tbl = self.heap.table(idx_t);
+                                            v = next_tbl.get_str_cached(key_id, ic.get(pc));
+                                            if !v.is_nil() {
+                                                break;
+                                            }
+                                            let Some(next_mt) = next_tbl.meta else {
+                                                break;
+                                            };
+                                            cur_mt = next_mt;
+                                        }
+                                    }
+                                    if !v.is_nil() {
+                                        set_r!(a.wrapping_add(1), rb);
+                                        set_r!(a, v);
+                                        pc = pc.saturating_add(1);
+                                        continue;
+                                    }
+                                }
+                                Value::String(_) if self.limits.max_meta_chain > 1 => {
+                                    if let Some(mt) = self.string_meta {
+                                        let mt_tbl = self.heap.table(mt);
+                                        if mt_tbl
+                                            .get_tm_cached(tm_namecall, TM_FLAG_NAMECALL)
+                                            .is_nil()
+                                            && let Value::Table(str_lib) =
+                                                mt_tbl.get_str_hint(tm_index)
+                                        {
+                                            let v = self
+                                                .heap
+                                                .table(str_lib)
+                                                .get_str_cached(key_id, ic.get(pc));
+                                            if !v.is_nil() {
+                                                set_r!(a.wrapping_add(1), rb);
+                                                set_r!(a, v);
+                                                pc = pc.saturating_add(1);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         sync_pc!();
@@ -1411,16 +1646,12 @@ impl Core {
                             }
                         }
                     }
-                    op::CALL | op::CALLFB => {
+                    op::CALL => {
                         // The callee is read from the window (4.6).
                         let callee_value = r!(a);
-                        sync_pc!();
                         if self.interrupt_on {
+                            sync_pc!();
                             self.interrupt(host)?;
-                        }
-                        if insn_op(insn) == op::CALLFB {
-                            pc = pc.saturating_add(1);
-                            self.exec.pc = pc;
                         }
                         let callee = base.saturating_add(usize::from(a));
                         let nresults = i32::from(c).saturating_sub(1);
@@ -1429,30 +1660,29 @@ impl Core {
                         } else {
                             usize::from(b).saturating_sub(1)
                         };
-                        self.exec.top = callee.saturating_add(1).saturating_add(nargs);
                         if let Value::Function(id) = callee_value {
                             match self.heap.function(id) {
-                                // A Lua callee: its frame is pushed and its
-                                // first instruction dispatched here. A stale
-                                // prototype table takes the general path.
-                                Function::Lua(lua)
-                                    if std::sync::Arc::ptr_eq(&protos, self.heap.proto_table()) =>
-                                {
+                                Function::Lua(lua) => {
                                     let proto_id = lua.proto_id;
+                                    let callee_env = lua.env;
                                     let callee_proto = protos.get(proto_id);
-                                    let frame = if callee_proto.is_vararg {
-                                        self.enter_lua(callee, id, nargs, nresults)?;
-                                        self.exec.frames.last().copied().unwrap_or_default()
-                                    } else {
+                                    let frame = if !callee_proto.is_vararg {
                                         self.enter_lua_fixed(
                                             callee,
                                             (id, proto_id),
                                             callee_proto,
                                             nargs,
                                             nresults,
+                                            pc,
                                         )?
+                                    } else {
+                                        sync_pc!();
+                                        self.exec.top =
+                                            callee.saturating_add(1).saturating_add(nargs);
+                                        self.enter_lua(callee, id, nargs, nresults)?;
+                                        self.exec.frames.last().copied().unwrap_or_default()
                                     };
-                                    switch_to!(frame, callee_proto, 0);
+                                    switch_to!(frame, callee_proto, callee_env, 0);
                                     regs = window!();
                                     continue;
                                 }
@@ -1461,6 +1691,7 @@ impl Core {
                                     | NativeFn::Interruptible(_)
                                     | NativeFn::HostPlain(..)) = native.func
                                     {
+                                        sync_pc!();
                                         if self.call_frameless(
                                             host,
                                             callee,
@@ -1468,7 +1699,10 @@ impl Core {
                                             nargs,
                                             nresults,
                                             frame_top,
-                                        )? {
+                                        )? || !std::sync::Arc::ptr_eq(
+                                            &protos,
+                                            self.heap.proto_table(),
+                                        ) {
                                             continue 'frame;
                                         }
                                         // `setfenv` may have changed the running closure's env.
@@ -1476,33 +1710,127 @@ impl Core {
                                         regs = window!();
                                         continue;
                                     }
-                                    // `pcall` protecting a Lua function:
-                                    // its frames are pushed here, the
-                                    // callee runs next (4.7). A native or
-                                    // `__call` callee takes the general
-                                    // path below.
                                     if matches!(native.func, NativeFn::Pcall(_))
                                         && nargs >= 1
                                         && let Value::Function(f) =
                                             self.get(callee.saturating_add(1))
                                         && matches!(self.heap.function(f), Function::Lua(_))
                                     {
+                                        sync_pc!();
+                                        self.exec.top =
+                                            callee.saturating_add(1).saturating_add(nargs);
                                         self.enter_pcall(callee, id, nargs, nresults)?;
                                         continue 'frame;
                                     }
                                 }
-                                Function::Lua(_) => {}
                             }
                         }
-                        // `__call`, a framed native, a stale prototype table.
+                        sync_pc!();
+                        self.exec.top = callee.saturating_add(1).saturating_add(nargs);
                         self.push_call(callee, nargs, nresults, CallMode::Plain)?;
                         if self.exec.frames.last().is_some_and(|f| f.has(Frame::LUA)) {
                             continue 'frame;
                         }
-                        // A native callee runs now; one that returns plainly
-                        // leaves this frame running (`deliver` reset `top`).
                         match self.step_native(host)? {
                             Flow::Inline => {
+                                if !std::sync::Arc::ptr_eq(&protos, self.heap.proto_table()) {
+                                    continue 'frame;
+                                }
+                                env_id = self.closure_env(closure);
+                            }
+                            Flow::Continue => continue 'frame,
+                            Flow::Exit(exit) => return Ok(exit),
+                        }
+                    }
+                    op::CALLFB => {
+                        let callee_value = r!(a);
+                        if self.interrupt_on {
+                            sync_pc!();
+                            self.interrupt(host)?;
+                        }
+                        pc = pc.saturating_add(1);
+                        let callee = base.saturating_add(usize::from(a));
+                        let nresults = i32::from(c).saturating_sub(1);
+                        let nargs = if b == 0 {
+                            self.exec.top.saturating_sub(callee.saturating_add(1))
+                        } else {
+                            usize::from(b).saturating_sub(1)
+                        };
+                        if let Value::Function(id) = callee_value {
+                            match self.heap.function(id) {
+                                Function::Lua(lua) => {
+                                    let proto_id = lua.proto_id;
+                                    let callee_env = lua.env;
+                                    let callee_proto = protos.get(proto_id);
+                                    let frame = if !callee_proto.is_vararg {
+                                        self.enter_lua_fixed(
+                                            callee,
+                                            (id, proto_id),
+                                            callee_proto,
+                                            nargs,
+                                            nresults,
+                                            pc,
+                                        )?
+                                    } else {
+                                        sync_pc!();
+                                        self.exec.top =
+                                            callee.saturating_add(1).saturating_add(nargs);
+                                        self.enter_lua(callee, id, nargs, nresults)?;
+                                        self.exec.frames.last().copied().unwrap_or_default()
+                                    };
+                                    switch_to!(frame, callee_proto, callee_env, 0);
+                                    regs = window!();
+                                    continue;
+                                }
+                                Function::Native(native) => {
+                                    if let func @ (NativeFn::Plain(_)
+                                    | NativeFn::Interruptible(_)
+                                    | NativeFn::HostPlain(..)) = native.func
+                                    {
+                                        sync_pc!();
+                                        if self.call_frameless(
+                                            host,
+                                            callee,
+                                            (id, func),
+                                            nargs,
+                                            nresults,
+                                            frame_top,
+                                        )? || !std::sync::Arc::ptr_eq(
+                                            &protos,
+                                            self.heap.proto_table(),
+                                        ) {
+                                            continue 'frame;
+                                        }
+                                        env_id = self.closure_env(closure);
+                                        regs = window!();
+                                        continue;
+                                    }
+                                    if matches!(native.func, NativeFn::Pcall(_))
+                                        && nargs >= 1
+                                        && let Value::Function(f) =
+                                            self.get(callee.saturating_add(1))
+                                        && matches!(self.heap.function(f), Function::Lua(_))
+                                    {
+                                        sync_pc!();
+                                        self.exec.top =
+                                            callee.saturating_add(1).saturating_add(nargs);
+                                        self.enter_pcall(callee, id, nargs, nresults)?;
+                                        continue 'frame;
+                                    }
+                                }
+                            }
+                        }
+                        sync_pc!();
+                        self.exec.top = callee.saturating_add(1).saturating_add(nargs);
+                        self.push_call(callee, nargs, nresults, CallMode::Plain)?;
+                        if self.exec.frames.last().is_some_and(|f| f.has(Frame::LUA)) {
+                            continue 'frame;
+                        }
+                        match self.step_native(host)? {
+                            Flow::Inline => {
+                                if !std::sync::Arc::ptr_eq(&protos, self.heap.proto_table()) {
+                                    continue 'frame;
+                                }
                                 env_id = self.closure_env(closure);
                             }
                             Flow::Continue => continue 'frame,
@@ -1510,9 +1838,10 @@ impl Core {
                         }
                     }
                     op::RETURN => {
-                        sync_pc!();
                         if self.interrupt_on {
+                            sync_pc!();
                             self.interrupt(host)?;
+                            regs = window!();
                         }
                         let ra = base.saturating_add(usize::from(a));
                         let n = if b == 0 {
@@ -1520,6 +1849,7 @@ impl Core {
                         } else {
                             usize::from(b).saturating_sub(1)
                         };
+                        let rv0 = if n >= 1 { r!(a) } else { Value::Nil };
                         // C++ relies on the compiler's CLOSEUPVALS here;
                         // closing again is a no-op for compiled code and
                         // keeps hand-written bytecode from leaving open
@@ -1527,14 +1857,33 @@ impl Core {
                         self.close_upvals(base);
                         // Back to a plain Lua caller: results move down by
                         // register moves and the caller's locals reload here.
-                        if std::sync::Arc::ptr_eq(&protos, self.heap.proto_table())
-                            && let Some((done, caller)) = self.exec.frames.pop_plain()
-                        {
-                            self.return_plain(done, caller, ra, n);
-                            switch_to!(caller, protos.get(caller.lua_proto()), caller.savedpc());
+                        if let Some((done, caller)) = self.exec.frames.pop_plain() {
+                            let nresults = done.nresults();
+                            if nresults == 1 {
+                                if let Some(slot) = self.exec.stack.get_mut(done.func()) {
+                                    *slot = rv0;
+                                }
+                                self.exec.top = caller.top();
+                            } else if nresults == 0 {
+                                self.exec.top = caller.top();
+                            } else {
+                                self.return_plain(done, caller, ra, n);
+                            }
+                            let caller_env = if caller.closure == closure {
+                                env_id
+                            } else {
+                                self.closure_env(caller.closure)
+                            };
+                            switch_to!(
+                                caller,
+                                protos.get(caller.lua_proto()),
+                                caller_env,
+                                caller.savedpc()
+                            );
                             regs = window!();
                             continue;
                         }
+                        sync_pc!();
                         let Some((done, pending)) = self.exec.frames.pop() else {
                             return Ok(Exit::Returned);
                         };
@@ -1628,19 +1977,19 @@ impl Core {
                         }
                         compare_tail!(insn, aux!());
                     }
-                    op::ADD => arith!(insn, a, Arith::Add, r!(b), r!(c)),
-                    op::SUB => arith!(insn, a, Arith::Sub, r!(b), r!(c)),
-                    op::MUL => arith!(insn, a, Arith::Mul, r!(b), r!(c)),
-                    op::DIV => arith!(insn, a, Arith::Div, r!(b), r!(c)),
-                    op::MOD => arith!(insn, a, Arith::Mod, r!(b), r!(c)),
-                    op::POW => arith!(insn, a, Arith::Pow, r!(b), r!(c)),
-                    op::IDIV => arith!(insn, a, Arith::Idiv, r!(b), r!(c)),
-                    op::ADDK => arith!(insn, a, Arith::Add, r!(b), kst!(c)),
-                    op::SUBK => arith!(insn, a, Arith::Sub, r!(b), kst!(c)),
-                    op::MULK => arith!(insn, a, Arith::Mul, r!(b), kst!(c)),
-                    op::DIVK => arith!(insn, a, Arith::Div, r!(b), kst!(c)),
-                    op::MODK => arith!(insn, a, Arith::Mod, r!(b), kst!(c)),
-                    op::IDIVK => arith!(insn, a, Arith::Idiv, r!(b), kst!(c)),
+                    op::ADD => arith_vv!(insn, a, +, r!(b), r!(c)),
+                    op::SUB => arith_vv!(insn, a, -, r!(b), r!(c)),
+                    op::MUL => arith_vvn!(insn, a, *, r!(b), r!(c)),
+                    op::DIV => arith_vvn!(insn, a, /, r!(b), r!(c)),
+                    op::MOD => arith_num!(insn, a, Arith::Mod, r!(b), r!(c)),
+                    op::POW => arith_num!(insn, a, Arith::Pow, r!(b), r!(c)),
+                    op::IDIV => arith_idiv!(insn, a, r!(b), r!(c)),
+                    op::ADDK => arith_vv!(insn, a, +, r!(b), kst!(c)),
+                    op::SUBK => arith_vv!(insn, a, -, r!(b), kst!(c)),
+                    op::MULK => arith_vvn!(insn, a, *, r!(b), kst!(c)),
+                    op::DIVK => arith_vvn!(insn, a, /, r!(b), kst!(c)),
+                    op::MODK => arith_num!(insn, a, Arith::Mod, r!(b), kst!(c)),
+                    op::IDIVK => arith_idiv!(insn, a, r!(b), kst!(c)),
                     op::POWK => {
                         let (x, y) = (r!(b), kst!(c));
                         if let (Value::Number(nb), Value::Number(nk)) = (x, y) {
@@ -1663,8 +2012,8 @@ impl Core {
                             continue 'frame;
                         }
                     }
-                    op::SUBRK => arith!(insn, a, Arith::Sub, kst!(b), r!(c)),
-                    op::DIVRK => arith!(insn, a, Arith::Div, kst!(b), r!(c)),
+                    op::SUBRK => arith_vv!(insn, a, -, kst!(b), r!(c)),
+                    op::DIVRK => arith_vvn!(insn, a, /, kst!(b), r!(c)),
                     op::AND => {
                         let x = r!(b);
                         set_r!(a, if x.truthy() { r!(c) } else { x });
@@ -1717,10 +2066,16 @@ impl Core {
                         continue;
                     }
                     op::MINUS => {
-                        let x = r!(b);
-                        if let Value::Number(n) = x {
-                            set_r!(a, Value::Number(-n));
-                            continue;
+                        match r!(b) {
+                            Value::Number(n) => {
+                                set_r!(a, Value::Number(-n));
+                                continue;
+                            }
+                            Value::Vector([x, y, z]) => {
+                                set_r!(a, Value::Vector([-x, -y, -z]));
+                                continue;
+                            }
+                            _ => {}
                         }
                         sync_pc!();
                         if !self.arith_tail(insn, k, pc)? {

@@ -1281,3 +1281,180 @@ fn weak_kv_table_string_slot_reuse_compares_full_str_id() -> TestResult {
     }
     Ok(())
 }
+
+/// Encodes a minimal raw Luau v3 chunk (one proto, no line/debug info).
+fn v3_chunk(
+    strings: &[&[u8]],
+    maxstacksize: u8,
+    numparams: u8,
+    code: &[u32],
+    constants: &[u8],
+    const_count: u8,
+) -> Vec<u8> {
+    let mut chunk = vec![3u8, strings.len() as u8];
+    for s in strings {
+        chunk.push(s.len() as u8);
+        chunk.extend_from_slice(s);
+    }
+    chunk.extend_from_slice(&[1, maxstacksize, numparams, 0, 0, code.len() as u8]);
+    for &w in code {
+        chunk.extend_from_slice(&w.to_le_bytes());
+    }
+    chunk.push(const_count);
+    chunk.extend_from_slice(constants);
+    chunk.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // sizep, linedefined, debugname, lineinfo, debuginfo, mainid
+    chunk
+}
+
+#[test]
+fn vector_add_number_errors_while_mul_div_idiv_neg_and_components_inline() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let ret1 = |a: u8| -> u32 { insn_abc(op::RETURN, a, 2, 0) };
+    let mut vm = Vm::new()?;
+    let v = [2.0f32, 5.0, -7.0];
+
+    // `v + 1` must error (never inline vector + number).
+    let add_chunk = v3_chunk(&[], 4, 2, &[insn_abc(op::ADD, 2, 0, 1), ret1(2)], &[], 0);
+    let add_fn = vm.load(b"vec_add_num", &add_chunk)?;
+    check(
+        add_fn.call::<_, Value>(&mut vm, (v, 1.0f64)).is_err(),
+        "vector + number must raise an error",
+    )?;
+
+    // `v - 1` must error (never inline vector - number).
+    let sub_chunk = v3_chunk(&[], 4, 2, &[insn_abc(op::SUB, 2, 0, 1), ret1(2)], &[], 0);
+    let sub_fn = vm.load(b"vec_sub_num", &sub_chunk)?;
+    check(
+        sub_fn.call::<_, Value>(&mut vm, (v, 1.0f64)).is_err(),
+        "vector - number must raise an error",
+    )?;
+
+    // `v * 2`, `10 / v`, `v // 2`, `-v`, and `v.X` / `v.y` / `v.Z`.
+    let mul_chunk = v3_chunk(&[], 4, 2, &[insn_abc(op::MUL, 2, 0, 1), ret1(2)], &[], 0);
+    let mul_fn = vm.load(b"vec_mul", &mul_chunk)?;
+    let got: [f32; 3] = mul_fn.call(&mut vm, (v, 2.0f64))?;
+    check(got == [4.0, 10.0, -14.0], "vector * number")?;
+
+    let idiv_chunk = v3_chunk(&[], 4, 2, &[insn_abc(op::IDIV, 2, 0, 1), ret1(2)], &[], 0);
+    let idiv_fn = vm.load(b"vec_idiv", &idiv_chunk)?;
+    let got: [f32; 3] = idiv_fn.call(&mut vm, (v, 2.0f64))?;
+    check(got == [1.0, 2.0, -4.0], "vector // number")?;
+
+    let neg_chunk = v3_chunk(&[], 4, 1, &[insn_abc(op::MINUS, 1, 0, 0), ret1(1)], &[], 0);
+    let neg_fn = vm.load(b"vec_neg", &neg_chunk)?;
+    let got: [f32; 3] = neg_fn.call(&mut vm, v)?;
+    check(got == [-2.0, -5.0, 7.0], "-vector")?;
+
+    // Constant 0 = string 1 ("X").
+    let comp_chunk = v3_chunk(
+        &[b"X"],
+        4,
+        1,
+        &[insn_abc(op::GETTABLEKS, 1, 0, 0), 0u32, ret1(1)],
+        &[crate::bytecode::tag::CONSTANT_STRING, 1u8],
+        1,
+    );
+    let comp_fn = vm.load(b"vec_comp", &comp_chunk)?;
+    let x: f64 = comp_fn.call(&mut vm, v)?;
+    check(x == 2.0, "vector.X fast path")
+}
+
+#[test]
+fn multihop_index_cycle_fires_at_exact_max_meta_chain() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let limits = Limits {
+        max_meta_chain: 3,
+        ..Limits::default()
+    };
+    let mut vm = Vm::with_limits(limits)?;
+
+    // 3-table chain: t0 -> t1 -> t2 (depth 3 = max_meta_chain): reading `t0.k` succeeds.
+    let t0 = vm.create_table()?;
+    let t1 = vm.create_table()?;
+    let t2 = vm.create_table()?;
+    t2.raw_set(&mut vm, "k", 42.0)?;
+    let mt0 = vm.create_table()?;
+    mt0.raw_set(&mut vm, "__index", &t1)?;
+    t0.set_metatable(&mut vm, Some(&mt0))?;
+    let mt1 = vm.create_table()?;
+    mt1.raw_set(&mut vm, "__index", &t2)?;
+    t1.set_metatable(&mut vm, Some(&mt1))?;
+
+    let get_chunk = v3_chunk(
+        &[b"k"],
+        4,
+        1,
+        &[
+            insn_abc(op::GETTABLEKS, 1, 0, 0),
+            0u32,
+            insn_abc(op::RETURN, 1, 2, 0),
+        ],
+        &[crate::bytecode::tag::CONSTANT_STRING, 1u8],
+        1,
+    );
+    let get_fn = vm.load(b"get_k", &get_chunk)?;
+    let val: f64 = get_fn.call(&mut vm, &t0)?;
+    check(val == 42.0, "3-hop chain within max_meta_chain succeeds")?;
+
+    // Now close a cycle t2 -> t0 and clear `t2.k`: must raise `'__index' chain too long`.
+    t2.raw_set(&mut vm, "k", Value::Nil)?;
+    let mt2 = vm.create_table()?;
+    mt2.raw_set(&mut vm, "__index", &t0)?;
+    t2.set_metatable(&mut vm, Some(&mt2))?;
+    let err = get_fn.call::<_, Value>(&mut vm, &t0);
+    check(
+        matches!(err, Err(Error::Lua { ref message, .. }) if String::from_utf8_lossy(message).contains("chain too long")),
+        "__index cycle must error at exact max_meta_chain",
+    )
+}
+
+#[test]
+fn getimport_nil_global_falls_back_to_env_index_metamethod() -> TestResult {
+    use crate::bytecode::op;
+    let insn_ad = |o: u8, a: u8, d: i16| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(d as u16) << 16)
+    };
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let mut vm = Vm::new()?;
+    let g = vm.globals()?;
+    let gmt = vm.create_table()?;
+    let fallback = vm.create_table()?;
+    fallback.raw_set(&mut vm, "missing_global", 99.0)?;
+    gmt.raw_set(&mut vm, "__index", &fallback)?;
+    g.set_metatable(&mut vm, Some(&gmt))?;
+
+    // Constants: k[0] = "missing_global", k[1] = IMPORT(count=1, k0=0)
+    let import_id: u32 = 1u32 << 30;
+    let mut consts = vec![
+        crate::bytecode::tag::CONSTANT_STRING,
+        1u8,
+        crate::bytecode::tag::CONSTANT_IMPORT,
+    ];
+    consts.extend_from_slice(&import_id.to_le_bytes());
+    let chunk = v3_chunk(
+        &[b"missing_global"],
+        4,
+        0,
+        &[
+            insn_ad(op::GETIMPORT, 0, 1),
+            import_id,
+            insn_abc(op::RETURN, 0, 2, 0),
+        ],
+        &consts,
+        2,
+    );
+    let f = vm.load(b"getimport_meta", &chunk)?;
+    let got: f64 = f.call(&mut vm, ())?;
+    check(
+        got == 99.0,
+        "GETIMPORT of nil global must fall back to env __index",
+    )
+}

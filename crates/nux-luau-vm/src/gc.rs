@@ -253,6 +253,7 @@ impl Core {
         roots.push(Value::String(MEMORY_ERROR_MESSAGE));
         roots.extend(self.tm_names().iter().map(|&s| Value::String(s)));
         roots.extend(self.type_names().iter().map(|&s| Value::String(s)));
+        roots.extend(self.vec_keys.iter().map(|&s| Value::String(s)));
         roots.extend(self.pinned.iter().copied());
         roots.extend(self.host_errors.iter().copied());
         if let Some(name) = self.namecall {
