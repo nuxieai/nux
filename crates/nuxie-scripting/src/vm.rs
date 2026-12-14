@@ -1358,6 +1358,44 @@ mod lifecycle_tests {
             "register_signed_script_assets must reject forged resubmission of a cached name under RequireVerified"
         );
 
+        // Isolated audio-processor payload registration must verify signatures
+        // under RequireVerified without executing top-level code on the main VM.
+        let isolated_bytecode = crate::luau::compile(b"ran_on_main = true; return {}")?;
+        let mut isolated_unsigned = vec![0u8];
+        isolated_unsigned.extend_from_slice(&isolated_bytecode);
+        let mut isolated_bad = vec![0x80u8];
+        isolated_bad.extend_from_slice(&bad_sig);
+        isolated_bad.extend_from_slice(&isolated_bytecode);
+        let mut isolated_signed = vec![0x80u8];
+        isolated_signed.extend_from_slice(&expected_sig);
+        isolated_signed.extend_from_slice(&isolated_bytecode);
+
+        assert!(
+            vm_ctor
+                .register_audio_processor_payload("iso_unsigned", &isolated_unsigned)
+                .is_err(),
+            "register_audio_processor_payload must reject unsigned payloads under RequireVerified"
+        );
+        assert!(
+            vm_ctor
+                .register_audio_processor_payload("iso_bad", &isolated_bad)
+                .is_err(),
+            "register_audio_processor_payload must reject forged signatures under RequireVerified"
+        );
+        vm_ctor.register_audio_processor_payload("iso_signed", &isolated_signed)?;
+        assert_eq!(
+            lua_audio_processors::module_bytecode(vm_ctor.lua(), "iso_signed").as_deref(),
+            Some(isolated_bytecode.as_slice()),
+            "verified isolated audio payload must be stored for processor VMs"
+        );
+        assert!(
+            matches!(
+                vm_ctor.lua().globals().get::<Value>("ran_on_main")?,
+                Value::Nil
+            ),
+            "register_audio_processor_payload must not execute module code on the main VM"
+        );
+
         // Oversized payloads must be rejected by `max_bytecode_bytes` before
         // hashing/verifying their signature.
         let verifier_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3241,6 +3279,24 @@ impl ScriptVm {
         })?;
         self.modules_admitted.set(true);
         lua_audio_processors::register_module(&self.lua, name, Arc::from(bytecode))
+    }
+
+    /// Register a raw `.riv` `ScriptAsset` signed-content payload for isolated
+    /// audio-processor execution without executing it on the main VM.
+    /// Enforces [`BytecodeTrustPolicy`] and validates the Luau bytecode before
+    /// retaining its raw bytes for isolated processor VMs.
+    pub fn register_audio_processor_payload(&self, name: &str, payload: &[u8]) -> Result<()> {
+        self.install_rive_globals()?;
+        let envelope = SignedContent::parse(payload)
+            .map_err(|error| Error::runtime(format!("audio module '{name}': {error}")))?;
+        self.verify_module_trust_policy(name, envelope.content, envelope.signature)?;
+        validate_luau_bytecode(envelope.content).map_err(|error| {
+            Error::runtime(format!(
+                "audio module '{name}': malformed Luau bytecode: {error}"
+            ))
+        })?;
+        self.modules_admitted.set(true);
+        lua_audio_processors::register_module(&self.lua, name, Arc::from(envelope.content))
     }
 
     /// Load a sandboxed module thread without running its closure.
