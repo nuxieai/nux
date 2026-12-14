@@ -6,6 +6,7 @@ use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::functions::get_op_length::getOpLength;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::macros::luau_insn_d::LUAU_INSN_D;
+use nux_luau_common::macros::luau_insn_e::LUAU_INSN_E;
 use nux_luau_common::macros::luau_insn_op::LUAU_INSN_OP;
 
 impl BytecodeBuilder {
@@ -43,11 +44,26 @@ impl BytecodeBuilder {
 
         let mut current_jump: usize = 0;
         let mut pending_trampolines: usize = 0;
+        let mut standalone_jumpx: Vec<(usize, usize)> = Vec::new();
 
         let mut i: usize = 0;
         while i < self.insns.len() {
             let op = LUAU_INSN_OP(self.insns[i]) as u8;
             LUAU_ASSERT!(op < LuauOpcode::LOP__COUNT as u8);
+
+            if op == LuauOpcode::LOP_JUMPX as u8 {
+                let target = self.insns.get(i).and_then(|&insn| {
+                    i32::try_from(i)
+                        .ok()?
+                        .checked_add(1)?
+                        .checked_add(LUAU_INSN_E(insn))
+                        .and_then(|t| usize::try_from(t).ok())
+                });
+                match target {
+                    Some(target) => standalone_jumpx.push((i, target)),
+                    None => self.jump_overflow = true,
+                }
+            }
 
             if current_jump < self.jumps.len() && self.jumps[current_jump].source == i as u32 {
                 let offset = (self.jumps[current_jump].target as i32)
@@ -127,6 +143,34 @@ impl BytecodeBuilder {
         }
 
         LUAU_ASSERT!(pending_trampolines == 0);
+
+        for (old_pc, old_target) in standalone_jumpx {
+            let Some(&new_pc_u32) = remap.get(old_pc) else {
+                self.jump_overflow = true;
+                continue;
+            };
+            let Some(&new_target_u32) = remap.get(old_target) else {
+                self.jump_overflow = true;
+                continue;
+            };
+            let encoded = i32::try_from(new_pc_u32)
+                .ok()
+                .zip(i32::try_from(new_target_u32).ok())
+                .and_then(|(new_pc_i32, new_target_i32)| {
+                    new_target_i32
+                        .checked_sub(new_pc_i32)
+                        .and_then(|diff| diff.checked_sub(1))
+                })
+                .and_then(BytecodeBuilder::encode_jumpx_offset);
+            match (encoded, newinsns.get_mut(new_pc_u32 as usize)) {
+                (Some(encoded), Some(insn)) => {
+                    *insn = (*insn & 0xff) | encoded;
+                }
+                _ => {
+                    self.jump_overflow = true;
+                }
+            }
+        }
 
         // this was hard, but we're done.
         core::mem::swap(&mut self.insns, &mut newinsns);

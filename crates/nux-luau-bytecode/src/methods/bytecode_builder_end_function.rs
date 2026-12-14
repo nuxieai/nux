@@ -71,6 +71,7 @@ impl BytecodeBuilder {
         self.functions[current_function as usize].data = data;
 
         self.current_function = u32::MAX;
+        self.pending_owned_strings.clear();
         self.total_instruction_count += self.insns.len();
 
         if nux_luau_common::FFlag::LuauVirtualBcBuilder.get() {

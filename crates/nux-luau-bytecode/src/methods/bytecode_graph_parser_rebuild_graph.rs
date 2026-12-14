@@ -1,6 +1,6 @@
 use crate::enums::bc_op_kind::BcOpKind;
 use crate::methods::bytecode_graph_parser_rebuild_blocks::{
-    decode_opcode, is_trampoline_branch_op, validate_instructions,
+    decode_opcode, is_jump_trampoline_at, resolve_forgloop_pc, validate_instructions,
 };
 use crate::records::bc_op::BcOp;
 use crate::records::bytecode_graph_parser::BytecodeGraphParser;
@@ -30,10 +30,60 @@ impl<'a> BytecodeGraphParser<'a> {
         let Ok(codesize) = u32::try_from(code.len()) else {
             return false;
         };
-        let Some(instructions_count) = self.rebuild_blocks(code) else {
+        let Some(instructions_count) = self.rebuild_blocks_validated(code) else {
             return false;
         };
-        if self.block_by_pc.size() > Self::K_MAX_CFG_BLOCKS as usize {
+        // Preserving compiler-generated jump trampolines (JUMP +1; JUMPX E; <branch> -2) as
+        // explicit blocks adds two interior blocks per trampoline; discount those recognized
+        // trampoline blocks from the logical block budget while retaining a hard cap on total
+        // physical blocks.
+        let mut trampoline_extra_blocks: usize = 0;
+        let mut scan_pc: usize = 0;
+        while scan_pc < code.len() {
+            let Some(&scan_insn) = code.get(scan_pc) else {
+                return false;
+            };
+            let Some(scan_op) = decode_opcode(scan_insn) else {
+                return false;
+            };
+            let Ok(scan_len) = usize::try_from(get_op_length(scan_op)) else {
+                return false;
+            };
+            if scan_op == LuauOpcode::LOP_JUMP && is_jump_trampoline_at(scan_pc, code) {
+                if let (Some(pc1), Some(pc2)) = (scan_pc.checked_add(1), scan_pc.checked_add(2)) {
+                    if let (Ok(pc1_u32), Ok(pc2_u32)) = (u32::try_from(pc1), u32::try_from(pc2)) {
+                        if self.block_by_pc.contains_key(&pc1_u32) {
+                            trampoline_extra_blocks = trampoline_extra_blocks.saturating_add(1);
+                        }
+                        if self.block_by_pc.contains_key(&pc2_u32) {
+                            trampoline_extra_blocks = trampoline_extra_blocks.saturating_add(1);
+                        }
+                    }
+                    if let Some(op2_len) = code
+                        .get(pc2)
+                        .and_then(|&insn2| decode_opcode(insn2))
+                        .and_then(|op2| usize::try_from(get_op_length(op2)).ok())
+                    {
+                        let Some(after_trampoline) = pc2.checked_add(op2_len) else {
+                            return false;
+                        };
+                        scan_pc = after_trampoline;
+                        continue;
+                    }
+                }
+            }
+            let Some(next_scan_pc) = scan_pc.checked_add(scan_len) else {
+                return false;
+            };
+            scan_pc = next_scan_pc;
+        }
+        let logical_blocks = self
+            .block_by_pc
+            .size()
+            .saturating_sub(trampoline_extra_blocks);
+        if logical_blocks > Self::K_MAX_CFG_BLOCKS as usize
+            || self.block_by_pc.size() > (Self::K_MAX_CFG_BLOCKS as usize).saturating_mul(3)
+        {
             return false;
         }
 
@@ -72,7 +122,7 @@ impl<'a> BytecodeGraphParser<'a> {
             let Some(op) = decode_opcode(insn) else {
                 return false;
             };
-            let Ok(mut op_length) = u32::try_from(get_op_length(op)) else {
+            let Ok(op_length) = u32::try_from(get_op_length(op)) else {
                 return false;
             };
             let aux = if op_length > 1 {
@@ -373,59 +423,9 @@ impl<'a> BytecodeGraphParser<'a> {
                 }
 
                 LuauOpcode::LOP_JUMP => {
-                    if self.is_jump_trampoline(i as usize, code) {
-                        // it is long jump trampoline
-                        let Some(jumpx_idx) = (i as usize).checked_add(1) else {
-                            return false;
-                        };
-                        let Some(&jumpx_insn) = code.get(jumpx_idx) else {
-                            return false;
-                        };
-                        let long_offset = LUAU_INSN_E(jumpx_insn);
-                        let Some(next_i) = i.checked_add(2) else {
-                            return false;
-                        };
-                        i = next_i;
-                        let Some(&next_insn) = code.get(i as usize) else {
-                            return false;
-                        };
-                        let Some(next_op) = decode_opcode(next_insn) else {
-                            return false;
-                        };
-                        if !is_trampoline_branch_op(next_op) {
-                            return false;
-                        }
-                        let Ok(next_op_length) = u32::try_from(get_op_length(next_op)) else {
-                            return false;
-                        };
-                        op_length = next_op_length;
-                        let next_aux = if next_op_length > 1 {
-                            let Some(aux_idx) = (i as usize).checked_add(1) else {
-                                return false;
-                            };
-                            match code.get(aux_idx) {
-                                Some(&word) => word,
-                                None => return false,
-                            }
-                        } else {
-                            0
-                        };
-                        let Some(long_target) = i32::try_from(i)
-                            .ok()
-                            .and_then(|pc| pc.checked_add(long_offset))
-                        else {
-                            return false;
-                        };
-                        let Ok(long_target_u32) = u32::try_from(long_target) else {
-                            return false;
-                        };
-                        if !self.block_by_pc.contains_key(&long_target_u32) {
-                            return false;
-                        }
-                        parse_jump(self, next_op, long_target, next_insn, next_aux, node_op);
-                    } else {
-                        self.add_jump_input(node, get_jump_target(insn, i));
-                    }
+                    // Keep jump trampolines (JUMP +1; JUMPX E; <branch> -2) intact so direct
+                    // jumps into interior PCs and JUMPX interrupt checks are preserved identically.
+                    self.add_jump_input(node, get_jump_target(insn, i));
                 }
 
                 LuauOpcode::LOP_JUMPBACK => {
@@ -529,15 +529,12 @@ impl<'a> BytecodeGraphParser<'a> {
                     self.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 2) as u8);
                     let loop_insn_pc = get_jump_target(insn, i);
                     self.add_jump_input(node, loop_insn_pc);
-                    let Ok(loop_pc_usize) = usize::try_from(loop_insn_pc) else {
+                    let Ok(target_pc_usize) = usize::try_from(loop_insn_pc) else {
                         return false;
                     };
-                    let Some(&loop_insn) = code.get(loop_pc_usize) else {
+                    let Some(loop_pc_usize) = resolve_forgloop_pc(code, target_pc_usize) else {
                         return false;
                     };
-                    if decode_opcode(loop_insn) != Some(LuauOpcode::LOP_FORGLOOP) {
-                        return false;
-                    }
                     let Some(loop_aux_idx) = loop_pc_usize.checked_add(1) else {
                         return false;
                     };

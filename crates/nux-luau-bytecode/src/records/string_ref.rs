@@ -12,7 +12,7 @@ impl StringRef {
     }
 
     #[inline]
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         if self.data.is_null() {
             &[]
         } else {

@@ -344,6 +344,41 @@ class CargoGraphTest(unittest.TestCase):
         self.assertEqual(macos_deps, ["//shared:shared"])
         self.assertEqual(wasm_deps, ["//shared:shared"])
 
+    def test_native_dependency_does_not_hoist_native_enabled_optional_deps_into_wasm_fallback(self):
+        manifests = [
+            self.package(
+                "root",
+                '[target.\'cfg(not(target_arch = "wasm32"))\'.dependencies]\n'
+                'mid = { path = "../mid", features = ["native_opt"] }\n'
+                '[target.\'cfg(target_arch = "wasm32")\'.dependencies]\n'
+                'mid = { path = "../mid" }\n',
+            ),
+            self.package(
+                "mid",
+                '[features]\nnative_opt = ["dep:opt_dep"]\n'
+                '[dependencies]\n'
+                'shared = { path = "../shared" }\n'
+                'opt_dep = { path = "../opt_dep", optional = true }\n'
+                '[target.\'cfg(unix)\'.dependencies]\n'
+                'unix_only = { path = "../unix_only" }\n',
+            ),
+            self.package("shared", ""),
+            self.package("opt_dep", ""),
+            self.package("unix_only", ""),
+        ]
+        packages = collect_packages(manifests)
+        graph = resolve_native_features(packages, {"root": []})
+        expression = dependency_expression(
+            graph.dependencies("mid"), "", lambda name, _: "//" + name + ":" + name,
+            "bazel/cargo", "mid", "@runtime_crates",
+        )
+        wasm_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//conditions:default"]})
+        macos_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//bazel:macos"]})
+        win_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//bazel:windows"]})
+        self.assertEqual(wasm_deps, ["//shared:shared"])
+        self.assertEqual(macos_deps, ["//shared:shared", "//opt_dep:opt_dep", "//unix_only:unix_only"])
+        self.assertEqual(win_deps, ["//shared:shared", "//opt_dep:opt_dep"])
+
     def test_registry_vendor_defaults_and_unused_features_do_not_pollute_product(self):
         manifests = [
             self.package("root", '[features]\nruntime = []\nunused = ["vendor/linked"]\n[dependencies]\nvendor = { path = "../vendor", default-features = false, features = ["loaded"] }\n'),

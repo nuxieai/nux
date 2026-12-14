@@ -46,29 +46,55 @@ const LBC_CONSTANT_VECTORD: u8 = LuauBytecodeTag::LBC_CONSTANT_VECTORD.0 as u8;
 #[allow(non_upper_case_globals)]
 const LBC_CONSTANT_CLASS_SHAPE: u8 = LuauBytecodeTag::LBC_CONSTANT_CLASS_SHAPE.0 as u8;
 
+/// Chunk-scoped string table for decoding one or more functions with
+/// [`from_function_bytecode`].
+///
+/// Referenced string-table entries are materialized into `Arc<[u8]>` lazily at
+/// most once per table and shared across all decoded functions.
+#[derive(Debug, Clone)]
+pub struct DecodedStringTable<'a> {
+    strings: &'a [&'a [u8]],
+    cache: alloc::collections::BTreeMap<usize, Arc<[u8]>>,
+    empty: Arc<[u8]>,
+}
+
+impl<'a> DecodedStringTable<'a> {
+    pub fn new(strings: &'a [&'a [u8]]) -> Self {
+        Self {
+            strings,
+            cache: alloc::collections::BTreeMap::new(),
+            empty: Arc::default(),
+        }
+    }
+
+    pub fn get_or_intern(&mut self, string_id: usize) -> Option<Arc<[u8]>> {
+        if string_id == 0 {
+            return Some(Arc::clone(&self.empty));
+        }
+        let idx = string_id.checked_sub(1)?;
+        if let Some(existing) = self.cache.get(&idx) {
+            return Some(Arc::clone(existing));
+        }
+        let bytes = *self.strings.get(idx)?;
+        if bytes.is_empty() {
+            return Some(Arc::clone(&self.empty));
+        }
+        let owned: Arc<[u8]> = Arc::from(bytes);
+        self.cache.insert(idx, Arc::clone(&owned));
+        Some(owned)
+    }
+}
+
 pub fn from_function_bytecode(
     bytecode: Vec<u8>,
-    strings: &mut Vec<&[u8]>,
+    strings: &mut DecodedStringTable<'_>,
 ) -> Option<CompTimeBcFunction> {
     let data = bytecode.as_slice();
     let mut offset = 0usize;
 
-    let empty_string: Arc<[u8]> = Arc::default();
-    let mut string_cache: alloc::collections::BTreeMap<usize, Arc<[u8]>> =
-        alloc::collections::BTreeMap::new();
     let mut read_shared_string = |offset: &mut usize| -> Option<Arc<[u8]>> {
         let string_id = read_var_int(data, offset) as usize;
-        if string_id == 0 {
-            return Some(Arc::clone(&empty_string));
-        }
-        let idx = string_id.checked_sub(1)?;
-        if let Some(existing) = string_cache.get(&idx) {
-            return Some(Arc::clone(existing));
-        }
-        let bytes = *strings.get(idx)?;
-        let owned: Arc<[u8]> = Arc::from(bytes);
-        string_cache.insert(idx, Arc::clone(&owned));
-        Some(owned)
+        strings.get_or_intern(string_id)
     };
 
     let mut fn_ = BcFunction::default();

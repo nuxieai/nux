@@ -74,10 +74,20 @@ def feature_expression(graph, package, conditions_repo=""):
 
 def dependency_expression(dependencies, variant, label_for, registry_prefix, package, registry_repo, conditions_repo="", host=False):
     if hasattr(dependencies, "platforms"):
-        # Hoist unconditional dependencies present on every native platform
-        # outside the platform select so non-native targets (such as Wasm)
-        # still receive unconditional crate dependencies while platform-gated
-        # edges remain inside the select.
+        raw_branches = {
+            platform: dependency_expression(
+                [replace(dep, condition=None) for dep in selected],
+                variant, label_for, registry_prefix, package, registry_repo, conditions_repo, host,
+            )
+            for platform, selected in dependencies.platforms.items()
+        }
+        if len(set(raw_branches.values())) == 1:
+            return next(iter(raw_branches.values()))
+
+        # Hoist unconditional non-optional dependencies present on every native
+        # platform outside the platform select so non-native targets (such as
+        # Wasm) still receive unconditional crate dependencies while platform-
+        # gated or feature-optional edges remain inside the select.
         def emitted_key(dep):
             if dep.local == package:
                 return None
@@ -87,7 +97,10 @@ def dependency_expression(dependencies, variant, label_for, registry_prefix, pac
 
         platform_lists = list(dependencies.platforms.values())
         unconditional_keys = (
-            set.intersection(*({k for dep in selected if dep.condition is None and (k := emitted_key(dep)) is not None}
+            set.intersection(*({k for dep in selected
+                                if dep.condition is None
+                                and not dep.spec.get("optional", False)
+                                and (k := emitted_key(dep)) is not None}
                                for selected in platform_lists))
             if platform_lists else set()
         )
@@ -95,7 +108,8 @@ def dependency_expression(dependencies, variant, label_for, registry_prefix, pac
         seen_common = set()
         for dep in (platform_lists[0] if platform_lists else ()):
             key = emitted_key(dep)
-            if dep.condition is None and key in unconditional_keys and key not in seen_common:
+            if (dep.condition is None and not dep.spec.get("optional", False)
+                    and key in unconditional_keys and key not in seen_common):
                 common_deps.append(dep)
                 seen_common.add(key)
         common_expr = dependency_expression(common_deps, variant, label_for, registry_prefix,

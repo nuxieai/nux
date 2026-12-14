@@ -1,6 +1,7 @@
 use crate::records::bc_block::BcBlock;
 use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
 use crate::records::jump_info::JumpInfo;
+use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::functions::is_jump_d::isJumpD;
 use nux_luau_common::functions::is_skip_c::isSkipC;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
@@ -20,6 +21,13 @@ impl<'a> BytecodeGraphSerializer<'a> {
                 .bcb
                 .patch_skip_c(jump.instructionPC as usize, target.startpc as usize);
             LUAU_ASSERT!(patched);
+        } else if jump.op == LuauOpcode::LOP_JUMPX {
+            if !self
+                .bcb
+                .patch_jump_e(jump.instructionPC as usize, target.startpc as usize)
+            {
+                self.error = true;
+            }
         }
     }
 }
