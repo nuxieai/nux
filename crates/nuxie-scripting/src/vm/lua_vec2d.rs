@@ -194,7 +194,7 @@ fn check_f64_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f64, Ho
     }
     let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
     match val {
-        vm::Value::Number(v) => Ok(v),
+        vm::Value::Number(v) => Ok(if v == 0.0 { 0.0 } else { v }),
         vm::Value::Integer(v) => Ok(v as f64),
         vm::Value::String(ref s) => {
             parse_lua_string_f64(ctx, s)?.ok_or_else(|| ctx.type_error(n, "number"))
@@ -334,26 +334,8 @@ fn vec_write_to_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
     write_vector_buffer_ctx(ctx, None, "writeToBuffer")
 }
 
-fn check_f32_zero_normalized(
-    ctx: &mut HostCtx<'_>,
-    n: usize,
-) -> std::result::Result<f32, HostError> {
-    if n > ctx.top() {
-        return Err(ctx.type_error(n, "number"));
-    }
-    let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
-    match val {
-        vm::Value::Number(num) => Ok((if num == 0.0 { 0.0 } else { num }) as f32),
-        vm::Value::Integer(i) => Ok(i as f32),
-        vm::Value::String(ref s) => parse_lua_string_f64(ctx, s)?
-            .map(|num| num as f32)
-            .ok_or_else(|| ctx.type_error(n, "number")),
-        _ => Err(ctx.type_error(n, "number")),
-    }
-}
-
 fn vec_write_vec4(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let w = check_f32_zero_normalized(ctx, 4)?;
+    let w = check_f64_arg(ctx, 4)? as f32;
     write_vector_buffer_ctx(ctx, Some(w), "writeVec4")
 }
 
@@ -599,12 +581,16 @@ mod tests {
                  a:writeVec4(buf, 0, '-0') \
                  local w_neg_zero_str = buffer.readu32(buf, 12) \
                  local nbsp_vec = Vector.xy('\u{00A0}3\u{00A0}', '\u{00A0}4\u{00A0}') \
+                 local scaled_nz = Vector.scaleAndAdd(Vector.origin(), Vector.xyz(1, 0, 0), -0) \
+                 scaled_nz:writeToBuffer(buf, 0) \
+                 local scaled_nz_bits = buffer.readu32(buf, 0) \
                  return added.x == 9 and subbed.x == -3 and lerped.z == 6 \
                      and x0 == 1 and w0 == 4 and not neg_ok and not nan_ok \
                      and neg_zero_bits == 0x80000000 \
                      and w_neg_zero_num == 0x00000000 \
                      and w_neg_zero_str == 0x80000000 \
-                     and nbsp_vec.x == 3 and nbsp_vec.y == 4"
+                     and nbsp_vec.x == 3 and nbsp_vec.y == 4 \
+                     and scaled_nz_bits == 0x00000000"
             )
             .eval::<bool>()
             .unwrap()

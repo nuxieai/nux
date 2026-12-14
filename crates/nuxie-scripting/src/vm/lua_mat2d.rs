@@ -181,7 +181,7 @@ fn check_f64_arg(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f64, Ho
     }
     let val = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
     match val {
-        vm::Value::Number(v) => Ok(v),
+        vm::Value::Number(v) => Ok(if v == 0.0 { 0.0 } else { v }),
         vm::Value::Integer(v) => Ok(v as f64),
         vm::Value::String(ref s) => {
             parse_lua_string_f64(ctx, s)?.ok_or_else(|| ctx.type_error(n, "number"))
@@ -303,7 +303,7 @@ fn ctx_number_arg(
         return Err(HostError::new(format!("expected numeric {name}")));
     }
     match ctx.value(isize::try_from(n).unwrap_or(isize::MAX))? {
-        vm::Value::Number(v) => Ok(v as f32),
+        vm::Value::Number(v) => Ok((if v == 0.0 { 0.0 } else { v }) as f32),
         vm::Value::Integer(v) => Ok(v as f32),
         _ => Err(HostError::new(format!("expected numeric {name}"))),
     }
@@ -313,7 +313,10 @@ fn mat2d_with_translation(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, H
     let (x, y) = if ctx.top() >= 1 {
         match ctx.value(1)? {
             vm::Value::Vector(v) => (v[0], v[1]),
-            vm::Value::Number(x) => (x as f32, ctx_number_arg(ctx, 2, "y")?),
+            vm::Value::Number(x) => (
+                (if x == 0.0 { 0.0 } else { x }) as f32,
+                ctx_number_arg(ctx, 2, "y")?,
+            ),
             vm::Value::Integer(x) => (x as f32, ctx_number_arg(ctx, 2, "y")?),
             _ => return Err(HostError::new("expected Vector or x/y numbers")),
         }
@@ -329,7 +332,7 @@ fn mat2d_with_scale(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         match ctx.value(1)? {
             vm::Value::Vector(v) => (v[0], v[1]),
             vm::Value::Number(x) => {
-                let sx = x as f32;
+                let sx = (if x == 0.0 { 0.0 } else { x }) as f32;
                 let sy = ctx_number_arg(ctx, 2, "scaleY").unwrap_or(sx);
                 (sx, sy)
             }
@@ -682,7 +685,10 @@ mod upstream_tests {
                  m.ty = i5 \
                  local r = Mat2D.withRotation(i0) \
                  local s = Mat2D.values('\u{00A0}2\u{00A0}', 0, 0, 1, 0, 0) \
-                 return m.xx == 1 and m.tx == 5 and m.ty == 5 and r:isIdentity() and s.xx == 2"
+                 local nz_num = Mat2D.values(1, 0, 0, 1, -0, 0) \
+                 local nz_str = Mat2D.values(1, 0, 0, 1, '-0', 0) \
+                 return m.xx == 1 and m.tx == 5 and m.ty == 5 and r:isIdentity() and s.xx == 2 \
+                     and tostring(nz_num.tx) == '0' and tostring(nz_str.tx) == '-0'"
             )
             .eval::<bool>()
             .unwrap()
