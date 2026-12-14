@@ -23,7 +23,7 @@ impl Lexeme {
         // The active union member is selected by `self.r#type`; reading the
         // matching member is sound for these arms.
         let data_str = |fallback: &str, wrap: &dyn Fn(&str) -> String| -> String {
-            let ptr = unsafe { self.data.data };
+            let ptr = self.data.as_data();
             if !ptr.is_null() {
                 // String and name lexemes may hold any byte (escapes such as
                 // "\255", and byte sources from `Parser::parse_bytes`), so
@@ -37,7 +37,7 @@ impl Lexeme {
         };
 
         let name_str = |fallback: &str| -> String {
-            let ptr = unsafe { self.data.name };
+            let ptr = self.data.as_name();
             if !ptr.is_null() {
                 let s = unsafe { CStr::from_ptr(ptr).to_string_lossy() };
                 format!("'{}'", s)
@@ -91,7 +91,7 @@ impl Lexeme {
             }
 
             Type::BrokenUnicode => {
-                let cp = unsafe { self.data.codepoint };
+                let cp = self.data.as_codepoint();
                 if cp != 0 {
                     let confusable_ptr = find_confusable(cp);
                     if !confusable_ptr.is_null() {

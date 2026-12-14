@@ -30,7 +30,7 @@ impl Parser {
             // Comments starting with ! are called "hot comments" and contain directives for type checking / linting / compiling
             if lexeme.r#type == Type::Comment && lexeme.get_length() > 0 {
                 unsafe {
-                    let text_ptr = lexeme.data.data as *const u8;
+                    let text_ptr = lexeme.data.as_data() as *const u8;
                     if *text_ptr == b'!' {
                         let mut end = lexeme.get_length();
                         while end > 0 && is_space(*text_ptr.add(end as usize - 1) as char) {

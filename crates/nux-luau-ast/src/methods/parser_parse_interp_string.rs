@@ -33,7 +33,7 @@ impl Parser {
             end_location = current_lexeme.location;
 
             let length = current_lexeme.get_length() as usize;
-            let data_ptr = unsafe { current_lexeme.data.data } as *const c_char;
+            let data_ptr = current_lexeme.data.as_data();
             let bytes = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, length) };
 
             if self.options.store_cst_data {

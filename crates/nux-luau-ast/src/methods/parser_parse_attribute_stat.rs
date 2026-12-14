@@ -37,7 +37,7 @@ impl Parser {
             }
             Type::Name => {
                 let current = self.lexer.current();
-                let current_name = unsafe { current.data.name };
+                let current_name = current.data.as_name();
 
                 if nux_luau_common::FFlag::LuauExportValueSyntax.get()
                     && unsafe {

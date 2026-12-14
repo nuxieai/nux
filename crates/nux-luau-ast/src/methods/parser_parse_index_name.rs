@@ -19,7 +19,7 @@ impl Parser {
         {
             let result = Name {
                 name: AstName {
-                    value: unsafe { current.data.name },
+                    value: current.data.as_name(),
                 },
                 location: current.location,
             };

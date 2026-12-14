@@ -17,7 +17,7 @@ impl Parser {
             let current = self.lexer.current();
             (
                 current.location,
-                unsafe { current.data.data } as *const u8,
+                current.data.as_data() as *const u8,
                 current.get_length() as usize,
             )
         };

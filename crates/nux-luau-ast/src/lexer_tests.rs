@@ -62,7 +62,7 @@ fn ch(c: u8) -> Type {
 
 /// The interned name of a `Name`/reserved lexeme (`Lexeme::name` in C++).
 fn name_str(lx: &Lexeme) -> String {
-    let ptr = unsafe { lx.data.name };
+    let ptr = lx.data.as_name();
     if ptr.is_null() {
         return String::new();
     }
@@ -75,7 +75,7 @@ fn name_str(lx: &Lexeme) -> String {
 /// lexeme.getLength())` in C++).
 fn data_bytes(lx: &Lexeme) -> Vec<u8> {
     let len = lx.get_length() as usize;
-    let ptr = unsafe { lx.data.data } as *const u8;
+    let ptr = lx.data.as_data() as *const u8;
     unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec()
 }
 

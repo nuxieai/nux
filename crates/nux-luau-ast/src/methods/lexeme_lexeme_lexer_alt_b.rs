@@ -11,9 +11,7 @@ impl Lexeme {
             r#type: Type((character as u8) as i32),
             location,
             length: 0,
-            data: LexemeData {
-                data: core::ptr::null(),
-            },
+            data: LexemeData::None,
         }
     }
 }

@@ -9,7 +9,7 @@ impl Lexeme {
         );
 
         unsafe {
-            let data_ptr = self.data.data;
+            let data_ptr = self.data.as_data();
             let length = self.length as usize;
 
             // If we have a well-formed string, we are guaranteed to see 2 `]` characters after the end of the string contents

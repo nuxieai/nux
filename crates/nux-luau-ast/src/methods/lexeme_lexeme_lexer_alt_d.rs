@@ -16,7 +16,7 @@ impl Lexeme {
             r#type,
             location,
             length: 0,
-            data: LexemeData { name },
+            data: LexemeData::Name(name),
         }
     }
 }

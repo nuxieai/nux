@@ -28,7 +28,7 @@ impl Lexeme {
             r#type,
             location,
             length: size as u32,
-            data: LexemeData { data },
+            data: LexemeData::Data(data),
         }
     }
 }

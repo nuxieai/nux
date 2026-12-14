@@ -69,12 +69,12 @@ fn dump(fixture: &[u8]) -> String {
         ));
 
         if is_data_type(t) {
-            let ptr = unsafe { lex.data.data } as *const u8;
+            let ptr = lex.data.as_data() as *const u8;
             let len = lex.get_length() as usize;
             let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
             out.push_str(&hex(bytes));
         } else if is_name_type(t) {
-            let ptr = unsafe { lex.data.name };
+            let ptr = lex.data.as_name();
             if !ptr.is_null() {
                 let bytes = unsafe { core::ffi::CStr::from_ptr(ptr).to_bytes() };
                 out.push_str(&hex(bytes));

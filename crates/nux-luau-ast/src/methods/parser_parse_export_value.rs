@@ -162,7 +162,7 @@ impl Parser {
             }
             func_stat
         } else if self.lexer.current().r#type == Type::Name
-            && unsafe { AstName::ast_name_c_char(self.lexer.current().data.name) }
+            && AstName::ast_name_c_char(self.lexer.current().data.as_name())
                 .operator_eq_c_char(b"const\0".as_ptr() as *const core::ffi::c_char)
         {
             let const_keyword_location = self.lexer.current().location;
@@ -198,7 +198,7 @@ impl Parser {
             return self.export_local_stat_value(stat, const_keyword_location);
         } else if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
             && self.lexer.current().r#type == Type::Name
-            && unsafe { AstName::ast_name_c_char(self.lexer.current().data.name) }
+            && AstName::ast_name_c_char(self.lexer.current().data.as_name())
                 .operator_eq_c_char(b"class\0".as_ptr() as *const core::ffi::c_char)
         {
             self.next_lexeme();

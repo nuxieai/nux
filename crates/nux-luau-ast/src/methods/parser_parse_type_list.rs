@@ -47,7 +47,7 @@ impl Parser {
 
                 let arg_name: AstArgumentName = (
                     AstName {
-                        value: unsafe { self.lexer.current().data.name },
+                        value: self.lexer.current().data.as_name(),
                     },
                     self.lexer.current().location,
                 );
