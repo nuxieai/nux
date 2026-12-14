@@ -32,6 +32,11 @@ pub(super) mod staged_modules {
     }
 
     impl StagedModule {
+        fn occupied_bytes(&self) -> usize {
+            self.bytes
+                .saturating_add(self.chunks.len().saturating_mul(CHUNK_SLOT_BYTES))
+        }
+
         fn allocated_bytes(&self) -> usize {
             self.bytes
                 .saturating_add(self.chunks.capacity().saturating_mul(CHUNK_SLOT_BYTES))
@@ -58,6 +63,7 @@ pub(super) mod staged_modules {
 
     pub(in super::super) struct StagedModules {
         modules: BTreeMap<String, StagedModule>,
+        occupied_bytes: usize,
         total_bytes: usize,
         limit: usize,
     }
@@ -70,6 +76,7 @@ pub(super) mod staged_modules {
         pub(in super::super) const fn with_limit(limit: usize) -> Self {
             Self {
                 modules: BTreeMap::new(),
+                occupied_bytes: 0,
                 total_bytes: 0,
                 limit,
             }
@@ -78,6 +85,11 @@ pub(super) mod staged_modules {
         #[cfg(test)]
         pub(in super::super) fn total_bytes(&self) -> usize {
             self.total_bytes
+        }
+
+        #[cfg(test)]
+        pub(in super::super) fn occupied_bytes(&self) -> usize {
+            self.occupied_bytes
         }
 
         #[cfg(test)]
@@ -90,6 +102,7 @@ pub(super) mod staged_modules {
 
         pub(in super::super) fn clear(&mut self) {
             self.modules.clear();
+            self.occupied_bytes = 0;
             self.total_bytes = 0;
         }
 
@@ -97,6 +110,7 @@ pub(super) mod staged_modules {
             &mut self,
         ) -> Result<(BTreeMap<String, Arc<[u8]>>, usize), String> {
             let staged = std::mem::take(&mut self.modules);
+            self.occupied_bytes = 0;
             self.total_bytes = 0;
             let mut payload_bytes = 0usize;
             let mut out = BTreeMap::new();
@@ -144,6 +158,30 @@ pub(super) mod staged_modules {
             }
             let chunk_len = chunk.len();
             let name_charge = if is_new { name.len() } else { 0 };
+            let existing_occupied = self
+                .modules
+                .get(name)
+                .map_or(0, StagedModule::occupied_bytes);
+            let base_occupied = if reset {
+                self.occupied_bytes.saturating_sub(existing_occupied)
+            } else {
+                self.occupied_bytes
+            };
+            let occupied_delta = if chunk_len == 0 {
+                0
+            } else {
+                chunk_len
+                    .checked_add(CHUNK_SLOT_BYTES)
+                    .ok_or("staged processor modules exceed 64 MiB limit")?
+            };
+            let next_occupied = base_occupied
+                .checked_add(name_charge)
+                .and_then(|n| n.checked_add(occupied_delta))
+                .ok_or("staged processor modules exceed 64 MiB limit")?;
+            // Reject impossible requests in O(1) without scanning staged modules.
+            if next_occupied > self.limit {
+                return Err("staged processor modules exceed 64 MiB limit".into());
+            }
             let min_required = |staged: &Self| -> Option<usize> {
                 let existing = staged.modules.get(name);
                 let existing_alloc = existing.map_or(0, StagedModule::allocated_bytes);
@@ -165,9 +203,11 @@ pub(super) mod staged_modules {
                     chunk_len.checked_add(extra_slots.saturating_mul(CHUNK_SLOT_BYTES))?;
                 base_with_name.checked_add(min_extra)
             };
-            // Reclaim geometric spare slots from staged modules before rejecting
-            // a registry that fits within the byte ceiling once trimmed.
-            if min_required(self).is_none_or(|needed| needed > self.limit) {
+            // Reclaim geometric spare slots only when the request fits once
+            // compacted and spare capacity actually exists.
+            if self.total_bytes > self.occupied_bytes
+                && min_required(self).is_none_or(|needed| needed > self.limit)
+            {
                 let keep_spare = (!reset && !is_new && chunk_len > 0).then_some(name);
                 self.shrink_unused_slots(keep_spare);
             }
@@ -198,6 +238,7 @@ pub(super) mod staged_modules {
                             bytes: 0,
                         },
                     );
+                    self.occupied_bytes = next_occupied;
                     self.total_bytes = base_with_name;
                 }
                 return Ok(());
@@ -228,6 +269,7 @@ pub(super) mod staged_modules {
                 };
                 let new_alloc = module.allocated_bytes();
                 self.modules.insert(name.to_owned(), module);
+                self.occupied_bytes = next_occupied;
                 self.total_bytes = base_with_name.saturating_add(new_alloc);
                 return Ok(());
             }
@@ -281,6 +323,7 @@ pub(super) mod staged_modules {
             existing.chunks.push(chunk.into_boxed_slice());
             existing.bytes = existing.bytes.saturating_add(chunk_len);
             let new_alloc = existing.allocated_bytes();
+            self.occupied_bytes = next_occupied;
             self.total_bytes = base_total
                 .saturating_sub(existing_alloc)
                 .saturating_add(new_alloc);
@@ -1763,10 +1806,17 @@ mod tests {
         staged.stage("a", vec![1], true).unwrap();
         staged.stage("a", vec![2], false).unwrap();
         staged.stage("a", vec![3], false).unwrap();
-        assert_eq!(staged.total_bytes(), staged.measured_bytes());
+        let before_rejected = staged.total_bytes();
+        assert_eq!(before_rejected, staged.measured_bytes());
+        assert!(before_rejected > staged.occupied_bytes());
+
+        // An impossible request is rejected in O(1) without compacting spare slots.
+        assert!(staged.stage("b", vec![0u8; 2], true).is_err());
+        assert_eq!(staged.total_bytes(), before_rejected);
 
         staged.stage("b", vec![4], true).unwrap();
         assert_eq!(staged.total_bytes(), limit);
+        assert_eq!(staged.occupied_bytes(), limit);
         assert_eq!(staged.total_bytes(), staged.measured_bytes());
 
         let (arcs, payload_bytes) = staged.take_as_arcs().unwrap();
