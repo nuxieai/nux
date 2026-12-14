@@ -79,166 +79,8 @@ impl Instant {
 }
 
 use super::luau_audio_processor_engine::BrowserKernel;
+use super::luau_audio_processor_engine::staged_modules::StagedModules;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-
-/// Aggregate byte ceiling for all modules staged into one browser audio
-/// worklet instance before `BrowserKernel::start` builds its processor VM.
-pub(super) const MAX_STAGED_MODULE_BYTES: usize = 64 << 20;
-const MAX_STAGED_MODULES: usize = 4_096;
-
-struct StagedModule {
-    chunks: Vec<Box<[u8]>>,
-    bytes: usize,
-}
-
-impl StagedModule {
-    fn into_arc(mut self) -> Result<std::sync::Arc<[u8]>, String> {
-        if self.chunks.is_empty() {
-            return Ok(std::sync::Arc::from(&[][..]));
-        }
-        if self.chunks.len() == 1
-            && let Some(only) = self.chunks.pop()
-        {
-            return Ok(std::sync::Arc::from(only));
-        }
-        let mut out = Vec::new();
-        out.try_reserve_exact(self.bytes)
-            .map_err(|_| "cannot allocate staged processor module")?;
-        for chunk in self.chunks {
-            out.extend_from_slice(&chunk);
-        }
-        Ok(std::sync::Arc::from(out))
-    }
-}
-
-pub(super) struct StagedModules {
-    modules: BTreeMap<String, StagedModule>,
-    total_bytes: usize,
-}
-
-impl StagedModules {
-    const fn new() -> Self {
-        Self {
-            modules: BTreeMap::new(),
-            total_bytes: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.modules.clear();
-        self.total_bytes = 0;
-    }
-
-    fn take(&mut self) -> BTreeMap<String, StagedModule> {
-        self.total_bytes = 0;
-        std::mem::take(&mut self.modules)
-    }
-
-    /// Charge both payload bytes and per-chunk metadata so neither many tiny
-    /// chunks nor oversized module names can bypass `MAX_STAGED_MODULE_BYTES`.
-    fn chunk_charge(len: usize) -> Option<usize> {
-        if len == 0 {
-            Some(0)
-        } else {
-            len.checked_add(std::mem::size_of::<Box<[u8]>>())
-        }
-    }
-
-    fn stage(&mut self, name: &str, chunk: Vec<u8>, reset: bool) -> Result<(), String> {
-        let existing_charge = self.modules.get(name).map_or(0, |m| {
-            m.bytes.saturating_add(
-                m.chunks
-                    .len()
-                    .saturating_mul(std::mem::size_of::<Box<[u8]>>()),
-            )
-        });
-        let is_new = !self.modules.contains_key(name);
-        if is_new && self.modules.len() >= MAX_STAGED_MODULES {
-            return Err("too many staged processor modules".into());
-        }
-        let add_charge = Self::chunk_charge(chunk.len())
-            .ok_or("staged processor modules exceed 64 MiB limit")?;
-        let name_charge = if is_new { name.len() } else { 0 };
-        let base_total = if reset {
-            self.total_bytes.saturating_sub(existing_charge)
-        } else {
-            self.total_bytes
-        };
-        let next_total = base_total
-            .checked_add(name_charge)
-            .and_then(|n| n.checked_add(add_charge))
-            .filter(|&n| n <= MAX_STAGED_MODULE_BYTES)
-            .ok_or("staged processor modules exceed 64 MiB limit")?;
-
-        let boxed = if chunk.is_empty() {
-            None
-        } else {
-            Some(chunk.into_boxed_slice())
-        };
-
-        if reset {
-            let mut chunks = Vec::new();
-            let bytes = if let Some(b) = boxed {
-                let len = b.len();
-                chunks
-                    .try_reserve_exact(1)
-                    .map_err(|_| "cannot allocate staged processor module")?;
-                chunks.push(b);
-                len
-            } else {
-                0
-            };
-            self.modules
-                .insert(name.to_owned(), StagedModule { chunks, bytes });
-            self.total_bytes = next_total;
-            return Ok(());
-        }
-
-        if let Some(existing) = self.modules.get_mut(name) {
-            if let Some(b) = boxed {
-                let len = b.len();
-                existing
-                    .chunks
-                    .try_reserve(1)
-                    .map_err(|_| "cannot allocate staged processor module")?;
-                existing.chunks.push(b);
-                existing.bytes = existing.bytes.saturating_add(len);
-            }
-        } else {
-            let mut chunks = Vec::new();
-            let bytes = if let Some(b) = boxed {
-                let len = b.len();
-                chunks
-                    .try_reserve_exact(1)
-                    .map_err(|_| "cannot allocate staged processor module")?;
-                chunks.push(b);
-                len
-            } else {
-                0
-            };
-            self.modules
-                .insert(name.to_owned(), StagedModule { chunks, bytes });
-        }
-        self.total_bytes = next_total;
-        Ok(())
-    }
-}
-
-pub(super) fn take_staged_as_arcs(
-    staged: BTreeMap<String, StagedModule>,
-) -> Result<(BTreeMap<String, std::sync::Arc<[u8]>>, usize), String> {
-    let mut total_bytes = 0usize;
-    let mut out = BTreeMap::new();
-    for (name, module) in staged {
-        total_bytes = total_bytes
-            .checked_add(module.bytes)
-            .filter(|&n| n <= MAX_STAGED_MODULE_BYTES)
-            .ok_or("processor modules exceed 64 MiB limit")?;
-        out.insert(name, module.into_arc()?);
-    }
-    Ok((out, total_bytes))
-}
 
 thread_local! {
     static KERNEL: RefCell<Option<BrowserKernel>> = const { RefCell::new(None) };
@@ -290,13 +132,12 @@ fn run_kernel_request(bytes: &[u8]) -> *const u8 {
                     if slot.is_some() {
                         return Err("processor already initialized".into());
                     }
-                    let staged = STAGED_MODULES.with(|staged| {
+                    let (staged_arcs, staged_bytes) = STAGED_MODULES.with(|staged| {
                         staged
                             .try_borrow_mut()
-                            .map(|mut staged| staged.take())
-                            .map_err(|_| "processor module staging is busy".to_owned())
+                            .map_err(|_| "processor module staging is busy".to_owned())?
+                            .take_as_arcs()
                     })?;
-                    let (staged_arcs, staged_bytes) = take_staged_as_arcs(staged)?;
                     *slot = Some(BrowserKernel::start(&request, staged_arcs, staged_bytes)?);
                     Ok(Value::Null)
                 }

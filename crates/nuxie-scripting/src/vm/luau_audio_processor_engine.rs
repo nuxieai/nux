@@ -13,6 +13,230 @@ use std::time::Instant;
 mod browser_kernel;
 #[cfg(target_arch = "wasm32")]
 pub(super) use browser_kernel::BrowserKernel;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) mod staged_modules {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// Aggregate byte ceiling for all modules staged into one browser audio
+    /// worklet instance before `BrowserKernel::start` builds its processor VM.
+    pub(in super::super) const MAX_STAGED_MODULE_BYTES: usize = 64 << 20;
+    const MAX_STAGED_MODULES: usize = 4_096;
+    pub(in super::super) const CHUNK_SLOT_BYTES: usize = std::mem::size_of::<Box<[u8]>>();
+
+    struct StagedModule {
+        chunks: Vec<Box<[u8]>>,
+        bytes: usize,
+    }
+
+    impl StagedModule {
+        fn allocated_bytes(&self) -> usize {
+            self.bytes
+                .saturating_add(self.chunks.capacity().saturating_mul(CHUNK_SLOT_BYTES))
+        }
+
+        fn into_arc(mut self) -> Result<Arc<[u8]>, String> {
+            if self.chunks.is_empty() {
+                return Ok(Arc::from(&[][..]));
+            }
+            if self.chunks.len() == 1
+                && let Some(only) = self.chunks.pop()
+            {
+                return Ok(Arc::from(only));
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(self.bytes)
+                .map_err(|_| "cannot allocate staged processor module")?;
+            for chunk in self.chunks {
+                out.extend_from_slice(&chunk);
+            }
+            Ok(Arc::from(out))
+        }
+    }
+
+    pub(in super::super) struct StagedModules {
+        modules: BTreeMap<String, StagedModule>,
+        total_bytes: usize,
+        limit: usize,
+    }
+
+    impl StagedModules {
+        pub(in super::super) const fn new() -> Self {
+            Self::with_limit(MAX_STAGED_MODULE_BYTES)
+        }
+
+        pub(in super::super) const fn with_limit(limit: usize) -> Self {
+            Self {
+                modules: BTreeMap::new(),
+                total_bytes: 0,
+                limit,
+            }
+        }
+
+        #[cfg(test)]
+        pub(in super::super) fn total_bytes(&self) -> usize {
+            self.total_bytes
+        }
+
+        #[cfg(test)]
+        pub(in super::super) fn measured_bytes(&self) -> usize {
+            self.modules.iter().fold(0usize, |acc, (name, module)| {
+                acc.saturating_add(name.len())
+                    .saturating_add(module.allocated_bytes())
+            })
+        }
+
+        pub(in super::super) fn clear(&mut self) {
+            self.modules.clear();
+            self.total_bytes = 0;
+        }
+
+        pub(in super::super) fn take_as_arcs(
+            &mut self,
+        ) -> Result<(BTreeMap<String, Arc<[u8]>>, usize), String> {
+            let staged = std::mem::take(&mut self.modules);
+            self.total_bytes = 0;
+            let mut payload_bytes = 0usize;
+            let mut out = BTreeMap::new();
+            for (name, module) in staged {
+                payload_bytes = payload_bytes
+                    .checked_add(module.bytes)
+                    .filter(|&n| n <= self.limit)
+                    .ok_or("processor modules exceed 64 MiB limit")?;
+                out.insert(name, module.into_arc()?);
+            }
+            Ok((out, payload_bytes))
+        }
+
+        pub(in super::super) fn stage(
+            &mut self,
+            name: &str,
+            chunk: Vec<u8>,
+            reset: bool,
+        ) -> Result<(), String> {
+            let is_new = !self.modules.contains_key(name);
+            if is_new && self.modules.len() >= MAX_STAGED_MODULES {
+                return Err("too many staged processor modules".into());
+            }
+            let existing_alloc = self
+                .modules
+                .get(name)
+                .map_or(0, StagedModule::allocated_bytes);
+            let name_charge = if is_new { name.len() } else { 0 };
+            let base_total = if reset {
+                self.total_bytes.saturating_sub(existing_alloc)
+            } else {
+                self.total_bytes
+            };
+            let base_with_name = base_total
+                .checked_add(name_charge)
+                .ok_or("staged processor modules exceed 64 MiB limit")?;
+            let remaining = self
+                .limit
+                .checked_sub(base_with_name)
+                .ok_or("staged processor modules exceed 64 MiB limit")?;
+
+            // Empty chunks allocate zero payload and zero chunk slots.
+            if chunk.is_empty() {
+                if reset || is_new {
+                    self.modules.insert(
+                        name.to_owned(),
+                        StagedModule {
+                            chunks: Vec::new(),
+                            bytes: 0,
+                        },
+                    );
+                    self.total_bytes = base_with_name;
+                }
+                return Ok(());
+            }
+
+            let chunk_len = chunk.len();
+            if reset || is_new {
+                let needed = chunk_len
+                    .checked_add(CHUNK_SLOT_BYTES)
+                    .ok_or("staged processor modules exceed 64 MiB limit")?;
+                if needed > remaining {
+                    return Err("staged processor modules exceed 64 MiB limit".into());
+                }
+                let mut chunks = Vec::new();
+                chunks
+                    .try_reserve_exact(1)
+                    .map_err(|_| "cannot allocate staged processor module")?;
+                let slot_bytes = chunks.capacity().saturating_mul(CHUNK_SLOT_BYTES);
+                if chunk_len
+                    .checked_add(slot_bytes)
+                    .is_none_or(|n| n > remaining)
+                {
+                    return Err("staged processor modules exceed 64 MiB limit".into());
+                }
+                chunks.push(chunk.into_boxed_slice());
+                let module = StagedModule {
+                    chunks,
+                    bytes: chunk_len,
+                };
+                let new_alloc = module.allocated_bytes();
+                self.modules.insert(name.to_owned(), module);
+                self.total_bytes = base_with_name.saturating_add(new_alloc);
+                return Ok(());
+            }
+
+            let Some(existing) = self.modules.get_mut(name) else {
+                return Ok(());
+            };
+            let old_len = existing.chunks.len();
+            let old_cap = existing.chunks.capacity();
+            let extra_slots_min = usize::from(old_len == old_cap);
+            let min_extra = chunk_len
+                .checked_add(extra_slots_min.saturating_mul(CHUNK_SLOT_BYTES))
+                .ok_or("staged processor modules exceed 64 MiB limit")?;
+            if min_extra > remaining {
+                return Err("staged processor modules exceed 64 MiB limit".into());
+            }
+            if old_len == old_cap {
+                let avail_for_slots = remaining.saturating_sub(chunk_len);
+                let max_extra_slots = avail_for_slots.checked_div(CHUNK_SLOT_BYTES).unwrap_or(0);
+                let desired_cap = if old_cap == 0 {
+                    4
+                } else {
+                    old_cap.saturating_mul(2)
+                };
+                let target_extra = desired_cap
+                    .saturating_sub(old_cap)
+                    .min(max_extra_slots)
+                    .max(1);
+                let prev_cap = existing.chunks.capacity();
+                existing
+                    .chunks
+                    .try_reserve_exact(target_extra)
+                    .map_err(|_| "cannot allocate staged processor module")?;
+                let actual_extra = existing
+                    .chunks
+                    .capacity()
+                    .saturating_sub(prev_cap)
+                    .saturating_mul(CHUNK_SLOT_BYTES);
+                if chunk_len
+                    .checked_add(actual_extra)
+                    .is_none_or(|n| n > remaining)
+                {
+                    existing.chunks.shrink_to_fit();
+                    let new_alloc = existing.allocated_bytes();
+                    self.total_bytes = base_total
+                        .saturating_sub(existing_alloc)
+                        .saturating_add(new_alloc);
+                    return Err("staged processor modules exceed 64 MiB limit".into());
+                }
+            }
+            existing.chunks.push(chunk.into_boxed_slice());
+            existing.bytes = existing.bytes.saturating_add(chunk_len);
+            let new_alloc = existing.allocated_bytes();
+            self.total_bytes = base_total
+                .saturating_sub(existing_alloc)
+                .saturating_add(new_alloc);
+            Ok(())
+        }
+    }
+}
 mod safe;
 use safe::SafeProcessor as Processor;
 
@@ -1415,5 +1639,48 @@ mod tests {
             assert!(vm.shared().error.get().unwrap().contains("processor"));
             assert!(ring.receive().is_none());
         }
+    }
+
+    #[test]
+    fn staged_modules_charges_chunk_table_capacity_and_preserves_rejected_resets() {
+        use super::staged_modules::{CHUNK_SLOT_BYTES, StagedModules};
+
+        // Limit fits module name ("m", 1 byte) + 5 single-byte chunks + 5 chunk slots,
+        // but NOT 6 chunks (would cross chunk-table growth past the budget).
+        let limit = 1 + 5 * (1 + CHUNK_SLOT_BYTES);
+        let mut staged = StagedModules::with_limit(limit);
+
+        // Empty non-reset append creates an entry without allocating chunk slots.
+        staged.stage("m", Vec::new(), false).unwrap();
+        assert_eq!(staged.total_bytes(), 1);
+        assert_eq!(staged.measured_bytes(), 1);
+
+        for byte in 1u8..=5 {
+            staged.stage("m", vec![byte], false).unwrap();
+            assert_eq!(staged.total_bytes(), staged.measured_bytes());
+            assert!(
+                staged.total_bytes() <= limit,
+                "allocated {} exceeded limit {limit}",
+                staged.total_bytes()
+            );
+        }
+
+        // 6th chunk must be rejected because payload + chunk-table capacity exceeds limit.
+        assert!(staged.stage("m", vec![6], false).is_err());
+        assert_eq!(staged.total_bytes(), staged.measured_bytes());
+
+        // Rejected reset must preserve the previously staged 5 bytes intact.
+        assert!(staged.stage("m", vec![0u8; limit + 1], true).is_err());
+        assert_eq!(staged.total_bytes(), staged.measured_bytes());
+
+        // Valid reset refunds the old chunk-table capacity and replaces cleanly.
+        staged.stage("m", vec![9, 8], true).unwrap();
+        assert_eq!(staged.total_bytes(), staged.measured_bytes());
+        assert_eq!(staged.total_bytes(), 1 + 2 + CHUNK_SLOT_BYTES);
+
+        let (arcs, payload_bytes) = staged.take_as_arcs().unwrap();
+        assert_eq!(payload_bytes, 2);
+        assert_eq!(arcs.get("m").map(|b| b.as_ref()), Some(&[9, 8][..]));
+        assert_eq!(staged.total_bytes(), 0);
     }
 }
