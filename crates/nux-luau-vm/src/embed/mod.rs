@@ -1,10 +1,10 @@
-//! The embedding API (phase 2 lane 6): what `nuxie-scripting` holds and
+//! The embedding API (phase 2 lane 6): what `nux-scripting` holds and
 //! calls. Every seam row the seam doc (`docs/luau-safe-vm-seam.md`) marks
 //! lift or reimplement maps to an item here; the evidence doc
 //! (`docs/evidence/luau-safe-vm-phase2-lane6-2026-11-11.md`) has the table.
 //!
 //! Notes below cite "the old binding crate": the vendored VM's binding
-//! layer, whose shape this API keeps for `nuxie-scripting`'s facade (deleted
+//! layer, whose shape this API keeps for `nux-scripting`'s facade (deleted
 //! in Phase 3, `docs/evidence/luau-safe-vm-phase3-deletion-2026-11-13.md`).
 //!
 //! **Handles** (`handle.rs`) are the host's references: rooted while held,
@@ -707,7 +707,7 @@ impl<L: LoanFamily> Vm<L> {
     /// is a function, else returns `methods[k]`; `__newindex(ud, k, v)`
     /// calls `setters[k](ud, v)`, else raises `attempt to set unknown field
     /// 'k' on userdata`. For a host that builds a type's metatable from its
-    /// own callbacks (`nuxie-scripting`'s facade).
+    /// own callbacks (`nux-scripting`'s facade).
     pub fn userdata_dispatchers(
         &mut self,
         getters: &Table,

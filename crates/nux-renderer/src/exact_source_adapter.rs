@@ -3,7 +3,7 @@
 //! Native device discovery, targets, submission, and readback remain owned by
 //! each concrete backend. This module only adapts the pinned generic
 //! `RenderContext -> RiveRenderFactory -> RiveRenderer` chain to
-//! `nuxie-render-api`.
+//! `nux-render-api`.
 
 use std::any::Any;
 use std::cell::RefCell;

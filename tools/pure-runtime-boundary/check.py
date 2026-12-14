@@ -818,7 +818,7 @@ INTERNAL_DEBT_FILES = {
     "apple-image-admission": set(),
     "apple-presentation": set(),
     # A single compatibility shim keeps pinned nuxie-dev authoring builds
-    # source-compatible. It is compiled only with nuxie-binary's non-default
+    # source-compatible. It is compiled only with nux-binary's non-default
     # test-support feature and must not spread into protected consumers.
     "binary-authoring": {"crates/nux-binary/src/legacy_test_support.rs"},
     "browser-presentation": set(),
@@ -2408,7 +2408,7 @@ def check_repository(
         if package_name in EXTERNAL_OWNER_PACKAGES:
             errors.append(
                 f"{package}/Cargo.toml: package {package_name!r} belongs to its "
-                "external product/platform owner, not nuxie-runtime"
+                "external product/platform owner, not nux-runtime"
             )
 
     for package, package_name, manifest in packages:

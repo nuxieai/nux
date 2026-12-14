@@ -1,4 +1,4 @@
-//! Flat Luau scripting table (`ScriptTable`) backed by `nuxie-luau-vm`.
+//! Flat Luau scripting table (`ScriptTable`) backed by `nux-luau-vm`.
 //!
 //! Supports `ScriptedDrawable` (603), `ScriptedLayout` (637), `ScriptedPathEffect` (640),
 //! `ScriptedTransitionCondition` (647), `ScriptedInterpolator` (972), and `ScriptInput*`
@@ -131,7 +131,7 @@ pub enum ScriptError {
     Unsupported,
 }
 
-/// Optional host-supplied script instance (e.g. `nuxie-scripting::ScriptVm` with
+/// Optional host-supplied script instance (e.g. `nux-scripting::ScriptVm` with
 /// GPU Canvas Ore, Audio, Image, Font, and security-limit support).
 pub trait ExternalScriptInstance {
     fn set_number(&mut self, name: &str, value: f64);
@@ -166,7 +166,7 @@ pub trait ExternalScriptInstance {
 }
 
 /// Optional host-supplied script backend attached to a [`ScriptTable`].
-/// Keeps `nux-engine` free of `nuxie-scripting` / `mechanical_port` dependencies
+/// Keeps `nux-engine` free of `nux-scripting` / `mechanical_port` dependencies
 /// while allowing hosts to plug in full `ScriptVm` + GPU Canvas Ore support.
 pub trait ExternalScriptBackend {
     fn instantiate(
@@ -325,7 +325,7 @@ impl ScriptTable {
         }
     }
 
-    /// Attach an optional external script backend (e.g. `nuxie-scripting::ScriptVm`).
+    /// Attach an optional external script backend (e.g. `nux-scripting::ScriptVm`).
     pub fn set_external_backend(&mut self, backend: Box<dyn ExternalScriptBackend>) {
         self.external_backend = Some(backend);
         for s in &mut self.scripts {

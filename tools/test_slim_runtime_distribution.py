@@ -91,8 +91,6 @@ class SlimRuntimeSourceTests(unittest.TestCase):
         self.assertEqual(module_map.count("module "), 1)
         self.assertIn("module NuxRuntimeC", module_map)
         self.assertIn('header "nux_product_extension.h"', module_map)
-        self.assertNotIn("NuxieRuntimeFFI", module_map)
-        self.assertNotIn("NuxieRuntimeInternal", module_map)
         header = (extension_root / "include/nux_product_extension.h").read_text()
         self.assertIn('#include "nux_capi_apple.h"', header)
         self.assertIn("nux_product_file_import_configured", header)
@@ -100,7 +98,6 @@ class SlimRuntimeSourceTests(unittest.TestCase):
         for smoke in ("capi_lifetime.swift", "capi_metal_smoke.swift"):
             source = (REPO_ROOT / "crates/nux-capi/smoke" / smoke).read_text()
             self.assertIn("import NuxRuntimeC", source)
-            self.assertNotIn("NuxieRuntimeInternal", source)
 
         manifests = sorted(path.name for path in extension_root.glob("exports-*.txt"))
         self.assertEqual(

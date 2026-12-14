@@ -6,7 +6,7 @@
 //!   that wraps every `ScriptAsset` payload in a `.riv` file
 //!   (`[flags:1] [signature:64 if signed] [luau_bytecode:N]`, mirroring
 //!   C++ `nux::SignedContentHeader`).
-//! - [`vm`] (feature `luau`, default on; the safe VM in `nuxie-luau-vm`):
+//! - [`vm`] (feature `luau`, default on; the safe VM in `nux-luau-vm`):
 //!   boot a Luau VM, load the precompiled
 //!   Luau bytecode that `.riv` files actually carry, and call functions / read
 //!   results. Source compilation belongs to editor tooling.

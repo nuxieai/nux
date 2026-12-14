@@ -1,12 +1,12 @@
-# Nuxie Android runtime distribution
+# Nux Android runtime distribution
 
-The 1.3.0 release moves shipping playback onto the flat `nux-engine` runtime (retiring `mechanical_port`), adds declarative shader effects and multi-pass `@pass` DAG rendering with `ShaderDrawable` depth buffers, per-glyph and stroked-shape `ShaderPaint` metadata, `MotionTable` tracks, PBR `Model3d` playback and `Model3dAsset` C-API support, and expanded host driver, keyed list, video, and nested artboard controls. It preserves ABI v4 and existing scene handles.
+The 0.10.0 release moves shipping playback onto the flat `nux-engine` runtime (retiring `mechanical_port`), adds declarative shader effects and multi-pass `@pass` DAG rendering with `ShaderDrawable` depth buffers, per-glyph and stroked-shape `ShaderPaint` metadata, `MotionTable` tracks, PBR `Model3d` playback and `Model3dAsset` C-API support, and expanded host driver, keyed list, video, and nested artboard controls. It preserves ABI v4 and existing scene handles.
 
 The 1.2.0 release plays Magic Move in place: a Screen change flies matched elements, texts, images, videos and component placements inside the live scene, read from the in-place file format the Nuxie compiler writes. Scripting runs on the new memory-safe Luau VM. It preserves ABI v4 and existing scene handles.
 
 The 1.1.0 release adds the reference-counted shared command-queue executor for native SDK operations. It preserves ABI v4 and existing scene handles. Hosts can submit owned callbacks, close admission while draining accepted work, observe termination, and wait safely from other threads. See [the executor contract](nux-capi-executor.md).
 
-`NuxieRuntimeAndroid.zip` is the immutable native runtime input consumed by
+`NuxRuntimeAndroid.zip` is the immutable native runtime input consumed by
 `nuxie-android`. It is built directly from `nux-capi`; no JNI or Kotlin SDK
 code is part of this archive.
 
@@ -58,10 +58,10 @@ make nux-capi-android
 The build writes these four release assets under
 `target/nux-capi-android/`:
 
-- `NuxieRuntimeAndroid.zip`
-- `NuxieRuntimeAndroid.json`
-- `NuxieRuntimeAndroid-BUILD_INPUTS.json`
-- `NuxieRuntimeAndroid-SIZE_REPORT.json`
+- `NuxRuntimeAndroid.zip`
+- `NuxRuntimeAndroid.json`
+- `NuxRuntimeAndroid-BUILD_INPUTS.json`
+- `NuxRuntimeAndroid-SIZE_REPORT.json`
 
 The build refuses dirty source, unpinned compiler tools, unexpected compiler
 overrides, missing ABI-v4 inventories, a noncanonical archive tree, or any
@@ -293,9 +293,9 @@ After the qualified commit has landed as `origin/main`, create and push the tag
 at that exact commit:
 
 ```sh
-git tag android-runtime-v0.4.14 <full-source-sha>
-git push origin android-runtime-v0.4.14
-tools/publish-nux-capi-android-release.sh android-runtime-v0.4.14
+git tag android-runtime-v0.10.0 <full-source-sha>
+git push origin android-runtime-v0.10.0
+tools/publish-nux-capi-android-release.sh android-runtime-v0.10.0
 ```
 
 The publisher requires a clean checkout whose `HEAD`, `origin/main`, local

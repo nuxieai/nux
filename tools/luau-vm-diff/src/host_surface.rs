@@ -1,6 +1,6 @@
 //! The host surface the corpus gets (Phase 2 lane 6): host functions, a
 //! userdata type, the interrupt and the memory limit, registered through the
-//! embedding API on `nuxie-luau-vm`. The snapshots of the cases that use
+//! embedding API on `nux-luau-vm`. The snapshots of the cases that use
 //! them (`tests/luau-vm-diff/host_*.luau`) were recorded with the same
 //! surface registered on the vendored VM, so those cases test the embedding
 //! API differentially.
@@ -26,7 +26,7 @@
 //!
 //! An unknown-field store raises `attempt to set unknown field '<k>' on
 //! userdata` without a position: the vendored VM's dispatcher was a Lua
-//! closure that called `error(..., 0)`, and `nuxie-luau-vm` raises the same
+//! closure that called `error(..., 0)`, and `nux-luau-vm` raises the same
 //! text raw.
 
 use std::cell::Cell;
@@ -73,7 +73,7 @@ fn counter_text(value: f64) -> String {
     format!("Counter({value})")
 }
 
-/// Installs the surface on `nuxie-luau-vm`.
+/// Installs the surface on `nux-luau-vm`.
 pub fn install_nuxie(vm: &mut nux_luau_vm::Vm) -> Result<(), nux_luau_vm::Error> {
     use nux_luau_vm::{Function, HostError, MultiValue, UserDataType};
 

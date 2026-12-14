@@ -136,7 +136,7 @@ for target in "${targets[@]}"; do
     esac
 
     sdk_path=$(xcrun --sdk "$sdk" --show-sdk-path)
-    echo "building Nuxie Apple authored-data extension for $target"
+    echo "building Nux Apple authored-data extension for $target"
     python3 "$repo_dir/tools/bazel/runtime.py" build --locked \
         -p nux-apple-product-extension --no-default-features --features apple-runtime \
         --profile "$profile" --target "$target" --target-dir "$target_root"
@@ -204,4 +204,4 @@ done
 
 NUX_CAPI_FEATURES=apple-metal,scripting "$repo_dir/tools/check-nux-capi-exports.sh"
 "$repo_dir/tools/check-nux-capi-surface.py"
-echo "Nuxie Apple authored-data five-slice C/Swift link and executable render smoke ok"
+echo "Nux Apple authored-data five-slice C/Swift link and executable render smoke ok"

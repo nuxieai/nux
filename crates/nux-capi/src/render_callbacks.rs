@@ -1,5 +1,5 @@
 //! FFI-renderer bridge: Rust `Factory`/`Renderer` implementations that forward
-//! every nuxie-render-api trait call to a caller-provided C vtable.
+//! every nux-render-api trait call to a caller-provided C vtable.
 //!
 //! The C caller owns every render object it creates: each `make_*` callback
 //! returns an opaque `uint64_t` handle chosen by the caller, later mutation
@@ -50,7 +50,7 @@ impl From<ImageSampler> for NuxImageSampler {
     }
 }
 
-/// Caller-provided render vtable mirroring the nuxie-render-api traits.
+/// Caller-provided render vtable mirroring the nux-render-api traits.
 ///
 /// Handles are opaque `uint64_t` values chosen by the caller; `0` is passed
 /// for "no object" (for example a cleared shader). Transform arguments point

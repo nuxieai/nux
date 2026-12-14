@@ -72,8 +72,8 @@ if gh release view "${release_tag}" --repo nuxieai/nux >/dev/null 2>&1; then
     exit 6
 fi
 
-notes="$(mktemp "${TMPDIR:-/tmp}/nuxie-runtime-release.XXXXXX")"
-downloads="$(mktemp -d "${TMPDIR:-/tmp}/nuxie-runtime-download.XXXXXX")"
+notes="$(mktemp "${TMPDIR:-/tmp}/nux-runtime-release.XXXXXX")"
+downloads="$(mktemp -d "${TMPDIR:-/tmp}/nux-runtime-download.XXXXXX")"
 cleanup() {
     rm -f "${notes}"
     rm -rf "${downloads}"

@@ -206,7 +206,7 @@
     "//bazel:browser-tools.bzl%browser_tools": {
       "general": {
         "bzlTransitiveDigest": "Qz9n6koqt32R2ZTVeaDiEpxZiLvT+7SZFHoxjdncuK8=",
-        "usagesDigest": "8/JnBbjwF6w6+umzpZZk0cf660lnUuYXnX+JRTHC9Zw=",
+        "usagesDigest": "YMKaM0RvKLu23l+t8QBxIiH52mtFaIAVdf39191vPg8=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "runtime_browser_tools": {
@@ -219,7 +219,7 @@
     "//bazel:shader-sources.bzl%shader_sources": {
       "general": {
         "bzlTransitiveDigest": "awgPw/DTB/MZLE7g5XbtQ/Yk9gasO3auOqAkkZZbims=",
-        "usagesDigest": "9yyKrMVeSJAe9ktO8/tKdOIh1uEP9xH9OaVlRQqFvpk=",
+        "usagesDigest": "U/BPbU+Q7ynB8P179T6UChzL7y3prwhLUjSrnVLGL+w=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "runtime_shader_sources": {
@@ -232,7 +232,7 @@
     "//bazel:shader-tools.bzl%shader_tools": {
       "general": {
         "bzlTransitiveDigest": "DK8jVVKhnpmX7a7maEgk3D1b5IpRZZUh5MdNU83U2/0=",
-        "usagesDigest": "6YmrWt8GOSa9yIkA+FURBar8YEwPto3UP2gPj9xHQBo=",
+        "usagesDigest": "EjSKXq2g8t14sHv4BGR0ATcJBnRfcL7m4T+2qKzTL70=",
         "recordedInputs": [
           "REPO_MAPPING:,runtime_shader_ply +shader_tools+runtime_shader_ply"
         ],
@@ -281,7 +281,7 @@
     "//bazel:wasm-c-tools.bzl%wasm_c_tools": {
       "general": {
         "bzlTransitiveDigest": "3pPr8Pn3AHzu9grczMDdPuFVDQG79AH9EPB8uH8p4Qk=",
-        "usagesDigest": "SNoqDQrcS8HdJkf9v6knt1x2zHMW3VLh3OZ3TlCVq6k=",
+        "usagesDigest": "ayibllMamwmiuVVrlqpiTcSvfHFM5t537nC/kecTGnw=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "nuxie_wasm_c_tools": {
@@ -316,7 +316,7 @@
     "@@rules_android_ndk+//:extension.bzl%android_ndk_repository_extension": {
       "general": {
         "bzlTransitiveDigest": "j+NMXk5/a1vnDypModKL+ToEo/4o7DJeXSFhTfbJ7rI=",
-        "usagesDigest": "Lxrr8N/dlR0krEVXw79FNLX9WgtoLMWA1iJS0VlnSI8=",
+        "usagesDigest": "rk6z++19dH/iyfvxB5/+OvVzoN9ZXiemf+OGunqIwNo=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "androidndk": {

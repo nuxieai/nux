@@ -1552,7 +1552,7 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
         include = package / "include"
         include.mkdir()
         (include / "module.migration.modulemap").write_text(
-            'module NuxieRuntimeFFI { header "NuxExperienceSession.h" }\n'
+            'module NuxRuntimeFFI { header "NuxExperienceSession.h" }\n'
         )
 
         result = self.run_check()

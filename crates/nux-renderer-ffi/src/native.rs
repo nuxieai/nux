@@ -1117,34 +1117,34 @@ fn ffi_shader(shader: &dyn RenderShader) -> &FfiRenderShader {
     shader
         .as_any()
         .downcast_ref::<FfiRenderShader>()
-        .expect("nuxie-renderer-ffi requires FfiRenderShader")
+        .expect("nux-renderer-ffi requires FfiRenderShader")
 }
 
 fn ffi_image(image: &dyn RenderImage) -> &FfiRenderImage {
     image
         .as_any()
         .downcast_ref::<FfiRenderImage>()
-        .expect("nuxie-renderer-ffi requires FfiRenderImage")
+        .expect("nux-renderer-ffi requires FfiRenderImage")
 }
 
 fn ffi_paint(paint: &dyn RenderPaint) -> &FfiRenderPaint {
     paint
         .as_any()
         .downcast_ref::<FfiRenderPaint>()
-        .expect("nuxie-renderer-ffi requires FfiRenderPaint")
+        .expect("nux-renderer-ffi requires FfiRenderPaint")
 }
 
 fn ffi_path(path: &dyn RenderPath) -> &FfiRenderPath {
     path.as_any()
         .downcast_ref::<FfiRenderPath>()
-        .expect("nuxie-renderer-ffi requires FfiRenderPath")
+        .expect("nux-renderer-ffi requires FfiRenderPath")
 }
 
 fn ffi_buffer(buffer: &dyn RenderBuffer) -> &FfiRenderBuffer {
     buffer
         .as_any()
         .downcast_ref::<FfiRenderBuffer>()
-        .expect("nuxie-renderer-ffi requires FfiRenderBuffer")
+        .expect("nux-renderer-ffi requires FfiRenderBuffer")
 }
 
 #[repr(C)]

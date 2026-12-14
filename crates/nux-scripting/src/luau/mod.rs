@@ -8,7 +8,7 @@
 //! error rendering, same userdata dispatch; the notes say where it differs.
 
 #[cfg(not(feature = "luau"))]
-compile_error!("nuxie-scripting's `luau-host` needs a VM: enable `luau` (the safe VM)");
+compile_error!("nux-scripting's `luau-host` needs a VM: enable `luau` (the safe VM)");
 
 mod facade;
 pub use facade::*;

@@ -6,7 +6,7 @@
 //!   `drawnByScript`.
 //! - Host decoder action queue (`VideoDecoderAction`) & frame texture submission
 //!   (`Rc<dyn RenderImage>` + poster fallback) ready to bind directly to
-//!   `nuxie-video-host` with zero `CoreHandle` or `mechanical_port` dependency.
+//!   `nux-video-host` with zero `CoreHandle` or `mechanical_port` dependency.
 //! - Zero per-frame cost when `videos.is_empty()`.
 
 use std::cell::RefCell;
@@ -68,7 +68,7 @@ pub enum VideoPlaybackState {
     Disposed = 8,
 }
 
-/// Host decoder action queued by [`VideoTable`] for platform decoders (`nuxie-video-host`).
+/// Host decoder action queued by [`VideoTable`] for platform decoders (`nux-video-host`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VideoDecoderAction {
     Play,
@@ -721,7 +721,7 @@ impl VideoTable {
         }
     }
 
-    /// Submit a newly decoded frame texture from the host decoder (`nuxie-video-host`).
+    /// Submit a newly decoded frame texture from the host decoder (`nux-video-host`).
     pub fn submit_decoded_frame(
         &mut self,
         id: VideoId,

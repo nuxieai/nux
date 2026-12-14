@@ -421,20 +421,20 @@ RIVE_RUNTIME_DIR=/path/to/rive-runtime tools/cpp-atlas-mask-oracle/build.sh --pr
 RIVE_RUNTIME_DIR=/path/to/rive-runtime tools/cpp-atlas-mask-oracle/build.sh
 python3 tools/cpp-atlas-mask-oracle/format_test.py
 RIVE_CPP_ATLAS_MASK="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-mask.r16f" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_atlas_mask_oracle_matches_fixed_rust_mask_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-inputs.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_atlas_input_oracle_matches_fixed_rust_inputs_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_FILL_MASK="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-fill-mask.r16f" \
 RIVE_CPP_ATLAS_FILL_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-fill-inputs.bin" \
-  cargo test -p nuxie-renderer cpp_webgpu_atlas_fill_ \
+  cargo test -p nux-renderer cpp_webgpu_atlas_fill_ \
   -- --ignored --nocapture
 RIVE_CPP_ATLAS_CUSP_MASK="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-cusp-mask.r16f" \
 RIVE_CPP_ATLAS_CUSP_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-cusp-inputs.bin" \
-  cargo test -p nuxie-renderer cpp_webgpu_atlas_cusp_ \
+  cargo test -p nux-renderer cpp_webgpu_atlas_cusp_ \
   -- --ignored --nocapture
 RIVE_CPP_ATLAS_LARGE_FEATHER_CUSP_MASK="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-large-feather-cusp-mask.r16f" \
 RIVE_CPP_ATLAS_LARGE_FEATHER_CUSP_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-large-feather-cusp-inputs.bin" \
@@ -444,15 +444,15 @@ RIVE_CPP_ATLAS_LARGE_FEATHER_SHAPES_CUSP_MASK="$PWD/tools/cpp-atlas-mask-oracle/
 RIVE_CPP_ATLAS_LARGE_FEATHER_SHAPES_CUSP_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-large-feather-shapes-cusp-inputs.bin" \
 RIVE_CPP_ATLAS_LARGE_FEATHER_SHAPES_CUSP_PLACEMENT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-large-feather-shapes-cusp-placement.bin" \
 RIVE_CPP_ATLAS_LARGE_FEATHER_SHAPES_CUSP_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-large-feather-shapes-cusp-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_large_radius_feather_atlas_stages_match_rust_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_SOFTENED_CUSP="$PWD/tools/cpp-atlas-mask-oracle/out/softened-cusp.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_softened_cusp_path_oracle_matches_rust_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_DIRECT_CUSP_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/direct-cusp-inputs.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_direct_cusp_input_oracle_matches_rust_when_configured \
   -- --exact --ignored --nocapture
 python3 tools/cpp-atlas-mask-oracle/format_test.py \
@@ -460,88 +460,88 @@ python3 tools/cpp-atlas-mask-oracle/format_test.py \
   "$PWD/tools/cpp-atlas-mask-oracle/out/direct-cusp-coverage.bin"
 RIVE_CPP_DIRECT_CUSP_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/direct-cusp-blit.rgba" \
 RIVE_CPP_DIRECT_CUSP_COVERAGE="$PWD/tools/cpp-atlas-mask-oracle/out/direct-cusp-coverage.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_direct_cusp_atomic_coverage_matches_rust_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_DIRECT_CUSP_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/direct-cusp-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_direct_cusp_blit_matches_rust_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_DIRECT_POLYSHARK_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/direct-polyshark-inputs.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_direct_polyshark_input_oracle_matches_rust_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_DIRECT_STROKES_ROUND_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/direct-strokes-round-inputs.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_direct_strokes_round_tessellation_matches_bounded_tangent_angles \
   -- --exact --ignored --nocapture
 RIVE_CPP_DIRECT_STROKES_ROUND_SPANS="$PWD/tools/cpp-atlas-mask-oracle/out/direct-strokes-round-spans.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_direct_strokes_round_cpu_spans_match_rust_record_for_record \
   -- --exact --ignored --nocapture
 RIVE_CPP_DIRECT_OVERSTROKE_QUAD_SPANS="$PWD/tools/cpp-atlas-mask-oracle/out/direct-overstroke-quad-spans.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_direct_overstroke_quad_cpu_spans_match_rust_record_for_record \
   -- --exact --ignored --nocapture
 RIVE_CPP_DIRECT_RAWTEXT_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/direct-rawtext-inputs.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_direct_rawtext_tessellation_matches_rust \
   -- --exact --ignored --nocapture
 RIVE_CPP_DIRECT_RAWTEXT_SPANS="$PWD/tools/cpp-atlas-mask-oracle/out/direct-rawtext-spans.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_direct_rawtext_cpu_spans_match_rust_record_for_record \
   -- --exact --ignored --nocapture
 RIVE_CPP_DIRECT_BAD_SKIN_INPUTS="$PWD/tools/cpp-atlas-mask-oracle/out/direct-bad-skin-inputs.bin" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   direct_grid_oracle::tests::configured_cpp_bad_skin_preparation_matches_record_for_record \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_msaa_atlas_blit_oracle_matches_fixed_rust_output_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_CLIPPED_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-clipped-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_msaa_atlas_clipped_blit_matches_fixed_rust_output_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_PATH_CLIPPED_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-path-clipped-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_msaa_atlas_path_clipped_blit_matches_fixed_rust_output_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_CHANGING_PATH_CLIPPED_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-changing-path-clipped-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_msaa_atlas_changing_path_clipped_blit_matches_fixed_rust_output_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_NESTED_PATH_CLIPPED_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-nested-path-clipped-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_msaa_atlas_nested_path_clipped_blit_matches_fixed_rust_output_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_NESTED_EVENODD_PATH_CLIPPED_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-nested-evenodd-path-clipped-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_msaa_atlas_nested_even_odd_path_clipped_blit_matches_fixed_rust_output_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_NESTED_CLOCKWISE_PATH_CLIPPED_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-nested-clockwise-path-clipped-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_msaa_atlas_nested_clockwise_path_clipped_blit_matches_fixed_rust_output_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATLAS_ADVANCED_BLEND_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atlas-advanced-blend-blit.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_msaa_atlas_advanced_blend_matches_rust_output_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATOMIC_ADVANCED_BLEND="$PWD/tools/cpp-atlas-mask-oracle/out/atomic-advanced-blend.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_atomic_advanced_blend_matches_within_backend_quantization_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATOMIC_COLORBURN_PAIR_COLOR="$PWD/tools/cpp-atlas-mask-oracle/out/atomic-colorburn-pair.color" \
 RIVE_CPP_ATOMIC_COLORBURN_PAIR_COVERAGE="$PWD/tools/cpp-atlas-mask-oracle/out/atomic-colorburn-pair.coverage" \
 RIVE_CPP_ATOMIC_COLORBURN_PAIR_BLIT="$PWD/tools/cpp-atlas-mask-oracle/out/atomic-colorburn-pair.rgba" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_atomic_colorburn_pair_has_only_coupled_quantization_when_configured \
   -- --exact --ignored --nocapture
 RIVE_CPP_ATOMIC_SPOTIFY_FULL="$PWD/tools/cpp-atlas-mask-oracle/out/atomic-spotify-kids-app-icon-full.rgba" \
 RIVE_CPP_ATOMIC_SPOTIFY_COVERAGE="$PWD/tools/cpp-atlas-mask-oracle/out/atomic-spotify-kids-app-icon-full.coverage" \
 RIVE_CPP_ATOMIC_SPOTIFY_CLIP="$PWD/tools/cpp-atlas-mask-oracle/out/atomic-spotify-kids-app-icon-full.clip" \
 RIVE_CPP_ATOMIC_SPOTIFY_PROVENANCE="$PWD/tools/cpp-atlas-mask-oracle/out/atomic-spotify-kids-app-icon-full.provenance" \
-  cargo test -p nuxie-renderer \
+  cargo test -p nux-renderer \
   tests::cpp_webgpu_atomic_spotify_kids_app_icon_is_fixed_color_backend_residual \
   -- --exact --ignored --nocapture
 ```

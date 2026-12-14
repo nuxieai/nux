@@ -8078,7 +8078,7 @@ fn stored_getter_property(
     if !property.stores_field || property.override_get || property.virtual_ || property.pure_virtual
     {
         // C++ CoreRegistry getters for these properties may expose resolved runtime state
-        // instead of the stored import member that nuxie-binary preserves.
+        // instead of the stored import member that nux-binary preserves.
         return None;
     }
 
@@ -8492,7 +8492,7 @@ fn cpp_custom_import_methods_are_tracked_by_binary_import_model() {
         "ListenerViewModelChange",
         "NestedArtboard",
         // Upstream d97479357 and fa2cd6e38: best-effort asset and artboard
-        // referencer, ported in nuxie-binary.
+        // referencer, ported in nux-binary.
         "PaintImage",
         "ScriptInputArtboard",
         "ScriptInputBoolean",
@@ -8522,7 +8522,7 @@ fn cpp_custom_import_methods_are_tracked_by_binary_import_model() {
         "StringTemplateArgument",
         // Upstream 4ca3b88a3 and 45d4d01df: Text::import only sets file
         // features from the version and returns its Super import, so the
-        // import outcome is unchanged; nuxie-runtime owns the features.
+        // import outcome is unchanged; nux-runtime owns the features.
         "Text",
         "TextStyle",
         // Upstream 0238f2995: needs a BackboardImporter, registers as an
@@ -10136,7 +10136,7 @@ fn cpp_data_bind_container_update_queues_are_tracked_by_binary_import_model() {
             "dataBind->unbind();",
             "m_dataContext=nullptr;",
             // Upstream 3330baec4 wakes an idle artboard or state machine
-            // here. The effect model has no idle state; nuxie-runtime owns it.
+            // here. The effect model has no idle state; nux-runtime owns it.
             "dataContextChanged();",
         ],
         "DataBindContainer::unbindDataBinds changed; audit RuntimeFile::data_bind_container_unbind_effect",
@@ -10809,7 +10809,7 @@ fn cpp_n_slicer_resolution_methods_are_tracked_by_binary_import_model() {
     // Node-mode NestedArtboard. A missing host is MissingObject, which
     // Artboard::initialize does not treat as fatal, so the import model keeps
     // the NSlicer either way and RuntimeNSlicerDetails holds no host state. The
-    // host attachment is nuxie-runtime's MeshHost::from_handle, ported with
+    // host attachment is nux-runtime's MeshHost::from_handle, ported with
     // that commit. The WITH_RIVE_EDITOR guard (d4fe10229) is editor-only.
     assert_compact_contains_in_order(
         &n_slicer_dirty,
@@ -10823,13 +10823,13 @@ fn cpp_n_slicer_resolution_methods_are_tracked_by_binary_import_model() {
             "#endif",
             "returnStatusCode::Ok;",
         ],
-        "NSlicer::onAddedDirty changed; audit NSlicer parent validation and nuxie-runtime n_slicer.rs",
+        "NSlicer::onAddedDirty changed; audit NSlicer parent validation and nux-runtime n_slicer.rs",
     );
     let n_slicer_host = compact_cpp_function_body(&compact_sources[1], "NSlicer::host()")
         .unwrap_or_else(|| panic!("missing NSlicer::host in {}", source_paths[1].display()));
     assert_eq!(
         n_slicer_host, "returnMeshHost::from(parent());",
-        "NSlicer::host changed; audit nuxie-runtime NSlicer::host"
+        "NSlicer::host changed; audit nux-runtime NSlicer::host"
     );
     let mesh_host_from =
         compact_cpp_function_body(&compact_sources[6], "MeshHost::from(Component*component)")
@@ -10843,7 +10843,7 @@ fn cpp_n_slicer_resolution_methods_are_tracked_by_binary_import_model() {
             "caseNestedArtboard::typeKey:returncomponent->as<NestedArtboard>()->meshHost();",
             "returnnullptr;",
         ],
-        "MeshHost::from changed; audit nuxie-runtime MeshHost::from_handle (Video is a Nuxie addition)",
+        "MeshHost::from changed; audit nux-runtime MeshHost::from_handle (Video is a Nuxie addition)",
     );
 
     let axis_dirty = compact_cpp_function_body(
@@ -11316,7 +11316,7 @@ fn cpp_runtime_header_read_matches_binary_header_model() {
         &import,
         &[
             // A null factory is malformed (upstream 576282493). The binary
-            // import model takes no factory, and nuxie-runtime's File::import
+            // import model takes no factory, and nux-runtime's File::import
             // takes a RuntimeFactoryHandle, which cannot be null.
             "if(factory==nullptr){",
             "*result=ImportResult::malformed;",
@@ -11402,7 +11402,7 @@ fn cpp_file_read_loop_matches_import_stack_model() {
             "if(object->import(importStack)==StatusCode::Ok){",
             "caseBackboard::typeKey:m_backboard=object->as<Backboard>();break;",
             // Upstream d7d5fdd84: a file-level SelectionStyle catalog, which
-            // nuxie-runtime keeps; the import model has no consumer for it.
+            // nux-runtime keeps; the import model has no consumer for it.
             "caseSelectionStyle::typeKey:m_selectionStyles.emplace_back(object->as<SelectionStyle>());break;",
             "caseArtboard::typeKey:{Artboard*ab=object->as<Artboard>();ab->m_Factory=m_factory;",
             "if(wholeFile){",
@@ -11603,8 +11603,8 @@ fn cpp_file_facade_catalog_and_script_wiring_matches_runtime_model() {
 
     // Upstream 6cd5d108f adds requireSignedScripts: a file that requires
     // signed scripts resets every generator ref and builds no VM for an
-    // unsigned script. nuxie-runtime's File::register_scripts owns
-    // registration and ported it with that commit; nuxie-binary supplies only
+    // unsigned script. nux-runtime's File::register_scripts owns
+    // registration and ported it with that commit; nux-binary supplies only
     // each script's verified flag. The WITH_RIVE_SCRIPTING_WASM module path
     // stays parked with Wasm execution.
     let register = compact_cpp_function_body(&compact, "File::registerScripts()")

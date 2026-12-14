@@ -86,13 +86,13 @@ def valid_inputs() -> dict[str, object]:
         ],
         "ndkRuntimeLibraries": {abi: "2" * 64 for abi in ABIS},
         "packages": [{
-            "name": "nux-capi", "version": "0.9.0", "source": None,
+            "name": "nux-capi", "version": "0.10.0", "source": None,
             "checksum": None, "lockEntryHash": None, "resolvedSourceHash": None,
             "manifestPath": "crates/nux-capi/Cargo.toml",
             "targets": {target: ROOT_RESOLVED_FEATURES for target in TARGETS},
         }],
         "rootPackage": "nux-capi",
-        "runtimeVersion": "0.9.0",
+        "runtimeVersion": "0.10.0",
         "rustLibraries": {target: "3" * 64 for target in TARGETS},
         "schemaVersion": 2,
         "sourceRevision": "a" * 40,
@@ -461,7 +461,7 @@ class EvidenceContractTests(unittest.TestCase):
         self.input_bytes = canonical_json(self.inputs)
         self.fingerprint = "b" * 64
         self.metadata = metadata_document(
-            runtime_version="0.9.0",
+            runtime_version="0.10.0",
             source_revision="a" * 40,
             fingerprint=self.fingerprint,
             build_inputs_hash=sha256_bytes(self.input_bytes),
@@ -553,7 +553,7 @@ class EvidenceContractTests(unittest.TestCase):
         expected = {
             "schemaVersion": 6,
             "rootPackage": "nux-capi",
-            "runtimeVersion": "0.9.0",
+            "runtimeVersion": "0.10.0",
             "buildSourceRevision": "a" * 40,
             "target": "aarch64-linux-android",
             "profile": "release",
@@ -663,7 +663,7 @@ class PipelineContractTests(unittest.TestCase):
             [sys.executable, str(REPO_ROOT / "tools/android_runtime_contract.py"), "release-tag"],
             check=True, capture_output=True, text=True,
         ).stdout.strip()
-        self.assertEqual(tag, "android-runtime-v0.1.0")
+        self.assertEqual(tag, "android-runtime-v0.10.0")
         with tempfile.TemporaryDirectory() as directory:
             rejected = subprocess.run(
                 [str(REPO_ROOT / "tools/publish-nux-capi-android-release.sh"),

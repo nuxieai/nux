@@ -24,7 +24,7 @@ pub use native::{DecodedBitmapRgba, decode_bitmap_rgba};
 
 /// Describes the state of the native bridge in default workspace builds.
 pub const NATIVE_FEATURE_STATUS: &str =
-    "enable the `native` feature and build the C++ PLS renderer to use nuxie-renderer-ffi";
+    "enable the `native` feature and build the C++ PLS renderer to use nux-renderer-ffi";
 
 #[cfg(test)]
 mod tests {

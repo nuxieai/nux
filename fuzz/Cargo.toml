@@ -3,8 +3,8 @@
 # build it (cargo-fuzz requires nightly), and `cargo test --workspace` ignores
 # it. Path dependencies still point at the in-repo crates.
 [package]
-name = "nuxie-fuzz"
-version = "0.0.0"
+name = "nux-fuzz"
+version = "0.10.0"
 publish = false
 edition = "2021"
 

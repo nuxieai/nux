@@ -5,5 +5,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    nuxie_fuzz::run_luau_scriptvm_hostile(data);
+    nux_fuzz::run_luau_scriptvm_hostile(data);
 });

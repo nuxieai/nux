@@ -68,7 +68,7 @@ pub fn multipass_target_dimensions(base_w: u32, base_h: u32, scale: f32) -> (u32
 /// Returns the ORE [`DepthStencilState`] configured for a shader hook pipeline.
 ///
 /// When `depth == true`, enables a `depth32float` depth buffer with `Less`
-/// comparison and depth writes enabled (matching `nuxie-model3d` on ORE).
+/// comparison and depth writes enabled (matching `nux-model3d` on ORE).
 /// When `depth == false`, returns the default disabled sentinel state.
 pub fn hook_pipeline_depth_stencil(depth: bool) -> DepthStencilState {
     if depth {

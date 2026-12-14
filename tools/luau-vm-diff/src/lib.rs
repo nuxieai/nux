@@ -1,8 +1,8 @@
-//! Differential harness for `nuxie-luau-vm` (plan
+//! Differential harness for `nux-luau-vm` (plan
 //! `docs/luau-safe-vm-plan.md`, Phase 2, lane 1).
 //!
 //! One Luau source file is compiled once per [`Profile`] by the vendored
-//! compiler and runs on `nuxie-luau-vm`. The harness compares three things
+//! compiler and runs on `nux-luau-vm`. The harness compares three things
 //! with the case's committed snapshot ([`snapshot`]):
 //!
 //! - the values the chunk returned, each rendered as `tostring` would
@@ -182,7 +182,7 @@ pub fn snapshot_file_name(case: &str, profile: Profile) -> String {
     format!("{stem}.{}.txt", profile.name())
 }
 
-/// `nuxie-luau-vm`'s thread stack: the usual 8 MiB main-thread size, so the
+/// `nux-luau-vm`'s thread stack: the usual 8 MiB main-thread size, so the
 /// corpus also checks that the VM reaches its re-entry limits
 /// (`Limits::max_c_calls`, `Limits::max_reentry`) without overflowing an
 /// ordinary stack. `limit_tests` checks them on 1 MiB.
@@ -205,7 +205,7 @@ fn on_thread<T: Send + 'static>(
 pub const FLAGS_ON_DIRECTIVE: &str = "-- luau-vm-diff: flags-on";
 
 /// Runs `source` under every profile (or, with [`FLAGS_ON_DIRECTIVE`] as its
-/// first line, every profile with the flags on) on `nuxie-luau-vm`, on its
+/// first line, every profile with the flags on) on `nux-luau-vm`, on its
 /// own thread.
 pub fn run_case(source: &str) -> Result<Vec<Run>, String> {
     let flags_on_only = source.lines().next().map(str::trim) == Some(FLAGS_ON_DIRECTIVE);
@@ -231,7 +231,7 @@ pub fn run_case(source: &str) -> Result<Vec<Run>, String> {
         .collect()
 }
 
-/// Runs `bytecode` on `nuxie-luau-vm`; every chunk `loadstring` compiles is
+/// Runs `bytecode` on `nux-luau-vm`; every chunk `loadstring` compiles is
 /// appended to `bytecodes`.
 pub fn run_nuxie(bytecode: &[u8], profile: Profile, bytecodes: &mut Vec<Vec<u8>>) -> Outcome {
     use nux_luau_vm::{HostError, HostValue, Vm};
@@ -361,7 +361,7 @@ fn exact(bytes: &[u8]) -> String {
     bytes.escape_ascii().to_string()
 }
 
-/// The opcodes of every prototype in `bytecode`, as `nuxie-luau-vm`'s
+/// The opcodes of every prototype in `bytecode`, as `nux-luau-vm`'s
 /// loader decodes them.
 pub fn opcodes(bytecode: &[u8]) -> Result<Vec<u8>, String> {
     let mut vm = nux_luau_vm::Vm::new().map_err(|e| e.message())?;
@@ -480,7 +480,7 @@ pub const REJECTED_OPCODES: [&str; 8] = [
 /// placeholder), so no source can reach them.
 pub const UNEMITTED_OPCODES: [&str; 1] = ["NOP"];
 
-/// `nuxie-luau-vm`'s limits under real scripts (the crate has no compiler
+/// `nux-luau-vm`'s limits under real scripts (the crate has no compiler
 /// of its own).
 #[cfg(test)]
 mod budget_suite;

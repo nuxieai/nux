@@ -1,4 +1,4 @@
-//! Runs the upstream Luau conformance corpus against `nuxie-luau-vm`, scored
+//! Runs the upstream Luau conformance corpus against `nux-luau-vm`, scored
 //! by a scope file (see `scope.rs`), as a one-way ratchet.
 //!
 //! ```text

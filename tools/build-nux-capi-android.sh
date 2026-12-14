@@ -350,7 +350,7 @@ fi
 python3 "${script_dir}/android_runtime_contract.py" verify "${verify_args[@]}"
 # Render the publisher's release notes from this build's evidence now, so an
 # evidence schema change fails the build rather than a publish after tagging.
-release_notes_check="$(mktemp "${TMPDIR:-/tmp}/nuxie-android-release-notes.XXXXXX")"
+release_notes_check="$(mktemp "${TMPDIR:-/tmp}/nux-android-release-notes.XXXXXX")"
 python3 "${script_dir}/android_runtime_contract.py" release-notes \
     --artifact-root "${output_root}" "${release_notes_check}"
 rm -f "${release_notes_check}"

@@ -1,5 +1,5 @@
 # case | strategy (both, abort, unwind) | kind (crash, panic, timeout, memory, outcome) | owner (H1, H2, H3) | reason
-# Owners: H1 = nuxie-runtime under script, H2 = nuxie-scripting bindings and
+# Owners: H1 = nux-runtime under script, H2 = nux-scripting bindings and
 # the native graphs they own, H3 = renderer. Details and backtraces:
 # docs/evidence/luaur-client-path-lane-h4-2026-11-14.md, "Failures found".
 # Zero expected failures: all active hostile cases pass under both unwind and abort.

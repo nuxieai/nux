@@ -1,6 +1,6 @@
 # Audio device qualification
 
-Standalone test hosts exercise the shipping `nuxie-audio` mixer without adding
+Standalone test hosts exercise the shipping `nux-audio` mixer without adding
 shipping APIs, dependencies, or SDK releases. All compilation runs on the configured
 Nuxie pool. Only artifact execution, device installation, and iOS development
 signing run locally.
