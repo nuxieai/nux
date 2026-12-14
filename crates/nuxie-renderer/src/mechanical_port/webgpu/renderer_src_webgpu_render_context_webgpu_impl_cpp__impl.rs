@@ -1172,21 +1172,36 @@ fn cached_flush_bind_group(
     created
 }
 
-fn next_atomic_backing_allocation(current_allocated: u64, required: u64) -> Option<u64> {
+fn next_atomic_backing_allocation(
+    current_allocated: u64,
+    required: u64,
+    max_allocation: u64,
+) -> Option<u64> {
     if required == 0 {
         return (current_allocated != 0).then_some(0);
     }
     if required <= current_allocated && required.saturating_mul(4) >= current_allocated {
         return None;
     }
+    let aligned_limit = max_allocation & !4095;
     let target = if required > current_allocated {
-        required
+        let with_headroom = required
             .saturating_add(required / 4)
-            .next_multiple_of(4096)
+            .next_multiple_of(4096);
+        if aligned_limit >= required {
+            with_headroom.min(aligned_limit)
+        } else {
+            required
+        }
     } else {
-        required.next_multiple_of(4096)
+        let shrunk = required.next_multiple_of(4096);
+        if aligned_limit >= required {
+            shrunk.min(aligned_limit)
+        } else {
+            required
+        }
     };
-    Some(target)
+    Some(target.max(required))
 }
 
 pub(crate) fn resizeGradientTexture(
@@ -1248,9 +1263,11 @@ pub(crate) fn resizeAtomicCoverageBacking(
         * u64::from(width).next_multiple_of(BUFFER_IMAGE_TILE_SIZE)
         * std::mem::size_of::<u32>() as u64;
     context.m_atomicPLSBackingBufferSize = required;
-    if let Some(next_allocated) =
-        next_atomic_backing_allocation(context.m_atomicPLSAllocatedBufferSize, required)
-    {
+    if let Some(next_allocated) = next_atomic_backing_allocation(
+        context.m_atomicPLSAllocatedBufferSize,
+        required,
+        context.m_maxAtomicBackingBufferSize,
+    ) {
         invalidate_cached_flush_bind_groups(context);
         context.m_atomicPLSAllocatedBufferSize = next_allocated;
         *context.m_atomicPLSColorBuffer = Buffer::default();
@@ -1343,6 +1360,7 @@ pub(crate) fn newContext(
         m_gaussianIntegralTextureView: std::mem::ManuallyDrop::new(TextureView::default()),
         m_atomicPLSBackingBufferSize: 0,
         m_atomicPLSAllocatedBufferSize: 0,
+        m_maxAtomicBackingBufferSize: 128 * 1024 * 1024,
         m_atomicPLSColorBuffer: std::mem::ManuallyDrop::new(Buffer::default()),
         m_atomicPLSClipBuffer: std::mem::ManuallyDrop::new(Buffer::default()),
         m_atomicPLSCoverageBuffer: std::mem::ManuallyDrop::new(Buffer::default()),
@@ -1372,6 +1390,22 @@ pub(crate) fn newContext(
         } else {
             limits.maxStorageBuffersPerShaderStage
         };
+        const DEFAULT_MAX_STORAGE_BINDING_SIZE: u64 = 128 * 1024 * 1024;
+        let max_storage_binding = if limits.maxStorageBufferBindingSize != 0
+            && limits.maxStorageBufferBindingSize != super::webgpu_decl::WGPU_LIMIT_U64_UNDEFINED
+        {
+            limits.maxStorageBufferBindingSize
+        } else {
+            DEFAULT_MAX_STORAGE_BINDING_SIZE
+        };
+        let max_buffer_size = if limits.maxBufferSize != 0
+            && limits.maxBufferSize != super::webgpu_decl::WGPU_LIMIT_U64_UNDEFINED
+        {
+            limits.maxBufferSize
+        } else {
+            u64::MAX
+        };
+        context.m_maxAtomicBackingBufferSize = max_storage_binding.min(max_buffer_size);
     }
     if maxStorageBuffersInVertexStage == WGPU_LIMIT_U32_UNDEFINED {
         maxStorageBuffersInVertexStage = if contextOptions.compatibilityMode {
@@ -5240,29 +5274,35 @@ mod tests {
 
     #[test]
     fn atomic_backing_allocation_reuses_buffers_within_headroom_and_shrinks_when_much_smaller() {
+        let limit = 128 * 1024 * 1024;
         // First allocation grows with 25% headroom (4096-byte aligned).
-        let alloc = next_atomic_backing_allocation(0, 17_940_480).expect("initial allocation");
+        let alloc = next_atomic_backing_allocation(0, 17_940_480, limit).expect("initial allocation");
         assert!(alloc >= 21_872_640, "25% headroom covers small animated resize: {alloc}");
         assert_eq!(alloc % 4096, 0);
 
         // Subsequent small animated resizes stay inside allocated capacity -> zero reallocations.
-        assert_eq!(next_atomic_backing_allocation(alloc, 18_432_000), None);
-        assert_eq!(next_atomic_backing_allocation(alloc, 19_415_040), None);
-        assert_eq!(next_atomic_backing_allocation(alloc, 21_872_640), None);
+        assert_eq!(next_atomic_backing_allocation(alloc, 18_432_000, limit), None);
+        assert_eq!(next_atomic_backing_allocation(alloc, 19_415_040, limit), None);
+        assert_eq!(next_atomic_backing_allocation(alloc, 21_872_640, limit), None);
 
         // Switching to a smaller offscreen canvas within 4x also reuses without thrashing.
-        assert_eq!(next_atomic_backing_allocation(alloc, alloc / 2), None);
+        assert_eq!(next_atomic_backing_allocation(alloc, alloc / 2, limit), None);
 
         // Exceeding allocated capacity reallocates with headroom.
-        let grown = next_atomic_backing_allocation(alloc, alloc + 4096).expect("growth");
+        let grown = next_atomic_backing_allocation(alloc, alloc + 4096, limit).expect("growth");
         assert!(grown > alloc + 4096);
 
+        // Large target near maxStorageBufferBindingSize (e.g. 5632x5632 = 126,877,696 B)
+        // caps headroom at the device limit instead of exceeding it.
+        let near_limit = next_atomic_backing_allocation(0, 126_877_696, limit).expect("near limit");
+        assert!(near_limit >= 126_877_696 && near_limit <= limit, "capped at limit: {near_limit}");
+
         // Shrinking by > 4x reclaims VRAM.
-        let shrunk = next_atomic_backing_allocation(alloc, alloc / 5).expect("shrink");
+        let shrunk = next_atomic_backing_allocation(alloc, alloc / 5, limit).expect("shrink");
         assert!(shrunk < alloc);
 
         // Zero frees buffers; repeated zero is a no-op.
-        assert_eq!(next_atomic_backing_allocation(alloc, 0), Some(0));
-        assert_eq!(next_atomic_backing_allocation(0, 0), None);
+        assert_eq!(next_atomic_backing_allocation(alloc, 0, limit), Some(0));
+        assert_eq!(next_atomic_backing_allocation(0, 0, limit), None);
     }
 }
