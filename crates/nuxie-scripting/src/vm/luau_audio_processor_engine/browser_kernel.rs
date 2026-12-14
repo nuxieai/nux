@@ -10,17 +10,9 @@ pub(in super::super) struct BrowserKernel {
 impl BrowserKernel {
     pub(in super::super) fn start(
         value: &Value,
-        staged_modules: BTreeMap<String, Vec<u8>>,
+        mut modules: BTreeMap<String, Arc<[u8]>>,
+        mut total_bytes: usize,
     ) -> Result<Self, String> {
-        let mut total_bytes: usize = 0;
-        let mut modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
-        for (name, bytes) in staged_modules {
-            total_bytes = total_bytes
-                .checked_add(bytes.len())
-                .filter(|&n| n <= super::super::luau_audio_web::MAX_STAGED_MODULE_BYTES)
-                .ok_or("processor modules exceed 64 MiB limit")?;
-            modules.insert(name, Arc::from(bytes));
-        }
         match value.get("modules") {
             Some(inline) => {
                 let obj = inline.as_object().ok_or("missing processor modules")?;

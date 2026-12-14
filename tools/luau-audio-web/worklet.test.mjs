@@ -52,10 +52,10 @@ test('stageModules chunks large registries within per-request bounds',()=>{
     };
     stageModules(exports,{alpha:[1,2,3,4,5],empty:[],beta:[9,8]},2);
     assert.deepEqual(requests,[
-        {op:'stage_module',name:'alpha',bytes:[1,2],reset:true,totalBytes:5},
+        {op:'stage_module',name:'alpha',bytes:[1,2],reset:true},
         {op:'stage_module',name:'alpha',bytes:[3,4],reset:false},
         {op:'stage_module',name:'alpha',bytes:[5],reset:false},
-        {op:'stage_module',name:'empty',bytes:[],reset:true,totalBytes:0},
-        {op:'stage_module',name:'beta',bytes:[9,8],reset:true,totalBytes:2},
+        {op:'stage_module',name:'empty',bytes:[],reset:true},
+        {op:'stage_module',name:'beta',bytes:[9,8],reset:true},
     ]);
 });
