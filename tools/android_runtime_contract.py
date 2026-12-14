@@ -1663,7 +1663,7 @@ def release_notes(
     configuration = validate_build_inputs(build_inputs)["configuration"]
     measurements = sizes["measurements"]
     lines = [
-        f"Nuxie Android runtime {metadata['artifactVersion']}",
+        f"Nux Android runtime {metadata['artifactVersion']}",
         "",
         f"Source: `{metadata['buildSourceRevision']}`",
         f"C ABI runtime: `{metadata['runtimeIdentity']}`",

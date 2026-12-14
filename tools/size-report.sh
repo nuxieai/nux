@@ -195,7 +195,7 @@ write_symbol_breakdown() { # unstripped dylib, output
         else if (symbol ~ /nux_runtime/) group = "nux-runtime"
         else if (symbol ~ /nux_binary/) group = "nux-binary"
         else if (symbol ~ /nux_schema/) group = "nux-schema"
-        else if (symbol ~ /nux_scripting|nuxie_luau/) group = "scripting+Luau"
+        else if (symbol ~ /nux_scripting|nux_luau/) group = "scripting+Luau"
         else if (symbol ~ /skrifa|harfrust|read_fonts/) group = "text-shaping"
         else if (symbol ~ /taffy/) group = "taffy"
         else if (symbol ~ /alloc|core|std/) group = "Rust std/core/alloc"
@@ -285,7 +285,7 @@ build_full_link() { # profile variant features
     echo "vendored wgpu 30.0.0 is absent from ${variant} feature graph" >&2
     return 1
   fi
-  if [[ "$features" == *nuxie/scripting* ]]; then
+  if [[ "$features" == *nux/scripting* ]]; then
     if ! grep -Eq '^nux-scripting v' "$dependency_tree"; then
       echo "scripting dependency is absent from ${variant} feature graph" >&2
       return 1
@@ -368,7 +368,7 @@ build_full_link() { # profile variant features
     echo "linked artifact does not retain the vendored wgpu core" >&2
     return 1
   fi
-  if [[ "$features" == *nuxie/scripting* ]]; then
+  if [[ "$features" == *nux/scripting* ]]; then
     if ! grep -Eq 'nux_scripting' "$linked_symbols" || ! grep -Eq 'nux_luau_vm' "$linked_symbols"; then
       echo "linked scripting-on artifact does not retain nux-scripting + nux-luau-vm" >&2
       return 1
@@ -396,12 +396,12 @@ echo " link: dead_strip + dead_strip_dylibs; post-link strip -S -x"
 echo "=================================================================="
 echo
 
-build_full_link release-size renderer-on-scripting-off nuxie/renderer
+build_full_link release-size renderer-on-scripting-off nux/renderer
 SIZE_OFF="$LAST_SIZE"
 OFF_PATH="$LAST_PATH"
 OFF_ROOTS="$LAST_RENDERER_ROOTS"
 
-build_full_link release-size renderer-on-scripting-on nuxie/renderer,nuxie/scripting
+build_full_link release-size renderer-on-scripting-on nux/renderer,nux/scripting
 SIZE_ON="$LAST_SIZE"
 ON_PATH="$LAST_PATH"
 ON_ROOTS="$LAST_RENDERER_ROOTS"
@@ -410,7 +410,7 @@ ON_ROOTS="$LAST_RENDERER_ROOTS"
 # release-size artifact. The measured closure above is already copied aside.
 RESTORE_LOG="${REPORT_DIR}/restore-release-size-off.log"
 if ! python3 tools/bazel/runtime.py build --locked -p nux-capi --no-default-features \
-    --features nuxie/renderer --profile release-size >"$RESTORE_LOG" 2>&1; then
+    --features nux/renderer --profile release-size >"$RESTORE_LOG" 2>&1; then
   sed -n '1,240p' "$RESTORE_LOG" >&2
   exit 1
 fi
@@ -418,7 +418,7 @@ fi
 BASE_OFF=""
 BASE_PATH=""
 if [[ "$WANT_BASELINE" == "1" ]]; then
-  build_full_link release renderer-on-scripting-off nuxie/renderer
+  build_full_link release renderer-on-scripting-off nux/renderer
   BASE_OFF="$LAST_SIZE"
   BASE_PATH="$LAST_PATH"
 fi

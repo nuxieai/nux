@@ -88,7 +88,7 @@ report_path, version, source_revision, notes_path = sys.argv[1:]
 report = json.loads(pathlib.Path(report_path).read_text())
 baseline = report["baseline"]
 lines = [
-    f"Nuxie runtime {version}",
+    f"Nux runtime {version}",
     "",
     f"Source: `{source_revision}`",
     "",

@@ -643,7 +643,7 @@ fn crash_summary(output: &str, status: &str) -> String {
         .filter(|line| {
             let line = line.trim_start();
             line.chars().next().is_some_and(|c| c.is_ascii_digit())
-                && (line.contains("nuxie_") || line.contains("luaur"))
+                && (line.contains("nux_") || line.contains("luaur"))
                 && !line.contains("hostile_corpus")
                 && !line.contains("panicking")
         })

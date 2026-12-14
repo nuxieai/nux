@@ -586,7 +586,7 @@ class EvidenceContractTests(unittest.TestCase):
         sizes = self.release_evidence()
         notes = release_notes(self.metadata, self.inputs, sizes)
         for expected in (
-            f"Nuxie Android runtime {self.metadata['artifactVersion']}",
+            f"Nux Android runtime {self.metadata['artifactVersion']}",
             f"Source: `{'a' * 40}`",
             f"- Rust {RUST_TOOLCHAIN}",
             f"- Bazel {BAZEL_VERSION} (`{ANDROID_LABEL}`)",

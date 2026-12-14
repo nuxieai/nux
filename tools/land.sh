@@ -53,9 +53,9 @@ run_gate() {
         # and testing (nux-renderer) into nux-runtime; a bare -p build
         # skipped every test needing those seams, which rotted unseen.
         cargo-test-runtime)  "$repo_root/tools/bazel/runtime.py" test -p nux-runtime --features tools,testing > "$cache/$g.log" 2>&1; rc=$? ;;
-        cargo-test-scripting) "$repo_root/tools/bazel/runtime.py" test -p nuxie --features scripting > "$cache/$g.log" 2>&1; rc=$? ;;
+        cargo-test-scripting) "$repo_root/tools/bazel/runtime.py" test -p nux --features scripting > "$cache/$g.log" 2>&1; rc=$? ;;
 
-        # The gate above exercises the nuxie crate's scripting feature, not
+        # The gate above exercises the nux crate's scripting feature, not
         # the nux-scripting crate's own tests — those went red invisibly
         # twice (context_init_tests via 58a077bb, gpu_canvas_tools via PR
         # #236) before this gate existed.
