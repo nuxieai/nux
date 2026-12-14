@@ -373,9 +373,72 @@ impl Default for Upval {
     }
 }
 
+/// Maximum byte length stored inline in [`StrBytes`] without a heap allocation.
+pub(crate) const SSO_MAX: usize = 23;
+
+/// String bytes with small-string optimization (<= 23 bytes stored inline;
+/// longer strings share an `Arc<[u8]>`).
+#[derive(Clone)]
+pub(crate) enum StrBytes {
+    Inline { len: u8, buf: [u8; SSO_MAX] },
+    Heap(Arc<[u8]>),
+}
+
+impl Default for StrBytes {
+    #[inline]
+    fn default() -> StrBytes {
+        StrBytes::Inline {
+            len: 0,
+            buf: [0u8; SSO_MAX],
+        }
+    }
+}
+
+impl StrBytes {
+    #[inline]
+    pub(crate) fn from_slice(bytes: &[u8]) -> StrBytes {
+        if bytes.len() <= SSO_MAX {
+            let mut buf = [0u8; SSO_MAX];
+            if let Some(dst) = buf.get_mut(..bytes.len()) {
+                dst.copy_from_slice(bytes);
+            }
+            StrBytes::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            StrBytes::Heap(Arc::from(bytes))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            StrBytes::Inline { len, buf } => buf.get(..usize::from(*len)).unwrap_or(&[]),
+            StrBytes::Heap(arc) => arc,
+        }
+    }
+}
+
+impl std::ops::Deref for StrBytes {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for StrBytes {
+    #[inline(always)]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct StrObj {
-    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) bytes: StrBytes,
     pub(crate) intern_hash: u64,
 }
 
@@ -402,59 +465,212 @@ impl InternSlot {
     }
 }
 
-/// Per-VM seeded SipHash-1-3 over `bytes`. Protects the internal string intern
-/// table against hash-flooding DoS without altering observable Luau `pairs`
-/// ordering (which uses `StrId::hash` = `luau_string_hash`).
-#[inline]
-fn siphash13(bytes: &[u8], k0: u64, k1: u64) -> u64 {
-    macro_rules! sipround {
-        ($v0:ident, $v1:ident, $v2:ident, $v3:ident) => {
-            $v0 = $v0.wrapping_add($v1);
-            $v1 = $v1.rotate_left(13);
-            $v1 ^= $v0;
-            $v0 = $v0.rotate_left(32);
-            $v2 = $v2.wrapping_add($v3);
-            $v3 = $v3.rotate_left(16);
-            $v3 ^= $v2;
-            $v0 = $v0.wrapping_add($v3);
-            $v3 = $v3.rotate_left(21);
-            $v3 ^= $v0;
-            $v2 = $v2.wrapping_add($v1);
-            $v1 = $v1.rotate_left(17);
-            $v1 ^= $v2;
-            $v2 = $v2.rotate_left(32);
-        };
+const HASH_S0: u64 = 0x2d35_8dcc_aa6c_78a5;
+const HASH_S1: u64 = 0x8bb8_4b93_962e_acc9;
+const HASH_S2: u64 = 0x4b33_a62e_d433_d4a3;
+const HASH_S3: u64 = 0xe703_7ed1_a0b4_28db;
+
+#[inline(always)]
+const fn wymix(a: u64, b: u64) -> u64 {
+    let r = (a as u128).wrapping_mul(b as u128);
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+#[inline(always)]
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    bytes
+        .get(offset..offset.wrapping_add(4))
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+#[inline(always)]
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    bytes
+        .get(offset..offset.wrapping_add(8))
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map_or(0, u64::from_le_bytes)
+}
+
+#[inline(always)]
+fn mix_block32(s0: &mut u64, s1: &mut u64, s2: &mut u64, s3: &mut u64, block: &[u8; 32]) {
+    let (words, _) = block.as_chunks::<8>();
+    if let [b0, b1, b2, b3] = words {
+        let w0 = u64::from_le_bytes(*b0);
+        let w1 = u64::from_le_bytes(*b1);
+        let w2 = u64::from_le_bytes(*b2);
+        let w3 = u64::from_le_bytes(*b3);
+        *s0 = wymix(*s0 ^ w0, HASH_S0 ^ w1);
+        *s1 = wymix(*s1 ^ w1, HASH_S1 ^ w2);
+        *s2 = wymix(*s2 ^ w2, HASH_S2 ^ w3);
+        *s3 = wymix(*s3 ^ w3, HASH_S3 ^ w0);
     }
+}
 
-    let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
-    let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
-    let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
-    let mut v3 = k1 ^ 0x7465_6462_7974_6573;
+#[inline(always)]
+fn hash_short(bytes: &[u8], k0: u64, k1: u64) -> u64 {
+    let len = bytes.len();
+    let len64 = len as u64;
+    if len == 0 {
+        return wymix(k0 ^ HASH_S0, k1 ^ HASH_S1);
+    }
+    if len <= 3 {
+        let a = bytes.first().copied().unwrap_or(0);
+        let b = bytes.get(len >> 1).copied().unwrap_or(0);
+        let c = bytes.last().copied().unwrap_or(0);
+        let v = (u64::from(a) << 16) | (u64::from(b) << 8) | u64::from(c);
+        return wymix(v ^ k0 ^ len64, k1 ^ HASH_S0);
+    }
+    if len <= 7 {
+        let a = u64::from(read_u32_le(bytes, 0));
+        let b = u64::from(read_u32_le(bytes, len.wrapping_sub(4)));
+        return wymix(a ^ k0 ^ HASH_S0, b ^ k1 ^ len64);
+    }
+    if len <= 16 {
+        let a = read_u64_le(bytes, 0);
+        let b = read_u64_le(bytes, len.wrapping_sub(8));
+        return wymix(wymix(a ^ k0 ^ HASH_S0, b ^ k1 ^ len64), HASH_S1 ^ len64);
+    }
+    let w0 = read_u64_le(bytes, 0);
+    let w1 = read_u64_le(bytes, 8);
+    let w2 = read_u64_le(bytes, len.wrapping_sub(16));
+    let w3 = read_u64_le(bytes, len.wrapping_sub(8));
+    let h0 = wymix(w0 ^ k0 ^ HASH_S0, w1 ^ k1 ^ HASH_S1);
+    let h1 = wymix(w2 ^ k1 ^ HASH_S2, w3 ^ k0 ^ HASH_S3);
+    wymix(h0 ^ len64, h1 ^ HASH_S0)
+}
 
-    let chunks = bytes.chunks_exact(8);
-    let remainder = chunks.remainder();
-    for chunk in chunks {
-        if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
-            let m = u64::from_le_bytes(arr);
-            v3 ^= m;
-            sipround!(v0, v1, v2, v3);
-            v0 ^= m;
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn finalize_long(
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+    rem: &[u8],
+    total_len: u64,
+    k0: u64,
+    k1: u64,
+) -> u64 {
+    let folded = wymix(s0 ^ s2, s1 ^ s3);
+    let tail = hash_short(rem, folded ^ k0, total_len ^ k1);
+    wymix(folded ^ total_len, tail ^ HASH_S3)
+}
+
+/// Per-VM secret-seeded 4-lane `u128` multiply-xor-fold hash over `bytes`
+/// (`wyhash`/`rapidhash` style). Protects the internal string intern table
+/// without altering observable Luau `pairs` ordering (`StrId::hash` remains
+/// `luau_string_hash`).
+#[inline]
+fn intern_hash_bytes(bytes: &[u8], k0: u64, k1: u64) -> u64 {
+    if bytes.len() < 32 {
+        return hash_short(bytes, k0, k1);
+    }
+    let mut s0 = k0 ^ HASH_S0;
+    let mut s1 = k1 ^ HASH_S1;
+    let mut s2 = k0.wrapping_add(HASH_S2) ^ k1.rotate_left(17);
+    let mut s3 = k1.wrapping_add(HASH_S3) ^ k0.rotate_left(29);
+    let (blocks, rem) = bytes.as_chunks::<32>();
+    for block in blocks {
+        mix_block32(&mut s0, &mut s1, &mut s2, &mut s3, block);
+    }
+    finalize_long(s0, s1, s2, s3, rem, bytes.len() as u64, k0, k1)
+}
+
+/// Streaming equivalent of [`intern_hash_bytes`], guaranteed bit-for-bit
+/// identical across arbitrary chunk boundaries (used by `string.rep` to probe
+/// large intern hits without allocating the repeated buffer).
+struct InternHasher {
+    k0: u64,
+    k1: u64,
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+    total_len: u64,
+    buf: [u8; 32],
+    buf_len: usize,
+}
+
+impl InternHasher {
+    #[inline]
+    fn new(k0: u64, k1: u64) -> InternHasher {
+        InternHasher {
+            k0,
+            k1,
+            s0: k0 ^ HASH_S0,
+            s1: k1 ^ HASH_S1,
+            s2: k0.wrapping_add(HASH_S2) ^ k1.rotate_left(17),
+            s3: k1.wrapping_add(HASH_S3) ^ k0.rotate_left(29),
+            total_len: 0,
+            buf: [0u8; 32],
+            buf_len: 0,
         }
     }
 
-    let mut b = (bytes.len() as u64).wrapping_shl(56);
-    for (i, &byte) in remainder.iter().enumerate() {
-        b |= u64::from(byte).wrapping_shl((i as u32).wrapping_mul(8));
+    #[inline]
+    fn update(&mut self, mut bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        if self.buf_len > 0 {
+            let need = 32usize.saturating_sub(self.buf_len);
+            if bytes.len() < need {
+                let end = self.buf_len.saturating_add(bytes.len());
+                if let Some(dst) = self.buf.get_mut(self.buf_len..end) {
+                    dst.copy_from_slice(bytes);
+                }
+                self.buf_len = end;
+                return;
+            }
+            if let (Some(src), Some(dst)) = (bytes.get(..need), self.buf.get_mut(self.buf_len..32))
+            {
+                dst.copy_from_slice(src);
+            }
+            mix_block32(
+                &mut self.s0,
+                &mut self.s1,
+                &mut self.s2,
+                &mut self.s3,
+                &self.buf,
+            );
+            self.buf_len = 0;
+            bytes = bytes.get(need..).unwrap_or(&[]);
+        }
+        let (blocks, rem) = bytes.as_chunks::<32>();
+        for block in blocks {
+            mix_block32(
+                &mut self.s0,
+                &mut self.s1,
+                &mut self.s2,
+                &mut self.s3,
+                block,
+            );
+        }
+        if !rem.is_empty() {
+            if let Some(dst) = self.buf.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+            }
+            self.buf_len = rem.len();
+        }
     }
-    v3 ^= b;
-    sipround!(v0, v1, v2, v3);
-    v0 ^= b;
 
-    v2 ^= 0xff;
-    sipround!(v0, v1, v2, v3);
-    sipround!(v0, v1, v2, v3);
-    sipround!(v0, v1, v2, v3);
-    v0 ^ v1 ^ v2 ^ v3
+    #[inline]
+    fn finish(self) -> u64 {
+        let rem = self.buf.get(..self.buf_len).unwrap_or(&[]);
+        if self.total_len < 32 {
+            hash_short(rem, self.k0, self.k1)
+        } else {
+            finalize_long(
+                self.s0,
+                self.s1,
+                self.s2,
+                self.s3,
+                rem,
+                self.total_len,
+                self.k0,
+                self.k1,
+            )
+        }
+    }
 }
 
 fn random_hash_seed() -> (u64, u64) {
@@ -491,11 +707,21 @@ impl InternTable {
 
     #[inline]
     fn hash(&self, bytes: &[u8]) -> u64 {
-        siphash13(bytes, self.k0, self.k1)
+        intern_hash_bytes(bytes, self.k0, self.k1)
     }
 
     #[inline]
     fn get(&self, strings: &Arena<StrObj>, bytes: &[u8], hash: u64) -> Option<StrId> {
+        self.get_with(strings, hash, |cand| cand == bytes)
+    }
+
+    #[inline]
+    fn get_with(
+        &self,
+        strings: &Arena<StrObj>,
+        hash: u64,
+        mut matches: impl FnMut(&[u8]) -> bool,
+    ) -> Option<StrId> {
         let cap = self.slots.len();
         if cap == 0 {
             return None;
@@ -507,7 +733,7 @@ impl InternTable {
             if slot.is_empty() {
                 return None;
             }
-            if slot.hash == hash && strings.get(slot.id.index).bytes.as_ref() == bytes {
+            if slot.hash == hash && matches(strings.get(slot.id.index).bytes.as_bytes()) {
                 return Some(slot.id);
             }
             pos = pos.wrapping_add(1) & mask;
@@ -1187,11 +1413,11 @@ impl Heap {
         }
         let cost = string_cost(bytes.len());
         self.charge(cost)?;
-        let shared: Arc<[u8]> = Arc::from(bytes);
+        let stored = StrBytes::from_slice(bytes);
         let Some(index) = self
             .strings
             .alloc(StrObj {
-                bytes: shared,
+                bytes: stored,
                 intern_hash,
             })
             .filter(|&index| index != INTERN_EMPTY_INDEX)
@@ -1202,6 +1428,67 @@ impl Heap {
         let id = StrId::new(index, bytes);
         self.interned.insert(intern_hash, id);
         Ok(id)
+    }
+
+    /// Probes the intern table for `n` repetitions of `sid` (with total length
+    /// `total == pat.len() * n >= 4096`) without allocating the repeated buffer.
+    pub(crate) fn find_interned_rep(&self, sid: StrId, n: usize, total: usize) -> Option<StrId> {
+        let pat = self.str_bytes(sid);
+        let pat_len = pat.len();
+        if pat_len == 0 || n == 0 {
+            return None;
+        }
+        let mut hasher = InternHasher::new(self.interned.k0, self.interned.k1);
+        if pat_len <= 2048 {
+            const TILE_CAP: usize = 4096;
+            let copies_per_tile = TILE_CAP.checked_div(pat_len).unwrap_or(1).min(n).max(1);
+            let tile_len = pat_len.saturating_mul(copies_per_tile);
+            let mut tile = [0u8; TILE_CAP];
+            if let Some(dst) = tile.get_mut(..pat_len) {
+                dst.copy_from_slice(pat);
+            }
+            let mut filled = pat_len;
+            while filled < tile_len {
+                let copy = filled.min(tile_len.saturating_sub(filled));
+                if let Some((head, tail)) = tile.split_at_mut_checked(filled)
+                    && let (Some(src), Some(dst)) = (head.get(..copy), tail.get_mut(..copy))
+                {
+                    dst.copy_from_slice(src);
+                }
+                filled = filled.saturating_add(copy);
+            }
+            let full_tiles = n.checked_div(copies_per_tile).unwrap_or(0);
+            let rem_copies = n.checked_rem(copies_per_tile).unwrap_or(0);
+            let rem_len = rem_copies.saturating_mul(pat_len);
+            let tile_slice = tile.get(..tile_len).unwrap_or(&[]);
+            let rem_slice = tile.get(..rem_len).unwrap_or(&[]);
+            for _ in 0..full_tiles {
+                hasher.update(tile_slice);
+            }
+            if !rem_slice.is_empty() {
+                hasher.update(rem_slice);
+            }
+            let hash = hasher.finish();
+            self.interned.get_with(&self.strings, hash, |cand| {
+                if cand.len() != total {
+                    return false;
+                }
+                let mut chunks = cand.chunks_exact(tile_len);
+                chunks.by_ref().all(|c| c == tile_slice) && chunks.remainder() == rem_slice
+            })
+        } else {
+            for _ in 0..n {
+                hasher.update(pat);
+            }
+            let hash = hasher.finish();
+            self.interned.get_with(&self.strings, hash, |cand| {
+                if cand.len() != total {
+                    return false;
+                }
+                let mut chunks = cand.chunks_exact(pat_len);
+                chunks.by_ref().all(|c| c == pat) && chunks.remainder().is_empty()
+            })
+        }
     }
 
     /// A zero-filled buffer of `len` bytes. The caller checks
@@ -1303,13 +1590,15 @@ impl Heap {
 
     #[inline]
     pub(crate) fn str_bytes(&self, id: StrId) -> &[u8] {
-        &self.strings.get(id.index).bytes
+        self.strings.get(id.index).bytes.as_bytes()
     }
 
-    /// The bytes of a string, shared, for code that calls back into the VM
+    /// The bytes of a string, cheap to clone (inline for SSO strings,
+    /// `Arc::clone` for longer ones), for code that calls back into the VM
     /// while it reads them.
-    pub(crate) fn str_rc(&self, id: StrId) -> Arc<[u8]> {
-        Arc::clone(&self.strings.get(id.index).bytes)
+    #[inline]
+    pub(crate) fn str_rc(&self, id: StrId) -> StrBytes {
+        self.strings.get(id.index).bytes.clone()
     }
 
     #[inline]
@@ -2284,6 +2573,52 @@ mod tests {
             }
         }
         assert_eq!(heap.str_bytes(s), b"barriered-via-copy");
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_intern_hash_matches_one_shot_across_chunk_sizes() {
+        let (k0, k1) = (0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3211);
+        let data: Vec<u8> = (0..5000usize)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(17)) as u8)
+            .collect();
+        for len in (0..=128).chain([255, 256, 2048, 2049, 4096, 4097, 5000]) {
+            let slice = data.get(..len).unwrap_or(&[]);
+            let expected = super::intern_hash_bytes(slice, k0, k1);
+            for chunk_size in [1usize, 3, 7, 16, 31, 32, 33, 64, 4096] {
+                let mut hasher = super::InternHasher::new(k0, k1);
+                for chunk in slice.chunks(chunk_size) {
+                    hasher.update(chunk);
+                }
+                assert_eq!(
+                    hasher.finish(),
+                    expected,
+                    "len={len} chunk_size={chunk_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_interned_rep_handles_tiled_and_over_2048_patterns() -> TestResult {
+        let mut heap = Heap::new(None, 1 << 20);
+        for &(pat_len, reps) in &[
+            (1usize, 5000usize),
+            (7, 700),
+            (2048, 3),
+            (2049, 3),
+            (3000, 2),
+        ] {
+            let pat: Vec<u8> = (0..pat_len)
+                .map(|i| b'a'.wrapping_add((i % 26) as u8))
+                .collect();
+            let full: Vec<u8> = pat.repeat(reps);
+            let pat_id = heap.intern(&pat).map_err(|_| "intern pat")?;
+            let full_id = heap.intern(&full).map_err(|_| "intern full")?;
+            let found = heap.find_interned_rep(pat_id, reps, full.len());
+            assert_eq!(found, Some(full_id), "pat_len={pat_len} reps={reps}");
+        }
+        assert_eq!(heap.recount(), heap.total_bytes());
         Ok(())
     }
 }

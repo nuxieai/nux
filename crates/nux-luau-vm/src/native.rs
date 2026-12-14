@@ -112,6 +112,10 @@ pub(crate) enum NativeFn {
     ///
     /// [`Core::enter_pcall`]: crate::vm::Core::enter_pcall
     Pcall(ResumableFn),
+    /// `string.format`: runs framelessly in a stack buffer on `CALL` when no
+    /// `__tostring` metamethod or error occurs; otherwise falls back to the
+    /// resumable framed entry.
+    Format(ResumableFn),
     Interruptible(InterruptibleFn),
     /// Host entry `id` (a plain host function) with the host's `data`.
     HostPlain(HostFnId, u32),

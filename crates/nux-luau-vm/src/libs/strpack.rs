@@ -174,7 +174,7 @@ impl Format<'_> {
 }
 
 /// The format argument: a C string, read through its NUL terminator.
-fn format_arg(vm: &mut Core, args: Args) -> VmResult<std::sync::Arc<[u8]>> {
+fn format_arg(vm: &mut Core, args: Args) -> VmResult<crate::heap::StrBytes> {
     let s = vm.check_string(args, 1)?;
     Ok(vm.heap.str_rc(s))
 }
@@ -238,7 +238,7 @@ fn pack_number(vm: &mut Core, args: Args, arg: usize) -> VmResult<f64> {
     }
 }
 
-fn pack_string(vm: &mut Core, args: Args, arg: usize) -> VmResult<std::sync::Arc<[u8]>> {
+fn pack_string(vm: &mut Core, args: Args, arg: usize) -> VmResult<crate::heap::StrBytes> {
     if let Some(e) = pack_arg(vm, args, arg, "string") {
         return Err(e);
     }

@@ -8,12 +8,14 @@
 
 use crate::call::{CallMode, Outcome, Resume};
 use crate::error::{Throw, VmResult};
+use crate::heap::StrBytes;
 use crate::host::HostError;
 use crate::hosted::Dispatch;
 use crate::libs::{append, check_buffer, strpack};
 use crate::meta::Meta;
-use crate::native::{Args, interruptible, plain, resumable};
-use crate::value::Value;
+use crate::native::{Args, NativeFn, interruptible, plain, resumable};
+use crate::table::TM_FLAG_TOSTRING;
+use crate::value::{StrId, Value};
 use crate::vm::Core;
 
 const MAX_CAPTURES: usize = 32;
@@ -29,7 +31,7 @@ pub(crate) fn open(vm: &mut Core) -> VmResult<()> {
             ("byte", plain(byte)),
             ("char", plain(char_)),
             ("find", interruptible(find)),
-            ("format", resumable(format)),
+            ("format", NativeFn::Format(format)),
             ("gmatch", plain(gmatch)),
             ("gsub", resumable(gsub)),
             ("len", plain(len)),
@@ -66,7 +68,7 @@ fn posrelat(pos: i32, len: usize) -> i64 {
     }
 }
 
-fn check_bytes(vm: &mut Core, args: Args, n: usize) -> VmResult<std::sync::Arc<[u8]>> {
+fn check_bytes(vm: &mut Core, args: Args, n: usize) -> VmResult<StrBytes> {
     let id = vm.check_string(args, n)?;
     Ok(vm.heap.str_rc(id))
 }
@@ -112,26 +114,74 @@ fn reverse(vm: &mut Core, args: Args) -> VmResult<usize> {
 }
 
 fn rep(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let s = check_bytes(vm, args, 1)?;
+    let sid = vm.check_string(args, 1)?;
     let n = vm.check_integer(args, 2)?;
     let Ok(n) = usize::try_from(n) else {
         return vm.ret_str(b"");
     };
+    let s_len = vm.heap.str_bytes(sid).len();
     // An empty result is immediate, however large `n` is.
-    if n == 0 || s.is_empty() {
+    if n == 0 || s_len == 0 {
         return vm.ret_str(b"");
     }
-    let total = s
-        .len()
+    if n == 1 {
+        return vm.ret(&[Value::String(sid)]);
+    }
+    let total = s_len
         .checked_mul(n)
         .filter(|&t| t <= vm.limits.max_string_bytes);
     let Some(total) = total else {
         return Err(vm.lib_error("resulting string too large"));
     };
     vm.heap.check_alloc(total)?;
-    let mut out = Vec::with_capacity(total);
-    for _ in 0..n {
-        out.extend_from_slice(&s);
+    if total >= 4096
+        && let Some(hit) = vm.heap.find_interned_rep(sid, n, total)
+    {
+        return vm.ret(&[Value::String(hit)]);
+    }
+    if total <= 256 {
+        let mut buf = [0u8; 256];
+        let pat = vm.heap.str_bytes(sid);
+        if s_len == 1 {
+            let b = pat.first().copied().unwrap_or(0);
+            if let Some(dst) = buf.get_mut(..total) {
+                dst.fill(b);
+            }
+        } else {
+            if let Some(dst) = buf.get_mut(..s_len) {
+                dst.copy_from_slice(pat);
+            }
+            let mut filled = s_len;
+            while filled < total {
+                let copy = filled.min(total.saturating_sub(filled));
+                if let Some((head, tail)) = buf.split_at_mut_checked(filled)
+                    && let (Some(src), Some(dst)) = (head.get(..copy), tail.get_mut(..copy))
+                {
+                    dst.copy_from_slice(src);
+                }
+                filled = filled.saturating_add(copy);
+            }
+        }
+        return vm.ret_str(buf.get(..total).unwrap_or(&[]));
+    }
+    if s_len == 1 {
+        let b = vm.heap.str_bytes(sid).first().copied().unwrap_or(0);
+        let out = vec![b; total];
+        return vm.ret_str(&out);
+    }
+    let mut out = vec![0u8; total];
+    if let Some(dst) = out.get_mut(..s_len) {
+        dst.copy_from_slice(vm.heap.str_bytes(sid));
+    }
+    let mut filled = s_len;
+    while filled < total {
+        let copy = filled.min(total.saturating_sub(filled));
+        if let Some((head, tail)) = out.split_at_mut_checked(filled)
+            && let (Some(src), Some(dst)) = (head.get(..copy), tail.get_mut(..copy))
+        {
+            dst.copy_from_slice(src);
+        }
+        filled = filled.saturating_add(copy);
     }
     vm.ret_str(&out)
 }
@@ -850,9 +900,9 @@ fn gmatch_aux(vm: &mut Core, host: &mut dyn Dispatch, _args: Args) -> VmResult<u
 /// `","`); an empty separator splits into single bytes.
 fn split(vm: &mut Core, args: Args) -> VmResult<usize> {
     let hay = check_bytes(vm, args, 1)?;
-    let needle: std::sync::Arc<[u8]> = match vm.opt_string(args, 2)? {
+    let needle: StrBytes = match vm.opt_string(args, 2)? {
         Some(id) => vm.heap.str_rc(id),
-        None => std::sync::Arc::from(&b","[..]),
+        None => StrBytes::from_slice(b","),
     };
     let t = vm.new_table(0, 0)?;
     vm.push(Value::Table(t))?;
@@ -1520,4 +1570,546 @@ fn format_from(vm: &mut Resume<'_>, args: Args, state: Format) -> VmResult<usize
         }
     }
     vm.ret_str(&out)
+}
+
+// ---- frameless stack-buffered format_fast ---------------------------------
+
+enum FmtBuf {
+    Stack { buf: [u8; 256], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl FmtBuf {
+    #[inline]
+    fn new() -> FmtBuf {
+        FmtBuf::Stack {
+            buf: [0u8; 256],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            FmtBuf::Stack { len, .. } => *len,
+            FmtBuf::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            FmtBuf::Stack { buf, len } => buf.get(..*len).unwrap_or(&[]),
+            FmtBuf::Heap(v) => v,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, vm: &Core, extra: usize) -> Option<&mut Vec<u8>> {
+        let new_len = self.len().checked_add(extra)?;
+        check_buffer(vm, new_len).ok()?;
+        let cap = new_len.max(512);
+        let mut v = Vec::with_capacity(cap);
+        v.extend_from_slice(self.as_slice());
+        *self = FmtBuf::Heap(v);
+        match self {
+            FmtBuf::Heap(v) => Some(v),
+            FmtBuf::Stack { .. } => None,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, vm: &Core, b: u8) -> Option<()> {
+        match self {
+            FmtBuf::Stack { buf, len } if *len < 256 => {
+                if let Some(slot) = buf.get_mut(*len) {
+                    *slot = b;
+                    *len = len.wrapping_add(1);
+                }
+                Some(())
+            }
+            FmtBuf::Stack { .. } => {
+                self.spill(vm, 1)?.push(b);
+                Some(())
+            }
+            FmtBuf::Heap(v) => {
+                let new_len = v.len().checked_add(1)?;
+                check_buffer(vm, new_len).ok()?;
+                v.push(b);
+                Some(())
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn extend(&mut self, vm: &Core, bytes: &[u8]) -> Option<()> {
+        if bytes.is_empty() {
+            return Some(());
+        }
+        match self {
+            FmtBuf::Stack { buf, len } => {
+                let end = len.checked_add(bytes.len())?;
+                if end <= 256 {
+                    if let Some(dst) = buf.get_mut(*len..end) {
+                        dst.copy_from_slice(bytes);
+                        *len = end;
+                    }
+                    return Some(());
+                }
+                self.spill(vm, bytes.len())?.extend_from_slice(bytes);
+                Some(())
+            }
+            FmtBuf::Heap(v) => {
+                let new_len = v.len().checked_add(bytes.len())?;
+                check_buffer(vm, new_len).ok()?;
+                v.extend_from_slice(bytes);
+                Some(())
+            }
+        }
+    }
+
+    #[inline]
+    fn push_repeat(&mut self, vm: &Core, b: u8, count: usize) -> Option<()> {
+        if count == 0 {
+            return Some(());
+        }
+        match self {
+            FmtBuf::Stack { buf, len } => {
+                let end = len.checked_add(count)?;
+                if end <= 256 {
+                    if let Some(dst) = buf.get_mut(*len..end) {
+                        dst.fill(b);
+                        *len = end;
+                    }
+                    return Some(());
+                }
+                let v = self.spill(vm, count)?;
+                let target = v.len().saturating_add(count);
+                v.resize(target, b);
+                Some(())
+            }
+            FmtBuf::Heap(v) => {
+                let new_len = v.len().checked_add(count)?;
+                check_buffer(vm, new_len).ok()?;
+                v.resize(new_len, b);
+                Some(())
+            }
+        }
+    }
+}
+
+#[inline]
+fn fmt_u64_radix(mut v: u64, conv: u8, buf: &mut [u8; 32]) -> &[u8] {
+    if conv == b'u' {
+        return crate::num::format_u64_bytes(v, buf);
+    }
+    let mut pos = buf.len();
+    if v == 0 {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0';
+        }
+        return buf.get(pos..).unwrap_or(b"0");
+    }
+    match conv {
+        b'o' => {
+            while v > 0 {
+                pos = pos.saturating_sub(1);
+                if let Some(slot) = buf.get_mut(pos) {
+                    *slot = b'0'.wrapping_add((v & 7) as u8);
+                }
+                v >>= 3;
+            }
+        }
+        b'x' | b'X' => {
+            const LOWER: &[u8; 16] = b"0123456789abcdef";
+            const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+            let lut = if conv == b'x' { LOWER } else { UPPER };
+            while v > 0 {
+                pos = pos.saturating_sub(1);
+                if let (Some(slot), Some(&ch)) = (buf.get_mut(pos), lut.get((v & 15) as usize)) {
+                    *slot = ch;
+                }
+                v >>= 4;
+            }
+        }
+        _ => return crate::num::format_u64_bytes(v, buf),
+    }
+    buf.get(pos..).unwrap_or(b"0")
+}
+
+#[inline]
+fn pad_into(
+    vm: &Core,
+    out: &mut FmtBuf,
+    spec: &Spec,
+    prefix: &[u8],
+    body: &[u8],
+    zero_pad: bool,
+) -> Option<()> {
+    let content = prefix.len().saturating_add(body.len());
+    let fill = spec.width.saturating_sub(content);
+    if fill == 0 {
+        out.extend(vm, prefix)?;
+        return out.extend(vm, body);
+    }
+    if spec.left {
+        out.extend(vm, prefix)?;
+        out.extend(vm, body)?;
+        out.push_repeat(vm, b' ', fill)
+    } else if spec.zero && zero_pad {
+        out.extend(vm, prefix)?;
+        out.push_repeat(vm, b'0', fill)?;
+        out.extend(vm, body)
+    } else {
+        out.push_repeat(vm, b' ', fill)?;
+        out.extend(vm, prefix)?;
+        out.extend(vm, body)
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn pad_int_into(
+    vm: &Core,
+    out: &mut FmtBuf,
+    spec: &Spec,
+    prefix: &[u8],
+    prec_zeros: usize,
+    digits: &[u8],
+    zero_pad: bool,
+) -> Option<()> {
+    let content = prefix
+        .len()
+        .saturating_add(prec_zeros)
+        .saturating_add(digits.len());
+    let fill = spec.width.saturating_sub(content);
+    if fill == 0 && prec_zeros == 0 {
+        out.extend(vm, prefix)?;
+        return out.extend(vm, digits);
+    }
+    if spec.left {
+        out.extend(vm, prefix)?;
+        out.push_repeat(vm, b'0', prec_zeros)?;
+        out.extend(vm, digits)?;
+        out.push_repeat(vm, b' ', fill)
+    } else if spec.zero && zero_pad {
+        out.extend(vm, prefix)?;
+        out.push_repeat(vm, b'0', fill.saturating_add(prec_zeros))?;
+        out.extend(vm, digits)
+    } else {
+        out.push_repeat(vm, b' ', fill)?;
+        out.extend(vm, prefix)?;
+        out.push_repeat(vm, b'0', prec_zeros)?;
+        out.extend(vm, digits)
+    }
+}
+
+#[inline]
+fn pad_exact_f_into(
+    vm: &Core,
+    out: &mut FmtBuf,
+    spec: &Spec,
+    neg: bool,
+    int_digits: &[u8],
+    precision: usize,
+) -> Option<()> {
+    let prefix = sign_prefix(spec, neg).as_bytes();
+    let has_dot = precision > 0 || spec.alt;
+    let body_len = int_digits
+        .len()
+        .saturating_add(usize::from(has_dot))
+        .saturating_add(precision);
+    let content = prefix.len().saturating_add(body_len);
+    let fill = spec.width.saturating_sub(content);
+    if !spec.left && !spec.zero && fill > 0 {
+        out.push_repeat(vm, b' ', fill)?;
+    }
+    out.extend(vm, prefix)?;
+    if !spec.left && spec.zero && fill > 0 {
+        out.push_repeat(vm, b'0', fill)?;
+    }
+    out.extend(vm, int_digits)?;
+    if has_dot {
+        out.push(vm, b'.')?;
+        out.push_repeat(vm, b'0', precision)?;
+    }
+    if spec.left && fill > 0 {
+        out.push_repeat(vm, b' ', fill)?;
+    }
+    Some(())
+}
+
+/// Frameless stack-buffered fast path for `string.format` called from `op::CALL`.
+/// Returns `Some(str_id)` when formatting succeeds without invoking any
+/// `__tostring` metamethod or raising an error; returns `None` to fall back
+/// cleanly to framed `resumable(format)`.
+pub(crate) fn format_fast(vm: &mut Core, callee: usize, nargs: usize) -> Option<StrId> {
+    if nargs == 0 {
+        return None;
+    }
+    let base = callee.saturating_add(1);
+    let end = base.checked_add(nargs)?;
+    let arg_slice = vm.exec.stack.get(base..end)?;
+    let Value::String(fmt_id) = arg_slice.first().copied()? else {
+        return None;
+    };
+    let fmt = vm.heap.str_bytes(fmt_id);
+    let tm_tostring = vm.tm(crate::vm::Tm::ToString);
+    let mut out = FmtBuf::new();
+    let mut i = 0usize;
+    let mut arg = 1usize;
+    let mut num_buf = [0u8; 32];
+
+    while i < fmt.len() {
+        let rest = fmt.get(i..).unwrap_or(&[]);
+        if let Some(rel) = rest.iter().position(|&b| b == b'%') {
+            if rel > 0 {
+                out.extend(vm, rest.get(..rel).unwrap_or(&[]))?;
+                i = i.saturating_add(rel);
+            }
+            i = i.saturating_add(1);
+        } else {
+            out.extend(vm, rest)?;
+            break;
+        }
+        let &next = fmt.get(i)?;
+        if next == b'%' {
+            out.push(vm, b'%')?;
+            i = i.saturating_add(1);
+            continue;
+        }
+        arg = arg.saturating_add(1);
+        let val = arg_slice.get(arg.wrapping_sub(1)).copied()?;
+        if next == b'*' {
+            i = i.saturating_add(1);
+            match val {
+                Value::Number(n) => {
+                    let s = crate::num::format_num_bytes(n, &mut num_buf);
+                    out.extend(vm, s)?;
+                }
+                Value::Integer(iv) => {
+                    let s = crate::num::format_i64_bytes(iv, &mut num_buf);
+                    out.extend(vm, s)?;
+                }
+                Value::Boolean(b) => {
+                    out.extend(vm, if b { b"true" } else { b"false" })?;
+                }
+                Value::Nil => {
+                    out.extend(vm, b"nil")?;
+                }
+                Value::String(sid) => {
+                    if let Some(mt) = vm.string_meta
+                        && !vm
+                            .heap
+                            .table(mt)
+                            .get_tm_cached(tm_tostring, TM_FLAG_TOSTRING)
+                            .is_nil()
+                    {
+                        return None;
+                    }
+                    out.extend(vm, vm.heap.str_bytes(sid))?;
+                }
+                Value::Vector([vx, vy, vz]) => {
+                    if let Some(mt) = vm.vector_meta
+                        && !vm
+                            .heap
+                            .table(mt)
+                            .get_tm_cached(tm_tostring, TM_FLAG_TOSTRING)
+                            .is_nil()
+                    {
+                        return None;
+                    }
+                    out.extend(
+                        vm,
+                        crate::num::format_num_bytes(f64::from(vx), &mut num_buf),
+                    )?;
+                    out.extend(vm, b", ")?;
+                    out.extend(
+                        vm,
+                        crate::num::format_num_bytes(f64::from(vy), &mut num_buf),
+                    )?;
+                    out.extend(vm, b", ")?;
+                    out.extend(
+                        vm,
+                        crate::num::format_num_bytes(f64::from(vz), &mut num_buf),
+                    )?;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        let start = i;
+        while let Some(&b) = fmt.get(i) {
+            if matches!(b, b'-' | b'+' | b' ' | b'#' | b'0') {
+                i = i.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if i.saturating_sub(start) >= 6 {
+            return None;
+        }
+        for _ in 0..2 {
+            if fmt.get(i).is_some_and(u8::is_ascii_digit) {
+                i = i.saturating_add(1);
+            }
+        }
+        if fmt.get(i) == Some(&b'.') {
+            i = i.saturating_add(1);
+            for _ in 0..2 {
+                if fmt.get(i).is_some_and(u8::is_ascii_digit) {
+                    i = i.saturating_add(1);
+                }
+            }
+        }
+        if fmt.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        let form = fmt.get(start..i).unwrap_or(&[]);
+        let &conv = fmt.get(i)?;
+        i = i.saturating_add(1);
+        match conv {
+            b's' => {
+                let s: &[u8] = match val {
+                    Value::String(sid) => vm.heap.str_bytes(sid),
+                    Value::Number(n) => crate::num::format_num_bytes(n, &mut num_buf),
+                    _ => return None,
+                };
+                if form.is_empty() {
+                    out.extend(vm, s)?;
+                } else {
+                    let spec = parse_spec(form);
+                    if spec.precision.is_none() && s.len() >= 100 {
+                        out.extend(vm, s)?;
+                    } else {
+                        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+                        let end = spec.precision.map_or(end, |p| p.min(end));
+                        pad_into(vm, &mut out, &spec, b"", s.get(..end).unwrap_or(&[]), false)?;
+                    }
+                }
+            }
+            b'd' | b'i' => {
+                let Value::Number(n) = val else {
+                    return None;
+                };
+                let iv = n as i64;
+                let digits = crate::num::format_u64_bytes(iv.unsigned_abs(), &mut num_buf);
+                if form.is_empty() {
+                    if iv < 0 {
+                        out.push(vm, b'-')?;
+                    }
+                    out.extend(vm, digits)?;
+                } else {
+                    let spec = parse_spec(form);
+                    let digits = if iv == 0 && spec.precision == Some(0) {
+                        &[]
+                    } else {
+                        digits
+                    };
+                    let prec_zeros = spec.precision.unwrap_or(0).saturating_sub(digits.len());
+                    pad_int_into(
+                        vm,
+                        &mut out,
+                        &spec,
+                        sign_prefix(&spec, iv < 0).as_bytes(),
+                        prec_zeros,
+                        digits,
+                        spec.precision.is_none(),
+                    )?;
+                }
+            }
+            b'u' | b'x' | b'X' | b'o' => {
+                let Value::Number(n) = val else {
+                    return None;
+                };
+                let v = if n < 0.0 { (n as i64) as u64 } else { n as u64 };
+                let digits = fmt_u64_radix(v, conv, &mut num_buf);
+                if form.is_empty() {
+                    out.extend(vm, digits)?;
+                } else {
+                    let spec = parse_spec(form);
+                    let digits = if v == 0 && spec.precision == Some(0) {
+                        &[]
+                    } else {
+                        digits
+                    };
+                    let mut prec_zeros = spec.precision.unwrap_or(0).saturating_sub(digits.len());
+                    if conv == b'o' && spec.alt && prec_zeros == 0 && digits.first() != Some(&b'0')
+                    {
+                        prec_zeros = 1;
+                    }
+                    let prefix: &[u8] = match conv {
+                        b'x' if spec.alt && v != 0 => b"0x",
+                        b'X' if spec.alt && v != 0 => b"0X",
+                        _ => b"",
+                    };
+                    pad_int_into(
+                        vm,
+                        &mut out,
+                        &spec,
+                        prefix,
+                        prec_zeros,
+                        digits,
+                        spec.precision.is_none(),
+                    )?;
+                }
+            }
+            b'f' => {
+                let Value::Number(n) = val else {
+                    return None;
+                };
+                let abs = n.abs();
+                if abs <= 9_007_199_254_740_992.0 && abs.trunc() == abs {
+                    let int_digits = crate::num::format_u64_bytes(abs as u64, &mut num_buf);
+                    if form.is_empty() {
+                        if n.is_sign_negative() {
+                            out.push(vm, b'-')?;
+                        }
+                        out.extend(vm, int_digits)?;
+                        out.extend(vm, b".000000")?;
+                    } else {
+                        let spec = parse_spec(form);
+                        let precision = spec.precision.unwrap_or(6);
+                        pad_exact_f_into(
+                            vm,
+                            &mut out,
+                            &spec,
+                            n.is_sign_negative(),
+                            int_digits,
+                            precision,
+                        )?;
+                    }
+                } else {
+                    let spec = parse_spec(form);
+                    let rendered = format_float(&spec, b'f', n);
+                    out.extend(vm, &rendered)?;
+                }
+            }
+            b'e' | b'E' | b'g' | b'G' => {
+                let Value::Number(n) = val else {
+                    return None;
+                };
+                let spec = parse_spec(form);
+                let rendered = format_float(&spec, conv, n);
+                out.extend(vm, &rendered)?;
+            }
+            b'c' => {
+                let Value::Number(n) = val else {
+                    return None;
+                };
+                let b = (n as i32) as u8;
+                if form.is_empty() {
+                    out.push(vm, b)?;
+                } else {
+                    let spec = parse_spec(form);
+                    pad_into(vm, &mut out, &spec, b"", &[b], false)?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    check_buffer(vm, out.len()).ok()?;
+    vm.heap.intern(out.as_slice()).ok()
 }
