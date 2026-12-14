@@ -180,7 +180,9 @@ pub(super) fn push_gradient(
     gradient: ScriptedGradient,
 ) -> std::result::Result<(), HostError> {
     ensure_gradient_tag(ctx)?;
-    let ud = ctx.create_userdata_tagged(gradient, GRADIENT_USERDATA_TAG)?;
+    let ud = crate::luau::run_in_script_boundary(|| {
+        Ok(ctx.create_userdata_tagged(gradient, GRADIENT_USERDATA_TAG)?)
+    })?;
     ctx.push(ud)
 }
 

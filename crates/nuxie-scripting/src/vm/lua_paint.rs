@@ -589,6 +589,17 @@ fn extract_mat2d_vm(vm: &vm::Vm, value: &vm::Value) -> std::result::Result<Mat2D
     Ok(Mat2D::IDENTITY)
 }
 
+fn push_scripted_paint(
+    ctx: &mut HostCtx<'_>,
+    paint: ScriptedPaint,
+) -> std::result::Result<usize, HostError> {
+    let ud = crate::luau::run_in_script_boundary(|| {
+        Ok(ctx.create_userdata_tagged(paint, PAINT_USERDATA_TAG)?)
+    })?;
+    ctx.push(ud)?;
+    Ok(1)
+}
+
 fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let bindings = ctx
         .app_data::<RendererBindings>()
@@ -600,9 +611,7 @@ fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             .map_err(|e| HostError::raw(e.to_string()))
     })?;
     let paint = ScriptedPaint::from_render_paint(render_paint).with_context(bindings);
-    let ud = ctx.create_userdata_tagged(paint, PAINT_USERDATA_TAG)?;
-    ctx.push(ud)?;
-    Ok(1)
+    push_scripted_paint(ctx, paint)
 }
 
 fn drop_paint_in_script_boundary(
@@ -634,9 +643,7 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         drop_paint_in_script_boundary(ctx, paint)?;
         return Err(err);
     }
-    let ud = ctx.create_userdata_tagged(paint, PAINT_USERDATA_TAG)?;
-    ctx.push(ud)?;
-    Ok(1)
+    push_scripted_paint(ctx, paint)
 }
 
 fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -674,9 +681,7 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         drop_paint_in_script_boundary(ctx, copy)?;
         return Err(err);
     }
-    let ud = ctx.create_userdata_tagged(copy, PAINT_USERDATA_TAG)?;
-    ctx.push(ud)?;
-    Ok(1)
+    push_scripted_paint(ctx, copy)
 }
 
 fn paint_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -2206,6 +2211,130 @@ mod host_ctx_regression_tests {
         armed.set(false);
         assert!(!ok_with);
         assert!(!ok_copy);
+        assert_eq!(after, 42);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn paint_userdata_allocation_oom_drop_panic_is_caught_inside_script_boundary() {
+        use nuxie_render_api::*;
+        use std::any::Any;
+        use std::cell::Cell;
+
+        struct OomDropPaint {
+            armed: Rc<Cell<bool>>,
+        }
+        impl RenderPaint for OomDropPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, _: ColorInt) {}
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, _: Option<&dyn RenderShader>) {}
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+        impl Drop for OomDropPaint {
+            fn drop(&mut self) {
+                if self.armed.get() {
+                    panic!("oom paint drop panic");
+                }
+            }
+        }
+
+        struct OomDropFactory {
+            inner: NullFactory,
+            armed: Rc<Cell<bool>>,
+        }
+        impl Factory for OomDropFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                Box::new(OomDropPaint {
+                    armed: Rc::clone(&self.armed),
+                })
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let armed = Rc::new(Cell::new(false));
+        let mut factory = PersistentFactory::new(OomDropFactory {
+            inner: NullFactory::new(),
+            armed: Rc::clone(&armed),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        // Pre-compile and hold a function so calling it needs minimal allocations,
+        // then tighten the VM memory limit right at its current usage so userdata
+        // allocation inside `Paint.new()` rejects and immediately drops the paint.
+        let trigger: crate::luau::Function = vm
+            .eval(
+                r#"
+                return function()
+                    return pcall(Paint.new)
+                end
+                "#,
+            )
+            .unwrap();
+        let used = vm.lua().used_memory();
+        let prev_limit = vm.lua().set_memory_limit(used.saturating_add(16)).unwrap();
+        armed.set(true);
+        let outcome: crate::luau::Result<(bool, crate::luau::Value)> = trigger.call(());
+        armed.set(false);
+        let _ = vm.lua().set_memory_limit(prev_limit);
+
+        match outcome {
+            Ok((ok, _)) => assert!(!ok, "Paint.new must fail at tight memory limit"),
+            Err(_) => {}
+        }
+        let after: i32 = vm.eval("return 21 + 21").unwrap();
         assert_eq!(after, 42);
     }
 }
