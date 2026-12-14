@@ -43,10 +43,10 @@ impl LineBytes {
 /// Install the host-routed `print` before the VM globals are sandboxed.
 pub(super) fn install_host_print(lua: &Lua, logging: LoggingScriptingContext) -> Result<()> {
     lua.set_app_data(logging.clone());
-    let _ = lua.with_vm(|vm| {
+    lua.with_vm(|vm| {
         vm.set_app_data(logging.clone());
         Ok(())
-    });
+    })?;
     let line = LineBytes::default();
     let print = lua.create_function_lent(move |lua, mut loan, args: MultiValue| {
         if args.is_empty() {

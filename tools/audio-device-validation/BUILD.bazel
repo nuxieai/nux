@@ -77,7 +77,7 @@ rust_binary(
 _luau_deps = [
     "//crates/nuxie-runtime:nuxie-runtime",
     "//crates/nuxie-scripting:nuxie-scripting",
-    "//vendor/luaur-compiler-0.1.8:luaur-compiler",
+    "//crates/nuxie-luau-compiler:nuxie-luau-compiler",
 ] + select({"//bazel:android": ["@runtime_crates//:jni"], "//conditions:default": []})
 
 rust_library(
