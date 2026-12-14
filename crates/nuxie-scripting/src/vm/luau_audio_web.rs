@@ -80,8 +80,10 @@ impl Instant {
 
 use super::luau_audio_processor_engine::BrowserKernel;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 thread_local! {
     static KERNEL: RefCell<Option<BrowserKernel>> = const { RefCell::new(None) };
+    static STAGED_MODULES: RefCell<BTreeMap<String, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
     static RESPONSE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -98,11 +100,51 @@ fn run_kernel_request(bytes: &[u8]) -> *const u8 {
                 .try_borrow_mut()
                 .map_err(|_| "processor kernel is busy")?;
             match request.get("op").and_then(Value::as_str) {
+                Some("stage_module") => {
+                    if slot.is_some() {
+                        return Err("processor already initialized".into());
+                    }
+                    let name = request
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or("missing staged module name")?;
+                    let chunk: Vec<u8> = serde_json::from_value(
+                        request
+                            .get("bytes")
+                            .cloned()
+                            .ok_or("missing staged module bytes")?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let reset = request
+                        .get("reset")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    STAGED_MODULES.with(|staged| {
+                        let mut staged = staged
+                            .try_borrow_mut()
+                            .map_err(|_| "processor module staging is busy")?;
+                        let entry = staged.entry(name.to_owned()).or_default();
+                        if reset {
+                            entry.clear();
+                        }
+                        entry
+                            .try_reserve(chunk.len())
+                            .map_err(|_| "cannot allocate staged processor module")?;
+                        entry.extend_from_slice(&chunk);
+                        Ok(Value::Null)
+                    })
+                }
                 Some("start") => {
                     if slot.is_some() {
                         return Err("processor already initialized".into());
                     }
-                    *slot = Some(BrowserKernel::start(&request)?);
+                    let staged = STAGED_MODULES.with(|staged| {
+                        staged
+                            .try_borrow_mut()
+                            .map(|mut staged| std::mem::take(&mut *staged))
+                            .map_err(|_| "processor module staging is busy".to_owned())
+                    })?;
+                    *slot = Some(BrowserKernel::start(&request, staged)?);
                     Ok(Value::Null)
                 }
                 Some("poll") => Ok(slot.as_ref().map(BrowserKernel::poll).unwrap_or_else(
@@ -110,6 +152,11 @@ fn run_kernel_request(bytes: &[u8]) -> *const u8 {
                 )),
                 Some("stop") => {
                     *slot = None;
+                    STAGED_MODULES.with(|staged| {
+                        if let Ok(mut staged) = staged.try_borrow_mut() {
+                            staged.clear();
+                        }
+                    });
                     Ok(Value::Null)
                 }
                 _ => Err("unknown processor kernel operation".into()),

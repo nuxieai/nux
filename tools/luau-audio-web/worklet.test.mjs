@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {LuauAudioMixer} from './worklet.mjs';
+import {LuauAudioMixer,stageModules} from './worklet.mjs';
 import {SharedStore} from './shared.mjs';
 
 function kernel(throwOnStop=false) {
@@ -35,4 +35,27 @@ test('a trapping stop is not retried and emits only the failure',()=>{
     mixer.lanes.set(1,{exports:vm.exports,store:vm.store});mixer.relist();mixer.stop(1);
     assert.equal(vm.stops,1);assert.equal(vm.disposals,1);assert.equal(mixer.lanes.size,0);
     assert.deepEqual(messages,[{id:1,kind:'failed',text:'destructor trapped'}]);
+});
+test('stageModules chunks large registries within per-request bounds',()=>{
+    const memory=new WebAssembly.Memory({initial:1});
+    const requests=[];let length=0;
+    const exports={
+        memory,
+        nuxie_audio_alloc:len=>{assert.ok(len<512,`single request stayed bounded: ${len}`);return 128;},
+        nuxie_audio_free:()=>{},
+        nuxie_audio_request(ptr,size){
+            requests.push(JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer,ptr,size))));
+            const bytes=new TextEncoder().encode('{"ok":true,"value":null}');length=bytes.length;
+            new Uint8Array(memory.buffer,1024,length).set(bytes);return 1024;
+        },
+        nuxie_audio_response_len:()=>length,
+    };
+    stageModules(exports,{alpha:[1,2,3,4,5],empty:[],beta:[9,8]},2);
+    assert.deepEqual(requests,[
+        {op:'stage_module',name:'alpha',bytes:[1,2],reset:true},
+        {op:'stage_module',name:'alpha',bytes:[3,4],reset:false},
+        {op:'stage_module',name:'alpha',bytes:[5],reset:false},
+        {op:'stage_module',name:'empty',bytes:[],reset:true},
+        {op:'stage_module',name:'beta',bytes:[9,8],reset:true},
+    ]);
 });

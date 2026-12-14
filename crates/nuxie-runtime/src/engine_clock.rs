@@ -101,7 +101,21 @@ pub fn host_entropy_seed() -> Option<(u64, u64)> {
     };
     let r0 = js_sys::Math::random().to_bits();
     let r1 = js_sys::Math::random().to_bits();
-    let t = now_micros() as u64;
+    // Keep the clock contribution optional so missing or throwing
+    // `performance.now()` never aborts VM construction when `Math.random()` works.
+    let t = (|| -> Option<i64> {
+        let performance = js_sys::Reflect::get(&global, &JsValue::from_str("performance")).ok()?;
+        if performance.is_undefined() || performance.is_null() {
+            return None;
+        }
+        let now = js_sys::Reflect::get(&performance, &JsValue::from_str("now"))
+            .ok()?
+            .dyn_into::<js_sys::Function>()
+            .ok()?;
+        let milliseconds = now.call0(&performance).ok()?.as_f64()?;
+        Some((milliseconds * 1_000.0) as i64)
+    })()
+    .unwrap_or(0) as u64;
     Some((
         mix(r0 ^ t.rotate_left(17)),
         mix(r1 ^ t.wrapping_mul(0x9e37_79b9_7f4a_7c15)),

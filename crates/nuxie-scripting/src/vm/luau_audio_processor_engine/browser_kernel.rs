@@ -8,18 +8,26 @@ pub(in super::super) struct BrowserKernel {
     output: Vec<f32>,
 }
 impl BrowserKernel {
-    pub(in super::super) fn start(value: &Value) -> Result<Self, String> {
-        let modules = value
-            .get("modules")
-            .and_then(serde_json::Value::as_object)
-            .ok_or("missing processor modules")?
-            .iter()
-            .map(|(name, bytes)| {
-                serde_json::from_value::<Vec<u8>>(bytes.clone())
-                    .map(|bytes| (name.clone(), Arc::from(bytes)))
-                    .map_err(|e| e.to_string())
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
+    pub(in super::super) fn start(
+        value: &Value,
+        staged_modules: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, String> {
+        let mut modules: BTreeMap<String, Arc<[u8]>> = staged_modules
+            .into_iter()
+            .map(|(name, bytes)| (name, Arc::from(bytes)))
+            .collect();
+        match value.get("modules") {
+            Some(inline) => {
+                let obj = inline.as_object().ok_or("missing processor modules")?;
+                for (name, bytes) in obj {
+                    let bytes = serde_json::from_value::<Vec<u8>>(bytes.clone())
+                        .map_err(|e| e.to_string())?;
+                    modules.insert(name.clone(), Arc::from(bytes));
+                }
+            }
+            None if modules.is_empty() => return Err("missing processor modules".into()),
+            None => {}
+        }
         let name = value
             .get("name")
             .and_then(serde_json::Value::as_str)

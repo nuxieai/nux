@@ -301,6 +301,51 @@ fn cached_gettableks_and_namecall_respect_max_meta_chain() {
     );
 }
 
+#[cfg(feature = "compiler")]
+#[test]
+fn zero_max_meta_chain_is_consistent_across_opcode_fast_paths_and_embed_api() {
+    use super::{compile, vm};
+
+    let limits = vm::Limits {
+        max_meta_chain: 0,
+        ..vm::Limits::default()
+    };
+    let mut raw = vm::Vm::lending(limits).unwrap();
+    let t = raw.create_table().unwrap();
+    let api_err = t.get::<_, vm::Value>(&mut raw, "missing").unwrap_err();
+    assert!(
+        api_err.message().contains("chain too long"),
+        "expected __index chain-limit error from Table::get with max_meta_chain=0, got: {api_err}"
+    );
+
+    for (name, src) in [
+        ("gettableks_missing", "local t = {}; return t.missing"),
+        (
+            "gettable_missing",
+            "local t = {}; local k = 'x'; return t[k]",
+        ),
+        ("gettablen_missing", "local t = {}; return t[1]"),
+        (
+            "gettable_array_missing",
+            "local t = {}; local k = 1; return t[k]",
+        ),
+        ("settableks", "local t = { x = 1 }; t.x = 2; return t.x"),
+        ("settablen", "local t = { 1 }; t[1] = 2; return t[1]"),
+        (
+            "namecall",
+            "local t = { f = function() return 1 end }; return t:f()",
+        ),
+    ] {
+        let bc = compile(src.as_bytes()).unwrap();
+        let f = raw.load(name.as_bytes(), &bc).unwrap();
+        let err = f.call::<(), vm::Value>(&mut raw, ()).unwrap_err();
+        assert!(
+            err.message().contains("chain too long"),
+            "expected chain-limit error for {name} with max_meta_chain=0, got: {err}"
+        );
+    }
+}
+
 /// A module is told to have raised an error object by the value it died
 /// with: a string that reads like the facade's rendering stays the string.
 #[test]
