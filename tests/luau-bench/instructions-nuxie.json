@@ -2,803 +2,803 @@
   "aggregate": "per bench: median of the script's reported runs (bench_support: 20 kept of 24) per pass, then median across passes",
   "benches": {
     "micro_tests__test_AbsSum_abs": {
-      "median_ms": 210.363,
+      "median_ms": 181.076,
       "pass_medians_ms": [
-        210.363,
-        210.866,
-        210.125
+        181.137,
+        181.054,
+        181.076
       ],
       "status": "ok"
     },
     "micro_tests__test_AbsSum_and_or": {
-      "median_ms": 206.686,
+      "median_ms": 206.593,
       "pass_medians_ms": [
-        206.686,
-        206.776,
-        206.153
+        206.629,
+        206.593,
+        206.578
       ],
       "status": "ok"
     },
     "micro_tests__test_AbsSum_math_abs": {
-      "median_ms": 210.512,
+      "median_ms": 181.107,
       "pass_medians_ms": [
-        210.512,
-        210.744,
-        210.162
+        181.107,
+        181.181,
+        181.06
       ],
       "status": "ok"
     },
     "micro_tests__test_Assert": {
-      "median_ms": 163.425,
+      "median_ms": 116.121,
       "pass_medians_ms": [
-        163.425,
-        163.769,
-        163.117
+        116.177,
+        116.121,
+        116.088
       ],
       "status": "ok"
     },
     "micro_tests__test_Factorial": {
-      "median_ms": 1511.281,
+      "median_ms": 1386.057,
       "pass_medians_ms": [
-        1511.281,
-        1515.021,
-        1510.546
+        1386.475,
+        1386.057,
+        1385.923
       ],
       "status": "ok"
     },
     "micro_tests__test_Failure_pcall_a_bar": {
-      "median_ms": 67.188,
+      "median_ms": 53.673,
       "pass_medians_ms": [
-        68.428,
-        67.188,
-        66.948
+        53.753,
+        53.673,
+        53.673
       ],
       "status": "ok"
     },
     "micro_tests__test_Failure_pcall_game_Foo": {
-      "median_ms": 70.12,
+      "median_ms": 56.904,
       "pass_medians_ms": [
-        70.12,
-        70.398,
-        70.059
+        56.92,
+        56.671,
+        56.904
       ],
       "status": "ok"
     },
     "micro_tests__test_Failure_xpcall_a_bar": {
-      "median_ms": 80.552,
+      "median_ms": 66.563,
       "pass_medians_ms": [
-        80.552,
-        80.864,
-        80.534
+        66.563,
+        66.562,
+        66.907
       ],
       "status": "ok"
     },
     "micro_tests__test_Failure_xpcall_game_Foo": {
-      "median_ms": 84.128,
+      "median_ms": 69.67,
       "pass_medians_ms": [
-        84.128,
-        84.176,
-        83.836
+        69.67,
+        69.649,
+        69.89
       ],
       "status": "ok"
     },
     "micro_tests__test_LargeTableCtor_array": {
-      "median_ms": 237.899,
+      "median_ms": 133.313,
       "pass_medians_ms": [
-        238.489,
-        237.899,
-        237.327
+        133.33,
+        133.313,
+        133.302
       ],
       "status": "ok"
     },
     "micro_tests__test_LargeTableCtor_hash": {
-      "median_ms": 124.151,
+      "median_ms": 120.161,
       "pass_medians_ms": [
-        123.936,
-        124.354,
-        124.151
+        120.161,
+        120.194,
+        120.056
       ],
       "status": "ok"
     },
     "micro_tests__test_LargeTableSum_loop_index": {
-      "median_ms": 170.676,
+      "median_ms": 160.548,
       "pass_medians_ms": [
-        170.483,
-        170.876,
-        170.676
+        160.654,
+        160.114,
+        160.548
       ],
       "status": "ok"
     },
     "micro_tests__test_LargeTableSum_loop_ipairs": {
-      "median_ms": 220.377,
+      "median_ms": 123.363,
       "pass_medians_ms": [
-        220.377,
-        220.624,
-        220.179
+        123.363,
+        123.113,
+        123.397
       ],
       "status": "ok"
     },
     "micro_tests__test_LargeTableSum_loop_iter": {
-      "median_ms": 180.905,
+      "median_ms": 141.551,
       "pass_medians_ms": [
-        180.816,
-        181.348,
-        180.905
+        141.421,
+        143.871,
+        141.551
       ],
       "status": "ok"
     },
     "micro_tests__test_LargeTableSum_loop_pairs": {
-      "median_ms": 214.606,
+      "median_ms": 141.58,
       "pass_medians_ms": [
-        214.606,
-        217.5,
-        214.548
+        141.636,
+        141.326,
+        141.58
       ],
       "status": "ok"
     },
     "micro_tests__test_MethodCalls": {
-      "median_ms": 1433.179,
+      "median_ms": 1176.144,
       "pass_medians_ms": [
-        1433.179,
-        1433.977,
-        1431.914
+        1176.308,
+        1176.011,
+        1176.144
       ],
       "status": "ok"
     },
     "micro_tests__test_OOP_constructor": {
-      "median_ms": 1672.225,
+      "median_ms": 1576.489,
       "pass_medians_ms": [
-        1669.943,
-        1675.406,
-        1672.225
+        1580.393,
+        1576.229,
+        1576.489
       ],
       "status": "ok"
     },
     "micro_tests__test_OOP_field_access": {
-      "median_ms": 1583.243,
+      "median_ms": 1420.837,
       "pass_medians_ms": [
-        1584.632,
-        1582.982,
-        1583.243
+        1421.512,
+        1420.579,
+        1420.837
       ],
       "status": "ok"
     },
     "micro_tests__test_OOP_field_access_random": {
-      "median_ms": 17936.973,
+      "median_ms": 14325.059,
       "pass_medians_ms": [
-        17957.4,
-        17930.602,
-        17936.973
+        14325.856,
+        14323.934,
+        14325.059
       ],
       "status": "ok"
     },
     "micro_tests__test_OOP_method_access": {
-      "median_ms": 4637.066,
+      "median_ms": 2600.783,
       "pass_medians_ms": [
-        4641.163,
-        4637.066,
-        4632.988
+        2600.614,
+        2600.898,
+        2600.783
       ],
       "status": "ok"
     },
     "micro_tests__test_OOP_method_call": {
-      "median_ms": 10007.212,
+      "median_ms": 6961.971,
       "pass_medians_ms": [
-        10024.361,
-        10007.212,
-        9995.912
+        6961.971,
+        6961.875,
+        6962.057
       ],
       "status": "ok"
     },
     "micro_tests__test_OOP_virtual_constructor": {
-      "median_ms": 176.506,
+      "median_ms": 160.716,
       "pass_medians_ms": [
-        176.506,
-        176.689,
-        176.18
+        161.024,
+        160.716,
+        160.709
       ],
       "status": "ok"
     },
     "micro_tests__test_Pcall_call_return": {
-      "median_ms": 51.921,
+      "median_ms": 45.608,
       "pass_medians_ms": [
-        51.921,
-        52.022,
-        51.912
+        45.608,
+        45.608,
+        45.608
       ],
       "status": "ok"
     },
     "micro_tests__test_Pcall_pcall_return": {
-      "median_ms": 143.543,
+      "median_ms": 134.347,
       "pass_medians_ms": [
-        143.543,
-        143.694,
-        143.497
+        134.336,
+        134.347,
+        134.355
       ],
       "status": "ok"
     },
     "micro_tests__test_Pcall_pcall_yield": {
-      "median_ms": 1434.585,
+      "median_ms": 1397.872,
       "pass_medians_ms": [
-        1434.585,
-        1436.42,
-        1431.998
+        1398.025,
+        1397.872,
+        1397.691
       ],
       "status": "ok"
     },
     "micro_tests__test_Pcall_xpcall_return": {
-      "median_ms": 203.929,
+      "median_ms": 191.167,
       "pass_medians_ms": [
-        203.929,
-        205.49,
-        203.76
+        191.234,
+        191.163,
+        191.167
       ],
       "status": "ok"
     },
     "micro_tests__test_SqrtSum_exponent": {
-      "median_ms": 70.086,
+      "median_ms": 70.027,
       "pass_medians_ms": [
-        70.086,
-        70.747,
-        70.069
+        70.025,
+        70.027,
+        70.041
       ],
       "status": "ok"
     },
     "micro_tests__test_SqrtSum_math_sqrt": {
-      "median_ms": 105.167,
+      "median_ms": 90.538,
       "pass_medians_ms": [
-        105.167,
-        105.615,
-        105.07
+        90.584,
+        90.525,
+        90.538
       ],
       "status": "ok"
     },
     "micro_tests__test_SqrtSum_sqrt": {
-      "median_ms": 105.151,
+      "median_ms": 90.524,
       "pass_medians_ms": [
-        105.151,
-        105.641,
-        105.068
+        90.531,
+        90.524,
+        90.524
       ],
       "status": "ok"
     },
     "micro_tests__test_SqrtSum_sqrt_getfenv": {
-      "median_ms": 234.341,
+      "median_ms": 203.54,
       "pass_medians_ms": [
-        234.341,
-        235.794,
-        234.171
+        203.581,
+        203.539,
+        203.54
       ],
       "status": "ok"
     },
     "micro_tests__test_SqrtSum_sqrt_roundabout": {
-      "median_ms": 199.287,
+      "median_ms": 190.548,
       "pass_medians_ms": [
-        199.287,
-        200.068,
-        199.153
+        190.574,
+        190.548,
+        190.548
       ],
       "status": "ok"
     },
     "micro_tests__test_StringInterp/interp: %* format": {
-      "median_ms": 20097.003,
+      "median_ms": 2977.794,
       "pass_medians_ms": [
-        20704.359,
-        20093.783,
-        20097.003
+        2977.794,
+        2976.8,
+        2981.078
       ],
       "status": "ok"
     },
     "micro_tests__test_StringInterp/interp: %d format": {
-      "median_ms": 12491.185,
+      "median_ms": 2880.177,
       "pass_medians_ms": [
-        12726.352,
-        12491.185,
-        12480.685
+        2880.286,
+        2880.177,
+        2878.945
       ],
       "status": "ok"
     },
     "micro_tests__test_StringInterp/interp: %f format": {
-      "median_ms": 6433.145,
+      "median_ms": 4997.177,
       "pass_medians_ms": [
-        6550.195,
-        6433.145,
-        6427.09
+        4997.177,
+        4997.481,
+        4996.277
       ],
       "status": "ok"
     },
     "micro_tests__test_StringInterp/interp: %s format": {
-      "median_ms": 1910.62,
+      "median_ms": 1667.538,
       "pass_medians_ms": [
-        1916.916,
-        1910.62,
-        1910.546
+        1667.538,
+        1667.668,
+        1667.476
       ],
       "status": "ok"
     },
     "micro_tests__test_StringInterp/interp: concat": {
-      "median_ms": 19366.222,
+      "median_ms": 1398.02,
       "pass_medians_ms": [
-        19765.355,
-        19339.893,
-        19366.222
+        1398.281,
+        1398.02,
+        1396.289
       ],
       "status": "ok"
     },
     "micro_tests__test_StringInterp/interp: interp number": {
-      "median_ms": 20460.456,
+      "median_ms": 3377.858,
       "pass_medians_ms": [
-        20476.619,
-        20460.456,
-        20438.017
+        3377.858,
+        3377.569,
+        3381.35
       ],
       "status": "ok"
     },
     "micro_tests__test_StringInterp/interp: interp string": {
-      "median_ms": 56.091,
+      "median_ms": 56.026,
       "pass_medians_ms": [
-        56.126,
-        56.012,
-        56.091
+        56.04,
+        56.026,
+        56.024
       ],
       "status": "ok"
     },
     "micro_tests__test_StringInterp/interp: tostring": {
-      "median_ms": 19560.625,
+      "median_ms": 2248.943,
       "pass_medians_ms": [
-        19560.625,
-        19658.963,
-        19536.627
+        2250.015,
+        2248.943,
+        2245.092
       ],
       "status": "ok"
     },
     "micro_tests__test_TableCreate_nil": {
-      "median_ms": 286.967,
+      "median_ms": 282.261,
       "pass_medians_ms": [
-        288.028,
-        286.413,
-        286.967
+        282.261,
+        282.26,
+        282.262
       ],
       "status": "ok"
     },
     "micro_tests__test_TableCreate_number": {
-      "median_ms": 373.841,
+      "median_ms": 368.661,
       "pass_medians_ms": [
-        374.788,
-        373.308,
-        373.841
+        368.661,
+        368.582,
+        368.797
       ],
       "status": "ok"
     },
     "micro_tests__test_TableCreate_zerofill": {
-      "median_ms": 4601.77,
+      "median_ms": 2233.241,
       "pass_medians_ms": [
-        4613.319,
-        4594.137,
-        4601.77
+        2233.125,
+        2233.358,
+        2233.241
       ],
       "status": "ok"
     },
     "micro_tests__test_TableFind_loop_ipairs": {
-      "median_ms": 413.968,
+      "median_ms": 319.1,
       "pass_medians_ms": [
-        414.016,
-        413.968,
-        413.958
+        319.086,
+        319.129,
+        319.1
       ],
       "status": "ok"
     },
     "micro_tests__test_TableFind_table_find": {
-      "median_ms": 211.194,
+      "median_ms": 208.155,
       "pass_medians_ms": [
-        211.263,
-        210.735,
-        211.194
+        208.143,
+        208.158,
+        208.155
       ],
       "status": "ok"
     },
     "micro_tests__test_TableInsertion_index_cached": {
-      "median_ms": 141.435,
+      "median_ms": 69.834,
       "pass_medians_ms": [
-        141.435,
-        141.175,
-        141.465
+        69.961,
+        69.834,
+        69.822
       ],
       "status": "ok"
     },
     "micro_tests__test_TableInsertion_index_len": {
-      "median_ms": 210.462,
+      "median_ms": 96.852,
       "pass_medians_ms": [
-        211.261,
-        210.122,
-        210.462
+        96.982,
+        96.852,
+        96.829
       ],
       "status": "ok"
     },
     "micro_tests__test_TableInsertion_table_insert": {
-      "median_ms": 159.935,
+      "median_ms": 86.659,
       "pass_medians_ms": [
-        159.935,
-        159.848,
-        159.961
+        86.782,
+        86.659,
+        86.658
       ],
       "status": "ok"
     },
     "micro_tests__test_TableInsertion_table_insert_index": {
-      "median_ms": 339.736,
+      "median_ms": 12.522,
       "pass_medians_ms": [
-        339.529,
-        339.784,
-        339.736
+        12.525,
+        12.522,
+        12.522
       ],
       "status": "ok"
     },
     "micro_tests__test_TableIteration": {
-      "median_ms": 203.528,
+      "median_ms": 166.331,
       "pass_medians_ms": [
-        203.784,
-        203.528,
-        203.352
+        166.332,
+        166.331,
+        166.323
       ],
       "status": "ok"
     },
     "micro_tests__test_TableMarshal_select": {
-      "median_ms": 476.612,
+      "median_ms": 390.3,
       "pass_medians_ms": [
-        476.755,
-        476.612,
-        475.996
+        390.512,
+        390.226,
+        390.3
       ],
       "status": "ok"
     },
     "micro_tests__test_TableMarshal_table_pack": {
-      "median_ms": 362.194,
+      "median_ms": 337.084,
       "pass_medians_ms": [
-        362.805,
-        362.194,
-        361.923
+        337.084,
+        336.871,
+        350.091
       ],
       "status": "ok"
     },
     "micro_tests__test_TableMarshal_table_unpack_array": {
-      "median_ms": 651.38,
+      "median_ms": 680.169,
       "pass_medians_ms": [
-        652.087,
-        651.38,
-        651.126
+        680.169,
+        680.195,
+        680.145
       ],
       "status": "ok"
     },
     "micro_tests__test_TableMarshal_table_unpack_range": {
-      "median_ms": 794.318,
+      "median_ms": 843.244,
       "pass_medians_ms": [
-        795.189,
-        794.318,
-        793.617
+        843.2,
+        843.455,
+        843.244
       ],
       "status": "ok"
     },
     "micro_tests__test_TableMarshal_varargs": {
-      "median_ms": 291.462,
+      "median_ms": 246.918,
       "pass_medians_ms": [
-        292.146,
-        291.462,
-        291.127
+        246.918,
+        246.912,
+        246.944
       ],
       "status": "ok"
     },
     "micro_tests__test_TableMove_empty_table": {
-      "median_ms": 44.827,
+      "median_ms": 2.955,
       "pass_medians_ms": [
-        44.914,
-        44.827,
-        44.763
+        2.955,
+        2.955,
+        2.954
       ],
       "status": "ok"
     },
     "micro_tests__test_TableMove_same_table": {
-      "median_ms": 309.339,
+      "median_ms": 62.443,
       "pass_medians_ms": [
-        308.733,
-        309.339,
-        312.26
+        62.443,
+        62.226,
+        62.923
       ],
       "status": "ok"
     },
     "micro_tests__test_TableMove_table_create": {
-      "median_ms": 44.358,
+      "median_ms": 0.758,
       "pass_medians_ms": [
-        44.318,
-        44.358,
-        44.373
+        0.758,
+        0.758,
+        0.758
       ],
       "status": "ok"
     },
     "micro_tests__test_TableRemoval_table_remove": {
-      "median_ms": 325.47,
+      "median_ms": 7.827,
       "pass_medians_ms": [
-        325.17,
-        325.566,
-        325.47
+        7.827,
+        7.827,
+        7.827
       ],
       "status": "ok"
     },
     "micro_tests__test_TableSort/table.sort: 100 numbers": {
-      "median_ms": 1172.639,
+      "median_ms": 1044.111,
       "pass_medians_ms": [
-        1174.356,
-        1171.321,
-        1172.639
+        1044.111,
+        1044.105,
+        1044.583
       ],
       "status": "ok"
     },
     "micro_tests__test_TableSort/table.sort: 10k numbers": {
-      "median_ms": 2475.924,
+      "median_ms": 2335.565,
       "pass_medians_ms": [
-        2472.449,
-        2478.251,
-        2475.924
+        2335.466,
+        2335.565,
+        2336.717
       ],
       "status": "ok"
     },
     "micro_tests__test_TableSort/table.sort: 12 strings": {
-      "median_ms": 955.669,
+      "median_ms": 818.18,
       "pass_medians_ms": [
-        955.848,
-        955.037,
-        955.669
+        818.163,
+        818.18,
+        818.531
       ],
       "status": "ok"
     },
     "micro_tests__test_ToNumberString/tonumber": {
-      "median_ms": 1082.853,
+      "median_ms": 694.15,
       "pass_medians_ms": [
-        1082.784,
-        1082.853,
-        1084.322
+        694.15,
+        694.126,
+        694.321
       ],
       "status": "ok"
     },
     "micro_tests__test_ToNumberString/tostring": {
-      "median_ms": 6627.719,
+      "median_ms": 885.458,
       "pass_medians_ms": [
-        6627.233,
-        6627.719,
-        6631.874
+        885.207,
+        897.197,
+        885.458
       ],
       "status": "ok"
     },
     "micro_tests__test_ToNumberString/tostring-gc": {
-      "median_ms": 16073.17,
+      "median_ms": 1081.183,
       "pass_medians_ms": [
-        16077.051,
-        16073.17,
-        16066.689
+        1081.183,
+        1080.902,
+        1081.315
       ],
       "status": "ok"
     },
     "micro_tests__test_UpvalueCapture": {
-      "median_ms": 1397.047,
+      "median_ms": 1052.2,
       "pass_medians_ms": [
-        1401.79,
-        1397.047,
-        1391.61
+        1050.843,
+        1052.2,
+        1052.398
       ],
       "status": "ok"
     },
     "micro_tests__test_VariadicSelect": {
-      "median_ms": 383.987,
+      "median_ms": 392.013,
       "pass_medians_ms": [
-        384.843,
-        383.082,
-        383.987
+        392.001,
+        392.013,
+        392.173
       ],
       "status": "ok"
     },
     "micro_tests__test_string_lib/string: rep (large)": {
-      "median_ms": 599.413,
+      "median_ms": 516.034,
       "pass_medians_ms": [
-        600.6,
-        598.896,
-        599.413
+        515.954,
+        516.255,
+        516.034
       ],
       "status": "ok"
     },
     "micro_tests__test_string_lib/string: rep (small)": {
-      "median_ms": 1909.71,
+      "median_ms": 1615.429,
       "pass_medians_ms": [
-        1912.483,
-        1908.301,
-        1909.71
+        1615.429,
+        1616.099,
+        1615.425
       ],
       "status": "ok"
     },
     "micro_tests__test_string_lib/string: reverse/upper/lower (large)": {
-      "median_ms": 40.153,
+      "median_ms": 24.204,
       "pass_medians_ms": [
-        40.192,
-        40.001,
-        40.153
+        24.178,
+        24.204,
+        24.275
       ],
       "status": "ok"
     },
     "micro_tests__test_string_lib/string: reverse/upper/lower (unique)": {
-      "median_ms": 2181.768,
+      "median_ms": 740.099,
       "pass_medians_ms": [
-        2184.55,
-        2181.768,
-        2180.955
+        740.099,
+        740.156,
+        739.957
       ],
       "status": "ok"
     },
     "micro_tests__test_table_concat/table: concat (big)": {
-      "median_ms": 276.648,
+      "median_ms": 237.75,
       "pass_medians_ms": [
-        276.995,
-        276.285,
-        276.648
+        237.845,
+        237.75,
+        237.681
       ],
       "status": "ok"
     },
     "micro_tests__test_table_concat/table: concat (small)": {
-      "median_ms": 675.432,
+      "median_ms": 565.886,
       "pass_medians_ms": [
-        676.534,
-        675.165,
-        675.432
+        566.42,
+        565.886,
+        565.521
       ],
       "status": "ok"
     },
     "micro_tests__test_vector_lib": {
-      "median_ms": 1058.209,
+      "median_ms": 976.316,
       "pass_medians_ms": [
-        1059.78,
-        1057.673,
-        1058.209
+        976.316,
+        976.722,
+        976.25
       ],
       "status": "ok"
     },
     "nuxie__test_AudioBlock_shared_controls": {
-      "median_ms": 26.502,
+      "median_ms": 23.731,
       "pass_medians_ms": [
-        26.559,
-        26.447,
-        26.502
+        23.73,
+        23.745,
+        23.731
       ],
       "status": "ok"
     },
     "nuxie__test_AudioBlock_sine": {
-      "median_ms": 25.74,
+      "median_ms": 22.986,
       "pass_medians_ms": [
-        25.797,
-        25.712,
-        25.74
+        22.986,
+        22.989,
+        22.986
       ],
       "status": "ok"
     },
     "tests__base64": {
-      "median_ms": 483.566,
+      "median_ms": 452.885,
       "pass_medians_ms": [
-        484.343,
-        482.742,
-        483.566
+        452.421,
+        453.419,
+        452.885
       ],
       "status": "ok"
     },
     "tests__chess": {
-      "median_ms": 2010.74,
+      "median_ms": 1724.444,
       "pass_medians_ms": [
-        2012.243,
-        2006.558,
-        2010.74
+        1724.444,
+        1724.872,
+        1724.363
       ],
       "status": "ok"
     },
     "tests__life": {
-      "median_ms": 1657.219,
+      "median_ms": 1535.645,
       "pass_medians_ms": [
-        1658.554,
-        1656.922,
-        1657.219
+        1535.645,
+        1536.14,
+        1535.403
       ],
       "status": "ok"
     },
     "tests__matrixmult": {
-      "median_ms": 448.025,
+      "median_ms": 404.52,
       "pass_medians_ms": [
-        449.561,
-        448.025,
-        447.858
+        404.52,
+        404.77,
+        404.378
       ],
       "status": "ok"
     },
     "tests__mesh-normal-scalar": {
-      "median_ms": 699.998,
+      "median_ms": 607.666,
       "pass_medians_ms": [
-        702.0,
-        699.46,
-        699.998
+        607.742,
+        607.666,
+        607.501
       ],
       "status": "ok"
     },
     "tests__mesh-normal-vector": {
-      "median_ms": 449.392,
+      "median_ms": 392.673,
       "pass_medians_ms": [
-        450.866,
-        449.334,
-        449.392
+        392.875,
+        392.612,
+        392.673
       ],
       "status": "ok"
     },
     "tests__pcmmix": {
-      "median_ms": 187.825,
+      "median_ms": 186.592,
       "pass_medians_ms": [
-        188.186,
-        187.651,
-        187.825
+        186.707,
+        186.592,
+        186.585
       ],
       "status": "ok"
     },
     "tests__qsort": {
-      "median_ms": 2032.895,
+      "median_ms": 1989.162,
       "pass_medians_ms": [
-        2033.344,
-        2031.016,
-        2032.895
+        1989.162,
+        1989.345,
+        1988.242
       ],
       "status": "ok"
     },
     "tests__sha256": {
-      "median_ms": 547.442,
+      "median_ms": 497.558,
       "pass_medians_ms": [
-        547.442,
-        546.786,
-        547.6
+        497.55,
+        497.558,
+        497.558
       ],
       "status": "ok"
     },
     "tests__sieve": {
-      "median_ms": 4310.294,
+      "median_ms": 4252.556,
       "pass_medians_ms": [
-        4323.6,
-        4308.709,
-        4310.294
+        4252.782,
+        4251.795,
+        4252.556
       ],
       "status": "ok"
     },
     "tests__tictactoe": {
-      "median_ms": 3020.589,
+      "median_ms": 2563.312,
       "pass_medians_ms": [
-        3026.043,
-        3016.824,
-        3020.589
+        2563.312,
+        2562.667,
+        2563.504
       ],
       "status": "ok"
     },
     "tests__trig": {
-      "median_ms": 709.701,
+      "median_ms": 411.336,
       "pass_medians_ms": [
-        710.628,
-        708.161,
-        709.701
+        411.385,
+        411.336,
+        411.33
       ],
       "status": "ok"
     },
     "tests__vector-math": {
-      "median_ms": 422.692,
+      "median_ms": 420.829,
       "pass_medians_ms": [
-        423.209,
-        421.881,
-        422.692
+        420.887,
+        420.829,
+        420.819
       ],
       "status": "ok"
     },
     "tests__voxelgen": {
-      "median_ms": 1371.274,
+      "median_ms": 1321.316,
       "pass_medians_ms": [
-        1375.382,
-        1369.899,
-        1371.274
+        1321.45,
+        1321.316,
+        1320.938
       ],
       "status": "ok"
     }
@@ -807,66 +807,66 @@
     "arch": "aarch64",
     "build": "bazel-release-fat-lto-cgu1",
     "clock": "instructions",
-    "commit": "0c4a65e33416c7f28a0c33193db6554c89de71cc",
-    "cpus": 18,
-    "date": "2026-11-12T20:18:28Z",
+    "commit": "8f9b02496fb8320e4f138c70fa99f50f9a10ef0c",
+    "cpus": 12,
+    "date": "2026-12-14T04:55:29Z",
     "dirty_files": "0",
-    "host": "Levis-MacBook-Pro-2",
+    "host": "Levis-MacBook-Pro",
     "os": "macos",
     "toolchain": "rustc-1.94.1 (rules_rust, MODULE.bazel)"
   },
   "passes": [
     {
       "load_after": [
-        31.26,
-        30.62,
-        32.36
+        7.86,
+        8.29,
+        8.5
       ],
       "load_before": [
-        21.58,
-        28.02,
-        32.83
+        9.19,
+        8.42,
+        8.57
       ],
       "over_max_load": false,
       "pass": 1,
-      "seconds": 436.7
+      "seconds": 137.1
     },
     {
       "load_after": [
-        36.39,
-        38.33,
-        34.91
+        8.3,
+        8.52,
+        8.58
       ],
       "load_before": [
-        31.26,
-        30.62,
-        32.36
+        7.86,
+        8.29,
+        8.5
       ],
       "over_max_load": false,
       "pass": 2,
-      "seconds": 309.3
+      "seconds": 137.3
     },
     {
       "load_after": [
-        153.72,
-        74.54,
-        49.7
+        9.07,
+        9.22,
+        8.88
       ],
       "load_before": [
-        36.39,
-        38.33,
-        34.91
+        8.3,
+        8.52,
+        8.58
       ],
       "over_max_load": false,
       "pass": 3,
-      "seconds": 337.4
+      "seconds": 137.8
     }
   ],
   "runs": 3,
   "schema": 1,
   "summary": {
     "benches": 89,
-    "geomean_ms": 550.178,
+    "geomean_ms": 331.319,
     "ok": 89
   },
   "vm": "nuxie"
