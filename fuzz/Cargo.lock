@@ -414,10 +414,8 @@ name = "nuxie-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "nuxie-binary",
  "nuxie-luau-vm",
  "nuxie-render-api",
- "nuxie-runtime",
  "nuxie-script-signature",
  "nuxie-scripting",
 ]

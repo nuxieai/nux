@@ -750,12 +750,37 @@ struct GpuBindGroup {
 
 impl UserData for GpuBindGroup {}
 
-#[derive(Debug)]
 struct CompletedGpuCanvasPass {
     vertex_shader: Option<GpuShader>,
     fragment_shader: Option<GpuShader>,
     pipelines: Vec<CompletedGpuCanvasPipeline>,
     plan: GpuCanvasDrawPlan,
+    retained_charges: Vec<ore::GpuCharge>,
+}
+
+impl std::fmt::Debug for CompletedGpuCanvasPass {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CompletedGpuCanvasPass")
+            .field("vertex_shader", &self.vertex_shader)
+            .field("fragment_shader", &self.fragment_shader)
+            .field("pipelines", &self.pipelines)
+            .field("plan", &self.plan)
+            .finish()
+    }
+}
+
+fn binding_upload_bytes(binding: &GpuCanvasTextureBinding) -> u64 {
+    binding.uploads.iter().fold(0u64, |acc, upload| {
+        acc.saturating_add(upload.bytes.len() as u64)
+    })
+}
+
+fn attachment_upload_bytes(view: &GpuCanvasAttachmentView) -> u64 {
+    match view {
+        GpuCanvasAttachmentView::Canvas => 0,
+        GpuCanvasAttachmentView::Texture(binding) => binding_upload_bytes(binding),
+    }
 }
 
 #[derive(Debug)]
@@ -963,6 +988,23 @@ impl UserData for GpuCanvas {
                     "GPU render pass requires at least one color or depth/stencil attachment",
                 ));
             }
+            let mut attachment_upload_total = 0u64;
+            for attachment in &color_attachments {
+                attachment_upload_total = attachment_upload_total
+                    .saturating_add(attachment_upload_bytes(&attachment.view));
+                if let Some(target) = &attachment.resolve_target {
+                    attachment_upload_total =
+                        attachment_upload_total.saturating_add(attachment_upload_bytes(target));
+                }
+            }
+            if let Some(depth) = &depth_stencil_attachment {
+                attachment_upload_total =
+                    attachment_upload_total.saturating_add(attachment_upload_bytes(&depth.view));
+            }
+            let mut attachment_charges = Vec::new();
+            if attachment_upload_total > 0 {
+                attachment_charges.push(ore::charge_gpu_bytes(lua, attachment_upload_total)?);
+            }
             {
                 let mut state = crate::SafeRefCell::safe_borrow_mut(&*this.state)?;
                 state.unfinished_passes = state
@@ -975,6 +1017,7 @@ impl UserData for GpuCanvas {
                 state: Rc::clone(&this.state),
                 color_attachments,
                 depth_stencil_attachment,
+                attachment_charges,
                 sample_count: sample_count.unwrap_or(1),
                 pipeline: None,
                 bind_groups: BTreeMap::new(),
@@ -1553,12 +1596,12 @@ enum GpuDrawCall {
     },
 }
 
-#[derive(Debug)]
 struct GpuRenderPass {
     label: Option<String>,
     state: Rc<RefCell<GpuCanvasState>>,
     color_attachments: Vec<GpuCanvasColorAttachment>,
     depth_stencil_attachment: Option<GpuCanvasDepthStencilAttachment>,
+    attachment_charges: Vec<ore::GpuCharge>,
     sample_count: u32,
     pipeline: Option<GpuPipeline>,
     bind_groups: BTreeMap<u32, GpuBindGroup>,
@@ -1568,6 +1611,17 @@ struct GpuRenderPass {
     draws: Vec<(GpuDrawCall, GpuCanvasPassState)>,
     pass_state: GpuCanvasPassState,
     finished: bool,
+}
+
+impl std::fmt::Debug for GpuRenderPass {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GpuRenderPass")
+            .field("label", &self.label)
+            .field("sample_count", &self.sample_count)
+            .field("finished", &self.finished)
+            .finish()
+    }
 }
 
 impl UserData for GpuRenderPass {
@@ -1839,7 +1893,7 @@ impl UserData for GpuRenderPass {
                 Ok(())
             },
         );
-        methods.add_method_mut("finish", |_, this, ()| {
+        methods.add_method_mut("finish", |lua, this, ()| {
             this.ensure_open()?;
             if this.draws.is_empty() {
                 let mut state = crate::SafeRefCell::safe_borrow_mut(&*this.state)?;
@@ -1848,14 +1902,20 @@ impl UserData for GpuRenderPass {
                         "GPU canvas must be resized before its first render pass",
                     ));
                 }
+                let clear_color = this
+                    .color_attachments
+                    .first()
+                    .map_or([0.0; 4], |attachment| attachment.clear_color);
                 let render_pass = GpuCanvasRenderPass {
                     label: this.label.clone(),
-                    color_attachments: this.color_attachments.clone(),
-                    depth_stencil_attachment: this.depth_stencil_attachment.clone(),
+                    color_attachments: std::mem::take(&mut this.color_attachments),
+                    depth_stencil_attachment: this.depth_stencil_attachment.take(),
                     draws: Vec::new(),
                 };
+                let attachment_charges = std::mem::take(&mut this.attachment_charges);
                 if let Some(completed) = state.completed.as_mut() {
                     completed.plan.render_passes.push(render_pass);
+                    completed.retained_charges.extend(attachment_charges);
                 } else {
                     state.completed = Some(CompletedGpuCanvasPass {
                         vertex_shader: None,
@@ -1866,10 +1926,7 @@ impl UserData for GpuRenderPass {
                             fragment_entry: None,
                             width: state.width,
                             height: state.height,
-                            clear_color: this
-                                .color_attachments
-                                .first()
-                                .map_or([0.0; 4], |attachment| attachment.clear_color),
+                            clear_color,
                             vertex_count: 0,
                             instance_count: 0,
                             first_vertex: 0,
@@ -1886,6 +1943,7 @@ impl UserData for GpuRenderPass {
                             pipelines: Vec::new(),
                             render_passes: vec![render_pass],
                         },
+                        retained_charges: attachment_charges,
                     });
                 }
                 state.unfinished_passes = state.unfinished_passes.saturating_sub(1);
@@ -2059,12 +2117,6 @@ impl UserData for GpuRenderPass {
                     })
                 })
                 .transpose()?;
-            let render_pass = GpuCanvasRenderPass {
-                label: this.label.clone(),
-                color_attachments: this.color_attachments.clone(),
-                depth_stencil_attachment: this.depth_stencil_attachment.clone(),
-                draws,
-            };
             let clear_color = this
                 .color_attachments
                 .first()
@@ -2080,6 +2132,42 @@ impl UserData for GpuRenderPass {
                 sampler_bindings: sampler_bindings.clone(),
                 pipeline_state: pipeline.state.clone(),
             };
+            // Charge every retained copy of texture upload bytes that the
+            // completed draw plan will own after `GpuTexture` is released.
+            let per_copy_upload_bytes = texture_bindings.iter().fold(0u64, |acc, binding| {
+                acc.saturating_add(binding_upload_bytes(binding))
+            });
+            let retained_copies: u64 = match state.completed.as_ref() {
+                None => 3,
+                Some(completed) => {
+                    let top_copy = u64::from(completed.pipelines.is_empty());
+                    let existing = completed.pipelines.iter().any(|candidate| {
+                        same_shader(&candidate.vertex_shader, &pipeline.vertex_shader)
+                            && same_optional_shader(
+                                candidate.fragment_shader.as_ref(),
+                                pipeline.fragment_shader.as_ref(),
+                            )
+                            && candidate.plan == pipeline_plan
+                    });
+                    top_copy.saturating_add(if existing { 0 } else { 2 })
+                }
+            };
+            let retained_upload_bytes = per_copy_upload_bytes.saturating_mul(retained_copies);
+            let upload_plan_charge = if retained_upload_bytes > 0 {
+                Some(ore::charge_gpu_bytes(lua, retained_upload_bytes)?)
+            } else {
+                None
+            };
+            let render_pass = GpuCanvasRenderPass {
+                label: this.label.clone(),
+                color_attachments: std::mem::take(&mut this.color_attachments),
+                depth_stencil_attachment: this.depth_stencil_attachment.take(),
+                draws,
+            };
+            let mut retained_charges = std::mem::take(&mut this.attachment_charges);
+            if let Some(charge) = upload_plan_charge {
+                retained_charges.push(charge);
+            }
             let plan = GpuCanvasDrawPlan {
                 vertex_entry: Some(pipeline.vertex_entry.clone()),
                 fragment_entry: pipeline.fragment_entry.clone(),
@@ -2155,6 +2243,7 @@ impl UserData for GpuRenderPass {
                     draw.pipeline_index = pipeline_index;
                 }
                 completed.plan.render_passes.extend(render_passes);
+                completed.retained_charges.extend(retained_charges);
             } else {
                 state.completed = Some(CompletedGpuCanvasPass {
                     vertex_shader: Some(pipeline.vertex_shader.clone()),
@@ -2165,6 +2254,7 @@ impl UserData for GpuRenderPass {
                         plan: pipeline_plan,
                     }],
                     plan,
+                    retained_charges,
                 });
             }
             state.unfinished_passes = state.unfinished_passes.saturating_sub(1);
