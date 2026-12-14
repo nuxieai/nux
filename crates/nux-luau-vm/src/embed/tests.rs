@@ -1544,3 +1544,96 @@ fn string_format_fast_preserves_nul_and_tostring_metamethod() -> TestResult {
         "%* respects string metatable __tostring",
     )
 }
+
+#[test]
+fn table_sort_fast_handles_nan_neg_zero_strings_and_readonly_empty() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let mut vm = Vm::new()?;
+    let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+    let sort_fn: Function = table_lib.get(&mut vm, "sort")?;
+    let freeze_fn: Function = table_lib.get(&mut vm, "freeze")?;
+
+    // Wrapper Lua chunk: `r0(r1); return` via `op::CALL` so `NativeFn::Sort` runs framelessly.
+    let call1_chunk = v3_chunk(
+        &[],
+        4,
+        2,
+        &[insn_abc(op::CALL, 0, 2, 1), insn_abc(op::RETURN, 0, 1, 0)],
+        &[],
+        0,
+    );
+    let call1 = vm.load(b"call_sort1", &call1_chunk)?;
+
+    // 1. Readonly empty and 1-element tables must still error.
+    let empty = vm.create_table()?;
+    let frozen_empty: Table = freeze_fn.call(&mut vm, &empty)?;
+    check(
+        call1
+            .call::<_, ()>(&mut vm, (&sort_fn, &frozen_empty))
+            .is_err(),
+        "table.sort on frozen empty table must error",
+    )?;
+    let one = vm.create_table()?;
+    one.raw_set(&mut vm, 1i64, 1.0)?;
+    let frozen_one: Table = freeze_fn.call(&mut vm, &one)?;
+    check(
+        call1
+            .call::<_, ()>(&mut vm, (&sort_fn, &frozen_one))
+            .is_err(),
+        "table.sort on frozen 1-element table must error",
+    )?;
+
+    // 2. Numeric array containing `-0.0` and `+0.0` preserves the `-0.0` sign bit.
+    let neg_zero_bits = (-0.0f64).to_bits();
+    let t_nz = vm.create_table()?;
+    for (idx, val) in [3.0f64, 0.0, -2.0, -0.0, 1.0].into_iter().enumerate() {
+        t_nz.raw_set(&mut vm, (idx as i64).saturating_add(1), val)?;
+    }
+    call1.call::<_, ()>(&mut vm, (&sort_fn, &t_nz))?;
+    let mut saw_neg_zero = false;
+    let mut prev = f64::NEG_INFINITY;
+    for i in 1..=5i64 {
+        let v: f64 = t_nz.raw_get(&mut vm, i)?;
+        check(v >= prev, "sorted numeric order with -0.0")?;
+        if v.to_bits() == neg_zero_bits {
+            saw_neg_zero = true;
+        }
+        prev = v;
+    }
+    check(saw_neg_zero, "table.sort must preserve -0.0 sign bit")?;
+
+    // 3. Numeric array containing NaN completes cleanly without panicking.
+    let t_nan = vm.create_table()?;
+    for (idx, val) in [3.0f64, f64::NAN, 1.0, 2.0, f64::NAN, 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        t_nan.raw_set(&mut vm, (idx as i64).saturating_add(1), val)?;
+    }
+    call1.call::<_, ()>(&mut vm, (&sort_fn, &t_nan))?;
+    let mut nan_count = 0usize;
+    for i in 1..=6i64 {
+        let v: f64 = t_nan.raw_get(&mut vm, i)?;
+        if v.is_nan() {
+            nan_count = nan_count.saturating_add(1);
+        }
+    }
+    check(nan_count == 2, "NaN elements preserved after sort")?;
+
+    // 4. Homogeneous string array sorts byte-lexicographically.
+    let t_str = vm.create_table()?;
+    for (idx, s) in ["pear", "apple", "\0z", "banana"].into_iter().enumerate() {
+        let ls = vm.create_string(s.as_bytes())?;
+        t_str.raw_set(&mut vm, (idx as i64).saturating_add(1), &ls)?;
+    }
+    call1.call::<_, ()>(&mut vm, (&sort_fn, &t_str))?;
+    let expected: [&[u8]; 4] = [b"\0z", b"apple", b"banana", b"pear"];
+    for (idx, exp) in expected.into_iter().enumerate() {
+        let got: crate::LuaString = t_str.raw_get(&mut vm, (idx as i64).saturating_add(1))?;
+        check(got.as_bytes(&vm)? == exp, "sorted string element")?;
+    }
+    Ok(())
+}

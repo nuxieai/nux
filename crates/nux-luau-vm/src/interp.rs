@@ -1738,6 +1738,27 @@ impl Core {
                                             continue;
                                         }
                                     }
+                                    NativeFn::Sort(_) => {
+                                        if self.exec.frames.len().saturating_add(1)
+                                            < self.limits.max_calls
+                                            && crate::libs::sort::sort_fast(self, callee, nargs)
+                                                .is_some()
+                                        {
+                                            if let Ok(want) = usize::try_from(nresults) {
+                                                if want > 0 {
+                                                    self.fill_nil(
+                                                        callee,
+                                                        callee.saturating_add(want),
+                                                    );
+                                                }
+                                                self.exec.top = frame_top;
+                                            } else {
+                                                self.exec.top = callee;
+                                            }
+                                            regs = window!();
+                                            continue;
+                                        }
+                                    }
                                     NativeFn::Pcall(_) => {
                                         if nargs >= 1
                                             && let Value::Function(f) =
@@ -1859,6 +1880,27 @@ impl Core {
                                             }
                                             if self.heap.alloc_epoch() != epoch_before {
                                                 self.safepoint();
+                                            }
+                                            regs = window!();
+                                            continue;
+                                        }
+                                    }
+                                    NativeFn::Sort(_) => {
+                                        if self.exec.frames.len().saturating_add(1)
+                                            < self.limits.max_calls
+                                            && crate::libs::sort::sort_fast(self, callee, nargs)
+                                                .is_some()
+                                        {
+                                            if let Ok(want) = usize::try_from(nresults) {
+                                                if want > 0 {
+                                                    self.fill_nil(
+                                                        callee,
+                                                        callee.saturating_add(want),
+                                                    );
+                                                }
+                                                self.exec.top = frame_top;
+                                            } else {
+                                                self.exec.top = callee;
                                             }
                                             regs = window!();
                                             continue;
