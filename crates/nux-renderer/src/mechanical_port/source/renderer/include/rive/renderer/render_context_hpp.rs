@@ -1845,9 +1845,19 @@ pub trait DrawReleaseRefsContract {
     unsafe fn call(&self, draw: *mut Draw);
 }
 
+enum DrawOwner {
+    None,
+    Arena {
+        drop_fn: unsafe fn(*mut u8),
+        #[cfg(debug_assertions)]
+        live_counter: std::rc::Rc<std::cell::Cell<usize>>,
+    },
+    Boxed(Box<dyn core::any::Any>),
+}
+
 // using DrawUniquePtr = std::unique_ptr<Draw, DrawReleaseRefs>;
 #[repr(C)]
-pub struct DrawUniquePtr(pub *mut Draw, Option<Box<dyn core::any::Any>>);
+pub struct DrawUniquePtr(pub *mut Draw, DrawOwner);
 
 // PathDraw owns the same offset-zero Draw and uses the same release deleter.
 pub type PathDrawUniquePtr = DrawUniquePtr;
@@ -1857,11 +1867,11 @@ impl DrawUniquePtr {
     /// `draw` must be null or point to a live complete Draw allocation that
     /// remains valid until this pointer is dropped.
     pub unsafe fn from_raw(draw: *mut Draw) -> Self {
-        Self(draw, None)
+        Self(draw, DrawOwner::None)
     }
 
     pub fn null() -> Self {
-        Self(core::ptr::null_mut(), None)
+        Self(core::ptr::null_mut(), DrawOwner::None)
     }
 
     /// Retain the complete most-derived source allocation alongside its
@@ -1870,15 +1880,86 @@ impl DrawUniquePtr {
     /// # Safety
     /// `draw` must point to the live offset-zero Draw base within `owner`.
     pub unsafe fn from_owner<T: 'static>(draw: *mut Draw, owner: T) -> Self {
-        Self(draw, Some(Box::new(owner)))
+        Self(draw, DrawOwner::Boxed(Box::new(owner)))
+    }
+
+    /// Allocates `owner` directly inside `allocator` (zero heap `Box` per draw)
+    /// and ties its destructor to `Drop for DrawUniquePtr`.
+    ///
+    /// # Safety
+    /// - `owner` must be `#[repr(C)]` with its `Draw` base at byte offset 0 so
+    ///   `draw_ptr(&mut *ptr) as usize == ptr as usize`.
+    /// - The returned `DrawUniquePtr` must be dropped before `allocator.reset()`
+    ///   or `allocator` destruction (enforced in debug builds via `live_counter`).
+    #[inline]
+    pub unsafe fn from_arena<T>(
+        allocator: &mut TrivialBlockAllocator,
+        owner: T,
+        draw_ptr: fn(&mut T) -> *mut Draw,
+    ) -> Self {
+        let alloc = allocator.make_external(owner);
+        let draw = draw_ptr(unsafe { &mut *alloc.ptr });
+        debug_assert_eq!(
+            draw as usize, alloc.ptr as usize,
+            "arena-allocated Draw owner must place Draw base at offset 0"
+        );
+        Self(
+            draw,
+            DrawOwner::Arena {
+                drop_fn: alloc.drop_fn,
+                #[cfg(debug_assertions)]
+                live_counter: alloc.live_counter,
+            },
+        )
     }
 }
 
 impl Drop for DrawUniquePtr {
     fn drop(&mut self) {
+        struct ArenaCleanupGuard {
+            ptr: *mut u8,
+            drop_fn: unsafe fn(*mut u8),
+            #[cfg(debug_assertions)]
+            live_counter: std::rc::Rc<std::cell::Cell<usize>>,
+        }
+        impl Drop for ArenaCleanupGuard {
+            fn drop(&mut self) {
+                #[cfg(debug_assertions)]
+                {
+                    let count = self.live_counter.get();
+                    debug_assert!(count > 0);
+                    self.live_counter.set(count - 1);
+                }
+                if !self.ptr.is_null() {
+                    unsafe { (self.drop_fn)(self.ptr) };
+                }
+            }
+        }
+        enum OwnerCleanup {
+            None,
+            Arena(ArenaCleanupGuard),
+            Boxed(Box<dyn core::any::Any>),
+        }
+        // Install cleanup guard BEFORE calling `releaseRefs()` so arena
+        // destruction and debug liveness bookkeeping still run if
+        // `releaseRefs()` unwinds.
+        let _cleanup = match core::mem::replace(&mut self.1, DrawOwner::None) {
+            DrawOwner::None => OwnerCleanup::None,
+            DrawOwner::Arena {
+                drop_fn,
+                #[cfg(debug_assertions)]
+                live_counter,
+            } => OwnerCleanup::Arena(ArenaCleanupGuard {
+                ptr: self.0.cast(),
+                drop_fn,
+                #[cfg(debug_assertions)]
+                live_counter,
+            }),
+            DrawOwner::Boxed(boxed) => OwnerCleanup::Boxed(boxed),
+        };
         if !self.0.is_null() {
             // The custom source deleter intentionally releases intrusive
-            // references but does not free the arena-backed Draw allocation.
+            // references before `_cleanup` destroys the backing allocation.
             unsafe { (&mut *self.0).releaseRefs() };
         }
     }

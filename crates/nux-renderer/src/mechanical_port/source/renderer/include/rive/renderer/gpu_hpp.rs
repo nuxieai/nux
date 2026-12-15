@@ -4053,16 +4053,19 @@ impl<T> WriteOnlyMappedMemory<T> {
     pub fn elementsWritten(&self) -> usize {
         self.bytesWritten() / core::mem::size_of::<T>()
     }
+    #[inline(always)]
     pub fn hasRoomFor(&self, itemCount: usize) -> bool {
         (self.m_nextMappedItem as usize).wrapping_add(itemCount * core::mem::size_of::<T>())
             <= self.m_mappingEnd as usize
     }
+    #[inline(always)]
     unsafe fn push_ptr(&mut self) -> *mut T {
         debug_assert!(self.hasRoomFor(1));
         let ret = self.m_nextMappedItem;
         self.m_nextMappedItem = self.m_nextMappedItem.wrapping_add(1);
         ret
     }
+    #[inline(always)]
     unsafe fn push_ptr_count(&mut self, count: usize) -> *mut T {
         debug_assert!(self.hasRoomFor(count));
         let ret = self.m_nextMappedItem;
@@ -4071,6 +4074,7 @@ impl<T> WriteOnlyMappedMemory<T> {
     }
     // Rust cannot spell C++'s variadic Args&& placement-new directly.  The
     // caller-supplied value/closure retains the source write-only ordering.
+    #[inline(always)]
     pub unsafe fn emplace_back(&mut self, value: T) {
         let dst = unsafe { self.push_ptr() };
         unsafe { core::ptr::write(dst, value) };

@@ -18,11 +18,14 @@ use crate::mechanical_port::source::renderer::include::rive::renderer::draw_hpp:
 };
 use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp as gpu;
 use crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::{
-    AABBu16, LogicalFlush, RenderContext, IAABB,
+    AABBu16, DrawUniquePtr, LogicalFlush, RenderContext, IAABB,
 };
 use crate::mechanical_port::source::renderer::src::gpu_cpp;
-use crate::mechanical_port::source::renderer::src::rive_render_path_hpp::RiveRenderPath;
+use crate::mechanical_port::source::renderer::src::rive_render_path_hpp::{
+    CachedFillTessellation, RiveRenderPath,
+};
 use nux_render_api::{BlendMode, FillRule, Mat2D, PathVerb, RawPath, StrokeCap, StrokeJoin, Vec2D};
+use std::rc::Rc;
 
 pub fn resolve_path_pixel_bounds(
     path: &RiveRenderPath,
@@ -73,23 +76,19 @@ pub fn select_path_coverage_type(
 
 pub enum PreparedPathGeometry {
     MidpointFan(FillTessellation),
+    MidpointFanCached(Rc<CachedFillTessellation>),
     Stroke(StrokeTessellation),
     Interior(InteriorTessellation),
 }
 
 impl PreparedPathGeometry {
-    fn fill(&self) -> Option<&FillTessellation> {
-        match self {
-            Self::MidpointFan(fill) => Some(fill),
-            Self::Stroke(stroke) => Some(&stroke.tessellation),
-            Self::Interior(_) => None,
-        }
-    }
-
     fn tess_vertex_count(&self) -> u32 {
         match self {
             Self::MidpointFan(fill) => {
                 fill.instance_count * gpu::kMidpointFanPatchSegmentSpan as u32
+            }
+            Self::MidpointFanCached(cached) => {
+                cached.instance_count * gpu::kMidpointFanPatchSegmentSpan as u32
             }
             Self::Stroke(stroke) => {
                 stroke.tessellation.instance_count * gpu::kMidpointFanPatchSegmentSpan as u32
@@ -100,243 +99,38 @@ impl PreparedPathGeometry {
         }
     }
 
-    fn relocate_to(&mut self, tess_location: u32) {
-        let (spans, base_instance, contours, segment_span) = match self {
-            Self::MidpointFan(fill) => (
-                &mut fill.spans,
-                &mut fill.base_instance,
-                &mut fill.contours,
-                gpu::kMidpointFanPatchSegmentSpan as u32,
-            ),
-            Self::Stroke(stroke) => (
-                &mut stroke.tessellation.spans,
-                &mut stroke.tessellation.base_instance,
-                &mut stroke.tessellation.contours,
-                gpu::kMidpointFanPatchSegmentSpan as u32,
-            ),
-            Self::Interior(interior) => (
-                &mut interior.spans,
-                &mut interior.base_instance,
-                &mut interior.contours,
-                gpu::OuterCubicPatchSegmentSpanPlusBowtie,
-            ),
-        };
-        debug_assert_eq!(tess_location % segment_span, 0);
-        crate::relocate_tessellation_logically(
-            spans,
-            base_instance,
-            contours,
-            tess_location / segment_span,
-            segment_span,
-        );
-    }
-
     fn contour_count(&self) -> usize {
         match self {
             Self::MidpointFan(fill) => fill.contours.len(),
+            Self::MidpointFanCached(cached) => cached.contours.len(),
             Self::Stroke(stroke) => stroke.tessellation.contours.len(),
             Self::Interior(interior) => interior.contours.len(),
         }
     }
 
-    fn span_count(&self) -> usize {
-        match self {
-            Self::MidpointFan(fill) => fill.spans.len(),
-            Self::Stroke(stroke) => stroke.tessellation.spans.len(),
-            Self::Interior(interior) => interior.spans.len(),
-        }
-    }
-
     fn tessellated_segment_record_count(&self) -> usize {
-        let spans = match self {
-            Self::MidpointFan(fill) => fill.spans.as_slice(),
-            Self::Stroke(stroke) => stroke.tessellation.spans.as_slice(),
-            Self::Interior(interior) => interior.spans.as_slice(),
-        };
-        // Count every emitted authored segment record. Row-wrapped fragments
-        // are distinct source records and must not be collapsed merely because
-        // adjacent line/curve endpoints and flags compare identically.
-        spans
-            .iter()
-            .filter(|span| span.contour_id_with_flags & crate::gpu::CONTOUR_ID_MASK != 0)
-            .count()
-    }
-
-    fn parts_mut(
-        &mut self,
-    ) -> (
-        &mut Vec<crate::gpu::TessVertexSpan>,
-        &mut u32,
-        &mut Vec<crate::gpu::ContourData>,
-        u32,
-    ) {
         match self {
-            Self::MidpointFan(fill) => (
-                &mut fill.spans,
-                &mut fill.base_instance,
-                &mut fill.contours,
-                gpu::kMidpointFanPatchSegmentSpan as u32,
-            ),
-            Self::Stroke(stroke) => (
-                &mut stroke.tessellation.spans,
-                &mut stroke.tessellation.base_instance,
-                &mut stroke.tessellation.contours,
-                gpu::kMidpointFanPatchSegmentSpan as u32,
-            ),
-            Self::Interior(interior) => (
-                &mut interior.spans,
-                &mut interior.base_instance,
-                &mut interior.contours,
-                gpu::OuterCubicPatchSegmentSpanPlusBowtie,
-            ),
+            // Pre-compiled cached spans are already filtered (`contour_id != 0`)
+            // and deduped into logical spans; `LogicalFlush::layoutResources`
+            // adds `tess_height * 2 + 3 + alignment` for destination row wraps.
+            Self::MidpointFanCached(cached) => cached.spans.len(),
+            Self::MidpointFan(fill) => fill
+                .spans
+                .iter()
+                .filter(|span| span.contour_id_with_flags & crate::gpu::CONTOUR_ID_MASK != 0)
+                .count(),
+            Self::Stroke(stroke) => stroke
+                .tessellation
+                .spans
+                .iter()
+                .filter(|span| span.contour_id_with_flags & crate::gpu::CONTOUR_ID_MASK != 0)
+                .count(),
+            Self::Interior(interior) => interior
+                .spans
+                .iter()
+                .filter(|span| span.contour_id_with_flags & crate::gpu::CONTOUR_ID_MASK != 0)
+                .count(),
         }
-    }
-
-    /// Source `pushTessellationData()` maps the two sides to separately
-    /// allocated clockwise-atomic prepass and main-pass ranges. Which side is
-    /// borrowed is direction-dependent; a contiguous relocation cannot
-    /// represent this branch.
-    fn relocate_split_borrowed_coverage(
-        &mut self,
-        main_location: u32,
-        borrowed_location: u32,
-        half_vertex_count: u32,
-        directions: gpu::ContourDirections,
-    ) {
-        debug_assert!(matches!(
-            directions,
-            gpu::ContourDirections::reverseThenForward | gpu::ContourDirections::forwardThenReverse
-        ));
-        let (spans, base_instance, contours, segment_span) = self.parts_mut();
-        let old_base = base_instance
-            .checked_mul(segment_span)
-            .expect("tessellation source base overflow");
-        let (source_primary_base, source_reflection_end, primary_target, reflection_target_end) =
-            match directions {
-                gpu::ContourDirections::reverseThenForward => (
-                    old_base + half_vertex_count,
-                    old_base + half_vertex_count,
-                    main_location,
-                    borrowed_location + half_vertex_count,
-                ),
-                gpu::ContourDirections::forwardThenReverse => (
-                    old_base,
-                    old_base + half_vertex_count * 2,
-                    borrowed_location,
-                    main_location + half_vertex_count,
-                ),
-                _ => unreachable!(),
-            };
-        let texture_width = crate::gpu::TESS_TEXTURE_WIDTH as u32;
-        let mut relocated = Vec::with_capacity(spans.len());
-        for mut span in core::mem::take(spans) {
-            let (x0, x1) = span.x_range();
-            let reverse_only = span.reflection_y.is_nan() && x1 < x0;
-            let (logical_x0, logical_x1) = if reverse_only {
-                (x1, x0)
-            } else {
-                debug_assert!(x1 >= x0);
-                (x0, x1)
-            };
-            let width =
-                u32::try_from(logical_x1 - logical_x0).expect("nonnegative tessellation span");
-            let source_primary = (span.y as u32)
-                .checked_mul(texture_width)
-                .and_then(|row| row.checked_add_signed(logical_x0))
-                .expect("tessellation primary location overflow");
-            let primary = if span.contour_id_with_flags & crate::gpu::CONTOUR_ID_MASK == 0 {
-                source_primary
-                    .checked_add(
-                        main_location
-                            .checked_sub(old_base)
-                            .expect("padding relocation must move forward"),
-                    )
-                    .expect("padding relocation overflow")
-            } else {
-                primary_target
-                    .checked_add(source_primary - source_primary_base)
-                    .expect("split primary relocation overflow")
-            };
-            let mut y = primary / texture_width;
-            let mut relocated_x0 = (primary % texture_width) as i32;
-            let mut relocated_x1 = relocated_x0 + width as i32;
-            if span.reflection_y.is_finite() {
-                let source_reflection_x0 = span.reflection_x0_x1 as i16 as i32;
-                let source_reflection = (span.reflection_y as u32)
-                    .wrapping_mul(texture_width)
-                    .wrapping_add_signed(source_reflection_x0);
-                let reflection = reflection_target_end
-                    .checked_sub(source_reflection_end - source_reflection)
-                    .expect("split reflection relocation underflow");
-                let mut reflection_y = reflection.wrapping_sub(1) / texture_width;
-                let mut reflection_x0 = (reflection.wrapping_sub(1) % texture_width + 1) as i32;
-                let mut reflection_x1 = reflection_x0 - width as i32;
-                loop {
-                    span.y = y as f32;
-                    span.set_ranges(
-                        relocated_x0,
-                        relocated_x1,
-                        reflection_x0,
-                        reflection_x1,
-                        reflection_y as f32,
-                    );
-                    relocated.push(span);
-                    if relocated_x1 <= crate::gpu::TESS_TEXTURE_WIDTH && reflection_x1 >= 0 {
-                        break;
-                    }
-                    y += 1;
-                    relocated_x0 -= crate::gpu::TESS_TEXTURE_WIDTH;
-                    relocated_x1 -= crate::gpu::TESS_TEXTURE_WIDTH;
-                    reflection_y = reflection_y.wrapping_sub(1);
-                    reflection_x0 += crate::gpu::TESS_TEXTURE_WIDTH;
-                    reflection_x1 += crate::gpu::TESS_TEXTURE_WIDTH;
-                }
-            } else if reverse_only {
-                let reverse_last = primary
-                    .checked_add(width)
-                    .and_then(|location| location.checked_sub(1))
-                    .expect("reverse tessellation span end overflow");
-                let mut reverse_y = reverse_last / texture_width;
-                let mut reverse_x0 = (reverse_last % texture_width + 1) as i32;
-                let mut reverse_x1 = reverse_x0 - width as i32;
-                loop {
-                    span.y = reverse_y as f32;
-                    span.set_ranges(reverse_x0, reverse_x1, -1, -1, f32::NAN);
-                    relocated.push(span);
-                    if reverse_x1 >= 0 {
-                        break;
-                    }
-                    reverse_y = reverse_y
-                        .checked_sub(1)
-                        .expect("reverse tessellation row underflow");
-                    reverse_x0 = reverse_x0
-                        .checked_add(texture_width as i32)
-                        .expect("reverse tessellation x overflow");
-                    reverse_x1 = reverse_x1
-                        .checked_add(texture_width as i32)
-                        .expect("reverse tessellation x overflow");
-                }
-            } else {
-                loop {
-                    span.y = y as f32;
-                    span.set_ranges(relocated_x0, relocated_x1, -1, -1, f32::NAN);
-                    relocated.push(span);
-                    if relocated_x1 <= crate::gpu::TESS_TEXTURE_WIDTH {
-                        break;
-                    }
-                    y += 1;
-                    relocated_x0 -= crate::gpu::TESS_TEXTURE_WIDTH;
-                    relocated_x1 -= crate::gpu::TESS_TEXTURE_WIDTH;
-                }
-            }
-        }
-        for contour in contours {
-            contour.vertex_index0 = primary_target
-                .checked_add(contour.vertex_index0 - source_primary_base)
-                .expect("split contour relocation overflow");
-        }
-        *base_instance = primary_target / segment_span;
-        *spans = relocated;
     }
 }
 
@@ -476,13 +270,14 @@ fn build_source_fill_tessellation_with_batch(
     matrix: Mat2D,
     batch: &mut crate::draw::cubic_batch::CubicBatch,
 ) -> Option<(FillTessellation, bool)> {
-    let mut contours = Vec::<Vec<SourceFillCurve>>::new();
-    let mut current_curves = Vec::new();
+    let mut curves = Vec::<SourceFillCurve>::with_capacity(path.verbs().len());
+    let mut contour_ends = smallvec::SmallVec::<[usize; 8]>::new();
     let mut first = None;
     let mut current = None;
     let mut point_index = 0usize;
-    let finish = |contours: &mut Vec<Vec<SourceFillCurve>>,
-                  curves: &mut Vec<SourceFillCurve>,
+    let mut cubic_count = 0usize;
+    let finish = |curves: &mut Vec<SourceFillCurve>,
+                  contour_ends: &mut smallvec::SmallVec<[usize; 8]>,
                   first: &mut Option<Vec2D>,
                   current: &mut Option<Vec2D>| {
         if let (Some(start), Some(end)) = (*first, *current) {
@@ -492,7 +287,7 @@ fn build_source_fill_tessellation_with_batch(
                     is_line: true,
                 });
             }
-            contours.push(core::mem::take(curves));
+            contour_ends.push(curves.len());
         }
         *first = None;
         *current = None;
@@ -500,7 +295,7 @@ fn build_source_fill_tessellation_with_batch(
     for verb in path.verbs() {
         match verb {
             PathVerb::Move => {
-                finish(&mut contours, &mut current_curves, &mut first, &mut current);
+                finish(&mut curves, &mut contour_ends, &mut first, &mut current);
                 let point = path.points()[point_index];
                 point_index += 1;
                 first = Some(point);
@@ -510,7 +305,7 @@ fn build_source_fill_tessellation_with_batch(
                 let end = path.points()[point_index];
                 point_index += 1;
                 let start = current?;
-                current_curves.push(SourceFillCurve {
+                curves.push(SourceFillCurve {
                     points: source_line_cubic(start, end),
                     is_line: true,
                 });
@@ -528,29 +323,25 @@ fn build_source_fill_tessellation_with_batch(
                     path.points()[point_index + 2],
                 ];
                 point_index += 3;
-                current_curves.push(SourceFillCurve {
+                curves.push(SourceFillCurve {
                     points,
                     is_line: false,
                 });
+                cubic_count += 1;
                 current = Some(points[3]);
             }
             PathVerb::Close => {}
         }
     }
-    finish(&mut contours, &mut current_curves, &mut first, &mut current);
-    if contours.is_empty() {
+    finish(&mut curves, &mut contour_ends, &mut first, &mut current);
+    if contour_ends.is_empty() {
         return None;
     }
     // Collect all cubics before the numerical pass, in the source's four-wide
     // p0/p1 then p2/p3 blocks. Lines do not consume curve slots.
-    let cubic_count = contours
-        .iter()
-        .flatten()
-        .filter(|curve| !curve.is_line)
-        .count();
     batch.resize(cubic_count, cubic_count, false);
     let mut cubic_index = 0;
-    for curve in contours.iter().flatten().filter(|curve| !curve.is_line) {
+    for curve in curves.iter().filter(|curve| !curve.is_line) {
         batch.set_cubic(cubic_index, curve.points);
         cubic_index += 1;
     }
@@ -572,9 +363,10 @@ fn build_source_fill_tessellation_with_batch(
         &mut cubic_counts,
     );
     batch.parametric_counts = cubic_counts;
-    let mut cubic_index = 0;
+    let mut cubic_index = 0usize;
     let patch_span = crate::gpu::MIDPOINT_FAN_PATCH_SEGMENT_SPAN as u32;
-    let mut spans = vec![crate::gpu::TessVertexSpan::without_reflection(
+    let mut spans = Vec::with_capacity(curves.len() + 3);
+    spans.push(crate::gpu::TessVertexSpan::without_reflection(
         [[0.0; 2]; 4],
         [0.0; 2],
         0.0,
@@ -584,36 +376,45 @@ fn build_source_fill_tessellation_with_batch(
         0,
         1,
         0,
-    )];
-    let mut contour_data = Vec::with_capacity(contours.len());
+    ));
+    let mut contour_data = Vec::with_capacity(contour_ends.len());
     let mut location = patch_span;
     let path_start = location;
-    for (index, curves) in contours.iter().enumerate() {
+    let mut contour_curve_start = 0usize;
+    for (index, &contour_curve_end) in contour_ends.iter().enumerate() {
+        let contour_curves = &curves[contour_curve_start..contour_curve_end];
+        contour_curve_start = contour_curve_end;
         let contour_start = location;
+        let contour_cubic_start = cubic_index;
         let mut endpoint_sum = Vec2D::new(0.0, 0.0);
-        let counts = curves
-            .iter()
-            .map(|curve| {
-                endpoint_sum.x += curve.points[3].x;
-                endpoint_sum.y += curve.points[3].y;
-                if curve.is_line {
-                    1
-                } else {
-                    let count = batch.parametric_counts[cubic_index];
-                    cubic_index += 1;
-                    count
-                }
-            })
-            .collect::<Vec<_>>();
-        let reciprocal = 1.0 / curves.len() as f32;
+        let mut segment_sum = 0u32;
+        for curve in contour_curves {
+            endpoint_sum.x += curve.points[3].x;
+            endpoint_sum.y += curve.points[3].y;
+            if curve.is_line {
+                segment_sum += 1;
+            } else {
+                segment_sum += batch.parametric_counts[cubic_index];
+                cubic_index += 1;
+            }
+        }
+        let reciprocal = 1.0 / contour_curves.len() as f32;
         contour_data.push(crate::gpu::ContourData::new(
             [endpoint_sum.x * reciprocal, endpoint_sum.y * reciprocal],
             0,
             contour_start,
         ));
-        let raw_vertex_count = counts.iter().sum::<u32>() + curves.len() as u32;
+        let raw_vertex_count = segment_sum + contour_curves.len() as u32;
         let padding = (patch_span - raw_vertex_count % patch_span) % patch_span;
-        for (curve_index, (curve, segments)) in curves.iter().zip(counts).enumerate() {
+        let mut emit_cubic_index = contour_cubic_start;
+        for (curve_index, curve) in contour_curves.iter().enumerate() {
+            let segments = if curve.is_line {
+                1
+            } else {
+                let count = batch.parametric_counts[emit_cubic_index];
+                emit_cubic_index += 1;
+                count
+            };
             let x0 = location;
             location += segments + 1 + u32::from(curve_index == 0) * padding;
             push_forward_span_fragments(
@@ -685,16 +486,17 @@ fn contour_directions_code(directions: gpu::ContourDirections) -> u8 {
 /// Generational 2nd-sighting admission matches `m_cachedTriangulator`:
 /// - Sighting 1 builds directly for `paint_matrix` without retaining cache memory (zero overhead
 ///   for single-frame renders and paths that mutate every frame).
-/// - Sighting 2+ caches at the conservative quantized scale octave `2^ceil(log2(max_scale))`
-///   (or scale-invariant `None` for straight-line-only paths), stamping the live `paint_matrix`
-///   onto `fill.path` on every hit.
+/// - Sighting 2+ compiles immutable pre-deduped logical spans at the conservative quantized scale
+///   octave `2^ceil(log2(max_scale))` (or scale-invariant `None` for straight-line-only paths),
+///   returning a zero-copy `Rc<CachedFillTessellation>` on every hit. The live `paint_matrix`
+///   comes from `Draw::paint_matrix`.
 fn build_or_reuse_fill_tessellation(
     render_path: &RiveRenderPath,
     path: &RawPath,
     paint_matrix: Mat2D,
     directions: gpu::ContourDirections,
     batch: &mut crate::draw::cubic_batch::CubicBatch,
-) -> Option<FillTessellation> {
+) -> Option<PreparedPathGeometry> {
     let mutation_id = render_path.getRawPathMutationID();
     let dir_code = contour_directions_code(directions);
     let max_scale = crate::draw::max_matrix_scale(paint_matrix);
@@ -715,9 +517,7 @@ fn build_or_reuse_fill_tessellation(
                 render_path
                     .m_fillCacheHits
                     .set(render_path.m_fillCacheHits.get().saturating_add(1));
-                let mut fill = entry.fill.clone();
-                fill.path = crate::gpu::PathData::new(paint_matrix, 0.0, 0.0);
-                return Some(fill);
+                return Some(PreparedPathGeometry::MidpointFanCached(Rc::clone(entry)));
             }
         }
     }
@@ -735,26 +535,27 @@ fn build_or_reuse_fill_tessellation(
         }
         let (mut fill, _) = build_source_fill_tessellation_with_batch(path, paint_matrix, batch)?;
         apply_fill_directions(&mut fill, directions);
-        return Some(fill);
+        return Some(PreparedPathGeometry::MidpointFan(fill));
     }
 
     // Sighting 2+: tessellate at conservative isotropic octave scale `2^octave >= max_scale`,
-    // cache the object-space spans/contours, and stamp the live `paint_matrix` on `fill.path`.
+    // compile immutable pre-deduped logical spans once, and share via `Rc` with zero cloning.
     let octave_scale = 2.0_f32.powi(i32::from(octave));
     let octave_matrix = Mat2D([octave_scale, 0.0, 0.0, octave_scale, 0.0, 0.0]);
     let (mut fill, has_cubics) =
         build_source_fill_tessellation_with_batch(path, octave_matrix, batch)?;
     apply_fill_directions(&mut fill, directions);
-    fill.path = crate::gpu::PathData::new(paint_matrix, 0.0, 0.0);
-    *render_path.m_cachedFillTessellation.borrow_mut() = Some(
-        crate::mechanical_port::source::renderer::src::rive_render_path_hpp::CachedFillTessellation {
-            mutation_id,
-            scale_octave: has_cubics.then_some(octave),
-            directions: dir_code,
-            fill: fill.clone(),
-        },
-    );
-    Some(fill)
+    let cached = Rc::new(CachedFillTessellation {
+        mutation_id,
+        scale_octave: has_cubics.then_some(octave),
+        directions: dir_code,
+        spans: crate::tessellation_relocation::compile_logical_spans(&fill.spans),
+        contours: fill.contours,
+        base_instance: fill.base_instance,
+        instance_count: fill.instance_count,
+    });
+    *render_path.m_cachedFillTessellation.borrow_mut() = Some(Rc::clone(&cached));
+    Some(PreparedPathGeometry::MidpointFanCached(cached))
 }
 
 fn make_fill_single_sided_reverse(fill: &mut FillTessellation, negate_coverage: bool) {
@@ -902,7 +703,9 @@ impl PathDrawAllocation {
     pub fn triangulator(&self) -> Option<&crate::gr_triangulator::InnerFanTriangulator> {
         match &self.geometry {
             PreparedPathGeometry::Interior(interior) => Some(&interior.triangulator),
-            PreparedPathGeometry::MidpointFan(_) | PreparedPathGeometry::Stroke(_) => None,
+            PreparedPathGeometry::MidpointFan(_)
+            | PreparedPathGeometry::MidpointFanCached(_)
+            | PreparedPathGeometry::Stroke(_) => None,
         }
     }
 }
@@ -1185,11 +988,15 @@ unsafe fn count_path_subpasses(draw: *mut Draw, features: &gpu::PlatformFeatures
     }
 }
 
+#[inline(always)]
 fn convert_span(span: crate::gpu::TessVertexSpan) -> gpu::TessVertexSpan {
     gpu::TessVertexSpan {
-        pts: span
-            .points
-            .map(|point| nux_render_api::Vec2D::new(point[0], point[1])),
+        pts: [
+            nux_render_api::Vec2D::new(span.points[0][0], span.points[0][1]),
+            nux_render_api::Vec2D::new(span.points[1][0], span.points[1][1]),
+            nux_render_api::Vec2D::new(span.points[2][0], span.points[2][1]),
+            nux_render_api::Vec2D::new(span.points[3][0], span.points[3][1]),
+        ],
         joinTangent: nux_render_api::Vec2D::new(span.join_tangent[0], span.join_tangent[1]),
         y: span.y,
         reflectionY: span.reflection_y,
@@ -1200,17 +1007,48 @@ fn convert_span(span: crate::gpu::TessVertexSpan) -> gpu::TessVertexSpan {
     }
 }
 
-unsafe fn write_path_geometry(owner: &mut PathDrawAllocation, flush: *mut LogicalFlush) {
+/// Streams contours and contiguously-relocated tessellation spans directly into
+/// `context.m_contour_data` and `context.m_tess_span_data` with zero allocations.
+unsafe fn write_relocated_path_geometry(
+    owner: &mut PathDrawAllocation,
+    flush: *mut LogicalFlush,
+    tess_location: u32,
+) {
     if owner.geometry_written {
         return;
     }
     let flush = unsafe { &mut *flush };
     let contour_id_offset = flush.m_current_contour_id;
-    let contours = match &owner.geometry {
-        PreparedPathGeometry::MidpointFan(fill) => fill.contours.as_slice(),
-        PreparedPathGeometry::Stroke(stroke) => stroke.tessellation.contours.as_slice(),
-        PreparedPathGeometry::Interior(interior) => interior.contours.as_slice(),
+    let (contours, base_instance, segment_span) = match &owner.geometry {
+        PreparedPathGeometry::MidpointFan(fill) => (
+            fill.contours.as_slice(),
+            fill.base_instance,
+            gpu::kMidpointFanPatchSegmentSpan as u32,
+        ),
+        PreparedPathGeometry::MidpointFanCached(cached) => (
+            cached.contours.as_slice(),
+            cached.base_instance,
+            gpu::kMidpointFanPatchSegmentSpan as u32,
+        ),
+        PreparedPathGeometry::Stroke(stroke) => (
+            stroke.tessellation.contours.as_slice(),
+            stroke.tessellation.base_instance,
+            gpu::kMidpointFanPatchSegmentSpan as u32,
+        ),
+        PreparedPathGeometry::Interior(interior) => (
+            interior.contours.as_slice(),
+            interior.base_instance,
+            gpu::OuterCubicPatchSegmentSpanPlusBowtie,
+        ),
     };
+    debug_assert_eq!(tess_location % segment_span, 0);
+    let old_base = base_instance
+        .checked_mul(segment_span)
+        .expect("tessellation source location overflow");
+    let relocation = tess_location
+        .checked_sub(old_base)
+        .expect("compact tessellation layout must move forward");
+
     let contour_count = contours.len() as u32;
     flush.m_current_contour_id = flush
         .m_current_contour_id
@@ -1218,37 +1056,194 @@ unsafe fn write_path_geometry(owner: &mut PathDrawAllocation, flush: *mut Logica
         .expect("contour ID overflow");
     let context = unsafe { flush.m_ctx.as_mut() };
     for contour in contours {
+        let vertex_index0 = contour
+            .vertex_index0
+            .checked_add(relocation)
+            .expect("MSAA midpoint contour relocation overflow");
         unsafe {
             context.m_contour_data.emplace_back(gpu::ContourData::new(
                 nux_render_api::Vec2D::new(contour.midpoint[0], contour.midpoint[1]),
                 owner.path_id,
-                contour.vertex_index0,
+                vertex_index0,
             ))
         };
     }
 
-    let spans = match &mut owner.geometry {
-        PreparedPathGeometry::MidpointFan(fill) => &mut fill.spans,
-        PreparedPathGeometry::Stroke(stroke) => &mut stroke.tessellation.spans,
-        PreparedPathGeometry::Interior(interior) => &mut interior.spans,
+    let writer = &mut context.m_tess_span_data;
+    let emit = |span: crate::gpu::TessVertexSpan| unsafe {
+        writer.emplace_back(convert_span(span));
     };
-    // Source LogicalFlush owns the three global tessellation-padding spans.
-    // Geometry owners carry contour-ID-0 spans for the generic CPU path, but
-    // publishing them here once per draw would exceed the source-sized mapping.
-    for span in spans
-        .iter_mut()
-        .filter(|span| span.contour_id_with_flags & crate::gpu::CONTOUR_ID_MASK != 0)
-    {
-        let local_contour_id = span.contour_id_with_flags & crate::gpu::CONTOUR_ID_MASK;
-        if local_contour_id != 0 {
-            let global_contour_id = local_contour_id
-                .checked_add(contour_id_offset)
-                .expect("contour ID relocation overflow");
-            debug_assert!(global_contour_id as usize <= gpu::kMaxContourID);
-            span.contour_id_with_flags =
-                (span.contour_id_with_flags & !crate::gpu::CONTOUR_ID_MASK) | global_contour_id;
+    match &owner.geometry {
+        PreparedPathGeometry::MidpointFanCached(cached) => {
+            crate::tessellation_relocation::stream_logical_spans_contiguous(
+                &cached.spans,
+                relocation,
+                contour_id_offset,
+                emit,
+            );
         }
-        unsafe { context.m_tess_span_data.emplace_back(convert_span(*span)) };
+        PreparedPathGeometry::MidpointFan(fill) => {
+            crate::tessellation_relocation::stream_raw_spans_contiguous(
+                &fill.spans,
+                relocation,
+                contour_id_offset,
+                emit,
+            );
+        }
+        PreparedPathGeometry::Stroke(stroke) => {
+            crate::tessellation_relocation::stream_raw_spans_contiguous(
+                &stroke.tessellation.spans,
+                relocation,
+                contour_id_offset,
+                emit,
+            );
+        }
+        PreparedPathGeometry::Interior(interior) => {
+            crate::tessellation_relocation::stream_raw_spans_contiguous(
+                &interior.spans,
+                relocation,
+                contour_id_offset,
+                emit,
+            );
+        }
+    }
+    owner.geometry_written = true;
+}
+
+/// Streams contours and split borrowed-coverage tessellation spans directly into
+/// `context.m_contour_data` and `context.m_tess_span_data` with zero allocations.
+unsafe fn write_split_borrowed_path_geometry(
+    owner: &mut PathDrawAllocation,
+    flush: *mut LogicalFlush,
+    main_location: u32,
+    borrowed_location: u32,
+    half_vertex_count: u32,
+    directions: gpu::ContourDirections,
+) {
+    if owner.geometry_written {
+        return;
+    }
+    debug_assert!(matches!(
+        directions,
+        gpu::ContourDirections::reverseThenForward | gpu::ContourDirections::forwardThenReverse
+    ));
+    let flush = unsafe { &mut *flush };
+    let contour_id_offset = flush.m_current_contour_id;
+    let (contours, base_instance, segment_span) = match &owner.geometry {
+        PreparedPathGeometry::MidpointFan(fill) => (
+            fill.contours.as_slice(),
+            fill.base_instance,
+            gpu::kMidpointFanPatchSegmentSpan as u32,
+        ),
+        PreparedPathGeometry::MidpointFanCached(cached) => (
+            cached.contours.as_slice(),
+            cached.base_instance,
+            gpu::kMidpointFanPatchSegmentSpan as u32,
+        ),
+        PreparedPathGeometry::Stroke(stroke) => (
+            stroke.tessellation.contours.as_slice(),
+            stroke.tessellation.base_instance,
+            gpu::kMidpointFanPatchSegmentSpan as u32,
+        ),
+        PreparedPathGeometry::Interior(interior) => (
+            interior.contours.as_slice(),
+            interior.base_instance,
+            gpu::OuterCubicPatchSegmentSpanPlusBowtie,
+        ),
+    };
+    let old_base = base_instance
+        .checked_mul(segment_span)
+        .expect("tessellation source base overflow");
+    let (source_primary_base, source_reflection_end, primary_target, reflection_target_end) =
+        match directions {
+            gpu::ContourDirections::reverseThenForward => (
+                old_base + half_vertex_count,
+                old_base + half_vertex_count,
+                main_location,
+                borrowed_location + half_vertex_count,
+            ),
+            gpu::ContourDirections::forwardThenReverse => (
+                old_base,
+                old_base + half_vertex_count * 2,
+                borrowed_location,
+                main_location + half_vertex_count,
+            ),
+            _ => unreachable!(),
+        };
+
+    let contour_count = contours.len() as u32;
+    flush.m_current_contour_id = flush
+        .m_current_contour_id
+        .checked_add(contour_count)
+        .expect("contour ID overflow");
+    let context = unsafe { flush.m_ctx.as_mut() };
+    for contour in contours {
+        let vertex_index0 = primary_target
+            .checked_add(
+                contour
+                    .vertex_index0
+                    .checked_sub(source_primary_base)
+                    .expect("split contour relocation underflow"),
+            )
+            .expect("split contour relocation overflow");
+        unsafe {
+            context.m_contour_data.emplace_back(gpu::ContourData::new(
+                nux_render_api::Vec2D::new(contour.midpoint[0], contour.midpoint[1]),
+                owner.path_id,
+                vertex_index0,
+            ))
+        };
+    }
+
+    let writer = &mut context.m_tess_span_data;
+    let emit = |span: crate::gpu::TessVertexSpan| unsafe {
+        writer.emplace_back(convert_span(span));
+    };
+    match &owner.geometry {
+        PreparedPathGeometry::MidpointFanCached(cached) => {
+            crate::tessellation_relocation::stream_logical_spans_split_borrowed(
+                &cached.spans,
+                source_primary_base,
+                source_reflection_end,
+                primary_target,
+                reflection_target_end,
+                contour_id_offset,
+                emit,
+            );
+        }
+        PreparedPathGeometry::MidpointFan(fill) => {
+            crate::tessellation_relocation::stream_raw_spans_split_borrowed(
+                &fill.spans,
+                source_primary_base,
+                source_reflection_end,
+                primary_target,
+                reflection_target_end,
+                contour_id_offset,
+                emit,
+            );
+        }
+        PreparedPathGeometry::Stroke(stroke) => {
+            crate::tessellation_relocation::stream_raw_spans_split_borrowed(
+                &stroke.tessellation.spans,
+                source_primary_base,
+                source_reflection_end,
+                primary_target,
+                reflection_target_end,
+                contour_id_offset,
+                emit,
+            );
+        }
+        PreparedPathGeometry::Interior(interior) => {
+            crate::tessellation_relocation::stream_raw_spans_split_borrowed(
+                &interior.spans,
+                source_primary_base,
+                source_reflection_end,
+                primary_target,
+                reflection_target_end,
+                contour_id_offset,
+                emit,
+            );
+        }
     }
     owner.geometry_written = true;
 }
@@ -1316,8 +1311,7 @@ unsafe fn push_path(
                 } else {
                     flush_ref.allocateMidpointFanTessVerticesExecutable(tess_vertex_count)
                 };
-                owner.geometry.relocate_to(owner.tess_location);
-                unsafe { write_path_geometry(owner, flush) };
+                unsafe { write_relocated_path_geometry(owner, flush, owner.tess_location) };
                 if interior {
                     unsafe {
                         flush_ref.pushOuterCubicsDrawExecutable(
@@ -1423,16 +1417,21 @@ unsafe fn push_path(
                     };
                     if owner.draw.base.prepass_count != 0 {
                         debug_assert_ne!(owner.prepass_tess_location, 0);
-                        owner.geometry.relocate_split_borrowed_coverage(
-                            owner.tess_location,
-                            owner.prepass_tess_location,
-                            tess_vertex_count,
-                            owner.contour_directions,
-                        );
+                        unsafe {
+                            write_split_borrowed_path_geometry(
+                                owner,
+                                flush,
+                                owner.tess_location,
+                                owner.prepass_tess_location,
+                                tess_vertex_count,
+                                owner.contour_directions,
+                            )
+                        };
                     } else {
-                        owner.geometry.relocate_to(owner.tess_location);
+                        unsafe {
+                            write_relocated_path_geometry(owner, flush, owner.tess_location)
+                        };
                     }
-                    unsafe { write_path_geometry(owner, flush) };
                     if interior {
                         unsafe {
                             flush_ref.pushOuterCubicsDrawExecutable(
@@ -1501,8 +1500,7 @@ unsafe fn push_path(
                 } else {
                     flush_ref.allocateMidpointFanTessVerticesExecutable(tess_vertex_count)
                 };
-                owner.geometry.relocate_to(owner.tess_location);
-                unsafe { write_path_geometry(owner, flush) };
+                unsafe { write_relocated_path_geometry(owner, flush, owner.tess_location) };
             }
             if owner.has_hairline_pass && pass_index == pass_count {
                 debug_assert!(!interior);
@@ -1618,8 +1616,7 @@ unsafe fn push_feather_atlas(
     };
     owner.tess_location = location;
     unsafe { *tess_base_vertex = location };
-    owner.geometry.relocate_to(location);
-    unsafe { write_path_geometry(owner, flush) };
+    unsafe { write_relocated_path_geometry(owner, flush, location) };
 }
 
 unsafe fn push_image_rect(
@@ -1817,6 +1814,73 @@ pub unsafe fn make_path_draw_from_source(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn make_path_draw_from_source_in_arena(
+    context: &mut RenderContext,
+    paint_matrix: Mat2D,
+    image_matrix: Option<Mat2D>,
+    path_ref: rcp<RiveRenderPath>,
+    initial_fill_rule: FillRule,
+    paint: &dyn RiveRenderPaintContract,
+    modulated_opacity: f32,
+    modulated_color: u32,
+    precomputed_pixel_bounds: Option<IAABB>,
+) -> Option<DrawUniquePtr> {
+    unsafe {
+        make_path_draw_from_source_with_clockwise_override_in_arena(
+            context,
+            paint_matrix,
+            image_matrix,
+            path_ref,
+            initial_fill_rule,
+            paint,
+            modulated_opacity,
+            modulated_color,
+            precomputed_pixel_bounds,
+            None,
+            false,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn make_path_draw_from_source_with_clockwise_override_in_arena(
+    context: &mut RenderContext,
+    paint_matrix: Mat2D,
+    image_matrix: Option<Mat2D>,
+    path_ref: rcp<RiveRenderPath>,
+    initial_fill_rule: FillRule,
+    paint: &dyn RiveRenderPaintContract,
+    modulated_opacity: f32,
+    modulated_color: u32,
+    precomputed_pixel_bounds: Option<IAABB>,
+    clip_bounds: Option<IAABB>,
+    draw_clockwise_fill_override: bool,
+) -> Option<DrawUniquePtr> {
+    let owner = unsafe {
+        make_path_draw_from_source_with_clockwise_override_value(
+            context,
+            paint_matrix,
+            image_matrix,
+            path_ref,
+            initial_fill_rule,
+            paint,
+            modulated_opacity,
+            modulated_color,
+            precomputed_pixel_bounds,
+            clip_bounds,
+            draw_clockwise_fill_override,
+        )
+    }?;
+    Some(unsafe {
+        DrawUniquePtr::from_arena(
+            context.perFrameAllocator(),
+            owner,
+            PathDrawAllocation::draw_ptr,
+        )
+    })
+}
+
 /// Nuxie addition (UNIV-5018): `PathDraw::Make` that can build one draw as a
 /// `clockwiseFillOverride` frame would, whatever the frame says.
 /// `RiveRenderer::drawPath` asks for it for feathered fills whose rule is not
@@ -1834,6 +1898,38 @@ pub unsafe fn make_path_draw_from_source_with_clockwise_override(
     precomputed_pixel_bounds: Option<IAABB>,
     draw_clockwise_fill_override: bool,
 ) -> Option<Box<PathDrawAllocation>> {
+    unsafe {
+        make_path_draw_from_source_with_clockwise_override_value(
+            context,
+            paint_matrix,
+            image_matrix,
+            path_ref,
+            initial_fill_rule,
+            paint,
+            modulated_opacity,
+            modulated_color,
+            precomputed_pixel_bounds,
+            None,
+            draw_clockwise_fill_override,
+        )
+    }
+    .map(Box::new)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn make_path_draw_from_source_with_clockwise_override_value(
+    context: &mut RenderContext,
+    paint_matrix: Mat2D,
+    image_matrix: Option<Mat2D>,
+    path_ref: rcp<RiveRenderPath>,
+    initial_fill_rule: FillRule,
+    paint: &dyn RiveRenderPaintContract,
+    modulated_opacity: f32,
+    modulated_color: u32,
+    precomputed_pixel_bounds: Option<IAABB>,
+    clip_bounds: Option<IAABB>,
+    draw_clockwise_fill_override: bool,
+) -> Option<PathDrawAllocation> {
     let render_path = unsafe { &*path_ref.get() };
     let path = render_path.getRawPath();
     debug_assert!(!path.verbs().is_empty());
@@ -1854,6 +1950,12 @@ pub unsafe fn make_path_draw_from_source_with_clockwise_override(
     if context.isOutsideCurrentFrameExecutable(&pixel_bounds) {
         debug_assert!(precomputed_pixel_bounds.is_none());
         return None;
+    }
+    if let Some(clip_bounds) = clip_bounds {
+        let clipped = pixel_bounds.intersect(clip_bounds);
+        if clipped.empty() || context.isOutsideCurrentFrameExecutable(&clipped) {
+            return None;
+        }
     }
 
     let clockwise_fill_override =
@@ -1941,14 +2043,13 @@ pub unsafe fn make_path_draw_from_source_with_clockwise_override(
             )?,
         )
     } else {
-        let fill = build_or_reuse_fill_tessellation(
+        build_or_reuse_fill_tessellation(
             render_path,
             path,
             paint_matrix,
             directions,
             context.cubicBatch(),
-        )?;
-        PreparedPathGeometry::MidpointFan(fill)
+        )?
     };
     if paint.getIsStroked() {
         if let PreparedPathGeometry::Stroke(stroke) = &mut geometry {
@@ -2026,7 +2127,7 @@ pub unsafe fn make_path_draw_from_source_with_clockwise_override(
     let image_texture = paint.getImageTexture();
     let gradient = paint.getModulatedGradient(modulated_opacity, modulated_color);
     let mut owner = unsafe {
-        make_path_draw(
+        make_path_draw_value(
             pixel_bounds,
             path_ref,
             paint_matrix,
@@ -2476,7 +2577,7 @@ mod transformed_area_consumer_tests {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn make_path_draw(
+pub unsafe fn make_path_draw_value(
     pixel_bounds: IAABB,
     path_ref: rcp<RiveRenderPath>,
     paint_matrix: Mat2D,
@@ -2502,7 +2603,7 @@ pub unsafe fn make_path_draw(
     feather_atlas_scissor: AABBu16,
     feather_atlas_scissor_enabled: bool,
     coverage_buffer_range: gpu::CoverageBufferRange,
-) -> Box<PathDrawAllocation> {
+) -> PathDrawAllocation {
     unsafe {
         (&*path_ref.get()).lockRawPathMutations();
     }
@@ -2518,7 +2619,9 @@ pub unsafe fn make_path_draw(
     } else {
         match &geometry {
             PreparedPathGeometry::Interior(interior) => interior.max_triangle_vertex_count,
-            PreparedPathGeometry::MidpointFan(_) | PreparedPathGeometry::Stroke(_) => 0,
+            PreparedPathGeometry::MidpointFan(_)
+            | PreparedPathGeometry::MidpointFanCached(_)
+            | PreparedPathGeometry::Stroke(_) => 0,
         }
     };
     let mut base = base_draw(
@@ -2552,7 +2655,7 @@ pub unsafe fn make_path_draw(
             base.resource_counts.midpointFanTessVertexCount = tess_vertex_count;
         }
     }
-    Box::new(PathDrawAllocation {
+    PathDrawAllocation {
         draw: PathDraw {
             base,
             is_stroke: stroke_radius != 0.0,
@@ -2586,7 +2689,115 @@ pub unsafe fn make_path_draw(
         prepass_tess_location: 0,
         tess_location: 0,
         geometry_written: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn make_path_draw(
+    pixel_bounds: IAABB,
+    path_ref: rcp<RiveRenderPath>,
+    paint_matrix: Mat2D,
+    image_matrix: Option<Mat2D>,
+    blend_mode: BlendMode,
+    additiveness: f32,
+    image_texture: rcp<gpu::Texture>,
+    image_sampler: crate::mechanical_port::source::include::rive::shapes::paint::image_sampler_hpp::ImageSampler,
+    combined_draw_contents: gpu::DrawContents,
+    clip_id: u32,
+    scissor: Option<AABBu16>,
+    geometry: PreparedPathGeometry,
+    coverage_type: PathCoverageType,
+    contour_directions: gpu::ContourDirections,
+    atlas_scale_factor: f32,
+    gradient: rcp<crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::Gradient>,
+    paint_type: gpu::PaintType,
+    inverse_gradient_transform: Mat2D,
+    simple_paint_value: gpu::SimplePaintValue,
+    stroke_radius: f32,
+    feather_radius: f32,
+    feather_atlas_transform: gpu::AtlasTransform,
+    feather_atlas_scissor: AABBu16,
+    feather_atlas_scissor_enabled: bool,
+    coverage_buffer_range: gpu::CoverageBufferRange,
+) -> Box<PathDrawAllocation> {
+    Box::new(unsafe {
+        make_path_draw_value(
+            pixel_bounds,
+            path_ref,
+            paint_matrix,
+            image_matrix,
+            blend_mode,
+            additiveness,
+            image_texture,
+            image_sampler,
+            combined_draw_contents,
+            clip_id,
+            scissor,
+            geometry,
+            coverage_type,
+            contour_directions,
+            atlas_scale_factor,
+            gradient,
+            paint_type,
+            inverse_gradient_transform,
+            simple_paint_value,
+            stroke_radius,
+            feather_radius,
+            feather_atlas_transform,
+            feather_atlas_scissor,
+            feather_atlas_scissor_enabled,
+            coverage_buffer_range,
+        )
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn make_image_rect_draw_value(
+    pixel_bounds: IAABB,
+    matrix: Mat2D,
+    blend_mode: BlendMode,
+    additiveness: f32,
+    modulated_color: u32,
+    image_texture: rcp<gpu::Texture>,
+    gradient: rcp<super::gradient_hpp::Gradient>,
+    image_sampler: crate::mechanical_port::source::include::rive::shapes::paint::image_sampler_hpp::ImageSampler,
+    combined_draw_contents: gpu::DrawContents,
+    clip_id: u32,
+    scissor: Option<AABBu16>,
+    image_matrix: Mat2D,
+    gradient_matrix: Mat2D,
+    inverse_gradient_transform: Mat2D,
+) -> ImageRectDrawAllocation {
+    let image_texture_ptr = image_texture.get();
+    let mut base = base_draw(
+        DrawObjectType::imageRect,
+        pixel_bounds,
+        matrix,
+        Some(image_matrix),
+        blend_mode,
+        additiveness,
+        image_texture_ptr,
+        image_sampler,
+        combined_draw_contents,
+        clip_id,
+        scissor,
+    );
+    base.push_to_render_context = push_image_rect;
+    base.release_refs = release_image_rect;
+    base.allocate_resources = allocate_image_rect_resources;
+    base.resource_counts.imageRectCount = 1;
+    ImageRectDrawAllocation {
+        draw: ImageRectDraw {
+            base,
+            modulated_color,
+            gradient_matrix,
+            inverse_gradient_transform,
+            gradient_ref: gradient.get(),
+            ramp_location: gpu::ColorRampLocation::default(),
+        },
+        image_texture,
+        gradient,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2606,35 +2817,23 @@ pub unsafe fn make_image_rect_draw(
     gradient_matrix: Mat2D,
     inverse_gradient_transform: Mat2D,
 ) -> Box<ImageRectDrawAllocation> {
-    let image_texture_ptr = image_texture.get();
-    let mut base = base_draw(
-        DrawObjectType::imageRect,
-        pixel_bounds,
-        matrix,
-        Some(image_matrix),
-        blend_mode,
-        additiveness,
-        image_texture_ptr,
-        image_sampler,
-        combined_draw_contents,
-        clip_id,
-        scissor,
-    );
-    base.push_to_render_context = push_image_rect;
-    base.release_refs = release_image_rect;
-    base.allocate_resources = allocate_image_rect_resources;
-    base.resource_counts.imageRectCount = 1;
-    Box::new(ImageRectDrawAllocation {
-        draw: ImageRectDraw {
-            base,
+    Box::new(unsafe {
+        make_image_rect_draw_value(
+            pixel_bounds,
+            matrix,
+            blend_mode,
+            additiveness,
             modulated_color,
+            image_texture,
+            gradient,
+            image_sampler,
+            combined_draw_contents,
+            clip_id,
+            scissor,
+            image_matrix,
             gradient_matrix,
             inverse_gradient_transform,
-            gradient_ref: gradient.get(),
-            ramp_location: gpu::ColorRampLocation::default(),
-        },
-        image_texture,
-        gradient,
+        )
     })
 }
 
@@ -2678,7 +2877,7 @@ pub unsafe fn make_image_rect_draw_from_source(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn make_image_mesh_draw(
+pub unsafe fn make_image_mesh_draw_value(
     pixel_bounds: IAABB,
     matrix: Mat2D,
     blend_mode: BlendMode,
@@ -2693,7 +2892,7 @@ pub unsafe fn make_image_mesh_draw(
     uv_buffer: rcp<MechanicalRenderBuffer>,
     index_buffer: rcp<MechanicalRenderBuffer>,
     index_count: u32,
-) -> Box<ImageMeshDrawAllocation> {
+) -> ImageMeshDrawAllocation {
     let image_texture_ptr = image_texture.get();
     let vertex_buffer_ptr = vertex_buffer.get();
     let uv_buffer_ptr = uv_buffer.get();
@@ -2714,7 +2913,7 @@ pub unsafe fn make_image_mesh_draw(
     base.push_to_render_context = push_image_mesh;
     base.release_refs = release_image_mesh;
     base.resource_counts.imageMeshCount = 1;
-    Box::new(ImageMeshDrawAllocation {
+    ImageMeshDrawAllocation {
         draw: ImageMeshDraw {
             base,
             modulated_color,
@@ -2732,6 +2931,43 @@ pub unsafe fn make_image_mesh_draw(
         vertex_buffer,
         uv_buffer,
         index_buffer,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn make_image_mesh_draw(
+    pixel_bounds: IAABB,
+    matrix: Mat2D,
+    blend_mode: BlendMode,
+    additiveness: f32,
+    modulated_color: u32,
+    image_texture: rcp<gpu::Texture>,
+    image_sampler: crate::mechanical_port::source::include::rive::shapes::paint::image_sampler_hpp::ImageSampler,
+    combined_draw_contents: gpu::DrawContents,
+    clip_id: u32,
+    scissor: Option<AABBu16>,
+    vertex_buffer: rcp<MechanicalRenderBuffer>,
+    uv_buffer: rcp<MechanicalRenderBuffer>,
+    index_buffer: rcp<MechanicalRenderBuffer>,
+    index_count: u32,
+) -> Box<ImageMeshDrawAllocation> {
+    Box::new(unsafe {
+        make_image_mesh_draw_value(
+            pixel_bounds,
+            matrix,
+            blend_mode,
+            additiveness,
+            modulated_color,
+            image_texture,
+            image_sampler,
+            combined_draw_contents,
+            clip_id,
+            scissor,
+            vertex_buffer,
+            uv_buffer,
+            index_buffer,
+            index_count,
+        )
     })
 }
 
@@ -2777,12 +3013,12 @@ pub unsafe fn make_image_mesh_draw_from_source(
     owner
 }
 
-pub fn make_clip_reset(
+pub fn make_clip_reset_value(
     pixel_bounds: IAABB,
     previous_clip_id: u32,
     previous_clip_draw_contents: gpu::DrawContents,
     reset_action: ClipResetAction,
-) -> Box<ClipReset> {
+) -> ClipReset {
     let fill_rule_flags = gpu::DrawContents::nonZeroFill
         | gpu::DrawContents::evenOddFill
         | gpu::DrawContents::clockwiseFill;
@@ -2806,10 +3042,24 @@ pub fn make_clip_reset(
     );
     base.push_to_render_context = push_clip_reset;
     base.resource_counts.maxTriangleVertexCount = 6;
-    Box::new(ClipReset {
+    ClipReset {
         base,
         previous_clip_id,
-    })
+    }
+}
+
+pub fn make_clip_reset(
+    pixel_bounds: IAABB,
+    previous_clip_id: u32,
+    previous_clip_draw_contents: gpu::DrawContents,
+    reset_action: ClipResetAction,
+) -> Box<ClipReset> {
+    Box::new(make_clip_reset_value(
+        pixel_bounds,
+        previous_clip_id,
+        previous_clip_draw_contents,
+        reset_action,
+    ))
 }
 
 /// Source `ClipReset` constructor call site: bounds are owned by the current
@@ -2868,9 +3118,9 @@ mod fill_tessellation_cache_tests {
         .expect("sighting 1");
         assert_eq!(render_path.m_fillCacheHits.get(), 0);
         assert!(render_path.m_cachedFillTessellation.borrow().is_none());
-        assert_eq!(f1.path.matrix, [1.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
+        assert!(matches!(f1, PreparedPathGeometry::MidpointFan(_)));
 
-        // Sighting 2 populates scale-invariant cache entry (`scale_octave == None`).
+        // Sighting 2 populates scale-invariant cache entry (`scale_octave == None`) and returns `Rc`.
         let m2 = Mat2D([1.0, 0.0, 0.0, 1.0, 45.0, -15.0]);
         let f2 = build_or_reuse_fill_tessellation(
             &render_path,
@@ -2881,16 +3131,12 @@ mod fill_tessellation_cache_tests {
         )
         .expect("sighting 2");
         assert_eq!(render_path.m_fillCacheHits.get(), 0);
-        assert!(render_path
-            .m_cachedFillTessellation
-            .borrow()
-            .as_ref()
-            .expect("cached entry")
-            .scale_octave
-            .is_none());
-        assert_eq!(f2.path.matrix, [1.0, 0.0, 0.0, 1.0, 45.0, -15.0]);
+        let PreparedPathGeometry::MidpointFanCached(cached_f2) = f2 else {
+            panic!("sighting 2 must return MidpointFanCached");
+        };
+        assert!(cached_f2.scale_octave.is_none());
 
-        // Sighting 3+ hits cache across pan AND extreme zoom scales, stamping live matrix.
+        // Sighting 3+ hits cache across pan AND extreme zoom scales via zero-copy `Rc::clone`.
         for (scale, tx, ty) in [(0.25, 100.0, 50.0), (1.0, -30.0, 12.0), (8.0, 420.0, -80.0)] {
             let m = Mat2D([scale, 0.0, 0.0, scale, tx, ty]);
             let f = build_or_reuse_fill_tessellation(
@@ -2901,8 +3147,13 @@ mod fill_tessellation_cache_tests {
                 &mut batch,
             )
             .expect("cached hit");
-            assert_eq!(f.path.matrix, [scale, 0.0, 0.0, scale, tx, ty]);
-            assert_eq!(f.spans.len(), f2.spans.len());
+            let PreparedPathGeometry::MidpointFanCached(cached_hit) = f else {
+                panic!("cache hit must return MidpointFanCached");
+            };
+            assert!(
+                Rc::ptr_eq(&cached_hit, &cached_f2),
+                "cache hit must reuse the same Rc allocation without cloning"
+            );
         }
         assert_eq!(render_path.m_fillCacheHits.get(), 3);
 
@@ -2925,71 +3176,765 @@ mod fill_tessellation_cache_tests {
             &mut batch,
         )
         .unwrap();
-        let _ = build_or_reuse_fill_tessellation(
+        let PreparedPathGeometry::MidpointFanCached(oct1_entry) = build_or_reuse_fill_tessellation(
             &render_path,
             render_path.getRawPath(),
             Mat2D([1.2, 0.0, 0.0, 1.2, 0.0, 0.0]),
             gpu::ContourDirections::forward,
             &mut batch,
         )
-        .unwrap();
-        assert_eq!(
-            render_path
-                .m_cachedFillTessellation
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .scale_octave,
-            Some(1)
-        );
+        .unwrap() else {
+            panic!("sighting 2 must return MidpointFanCached");
+        };
+        assert_eq!(oct1_entry.scale_octave, Some(1));
 
-        // Panning and zooming inside (1.0, 2.0] hits the cached octave 1 entry.
-        let hit_a = build_or_reuse_fill_tessellation(
+        // Panning and zooming inside (1.0, 2.0] hits the same cached octave 1 `Rc`.
+        let PreparedPathGeometry::MidpointFanCached(hit_a) = build_or_reuse_fill_tessellation(
             &render_path,
             render_path.getRawPath(),
             Mat2D([1.5, 0.0, 0.0, 1.5, 300.0, -40.0]),
             gpu::ContourDirections::forward,
             &mut batch,
         )
-        .unwrap();
-        assert_eq!(hit_a.path.matrix, [1.5, 0.0, 0.0, 1.5, 300.0, -40.0]);
-        let _ = build_or_reuse_fill_tessellation(
+        .unwrap() else {
+            panic!("octave 1 hit must return MidpointFanCached");
+        };
+        assert!(Rc::ptr_eq(&hit_a, &oct1_entry));
+        let PreparedPathGeometry::MidpointFanCached(hit_b) = build_or_reuse_fill_tessellation(
             &render_path,
             render_path.getRawPath(),
             Mat2D([1.95, 0.0, 0.0, 1.95, -10.0, 5.0]),
             gpu::ContourDirections::forward,
             &mut batch,
         )
-        .unwrap();
+        .unwrap() else {
+            panic!("octave 1 hit must return MidpointFanCached");
+        };
+        assert!(Rc::ptr_eq(&hit_b, &oct1_entry));
         assert_eq!(render_path.m_fillCacheHits.get(), 2);
 
         // Crossing into octave 2 (scale 2.5 -> octave 2, conservative scale 4.0) refreshes cache.
-        let _ = build_or_reuse_fill_tessellation(
+        let PreparedPathGeometry::MidpointFanCached(oct2_entry) = build_or_reuse_fill_tessellation(
             &render_path,
             render_path.getRawPath(),
             Mat2D([2.5, 0.0, 0.0, 2.5, 0.0, 0.0]),
             gpu::ContourDirections::forward,
             &mut batch,
         )
-        .unwrap();
-        assert_eq!(
-            render_path
-                .m_cachedFillTessellation
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .scale_octave,
-            Some(2)
-        );
+        .unwrap() else {
+            panic!("octave 2 rebuild must return MidpointFanCached");
+        };
+        assert_eq!(oct2_entry.scale_octave, Some(2));
+        assert!(!Rc::ptr_eq(&oct2_entry, &oct1_entry));
         // Subsequent zoom within (2.0, 4.0] hits octave 2 cache.
-        let _ = build_or_reuse_fill_tessellation(
+        let PreparedPathGeometry::MidpointFanCached(hit_c) = build_or_reuse_fill_tessellation(
             &render_path,
             render_path.getRawPath(),
             Mat2D([3.7, 0.0, 0.0, 3.7, 0.0, 0.0]),
             gpu::ContourDirections::forward,
             &mut batch,
         )
-        .unwrap();
+        .unwrap() else {
+            panic!("octave 2 hit must return MidpointFanCached");
+        };
+        assert!(Rc::ptr_eq(&hit_c, &oct2_entry));
         assert_eq!(render_path.m_fillCacheHits.get(), 3);
+    }
+}
+
+#[cfg(feature = "with-rive-tools")]
+pub(crate) fn verify_clockwise_atomic_split_relocation_and_clip_cull() {
+    use crate::mechanical_port::source::include::rive::{
+        gpu_texture_format_hpp::GPUTextureFormat,
+        refcnt_hpp::{make_rcp, rcp},
+        renderer_hpp::{
+            RenderBuffer, RenderBufferContract, RenderBufferFlags, RenderBufferType,
+            RenderImage as MechanicalRenderImage, RenderPath as MechanicalRenderPath,
+            RendererContract,
+        },
+        shapes::paint::image_sampler_hpp::ImageSampler,
+    };
+    use crate::mechanical_port::source::include::utils::lite_rtti_hpp::LiteRttiTypeId;
+    #[cfg(panic = "unwind")]
+    use crate::mechanical_port::source::renderer::include::rive::renderer::{
+        render_context_hpp::DrawUniquePtr, trivial_block_allocator_hpp::TrivialBlockAllocator,
+    };
+    use crate::mechanical_port::source::renderer::include::rive::renderer::{
+        buffer_ring_hpp::{BufferRingContract, HeapBufferRing},
+        render_context_helper_impl_hpp::{
+            RenderContextHelperBackendContract, RenderContextHelperBufferFactoryContract,
+            RenderContextHelperImpl, RenderContextHelperImplAccess,
+        },
+        render_context_hpp::{FlushResources, FrameDescriptor},
+        render_context_impl_hpp::RenderContextImpl,
+        render_target_hpp::RenderTarget,
+        rive_render_image_hpp::RiveRenderImage,
+        rive_render_paint_hpp::RiveRenderPaint,
+        rive_renderer_hpp::RiveRenderer,
+        texture_hpp::Texture,
+    };
+    #[cfg(panic = "unwind")]
+    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::pin::Pin;
+
+    // 1. Direct bit-for-bit parity between raw and pre-compiled split borrowed-coverage streaming
+    //    across both directions (`reverseThenForward` and `forwardThenReverse`), non-contiguous
+    //    target ranges, and multi-row wraps (> 2048 texels per half).
+    let mut star_raw = RawPath::new();
+    let lobes = 140usize;
+    let total = lobes * 2;
+    for i in 0..total {
+        let a0 = (i as f32) * core::f32::consts::TAU / (total as f32);
+        let a1 = ((i + 1) as f32) * core::f32::consts::TAU / (total as f32);
+        let r0 = if i % 2 == 0 { 44.0 } else { 22.0 };
+        let r1 = if i % 2 == 0 { 22.0 } else { 44.0 };
+        let p0 = Vec2D::new(r0 * a0.cos(), r0 * a0.sin());
+        let p3 = Vec2D::new(r1 * a1.cos(), r1 * a1.sin());
+        let mid_a = 0.5 * (a0 + a1);
+        let ctrl_r = 0.5 * (r0 + r1) * 1.25;
+        let c1 = Vec2D::new(
+            ctrl_r * (a0 * 0.6 + mid_a * 0.4).cos(),
+            ctrl_r * (a0 * 0.6 + mid_a * 0.4).sin(),
+        );
+        let c2 = Vec2D::new(
+            ctrl_r * (a1 * 0.6 + mid_a * 0.4).cos(),
+            ctrl_r * (a1 * 0.6 + mid_a * 0.4).sin(),
+        );
+        if i == 0 {
+            star_raw.move_to(p0.x, p0.y);
+        }
+        star_raw.cubic(c1, c2, p3);
+    }
+    star_raw.close();
+
+    let mut batch = crate::draw::cubic_batch::CubicBatch::default();
+    for directions in [
+        gpu::ContourDirections::reverseThenForward,
+        gpu::ContourDirections::forwardThenReverse,
+    ] {
+        let (mut fill, has_cubics) =
+            build_source_fill_tessellation_with_batch(&star_raw, Mat2D::IDENTITY, &mut batch)
+                .expect("build multi-row star fill");
+        assert!(has_cubics);
+        apply_fill_directions(&mut fill, directions);
+        let segment_span = gpu::kMidpointFanPatchSegmentSpan as u32;
+        let half_vertex_count = fill.instance_count * segment_span / 2;
+        assert!(
+            half_vertex_count > crate::gpu::TESS_TEXTURE_WIDTH as u32,
+            "test path must cross at least one 2048-texel tessellation row per half"
+        );
+        let old_base = fill.base_instance * segment_span;
+        // Choose non-contiguous target ranges separated by a gap that also shifts row alignment.
+        let borrowed_location = 1_960u32;
+        let main_location = borrowed_location + half_vertex_count + 512;
+        let (source_primary_base, source_reflection_end, primary_target, reflection_target_end) =
+            match directions {
+                gpu::ContourDirections::reverseThenForward => (
+                    old_base + half_vertex_count,
+                    old_base + half_vertex_count,
+                    main_location,
+                    borrowed_location + half_vertex_count,
+                ),
+                gpu::ContourDirections::forwardThenReverse => (
+                    old_base,
+                    old_base + half_vertex_count * 2,
+                    borrowed_location,
+                    main_location + half_vertex_count,
+                ),
+                _ => unreachable!(),
+            };
+        let compiled = crate::tessellation_relocation::compile_logical_spans(&fill.spans);
+        assert!(compiled.len() < fill.spans.len());
+
+        let mut raw_out = Vec::new();
+        let mut cached_out = Vec::new();
+        crate::tessellation_relocation::stream_raw_spans_split_borrowed(
+            &fill.spans,
+            source_primary_base,
+            source_reflection_end,
+            primary_target,
+            reflection_target_end,
+            7,
+            |span| raw_out.push(span),
+        );
+        crate::tessellation_relocation::stream_logical_spans_split_borrowed(
+            &compiled,
+            source_primary_base,
+            source_reflection_end,
+            primary_target,
+            reflection_target_end,
+            7,
+            |span| cached_out.push(span),
+        );
+        assert!(!raw_out.is_empty());
+        assert_eq!(
+            raw_out.len(),
+            cached_out.len(),
+            "split borrowed streaming length mismatch for {directions:?}"
+        );
+        let (expected_primary_lo, expected_primary_hi, expected_refl_lo, expected_refl_hi) =
+            match directions {
+                gpu::ContourDirections::reverseThenForward => (
+                    i64::from(main_location),
+                    i64::from(main_location + half_vertex_count),
+                    i64::from(borrowed_location),
+                    i64::from(borrowed_location + half_vertex_count),
+                ),
+                gpu::ContourDirections::forwardThenReverse => (
+                    i64::from(borrowed_location),
+                    i64::from(borrowed_location + half_vertex_count),
+                    i64::from(main_location),
+                    i64::from(main_location + half_vertex_count),
+                ),
+                _ => unreachable!(),
+            };
+        let tex_w = i64::from(crate::gpu::TESS_TEXTURE_WIDTH);
+        let mut min_primary = i64::MAX;
+        let mut max_primary = i64::MIN;
+        let mut min_refl = i64::MAX;
+        let mut max_refl = i64::MIN;
+        for (idx, (a, b)) in raw_out.iter().zip(cached_out.iter()).enumerate() {
+            assert_eq!(
+                bytemuck::bytes_of(a),
+                bytemuck::bytes_of(b),
+                "split borrowed streaming span {idx} mismatch for {directions:?}"
+            );
+            assert_eq!(a.contour_id_with_flags & crate::gpu::CONTOUR_ID_MASK, 8);
+            assert!(a.y >= 0.0 && a.y.fract() == 0.0);
+            assert!(a.reflection_y.is_finite() && a.reflection_y >= 0.0 && a.reflection_y.fract() == 0.0);
+            let (x0, x1) = a.x_range();
+            let primary_start = (a.y as i64) * tex_w + i64::from(x0);
+            let primary_end = (a.y as i64) * tex_w + i64::from(x1);
+            let rx0 = a.reflection_x0_x1 as i16 as i32;
+            let rx1 = (a.reflection_x0_x1 >> 16) as i16 as i32;
+            let refl_end = (a.reflection_y as i64) * tex_w + i64::from(rx0);
+            let refl_start = (a.reflection_y as i64) * tex_w + i64::from(rx1);
+            assert!(
+                primary_start < primary_end,
+                "span {idx} must have positive width"
+            );
+            assert_eq!(
+                primary_end - primary_start,
+                refl_end - refl_start,
+                "span {idx} primary/reflection widths must match"
+            );
+            assert!(
+                primary_start >= expected_primary_lo && primary_end <= expected_primary_hi,
+                "span {idx} primary [{primary_start}..{primary_end}] outside expected [{expected_primary_lo}..{expected_primary_hi}] for {directions:?}"
+            );
+            assert!(
+                refl_start >= expected_refl_lo && refl_end <= expected_refl_hi,
+                "span {idx} reflection [{refl_start}..{refl_end}] outside expected [{expected_refl_lo}..{expected_refl_hi}] for {directions:?}"
+            );
+            assert_eq!(
+                primary_start - expected_primary_lo,
+                expected_refl_hi - refl_end,
+                "span {idx} reflection mirror offset mismatch for {directions:?}"
+            );
+            min_primary = min_primary.min(primary_start);
+            max_primary = max_primary.max(primary_end);
+            min_refl = min_refl.min(refl_start);
+            max_refl = max_refl.max(refl_end);
+        }
+        assert_eq!(
+            (min_primary, max_primary),
+            (expected_primary_lo, expected_primary_hi),
+            "primary spans must cover full target range for {directions:?}"
+        );
+        assert_eq!(
+            (min_refl, max_refl),
+            (expected_refl_lo, expected_refl_hi),
+            "reflected spans must cover full target range for {directions:?}"
+        );
+        // Verify at least one span wrapped across a destination row boundary (`x1 > 2048` or `rx1 < 0`).
+        assert!(
+            cached_out.iter().any(|span| {
+                let (_, x1) = span.x_range();
+                let rx1 = (span.reflection_x0_x1 >> 16) as i16 as i32;
+                x1 > crate::gpu::TESS_TEXTURE_WIDTH || rx1 < 0
+            }),
+            "expected destination row-wrap fragments in split borrowed test for {directions:?}"
+        );
+    }
+
+    // 2. Full `RenderContext` + `RiveRenderer` clockwiseAtomic flush verifying actual
+    //    `write_split_borrowed_path_geometry` execution on both raw and cached paths, plus
+    //    zero arena slab growth across 10,000 off-clip draws.
+    #[derive(Default)]
+    struct Capture {
+        interlock_modes: Vec<gpu::InterlockMode>,
+        prepass_batches: usize,
+        main_batches: usize,
+        strict_gap_split_seen: bool,
+        tess_bytes: Vec<u8>,
+        contour_bytes: Vec<u8>,
+    }
+
+    struct ClockwiseAtomicCaptureBackend {
+        base: RenderContextHelperImpl,
+        capture: Rc<RefCell<Capture>>,
+    }
+    impl ClockwiseAtomicCaptureBackend {
+        fn new(capture: Rc<RefCell<Capture>>) -> Self {
+            let mut imp = RenderContextImpl::default();
+            let mut features = gpu::PlatformFeatures::default();
+            features.supportsClockwiseAtomicMode = true;
+            features.supportsAtomicMode = true;
+            features.maxCoverageBufferLength = 1 << 24;
+            imp.m_platformFeatures = features;
+            Self {
+                base: RenderContextHelperImpl::new(imp),
+                capture,
+            }
+        }
+    }
+    impl RenderContextHelperImplAccess for ClockwiseAtomicCaptureBackend {
+        fn renderContextHelperImpl(&self) -> &RenderContextHelperImpl {
+            &self.base
+        }
+        fn renderContextHelperImplMut(&mut self) -> &mut RenderContextHelperImpl {
+            &mut self.base
+        }
+    }
+    impl RenderContextHelperBufferFactoryContract for ClockwiseAtomicCaptureBackend {
+        fn makeUniformBufferRing(&mut self, size: usize) -> Option<Box<dyn BufferRingContract>> {
+            Some(Box::new(HeapBufferRing::new(size)))
+        }
+        fn makeStorageBufferRing(
+            &mut self,
+            size: usize,
+            _: gpu::StorageBufferStructure,
+        ) -> Option<Box<dyn BufferRingContract>> {
+            Some(Box::new(HeapBufferRing::new(size)))
+        }
+        fn makeVertexBufferRing(&mut self, size: usize) -> Option<Box<dyn BufferRingContract>> {
+            Some(Box::new(HeapBufferRing::new(size)))
+        }
+    }
+    impl RenderContextHelperBackendContract for ClockwiseAtomicCaptureBackend {
+        fn makeRenderBuffer(
+            &mut self,
+            _: RenderBufferType,
+            _: RenderBufferFlags,
+            _: usize,
+        ) -> rcp<RenderBuffer> {
+            rcp::new()
+        }
+        fn makeImageTexture(
+            &mut self,
+            width: u32,
+            height: u32,
+            _: u32,
+            _: GPUTextureFormat,
+            _: &[u8],
+            _: u8,
+            _: u8,
+            _: bool,
+            _: bool,
+        ) -> rcp<Texture> {
+            make_rcp(|| Texture::new(width, height))
+        }
+        #[cfg(any(
+            feature = "native-ore-metal-experimental",
+            feature = "native-ore-vulkan-experimental",
+            feature = "native-webgpu-experimental",
+            feature = "ore-gl"
+        ))]
+        fn makeOreContext(
+            &mut self,
+        ) -> Option<Box<crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::OreContext>> {
+            None
+        }
+        fn resizeGradientTexture(&mut self, _: u32, _: u32) {}
+        fn resizeTessellationTexture(&mut self, _: u32, _: u32) {}
+        fn resizeFeatherAtlasTexture(&mut self, _: u32, _: u32) {}
+        fn resizeCoverageBuffer(&mut self, _: usize) {}
+        unsafe fn flush(&mut self, desc: &gpu::FlushDescriptor) {
+            let mut cap = self.capture.borrow_mut();
+            cap.interlock_modes.push(desc.interlockMode);
+            // Identify the 140-lobe star path's own borrowed-coverage prepass and main-pass
+            // midpoint-fan batches by their large element count (>= 256; the 4-edge spacer rect
+            // is far smaller) so we assert a strict non-contiguous gap on the SAME star path.
+            let mut star_prepass_range: Option<(u32, u32)> = None;
+            let mut star_main_range: Option<(u32, u32)> = None;
+            if let Some(draw_list) = desc.drawList {
+                for batch in unsafe { draw_list.as_ref().iter() } {
+                    let is_borrowed = (batch.shaderMiscFlags.0
+                        & gpu::ShaderMiscFlags::borrowedCoveragePass.0)
+                        != 0;
+                    if is_borrowed {
+                        cap.prepass_batches += 1;
+                        if batch.elementCount() >= 256 {
+                            assert!(star_prepass_range.is_none());
+                            star_prepass_range = Some((
+                                batch.baseElement(),
+                                batch.baseElement() + batch.elementCount(),
+                            ));
+                        }
+                    } else if batch.drawType == gpu::DrawType::midpointFanPatches {
+                        cap.main_batches += 1;
+                        if batch.elementCount() >= 256 {
+                            assert!(star_main_range.is_none());
+                            star_main_range = Some((
+                                batch.baseElement(),
+                                batch.baseElement() + batch.elementCount(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let (Some((_p_base, p_end)), Some((m_base, _m_end))) =
+                (star_prepass_range, star_main_range)
+            {
+                // Strict gap (`m_base > p_end`): the spacer path's borrowed/main range sits
+                // between the star path's own borrowed coverage range and its main range.
+                if m_base > p_end {
+                    cap.strict_gap_split_seen = true;
+                }
+            }
+            if let Some(ring) = self.base.m_tessSpanBuffer.as_mut() {
+                let len =
+                    desc.tessVertexSpanCount as usize * core::mem::size_of::<gpu::TessVertexSpan>();
+                let ptr = ring.bufferRingMut().shadowBuffer();
+                cap.tess_bytes = unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec();
+            }
+            if let Some(ring) = self.base.m_contourBuffer.as_mut() {
+                let len = desc.contourCount as usize * core::mem::size_of::<gpu::ContourData>();
+                let ptr = ring.bufferRingMut().shadowBuffer();
+                cap.contour_bytes = unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec();
+            }
+        }
+    }
+
+    let capture = Rc::new(RefCell::new(Capture::default()));
+    let mut ctx =
+        RenderContext::from_impl(Box::new(ClockwiseAtomicCaptureBackend::new(Rc::clone(&capture))));
+    let ctx_mut = unsafe { Pin::get_unchecked_mut(ctx.as_mut()) };
+    let target = make_rcp(|| RenderTarget::new(128, 128));
+    let mut paint = RiveRenderPaint::new();
+    paint.color(0xffff_4020);
+    let mut raw_copy = star_raw.clone();
+    let star_path = make_rcp(|| RiveRenderPath::new_with_raw_path(FillRule::NonZero, &mut raw_copy));
+    let mut raw_copy_flip = star_raw;
+    let star_path_flip =
+        make_rcp(|| RiveRenderPath::new_with_raw_path(FillRule::NonZero, &mut raw_copy_flip));
+    let mut spacer_raw = RawPath::new();
+    spacer_raw.move_to(0.0, 0.0);
+    spacer_raw.line_to(32.0, 0.0);
+    spacer_raw.line_to(32.0, 32.0);
+    spacer_raw.line_to(0.0, 32.0);
+    spacer_raw.close();
+    let spacer_path =
+        make_rcp(|| RiveRenderPath::new_with_raw_path(FillRule::NonZero, &mut spacer_raw));
+    let mut spacer_paint = RiveRenderPaint::new();
+    spacer_paint.color(0xff20_80ff);
+
+    for (path_rcp, tx) in [
+        (star_path, Mat2D([1.0, 0.0, 0.0, 1.0, 64.0, 64.0])),
+        (star_path_flip, Mat2D([-1.0, 0.0, 0.0, 1.0, 64.0, 64.0])),
+    ] {
+        let mut frame2_tess = Vec::new();
+        let mut frame2_contours = Vec::new();
+        for frame_idx in 0..3u64 {
+            {
+                let mut cap = capture.borrow_mut();
+                cap.prepass_batches = 0;
+                cap.main_batches = 0;
+                cap.strict_gap_split_seen = false;
+                cap.tess_bytes.clear();
+                cap.contour_bytes.clear();
+            }
+            ctx_mut.beginFrameExecutable(&FrameDescriptor {
+                renderTargetWidth: 128,
+                renderTargetHeight: 128,
+                clockwiseFillOverride: true,
+                ..Default::default()
+            });
+            let mut renderer = unsafe { RiveRenderer::new(ctx_mut as *mut RenderContext) };
+            // Draw spacer first and star second: `writeSortedDrawsExecutable` emits prepasses in
+            // reverse group order (star prepass -> spacer prepass) and main passes in forward
+            // group order (spacer main -> star main), guaranteeing spacer ranges sit strictly
+            // between the star path's own borrowed range and main range.
+            renderer.save();
+            renderer.transform(&Mat2D([1.0, 0.0, 0.0, 1.0, 48.0, 48.0]));
+            unsafe {
+                renderer.drawPath(
+                    spacer_path.get().cast::<MechanicalRenderPath>(),
+                    spacer_paint.base_ptr(),
+                );
+            }
+            renderer.restore();
+            renderer.save();
+            renderer.transform(&tx);
+            unsafe {
+                renderer.drawPath(
+                    path_rcp.get().cast::<MechanicalRenderPath>(),
+                    paint.base_ptr(),
+                );
+            }
+            renderer.restore();
+            drop(renderer);
+            unsafe {
+                ctx_mut.flushExecutable(&FlushResources {
+                    renderTarget: target.get(),
+                    currentFrameNumber: frame_idx + 1,
+                    safeFrameNumber: frame_idx,
+                    ..Default::default()
+                });
+            }
+            let cap = capture.borrow();
+            assert_eq!(
+                *cap.interlock_modes.last().unwrap(),
+                gpu::InterlockMode::clockwiseAtomic
+            );
+            assert!(cap.prepass_batches > 0 && cap.main_batches > 0);
+            assert!(
+                cap.strict_gap_split_seen,
+                "expected strict non-contiguous gap between borrowed and main ranges"
+            );
+            assert!(!cap.tess_bytes.is_empty());
+            if frame_idx == 1 {
+                frame2_tess = cap.tess_bytes.clone();
+                frame2_contours = cap.contour_bytes.clone();
+            } else if frame_idx == 2 {
+                assert_eq!(
+                    cap.tess_bytes, frame2_tess,
+                    "clockwiseAtomic Sighting 3 cached tess spans diverged from Sighting 2"
+                );
+                assert_eq!(
+                    cap.contour_bytes, frame2_contours,
+                    "clockwiseAtomic Sighting 3 cached contours diverged from Sighting 2"
+                );
+            }
+        }
+    }
+    // Verify explicit `releaseResources()` drops retained CPU slabs and draw-batch chunks.
+    assert!(
+        ctx_mut
+            .m_per_frame_allocator
+            .as_ref()
+            .unwrap()
+            .retained_slab_count()
+            >= 1
+    );
+    ctx_mut.releaseResources();
+    assert_eq!(
+        ctx_mut
+            .m_per_frame_allocator
+            .as_ref()
+            .unwrap()
+            .retained_slab_count(),
+        0
+    );
+    assert_eq!(
+        ctx_mut.m_logical_flushes[0]
+            .m_draw_list
+            .retained_chunk_count(),
+        0
+    );
+
+    // 3. Clipped-draw culling: 10,000 draws outside the active clip must allocate ZERO arena slabs,
+    //    AND 20,000 draws under a non-empty-bounds empty-tessellation clip (two Move/Close contours)
+    //    must stay bounded to at most the single initial slab instead of growing unboundedly.
+    let mut cull_ctx = RenderContext::from_impl(Box::new(ClockwiseAtomicCaptureBackend::new(
+        Rc::new(RefCell::new(Capture::default())),
+    )));
+    let cull_ctx_mut = unsafe { Pin::get_unchecked_mut(cull_ctx.as_mut()) };
+    cull_ctx_mut.beginFrameExecutable(&FrameDescriptor {
+        renderTargetWidth: 128,
+        renderTargetHeight: 128,
+        ..Default::default()
+    });
+    let mut clip_raw = RawPath::new();
+    clip_raw.move_to(0.0, 0.0);
+    clip_raw.line_to(16.0, 0.0);
+    clip_raw.line_to(16.0, 16.0);
+    clip_raw.line_to(0.0, 16.0);
+    clip_raw.close();
+    let clip_path = make_rcp(|| RiveRenderPath::new_with_raw_path(FillRule::NonZero, &mut clip_raw));
+    let mut empty_tess_clip_raw = RawPath::new();
+    empty_tess_clip_raw.move_to(0.0, 0.0);
+    empty_tess_clip_raw.close();
+    empty_tess_clip_raw.move_to(100.0, 100.0);
+    empty_tess_clip_raw.close();
+    let empty_tess_clip = make_rcp(|| {
+        RiveRenderPath::new_with_raw_path(FillRule::NonZero, &mut empty_tess_clip_raw)
+    });
+    let mut rect_raw = RawPath::new();
+    rect_raw.move_to(0.0, 0.0);
+    rect_raw.line_to(20.0, 0.0);
+    rect_raw.line_to(20.0, 20.0);
+    rect_raw.line_to(0.0, 20.0);
+    rect_raw.close();
+    let rect_path = make_rcp(|| RiveRenderPath::new_with_raw_path(FillRule::NonZero, &mut rect_raw));
+
+    {
+        let mut renderer = unsafe { RiveRenderer::new(cull_ctx_mut as *mut RenderContext) };
+        renderer.save();
+        unsafe { renderer.clipPath(clip_path.get().cast::<MechanicalRenderPath>()) };
+        let slabs_after_clip = cull_ctx_mut.perFrameAllocator().retained_slab_count();
+        renderer.transform(&Mat2D([1.0, 0.0, 0.0, 1.0, 64.0, 64.0]));
+        for _ in 0..10_000 {
+            unsafe {
+                renderer.drawPath(
+                    rect_path.get().cast::<MechanicalRenderPath>(),
+                    paint.base_ptr(),
+                );
+            }
+        }
+        assert_eq!(
+            cull_ctx_mut.perFrameAllocator().retained_slab_count(),
+            slabs_after_clip,
+            "fully clipped draws must not reserve additional arena slabs"
+        );
+        renderer.restore();
+
+        // Empty-tessellation clip (two Move/Close points with non-empty AABB): the first draw
+        // caches the empty clip in render state so 20,000 overlapping draws allocate zero extra slabs.
+        renderer.save();
+        unsafe { renderer.clipPath(empty_tess_clip.get().cast::<MechanicalRenderPath>()) };
+        for _ in 0..20_000 {
+            unsafe {
+                renderer.drawPath(
+                    rect_path.get().cast::<MechanicalRenderPath>(),
+                    paint.base_ptr(),
+                );
+            }
+        }
+        assert!(
+            cull_ctx_mut.perFrameAllocator().retained_slab_count() <= 1,
+            "empty-tessellation clip must not grow arena slabs across 20,000 draws"
+        );
+        renderer.restore();
+
+        // Repeated save -> clip(empty_tess_clip) -> draw -> restore cycles reuse the same
+        // `ClipElement` with `isEmpty = true`, keeping slab count bounded to <= 1.
+        for _ in 0..20_000 {
+            renderer.save();
+            unsafe { renderer.clipPath(empty_tess_clip.get().cast::<MechanicalRenderPath>()) };
+            unsafe {
+                renderer.drawPath(
+                    rect_path.get().cast::<MechanicalRenderPath>(),
+                    paint.base_ptr(),
+                );
+            }
+            renderer.restore();
+        }
+        assert!(
+            cull_ctx_mut.perFrameAllocator().retained_slab_count() <= 1,
+            "20,000 save/clip(empty)/draw/restore cycles must not grow arena slabs"
+        );
+    }
+    cull_ctx_mut.abortFrameExecutable();
+
+    // 4. `drawImageMeshInstanced` in `atomics` mode under an empty-tessellation clip breaks on
+    //    instance 0 and rewinds the rejected draw instead of allocating 20,000 arena draws.
+    #[repr(C)]
+    struct TestMeshBuffer {
+        base: RenderBuffer,
+    }
+    impl LiteRttiTypeId for TestMeshBuffer {
+        const LITE_RTTI_TYPE_ID: u32 =
+            crate::mechanical_port::source::include::utils::lite_rtti_hpp::CONST_ID(
+                "TestMeshBuffer",
+            );
+    }
+    impl RenderBufferContract for TestMeshBuffer {
+        fn onMap(&mut self) -> *mut core::ffi::c_void {
+            core::ptr::null_mut()
+        }
+        fn onUnmap(&mut self) {}
+    }
+    let make_dummy_buf = |ty: RenderBufferType| -> rcp<RenderBuffer> {
+        let raw = Box::into_raw(Box::new(TestMeshBuffer {
+            base: unsafe {
+                RenderBuffer::new_for_owner::<TestMeshBuffer>(ty, RenderBufferFlags::none, 64)
+            },
+        }));
+        unsafe { rcp::from_ptr(raw.cast::<RenderBuffer>()) }
+    };
+    let dummy_image = make_rcp(|| unsafe { RiveRenderImage::new(make_rcp(|| Texture::new(4, 4))) });
+    let mesh_instances: nux_render_api::ImageMeshInstancesHandle =
+        Rc::new(RefCell::new(nux_render_api::ImageMeshInstancesStorage::new(
+            20_000,
+        )));
+
+    cull_ctx_mut.beginFrameExecutable(&FrameDescriptor {
+        renderTargetWidth: 128,
+        renderTargetHeight: 128,
+        disableRasterOrdering: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        cull_ctx_mut.frameInterlockMode(),
+        gpu::InterlockMode::atomics
+    );
+    {
+        let mut renderer = unsafe { RiveRenderer::new(cull_ctx_mut as *mut RenderContext) };
+        renderer.save();
+        unsafe { renderer.clipPath(empty_tess_clip.get().cast::<MechanicalRenderPath>()) };
+        unsafe {
+            renderer.drawImageMeshInstanced(
+                dummy_image.get().cast::<MechanicalRenderImage>(),
+                ImageSampler::LinearClamp(),
+                make_dummy_buf(RenderBufferType::vertex),
+                make_dummy_buf(RenderBufferType::vertex),
+                make_dummy_buf(RenderBufferType::index),
+                4,
+                6,
+                Some(&mesh_instances),
+            );
+        }
+        assert!(
+            cull_ctx_mut.perFrameAllocator().retained_slab_count() <= 1,
+            "atomics drawImageMeshInstanced under empty clip must break early without growing slabs"
+        );
+        renderer.restore();
+    }
+    cull_ctx_mut.abortFrameExecutable();
+
+    // 5. `DrawUniquePtr::drop` unwind safety: if `releaseRefs()` panics on an arena-owned draw,
+    //    its backing arena allocation is still destroyed and `live_external_owners` decrements so
+    //    `arena.reset()` does not panic or double-abort.
+    #[cfg(panic = "unwind")]
+    {
+        #[repr(C)]
+        struct PanickingArenaDraw {
+            base: gpu::Draw,
+            drop_count: Rc<Cell<usize>>,
+        }
+        impl Drop for PanickingArenaDraw {
+            fn drop(&mut self) {
+                self.drop_count.set(self.drop_count.get() + 1);
+            }
+        }
+        unsafe fn panicking_release_refs(_: *mut gpu::Draw) {
+            panic!("intentional releaseRefs unwind");
+        }
+        let mut unwind_arena = TrivialBlockAllocator::with_capacity_in_bytes(4096);
+        let drop_count = Rc::new(Cell::new(0usize));
+        let mut base = gpu::Draw::new();
+        base.release_refs = panicking_release_refs;
+        let arena_draw = unsafe {
+            DrawUniquePtr::from_arena(
+                &mut unwind_arena,
+                PanickingArenaDraw {
+                    base,
+                    drop_count: Rc::clone(&drop_count),
+                },
+                |owner| core::ptr::addr_of_mut!(owner.base),
+            )
+        };
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            drop(arena_draw);
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(
+            drop_count.get(),
+            1,
+            "arena owner destructor must run even when releaseRefs() panics"
+        );
+        unwind_arena.reset();
     }
 }

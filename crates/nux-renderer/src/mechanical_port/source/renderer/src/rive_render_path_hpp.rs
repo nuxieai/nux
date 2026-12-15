@@ -155,15 +155,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Cached object-space midpoint-fan fill tessellation retained on a static `RiveRenderPath`.
 ///
 /// Keyed by `(mutation_id, scale_octave, directions)` so panning, rotating, and zooming within
-/// a 2x scale octave reuse the object-space spans and contour table without re-running curve
-/// extraction or Wang subdivision. Straight-line-only paths store `scale_octave: None` and stay
+/// a 2x scale octave share immutable pre-compiled logical spans and contours via `Rc` with zero
+/// per-frame cloning or allocation. Straight-line-only paths store `scale_octave: None` and stay
 /// valid across all zoom scales.
-#[derive(Clone)]
 pub(crate) struct CachedFillTessellation {
     pub(crate) mutation_id: u64,
     pub(crate) scale_octave: Option<i16>,
     pub(crate) directions: u8,
-    pub(crate) fill: crate::draw::FillTessellation,
+    pub(crate) spans: Vec<crate::tessellation_relocation::LogicalTessSpan>,
+    pub(crate) contours: Vec<crate::gpu::ContourData>,
+    pub(crate) base_instance: u32,
+    pub(crate) instance_count: u32,
 }
 
 #[repr(C)]
@@ -178,7 +180,7 @@ pub struct RiveRenderPath {
         RefCell<Option<Rc<crate::gr_triangulator::InnerFanTriangulator>>>,
     pub(crate) m_cachedTriangulatorMutationID: Cell<u64>,
     pub(crate) m_triangulatorFirstSightingMutationID: Cell<u64>,
-    pub(crate) m_cachedFillTessellation: RefCell<Option<CachedFillTessellation>>,
+    pub(crate) m_cachedFillTessellation: RefCell<Option<Rc<CachedFillTessellation>>>,
     pub(crate) m_fillFirstSightingMutationID: Cell<u64>,
     #[cfg(test)]
     pub(crate) m_fillCacheHits: Cell<u32>,
