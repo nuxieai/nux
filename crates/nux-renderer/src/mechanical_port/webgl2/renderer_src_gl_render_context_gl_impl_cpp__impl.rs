@@ -1029,6 +1029,7 @@ pub(crate) fn scrubStateAfterOre(context: &mut RenderContextGLImpl) {
         }
         recordGLCommand(GLCommand::ActiveTexture(GL_TEXTURE0));
         invalidateGLState(context);
+        execution.domain().clearOreStateDirty();
     });
 }
 

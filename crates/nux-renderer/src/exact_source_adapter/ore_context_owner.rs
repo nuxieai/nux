@@ -72,6 +72,9 @@ impl ContextApi for OwnedContext {
     fn isRecording(&self) -> bool {
         self.context.borrow().isRecording()
     }
+    fn supportsDirectScriptPasses(&self) -> bool {
+        self.context.borrow().supportsDirectScriptPasses()
+    }
     fn featuresKnown(&self) -> bool {
         self.context.borrow().featuresKnown()
     }

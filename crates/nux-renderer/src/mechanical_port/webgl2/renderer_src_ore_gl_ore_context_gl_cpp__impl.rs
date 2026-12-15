@@ -41,6 +41,7 @@ pub(crate) const PINNED_SOURCE: &str =
 
 fn withCurrentContext<R>(context: &mut ContextGL, callback: impl FnOnce(&mut ContextGL) -> R) -> R {
     let execution = context.executionStamp().clone();
+    execution.domain().markOreStateDirty();
     execution.withCurrent(|| callback(context))
 }
 
@@ -3314,6 +3315,29 @@ mod tests {
 
         drop(canvas);
         drop(context);
+        domain.shutdown();
+    }
+
+    #[test]
+    fn ore_gl_pass_marks_domain_dirty_until_cleared() {
+        let (domain, _state) = execution([]);
+        assert!(!domain.takeOreStateDirty());
+        let mut ctx = context(&domain);
+        assert!(domain.takeOreStateDirty());
+        assert!(!domain.takeOreStateDirty());
+
+        let mut pass = beginRenderPass(&mut ctx, &RenderPassDesc::default(), None)
+            .expect("attachment-free GL pass");
+        assert!(domain.takeOreStateDirty());
+        assert!(!domain.takeOreStateDirty());
+
+        pass.finish();
+        assert!(domain.takeOreStateDirty());
+        domain.clearOreStateDirty();
+        assert!(!domain.takeOreStateDirty());
+
+        drop(pass);
+        drop(ctx);
         domain.shutdown();
     }
 }

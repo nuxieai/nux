@@ -371,6 +371,12 @@ pub trait ContextApi {
     fn isRecording(&self) -> bool {
         false
     }
+    /// True when an immediate (non-recording) ORE context supports direct
+    /// scripted render passes (`GPUCanvas:beginRenderPass`, `Canvas:beginFrame`,
+    /// and `context.target` when `exposesTarget()` is also true).
+    fn supportsDirectScriptPasses(&self) -> bool {
+        false
+    }
     fn featuresKnown(&self) -> bool {
         true
     }

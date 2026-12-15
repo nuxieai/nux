@@ -4223,6 +4223,161 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "compiler")]
+    fn direct_script_pass_context_allows_gpu_canvas_and_target_without_recording() {
+        struct DirectScriptOreContext {
+            inner: crate::vm::upstream_scripting_gpu_features::FakeDeviceContext,
+        }
+
+        #[allow(non_snake_case)]
+        impl nux_ore_metal::context::ContextApi for DirectScriptOreContext {
+            fn contextBase(&self) -> &nux_ore_metal::context::Context {
+                self.inner.contextBase()
+            }
+            fn features(&self) -> nux_ore_metal::types::Features {
+                self.inner.features()
+            }
+            fn lastError(&self) -> String {
+                self.inner.lastError()
+            }
+            fn clearLastError(&self) {
+                self.inner.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.inner.setLastError(message);
+            }
+            fn isRecording(&self) -> bool {
+                false
+            }
+            fn supportsDirectScriptPasses(&self) -> bool {
+                true
+            }
+            fn exposesTarget(&self) -> bool {
+                true
+            }
+            fn makeBuffer(
+                &mut self,
+                desc: &nux_ore_metal::types::BufferDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                self.inner.makeBuffer(desc)
+            }
+            fn makeTexture(
+                &mut self,
+                desc: &nux_ore_metal::types::TextureDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                self.inner.makeTexture(desc)
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &nux_ore_metal::types::TextureViewDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                self.inner.makeTextureViewImpl(desc)
+            }
+            fn makeSampler(
+                &mut self,
+                desc: &nux_ore_metal::types::SamplerDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                self.inner.makeSampler(desc)
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &nux_ore_metal::types::ShaderModuleDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                self.inner.makeShaderModule(desc)
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &nux_ore_metal::types::BindGroupLayoutDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                self.inner.makeBindGroupLayout(desc)
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &nux_ore_metal::types::PipelineDesc<'_>,
+                out_error: Option<&mut String>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                self.inner.makePipeline(desc, out_error)
+            }
+            fn makeBindGroup(
+                &mut self,
+                desc: &nux_ore_metal::types::BindGroupDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                self.inner.makeBindGroup(desc)
+            }
+            fn beginRenderPass(
+                &mut self,
+                desc: &nux_ore_metal::types::RenderPassDesc<'_>,
+                out_error: Option<&mut String>,
+            ) -> Option<Box<dyn nux_ore_metal::render_pass::RenderPassApi>> {
+                self.inner.beginRenderPass(desc, out_error)
+            }
+            fn beginFrame(&mut self, desc: &nux_ore_metal::context::FrameDescriptor) {
+                self.inner.beginFrame(desc);
+            }
+            fn endFrame(&mut self) {
+                self.inner.endFrame();
+            }
+            fn waitForGPU(&mut self) {
+                self.inner.waitForGPU();
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(
+                &mut self,
+                canvas: *mut std::ffi::c_void,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                unsafe { self.inner.wrapCanvasTexture(canvas) }
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                texture: *mut std::ffi::c_void,
+                width: u32,
+                height: u32,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                unsafe { self.inner.wrapRiveTexture(texture, width, height) }
+            }
+            fn shaderTarget(&self) -> nux_ore_metal::context::ShaderTarget {
+                self.inner.shaderTarget()
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let mut factory = nux_render_api::PersistentFactory::new(RoutedTestFactory {
+            inner: nux_render_api::RecordingFactory::new(),
+            ore: Some(Rc::new(RefCell::new(DirectScriptOreContext {
+                inner: crate::vm::upstream_scripting_gpu_features::FakeDeviceContext::new(
+                    nux_ore_metal::types::Features::default(),
+                ),
+            }))),
+            canvas_host: None,
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let canvas =
+            ore::Canvas::create(vm.lua(), RendererBindings::for_lua(vm.lua()).unwrap(), 0, 0)
+                .unwrap();
+        vm.lua().globals().set("canvas", canvas).unwrap();
+
+        // Direct pass context passes the recorder gate and reaches descriptor validation.
+        let error = vm
+            .eval_bytecode::<()>(
+                "direct_pass_reaches_descriptor_validation",
+                &compile_source("canvas:beginRenderPass({})"),
+            )
+            .expect_err("empty descriptor still fails validation");
+        assert!(
+            error
+                .to_string()
+                .contains("beginRenderPass: descriptor must include at least one color attachment"),
+            "{error}",
+        );
+
+        // context.target is exposed when supportsDirectScriptPasses() && exposesTarget().
+        let target = ore::target_userdata(vm.lua()).unwrap();
+        assert!(target.is_some());
+    }
+
+    #[test]
     fn gpu_buffer_write_range_is_validated_before_source_copy() {
         assert_eq!(
             checked_gpu_buffer_write_range(4, 12, 16).expect("exact range"),

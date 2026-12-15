@@ -11,7 +11,7 @@ pub(crate) fn target_userdata(lua: &Lua) -> Result<Option<AnyUserData>> {
     };
     {
         let ctx = context.safe_borrow()?;
-        if !ctx.isRecording() || !ctx.exposesTarget() {
+        if (!ctx.isRecording() && !ctx.supportsDirectScriptPasses()) || !ctx.exposesTarget() {
             return Ok(None);
         }
     }

@@ -687,15 +687,18 @@ fn canvas_begin_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         }
         this.bindings.clone()
     };
-    let recording = with_lent_vm_result(vm, || {
+    let can_begin = with_lent_vm_result(vm, || {
         Ok(match bindings.ore_context() {
-            Some(context) => crate::SafeRefCell::safe_borrow(&*context)
-                .map_err(Error::into_host)?
-                .isRecording(),
+            Some(context) => {
+                let ctx = crate::SafeRefCell::safe_borrow(&*context).map_err(Error::into_host)?;
+                ctx.isRecording()
+                    || (ctx.supportsDirectScriptPasses()
+                        && bindings.canvas_content_host().is_some())
+            }
             None => false,
         })
     })?;
-    if !recording {
+    if !can_begin {
         return Err(
             Error::runtime("Canvas:beginFrame() requires the deferred recorder").into_host(),
         );
@@ -737,7 +740,7 @@ fn canvas_begin_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     let (renderer_ud, renderer_cell) =
         ScriptedRenderer::create_canvas_userdata_vm(vm, None, bindings.clone())?;
     let frame = with_lent_vm_result(vm, || {
-        let frame = if let Some(host) = bindings.deferred_canvas_host() {
+        let frame = if let Some(host) = bindings.canvas_content_host() {
             let renderer = crate::SafeRefCell::safe_borrow_mut(&*host)
                 .map_err(Error::into_host)?
                 .begin_canvas_content(Rc::clone(&canvas), clear_color);

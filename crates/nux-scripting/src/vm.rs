@@ -164,6 +164,11 @@ impl<F: RenderFactory> RenderFactory for RoutedTestFactory<F> {
             .clone()
             .or_else(|| self.inner.deferred_canvas_host())
     }
+    fn canvas_content_host(&mut self) -> Option<nux_render_api::DeferredCanvasHostHandle> {
+        self.canvas_host
+            .clone()
+            .or_else(|| self.inner.canvas_content_host())
+    }
     fn make_render_buffer(
         &mut self,
         kind: nux_render_api::RenderBufferType,

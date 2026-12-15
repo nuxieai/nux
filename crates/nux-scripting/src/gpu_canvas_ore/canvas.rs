@@ -364,11 +364,13 @@ pub(super) fn check_begin_pass(lua: &Lua, type_name: &str) -> Result<OreContextH
             "{type_name}:beginRenderPass() requires a GPU context"
         ))
     })?;
-    if !crate::SafeRefCell::safe_borrow(&*context)?.isRecording() {
+    let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
+    if !ctx.isRecording() && !ctx.supportsDirectScriptPasses() {
         return Err(Error::runtime(format!(
             "{type_name}:beginRenderPass() requires the deferred recorder"
         )));
     }
+    drop(ctx);
     Ok(context)
 }
 pub(super) fn begin_pass(

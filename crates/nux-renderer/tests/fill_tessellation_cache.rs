@@ -140,3 +140,81 @@ fn reused_stroke_preparation_scratch_isolates_consecutive_strokes_on_metal() {
     assert!(pixel_at(&pixels, width, 70, 90)[1] > 200);
     assert_eq!(pixel_at(&pixels, width, 55, 55), [0, 0, 0, 255]);
 }
+
+#[test]
+fn nested_render_canvas_suspend_and_resume_preserves_pixels_and_clip_on_metal() {
+    use nux_render_api::{BlendMode, ImageSampler};
+
+    let size = 64u32;
+    let mut factory = NativeMetalFactory::new(size, size).expect("open native Metal factory");
+
+    let mut outer = factory
+        .make_render_canvas(size, size)
+        .expect("outer RenderCanvas");
+    let mut inner = factory
+        .make_render_canvas(size, size)
+        .expect("inner RenderCanvas");
+
+    let left_rect = factory.make_render_path(make_rect_raw_path(32.0, 64.0), FillRule::NonZero);
+    let mut right_clip_raw = RawPath::new();
+    right_clip_raw.move_to(32.0, 0.0);
+    right_clip_raw.line_to(64.0, 0.0);
+    right_clip_raw.line_to(64.0, 64.0);
+    right_clip_raw.line_to(32.0, 64.0);
+    right_clip_raw.close();
+    let right_clip = factory.make_render_path(right_clip_raw, FillRule::NonZero);
+
+    let mut red = factory.make_render_paint();
+    red.style(RenderPaintStyle::Fill);
+    red.color(0xffff_0000);
+
+    // 1. Begin outer canvas, paint left half red, push save + right-half clip, then suspend.
+    let mut outer_frame = outer.begin_frame(0xff00_0000).expect("begin outer canvas");
+    outer_frame
+        .renderer()
+        .draw_path(left_rect.as_ref(), red.as_ref());
+    outer_frame.renderer().save();
+    outer_frame.renderer().clip_path(right_clip.as_ref());
+    outer_frame.suspend_pass().expect("suspend outer canvas");
+
+    // 2. While outer is suspended, render solid blue into inner canvas and finish it.
+    let inner_frame = inner.begin_frame(0xff00_00ff).expect("begin inner canvas");
+    inner_frame.finish().expect("finish inner canvas");
+
+    // 3. Resume outer canvas preserving the red left half and active right-half clip,
+    //    then draw the full-size blue inner image through the still-active clip.
+    outer_frame.resume_pass().expect("resume outer canvas");
+    let inner_image = inner.render_image();
+    outer_frame.renderer().draw_image(
+        Some(inner_image.as_ref()),
+        ImageSampler::default(),
+        BlendMode::SrcOver,
+        1.0,
+    );
+    outer_frame.renderer().restore();
+    outer_frame.finish().expect("finish outer canvas");
+
+    // 4. Composite outer onto Metal screen target and read back pixels.
+    let outer_image = outer.render_image();
+    let mut screen = factory.begin_frame(0xff00_0000).expect("begin Metal frame");
+    screen.draw_image(
+        Some(outer_image.as_ref()),
+        ImageSampler::default(),
+        BlendMode::SrcOver,
+        1.0,
+    );
+    let pixels = screen.finish().expect("finish Metal frame");
+
+    // Left half preserved red (protected by resumed right-half clip and preserve load action).
+    let left = pixel_at(&pixels, size, 16, 32);
+    assert!(
+        left[0] > 240 && left[1] < 15 && left[2] < 15 && left[3] == 255,
+        "expected preserved red on left half, got {left:?}"
+    );
+    // Right half received blue from inner canvas composited onto resumed outer canvas.
+    let right = pixel_at(&pixels, size, 48, 32);
+    assert!(
+        right[2] > 240 && right[0] < 15 && right[1] < 15 && right[3] == 255,
+        "expected composited blue on right half, got {right:?}"
+    );
+}

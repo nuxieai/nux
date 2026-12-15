@@ -3066,6 +3066,22 @@ pub trait RenderCanvasFrame: Renderer {
         }
         self.finish()
     }
+
+    /// Flushes and suspends this offscreen canvas pass so a nested offscreen
+    /// canvas or direct GPU pass can execute on the same context while keeping
+    /// this frame's `Renderer` save/transform/clip stack alive.
+    fn suspend_pass(&mut self) -> Result<(), RenderCanvasError> {
+        Err(RenderCanvasError::new(
+            "this canvas frame does not support mid-frame suspend",
+        ))
+    }
+
+    /// Reopens a suspended offscreen canvas pass preserving its prior pixels.
+    fn resume_pass(&mut self) -> Result<(), RenderCanvasError> {
+        Err(RenderCanvasError::new(
+            "this canvas frame does not support mid-frame resume",
+        ))
+    }
 }
 
 /// HostFrameSink::canvasFlushResources without the canvas-owned target.
