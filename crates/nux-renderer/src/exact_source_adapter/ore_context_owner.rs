@@ -75,6 +75,12 @@ impl ContextApi for OwnedContext {
     fn supportsDirectScriptPasses(&self) -> bool {
         self.context.borrow().supportsDirectScriptPasses()
     }
+    fn validateRecordedRenderPass(
+        &self,
+        desc: &nux_ore_metal::types::RenderPassDesc<'_>,
+    ) -> Result<(), String> {
+        self.context.borrow().validateRecordedRenderPass(desc)
+    }
     fn featuresKnown(&self) -> bool {
         self.context.borrow().featuresKnown()
     }
