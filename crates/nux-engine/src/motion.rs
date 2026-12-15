@@ -1403,12 +1403,25 @@ impl MotionTable {
         self.running_prop_transitions.len()
     }
 
-    /// Cancels any active property transition targeting `(target, property)` without
-    /// disturbing transitions running on other nodes or properties.
+    /// Cancels any active property transition targeting `(target, property)` (normalizing
+    /// alternate transform axis aliases) without disturbing unrelated transitions.
+    /// Returns `true` if at least one active transition was canceled.
     #[inline]
-    pub fn cancel_property_transition(&mut self, target: NodeIdx, property: u16) {
-        self.running_prop_transitions
-            .retain(|tr| !(tr.target == target && tr.property == property));
+    pub fn cancel_property_transition(&mut self, target: NodeIdx, property: u16) -> bool {
+        #[inline]
+        const fn canonical_transition_property(property: u16) -> u16 {
+            match property {
+                crate::scene::PROP_NODE_X_ALT => crate::scene::PROP_NODE_X,
+                crate::scene::PROP_NODE_Y_ALT => crate::scene::PROP_NODE_Y,
+                other => other,
+            }
+        }
+        let canonical = canonical_transition_property(property);
+        let before = self.running_prop_transitions.len();
+        self.running_prop_transitions.retain(|tr| {
+            !(tr.target == target && canonical_transition_property(tr.property) == canonical)
+        });
+        self.running_prop_transitions.len() != before
     }
 
     /// Create a motion definition part (`LinearAnimation`, `KeyedObject`, `KeyFrame*`,
