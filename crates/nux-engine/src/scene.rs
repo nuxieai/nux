@@ -1655,9 +1655,10 @@ impl Scene {
 
     /// Direct non-transition numeric property write for 120Hz editor scrubbing.
     ///
-    /// Resolves `target`, cancels any running `PropertyTransition` on `(target, property)`
-    /// without affecting unrelated transitions, and writes directly via `apply_property`
-    /// with zero command-buffer allocation and zero layout/step work.
+    /// Validates `(target, property)` accepts a numeric value before canceling any
+    /// running `PropertyTransition` on `(target, property)` (including X/Y aliases),
+    /// then writes directly via `apply_property` with zero command-buffer allocation
+    /// and zero layout/step work.
     pub fn set_property_number_immediate(
         &mut self,
         target: ObjectRef,
@@ -1670,15 +1671,20 @@ impl Scene {
         let Some(idx) = self.resolve_ref(target) else {
             return false;
         };
-        self.motions.cancel_property_transition(idx, property);
-        self.apply_property(idx, property, BorrowedValue::Number(value))
+        let tk = self.tree.schema_type_key(idx);
+        let val = BorrowedValue::Number(value);
+        if validate_property_value(tk, property, &val).is_err() {
+            return false;
+        }
+        let canceled = self.motions.cancel_property_transition(idx, property);
+        self.apply_property(idx, property, val) || canceled
     }
 
     /// Direct non-transition color property write for 120Hz editor scrubbing.
     ///
-    /// Resolves `target`, cancels any running `PropertyTransition` on `(target, property)`
-    /// without affecting unrelated transitions, and writes directly via `apply_property`
-    /// with zero command-buffer allocation and zero layout/step work.
+    /// Validates `(target, property)` accepts a color value before canceling any
+    /// running `PropertyTransition` on `(target, property)`, then writes directly
+    /// via `apply_property` with zero command-buffer allocation and zero layout/step work.
     pub fn set_property_color_immediate(
         &mut self,
         target: ObjectRef,
@@ -1688,8 +1694,13 @@ impl Scene {
         let Some(idx) = self.resolve_ref(target) else {
             return false;
         };
-        self.motions.cancel_property_transition(idx, property);
-        self.apply_property(idx, property, BorrowedValue::Color(color))
+        let tk = self.tree.schema_type_key(idx);
+        let val = BorrowedValue::Color(color);
+        if validate_property_value(tk, property, &val).is_err() {
+            return false;
+        }
+        let canceled = self.motions.cancel_property_transition(idx, property);
+        self.apply_property(idx, property, val) || canceled
     }
 
     /// Host driver write (`SceneWriter::set_unsigned`).
@@ -10688,7 +10699,33 @@ mod tests {
         scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 90.0);
         assert_eq!(scene.motions.active_property_transition_count(), 2);
 
-        // Immediate numeric scrub writes X directly, cancels ONLY X's transition, and never starts a new one.
+        // Incompatible value kind must return false WITHOUT canceling running transitions!
+        assert!(!scene.set_property_color_immediate(ObjectRef::Id(1), PROP_NODE_X, 0xFFFF_0000));
+        assert!(!scene.set_property_number_immediate(
+            ObjectRef::Id(6),
+            PROP_SOLID_COLOR_VALUE,
+            1.0,
+        ));
+        assert_eq!(scene.motions.active_property_transition_count(), 2);
+
+        // Immediate numeric scrub writing the CURRENT displayed value still cancels X's transition.
+        assert!(scene.set_property_number_immediate(ObjectRef::Id(1), PROP_NODE_X, 10.0));
+        assert_eq!(scene.motions.active_property_transition_count(), 1);
+
+        // Start X transition again, then verify PROP_NODE_X_ALT alias (key 9) on a node supporting it
+        // cancels the PROP_NODE_X (key 13) transition on the same axis.
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 90.0);
+        assert_eq!(scene.motions.active_property_transition_count(), 2);
+        assert!(
+            scene
+                .motions
+                .cancel_property_transition(box_idx, PROP_NODE_X_ALT)
+        );
+        assert_eq!(scene.motions.active_property_transition_count(), 1);
+
+        // Restart X transition and scrub via PROP_NODE_X to 75.0: writes directly, cancels ONLY X.
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 90.0);
+        assert_eq!(scene.motions.active_property_transition_count(), 2);
         assert!(scene.set_property_number_immediate(ObjectRef::Id(1), PROP_NODE_X, 75.0));
         assert!((scene.transforms.x[box_idx.as_usize()] - 75.0).abs() < 1e-4);
         assert_eq!(scene.motions.active_property_transition_count(), 1);
