@@ -119,6 +119,7 @@ impl Drop for RenderPassGLState {
         // The C++ destructor calls finish only for a live, unfinished pass.
         if !nux_ore_metal::render_pass_is_finished(&self.base) && self.rust_execution.is_some() {
             let execution = self.executionStamp().clone();
+            execution.domain().markOreStateDirty();
             if execution
                 .withDeleteCurrent(|| super::ore_render_pass_gl_impl::finish(self))
                 .is_none()
@@ -148,6 +149,7 @@ impl RenderPassGLInner {
 
     fn withCurrentState<R>(&self, callback: impl FnOnce(&mut RenderPassGLState) -> R) -> R {
         let execution = self.state.borrow().executionStamp().clone();
+        execution.domain().markOreStateDirty();
         execution.withCurrent(|| callback(&mut self.state.borrow_mut()))
     }
 }

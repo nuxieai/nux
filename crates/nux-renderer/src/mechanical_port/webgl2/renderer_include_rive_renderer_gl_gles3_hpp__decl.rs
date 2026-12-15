@@ -727,6 +727,7 @@ struct GLExecutionDomainInner {
     finalReleaseExecutionDomain:
         RefCell<Option<nux_ore_metal::gpu_resource::ResourceFinalReleaseExecutionDomain>>,
     drainingFinalReleases: Cell<bool>,
+    oreStateDirty: Cell<bool>,
 }
 
 /// Thread-affine lifetime root shared by RenderContextGLImpl, ContextGL, GL
@@ -906,6 +907,7 @@ impl GLExecutionDomain {
             finalReleaseDrain: RefCell::new(None),
             finalReleaseExecutionDomain: RefCell::new(None),
             drainingFinalReleases: Cell::new(false),
+            oreStateDirty: Cell::new(false),
         }));
         domain.installFinalReleaseDrain(
             nux_ore_metal::gpu_resource::ResourceFinalReleaseDrain::new(),
@@ -938,6 +940,18 @@ impl GLExecutionDomain {
 
     pub(crate) fn isOwnerThread(&self) -> bool {
         self.0.ownerThread == std::thread::current().id()
+    }
+
+    pub(crate) fn markOreStateDirty(&self) {
+        self.0.oreStateDirty.set(true);
+    }
+
+    pub(crate) fn takeOreStateDirty(&self) -> bool {
+        self.0.oreStateDirty.replace(false)
+    }
+
+    pub(crate) fn clearOreStateDirty(&self) {
+        self.0.oreStateDirty.set(false);
     }
 
     pub(crate) fn stamp(&self) -> GLExecutionStamp {

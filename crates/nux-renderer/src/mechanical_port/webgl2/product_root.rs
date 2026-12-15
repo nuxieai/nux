@@ -36,6 +36,7 @@ pub(crate) struct WebGl2ProductBackend {
     frame_number: u64,
     active_frame: bool,
     screen_suspended: bool,
+    internal_resources_unbound: bool,
     last_frame_mode: RenderMode,
     adapter_name: String,
 }
@@ -82,6 +83,7 @@ impl WebGl2ProductBackend {
             frame_number: 0,
             active_frame: false,
             screen_suspended: false,
+            internal_resources_unbound: false,
             last_frame_mode: RenderMode::RasterOrdering,
             adapter_name,
         })
@@ -104,6 +106,16 @@ impl WebGl2ProductBackend {
 
     fn execution_domain(&mut self) -> GLExecutionDomain {
         self.implementation_mut().rust_execution.domain().clone()
+    }
+
+    fn prepare_for_2d_gl(&mut self) {
+        if self.execution_domain().takeOreStateDirty() {
+            self.implementation_mut().scrubStateAfterOre();
+            self.internal_resources_unbound = false;
+        } else if self.internal_resources_unbound {
+            self.implementation_mut().invalidateGLState();
+            self.internal_resources_unbound = false;
+        }
     }
 
     fn gpu_canvas_mut(&mut self) -> Result<&mut ExactGpuCanvas<super::ContextGL>, GpuCanvasError> {
@@ -174,6 +186,7 @@ impl WebGl2ProductBackend {
             ));
         }
         if !self.screen_suspended {
+            self.prepare_for_2d_gl();
             let resources = FlushResources {
                 renderTarget: self.target.get().cast(),
                 externalCommandBuffer: std::ptr::null_mut(),
@@ -185,6 +198,7 @@ impl WebGl2ProductBackend {
             }
         }
         self.implementation_mut().unbindGLInternalResources();
+        self.internal_resources_unbound = true;
         if readback {
             unsafe { &mut *self.target.get() }.bindDestinationFramebuffer(GL_READ_FRAMEBUFFER);
         }
@@ -218,10 +232,15 @@ impl ExactSourceBackend for WebGl2ProductBackend {
                 "exact WebGL2 context already has an active frame".into(),
             ));
         }
-        // finish_frame_inner releases the shared context's texture bindings.
-        // Restore the persistent tessellation/gradient/feather textures even
-        // when this frame reuses their allocations instead of resizing them.
-        self.implementation_mut().invalidateGLState();
+        // finish_frame_inner releases the shared context's texture bindings,
+        // and inline ORE passes may have mutated GL units or FBO/VAO state.
+        // Scrub after ORE or restore persistent textures before starting 2D.
+        if self.execution_domain().takeOreStateDirty() {
+            self.implementation_mut().scrubStateAfterOre();
+        } else {
+            self.implementation_mut().invalidateGLState();
+        }
+        self.internal_resources_unbound = false;
         let mut descriptor = FrameDescriptor {
             renderTargetWidth: self.width,
             renderTargetHeight: self.height,
@@ -257,6 +276,7 @@ impl ExactSourceBackend for WebGl2ProductBackend {
         if !self.active_frame || self.screen_suspended {
             return Ok(false);
         }
+        self.prepare_for_2d_gl();
         let resources = FlushResources {
             renderTarget: self.target.get().cast(),
             externalCommandBuffer: std::ptr::null_mut(),
@@ -276,7 +296,12 @@ impl ExactSourceBackend for WebGl2ProductBackend {
         if !self.active_frame || !self.screen_suspended {
             return Ok(());
         }
-        self.implementation_mut().invalidateGLState();
+        if self.execution_domain().takeOreStateDirty() {
+            self.implementation_mut().scrubStateAfterOre();
+        } else {
+            self.implementation_mut().invalidateGLState();
+        }
+        self.internal_resources_unbound = false;
         let mut descriptor = FrameDescriptor {
             renderTargetWidth: self.width,
             renderTargetHeight: self.height,
@@ -326,7 +351,20 @@ impl ExactSourceBackend for WebGl2ProductBackend {
     }
 
     fn after_deferred_ore_frame(&mut self) {
-        self.implementation_mut().invalidateGLState();
+        self.implementation_mut().scrubStateAfterOre();
+        self.internal_resources_unbound = false;
+    }
+
+    fn prepare_for_2d_begin(&mut self) {
+        self.prepare_for_2d_gl();
+    }
+
+    fn prepare_for_2d_flush(&mut self) {
+        self.prepare_for_2d_gl();
+    }
+
+    fn on_scrubbed_state_after_ore(&mut self) {
+        self.internal_resources_unbound = false;
     }
 
     fn gpu_canvas_shader_profile(&self) -> GpuCanvasShaderProfile {
@@ -379,7 +417,8 @@ impl ExactSourceBackend for WebGl2ProductBackend {
             gpu_canvas.end_frame();
             result
         };
-        self.implementation_mut().invalidateGLState();
+        self.implementation_mut().scrubStateAfterOre();
+        self.internal_resources_unbound = false;
         result
     }
 }

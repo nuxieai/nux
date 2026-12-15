@@ -363,6 +363,10 @@ impl RenderCanvasContract for NativeMetalRenderCanvas {
             renderer,
             source: rcp::copy_ctor(source),
             execution_guard: Rc::clone(execution_guard),
+            width,
+            height,
+            mode,
+            suspended: false,
         }))
     }
 }
@@ -371,6 +375,10 @@ struct NativeMetalRenderCanvasFrame {
     renderer: ExactSourceRendererAdapter,
     source: rcp<RenderCanvas>,
     execution_guard: Rc<RefCell<MechanicalRenderContext>>,
+    width: u32,
+    height: u32,
+    mode: nux_render_api::RenderCanvasFrameMode,
+    suspended: bool,
 }
 
 impl RenderCanvasFrame for NativeMetalRenderCanvasFrame {
@@ -379,8 +387,11 @@ impl RenderCanvasFrame for NativeMetalRenderCanvasFrame {
     }
 
     fn finish(self: Box<Self>) -> Result<(), RenderCanvasError> {
+        if self.suspended {
+            return Ok(());
+        }
         let mut mechanical = self.execution_guard.borrow_mut();
-        // SAFETY: the canvas frame retains this nonnull exact source owner and
+        // SAFETY: the canvas frame retains this nonnull source owner and
         // is the sole owner allowed to finish its begun frame.
         mechanical
             .finish_canvas(unsafe { &mut *self.source.get() })
@@ -391,9 +402,50 @@ impl RenderCanvasFrame for NativeMetalRenderCanvasFrame {
         self: Box<Self>,
         resources: nux_render_api::RenderCanvasFlushResources,
     ) -> Result<(), RenderCanvasError> {
+        if self.suspended {
+            return Ok(());
+        }
         let mut mechanical = self.execution_guard.borrow_mut();
         unsafe { mechanical.finish_canvas_with_resources(&mut *self.source.get(), resources) }
             .map_err(|error| RenderCanvasError::new(error.to_string()))
+    }
+
+    fn suspend_pass(&mut self) -> Result<(), RenderCanvasError> {
+        if self.suspended {
+            return Ok(());
+        }
+        let mut mechanical = self.execution_guard.borrow_mut();
+        // SAFETY: the canvas frame retains this nonnull source owner and owns the active pass.
+        mechanical
+            .finish_canvas(unsafe { &mut *self.source.get() })
+            .map_err(|error| RenderCanvasError::new(error.to_string()))?;
+        self.suspended = true;
+        Ok(())
+    }
+
+    fn resume_pass(&mut self) -> Result<(), RenderCanvasError> {
+        if !self.suspended {
+            return Ok(());
+        }
+        let mut mechanical = self.execution_guard.borrow_mut();
+        let mut descriptor = FrameDescriptor {
+            renderTargetWidth: self.width,
+            renderTargetHeight: self.height,
+            clearColor: 0,
+            loadAction: crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::LoadAction::preserveRenderTarget,
+            msaaSampleCount: self.mode.msaa_sample_count,
+            disableRasterOrdering: self.mode.disable_raster_ordering,
+            clockwiseFillOverride: self.mode.clockwise_fill_override,
+            inkbleedOverride: self.mode.inkbleed,
+            ..FrameDescriptor::default()
+        };
+        if mechanical.uses_deterministic_validation_thresholds() {
+            descriptor.triangulationThresholds.frameBudgetMs = f32::INFINITY;
+        }
+        let context = unsafe { Pin::get_unchecked_mut(mechanical.render_context_mut()) };
+        context.beginFrameExecutable(&descriptor);
+        self.suspended = false;
+        Ok(())
     }
 }
 

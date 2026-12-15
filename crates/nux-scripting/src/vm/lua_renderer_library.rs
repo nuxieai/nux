@@ -189,6 +189,11 @@ impl RendererBindings {
             .try_with_factory(|factory| factory.deferred_canvas_host())
             .flatten()
     }
+    pub(crate) fn canvas_content_host(&self) -> Option<DeferredCanvasHostHandle> {
+        self.render_context
+            .try_with_factory(|factory| factory.canvas_content_host())
+            .flatten()
+    }
     pub(crate) fn route_to_import_factory(&self, factory: &mut dyn RenderFactory) {
         self.render_context.adopt(factory);
         if self.render_context_is_late_bound()

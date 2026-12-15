@@ -510,6 +510,16 @@ pub(crate) trait ExactSourceBackend: 'static {
     /// an otherwise active presentation frame.
     fn after_deferred_ore_frame(&mut self) {}
 
+    /// Ensures backend graphics state is ready before beginning a 2D pass.
+    fn prepare_for_2d_begin(&mut self) {}
+
+    /// Ensures backend graphics state is scrubbed after any inline ORE pass
+    /// before flushing a 2D pass.
+    fn prepare_for_2d_flush(&mut self) {}
+
+    /// Invoked after `RenderContext::scrubStateAfterOreExecutable` completes.
+    fn on_scrubbed_state_after_ore(&mut self) {}
+
     fn gpu_canvas_shader_profile(&self) -> GpuCanvasShaderProfile {
         GpuCanvasShaderProfile::WebGpu
     }
@@ -836,6 +846,7 @@ impl<B: ExactSourceBackend> Factory for ExactSourceFactoryCore<B> {
     }
     fn scrub_state_after_ore(&mut self) {
         self.with_context(RenderContext::scrubStateAfterOreExecutable);
+        self.backend.borrow_mut().on_scrubbed_state_after_ore();
     }
     fn gpu_canvas_shader_profile(&self) -> GpuCanvasShaderProfile {
         self.backend.borrow().gpu_canvas_shader_profile()
@@ -1190,6 +1201,7 @@ impl<B: ExactSourceBackend> RenderCanvasContract for ExactSourceCanvasBacking<B>
     ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
         let renderer = {
             let mut backend = self.backend.borrow_mut();
+            backend.prepare_for_2d_begin();
             let context = unsafe { Pin::get_unchecked_mut(backend.context_mut()) };
             context.beginFrameExecutable(&FrameDescriptor {
                 renderTargetWidth: self.width(),
@@ -1208,6 +1220,8 @@ impl<B: ExactSourceBackend> RenderCanvasContract for ExactSourceCanvasBacking<B>
             source: rcp::copy_ctor(&self.source),
             backend: Rc::clone(&self.backend),
             resource_domain: self.resource_domain.clone(),
+            mode,
+            suspended: false,
         }))
     }
 }
@@ -1217,6 +1231,8 @@ struct ExactSourceRenderCanvasFrame<B: ExactSourceBackend> {
     source: rcp<SourceRenderCanvas>,
     backend: Rc<RefCell<B>>,
     resource_domain: RenderResourceDomain,
+    mode: nux_render_api::RenderCanvasFrameMode,
+    suspended: bool,
 }
 
 impl<B: ExactSourceBackend> RenderCanvasFrame for ExactSourceRenderCanvasFrame<B> {
@@ -1232,7 +1248,11 @@ impl<B: ExactSourceBackend> RenderCanvasFrame for ExactSourceRenderCanvasFrame<B
         self: Box<Self>,
         resources: nux_render_api::RenderCanvasFlushResources,
     ) -> Result<(), RenderCanvasError> {
+        if self.suspended {
+            return Ok(());
+        }
         let mut backend = self.backend.borrow_mut();
+        backend.prepare_for_2d_flush();
         let context = unsafe { Pin::get_unchecked_mut(backend.context_mut()) };
         // SAFETY: this frame retains the nonnull source canvas returned by the
         // same context and has exclusive finish ownership of the active frame.
@@ -1249,6 +1269,53 @@ impl<B: ExactSourceBackend> RenderCanvasFrame for ExactSourceRenderCanvasFrame<B
                 true,
             );
         }
+        Ok(())
+    }
+
+    fn suspend_pass(&mut self) -> Result<(), RenderCanvasError> {
+        if self.suspended {
+            return Ok(());
+        }
+        let mut backend = self.backend.borrow_mut();
+        backend.prepare_for_2d_flush();
+        let context = unsafe { Pin::get_unchecked_mut(backend.context_mut()) };
+        // SAFETY: this frame retains the nonnull source canvas and owns the active pass.
+        let canvas = unsafe { &mut *self.source.get() };
+        unsafe {
+            context.finishRenderCanvasWithResourcesExecutable(
+                canvas,
+                crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::FlushResources::default(),
+                true,
+            );
+        }
+        self.suspended = true;
+        Ok(())
+    }
+
+    fn resume_pass(&mut self) -> Result<(), RenderCanvasError> {
+        if !self.suspended {
+            return Ok(());
+        }
+        let mut backend = self.backend.borrow_mut();
+        backend.prepare_for_2d_begin();
+        // SAFETY: this frame retains the nonnull source canvas for its lifetime.
+        let (width, height) = unsafe {
+            let canvas = &*self.source.get();
+            (canvas.width(), canvas.height())
+        };
+        let context = unsafe { Pin::get_unchecked_mut(backend.context_mut()) };
+        context.beginFrameExecutable(&FrameDescriptor {
+            renderTargetWidth: width,
+            renderTargetHeight: height,
+            clearColor: 0,
+            loadAction: crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::LoadAction::preserveRenderTarget,
+            msaaSampleCount: self.mode.msaa_sample_count,
+            disableRasterOrdering: self.mode.disable_raster_ordering,
+            clockwiseFillOverride: self.mode.clockwise_fill_override,
+            inkbleedOverride: self.mode.inkbleed,
+            ..FrameDescriptor::default()
+        });
+        self.suspended = false;
         Ok(())
     }
 }
