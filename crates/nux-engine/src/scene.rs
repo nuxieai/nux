@@ -10694,10 +10694,11 @@ mod tests {
         let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
         let color_slot = scene.command_slot(6).expect("color slot");
 
-        // Start a transition on Y (unrelated property) and on X (same property we will scrub).
+        // Start transitions on Y (unrelated), X (numeric), and solid color (non-reducible color).
         scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_Y, 120.0);
         scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 90.0);
-        assert_eq!(scene.motions.active_property_transition_count(), 2);
+        scene.set_driver_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00);
+        assert_eq!(scene.motions.active_property_transition_count(), 3);
 
         // Incompatible value kind must return false WITHOUT canceling running transitions!
         assert!(!scene.set_property_color_immediate(ObjectRef::Id(1), PROP_NODE_X, 0xFFFF_0000));
@@ -10706,31 +10707,47 @@ mod tests {
             PROP_SOLID_COLOR_VALUE,
             1.0,
         ));
-        assert_eq!(scene.motions.active_property_transition_count(), 2);
+        assert_eq!(scene.motions.active_property_transition_count(), 3);
 
         // Immediate numeric scrub writing the CURRENT displayed value still cancels X's transition.
         assert!(scene.set_property_number_immediate(ObjectRef::Id(1), PROP_NODE_X, 10.0));
-        assert_eq!(scene.motions.active_property_transition_count(), 1);
-
-        // Start X transition again, then verify PROP_NODE_X_ALT alias (key 9) on a node supporting it
-        // cancels the PROP_NODE_X (key 13) transition on the same axis.
-        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 90.0);
         assert_eq!(scene.motions.active_property_transition_count(), 2);
+
+        // Start X transition again, then verify PROP_NODE_X_ALT alias (key 9) cancels PROP_NODE_X (key 13).
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 90.0);
+        assert_eq!(scene.motions.active_property_transition_count(), 3);
         assert!(
             scene
                 .motions
                 .cancel_property_transition(box_idx, PROP_NODE_X_ALT)
         );
-        assert_eq!(scene.motions.active_property_transition_count(), 1);
-
-        // Restart X transition and scrub via PROP_NODE_X to 75.0: writes directly, cancels ONLY X.
-        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 90.0);
         assert_eq!(scene.motions.active_property_transition_count(), 2);
+
+        // Standalone spring transition on X must also be canceled by immediate numeric scrub!
+        scene
+            .motions
+            .start_spring_transition(crate::motion::SpringTransition {
+                target: box_idx,
+                property: PROP_NODE_X,
+                from: 10.0,
+                to: 250.0,
+                elapsed: 0.0,
+                duration: 1.0,
+                spring: crate::motion::InterpolatorDef::CubicEase {
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 1.0,
+                    y2: 1.0,
+                },
+            });
+        // Restart X CSS transition too and scrub to 75.0: writes directly, cancels BOTH X transitions.
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 90.0);
+        assert_eq!(scene.motions.active_property_transition_count(), 3);
         assert!(scene.set_property_number_immediate(ObjectRef::Id(1), PROP_NODE_X, 75.0));
         assert!((scene.transforms.x[box_idx.as_usize()] - 75.0).abs() < 1e-4);
-        assert_eq!(scene.motions.active_property_transition_count(), 1);
+        assert_eq!(scene.motions.active_property_transition_count(), 2);
 
-        // Immediate color scrub writes directly even though color has a non-reducible transition.
+        // Immediate color scrub cancels the active color transition and writes directly while Y stays active.
         assert!(scene.set_property_color_immediate(
             ObjectRef::Id(6),
             PROP_SOLID_COLOR_VALUE,
