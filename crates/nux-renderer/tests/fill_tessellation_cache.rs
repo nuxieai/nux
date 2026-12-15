@@ -517,6 +517,84 @@ mod metal_tests {
     }
 }
 
+/// On native (non-WASM) builds with `native-webgpu-experimental`, `nux-renderer`
+/// links against the browser/WASM WebGPU C ABI symbols (`wgpu*`) whose test-only
+/// stubs in `fake_device_test.rs` are `#[cfg(test)]`-gated and unavailable to
+/// external integration test crates. Provide the same never-called linker stubs
+/// here so `clockwise_atomic_split_relocation_and_allocator_invariants_hold`
+/// links and executes under `--features renderer-webgpu,with-rive-tools` on
+/// native hosts without requiring a Dawn C++ library.
+#[cfg(all(feature = "native-webgpu-experimental", not(target_family = "wasm")))]
+mod native_webgpu_link_stubs {
+    use core::ffi::c_void;
+
+    macro_rules! never_called_wgpu {
+        ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+            $(#[no_mangle]
+            unsafe extern "C" fn $name($(_: $arg),*) $(-> $ret)? {
+                unreachable!(concat!(stringify!($name), " is a native WebGPU test-only linker stub"))
+            })*
+        };
+    }
+
+    never_called_wgpu! {
+        wgpuAdapterGetInfo(*mut c_void, *mut c_void) -> u32;
+        wgpuAdapterInfoFreeMembers(*mut c_void);
+        wgpuAdapterRelease(*mut c_void);
+        wgpuBindGroupLayoutAddRef(*mut c_void);
+        wgpuBindGroupLayoutRelease(*mut c_void);
+        wgpuBindGroupRelease(*mut c_void);
+        wgpuBufferAddRef(*mut c_void);
+        wgpuBufferRelease(*mut c_void);
+        wgpuCommandBufferRelease(*mut c_void);
+        wgpuCommandEncoderBeginRenderPass(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuCommandEncoderFinish(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuCommandEncoderRelease(*mut c_void);
+        wgpuDeviceAddRef(*mut c_void);
+        wgpuDeviceCreateBindGroup(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuDeviceCreateBindGroupLayout(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuDeviceCreateBuffer(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuDeviceCreateCommandEncoder(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuDeviceCreatePipelineLayout(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuDeviceCreateRenderPipeline(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuDeviceCreateSampler(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuDeviceCreateShaderModule(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuDeviceCreateTexture(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuDeviceDestroy(*mut c_void);
+        wgpuDeviceGetLimits(*mut c_void, *mut c_void) -> u32;
+        wgpuDeviceHasFeature(*mut c_void, u32) -> u32;
+        wgpuDeviceRelease(*mut c_void);
+        wgpuInstanceRelease(*mut c_void);
+        wgpuPipelineLayoutRelease(*mut c_void);
+        wgpuQueueAddRef(*mut c_void);
+        wgpuQueueRelease(*mut c_void);
+        wgpuQueueSubmit(*mut c_void, usize, *const *mut c_void);
+        wgpuQueueWriteBuffer(*mut c_void, *mut c_void, u64, *const c_void, usize);
+        wgpuQueueWriteTexture(*mut c_void, *const c_void, *const c_void, usize, *const c_void, *const c_void);
+        wgpuRenderPassEncoderDraw(*mut c_void, u32, u32, u32, u32);
+        wgpuRenderPassEncoderDrawIndexed(*mut c_void, u32, u32, u32, i32, u32);
+        wgpuRenderPassEncoderEnd(*mut c_void);
+        wgpuRenderPassEncoderRelease(*mut c_void);
+        wgpuRenderPassEncoderSetBindGroup(*mut c_void, u32, *mut c_void, usize, *const u32);
+        wgpuRenderPassEncoderSetBlendConstant(*mut c_void, *const c_void);
+        wgpuRenderPassEncoderSetIndexBuffer(*mut c_void, *mut c_void, u32, u64, u64);
+        wgpuRenderPassEncoderSetPipeline(*mut c_void, *mut c_void);
+        wgpuRenderPassEncoderSetScissorRect(*mut c_void, u32, u32, u32, u32);
+        wgpuRenderPassEncoderSetStencilReference(*mut c_void, u32);
+        wgpuRenderPassEncoderSetVertexBuffer(*mut c_void, u32, *mut c_void, u64, u64);
+        wgpuRenderPassEncoderSetViewport(*mut c_void, f32, f32, f32, f32, f32, f32);
+        wgpuRenderPipelineRelease(*mut c_void);
+        wgpuSamplerAddRef(*mut c_void);
+        wgpuSamplerRelease(*mut c_void);
+        wgpuShaderModuleRelease(*mut c_void);
+        wgpuTextureAddRef(*mut c_void);
+        wgpuTextureCreateView(*mut c_void, *const c_void) -> *mut c_void;
+        wgpuTextureRelease(*mut c_void);
+        wgpuTextureViewAddRef(*mut c_void);
+        wgpuTextureViewRelease(*mut c_void);
+    }
+}
+
 #[cfg(all(
     feature = "with-rive-tools",
     any(
