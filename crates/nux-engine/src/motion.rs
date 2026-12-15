@@ -1403,6 +1403,14 @@ impl MotionTable {
         self.running_prop_transitions.len()
     }
 
+    /// Cancels any active property transition targeting `(target, property)` without
+    /// disturbing transitions running on other nodes or properties.
+    #[inline]
+    pub fn cancel_property_transition(&mut self, target: NodeIdx, property: u16) {
+        self.running_prop_transitions
+            .retain(|tr| !(tr.target == target && tr.property == property));
+    }
+
     /// Create a motion definition part (`LinearAnimation`, `KeyedObject`, `KeyFrame*`,
     /// `Interpolator`, `AnimationFollow`, `StateMachine`, `Layer`, `State`, `Transition`, `Condition`).
     pub fn create_part(

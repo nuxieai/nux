@@ -1653,6 +1653,45 @@ impl Scene {
         self.apply_property(idx, property, BorrowedValue::Color(color))
     }
 
+    /// Direct non-transition numeric property write for 120Hz editor scrubbing.
+    ///
+    /// Resolves `target`, cancels any running `PropertyTransition` on `(target, property)`
+    /// without affecting unrelated transitions, and writes directly via `apply_property`
+    /// with zero command-buffer allocation and zero layout/step work.
+    pub fn set_property_number_immediate(
+        &mut self,
+        target: ObjectRef,
+        property: u16,
+        value: f32,
+    ) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let Some(idx) = self.resolve_ref(target) else {
+            return false;
+        };
+        self.motions.cancel_property_transition(idx, property);
+        self.apply_property(idx, property, BorrowedValue::Number(value))
+    }
+
+    /// Direct non-transition color property write for 120Hz editor scrubbing.
+    ///
+    /// Resolves `target`, cancels any running `PropertyTransition` on `(target, property)`
+    /// without affecting unrelated transitions, and writes directly via `apply_property`
+    /// with zero command-buffer allocation and zero layout/step work.
+    pub fn set_property_color_immediate(
+        &mut self,
+        target: ObjectRef,
+        property: u16,
+        color: u32,
+    ) -> bool {
+        let Some(idx) = self.resolve_ref(target) else {
+            return false;
+        };
+        self.motions.cancel_property_transition(idx, property);
+        self.apply_property(idx, property, BorrowedValue::Color(color))
+    }
+
     /// Host driver write (`SceneWriter::set_unsigned`).
     pub fn set_driver_unsigned(&mut self, target: ObjectRef, property: u16, value: u32) -> bool {
         let Some(idx) = self.resolve_ref(target) else {
@@ -10590,6 +10629,107 @@ mod tests {
         scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 200.0);
         assert!((scene.transforms.x[box_idx.as_usize()] - 200.0).abs() < 1e-4);
         assert_eq!(scene.motions.active_property_transition_count(), 0);
+    }
+
+    #[test]
+    fn set_property_immediate_writes_directly_without_starting_or_snapping_other_transitions() {
+        use crate::motion::{
+            PROP_PROP_TRANSITION_DELAY, PROP_PROP_TRANSITION_DURATION, PROP_PROP_TRANSITION_KEY,
+            PROP_PROP_TRANSITION_REDUCIBLE, TYPE_PROPERTY_TRANSITION,
+        };
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SHAPE, TYPE_SOLID_COLOR};
+
+        let mut scene = Scene::with_size(400.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 10.0)
+            .set_number(ObjectRef::Id(1), PROP_NODE_Y, 20.0)
+            .create(2, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(
+                ObjectRef::Id(2),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .set_number(ObjectRef::Id(2), PROP_PROP_TRANSITION_DURATION, 1.0)
+            .set_number(ObjectRef::Id(2), PROP_PROP_TRANSITION_DELAY, 0.0)
+            .set_bool(ObjectRef::Id(2), PROP_PROP_TRANSITION_REDUCIBLE, false)
+            .create(3, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(
+                ObjectRef::Id(3),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_NODE_Y),
+            )
+            .set_number(ObjectRef::Id(3), PROP_PROP_TRANSITION_DURATION, 1.0)
+            .set_number(ObjectRef::Id(3), PROP_PROP_TRANSITION_DELAY, 0.0)
+            .set_bool(ObjectRef::Id(3), PROP_PROP_TRANSITION_REDUCIBLE, true)
+            .create(4, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(5, TYPE_FILL, Some(ObjectRef::Id(4)), None)
+            .create(6, TYPE_SOLID_COLOR, Some(ObjectRef::Id(5)), None)
+            .set_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+            .create(7, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(6)), None)
+            .set_unsigned(
+                ObjectRef::Id(7),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_SOLID_COLOR_VALUE),
+            )
+            .set_number(ObjectRef::Id(7), PROP_PROP_TRANSITION_DURATION, 1.0)
+            .set_number(ObjectRef::Id(7), PROP_PROP_TRANSITION_DELAY, 0.0)
+            .set_bool(ObjectRef::Id(7), PROP_PROP_TRANSITION_REDUCIBLE, false);
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("scene setup");
+        scene.advance(0.0);
+
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+        let color_slot = scene.command_slot(6).expect("color slot");
+
+        // Start a transition on Y (unrelated property) and on X (same property we will scrub).
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_Y, 120.0);
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 90.0);
+        assert_eq!(scene.motions.active_property_transition_count(), 2);
+
+        // Immediate numeric scrub writes X directly, cancels ONLY X's transition, and never starts a new one.
+        assert!(scene.set_property_number_immediate(ObjectRef::Id(1), PROP_NODE_X, 75.0));
+        assert!((scene.transforms.x[box_idx.as_usize()] - 75.0).abs() < 1e-4);
+        assert_eq!(scene.motions.active_property_transition_count(), 1);
+
+        // Immediate color scrub writes directly even though color has a non-reducible transition.
+        assert!(scene.set_property_color_immediate(
+            ObjectRef::Id(6),
+            PROP_SOLID_COLOR_VALUE,
+            0xFFAA_BBCC,
+        ));
+        assert_eq!(
+            scene.read_property(
+                color_slot,
+                PROP_SOLID_COLOR_VALUE,
+                DriverPropertyKind::Color,
+            ),
+            Some(OwnedPropertyValue::Color(0xFFAA_BBCC)),
+        );
+        assert_eq!(scene.motions.active_property_transition_count(), 1);
+
+        // Advancing 0.5s progresses unrelated Y halfway while X and color stay at their scrubbed values.
+        scene.advance(0.5);
+        assert!((scene.transforms.x[box_idx.as_usize()] - 75.0).abs() < 1e-4);
+        assert!((scene.transforms.y[box_idx.as_usize()] - 70.0).abs() < 0.5);
+        assert_eq!(
+            scene.read_property(
+                color_slot,
+                PROP_SOLID_COLOR_VALUE,
+                DriverPropertyKind::Color,
+            ),
+            Some(OwnedPropertyValue::Color(0xFFAA_BBCC)),
+        );
+
+        // Non-finite numbers and missing targets return false cleanly.
+        assert!(!scene.set_property_number_immediate(ObjectRef::Id(1), PROP_NODE_X, f32::NAN));
+        assert!(!scene.set_property_number_immediate(ObjectRef::Id(999), PROP_NODE_X, 1.0));
+        assert!(!scene.set_property_color_immediate(
+            ObjectRef::Id(999),
+            PROP_SOLID_COLOR_VALUE,
+            0xFFFF_FFFF,
+        ));
     }
 
     #[test]
