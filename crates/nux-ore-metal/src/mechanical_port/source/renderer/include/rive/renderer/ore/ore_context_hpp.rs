@@ -377,6 +377,12 @@ pub trait ContextApi {
     fn supportsDirectScriptPasses(&self) -> bool {
         false
     }
+    /// Eagerly validate a render-pass descriptor before `beginRecordedRenderPass`
+    /// wraps it in an inline recorded pass. Returning `Err(message)` records
+    /// `lastError` and causes `beginRecordedRenderPass` to return `None`.
+    fn validateRecordedRenderPass(&self, _desc: &RenderPassDesc<'_>) -> Result<(), String> {
+        Ok(())
+    }
     fn featuresKnown(&self) -> bool {
         true
     }

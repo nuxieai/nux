@@ -4252,8 +4252,49 @@ mod tests {
             fn supportsDirectScriptPasses(&self) -> bool {
                 true
             }
+            fn validateRecordedRenderPass(
+                &self,
+                desc: &nux_ore_metal::types::RenderPassDesc<'_>,
+            ) -> Result<(), String> {
+                if desc.label == Some("reject_target") {
+                    return Err("stale target view".to_owned());
+                }
+                Ok(())
+            }
             fn exposesTarget(&self) -> bool {
                 true
+            }
+            fn targetView(&mut self) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                use nux_ore_metal::gpu_resource::ResourceHandle;
+                use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+                    DeferredTexture, DeferredTextureView,
+                };
+                let tex_desc = nux_ore_metal::types::TextureDesc {
+                    width: 8,
+                    height: 8,
+                    format: nux_ore_metal::types::TextureFormat::rgba8unorm,
+                    r#type: nux_ore_metal::types::TextureType::texture2D,
+                    renderTarget: true,
+                    numMipmaps: 1,
+                    sampleCount: 1,
+                    ..Default::default()
+                };
+                let tex = ResourceHandle::new_texture(
+                    None,
+                    DeferredTexture::new(0, 0, None, None, &tex_desc),
+                )
+                .erase();
+                let view_desc = nux_ore_metal::types::TextureViewDesc {
+                    texture: Some(&tex),
+                    ..Default::default()
+                };
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(0, 0, None, None, Some(tex.clone()), &view_desc),
+                    )
+                    .erase(),
+                )
             }
             fn makeBuffer(
                 &mut self,
@@ -4373,8 +4414,24 @@ mod tests {
         );
 
         // context.target is exposed when supportsDirectScriptPasses() && exposesTarget().
-        let target = ore::target_userdata(vm.lua()).unwrap();
-        assert!(target.is_some());
+        let target = ore::target_userdata(vm.lua()).unwrap().unwrap();
+        vm.lua().globals().set("target", target).unwrap();
+
+        // validateRecordedRenderPass rejects invalid passes eagerly as Lua runtime errors.
+        let rejected = vm
+            .eval_bytecode::<()>(
+                "direct_pass_validate_rejected",
+                &compile_source(
+                    "target:beginRenderPass({ label = 'reject_target', color = {{ loadOp = 'load', storeOp = 'store' }} })",
+                ),
+            )
+            .expect_err("validateRecordedRenderPass rejection must raise a Lua error");
+        assert!(
+            rejected
+                .to_string()
+                .contains("beginRenderPass: stale target view"),
+            "{rejected}",
+        );
     }
 
     #[test]

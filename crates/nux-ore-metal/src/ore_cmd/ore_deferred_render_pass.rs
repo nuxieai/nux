@@ -156,6 +156,10 @@ pub fn beginRecordedRenderPass(
     if ctx.borrow().isRecording() {
         return ctx.borrow_mut().beginRenderPass(desc, None);
     }
+    if let Err(error) = ctx.borrow().validateRecordedRenderPass(desc) {
+        ctx.borrow().setLastError(&error);
+        return None;
+    }
     if ctx.borrow().deferredRecording() && ctx.borrow().usesDeferredFrameReplay() {
         let context = ctx.borrow();
         return Some(Box::new(RenderPassRecording::new(
