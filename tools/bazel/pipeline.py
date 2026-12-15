@@ -57,7 +57,7 @@ def pipeline(environment=None):
                 'target/renderer-*/**/*.txt', 'target/renderer-*/**/*.log',
             ]
             if step['label'] == ':linux: Android C ABI confidence':
-                step['artifact_paths'].append('target/nux-capi-android/NuxRuntimeAndroid*')
+                step['artifact_paths'].append('target/nux-capi-android/NuxAndroid*')
     return document
 
 

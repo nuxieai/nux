@@ -13,12 +13,12 @@ entrypoint. A single immutable source revision produces five thin static
 libraries.
 Those exact libraries are reused in two archives:
 
-- `NuxRuntime.xcframework.zip` contains iOS device, universal iOS simulator,
+- `Nux.xcframework.zip` contains iOS device, universal iOS simulator,
   and universal macOS libraries.
-- `NuxRuntime-iOS.xcframework.zip` contains the same iOS device and simulator
+- `Nux-iOS.xcframework.zip` contains the same iOS device and simulator
   libraries, without copying the macOS slices into an iOS SDK dependency.
 
-Both archives expose one Clang module, `NuxRuntimeC`, backed by five
+Both archives expose one Clang module, `NuxC`, backed by five
 headers: the module map, product-extension umbrella header, baseline umbrella
 header, generated portable header, and narrow Apple extension header. The
 exported ABI is the union of three disjoint symbol partitions: portable, Apple
@@ -34,7 +34,7 @@ render-demand, revision, and optional monotonic-deadline facts, and
 occurrence revision. A successful Apple `Presented` disposition performs that
 acknowledgement automatically; skipped or failed presentations preserve the
 render demand. Both packaged C and Swift consumers compile and link these
-symbols from `NuxRuntimeC`.
+symbols from `NuxC`.
 
 The distribution has no product lifecycle runtime or migration facade. The
 upper leaf installs only the authored-data converter registry before delegating
@@ -360,10 +360,10 @@ Runtime publication does not enable the SDK scene-semantics capability or qualif
 VoiceOver behavior. SDK adoption, publisher-generated signed fixtures and device
 acceptance remain separate delivery gates.
 
-Tag the landed commit as `apple-runtime-v<crate-version>`, then run:
+Tag the landed commit as `nux-apple-v<crate-version>`, then run:
 
 ```sh
-tools/publish-nux-capi-release.sh apple-runtime-v<crate-version>
+tools/publish-nux-capi-release.sh nux-apple-v<crate-version>
 ```
 
 The publisher requires a clean commit that is exactly `origin/main` and whose

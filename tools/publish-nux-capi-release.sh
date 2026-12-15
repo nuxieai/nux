@@ -5,17 +5,17 @@ script_dir="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd -P "${script_dir}/.." && pwd -P)"
 release_tag="${1:-}"
 artifact_root="${2:-${repo_root}/target/nux-capi-apple}"
-full_archive="${artifact_root}/NuxRuntime.xcframework.zip"
-ios_archive="${artifact_root}/NuxRuntime-iOS.xcframework.zip"
+full_archive="${artifact_root}/Nux.xcframework.zip"
+ios_archive="${artifact_root}/Nux-iOS.xcframework.zip"
 metadata="${artifact_root}/artifact-set.json"
 size_report="${artifact_root}/SIZE_REPORT.json"
 
 if [[ -z "${release_tag}" || $# -gt 2 ]]; then
-    echo "usage: $0 apple-runtime-v<crate-version> [artifact-directory]" >&2
+    echo "usage: $0 nux-apple-v<crate-version> [artifact-directory]" >&2
     exit 2
 fi
 runtime_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${repo_root}/crates/nux-capi/Cargo.toml" | head -1)"
-expected_tag="apple-runtime-v${runtime_version}"
+expected_tag="nux-apple-v${runtime_version}"
 if [[ "${release_tag}" != "${expected_tag}" ]]; then
     echo "release tag ${release_tag} does not match ${expected_tag}" >&2
     exit 3
@@ -110,8 +110,8 @@ for kind in ("full-apple", "ios-only"):
 pathlib.Path(notes_path).write_text("\n".join(lines) + "\n")
 PY
 gh release create "${release_tag}" \
-    "${full_archive}#NuxRuntime.xcframework.zip" \
-    "${ios_archive}#NuxRuntime-iOS.xcframework.zip" \
+    "${full_archive}#Nux.xcframework.zip" \
+    "${ios_archive}#Nux-iOS.xcframework.zip" \
     "${metadata}#artifact-set.json" \
     "${size_report}#SIZE_REPORT.json" \
     --repo nuxieai/nux \
@@ -123,17 +123,17 @@ gh release create "${release_tag}" \
 gh release download "${release_tag}" \
     --repo nuxieai/nux \
     --dir "${downloads}" \
-    --pattern NuxRuntime.xcframework.zip \
-    --pattern NuxRuntime-iOS.xcframework.zip \
+    --pattern Nux.xcframework.zip \
+    --pattern Nux-iOS.xcframework.zip \
     --pattern artifact-set.json \
     --pattern SIZE_REPORT.json
-for asset in NuxRuntime.xcframework.zip NuxRuntime-iOS.xcframework.zip artifact-set.json SIZE_REPORT.json; do
+for asset in Nux.xcframework.zip Nux-iOS.xcframework.zip artifact-set.json SIZE_REPORT.json; do
     cmp "${artifact_root}/${asset}" "${downloads}/${asset}"
 done
 
 mkdir -p "${downloads}/full" "${downloads}/ios"
-ditto -x -k "${downloads}/NuxRuntime.xcframework.zip" "${downloads}/full"
-ditto -x -k "${downloads}/NuxRuntime-iOS.xcframework.zip" "${downloads}/ios"
+ditto -x -k "${downloads}/Nux.xcframework.zip" "${downloads}/full"
+ditto -x -k "${downloads}/Nux-iOS.xcframework.zip" "${downloads}/ios"
 "${script_dir}/verify-nux-capi-xcframeworks.sh" \
     "${downloads}" "${downloads}/artifact-set.json" \
     "$(python3 "${script_dir}/json-scalar.py" "${downloads}/artifact-set.json" buildInputsHash string)" \

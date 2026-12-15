@@ -28,10 +28,10 @@ if [[ "${release_tag}" != "${expected_tag}" ]]; then
     exit 3
 fi
 
-archive="${artifact_root}/NuxRuntimeAndroid.zip"
-metadata="${artifact_root}/NuxRuntimeAndroid.json"
-build_inputs="${artifact_root}/NuxRuntimeAndroid-BUILD_INPUTS.json"
-size_report="${artifact_root}/NuxRuntimeAndroid-SIZE_REPORT.json"
+archive="${artifact_root}/NuxAndroid.zip"
+metadata="${artifact_root}/NuxAndroid.json"
+build_inputs="${artifact_root}/NuxAndroid-BUILD_INPUTS.json"
+size_report="${artifact_root}/NuxAndroid-SIZE_REPORT.json"
 assets=("${archive}" "${metadata}" "${build_inputs}" "${size_report}")
 for path in "${assets[@]}"; do
     if [[ ! -f "${path}" ]]; then
@@ -97,21 +97,21 @@ python3 "${script_dir}/android_runtime_contract.py" release-notes \
     --artifact-root "${artifact_root}" "${notes}"
 
 gh release create "${release_tag}" \
-    "${archive}#NuxRuntimeAndroid.zip" \
-    "${metadata}#NuxRuntimeAndroid.json" \
-    "${build_inputs}#NuxRuntimeAndroid-BUILD_INPUTS.json" \
-    "${size_report}#NuxRuntimeAndroid-SIZE_REPORT.json" \
+    "${archive}#NuxAndroid.zip" \
+    "${metadata}#NuxAndroid.json" \
+    "${build_inputs}#NuxAndroid-BUILD_INPUTS.json" \
+    "${size_report}#NuxAndroid-SIZE_REPORT.json" \
     --repo nuxieai/nux \
     --draft \
     --verify-tag \
-    --title "Nux Android runtime ${release_tag#android-runtime-v}" \
+    --title "Nux Android runtime ${release_tag#nux-android-v}" \
     --notes-file "${notes}"
 
 for asset in \
-    NuxRuntimeAndroid.zip \
-    NuxRuntimeAndroid.json \
-    NuxRuntimeAndroid-BUILD_INPUTS.json \
-    NuxRuntimeAndroid-SIZE_REPORT.json
+    NuxAndroid.zip \
+    NuxAndroid.json \
+    NuxAndroid-BUILD_INPUTS.json \
+    NuxAndroid-SIZE_REPORT.json
 do
     gh release download "${release_tag}" \
         --repo nuxieai/nux \

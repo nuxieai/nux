@@ -169,8 +169,8 @@ Two packages are used unchanged from crates.io:
 Source for binary releases: the complete source of the four vendored
 packages, including Nuxie's changes, is published in this repository,
 https://github.com/nuxieai/nux, in the `vendor/` folders listed
-above, at the Git tag of each release (`apple-runtime-v*` and
-`android-runtime-v*`). Nuxie's changes to those files are made available under
+above, at the Git tag of each release (`nux-apple-v*` and
+`nux-android-v*`). Nuxie's changes to those files are made available under
 the Mozilla Public License 2.0. They are summarized in each folder's
 `NUXIE_PATCH.md` and in `docs/symphonia-fork.md`.
 

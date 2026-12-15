@@ -89,7 +89,7 @@ class SlimRuntimeSourceTests(unittest.TestCase):
         extension_root = REPO_ROOT / "crates/nux-apple-product-extension"
         module_map = (extension_root / "include/module.modulemap").read_text()
         self.assertEqual(module_map.count("module "), 1)
-        self.assertIn("module NuxRuntimeC", module_map)
+        self.assertIn("module NuxC", module_map)
         self.assertIn('header "nux_product_extension.h"', module_map)
         header = (extension_root / "include/nux_product_extension.h").read_text()
         self.assertIn('#include "nux_capi_apple.h"', header)
@@ -97,7 +97,7 @@ class SlimRuntimeSourceTests(unittest.TestCase):
         self.assertIn("nux_product_file_register_shader", header)
         for smoke in ("capi_lifetime.swift", "capi_metal_smoke.swift"):
             source = (REPO_ROOT / "crates/nux-capi/smoke" / smoke).read_text()
-            self.assertIn("import NuxRuntimeC", source)
+            self.assertIn("import NuxC", source)
 
         manifests = sorted(path.name for path in extension_root.glob("exports-*.txt"))
         self.assertEqual(
@@ -151,7 +151,7 @@ class ShippedSurfaceGuardTests(unittest.TestCase):
             (root / "include/nux_capi.h").write_text('#include "nux_capi.generated.h"\n')
             (root / "include/nux_capi_apple.h").write_text('#include "nux_capi.h"\n')
             (root / "include/module.modulemap").write_text(
-                'module NuxRuntimeC { header "nux_capi_apple.h" export * }\n'
+                'module NuxC { header "nux_capi_apple.h" export * }\n'
             )
             (root / "exports-v4-portable.txt").write_text(exports)
             (root / "exports-v4-apple-metal-extension.txt").write_text("")

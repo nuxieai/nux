@@ -136,7 +136,7 @@ class DistributionToolTests(unittest.TestCase):
 
     def test_simulator_only_build_is_recorded_apart_from_the_release_artifacts(self) -> None:
         self.assertIn('"kind": "simulator-only"', self.builder)
-        self.assertIn('NuxRuntime-simulator.xcframework.zip', self.builder)
+        self.assertIn('Nux-simulator.xcframework.zip', self.builder)
         self.assertIn('apple_runtime_contract.py" simulator-only', self.builder)
         # Both kinds clear each other's products from the output directory.
         cleanup = self.builder[self.builder.index('rm -rf \\'):]
@@ -199,13 +199,13 @@ class DistributionToolTests(unittest.TestCase):
             self.publisher.index('gh release download "${release_tag}"'),
             self.publisher.index('gh release edit "${release_tag}"'),
         )
-        self.assertIn('NuxRuntime.xcframework.zip', self.publisher)
-        self.assertIn('NuxRuntime-iOS.xcframework.zip', self.publisher)
+        self.assertIn('Nux.xcframework.zip', self.publisher)
+        self.assertIn('Nux-iOS.xcframework.zip', self.publisher)
         self.assertIn('SIZE_REPORT.json', self.publisher)
         self.assertIn('Slim-runtime size comparison', self.publisher)
         self.assertIn('deltasFromBaseline', self.publisher)
         self.assertIn('--release', self.publisher)
-        self.assertIn('expected_tag="apple-runtime-v${runtime_version}"', self.publisher)
+        self.assertIn('expected_tag="nux-apple-v${runtime_version}"', self.publisher)
 
     def test_packaged_consumers_cover_composed_behavior(self) -> None:
         self.assertIn("composed_script_asset.riv.base64", self.verifier)
