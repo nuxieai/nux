@@ -1721,7 +1721,7 @@ def release_notes(
     luau_min, luau_max = validate_luau_bytecode_version_bounds(metadata)
     measurements = sizes["measurements"]
     lines = [
-        f"Nux Android runtime {metadata['artifactVersion']}",
+        f"Nux Android {metadata['artifactVersion']}",
         "",
         f"Source: `{metadata['buildSourceRevision']}`",
         f"C ABI runtime: `{metadata['runtimeIdentity']}`",

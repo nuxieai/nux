@@ -732,7 +732,7 @@ class EvidenceContractTests(unittest.TestCase):
         notes = release_notes(self.metadata, self.inputs, sizes)
         luau_min, luau_max = luau_bytecode_version_bounds(REPO_ROOT)
         for expected in (
-            f"Nux Android runtime {self.metadata['artifactVersion']}",
+            f"Nux Android {self.metadata['artifactVersion']}",
             f"Source: `{'a' * 40}`",
             f"- Rust {RUST_TOOLCHAIN}",
             f"- Bazel {BAZEL_VERSION} (`{ANDROID_LABEL}`)",

@@ -104,7 +104,7 @@ gh release create "${release_tag}" \
     --repo nuxieai/nux \
     --draft \
     --verify-tag \
-    --title "Nux Android runtime ${release_tag#nux-android-v}" \
+    --title "Nux Android ${release_tag#nux-android-v}" \
     --notes-file "${notes}"
 
 for asset in \

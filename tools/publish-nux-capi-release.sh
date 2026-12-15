@@ -88,7 +88,7 @@ report_path, version, source_revision, notes_path = sys.argv[1:]
 report = json.loads(pathlib.Path(report_path).read_text())
 baseline = report["baseline"]
 lines = [
-    f"Nux runtime {version}",
+    f"Nux Apple {version}",
     "",
     f"Source: `{source_revision}`",
     "",
@@ -117,7 +117,7 @@ gh release create "${release_tag}" \
     --repo nuxieai/nux \
     --draft \
     --verify-tag \
-    --title "Nux runtime ${runtime_version}" \
+    --title "Nux Apple ${runtime_version}" \
     --notes-file "${notes}"
 
 gh release download "${release_tag}" \
