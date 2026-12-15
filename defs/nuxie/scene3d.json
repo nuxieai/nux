@@ -1,0 +1,96 @@
+{
+  "name": "Scene3d",
+  "key": {
+    "int": 63100,
+    "string": "scene3d"
+  },
+  "extends": "drawable.json",
+  "description": "Procedural Luau 3D scene drawable hosting multi-object glTF models, procedural meshes, GPU-instanced batches, custom Material3D shaders, camera, lights, and native spatial queries.",
+  "properties": {
+    "scriptAssetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 63100
+      },
+      "description": "Index of the file's ScriptAsset containing the compiled Luau Scene3D controller."
+    },
+    "paused": {
+      "type": "bool",
+      "initialValue": "false",
+      "key": {
+        "int": 63101
+      },
+      "description": "Freezes advance(self, dt) and glTF animation clip clocks when true.",
+      "bindable": true,
+      "animates": true
+    },
+    "timeScale": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63102
+      },
+      "description": "Multiplier applied to dt delivered to advance and glTF animation clips (clamped 0..=4).",
+      "bindable": true,
+      "animates": true
+    },
+    "environmentPreset": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63103
+      },
+      "description": "Studio environment lighting preset: 0 = Studio, 1 = Warm, 2 = Cool, 3 = Dark, 4 = Sunset, 5 = Neon.",
+      "bindable": true
+    },
+    "exposure": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63104
+      },
+      "description": "Linear HDR tone-mapping exposure multiplier.",
+      "bindable": true,
+      "animates": true
+    },
+    "toneMapping": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63105
+      },
+      "description": "Tone mapping operator: 0 = AgX, 1 = ACES, 2 = Linear.",
+      "bindable": true
+    },
+    "shadowMode": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63106
+      },
+      "description": "Shadow mode: 0 = None, 1 = Contact, 2 = Directional.",
+      "bindable": true
+    },
+    "resolutionScale": {
+      "type": "double",
+      "initialValue": "1",
+      "key": {
+        "int": 63107
+      },
+      "description": "Offscreen target DPR scale multiplier (clamped 0.25..=2.0).",
+      "bindable": true
+    },
+    "reduceMotionPolicy": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63108
+      },
+      "description": "Reduce Motion policy: 0 = Notify (exposes scene.reducedMotion), 1 = Pause (also pauses advance(dt)).",
+      "bindable": true
+    }
+  }
+}

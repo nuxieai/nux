@@ -22,6 +22,7 @@ use nux_render_api::{
     BlendMode, Factory, ImageSampler, Mat2D as RenderMat2D, Model3dAddressMode, Model3dFilterMode,
     Model3dGpuCache, Model3dImageData, Model3dMeshPrimitiveData, Model3dPassDraw,
     Model3dPassParams, Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData, Renderer,
+    SharedModel3dAssetCache,
 };
 
 use crate::id::{FastMap, Model3dId, NodeIdx};
@@ -176,15 +177,23 @@ impl Default for Model3dTable {
 
 impl Model3dTable {
     pub fn new() -> Self {
+        Self::new_with_shared_gpu_assets(SharedModel3dAssetCache::default())
+    }
+
+    pub fn new_with_shared_gpu_assets(shared_assets: SharedModel3dAssetCache) -> Self {
         Self {
             assets: HashMap::new(),
             asset_names: HashMap::new(),
             models: Vec::new(),
             free_models: Vec::new(),
             node_to_model: FastMap::default(),
-            gpu: Model3dGpuCache::new(),
+            gpu: Model3dGpuCache::new_with_shared_assets(shared_assets),
             active_orbit: None,
         }
+    }
+
+    pub fn shared_gpu_assets(&self) -> SharedModel3dAssetCache {
+        self.gpu.shared_assets()
     }
 
     #[inline]

@@ -11,6 +11,7 @@ pub const NUX_INTERFACE_SECTION: u8 = 129;
 const NXIF_MAGIC: [u8; 4] = *b"NXIF";
 const NXIF_VERSION_V1: u8 = 1;
 const NXIF_VERSION_V2: u8 = 2;
+pub const NXIF_VERSION_V3: u8 = 3;
 const MAX_INPUTS_UBO_BYTES: u32 = 4096;
 /// Maximum number of named `@pass` stages permitted in one `NXIF` multi-pass DAG.
 pub const MAX_NXIF_PASSES: usize = 8;
@@ -36,6 +37,7 @@ pub enum ShaderHookKind {
     Surface = 0,
     LayerEffect = 1,
     Paint = 2,
+    Material3d = 3,
 }
 
 impl ShaderHookKind {
@@ -44,6 +46,7 @@ impl ShaderHookKind {
             0 => Some(Self::Surface),
             1 => Some(Self::LayerEffect),
             2 => Some(Self::Paint),
+            3 => Some(Self::Material3d),
             _ => None,
         }
     }
@@ -141,6 +144,60 @@ impl ShaderReadFlags {
             | (u8::from(self.uses_prev) << 3)
             | (u8::from(self.uses_stroke_uv) << 4)
             | (u8::from(self.separate_glyphs) << 5)
+    }
+}
+
+/// Static material flags recorded in `NXIF` v3 for `ShaderHookKind::Material3d`.
+///
+/// Bit layout in 1 wire byte (`u8`):
+/// - bit 0: `has_vertex_hook`
+/// - bit 1: `supports_instancing`
+/// - bit 2: `reads_shadow`
+/// - bit 3: `unlit`
+/// - bit 4: `double_sided`
+/// - bits 5..=6: `alpha_mode` (`0 = Opaque`, `1 = Mask`, `2 = Blend`; `3` rejected)
+/// - bit 7: reserved `0`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Material3dFlags {
+    pub has_vertex_hook: bool,
+    pub supports_instancing: bool,
+    pub reads_shadow: bool,
+    pub unlit: bool,
+    pub double_sided: bool,
+    /// 0 = Opaque, 1 = Mask, 2 = Blend
+    pub alpha_mode: u8,
+}
+
+impl Material3dFlags {
+    pub const ALPHA_OPAQUE: u8 = 0;
+    pub const ALPHA_MASK: u8 = 1;
+    pub const ALPHA_BLEND: u8 = 2;
+
+    pub fn from_bits(bits: u8) -> Option<Self> {
+        if (bits & 0x80) != 0 {
+            return None;
+        }
+        let alpha_mode = (bits >> 5) & 0x03;
+        if alpha_mode > Self::ALPHA_BLEND {
+            return None;
+        }
+        Some(Self {
+            has_vertex_hook: (bits & (1 << 0)) != 0,
+            supports_instancing: (bits & (1 << 1)) != 0,
+            reads_shadow: (bits & (1 << 2)) != 0,
+            unlit: (bits & (1 << 3)) != 0,
+            double_sided: (bits & (1 << 4)) != 0,
+            alpha_mode,
+        })
+    }
+
+    pub fn to_bits(self) -> u8 {
+        u8::from(self.has_vertex_hook)
+            | (u8::from(self.supports_instancing) << 1)
+            | (u8::from(self.reads_shadow) << 2)
+            | (u8::from(self.unlit) << 3)
+            | (u8::from(self.double_sided) << 4)
+            | ((self.alpha_mode & 0x03) << 5)
     }
 }
 
@@ -528,6 +585,8 @@ pub struct ShaderInterface {
     pub textures: Vec<TextureSlot>,
     /// Optional ordered list of named `@pass` stages (empty for legacy v1 single-pass shaders).
     pub passes: Vec<ShaderPassSpec>,
+    /// `Material3D` static flags encoded in `NXIF` v3 (default for v1/v2 shaders).
+    pub material_flags: Material3dFlags,
 }
 
 /// Typed runtime uniform value supplied from a `ShaderInput*` scene object.
@@ -876,8 +935,10 @@ fn write_string(out: &mut Vec<u8>, s: &str) -> Result<(), ShaderAssetError> {
 
 /// Encodes a [`ShaderInterface`] into canonical `NXIF` wire bytes.
 ///
-/// Emits v1 bytes when `iface.passes` is empty (100% backwards-compatible with
-/// existing v1 readers) and v2 bytes when named `@pass` stages are present.
+/// Emits v1 bytes when `hook_kind != ShaderHookKind::Material3d` and `iface.passes`
+/// is empty, v2 bytes when named `@pass` stages are present on non-`Material3d`
+/// hooks, and v3 bytes (v2 stream + 1-byte `material_flags`) when
+/// `hook_kind == ShaderHookKind::Material3d`.
 pub fn encode_shader_interface(iface: &ShaderInterface) -> Result<Vec<u8>, ShaderAssetError> {
     if iface.ubo_size > MAX_INPUTS_UBO_BYTES || iface.ubo_size % 16 != 0 {
         return Err(ShaderAssetError::new("NXIF invalid ubo size or alignment"));
@@ -889,8 +950,15 @@ pub fn encode_shader_interface(iface: &ShaderInterface) -> Result<Vec<u8>, Shade
     if !iface.passes.is_empty() {
         plan_multipass_dag(&iface.passes).map_err(ShaderAssetError::new)?;
     }
+    if iface.hook_kind == ShaderHookKind::Material3d
+        && iface.material_flags.alpha_mode > Material3dFlags::ALPHA_BLEND
+    {
+        return Err(ShaderAssetError::new("NXIF invalid material3d alpha_mode"));
+    }
 
-    let version = if iface.passes.is_empty() {
+    let version = if iface.hook_kind == ShaderHookKind::Material3d {
+        NXIF_VERSION_V3
+    } else if iface.passes.is_empty() {
         NXIF_VERSION_V1
     } else {
         NXIF_VERSION_V2
@@ -950,7 +1018,7 @@ pub fn encode_shader_interface(iface: &ShaderInterface) -> Result<Vec<u8>, Shade
         out.push(u8::from(tex.sampled));
     }
 
-    if version == NXIF_VERSION_V2 {
+    if version >= NXIF_VERSION_V2 {
         let pass_count = u8::try_from(iface.passes.len())
             .map_err(|_| ShaderAssetError::new("NXIF pass count exceeds u8"))?;
         out.push(pass_count);
@@ -967,13 +1035,17 @@ pub fn encode_shader_interface(iface: &ShaderInterface) -> Result<Vec<u8>, Shade
         }
     }
 
+    if version == NXIF_VERSION_V3 {
+        out.push(iface.material_flags.to_bits());
+    }
+
     Ok(out)
 }
 
-/// Strictly decode canonical `NXIF` bytes (v1 single-pass or v2 multi-pass DAG)
-/// into a [`ShaderInterface`]. Rejects unknown versions, invalid flags,
-/// out-of-bounds offsets, non-finite floats, cyclic/invalid pass DAGs, and
-/// trailing bytes.
+/// Strictly decode canonical `NXIF` bytes (v1 single-pass, v2 multi-pass DAG,
+/// or v3 `Material3D`) into a [`ShaderInterface`]. Rejects unknown versions,
+/// invalid flags, out-of-bounds offsets, non-finite floats, cyclic/invalid pass
+/// DAGs, and trailing bytes.
 pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAssetError> {
     let malformed = |why: &str| ShaderAssetError::new(format!("NXIF section malformed: {why}"));
     if bytes.get(0..4) != Some(&NXIF_MAGIC[..]) {
@@ -981,12 +1053,18 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
     }
     let mut cursor = 4usize;
     let version = read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated version"))?;
-    if version != NXIF_VERSION_V1 && version != NXIF_VERSION_V2 {
+    if version != NXIF_VERSION_V1 && version != NXIF_VERSION_V2 && version != NXIF_VERSION_V3 {
         return Err(malformed("unsupported version"));
     }
     let hook_kind = read_u8(bytes, &mut cursor)
         .and_then(ShaderHookKind::from_wire)
         .ok_or_else(|| malformed("invalid hook kind"))?;
+    if version < NXIF_VERSION_V3 && hook_kind == ShaderHookKind::Material3d {
+        return Err(malformed("material3d hook requires NXIF v3"));
+    }
+    if version == NXIF_VERSION_V3 && hook_kind != ShaderHookKind::Material3d {
+        return Err(malformed("NXIF v3 is only valid for material3d hooks"));
+    }
     let geometry = read_u8(bytes, &mut cursor)
         .and_then(ShaderGeometryKind::from_wire)
         .ok_or_else(|| malformed("invalid geometry kind"))?;
@@ -1084,7 +1162,7 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
     }
 
     let mut passes = Vec::new();
-    if version == NXIF_VERSION_V2 {
+    if version >= NXIF_VERSION_V2 {
         let pass_count = usize::from(
             read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated pass count"))?,
         );
@@ -1124,6 +1202,15 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
         }
     }
 
+    let material_flags = if version == NXIF_VERSION_V3 {
+        let raw_flags =
+            read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated material3d flags"))?;
+        Material3dFlags::from_bits(raw_flags)
+            .ok_or_else(|| malformed("invalid material3d flags"))?
+    } else {
+        Material3dFlags::default()
+    };
+
     if cursor != bytes.len() {
         return Err(malformed("trailing bytes"));
     }
@@ -1136,6 +1223,7 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
         fields,
         textures,
         passes,
+        material_flags,
     })
 }
 
@@ -1307,6 +1395,7 @@ mod tests {
             ],
             textures: Vec::new(),
             passes: Vec::new(),
+            material_flags: Material3dFlags::default(),
         };
         let mut overrides = HashMap::new();
         overrides.insert("count".to_owned(), ShaderUniformValue::Int(99));
@@ -1676,6 +1765,7 @@ mod tests {
                     reads: vec![],
                 },
             ],
+            material_flags: Material3dFlags::default(),
         };
         let plan_pruned = iface_pruned.plan_passes().expect("valid pruned DAG");
         assert_eq!(plan_pruned.pruned_indices, vec![0]);
@@ -1694,5 +1784,89 @@ mod tests {
         let encoded = encode_shader_interface(&iface_live).expect("encode v2 with .prev");
         let decoded = decode_shader_interface(&encoded).expect("decode v2 with .prev");
         assert_eq!(decoded, iface_live);
+    }
+
+    #[test]
+    fn roundtrips_nxif_v3_material3d_flags_and_rejects_malformed_bits() {
+        // Verify exact 1-byte bit layout.
+        let flags = Material3dFlags {
+            has_vertex_hook: true,
+            supports_instancing: true,
+            reads_shadow: true,
+            unlit: false,
+            double_sided: true,
+            alpha_mode: Material3dFlags::ALPHA_BLEND,
+        };
+        let expected_bits: u8 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (2 << 5);
+        assert_eq!(flags.to_bits(), expected_bits);
+        assert_eq!(Material3dFlags::from_bits(expected_bits), Some(flags));
+        // Reject reserved bit 7 and alpha_mode == 3.
+        assert_eq!(Material3dFlags::from_bits(0x80), None);
+        assert_eq!(Material3dFlags::from_bits(3 << 5), None);
+
+        // Encode/decode v3 round-trip.
+        let mat_iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Material3d,
+            geometry: ShaderGeometryKind::Custom,
+            reads: ShaderReadFlags {
+                uses_time: true,
+                ..ShaderReadFlags::default()
+            },
+            ubo_size: 16,
+            fields: vec![UniformField {
+                name: "dissolve".to_owned(),
+                kind: UniformFieldKind::F32,
+                byte_offset: 0,
+                byte_size: 4,
+                default: Some([0.25, 0.0, 0.0, 0.0]),
+                range: Some((0.0, 1.0)),
+            }],
+            textures: vec![TextureSlot {
+                name: "noise_tex".to_owned(),
+                group: 1,
+                binding: 1,
+                sampled: true,
+            }],
+            passes: Vec::new(),
+            material_flags: flags,
+        };
+        let v3_bytes = encode_shader_interface(&mat_iface).expect("encode v3");
+        assert_eq!(v3_bytes[4], NXIF_VERSION_V3);
+        assert_eq!(v3_bytes[5], ShaderHookKind::Material3d as u8);
+        assert_eq!(*v3_bytes.last().unwrap(), expected_bits);
+        let decoded = decode_shader_interface(&v3_bytes).expect("decode v3");
+        assert_eq!(decoded, mat_iface);
+
+        // v1 bytes stay bit-for-bit identical when hook_kind != Material3d.
+        let v1_raw = sample_nxif_bytes();
+        let v1_iface = decode_shader_interface(&v1_raw).expect("decode v1");
+        assert_eq!(v1_iface.material_flags, Material3dFlags::default());
+        assert_eq!(
+            encode_shader_interface(&v1_iface).expect("encode v1"),
+            v1_raw
+        );
+
+        // Reject truncated v3, invalid material flags byte, trailing bytes, and v1/v2 with Material3d hook kind.
+        assert!(decode_shader_interface(&v3_bytes[..v3_bytes.len() - 1]).is_err());
+        let mut bad_reserved = v3_bytes.clone();
+        *bad_reserved.last_mut().unwrap() |= 0x80;
+        assert!(decode_shader_interface(&bad_reserved).is_err());
+        let mut bad_alpha = v3_bytes.clone();
+        *bad_alpha.last_mut().unwrap() = 3 << 5;
+        assert!(decode_shader_interface(&bad_alpha).is_err());
+        let mut trailing = v3_bytes.clone();
+        trailing.push(0);
+        assert!(decode_shader_interface(&trailing).is_err());
+        let mut v1_material = v1_raw.clone();
+        v1_material[5] = ShaderHookKind::Material3d as u8;
+        assert!(decode_shader_interface(&v1_material).is_err());
+        let mut v3_surface = v3_bytes.clone();
+        v3_surface[5] = ShaderHookKind::Surface as u8;
+        assert!(decode_shader_interface(&v3_surface).is_err());
+
+        // Reject invalid alpha_mode on encode.
+        let mut invalid_mat = mat_iface.clone();
+        invalid_mat.material_flags.alpha_mode = 3;
+        assert!(encode_shader_interface(&invalid_mat).is_err());
     }
 }

@@ -88,6 +88,7 @@ pub enum ScriptMethod {
     PointerDown,
     PointerMove,
     PointerUp,
+    PointerCancel,
     PointerEnter,
     PointerExit,
     PointerScroll,
@@ -115,6 +116,7 @@ impl ScriptMethod {
             ScriptMethod::PointerDown => "pointerDown",
             ScriptMethod::PointerMove => "pointerMove",
             ScriptMethod::PointerUp => "pointerUp",
+            ScriptMethod::PointerCancel => "pointerCancel",
             ScriptMethod::PointerEnter => "pointerEnter",
             ScriptMethod::PointerExit => "pointerExit",
             ScriptMethod::PointerScroll => "pointerScroll",
@@ -729,6 +731,18 @@ pub trait ScriptInstance {
         _local_y: f32,
         _event: crate::source::scroll_event::ScrollEvent,
         _timestamp: f32,
+        _host: &mut dyn ScriptHost,
+    ) -> Result<ScriptedDrawablePointerResult, ScriptError> {
+        Ok(ScriptedDrawablePointerResult::default())
+    }
+    fn call_scripted_drawable_pointer(
+        &mut self,
+        _method: ScriptMethod,
+        _pointer_id: i32,
+        _local_x: f32,
+        _local_y: f32,
+        _dx: f32,
+        _dy: f32,
         _host: &mut dyn ScriptHost,
     ) -> Result<ScriptedDrawablePointerResult, ScriptError> {
         Ok(ScriptedDrawablePointerResult::default())

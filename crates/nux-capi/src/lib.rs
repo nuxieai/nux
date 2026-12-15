@@ -1656,6 +1656,11 @@ pub struct NuxPlayerEventView {
     pub target: NuxStringView,
     pub seconds_delay: f32,
     pub property_count: usize,
+    /// Whether this event targets a command-created object (such as a `<scene3d>`
+    /// node created via NXCB) rather than a loaded local id or view-model instance.
+    pub has_created_target: bool,
+    /// The command-created object id when `has_created_target` is true (`0` otherwise).
+    pub created_target_id: u64,
 }
 
 pub const NUX_PLAYER_EVENT_VIEW_V3_MIN_SIZE: usize =
@@ -1672,6 +1677,8 @@ impl Default for NuxPlayerEventView {
             target: NuxStringView::default(),
             seconds_delay: 0.0,
             property_count: 0,
+            has_created_target: false,
+            created_target_id: 0,
         }
     }
 }
@@ -4357,6 +4364,173 @@ fn player_operation_body(
         let is_static = player.engine_kind == Some(NuxPlayerKind::StaticArtboard);
         let keep_going = is_static || converted.out.owes_time;
         let settled = !converted.out.owes_time;
+        let step_events: Vec<OwnedPlayerEvent> = converted
+            .out
+            .ordered_reports
+            .into_iter()
+            .enumerate()
+            .map(|(idx, rep)| match rep {
+                nux::engine::EngineOrderedReport::Reported(name) => OwnedPlayerEvent {
+                    context: None,
+                    source_artboard_global_id: None,
+                    event_local_index: idx,
+                    event_core_type: 128,
+                    name: Some(name.into_bytes().into_boxed_slice()),
+                    url: None,
+                    target: None,
+                    seconds_delay: 0.0,
+                    properties: Vec::new(),
+                    view_model_instance_id: None,
+                    listener_target_local_id: None,
+                    created_target_id: None,
+                    field_text: None,
+                    motion_ended: None,
+                },
+                nux::engine::EngineOrderedReport::ScriptEvent(sev) => {
+                    let (listener_target_local_id, created_target_id) = match sev.object {
+                        Some(nux::engine::ObjectRef::Loaded(local)) => (Some(local as usize), None),
+                        Some(nux::engine::ObjectRef::Id(cid)) => (None, Some(cid)),
+                        None => (None, None),
+                    };
+                    let properties = match sev.payload {
+                        nux::engine::ScriptEventPayload::None => Vec::new(),
+                        nux::engine::ScriptEventPayload::Number(n) => {
+                            vec![OwnedPlayerEventProperty {
+                                name: Some(b"payload".to_vec().into_boxed_slice()),
+                                value: OwnedPlayerEventPropertyValue::Number(n as f32),
+                            }]
+                        }
+                        nux::engine::ScriptEventPayload::Bool(b) => {
+                            vec![OwnedPlayerEventProperty {
+                                name: Some(b"payload".to_vec().into_boxed_slice()),
+                                value: OwnedPlayerEventPropertyValue::Bool(b),
+                            }]
+                        }
+                        nux::engine::ScriptEventPayload::String(s) => {
+                            vec![OwnedPlayerEventProperty {
+                                name: Some(b"payload".to_vec().into_boxed_slice()),
+                                value: OwnedPlayerEventPropertyValue::String(
+                                    s.into_bytes().into_boxed_slice(),
+                                ),
+                            }]
+                        }
+                    };
+                    OwnedPlayerEvent {
+                        context: None,
+                        source_artboard_global_id: None,
+                        event_local_index: idx,
+                        event_core_type: u32::from(nux::engine::scene3d::TYPE_SCENE3D_EVENT_SLOT),
+                        name: Some(sev.name.into_bytes().into_boxed_slice()),
+                        url: None,
+                        target: None,
+                        seconds_delay: 0.0,
+                        properties,
+                        view_model_instance_id: None,
+                        listener_target_local_id,
+                        created_target_id,
+                        field_text: None,
+                        motion_ended: None,
+                    }
+                }
+            })
+            .collect();
+        let mut host_commands = Vec::with_capacity(converted.out.audio_commands.len());
+        let mut host_values = Vec::with_capacity(converted.out.audio_commands.len() * 6);
+        for cmd in converted.out.audio_commands {
+            let action_idx = host_values.len();
+            host_values.push(OwnedHostValue {
+                kind: NuxHostValueKind::String,
+                bool_value: false,
+                number_value: 0.0,
+                string_value: Some(
+                    (if cmd.stop {
+                        b"stop".as_slice()
+                    } else {
+                        b"play".as_slice()
+                    })
+                    .to_vec()
+                    .into_boxed_slice(),
+                ),
+                children: Vec::new(),
+            });
+            let path_idx = host_values.len();
+            host_values.push(OwnedHostValue {
+                kind: NuxHostValueKind::String,
+                bool_value: false,
+                number_value: 0.0,
+                string_value: Some(cmd.path.into_bytes().into_boxed_slice()),
+                children: Vec::new(),
+            });
+            let volume_idx = host_values.len();
+            host_values.push(OwnedHostValue {
+                kind: NuxHostValueKind::Number,
+                bool_value: false,
+                number_value: f64::from(cmd.volume),
+                string_value: None,
+                children: Vec::new(),
+            });
+            let pitch_idx = host_values.len();
+            host_values.push(OwnedHostValue {
+                kind: NuxHostValueKind::Number,
+                bool_value: false,
+                number_value: f64::from(cmd.pitch),
+                string_value: None,
+                children: Vec::new(),
+            });
+            let looping_idx = host_values.len();
+            host_values.push(OwnedHostValue {
+                kind: NuxHostValueKind::Bool,
+                bool_value: cmd.looping,
+                number_value: 0.0,
+                string_value: None,
+                children: Vec::new(),
+            });
+            let owner_idx = host_values.len();
+            host_values.push(OwnedHostValue {
+                kind: NuxHostValueKind::Number,
+                bool_value: false,
+                number_value: cmd.owner_id as f64,
+                string_value: None,
+                children: Vec::new(),
+            });
+            let root_value_index = host_values.len();
+            host_values.push(OwnedHostValue {
+                kind: NuxHostValueKind::Object,
+                bool_value: false,
+                number_value: 0.0,
+                string_value: None,
+                children: vec![
+                    OwnedHostValueChild {
+                        key: Some(b"action".to_vec().into_boxed_slice()),
+                        value_index: action_idx,
+                    },
+                    OwnedHostValueChild {
+                        key: Some(b"path".to_vec().into_boxed_slice()),
+                        value_index: path_idx,
+                    },
+                    OwnedHostValueChild {
+                        key: Some(b"volume".to_vec().into_boxed_slice()),
+                        value_index: volume_idx,
+                    },
+                    OwnedHostValueChild {
+                        key: Some(b"pitch".to_vec().into_boxed_slice()),
+                        value_index: pitch_idx,
+                    },
+                    OwnedHostValueChild {
+                        key: Some(b"looping".to_vec().into_boxed_slice()),
+                        value_index: looping_idx,
+                    },
+                    OwnedHostValueChild {
+                        key: Some(b"ownerId".to_vec().into_boxed_slice()),
+                        value_index: owner_idx,
+                    },
+                ],
+            });
+            host_commands.push(OwnedHostCommand {
+                name: b"scene3d.audio".to_vec().into_boxed_slice(),
+                root_value_index,
+            });
+        }
         let pending = PendingHandlePublication::new(
             NuxPlayerStepResult {
                 occurrence: Rc::downgrade(&player.artboard),
@@ -4387,29 +4561,9 @@ fn player_operation_body(
                         state_global_id: sc.state_index as u32,
                     })
                     .collect(),
-                events: converted
-                    .out
-                    .reported_events
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, name)| OwnedPlayerEvent {
-                        context: None,
-                        source_artboard_global_id: None,
-                        event_local_index: idx,
-                        event_core_type: 128,
-                        name: Some(name.into_bytes().into_boxed_slice()),
-                        url: None,
-                        target: None,
-                        seconds_delay: 0.0,
-                        properties: Vec::new(),
-                        view_model_instance_id: None,
-                        listener_target_local_id: None,
-                        field_text: None,
-                        motion_ended: None,
-                    })
-                    .collect(),
-                host_commands: Vec::new(),
-                host_values: Vec::new(),
+                events: step_events,
+                host_commands,
+                host_values,
             },
             HandleKind::PlayerStepResult,
         );
@@ -5029,6 +5183,8 @@ pub unsafe extern "C" fn nux_player_step_result_event(
             target: optional_byte_view(event.target.as_deref()),
             seconds_delay: event.seconds_delay,
             property_count: event.properties.len(),
+            has_created_target: event.created_target_id.is_some(),
+            created_target_id: event.created_target_id.unwrap_or(0),
         };
         unsafe { write_caller_struct(out_event, &value, NUX_PLAYER_EVENT_VIEW_V3_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)

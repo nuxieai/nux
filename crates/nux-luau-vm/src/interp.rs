@@ -38,6 +38,9 @@ pub(crate) struct Finish {
     pub(crate) post: Post,
     /// The instruction after this one.
     pub(crate) pc: usize,
+    /// Caller's `exec.top` before the metamethod call (preserves narrowed
+    /// multiret `top` across `NAMECALL`/`GETTABLE*` before `CALL B=0`).
+    pub(crate) saved_top: usize,
 }
 
 pub(crate) enum FinishKind {
@@ -192,6 +195,7 @@ impl Core {
         kind: FinishKind,
         pc: usize,
     ) -> VmResult<()> {
+        let saved_top = self.exec.top;
         let at = self.scratch();
         let nargs = call.nargs.min(call.args.len());
         self.ensure_stack(
@@ -209,6 +213,7 @@ impl Core {
                 kind,
                 post: call.post,
                 pc,
+                saved_top,
             },
             at,
             nargs,
@@ -264,11 +269,11 @@ impl Core {
         let Some(frame) = self.exec.frames.last() else {
             return Ok(Flow::Exit(Exit::Returned));
         };
-        let (base, ftop, savedpc) = (frame.base(), frame.top(), frame.savedpc());
+        let (base, savedpc) = (frame.base(), frame.savedpc());
         let proto_id = frame.proto();
         let protos = std::sync::Arc::clone(self.heap.proto_table());
         let proto = proto_id.map(|id| protos.get(id));
-        self.exec.top = ftop;
+        self.exec.top = finish.saved_top;
         // Errors below name the waiting instruction.
         self.exec.pc = savedpc;
         let v = self.apply_post(finish.post, result)?;
@@ -2487,6 +2492,7 @@ impl Core {
                                     kind: FinishKind::IterPrep { a },
                                     post: Post::Value,
                                     pc: jump(pc, insn_d(insn)),
+                                    saved_top: frame_top,
                                 };
                                 self.wait_then_call(finish, slot, 1, 3, CallMode::Counted)?;
                                 continue 'frame;
@@ -2581,6 +2587,7 @@ impl Core {
                             },
                             post: Post::Value,
                             pc: pc.saturating_add(1),
+                            saved_top: frame_top,
                         };
                         let nresults = (aux & 0xff) as i32;
                         self.wait_then_call(finish, call, 2, nresults, CallMode::CountedYieldable)?;

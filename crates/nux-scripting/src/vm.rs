@@ -1874,9 +1874,19 @@ impl LuaScriptInstance {
         let Some(table) = self.table.clone() else {
             return Ok(Value::Nil);
         };
-        let value: Value = table
+        let value: Value = match table
             .get_field(method.as_str())
-            .map_err(|error| self.script_error(error))?;
+            .map_err(|error| self.script_error(error))?
+        {
+            Value::Function(f) => Value::Function(f),
+            _ if method == ScriptMethod::PointerCancel => table
+                .get_field(ScriptMethod::PointerExit.as_str())
+                .map_err(|error| self.script_error(error))?,
+            _ if method == ScriptMethod::PointerScroll => table
+                .get_field("pointerWheel")
+                .map_err(|error| self.script_error(error))?,
+            other => other,
+        };
         let Value::Function(function) = value else {
             return match value {
                 Value::Nil => Ok(Value::Nil),
@@ -4080,9 +4090,19 @@ impl ScriptInstance for LuaScriptInstance {
         let table = self.live_table()?;
         // ScriptingVM::hasMethod uses lua_getfield, including __index, and
         // accepts only LUA_TFUNCTION (not merely a truthy/callable value).
-        let value: Value = table
+        let value: Value = match table
             .get_field(method.as_str())
-            .map_err(|error| self.script_error(error))?;
+            .map_err(|error| self.script_error(error))?
+        {
+            Value::Function(f) => Value::Function(f),
+            _ if method == ScriptMethod::PointerCancel => table
+                .get_field(ScriptMethod::PointerExit.as_str())
+                .map_err(|error| self.script_error(error))?,
+            _ if method == ScriptMethod::PointerScroll => table
+                .get_field("pointerWheel")
+                .map_err(|error| self.script_error(error))?,
+            other => other,
+        };
         Ok(matches!(value, Value::Function(_)))
     }
 
@@ -4126,9 +4146,19 @@ impl ScriptInstance for LuaScriptInstance {
         let Some(table) = self.table.clone() else {
             return Ok(ScriptOptionalMethodResult::Missing);
         };
-        let value: Value = table
+        let value: Value = match table
             .get_field(method.as_str())
-            .map_err(|error| self.script_error(error))?;
+            .map_err(|error| self.script_error(error))?
+        {
+            Value::Function(f) => Value::Function(f),
+            _ if method == ScriptMethod::PointerCancel => table
+                .get_field(ScriptMethod::PointerExit.as_str())
+                .map_err(|error| self.script_error(error))?,
+            _ if method == ScriptMethod::PointerScroll => table
+                .get_field("pointerWheel")
+                .map_err(|error| self.script_error(error))?,
+            other => other,
+        };
         let Value::Function(function) = value else {
             return Ok(ScriptOptionalMethodResult::Missing);
         };
@@ -4295,9 +4325,15 @@ impl ScriptInstance for LuaScriptInstance {
         let Some(table) = self.table.clone() else {
             return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
         };
-        let value: Value = table
-            .get_field("pointerScroll")
-            .map_err(|error| self.script_error(error))?;
+        let value: Value = match table
+            .get_field("pointerWheel")
+            .map_err(|error| self.script_error(error))?
+        {
+            Value::Function(f) => Value::Function(f),
+            _ => table
+                .get_field("pointerScroll")
+                .map_err(|error| self.script_error(error))?,
+        };
         let Value::Function(function) = value else {
             return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
         };
@@ -4306,8 +4342,8 @@ impl ScriptInstance for LuaScriptInstance {
             lua_input::scroll_event_argument(&lua, pointer_id, local_x, local_y, event, timestamp)
                 .map_err(|error| self.script_error(error))?;
         let _property_owner = self.enter_property_owner(&lua);
-        let call_result = function.protected_call::<()>((table, argument.clone()));
-        let hit = match hit_result.get() {
+        let call_result = function.protected_call::<Value>((table, argument.clone()));
+        let mut hit = match hit_result.get() {
             listener_invocation::ScriptedPointerHitResult::None => {
                 nux_runtime::ScriptedDrawablePointerHit::None
             }
@@ -4318,12 +4354,80 @@ impl ScriptInstance for LuaScriptInstance {
                 nux_runtime::ScriptedDrawablePointerHit::HitOpaque
             }
         };
-        if let Err(error) = call_result {
-            let error = self.script_error(error);
-            if error.resource_code().is_some() {
-                return Err(error);
+        match call_result {
+            Ok(Value::Boolean(true)) => {
+                hit = nux_runtime::ScriptedDrawablePointerHit::HitOpaque;
             }
-            eprintln!("pointerScroll failed");
+            Ok(_) => {}
+            Err(error) => {
+                let error = self.script_error(error);
+                if error.resource_code().is_some() {
+                    return Err(error);
+                }
+                eprintln!("pointerScroll failed");
+            }
+        }
+        Ok(nux_runtime::ScriptedDrawablePointerResult { invoked: true, hit })
+    }
+
+    fn call_scripted_drawable_pointer(
+        &mut self,
+        method: ScriptMethod,
+        pointer_id: i32,
+        local_x: f32,
+        local_y: f32,
+        dx: f32,
+        dy: f32,
+        _host: &mut dyn ScriptHost,
+    ) -> std::result::Result<nux_runtime::ScriptedDrawablePointerResult, ScriptError> {
+        self.reset_execution_budget();
+        let Some(table) = self.table.clone() else {
+            return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
+        };
+        let value: Value = match table
+            .get_field(method.as_str())
+            .map_err(|error| self.script_error(error))?
+        {
+            Value::Function(f) => Value::Function(f),
+            _ if method == ScriptMethod::PointerCancel => table
+                .get_field(ScriptMethod::PointerExit.as_str())
+                .map_err(|error| self.script_error(error))?,
+            _ if method == ScriptMethod::PointerScroll => table
+                .get_field("pointerWheel")
+                .map_err(|error| self.script_error(error))?,
+            other => other,
+        };
+        let Value::Function(function) = value else {
+            return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
+        };
+        let lua = table.lua();
+        let (argument, hit_result) =
+            lua_input::pointer_event_argument(&lua, pointer_id, local_x, local_y, dx, dy)
+                .map_err(|error| self.script_error(error))?;
+        let _property_owner = self.enter_property_owner(&lua);
+        let call_result = function.protected_call::<Value>((table, argument.clone()));
+        let mut hit = match hit_result.get() {
+            listener_invocation::ScriptedPointerHitResult::None => {
+                nux_runtime::ScriptedDrawablePointerHit::None
+            }
+            listener_invocation::ScriptedPointerHitResult::Hit => {
+                nux_runtime::ScriptedDrawablePointerHit::Hit
+            }
+            listener_invocation::ScriptedPointerHitResult::HitOpaque => {
+                nux_runtime::ScriptedDrawablePointerHit::HitOpaque
+            }
+        };
+        match call_result {
+            Ok(Value::Boolean(true)) => {
+                hit = nux_runtime::ScriptedDrawablePointerHit::HitOpaque;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let error = self.script_error(error);
+                if error.resource_code().is_some() {
+                    return Err(error);
+                }
+            }
         }
         Ok(nux_runtime::ScriptedDrawablePointerResult { invoked: true, hit })
     }
@@ -4827,6 +4931,18 @@ mod context_init_tests {
         assert!(!instance.has_method(ScriptMethod::PointerUp).unwrap());
         assert!(instance.has_method(ScriptMethod::PointerExit).unwrap());
         assert!(!instance.has_method(ScriptMethod::Advance).unwrap());
+
+        let wheel_only: Table = lua
+            .load("return { pointerWheel = function() return true end }")
+            .eval()
+            .unwrap();
+        let wheel_instance = LuaScriptInstance::new(wheel_only);
+        assert!(
+            wheel_instance
+                .has_method(ScriptMethod::PointerScroll)
+                .unwrap(),
+            "pointerWheel alias must satisfy ScriptMethod::PointerScroll discovery"
+        );
 
         let failing: Table = lua
             .load("return setmetatable({}, {__index = function() error('lookup failed') end})")

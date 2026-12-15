@@ -36,6 +36,7 @@ pub mod model3d_runner;
 pub mod nxif;
 pub mod paint_outset;
 mod routing;
+pub mod scene3d_runner;
 pub mod serialize_ops;
 pub mod serialized_replay;
 mod serializing;
@@ -45,20 +46,29 @@ pub use aabb::{AABBi16, AABBu16, Aabb, AabbInteger, AabbScalarBounds, IntegerAab
 pub use model3d_runner::{
     MODEL3D_UBO_BYTE_SIZE, Model3dAddressMode, Model3dFilterMode, Model3dGpuCache,
     Model3dImageData, Model3dMeshPrimitiveData, Model3dPassDraw, Model3dPassParams,
-    Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData,
+    Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData, SharedModel3dAssetCache,
 };
 pub use nux_audio::{AudioDecodeError, AudioSource};
 pub use nux_ore_metal::context::FrameDescriptor as OreFrameDescriptor;
 pub use nxif::{
-    MAX_NXIF_PASS_READS, MAX_NXIF_PASSES, MultiPassPlan, NUX_INTERFACE_SECTION,
-    NUX_PASS_INPUT_LAYER, NUX_PASS_INPUT_PREV, NUX_PASS_PREV_SUFFIX, NuxFrameUniforms,
-    ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderPassSpec, ShaderReadFlags,
-    ShaderUniformValue, TextureSlot, UniformField, UniformFieldKind, decode_shader_interface,
-    encode_shader_interface, parse_pass_prev_read, plan_multipass_dag,
+    MAX_NXIF_PASS_READS, MAX_NXIF_PASSES, Material3dFlags, MultiPassPlan, NUX_INTERFACE_SECTION,
+    NUX_PASS_INPUT_LAYER, NUX_PASS_INPUT_PREV, NUX_PASS_PREV_SUFFIX, NXIF_VERSION_V3,
+    NuxFrameUniforms, ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderPassSpec,
+    ShaderReadFlags, ShaderUniformValue, TextureSlot, UniformField, UniformFieldKind,
+    decode_shader_interface, encode_shader_interface, parse_pass_prev_read, plan_multipass_dag,
 };
 pub use routing::{
     DeferredCanvasHost, DeferredCanvasHostHandle, OreContextHandle, RenderCanvasHandle,
     canvas_texture_info, canvas_texture_owner,
+};
+pub use scene3d_runner::{
+    MAX_SCENE3D_AGGREGATE_GPU_BYTES, MAX_SCENE3D_DRAWS_PER_FRAME, MAX_SCENE3D_TARGET_DIMENSION,
+    SCENE3D_INSTANCE_STRIDE, SCENE3D_SHADOW_MAP_SIZE, SCENE3D_SHADOW_UBO_BYTE_SIZE,
+    SCENE3D_UBO_BYTE_SIZE, SCENE3D_VERTEX_STRIDE, Scene3dAssetUpload, Scene3dGeometryRef,
+    Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
+    Scene3dSurfaceState, decode_builtin_scene3d_pbr_artifact,
+    decode_builtin_scene3d_shadow_artifact, estimate_scene3d_target_bytes,
+    material3d_artifact_supports_instancing, sort_scene3d_draw_indices,
 };
 pub use serializing::{SerializingFactory, SerializingRenderer};
 pub use shader_asset::ShaderAssetError;

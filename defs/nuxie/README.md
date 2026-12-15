@@ -51,12 +51,16 @@ resolved explicitly.
 - ShaderInputVideo: type 63011; property 63044.
 - ShaderPass: type 63012; properties 63050–63053.
 - Model3dAsset: type 63013; properties 63055–63056.
-- Model3d: type 63014; properties 63060–63072.
+- Model3d: type 63014; properties 63060–63073.
+- Scene3d: type 63100; properties 63100–63108.
+- Scene3dEventSlot: type 63101; property 63110.
+- ScriptInputModel3d: type 63102; property 63111.
+- ScriptInputMaterial3d: type 63103; property 63112.
 
 Types 61000–61099 and properties 61000–61999 are reserved for CSS layout,
 box paint and CSS text (docs/CSS_LAYOUT.md); types 63000–63199 and properties
-63000–63199 are reserved for declarative GPU shaders and native 3D models;
-other definitions allocate outside those blocks.
+63000–63199 are reserved for declarative GPU shaders, native 3D models, and
+procedural Luau 3D scenes; other definitions allocate outside those blocks.
 
 The JSON files are authoritative for allocations and defaults. Generate the
 schema with `cargo run -p nux-codegen -- --defs <upstream>/dev/defs --out crates/nux-schema/src/generated/schema.rs`.
@@ -260,3 +264,18 @@ flight. Import refuses a duplicate flight key or LiveFlight key on one Screen.
 A reader without LiveFlight or `flightKey` skips both, as it skips any record
 or property whose keys the file lists, so it draws the Screens as authored and refuses
 every step.
+
+Scene3d (63100), from `scene3d.json`, extends `Drawable` and hosts a procedural
+Luau 3D scene backed by a `ScriptAsset` (`scriptAssetId`, 63100), simulation
+controls (`paused` 63101, `timeScale` 63102, `reduceMotionPolicy` 63108), and
+rendering controls (`environmentPreset` 63103, `exposure` 63104, `toneMapping`
+63105, `shadowMode` 63106, `resolutionScale` 63107). Scene3dEventSlot (63101),
+from `scene3d_event_slot.json`, extends `Component` under a `Scene3d` node and
+declares an outbound event port by inherited `Component.name` (4) and
+`payloadKind` (63110: 0 = None, 1 = Number, 2 = Bool, 3 = String).
+ScriptInputModel3d (63102), from `script_input_model3d.json`, and
+ScriptInputMaterial3d (63103), from `script_input_material3d.json`, extend
+`CustomProperty` alongside `ScriptInputImage`/`ScriptInputVideo` and bind a
+`Model3dAsset` (`assetId` 63111) or `Material3D` `ShaderAsset` (`assetId` 63112)
+onto `self[name]` of their owning `Scene3d` or scripted object. Readers without
+these types skip the records.

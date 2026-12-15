@@ -1325,3 +1325,335 @@ fn c_api_register_model3d_artboard_advance_changed_and_cross_step_orbit() {
         nux_file_free(file);
     }
 }
+
+#[test]
+fn capi_forwards_scene3d_script_events_and_audio_commands_through_driver_and_step_result() {
+    use nux_capi::{
+        NUX_HOST_VALUE_KIND_NUMBER, NUX_HOST_VALUE_KIND_OBJECT, NUX_HOST_VALUE_KIND_STRING,
+        NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER, NUX_SCENE_COMMAND_OBJECT_LOADED,
+        NuxArtboardInstance, NuxFile, NuxHostCommandView, NuxHostValueChildView, NuxHostValueView,
+        NuxPlayer, NuxPlayerDriver, NuxPlayerDriverReport, NuxPlayerDriverRound,
+        NuxPlayerEventPropertyView, NuxPlayerEventView, NuxPlayerStep, NuxPlayerStepInfo,
+        NuxPlayerStepResult, NuxSceneCommandOutcome, NuxSceneObject, NuxSceneWriter, NuxStatus,
+        NuxStringView, nux_artboard_instance_free, nux_artboard_instance_new, nux_file_free,
+        nux_file_new_empty, nux_file_register_script, nux_player_driver_set, nux_player_free,
+        nux_player_new_default, nux_player_step, nux_player_step_result_event,
+        nux_player_step_result_event_property, nux_player_step_result_event_view_model_instance,
+        nux_player_step_result_free, nux_player_step_result_host_command,
+        nux_player_step_result_host_value, nux_player_step_result_host_value_child,
+        nux_player_step_result_info, nux_scene_writer_apply_commands,
+    };
+
+    fn compile_luau_bytes(source: &str) -> Vec<u8> {
+        use nux_luau_compiler::functions::compile::{SafeCompileOptions, compile_source};
+        let bytes =
+            compile_source(source, &SafeCompileOptions::default()).expect("compile test luau");
+        let mut enveloped = Vec::with_capacity(1 + bytes.len());
+        enveloped.push(0u8);
+        enveloped.extend_from_slice(&bytes);
+        enveloped
+    }
+
+    let luau = r#"
+        local Q = Quat.fromAxisAngle(vector.create(0, 1, 0), 0.5)
+        return function(scene)
+            local _ = Q
+            local sfx = scene:audio("sfx/hit.wav")
+            return {
+                update = function(self)
+                    sfx:play({ volume = 0.75 })
+                    scene:emit("scored", 42)
+                end,
+            }
+        end
+    "#;
+    let bytecode = compile_luau_bytes(luau);
+
+    let callbacks = NuxRenderCallbacks::default();
+    let mut file: *mut NuxFile = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_file_new_empty(400.0, 400.0, &callbacks, &mut file) },
+        NuxStatus::Ok
+    );
+    let script_name = "scene.luau";
+    assert_eq!(
+        unsafe {
+            nux_file_register_script(
+                file,
+                NuxStringView {
+                    data: script_name.as_ptr().cast(),
+                    len: script_name.len(),
+                },
+                bytecode.as_ptr(),
+                bytecode.len(),
+            )
+        },
+        NuxStatus::Ok
+    );
+
+    let mut b = nux::engine::NxcbBuilder::new();
+    b.create(1, 409, Some(nux::engine::ObjectRef::Loaded(0)), None);
+    b.create(
+        3,
+        nux::engine::scene3d::TYPE_SCENE3D,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    b.set_asset(
+        nux::engine::ObjectRef::Id(3),
+        nux::engine::scene3d::PROP_SCENE3D_SCRIPT_ASSET_ID,
+        script_name,
+    );
+    let nxcb = b.finish();
+
+    struct DriverState {
+        nxcb: Vec<u8>,
+        applied: bool,
+        driver_events: Vec<(u32, String, bool, u64, Option<f32>)>,
+    }
+
+    unsafe extern "C" fn drive_fn(
+        ctx: *mut std::ffi::c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *ctx.cast::<DriverState>() };
+        let round = unsafe { &*round };
+        for i in 0..round.report_count {
+            let report = unsafe {
+                &*round
+                    .reports
+                    .cast::<u8>()
+                    .add(i * round.report_stride)
+                    .cast::<NuxPlayerDriverReport>()
+            };
+            let name = if report.name.data.is_null() {
+                String::new()
+            } else {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(report.name.data.cast(), report.name.len) };
+                String::from_utf8_lossy(bytes).into_owned()
+            };
+            let num_payload = if report.property_count > 0 && !report.properties.is_null() {
+                let prop = unsafe { &*report.properties };
+                (prop.kind == NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER).then_some(prop.number_value)
+            } else {
+                None
+            };
+            state.driver_events.push((
+                report.event_core_type,
+                name,
+                report.has_created_target,
+                report.created_target_id,
+                num_payload,
+            ));
+        }
+        if !state.applied {
+            state.applied = true;
+            let target = NuxSceneObject {
+                struct_size: u32::try_from(std::mem::size_of::<NuxSceneObject>()).unwrap(),
+                local_id: 0,
+                path: std::ptr::null(),
+                path_len: 0,
+                row_keys: std::ptr::null(),
+                row_key_count: 0,
+                created_id: 0,
+                object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+            };
+            let mut outcome = NuxSceneCommandOutcome {
+                struct_size: u32::try_from(std::mem::size_of::<NuxSceneCommandOutcome>()).unwrap(),
+                refusal: 0,
+                problem: 0,
+                has_command_index: false,
+                command_index: 0,
+                has_byte_offset: false,
+                byte_offset: 0,
+                reason: NuxStringView::default(),
+                revision: 0,
+                rebuilt: false,
+                created: std::ptr::null(),
+                created_count: 0,
+                dropped: std::ptr::null(),
+                dropped_count: 0,
+                moved: std::ptr::null(),
+                moved_count: 0,
+                played: std::ptr::null(),
+                played_count: 0,
+                ended: std::ptr::null(),
+                ended_count: 0,
+            };
+            return unsafe {
+                nux_scene_writer_apply_commands(
+                    writer,
+                    &target,
+                    state.nxcb.as_ptr(),
+                    state.nxcb.len(),
+                    &mut outcome,
+                )
+            };
+        }
+        NuxStatus::Ok
+    }
+
+    let mut inst: *mut NuxArtboardInstance = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_artboard_instance_new(file, 0, &mut inst) },
+        NuxStatus::Ok
+    );
+    let mut player: *mut NuxPlayer = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_new_default(inst, &mut player) },
+        NuxStatus::Ok
+    );
+    let mut state = DriverState {
+        nxcb,
+        applied: false,
+        driver_events: Vec::new(),
+    };
+    let driver = NuxPlayerDriver {
+        struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriver>()).unwrap(),
+        context: std::ptr::from_mut(&mut state).cast(),
+        drive: Some(drive_fn),
+        release: None,
+    };
+    assert_eq!(
+        unsafe { nux_player_driver_set(player, &driver) },
+        NuxStatus::Ok
+    );
+
+    let step = NuxPlayerStep {
+        elapsed_seconds: 0.016,
+        ..NuxPlayerStep::default()
+    };
+    let mut result: *mut NuxPlayerStepResult = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(player, &step, &mut result) },
+        NuxStatus::Ok
+    );
+
+    // 1. Driver must have received the typed ScriptEvent with created target id 3!
+    assert_eq!(
+        state.driver_events,
+        vec![(63101, "scored".to_owned(), true, 3, Some(42.0))],
+        "EngineCDriver must forward ScriptEvent with created target id and typed payload"
+    );
+
+    // 2. Step result must expose both the ScriptEvent and the audio host command!
+    let mut info = NuxPlayerStepInfo::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_info(result, &mut info) },
+        NuxStatus::Ok
+    );
+    assert_eq!(info.event_count, 1);
+    assert_eq!(info.host_command_count, 1);
+
+    let mut ev_view = NuxPlayerEventView::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_event(result, 0, &mut ev_view) },
+        NuxStatus::Ok
+    );
+    assert_eq!(ev_view.event_local_index, 0);
+    assert_eq!(ev_view.target.len, 0);
+    assert_eq!(ev_view.event_core_type, 63101);
+    assert_eq!(ev_view.property_count, 1);
+    assert!(ev_view.has_created_target);
+    assert_eq!(ev_view.created_target_id, 3);
+    let mut src_id = 0u64;
+    assert_eq!(
+        unsafe { nux_player_step_result_event_view_model_instance(result, 0, &mut src_id) },
+        NuxStatus::NotFound,
+        "Scene3D command object ID must not be confused with a view-model instance"
+    );
+    let mut prop_view = NuxPlayerEventPropertyView::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_event_property(result, 0, 0, &mut prop_view) },
+        NuxStatus::Ok
+    );
+    assert_eq!(prop_view.kind, NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER);
+    assert!((prop_view.number_value - 42.0).abs() < 1e-4);
+
+    let mut cmd_view = NuxHostCommandView::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_host_command(result, 0, &mut cmd_view) },
+        NuxStatus::Ok
+    );
+    let cmd_name = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+            cmd_view.name.data.cast(),
+            cmd_view.name.len,
+        ))
+        .unwrap()
+    };
+    assert_eq!(cmd_name, "scene3d.audio");
+    let mut root_val = NuxHostValueView::default();
+    assert_eq!(
+        unsafe {
+            nux_player_step_result_host_value(result, cmd_view.root_value_index, &mut root_val)
+        },
+        NuxStatus::Ok
+    );
+    assert_eq!(root_val.kind, NUX_HOST_VALUE_KIND_OBJECT);
+    assert_eq!(root_val.child_count, 6);
+    let mut path_child = NuxHostValueChildView::default();
+    assert_eq!(
+        unsafe {
+            nux_player_step_result_host_value_child(
+                result,
+                cmd_view.root_value_index,
+                1,
+                &mut path_child,
+            )
+        },
+        NuxStatus::Ok
+    );
+    let mut path_val = NuxHostValueView::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_host_value(result, path_child.value_index, &mut path_val) },
+        NuxStatus::Ok
+    );
+    assert_eq!(path_val.kind, NUX_HOST_VALUE_KIND_STRING);
+    let path_str = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+            path_val.string_value.data.cast(),
+            path_val.string_value.len,
+        ))
+        .unwrap()
+    };
+    assert_eq!(path_str, "sfx/hit.wav");
+    let mut owner_child = NuxHostValueChildView::default();
+    assert_eq!(
+        unsafe {
+            nux_player_step_result_host_value_child(
+                result,
+                cmd_view.root_value_index,
+                5,
+                &mut owner_child,
+            )
+        },
+        NuxStatus::Ok
+    );
+    let owner_key = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+            owner_child.key.data.cast(),
+            owner_child.key.len,
+        ))
+        .unwrap()
+    };
+    assert_eq!(owner_key, "ownerId");
+    let mut owner_val = NuxHostValueView::default();
+    assert_eq!(
+        unsafe {
+            nux_player_step_result_host_value(result, owner_child.value_index, &mut owner_val)
+        },
+        NuxStatus::Ok
+    );
+    assert_eq!(owner_val.kind, NUX_HOST_VALUE_KIND_NUMBER);
+    assert!(owner_val.number_value >= 1.0);
+
+    unsafe {
+        nux_player_step_result_free(result);
+        nux_player_free(player);
+        nux_artboard_instance_free(inst);
+        nux_file_free(file);
+    }
+}

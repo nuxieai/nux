@@ -1,0 +1,21 @@
+{
+  "name": "ScriptInputModel3d",
+  "key": {
+    "int": 63102,
+    "string": "scriptinputmodel3d"
+  },
+  "extends": "custom_property.json",
+  "description": "Supplies a Model3dAsset (.glb) to an owning Scene3d node as a ModelAsset3D handle on self[name].",
+  "properties": {
+    "assetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 63111
+      },
+      "description": "Index of the file's Model3dAsset supplied to the owning scripted object as a ModelAsset3D handle on self[name]."
+    }
+  }
+}

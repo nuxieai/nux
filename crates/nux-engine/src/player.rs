@@ -28,6 +28,7 @@ use crate::nxcb::BorrowedValue;
 use crate::scene::{
     AdvanceStats, ApplyError, BatchReceipt, EngineTextEdit, FrameDrawStats, PressReport, Scene,
 };
+use crate::scene3d::{Scene3dAudioCommand, ScriptEventReport};
 use crate::script::ScriptArtboardTemplate;
 use crate::scroll::SwipeReport;
 use crate::semantics::SemanticNodeSnapshot;
@@ -437,13 +438,23 @@ impl EngineAssetStore {
             scene.register_artboard_template(tpl.clone());
         }
         for sc in &self.scripts {
-            scene.register_script_bytecode(sc.asset_id, sc.name.clone(), sc.bytecode.clone());
+            if !scene
+                .scene3d
+                .script_matches(sc.asset_id, &sc.name, &sc.bytecode)
+                || !scene
+                    .scripts
+                    .asset_matches(sc.asset_id, &sc.name, &sc.bytecode)
+            {
+                scene.register_script_bytecode(sc.asset_id, sc.name.clone(), sc.bytecode.clone());
+            }
         }
         for sh in &self.shaders {
-            if !scene
-                .shaders
-                .asset_matches(sh.asset_id, &sh.bytes, sh.provenance.as_ref())
-            {
+            if !scene.shaders.asset_matches(
+                sh.asset_id,
+                &sh.name,
+                &sh.bytes,
+                sh.provenance.as_ref(),
+            ) {
                 let _ = scene.register_shader_asset_with_provenance(
                     sh.asset_id,
                     sh.name.clone(),
@@ -460,6 +471,9 @@ impl EngineAssetStore {
                 m.revision,
             );
         }
+        // Instantiate pending script / Scene3D controllers AFTER scripts, shaders,
+        // and models have all been synchronized so `init(self)` sees every asset.
+        scene.instantiate_pending_scripts();
     }
 }
 
@@ -810,6 +824,7 @@ impl EngineFile {
         let mut scene = Scene::with_size(def.width, def.height);
         if let Some(backend) = script_backend {
             scene.scripts.set_external_backend(backend);
+            scene.scripts.sync_interactive_flags(&mut scene.tree);
         }
         let assets_for_subscenes = Rc::clone(&self.assets);
         scene
@@ -922,6 +937,7 @@ pub enum EnginePlayerEvent {
     StateChange(StateChangeReport),
     Reported(String),
     FocusChanged(Option<NodeIdx>),
+    ScriptEvent(ScriptEventReport),
 }
 
 /// Input packet for [`EnginePlayer::step`].
@@ -932,6 +948,14 @@ pub struct EngineStepInput {
     pub pointer_events: Vec<EnginePointerEvent>,
     pub focus_inputs: Vec<EngineFocusInput>,
     pub text_edits: Vec<EngineTextEdit>,
+}
+
+/// Ordered publication record preserving chronological emission order across
+/// the initial step and subsequent driver settle rounds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineOrderedReport {
+    Reported(String),
+    ScriptEvent(ScriptEventReport),
 }
 
 /// Output packet returned by [`EnginePlayer::step`].
@@ -948,6 +972,9 @@ pub struct EngineStepOutput {
     pub swipes: Vec<SwipeReport>,
     pub state_changes: Vec<StateChangeReport>,
     pub reported_events: Vec<String>,
+    pub script_events: Vec<ScriptEventReport>,
+    pub ordered_reports: Vec<EngineOrderedReport>,
+    pub audio_commands: Vec<Scene3dAudioCommand>,
     pub focus_changed: bool,
     pub focused_node: Option<NodeIdx>,
     pub focus_handled: Vec<bool>,
@@ -1239,6 +1266,20 @@ impl EnginePlayer {
         Ok(())
     }
 
+    /// Synchronize the active display pixel ratio (artboard-to-surface scale)
+    /// into `<scene3d>` controllers and offscreen render targets. Returns `true`
+    /// when the effective pixel ratio changed.
+    pub fn set_pixel_ratio(&mut self, pixel_ratio: f32) -> bool {
+        self.scene.set_pixel_ratio(pixel_ratio)
+    }
+
+    #[inline]
+    pub fn has_pending_pixel_ratio_resize(&self) -> bool {
+        self.scene
+            .scene3d
+            .has_pending_pixel_ratio_resize(&self.scene.tree)
+    }
+
     #[inline]
     pub fn layout_size(&self) -> (f32, f32) {
         self.scene.viewport_size()
@@ -1287,6 +1328,15 @@ impl EnginePlayer {
             }
         }
 
+        // Prepare each live awake Scene3D controller's effective `scene.dt` for this
+        // step BEFORE dispatching pointer/wheel callbacks so handlers observe the
+        // current step's delta rather than a stale delta from an earlier step.
+        if !self.scene.scene3d.is_empty() {
+            self.scene
+                .scene3d
+                .prepare_frame_dt(input.dt, &self.scene.tree);
+        }
+
         // 2. Pointer events.
         let mut pointer_hit = false;
         let mut taken_pointer = false;
@@ -1295,13 +1345,16 @@ impl EnginePlayer {
             match *ev {
                 EnginePointerEvent::Down { x, y, pointer_id } => {
                     let out = self.scene.pointer_down_with_id(x, y, pointer_id);
-                    pointer_hit |=
-                        out.hit.is_some() || out.slide.is_some() || out.orbit_active.is_some();
+                    pointer_hit |= out.hit.is_some()
+                        || out.slide.is_some()
+                        || out.orbit_active.is_some()
+                        || out.script_captured.is_some();
                     if out.scroll_active.is_some()
                         || out.drag_active.is_some()
                         || out.pressed_node.is_some()
                         || out.slide.is_some()
                         || out.orbit_active.is_some()
+                        || out.script_captured.is_some()
                     {
                         taken_pointer = true;
                     }
@@ -1313,12 +1366,15 @@ impl EnginePlayer {
                     pointer_id,
                 } => {
                     let out = self.scene.pointer_move_with_id(x, y, dt, pointer_id);
-                    pointer_hit |=
-                        out.hit.is_some() || out.slide.is_some() || out.orbit_active.is_some();
+                    pointer_hit |= out.hit.is_some()
+                        || out.slide.is_some()
+                        || out.orbit_active.is_some()
+                        || out.script_captured.is_some();
                     if out.scroll_active.is_some()
                         || out.drag_active.is_some()
                         || out.slide.is_some()
                         || out.orbit_active.is_some()
+                        || out.script_captured.is_some()
                     {
                         taken_pointer = true;
                     }
@@ -1331,12 +1387,15 @@ impl EnginePlayer {
                 }
                 EnginePointerEvent::Up { x, y, pointer_id } => {
                     let out = self.scene.pointer_up_with_id(x, y, pointer_id);
-                    pointer_hit |=
-                        out.hit.is_some() || out.slide.is_some() || out.orbit_active.is_some();
+                    pointer_hit |= out.hit.is_some()
+                        || out.slide.is_some()
+                        || out.orbit_active.is_some()
+                        || out.script_captured.is_some();
                     if out.clicked_node.is_some()
                         || out.swipe.is_some()
                         || out.slide.is_some()
                         || out.orbit_active.is_some()
+                        || out.script_captured.is_some()
                     {
                         taken_pointer = true;
                     }
@@ -1350,12 +1409,15 @@ impl EnginePlayer {
                     let out = self
                         .scene
                         .pointer_up_with_id_and_idle(x, y, pointer_id, idle_dt);
-                    pointer_hit |=
-                        out.hit.is_some() || out.slide.is_some() || out.orbit_active.is_some();
+                    pointer_hit |= out.hit.is_some()
+                        || out.slide.is_some()
+                        || out.orbit_active.is_some()
+                        || out.script_captured.is_some();
                     if out.clicked_node.is_some()
                         || out.swipe.is_some()
                         || out.slide.is_some()
                         || out.orbit_active.is_some()
+                        || out.script_captured.is_some()
                     {
                         taken_pointer = true;
                     }
@@ -1412,12 +1474,14 @@ impl EnginePlayer {
             let _ = self.scene.apply_text_edit(edit);
         }
 
-        // 4. Primary scene advance.
-        let mut report = self.scene.step(input.dt);
+        // 4. Primary scene advance (defer audio publication until the full step succeeds).
+        let mut report = self.scene.step_deferred_audio(input.dt);
         let mut all_presses = std::mem::take(&mut report.presses);
         let mut all_swipes = std::mem::take(&mut report.swipes);
         let mut all_state_changes = std::mem::take(&mut report.state_changes);
         let mut all_reported_events = std::mem::take(&mut report.reported_events);
+        let mut all_script_events = std::mem::take(&mut report.script_events);
+        let mut all_ordered_reports = std::mem::take(&mut report.ordered_reports);
         let mut any_focus_changed = report.focus_changed;
         let mut total_advance = report.advance;
         let mut owes_time = report.owes_time;
@@ -1427,7 +1491,7 @@ impl EnginePlayer {
             &all_presses,
             &all_swipes,
             &all_state_changes,
-            &all_reported_events,
+            &all_ordered_reports,
             report.focus_changed,
             report.focused_node,
             &mut round_events,
@@ -1464,8 +1528,9 @@ impl EnginePlayer {
                     break;
                 }
                 driver_wrote = true;
-                // Settle driver writes within the same frame with dt = 0.0.
-                let settle = self.scene.step(0.0);
+                // Settle driver writes within the same frame without replaying
+                // per-frame Scene3D `advance(self, dt)` simulation.
+                let settle = self.scene.step_settle_deferred_audio();
                 owes_time = settle.owes_time;
                 total_advance.transforms_updated = total_advance
                     .transforms_updated
@@ -1478,6 +1543,11 @@ impl EnginePlayer {
                     .motion
                     .writes_emitted
                     .saturating_add(settle.advance.motion.writes_emitted);
+                total_advance.scene3d.scenes_advanced = total_advance
+                    .scene3d
+                    .scenes_advanced
+                    .saturating_add(settle.advance.scene3d.scenes_advanced);
+                total_advance.scene3d.owes_time = settle.advance.scene3d.owes_time;
                 total_advance.owes_time = settle.advance.owes_time;
                 any_focus_changed |= settle.focus_changed;
 
@@ -1486,7 +1556,7 @@ impl EnginePlayer {
                     &settle.presses,
                     &settle.swipes,
                     &settle.state_changes,
-                    &settle.reported_events,
+                    &settle.ordered_reports,
                     settle.focus_changed,
                     settle.focused_node,
                     &mut round_events,
@@ -1494,7 +1564,9 @@ impl EnginePlayer {
                 all_presses.extend(settle.presses);
                 all_swipes.extend(settle.swipes);
                 all_state_changes.extend(settle.state_changes);
+                all_ordered_reports.extend(settle.ordered_reports);
                 all_reported_events.extend(settle.reported_events);
+                all_script_events.extend(settle.script_events);
 
                 if round_idx + 1 == MAX_DRIVER_ROUNDS {
                     settled = false;
@@ -1506,6 +1578,8 @@ impl EnginePlayer {
                 return Err(err);
             }
         }
+
+        let all_audio_commands = self.scene.scene3d.take_pending_audio();
 
         Ok(EngineStepOutput {
             owes_time,
@@ -1519,6 +1593,9 @@ impl EnginePlayer {
             swipes: all_swipes,
             state_changes: all_state_changes,
             reported_events: all_reported_events,
+            script_events: all_script_events,
+            ordered_reports: all_ordered_reports,
+            audio_commands: all_audio_commands,
             focus_changed: any_focus_changed,
             focused_node: self.scene.input.focused_node(),
             focus_handled,
@@ -1586,7 +1663,7 @@ fn collect_events(
     presses: &[PressReport],
     swipes: &[SwipeReport],
     state_changes: &[StateChangeReport],
-    reported_events: &[String],
+    ordered_reports: &[EngineOrderedReport],
     focus_changed: bool,
     focused_node: Option<NodeIdx>,
     out: &mut Vec<EnginePlayerEvent>,
@@ -1600,8 +1677,13 @@ fn collect_events(
     for sc in state_changes {
         out.push(EnginePlayerEvent::StateChange(*sc));
     }
-    for ev in reported_events {
-        out.push(EnginePlayerEvent::Reported(ev.clone()));
+    for rep in ordered_reports {
+        match rep {
+            EngineOrderedReport::Reported(ev) => out.push(EnginePlayerEvent::Reported(ev.clone())),
+            EngineOrderedReport::ScriptEvent(sev) => {
+                out.push(EnginePlayerEvent::ScriptEvent(sev.clone()))
+            }
+        }
     }
     if focus_changed {
         out.push(EnginePlayerEvent::FocusChanged(focused_node));

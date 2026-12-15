@@ -488,9 +488,27 @@ impl EngineScriptHost {
             .vm
             .as_ref()
             .ok_or_else(|| ScriptError::new("script VM unavailable"))?;
-        let program = vm.register_protocol_script_with_factory(name, bytes, factory)?;
-        self.programs.insert(name.to_owned(), program);
-        Ok(())
+        match vm.register_protocol_script_with_factory(name, bytes, factory) {
+            Ok(program) => {
+                self.programs.insert(name.to_owned(), program);
+                Ok(())
+            }
+            Err(err) => {
+                // `<scene3d>` controllers execute in `nux-engine`'s dedicated
+                // `Scene3dTable` VM with `Vec3`/`Quat`/`Mat4`/`Mesh3D` globals
+                // that the `<canvas>` protocol VM intentionally omits. Only
+                // accept a failed protocol registration when the module actually
+                // executes cleanly as a Scene3D controller (so broken `<canvas>`
+                // scripts still surface their registration error immediately).
+                if nux_engine::scene3d::Scene3dTable::validate_scene3d_enveloped_module(name, bytes)
+                {
+                    self.programs.remove(name);
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn instantiate(
@@ -686,6 +704,77 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         let _ =
             self.inner
                 .call_optional_method(nux_runtime::ScriptMethod::Resize, &args, &mut host);
+    }
+
+    fn has_pointer_handler(&self) -> bool {
+        self.inner
+            .has_method(nux_runtime::ScriptMethod::PointerDown)
+            .unwrap_or(false)
+            || self
+                .inner
+                .has_method(nux_runtime::ScriptMethod::PointerMove)
+                .unwrap_or(false)
+            || self
+                .inner
+                .has_method(nux_runtime::ScriptMethod::PointerUp)
+                .unwrap_or(false)
+            || self
+                .inner
+                .has_method(nux_runtime::ScriptMethod::PointerCancel)
+                .unwrap_or(false)
+    }
+
+    fn has_wheel_handler(&self) -> bool {
+        self.inner
+            .has_method(nux_runtime::ScriptMethod::PointerScroll)
+            .unwrap_or(false)
+    }
+
+    fn pointer_event(
+        &mut self,
+        phase: nux_engine::ScriptPointerPhase,
+        pointer_id: i32,
+        local_x: f32,
+        local_y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> (bool, bool) {
+        let method = match phase {
+            nux_engine::ScriptPointerPhase::Down => nux_runtime::ScriptMethod::PointerDown,
+            nux_engine::ScriptPointerPhase::Move => nux_runtime::ScriptMethod::PointerMove,
+            nux_engine::ScriptPointerPhase::Up => nux_runtime::ScriptMethod::PointerUp,
+            nux_engine::ScriptPointerPhase::Cancel => nux_runtime::ScriptMethod::PointerCancel,
+        };
+        let mut host = nux_runtime::NoopScriptHost;
+        match self
+            .inner
+            .call_scripted_drawable_pointer(method, pointer_id, local_x, local_y, dx, dy, &mut host)
+        {
+            Ok(res) => (
+                res.invoked,
+                res.hit != nux_runtime::ScriptedDrawablePointerHit::None,
+            ),
+            Err(_) => (false, false),
+        }
+    }
+
+    fn pointer_wheel(&mut self, local_x: f32, local_y: f32, dx: f32, dy: f32) -> (bool, bool) {
+        let mut host = nux_runtime::NoopScriptHost;
+        let event = nux_runtime::source::scroll_event::ScrollEvent {
+            delta: nux_runtime::source::math::vec2d::Vec2D::new(dx, dy),
+            phase: nux_runtime::source::scroll_event::ScrollPhase::Update,
+            precise: true,
+        };
+        match self
+            .inner
+            .call_scripted_drawable_scroll(0, local_x, local_y, event, 0.0, &mut host)
+        {
+            Ok(res) => (
+                res.invoked,
+                res.hit != nux_runtime::ScriptedDrawablePointerHit::None,
+            ),
+            Err(_) => (false, false),
+        }
     }
 
     fn draw(&mut self, renderer: &mut dyn nux_render_api::Renderer, factory: &mut dyn Factory) {

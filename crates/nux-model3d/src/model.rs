@@ -75,6 +75,8 @@ pub struct Mesh {
     pub weights: Vec<f32>,
     /// Cached maximum morph target count across this mesh's primitives.
     pub morph_target_count: usize,
+    /// Optional morph target names parsed from glTF `mesh.extras.targetNames`.
+    pub morph_target_names: Vec<String>,
 }
 
 /// One primitive's vertices and triangles. Primitives that share an
@@ -539,6 +541,56 @@ impl Model {
             .and_then(|m| self.meshes.get(m))
             .map_or(&[], |mesh| mesh.weights.as_slice())
     }
+
+    /// Finds the first node index whose `name` matches `name` exactly.
+    pub fn find_node_by_name(&self, name: &str) -> Option<usize> {
+        self.nodes
+            .iter()
+            .position(|node| node.name.as_deref() == Some(name))
+    }
+
+    /// Returns the unique names of all joint nodes referenced by the model's
+    /// skins in deterministic encounter order (empty for unskinned models).
+    pub fn bone_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for skin in &self.skins {
+            for &joint_idx in &skin.joints {
+                if let Some(name) = self
+                    .nodes
+                    .get(joint_idx)
+                    .and_then(|node| node.name.as_deref())
+                    && seen.insert(name)
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names
+    }
+
+    /// Returns `(mesh_name, morph_target_count)` for every mesh in the model
+    /// that declares at least one morph target.
+    pub fn morph_target_counts(&self) -> Vec<(Option<String>, usize)> {
+        self.meshes
+            .iter()
+            .filter(|mesh| mesh.morph_target_count > 0)
+            .map(|mesh| (mesh.name.clone(), mesh.morph_target_count))
+            .collect()
+    }
+
+    /// Resolves a morph target name (from glTF `mesh.extras.targetNames`) to its
+    /// target index in deterministic mesh order.
+    pub fn find_morph_target_by_name(&self, name: &str) -> Option<usize> {
+        for mesh in &self.meshes {
+            if let Some(pos) = mesh.morph_target_names.iter().position(|n| n == name)
+                && pos < mesh.morph_target_count
+            {
+                return Some(pos);
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn check_asset(asset: Option<&schema::Asset>) -> Result<(), ReadError> {
@@ -903,14 +955,160 @@ fn meshes(
             .map(|p| p.morph_targets.len())
             .max()
             .unwrap_or(0);
+        let mut morph_target_names = Vec::new();
+        if morph_target_count > 0
+            && let Some(raw_extras) = mesh.extras.as_ref()
+        {
+            let cap = morph_target_count.min(MAX_MORPH_TARGETS_PER_PRIMITIVE);
+            morph_target_names = parse_bounded_morph_target_names(raw_extras.get(), cap, budget)?;
+        }
         meshes.push(Mesh {
             name: mesh.name.clone(),
             primitives,
             weights,
             morph_target_count,
+            morph_target_names,
         });
     }
     Ok((meshes, skipped))
+}
+
+/// Parses `extras.targetNames` from raw glTF mesh extras JSON with strict element
+/// count and [`Budget`] enforcement BEFORE retaining strings, skipping any trailing
+/// entries beyond `cap` without allocating.
+fn parse_bounded_morph_target_names(
+    raw_json: &str,
+    cap: usize,
+    budget: &Budget,
+) -> Result<Vec<String>, ReadError> {
+    use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::borrow::Cow;
+    use std::fmt;
+
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+
+    struct TargetNamesSeqSeed<'a> {
+        cap: usize,
+        budget: &'a Budget,
+        budget_exceeded: &'a mut bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for TargetNamesSeqSeed<'_> {
+        type Value = Vec<String>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            struct SeqVisitor<'a> {
+                cap: usize,
+                budget: &'a Budget,
+                budget_exceeded: &'a mut bool,
+            }
+
+            impl<'de> Visitor<'de> for SeqVisitor<'_> {
+                type Value = Vec<String>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a sequence of morph target names")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut names = Vec::new();
+                    while names.len() < self.cap {
+                        let Some(name) = seq.next_element::<Cow<'de, str>>()? else {
+                            return Ok(names);
+                        };
+                        let bytes = name.len().checked_add(size_of::<String>());
+                        if self.budget.charge(bytes).is_err() {
+                            *self.budget_exceeded = true;
+                            return Err(de::Error::custom("morph target names budget exceeded"));
+                        }
+                        if names.try_reserve(1).is_err() {
+                            *self.budget_exceeded = true;
+                            return Err(de::Error::custom("morph target names OOM"));
+                        }
+                        names.push(name.into_owned());
+                    }
+                    // Skip any excess names beyond `cap` without allocating.
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(names)
+                }
+            }
+
+            deserializer.deserialize_seq(SeqVisitor {
+                cap: self.cap,
+                budget: self.budget,
+                budget_exceeded: self.budget_exceeded,
+            })
+        }
+    }
+
+    struct ExtrasMapSeed<'a> {
+        cap: usize,
+        budget: &'a Budget,
+        budget_exceeded: &'a mut bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for ExtrasMapSeed<'_> {
+        type Value = Vec<String>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            struct MapVisitor<'a> {
+                cap: usize,
+                budget: &'a Budget,
+                budget_exceeded: &'a mut bool,
+            }
+
+            impl<'de> Visitor<'de> for MapVisitor<'_> {
+                type Value = Vec<String>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a mesh extras JSON object")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut result: Option<Vec<String>> = None;
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "targetNames" && result.is_none() {
+                            result = Some(map.next_value_seed(TargetNamesSeqSeed {
+                                cap: self.cap,
+                                budget: self.budget,
+                                budget_exceeded: self.budget_exceeded,
+                            })?);
+                        } else {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(result.unwrap_or_default())
+                }
+            }
+
+            deserializer.deserialize_map(MapVisitor {
+                cap: self.cap,
+                budget: self.budget,
+                budget_exceeded: self.budget_exceeded,
+            })
+        }
+    }
+
+    let mut budget_exceeded = false;
+    let mut de = serde_json::Deserializer::from_str(raw_json);
+    let parsed = ExtrasMapSeed {
+        cap,
+        budget,
+        budget_exceeded: &mut budget_exceeded,
+    }
+    .deserialize(&mut de);
+    if budget_exceeded {
+        return Err(ReadError::TooLarge);
+    }
+    Ok(parsed.unwrap_or_default())
 }
 
 /// What a primitive checks of an accessor, worked out once for every
@@ -1504,4 +1702,156 @@ fn scene(document: &Document, nodes: &[Node], budget: &Budget) -> Result<Vec<usi
         ));
     }
     Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_introspection_helpers_find_nodes_bones_and_morph_counts() {
+        let make_node = |name: Option<&str>| Node {
+            name: name.map(str::to_owned),
+            parent: None,
+            children: Vec::new(),
+            transform: Transform::Trs {
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+            },
+            mesh: None,
+            skin: None,
+            weights: None,
+        };
+        let model = Model {
+            meshes: vec![
+                Mesh {
+                    name: Some("Body".to_owned()),
+                    primitives: Vec::new(),
+                    weights: Vec::new(),
+                    morph_target_count: 0,
+                    morph_target_names: Vec::new(),
+                },
+                Mesh {
+                    name: Some("Face".to_owned()),
+                    primitives: Vec::new(),
+                    weights: vec![0.0; 4],
+                    morph_target_count: 4,
+                    morph_target_names: Vec::new(),
+                },
+                Mesh {
+                    name: None,
+                    primitives: Vec::new(),
+                    weights: vec![0.0; 2],
+                    morph_target_count: 2,
+                    morph_target_names: Vec::new(),
+                },
+            ],
+            materials: Vec::new(),
+            textures: Vec::new(),
+            images: Vec::new(),
+            nodes: vec![
+                make_node(Some("RootMesh")),
+                make_node(Some("Spine")),
+                make_node(Some("Head")),
+                make_node(None),
+            ],
+            scene: vec![0],
+            skins: vec![
+                Skin {
+                    name: Some("Main".to_owned()),
+                    joints: vec![1, 2, 3],
+                    inverse_bind_matrices: vec![math::IDENTITY; 3],
+                    skeleton: Some(1),
+                },
+                Skin {
+                    name: Some("Secondary".to_owned()),
+                    joints: vec![2, 99], // duplicate + out-of-bounds ignored safely
+                    inverse_bind_matrices: vec![math::IDENTITY; 2],
+                    skeleton: Some(2),
+                },
+            ],
+            animations: Vec::new(),
+            draws: Vec::new(),
+            bounds: Bounds::EMPTY,
+            skipped: Vec::new(),
+            order: vec![0, 1, 2, 3],
+        };
+
+        assert_eq!(model.find_node_by_name("RootMesh"), Some(0));
+        assert_eq!(model.find_node_by_name("Head"), Some(2));
+        assert_eq!(model.find_node_by_name("Missing"), None);
+
+        assert_eq!(
+            model.bone_names(),
+            vec!["Spine".to_owned(), "Head".to_owned()]
+        );
+        assert_eq!(
+            model.morph_target_counts(),
+            vec![(Some("Face".to_owned()), 4), (None, 2)]
+        );
+    }
+
+    #[test]
+    fn find_morph_target_by_name_ignores_names_past_actual_target_count() {
+        let model = Model {
+            images: Vec::new(),
+            textures: Vec::new(),
+            materials: Vec::new(),
+            meshes: vec![
+                Mesh {
+                    name: Some("ExtraNames".to_owned()),
+                    primitives: Vec::new(),
+                    weights: vec![0.0; 3],
+                    morph_target_count: 1,
+                    morph_target_names: vec![
+                        "Valid".to_owned(),
+                        "Ghost".to_owned(),
+                        "Smile".to_owned(),
+                    ],
+                },
+                Mesh {
+                    name: Some("RealSmile".to_owned()),
+                    primitives: Vec::new(),
+                    weights: vec![0.0; 2],
+                    morph_target_count: 2,
+                    morph_target_names: vec!["Blink".to_owned(), "Smile".to_owned()],
+                },
+            ],
+            nodes: Vec::new(),
+            scene: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
+            draws: Vec::new(),
+            bounds: Bounds::EMPTY,
+            skipped: Vec::new(),
+            order: Vec::new(),
+        };
+        assert_eq!(model.find_morph_target_by_name("Valid"), Some(0));
+        assert_eq!(model.find_morph_target_by_name("Ghost"), None);
+        // Must skip out-of-range `"Smile"` at index 2 on mesh 0 and resolve mesh 1's valid index 1.
+        assert_eq!(model.find_morph_target_by_name("Smile"), Some(1));
+    }
+
+    #[test]
+    fn parse_bounded_morph_target_names_caps_excess_and_enforces_budget() {
+        // 1000 excess trailing names are ignored without allocating or charging budget.
+        let mut json = String::from(r#"{"targetNames":["A","B""#);
+        for _ in 0..1000 {
+            json.push_str(r#","excess_name_ignored""#);
+        }
+        json.push_str("]}");
+        let small_budget = Budget::new(256);
+        let parsed = parse_bounded_morph_target_names(&json, 2, &small_budget)
+            .expect("capped targetNames should fit within small budget");
+        assert_eq!(parsed, vec!["A".to_owned(), "B".to_owned()]);
+
+        // Tight budget rejects oversized retained names before cloning them.
+        let tiny_budget = Budget::new(16);
+        let big = format!(r#"{{"targetNames":["{}"]}}"#, "x".repeat(64));
+        assert!(matches!(
+            parse_bounded_morph_target_names(&big, 1, &tiny_budget),
+            Err(ReadError::TooLarge)
+        ));
+    }
 }

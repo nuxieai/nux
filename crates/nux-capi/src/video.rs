@@ -557,13 +557,15 @@ pub(crate) fn present_image_target(
                     Ok(None) => return Err(NuxStatus::NotFound),
                     Err(()) => return Err(err_status.unwrap_or(NuxStatus::InvalidArgument)),
                 };
-                if changed
-                    && let Some(node) = engine.player.scene.videos.video(vid).map(|v| v.node)
-                    && engine.player.scene.tree.kind(node)
-                        == nux::engine::tree::NodeKind::ShaderInput
-                {
-                    let slot_id = engine.player.scene.tree.payload(node);
-                    engine.player.scene.shaders.mark_input_owner_dirty(slot_id);
+                if changed {
+                    engine.player.scene.scene3d.mark_video_dirty(vid);
+                    if let Some(node) = engine.player.scene.videos.video(vid).map(|v| v.node)
+                        && engine.player.scene.tree.kind(node)
+                            == nux::engine::tree::NodeKind::ShaderInput
+                    {
+                        let slot_id = engine.player.scene.tree.payload(node);
+                        engine.player.scene.shaders.mark_input_owner_dirty(slot_id);
+                    }
                 }
                 changed
             };

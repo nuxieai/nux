@@ -1939,6 +1939,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     state.pixel_height,
                     true,
                 ));
+            let mut needs_pixel_ratio_step = false;
             if let Some(engine_cell) = player.artboard.engine.as_ref() {
                 let mut engine = engine_cell.try_borrow_mut().map_err(|_| {
                     ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
@@ -1962,6 +1963,16 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 } else {
                     None
                 };
+                let pixel_ratio = transform
+                    .map(|t| t.0[0].hypot(t.0[1]).max(t.0[2].hypot(t.0[3])))
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .unwrap_or(1.0);
+                let _ = engine.player.set_pixel_ratio(pixel_ratio);
+                needs_pixel_ratio_step = engine
+                    .player
+                    .scene
+                    .scene3d
+                    .has_pending_pixel_ratio_resize(&engine.player.scene.tree);
                 session.record_ore_replay_marker();
                 let mut recording = session.make_screen_renderer(0);
                 recording.save();
@@ -1997,6 +2008,9 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                         "presented player revision no longer matches the rendered occurrence",
                     )
                 })?;
+            if needs_pixel_ratio_step {
+                let _ = player.artboard.invalidate_render();
+            }
             write_outcome(
                 out_outcome,
                 &outcome(&state, NUX_RENDERER_DISPOSITION_PRESENTED, Some(inventory)),

@@ -32,6 +32,10 @@ fn ensure_scroll_event_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error
         userdata_tags::SCROLL_EVENT,
         &[
             ("id", |e| f64::from(e.id)),
+            ("x", |e| f64::from(e.position.x)),
+            ("y", |e| f64::from(e.position.y)),
+            ("dx", |e| f64::from(e.event.delta.x)),
+            ("dy", |e| f64::from(e.event.delta.y)),
             ("timeStamp", |e| f64::from(e.timestamp)),
         ],
     )?;
@@ -106,10 +110,34 @@ fn scroll_event_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
             ctx.push(pos)?;
             Ok(1)
         }
+        b"x" => {
+            let x = event.position.x;
+            drop(event);
+            ctx.push(f64::from(x))?;
+            Ok(1)
+        }
+        b"y" => {
+            let y = event.position.y;
+            drop(event);
+            ctx.push(f64::from(y))?;
+            Ok(1)
+        }
         b"delta" => {
             let delta = [event.event.delta.x, event.event.delta.y, 0.0_f32];
             drop(event);
             ctx.push(delta)?;
+            Ok(1)
+        }
+        b"dx" => {
+            let dx = event.event.delta.x;
+            drop(event);
+            ctx.push(f64::from(dx))?;
+            Ok(1)
+        }
+        b"dy" => {
+            let dy = event.event.delta.y;
+            drop(event);
+            ctx.push(f64::from(dy))?;
             Ok(1)
         }
         b"phase" => {
@@ -149,7 +177,7 @@ fn scroll_event_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
         "ScrollEvent",
     )?;
     let method = ctx.namecall_method().unwrap_or_default();
-    if method.as_slice() == b"hit" {
+    if method.as_slice() == b"hit" || method.as_slice() == b"consume" {
         borrow_tagged(&cell, "ScrollEvent")?
             .hit_result
             .set(ScriptedPointerHitResult::HitOpaque);
@@ -162,6 +190,8 @@ fn scroll_event_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
         .into_host())
     }
 }
+
+pub(super) use super::listener_invocation::pointer_event_argument;
 
 #[cfg(all(test, feature = "compiler"))]
 mod tests {

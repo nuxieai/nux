@@ -50,11 +50,12 @@ pub struct PointerOutcome {
     pub swipe: Option<SwipeReport>,
     pub slide: Option<(NodeIdx, f32)>,
     pub orbit_active: Option<NodeIdx>,
+    pub script_captured: Option<NodeIdx>,
 }
 
 impl PointerOutcome {
     /// Returns `true` when the pointer event landed on or engaged an interactive
-    /// target (pressable, text input, scroll container, drag source, slider, orbit 3D model, or swipe)
+    /// target (pressable, text input, scroll container, drag source, slider, orbit 3D model, captured script/scene3d, or swipe)
     /// rather than an inert background node.
     #[inline]
     pub fn is_interactive_hit(&self) -> bool {
@@ -66,6 +67,7 @@ impl PointerOutcome {
             || self.swipe.is_some()
             || self.slide.is_some()
             || self.orbit_active.is_some()
+            || self.script_captured.is_some()
     }
 }
 
@@ -586,6 +588,8 @@ pub struct InputTable {
 
     /// Active slider box captured on `pointer_down` (`(box_node, pointer_id)`).
     active_slider: Option<(NodeIdx, i32)>,
+    /// Pointer ID currently owning `press_origin`/`scroll_chain`/`active_drag`.
+    gesture_pointer_id: Option<i32>,
 
     /// Currently focused node (`TextInput` or focusable box).
     focused_node: Option<NodeIdx>,
@@ -607,6 +611,7 @@ impl InputTable {
             last_pointer_pos: Vec2D::default(),
             scroll_drag_started: false,
             active_slider: None,
+            gesture_pointer_id: None,
             focused_node: None,
             blur_committed_text_inputs: Vec::new(),
         }
@@ -617,11 +622,39 @@ impl InputTable {
         self.pressed_node
     }
 
+    /// True while a pressable owns the active pointer gesture (including when
+    /// the pointer temporarily moves outside the pressable before release).
+    #[inline]
+    pub fn has_active_press(&self) -> bool {
+        self.pressed_node.is_some() || self.press_origin.is_some()
+    }
+
+    /// True while `pointer_id` owns an active pressable gesture.
+    #[inline]
+    pub fn has_active_press_for(&self, pointer_id: i32) -> bool {
+        self.has_active_press() && self.gesture_pointer_id == Some(pointer_id)
+    }
+
+    /// True while a scroll drag has latched or a drag source/constraint owns the gesture.
+    #[inline]
+    pub fn has_active_scroll_or_drag(&self) -> bool {
+        self.scroll_drag_started || self.active_drag.is_some()
+    }
+
+    /// True while `pointer_id` owns an active latched scroll drag or drag source.
+    #[inline]
+    pub fn has_active_scroll_or_drag_for(&self, pointer_id: i32) -> bool {
+        self.has_active_scroll_or_drag() && self.gesture_pointer_id == Some(pointer_id)
+    }
+
     #[inline]
     pub fn clear_press(&mut self) {
         self.pressed_node = None;
         self.press_origin = None;
         self.active_slider = None;
+        if self.scroll_chain.is_empty() && self.active_drag.is_none() {
+            self.gesture_pointer_id = None;
+        }
     }
 
     /// Drain any `TextInput` nodes whose active composition was committed when
@@ -756,6 +789,13 @@ impl InputTable {
         if self.active_slider.is_some_and(|(n, _)| n == node) {
             self.active_slider = None;
         }
+        if self.pressed_node.is_none()
+            && self.press_origin.is_none()
+            && self.scroll_chain.is_empty()
+            && self.active_drag.is_none()
+        {
+            self.gesture_pointer_id = None;
+        }
         if self.focused_node == Some(node) {
             self.focused_node = None;
         }
@@ -867,6 +907,11 @@ impl InputTable {
     /// Cancels any latched scroll or drag gesture on `pointer_down` when an
     /// exclusive inner interactive target (such as `<model3d orbit>`) claims the pointer.
     pub fn cancel_latched_scroll_and_drag(&mut self, scrolls: &mut ScrollTable) {
+        for &sid in &self.scroll_chain {
+            if let Some(s) = scrolls.scroll_mut(sid) {
+                s.active_drag = false;
+            }
+        }
         if let Some(did) = self.active_drag.take()
             && let Some(d) = scrolls.drag_mut(did)
         {
@@ -877,10 +922,60 @@ impl InputTable {
         self.active_scroll = None;
         self.scroll_chain.clear();
         self.scroll_drag_started = false;
+        if self.pressed_node.is_none() && self.press_origin.is_none() {
+            self.gesture_pointer_id = None;
+        }
+    }
+
+    /// Cancels latched scroll or drag state ONLY if owned by `pointer_id`, preserving
+    /// any active scroll/drag gesture owned by another pointer during multitouch.
+    pub fn cancel_latched_scroll_and_drag_for_pointer(
+        &mut self,
+        scrolls: &mut ScrollTable,
+        pointer_id: i32,
+    ) {
+        if self.gesture_pointer_id == Some(pointer_id) {
+            self.cancel_latched_scroll_and_drag(scrolls);
+        }
     }
 
     pub fn has_active_slider(&self) -> bool {
         self.active_slider.is_some()
+    }
+
+    #[inline]
+    pub fn has_active_slider_for(&self, pointer_id: i32) -> bool {
+        self.active_slider.is_some_and(|(_, id)| id == pointer_id)
+    }
+
+    #[inline]
+    fn has_active_gesture_for_other_pointer(&self, pointer_id: i32) -> bool {
+        self.gesture_pointer_id.is_some_and(|gid| gid != pointer_id)
+            && (self.scroll_drag_started
+                || !self.scroll_chain.is_empty()
+                || self.active_drag.is_some()
+                || self.press_origin.is_some())
+    }
+
+    fn release_active_gesture_flags(&mut self, scrolls: &mut ScrollTable) {
+        for &sid in &self.scroll_chain {
+            if let Some(s) = scrolls.scroll_mut(sid) {
+                s.active_drag = false;
+            }
+        }
+        if let Some(did) = self.active_drag.take()
+            && let Some(d) = scrolls.drag_mut(did)
+        {
+            d.active = false;
+            d.raw_delta = 0.0;
+            d.presented = 0.0;
+        }
+        self.scroll_drag_started = false;
+        self.active_scroll = None;
+        self.scroll_chain.clear();
+        self.pressed_node = None;
+        self.press_origin = None;
+        self.gesture_pointer_id = None;
     }
 
     /// Move focus to the next (or previous) focusable node (`HAS_FOCUS` or `TextInput`).
@@ -997,14 +1092,35 @@ impl InputTable {
         pointer_id: i32,
     ) -> PointerOutcome {
         let pos = Vec2D::new(x, y);
+        let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
+
+        // Preserve any active scroll, drag, press, or slider gesture owned by
+        // another pointer so secondary multitouch pointers (e.g. a second finger
+        // interacting with a `<scene3d>` or `<canvas>`) never clobber or strand
+        // the primary pointer's gesture state.
+        if self.has_active_gesture_for_other_pointer(pointer_id)
+            || self.active_slider.is_some_and(|(_, id)| id != pointer_id)
+        {
+            return PointerOutcome {
+                hit,
+                pressed_node: None,
+                clicked_node: None,
+                focused_node: self.focused_node,
+                tapped_text_input: None,
+                scroll_active: None,
+                scroll_just_started: false,
+                drag_active: None,
+                swipe: None,
+                slide: None,
+                orbit_active: None,
+                script_captured: None,
+            };
+        }
+
+        self.release_active_gesture_flags(scrolls);
         self.pointer_down_pos = pos;
         self.last_pointer_pos = pos;
-        self.scroll_drag_started = false;
-        self.active_scroll = None;
-        self.scroll_chain.clear();
-        self.active_drag = None;
 
-        let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
         let pressable = hit
             .and_then(|n| find_ancestor_with_flag(tree, n, NodeFlags::PRESSABLE))
             .filter(|&p| !semantics.nearest_disabled(tree, p));
@@ -1030,6 +1146,7 @@ impl InputTable {
                 swipe: None,
                 slide: Some((slider, value)),
                 orbit_active: None,
+                script_captured: None,
             };
         }
 
@@ -1063,6 +1180,12 @@ impl InputTable {
                 }
                 cursor = tree.parent(cursor);
             }
+        }
+        if self.press_origin.is_some()
+            || !self.scroll_chain.is_empty()
+            || self.active_drag.is_some()
+        {
+            self.gesture_pointer_id = Some(pointer_id);
         }
 
         // Update focus if a focusable node (`TextInput` or `HAS_FOCUS`) was tapped.
@@ -1109,6 +1232,7 @@ impl InputTable {
             swipe: None,
             slide: None,
             orbit_active: None,
+            script_captured: None,
         }
     }
 
@@ -1165,10 +1289,28 @@ impl InputTable {
                     swipe: None,
                     slide: Some((slider, value)),
                     orbit_active: None,
+                    script_captured: None,
                 };
             }
             self.active_slider = None;
             self.pressed_node = None;
+        }
+        if self.gesture_pointer_id.is_some_and(|gid| gid != pointer_id) {
+            let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
+            return PointerOutcome {
+                hit,
+                pressed_node: None,
+                clicked_node: None,
+                focused_node: self.focused_node,
+                tapped_text_input: None,
+                scroll_active: None,
+                scroll_just_started: false,
+                drag_active: None,
+                swipe: None,
+                slide: None,
+                orbit_active: None,
+                script_captured: None,
+            };
         }
         let dx = pos.x - self.last_pointer_pos.x;
         let dy = pos.y - self.last_pointer_pos.y;
@@ -1327,6 +1469,7 @@ impl InputTable {
             swipe: None,
             slide: None,
             orbit_active: None,
+            script_captured: None,
         }
     }
 
@@ -1388,10 +1531,27 @@ impl InputTable {
                 swipe: None,
                 slide,
                 orbit_active: None,
+                script_captured: None,
             };
         }
 
         let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
+        if self.gesture_pointer_id.is_some_and(|gid| gid != pointer_id) {
+            return PointerOutcome {
+                hit,
+                pressed_node: None,
+                clicked_node: None,
+                focused_node: self.focused_node,
+                tapped_text_input: None,
+                scroll_active: None,
+                scroll_just_started: false,
+                drag_active: None,
+                swipe: None,
+                slide: None,
+                orbit_active: None,
+                script_captured: None,
+            };
+        }
         let clicked = self.press_origin.filter(|&origin| {
             !self.scroll_drag_started
                 && hit
@@ -1426,6 +1586,7 @@ impl InputTable {
         self.pressed_node = None;
         self.press_origin = None;
         self.scroll_drag_started = false;
+        self.gesture_pointer_id = None;
 
         PointerOutcome {
             hit,
@@ -1439,6 +1600,7 @@ impl InputTable {
             swipe,
             slide: None,
             orbit_active: None,
+            script_captured: None,
         }
     }
 
@@ -1457,6 +1619,12 @@ impl InputTable {
             if self.active_slider.is_some_and(|(_, cap)| cap == pid) {
                 self.active_slider = None;
                 self.pressed_node = None;
+                return PointerOutcome {
+                    focused_node: self.focused_node,
+                    ..PointerOutcome::default()
+                };
+            }
+            if self.gesture_pointer_id.is_some_and(|gid| gid != pid) {
                 return PointerOutcome {
                     focused_node: self.focused_node,
                     ..PointerOutcome::default()
@@ -1486,6 +1654,7 @@ impl InputTable {
         self.pressed_node = None;
         self.press_origin = None;
         self.scroll_drag_started = false;
+        self.gesture_pointer_id = None;
         PointerOutcome {
             focused_node: self.focused_node,
             ..PointerOutcome::default()
@@ -1716,30 +1885,25 @@ fn hit_test_self(
                 return Some(node);
             }
         }
-        NodeKind::TextInput | NodeKind::Model3d | NodeKind::ShaderDrawable => {
+        NodeKind::TextInput | NodeKind::Model3d | NodeKind::ShaderDrawable | NodeKind::Scene3d => {
             let local = world_to_local(transforms.world(node), point)?;
-            let rect = layout.leaf_solved_rect(node);
-            let (w, h) = if rect.width > 0.0 || rect.height > 0.0 {
-                (rect.width, rect.height)
-            } else {
-                let ni = node.as_usize();
-                let tw = transforms.width.get(ni).copied().unwrap_or(0.0);
-                let th = transforms.height.get(ni).copied().unwrap_or(0.0);
-                if tw > 0.0 || th > 0.0 {
-                    (tw, th)
-                } else {
-                    let parent = tree.parent(node);
-                    if parent.is_some()
-                        && parent != NodeIdx::ROOT
-                        && tree.kind(parent) == NodeKind::Box
-                    {
-                        let pr = layout.solved_rect(BoxId(tree.payload(parent)));
-                        (pr.width, pr.height)
-                    } else {
-                        (0.0, 0.0)
-                    }
-                }
-            };
+            let (w, h) = resolve_drawable_hit_size(tree, transforms, layout, node);
+            if w > 0.0
+                && h > 0.0
+                && local.x >= 0.0
+                && local.y >= 0.0
+                && local.x <= w
+                && local.y <= h
+            {
+                return Some(node);
+            }
+        }
+        NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout => {
+            if !tree.flags(node).contains(NodeFlags::INTERACTIVE_SCRIPT) {
+                return None;
+            }
+            let local = world_to_local(transforms.world(node), point)?;
+            let (w, h) = resolve_drawable_hit_size(tree, transforms, layout, node);
             if w > 0.0
                 && h > 0.0
                 && local.x >= 0.0
@@ -1944,12 +2108,7 @@ fn collect_hits_subtree(
                 }
             }
         }
-        NodeKind::Image
-        | NodeKind::Video
-        | NodeKind::TextInput
-        | NodeKind::ScriptedLayout
-        | NodeKind::Model3d
-        | NodeKind::ShaderDrawable => {
+        NodeKind::Image | NodeKind::Video => {
             let world = transforms.world(node);
             if let Some(local) = world_to_local(world, point) {
                 let rect = layout.leaf_solved_rect(node);
@@ -1972,8 +2131,56 @@ fn collect_hits_subtree(
                 }
             }
         }
+        NodeKind::TextInput
+        | NodeKind::ScriptedDrawable
+        | NodeKind::ScriptedLayout
+        | NodeKind::Model3d
+        | NodeKind::Scene3d
+        | NodeKind::ShaderDrawable => {
+            let world = transforms.world(node);
+            if let Some(local) = world_to_local(world, point) {
+                let (w, h) = resolve_drawable_hit_size(tree, transforms, layout, node);
+                if w > 0.0
+                    && h > 0.0
+                    && local.x >= 0.0
+                    && local.y >= 0.0
+                    && local.x <= w
+                    && local.y <= h
+                {
+                    out.push((node, transform_local_bounds(world, w, h)));
+                }
+            }
+        }
         _ => {}
     }
+}
+
+#[inline]
+fn resolve_drawable_hit_size(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    node: NodeIdx,
+) -> (f32, f32) {
+    if tree.kind(node) == NodeKind::Scene3d {
+        return crate::scene3d::resolve_scene3d_dimensions(tree, layout, transforms, node);
+    }
+    let rect = layout.leaf_solved_rect(node);
+    if rect.width > 0.0 || rect.height > 0.0 {
+        return (rect.width, rect.height);
+    }
+    let ni = node.as_usize();
+    let tw = transforms.width.get(ni).copied().unwrap_or(0.0);
+    let th = transforms.height.get(ni).copied().unwrap_or(0.0);
+    if tw > 0.0 || th > 0.0 {
+        return (tw, th);
+    }
+    let parent = tree.parent(node);
+    if parent.is_some() && parent != NodeIdx::ROOT && tree.kind(parent) == NodeKind::Box {
+        let pr = layout.solved_rect(BoxId(tree.payload(parent)));
+        return (pr.width, pr.height);
+    }
+    (0.0, 0.0)
 }
 
 #[inline]

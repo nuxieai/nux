@@ -734,7 +734,7 @@
     },
     {
       "name": "NuxPlayerDriverReport",
-      "size": 208,
+      "size": 224,
       "alignment": 8,
       "fields": [
         {
@@ -832,6 +832,14 @@
         {
           "name": "motion_ended",
           "offset": 200
+        },
+        {
+          "name": "has_created_target",
+          "offset": 208
+        },
+        {
+          "name": "created_target_id",
+          "offset": 216
         }
       ]
     },
@@ -903,7 +911,7 @@
     },
     {
       "name": "NuxPlayerEventView",
-      "size": 88,
+      "size": 104,
       "alignment": 8,
       "fields": [
         {
@@ -937,6 +945,14 @@
         {
           "name": "property_count",
           "offset": 80
+        },
+        {
+          "name": "has_created_target",
+          "offset": 88
+        },
+        {
+          "name": "created_target_id",
+          "offset": 96
         }
       ]
     },

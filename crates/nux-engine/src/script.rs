@@ -41,6 +41,8 @@ pub const TYPE_SCRIPT_INPUT_STRING: u16 = 627;
 pub const TYPE_SCRIPT_INPUT_BOOLEAN: u16 = 631;
 pub const TYPE_SCRIPT_INPUT_IMAGE: u16 = 60008;
 pub const TYPE_SCRIPT_INPUT_VIDEO: u16 = 60009;
+pub const TYPE_SCRIPT_INPUT_MODEL3D: u16 = 63102;
+pub const TYPE_SCRIPT_INPUT_MATERIAL3D: u16 = 63103;
 pub const TYPE_SCRIPTED_LAYOUT: u16 = 637;
 pub const TYPE_SCRIPTED_PATH_EFFECT: u16 = 640;
 pub const TYPE_SCRIPTED_TRANSITION_CONDITION: u16 = 647;
@@ -56,12 +58,46 @@ pub const PROP_SCRIPTED_DRAWABLE_ASSET_ID: u16 = 848;
 pub const PROP_SCRIPT_INPUT_ARTBOARD_ID: u16 = 876;
 pub const PROP_SCRIPT_INPUT_IMAGE_ASSET_ID: u16 = 60048;
 pub const PROP_SCRIPT_INPUT_VIDEO_ASSET_ID: u16 = 60049;
+pub const PROP_SCRIPT_INPUT_MODEL3D_ASSET_ID: u16 = 63111;
+pub const PROP_SCRIPT_INPUT_MATERIAL3D_ASSET_ID: u16 = 63112;
 pub const PROP_SCRIPTED_PATH_EFFECT_ASSET_ID: u16 = 912;
 pub const PROP_SCRIPTED_TRANSITION_ASSET_ID: u16 = 931;
 pub const PROP_SCRIPTED_INTERPOLATOR_ASSET_ID: u16 = 1015;
 
 /// Default instruction-budget cap per single script callback invocation.
 pub const DEFAULT_SCRIPT_STEP_BUDGET: u64 = 500_000;
+/// Default heap memory cap per built-in Luau VM (32 MiB).
+pub const DEFAULT_SCRIPT_VM_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Hardened `nux_luau_vm::Limits` shared across `ScriptTable` and `Scene3dTable`.
+#[cfg(feature = "scripting-luau")]
+pub fn hardened_luau_limits() -> Limits {
+    Limits {
+        max_calls: 10_000,
+        max_reentry: 16,
+        max_memory_bytes: Some(DEFAULT_SCRIPT_VM_MEMORY_BYTES),
+        ..Limits::default()
+    }
+}
+
+/// Phase of a pointer event dispatched to a scripted drawable or `<scene3d>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptPointerPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+/// Outcome of dispatching a pointer or wheel event to a script node.
+/// Separates gesture capture/consumption from visual dirtying so static
+/// controllers that mutate scene state without consuming an event still
+/// trigger a redraw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScriptPointerDispatch {
+    pub captured: Option<NodeIdx>,
+    pub dirtied: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -73,6 +109,32 @@ pub enum ScriptProtocol {
     Interpolator = 4,
 }
 
+/// Explicit reference to a runtime asset either by numeric `asset_id` or by
+/// name/path string, keeping explicit numeric IDs distinct from asset names
+/// that happen to start with `#`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptAssetRef {
+    Id(u32),
+    Name(String),
+}
+
+impl ScriptAssetRef {
+    #[inline]
+    pub fn matches_asset(&self, asset_id: u32, name: &str) -> bool {
+        match self {
+            Self::Id(id) => *id == asset_id,
+            Self::Name(n) => !name.is_empty() && n == name,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Id(id) => format!("#{id}"),
+            Self::Name(n) => n.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptInputValue {
     Number(f64),
@@ -80,8 +142,10 @@ pub enum ScriptInputValue {
     String(String),
     Color(ColorInt),
     Artboard(Option<String>),
-    Image(Option<String>),
-    Video(Option<String>),
+    Image(Option<ScriptAssetRef>),
+    Video(Option<ScriptAssetRef>),
+    Model3d(Option<ScriptAssetRef>),
+    Material3d(Option<ScriptAssetRef>),
     Trigger(u32),
 }
 
@@ -162,6 +226,34 @@ pub trait ExternalScriptInstance {
         Ok((0.0, 0.0))
     }
     fn resize(&mut self, _width: f32, _height: f32) {}
+    /// Returns `true` when this script defines at least one pointer handler
+    /// (`pointerDown`, `pointerMove`, `pointerUp`, or `pointerCancel`/`pointerExit`).
+    fn has_pointer_handler(&self) -> bool {
+        false
+    }
+    /// Returns `true` when this script defines a wheel/scroll handler
+    /// (`pointerWheel` or `pointerScroll`).
+    fn has_wheel_handler(&self) -> bool {
+        false
+    }
+    /// Dispatch a local-space pointer event to the script. Returns `(invoked, consumed)`
+    /// where `invoked` is true only when the script actually defined and ran the handler
+    /// and `consumed` is true when it explicitly consumed/captured the gesture.
+    fn pointer_event(
+        &mut self,
+        _phase: ScriptPointerPhase,
+        _pointer_id: i32,
+        _local_x: f32,
+        _local_y: f32,
+        _dx: f32,
+        _dy: f32,
+    ) -> (bool, bool) {
+        (false, false)
+    }
+    /// Dispatch a local-space wheel/scroll event to the script. Returns `(invoked, handled)`.
+    fn pointer_wheel(&mut self, _local_x: f32, _local_y: f32, _dx: f32, _dy: f32) -> (bool, bool) {
+        (false, false)
+    }
     fn draw(&mut self, renderer: &mut dyn Renderer, factory: &mut dyn Factory);
 }
 
@@ -180,6 +272,8 @@ pub trait ExternalScriptBackend {
 
 struct ScriptAsset {
     name: String,
+    /// Original incoming payload bytes for fast unchanged-asset short-circuiting.
+    raw_bytecode: Vec<u8>,
     bytecode: Vec<u8>,
 }
 
@@ -192,6 +286,11 @@ struct PreInternedMethods {
     resize: Option<Function>,
     evaluate: Option<Function>,
     interpolate: Option<Function>,
+    pointer_down: Option<Function>,
+    pointer_move: Option<Function>,
+    pointer_up: Option<Function>,
+    pointer_cancel: Option<Function>,
+    pointer_wheel: Option<Function>,
 }
 
 /// One live script node instance in [`ScriptTable`].
@@ -201,6 +300,7 @@ pub struct ScriptEntry {
     pub protocol: ScriptProtocol,
     pub asset_id: u32,
     pub initialized: bool,
+    pub init_attempted: bool,
     pub solved_width: f32,
     pub solved_height: f32,
     pub inputs: HashMap<String, ScriptInputValue>,
@@ -219,6 +319,7 @@ impl ScriptEntry {
             protocol,
             asset_id: u32::MAX,
             initialized: false,
+            init_attempted: false,
             solved_width: 0.0,
             solved_height: 0.0,
             inputs: HashMap::new(),
@@ -242,6 +343,41 @@ impl ScriptEntry {
     #[inline]
     pub fn has_live_instance(&self) -> bool {
         self.alive && self.initialized && self.has_any_instance()
+    }
+
+    /// Returns `true` when this script is live, initialized, and exposes at
+    /// least one pointer callback (`pointerDown`/`Move`/`Up`/`Cancel`/`Exit`).
+    pub fn has_pointer_handler(&self) -> bool {
+        if !self.alive || !self.initialized {
+            return false;
+        }
+        if let Some(ext) = self.external.as_ref() {
+            return ext.has_pointer_handler();
+        }
+        #[cfg(feature = "scripting-luau")]
+        if let Some(m) = self.methods.as_ref() {
+            return m.pointer_down.is_some()
+                || m.pointer_move.is_some()
+                || m.pointer_up.is_some()
+                || m.pointer_cancel.is_some();
+        }
+        false
+    }
+
+    /// Returns `true` when this script is live, initialized, and exposes a
+    /// wheel/scroll callback (`pointerWheel` or `pointerScroll`).
+    pub fn has_wheel_handler(&self) -> bool {
+        if !self.alive || !self.initialized {
+            return false;
+        }
+        if let Some(ext) = self.external.as_ref() {
+            return ext.has_wheel_handler();
+        }
+        #[cfg(feature = "scripting-luau")]
+        if let Some(m) = self.methods.as_ref() {
+            return m.pointer_wheel.is_some();
+        }
+        false
     }
 }
 
@@ -279,6 +415,9 @@ pub struct ScriptTable {
     #[cfg(feature = "scripting-luau")]
     artboard_instances: Rc<RefCell<Vec<crate::scene::Scene>>>,
     image_assets: Rc<RefCell<HashMap<String, Rc<dyn RenderImage>>>>,
+    image_assets_by_id: Rc<RefCell<HashMap<u32, Rc<dyn RenderImage>>>>,
+    image_name_owners: HashMap<String, u32>,
+    image_id_to_name: HashMap<u32, String>,
     video_bridges: HashMap<VideoId, Rc<RefCell<ScriptVideoBridge>>>,
     scene_initializer: Option<Rc<dyn Fn(&mut crate::scene::Scene)>>,
     #[cfg(feature = "scripting-luau")]
@@ -289,6 +428,15 @@ pub struct ScriptTable {
     free_scripts: Vec<ScriptId>,
     input_slots: Vec<ScriptInputSlot>,
     free_input_slots: Vec<u32>,
+    /// Active captured pointer gestures keyed by `pointer_id`:
+    /// `pointer_id -> (script_id, node_idx, last_local_x, last_local_y)`.
+    captured_pointers: HashMap<i32, (ScriptId, NodeIdx, f32, f32)>,
+    /// Pointer IDs currently pressed (down), used to allow `pointerMove` capture promotion
+    /// without locking hover moves that have no active press.
+    active_pointers: std::collections::HashSet<i32>,
+    /// Last delivered local position per `(pointer_id, ScriptId)`, tracked
+    /// independently of capture ownership so non-captured move/up receive real deltas.
+    last_pointer_positions: HashMap<(i32, ScriptId), (f32, f32)>,
     #[cfg(feature = "scripting-luau")]
     raw_path_scratch: RawPath,
 }
@@ -311,6 +459,9 @@ impl ScriptTable {
             #[cfg(feature = "scripting-luau")]
             artboard_instances: Rc::new(RefCell::new(Vec::new())),
             image_assets: Rc::new(RefCell::new(HashMap::new())),
+            image_assets_by_id: Rc::new(RefCell::new(HashMap::new())),
+            image_name_owners: HashMap::new(),
+            image_id_to_name: HashMap::new(),
             video_bridges: HashMap::new(),
             scene_initializer: None,
             #[cfg(feature = "scripting-luau")]
@@ -320,6 +471,9 @@ impl ScriptTable {
             free_scripts: Vec::new(),
             input_slots: Vec::new(),
             free_input_slots: Vec::new(),
+            captured_pointers: HashMap::new(),
+            active_pointers: std::collections::HashSet::new(),
+            last_pointer_positions: HashMap::new(),
             #[cfg(feature = "scripting-luau")]
             raw_path_scratch: RawPath::default(),
         }
@@ -329,8 +483,11 @@ impl ScriptTable {
     pub fn set_external_backend(&mut self, backend: Box<dyn ExternalScriptBackend>) {
         self.external_backend = Some(backend);
         for s in &mut self.scripts {
-            if s.alive && matches!(s.last_error, Some(ScriptError::Unsupported)) {
-                s.last_error = None;
+            if s.alive && !s.has_any_instance() {
+                s.init_attempted = false;
+                if matches!(s.last_error, Some(ScriptError::Unsupported)) {
+                    s.last_error = None;
+                }
             }
         }
         self.instantiate_pending();
@@ -360,30 +517,326 @@ impl ScriptTable {
         let _ = max_steps;
     }
 
-    /// Register or update a committed artboard template by name for `ScriptInputArtboard`.
+    /// Register or update a committed artboard template by name for `ScriptInputArtboard`,
+    /// rearming any failed uninitialized scripts bound to `template.name`.
     pub fn register_artboard_template(&mut self, template: ScriptArtboardTemplate) {
+        let name = template.name.clone();
         self.artboard_templates
             .borrow_mut()
-            .insert(template.name.clone(), template);
+            .insert(name.clone(), template);
+        for s in &mut self.scripts {
+            if !s.alive || s.has_any_instance() || !s.init_attempted {
+                continue;
+            }
+            let binds_artboard = s.inputs.values().any(
+                |val| matches!(val, ScriptInputValue::Artboard(Some(bound)) if bound == &name),
+            );
+            if binds_artboard {
+                s.init_attempted = false;
+            }
+        }
     }
 
     /// Register or update a decoded image asset by name for `ScriptInputImage`,
-    /// pushing it into any already-live external script instances bound to `name`.
+    /// pushing it into any already-live external script instances bound to `name`
+    /// and rearming failed uninitialized scripts waiting on that image.
     pub fn register_image_asset(&mut self, name: String, image: Rc<dyn RenderImage>) {
+        if !name.is_empty() {
+            if let Some(prev_owner) = self.image_name_owners.remove(&name)
+                && self.image_id_to_name.get(&prev_owner).map(String::as_str) == Some(name.as_str())
+            {
+                self.image_id_to_name.remove(&prev_owner);
+            }
+            self.image_assets
+                .borrow_mut()
+                .insert(name.clone(), Rc::clone(&image));
+        }
+        self.notify_image_asset_registered(
+            None,
+            (!name.is_empty()).then_some(name.as_str()),
+            &image,
+        );
+    }
+
+    /// Update decoded pixels for an existing `asset_id` while preserving any
+    /// previously bound name alias (matching [`crate::media::MediaTable::register_image`]).
+    pub fn update_image_asset_by_id(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) {
+        let existing_name = self.image_id_to_name.get(&asset_id).cloned();
+        self.register_image_asset_with_id(asset_id, existing_name, image);
+    }
+
+    /// Sync [`NodeFlags::INTERACTIVE_SCRIPT`] on every alive script node for
+    /// pointer down/move/up/cancel hit-testing. Returns `true` if any live script
+    /// node exposes a pointer handler.
+    pub fn sync_interactive_flags(&self, tree: &mut TreeTable) -> bool {
+        let mut any_interactive = false;
+        for s in &self.scripts {
+            if !s.alive || !tree.is_idx_alive(s.node) {
+                continue;
+            }
+            let interactive = s.has_pointer_handler();
+            any_interactive |= interactive;
+            tree.set_flag(s.node, NodeFlags::INTERACTIVE_SCRIPT, interactive);
+        }
+        any_interactive
+    }
+
+    /// Sync [`NodeFlags::INTERACTIVE_SCRIPT`] on a single live script node in O(1).
+    pub fn sync_interactive_flag_for(&self, id: ScriptId, tree: &mut TreeTable) -> bool {
+        let Some(s) = self.scripts.get(id.as_usize()) else {
+            return false;
+        };
+        if !s.alive || !tree.is_idx_alive(s.node) {
+            return false;
+        }
+        let interactive = s.has_pointer_handler();
+        tree.set_flag(s.node, NodeFlags::INTERACTIVE_SCRIPT, interactive);
+        interactive
+    }
+
+    /// Sync [`NodeFlags::INTERACTIVE_SCRIPT`] on every alive script node for
+    /// wheel/scroll hit-testing so wheel-only canvases receive scroll events
+    /// without intercepting unrelated touch/mouse pointer phases.
+    pub fn sync_wheel_interactive_flags(&self, tree: &mut TreeTable) -> bool {
+        let mut any_wheel = false;
+        for s in &self.scripts {
+            if !s.alive || !tree.is_idx_alive(s.node) {
+                continue;
+            }
+            let wheel = s.has_wheel_handler();
+            any_wheel |= wheel;
+            tree.set_flag(s.node, NodeFlags::INTERACTIVE_SCRIPT, wheel);
+        }
+        any_wheel
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_identity_by_name(&self, name: &str) -> Option<usize> {
         self.image_assets
+            .borrow()
+            .get(name)
+            .map(|i| i.image_identity())
+    }
+
+    /// Register or update a decoded image asset by numeric `asset_id` (and optional `name`)
+    /// for `ScriptInputImage`, preserving distinct identities for unnamed or duplicate-name assets
+    /// and removing stale name aliases in O(1) when `asset_id` is renamed.
+    pub fn register_image_asset_with_id(
+        &mut self,
+        asset_id: u32,
+        name: Option<String>,
+        image: Rc<dyn RenderImage>,
+    ) {
+        let clean_name = name.filter(|n| !n.is_empty());
+        let new_id = image.image_identity();
+        let prev_name = self.image_id_to_name.get(&asset_id).map(String::as_str);
+        let unchanged_id = self
+            .image_assets_by_id
+            .borrow()
+            .get(&asset_id)
+            .is_some_and(|prev| prev.image_identity() == new_id);
+        let unchanged_name = match clean_name.as_deref() {
+            Some(n) => {
+                self.image_name_owners.get(n).copied() == Some(asset_id)
+                    && self
+                        .image_assets
+                        .borrow()
+                        .get(n)
+                        .is_some_and(|prev| prev.image_identity() == new_id)
+            }
+            None => true,
+        };
+        if unchanged_id && prev_name == clean_name.as_deref() && unchanged_name {
+            return;
+        }
+        if let Some(old_name) = self.image_id_to_name.remove(&asset_id)
+            && Some(old_name.as_str()) != clean_name.as_deref()
+            && self.image_name_owners.get(&old_name).copied() == Some(asset_id)
+        {
+            self.image_name_owners.remove(&old_name);
+            self.image_assets.borrow_mut().remove(&old_name);
+            for s in &mut self.scripts {
+                if !s.alive {
+                    continue;
+                }
+                if let Some(ext) = s.external.as_mut() {
+                    for (input_name, val) in &s.inputs {
+                        if matches!(
+                            val,
+                            ScriptInputValue::Image(Some(ScriptAssetRef::Name(bound)))
+                                if bound == &old_name
+                        ) {
+                            ext.set_image(input_name, None);
+                        }
+                    }
+                }
+            }
+        }
+        self.image_assets_by_id
             .borrow_mut()
-            .insert(name.clone(), Rc::clone(&image));
+            .insert(asset_id, Rc::clone(&image));
+        if let Some(ref n) = clean_name {
+            if let Some(prev_owner) = self.image_name_owners.insert(n.clone(), asset_id)
+                && prev_owner != asset_id
+                && self.image_id_to_name.get(&prev_owner).map(String::as_str) == Some(n.as_str())
+            {
+                self.image_id_to_name.remove(&prev_owner);
+            }
+            self.image_id_to_name.insert(asset_id, n.clone());
+            self.image_assets
+                .borrow_mut()
+                .insert(n.clone(), Rc::clone(&image));
+        }
+        self.notify_image_asset_registered(Some(asset_id), clean_name.as_deref(), &image);
+    }
+
+    /// Reserve a named image placeholder slot while clearing any previously
+    /// decoded pixels so a subsequent ID-only [`Self::update_image_asset_by_id`]
+    /// restores name-bound script inputs (matching [`crate::media::MediaTable`]).
+    pub fn register_image_placeholder(&mut self, asset_id: u32, name: Option<&str>) {
+        let clean_name = name.filter(|n| !n.is_empty());
+        let mut cleared_names: Vec<String> = Vec::new();
+        let removed_id = self
+            .image_assets_by_id
+            .borrow_mut()
+            .remove(&asset_id)
+            .is_some();
+        if let Some(old_name) = self.image_id_to_name.get(&asset_id).cloned() {
+            let renamed = clean_name.is_some_and(|n| n != old_name.as_str());
+            if renamed {
+                self.image_id_to_name.remove(&asset_id);
+                if self.image_name_owners.get(&old_name).copied() == Some(asset_id) {
+                    self.image_name_owners.remove(&old_name);
+                    if self.image_assets.borrow_mut().remove(&old_name).is_some() {
+                        cleared_names.push(old_name);
+                    }
+                }
+            } else if self.image_name_owners.get(&old_name).copied() == Some(asset_id)
+                && self.image_assets.borrow_mut().remove(&old_name).is_some()
+            {
+                cleared_names.push(old_name);
+            }
+        }
+        if let Some(n) = clean_name {
+            if let Some(prev_owner) = self.image_name_owners.insert(n.to_owned(), asset_id)
+                && prev_owner != asset_id
+                && self.image_id_to_name.get(&prev_owner).map(String::as_str) == Some(n)
+            {
+                self.image_id_to_name.remove(&prev_owner);
+            }
+            self.image_id_to_name.insert(asset_id, n.to_owned());
+            if self.image_assets.borrow_mut().remove(n).is_some()
+                && !cleared_names.iter().any(|r| r == n)
+            {
+                cleared_names.push(n.to_owned());
+            }
+        }
+        if !removed_id && cleared_names.is_empty() {
+            return;
+        }
         for s in &mut self.scripts {
             if !s.alive {
                 continue;
             }
-            let Some(ext) = s.external.as_mut() else {
-                continue;
-            };
-            for (input_name, val) in &s.inputs {
-                if matches!(val, ScriptInputValue::Image(Some(bound)) if bound == &name) {
-                    ext.set_image(input_name, Some(Rc::clone(&image)));
+            if let Some(ext) = s.external.as_mut() {
+                for (input_name, val) in &s.inputs {
+                    let cleared = match val {
+                        ScriptInputValue::Image(Some(ScriptAssetRef::Id(id))) => *id == asset_id,
+                        ScriptInputValue::Image(Some(ScriptAssetRef::Name(bound))) => {
+                            cleared_names.iter().any(|r| r == bound)
+                        }
+                        _ => false,
+                    };
+                    if cleared {
+                        ext.set_image(input_name, None);
+                    }
                 }
+            }
+        }
+    }
+
+    pub fn unregister_image_asset(&mut self, asset_id: u32, name: Option<&str>) {
+        let clean_name = name.filter(|n| !n.is_empty());
+        let mut removed_names: Vec<String> = Vec::new();
+        let removed_id = self
+            .image_assets_by_id
+            .borrow_mut()
+            .remove(&asset_id)
+            .is_some();
+        if let Some(old_name) = self.image_id_to_name.remove(&asset_id)
+            && self.image_name_owners.get(&old_name).copied() == Some(asset_id)
+        {
+            self.image_name_owners.remove(&old_name);
+            self.image_assets.borrow_mut().remove(&old_name);
+            removed_names.push(old_name);
+        }
+        if let Some(n) = clean_name {
+            let owned_by_other = self
+                .image_name_owners
+                .get(n)
+                .copied()
+                .is_some_and(|owner| owner != asset_id);
+            if !owned_by_other {
+                self.image_name_owners.remove(n);
+                if self.image_assets.borrow_mut().remove(n).is_some()
+                    && !removed_names.iter().any(|r| r == n)
+                {
+                    removed_names.push(n.to_owned());
+                }
+            }
+        }
+        if !removed_id && removed_names.is_empty() {
+            return;
+        }
+        for s in &mut self.scripts {
+            if !s.alive {
+                continue;
+            }
+            if let Some(ext) = s.external.as_mut() {
+                for (input_name, val) in &s.inputs {
+                    let cleared = match val {
+                        ScriptInputValue::Image(Some(ScriptAssetRef::Id(id))) => *id == asset_id,
+                        ScriptInputValue::Image(Some(ScriptAssetRef::Name(bound))) => {
+                            removed_names.iter().any(|r| r == bound)
+                        }
+                        _ => false,
+                    };
+                    if cleared {
+                        ext.set_image(input_name, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn notify_image_asset_registered(
+        &mut self,
+        asset_id: Option<u32>,
+        name: Option<&str>,
+        image: &Rc<dyn RenderImage>,
+    ) {
+        let matches_ref = |bound: &ScriptAssetRef| match bound {
+            ScriptAssetRef::Id(id) => asset_id == Some(*id),
+            ScriptAssetRef::Name(n) => name == Some(n.as_str()),
+        };
+        for s in &mut self.scripts {
+            if !s.alive {
+                continue;
+            }
+            let binds_image = s.inputs.values().any(
+                |val| matches!(val, ScriptInputValue::Image(Some(bound)) if matches_ref(bound)),
+            );
+            if !binds_image {
+                continue;
+            }
+            if let Some(ext) = s.external.as_mut() {
+                for (input_name, val) in &s.inputs {
+                    if matches!(val, ScriptInputValue::Image(Some(bound)) if matches_ref(bound)) {
+                        ext.set_image(input_name, Some(Rc::clone(image)));
+                    }
+                }
+            } else if s.init_attempted {
+                s.init_attempted = false;
             }
         }
     }
@@ -418,8 +871,9 @@ impl ScriptTable {
         true
     }
 
-    /// Validate Luau bytecode (with optional leading `0u8` envelope byte) using a
-    /// temporary bounded VM without mutating this table's assets.
+    /// Validate Luau bytecode (either raw Luau bytecode or a `SignedContent`
+    /// envelope, including nonzero/signed Scene3D envelopes) using a temporary
+    /// bounded VM without mutating this table's assets.
     ///
     /// Returns `false` when built without the `scripting-luau` feature.
     pub fn validate_bytecode(bytecode: &[u8]) -> bool {
@@ -433,50 +887,78 @@ impl ScriptTable {
             if bytecode.is_empty() {
                 return false;
             }
-            let stripped = if bytecode.len() > 1 && bytecode[0] == 0 {
-                &bytecode[1..]
-            } else {
-                bytecode
-            };
-            if stripped.is_empty() {
+            let decoded = crate::scene3d::Scene3dTable::decode_script_bytecode(bytecode);
+            if decoded.is_empty() {
                 return false;
             }
-            let Ok(mut vm) = Vm::with_limits(Limits::default()) else {
+            let Ok(mut vm) = Vm::with_limits(hardened_luau_limits()) else {
                 return false;
             };
-            vm.load(b"<validate>", stripped).is_ok()
+            vm.load(b"<validate>", &decoded).is_ok()
         }
     }
 
     /// Register or update compiled Luau bytecode for `asset_id`.
-    /// Strips a leading 1-byte `0u8` envelope header when present (matching `nux_file_register_script`).
-    pub fn register_bytecode(&mut self, asset_id: u32, name: impl Into<String>, bytecode: Vec<u8>) {
-        let stripped = if bytecode.len() > 1 && bytecode[0] == 0 {
-            bytecode[1..].to_vec()
-        } else {
-            bytecode
-        };
-        let changed = self
-            .assets
+    /// Decodes `SignedContent` envelopes (including nonzero/signed envelopes)
+    /// consistently with [`Self::validate_bytecode`], skipping decoding when the
+    /// raw payload is unchanged.
+    pub fn asset_matches(&self, asset_id: u32, name: &str, bytecode: &[u8]) -> bool {
+        self.assets
             .get(&asset_id)
-            .is_none_or(|prev| prev.bytecode != stripped);
-        self.assets.insert(
-            asset_id,
-            ScriptAsset {
-                name: name.into(),
-                bytecode: stripped,
-            },
-        );
+            .is_some_and(|a| a.name == name && a.raw_bytecode == bytecode)
+    }
+
+    pub fn register_bytecode(&mut self, asset_id: u32, name: impl Into<String>, bytecode: Vec<u8>) {
+        let name = name.into();
+        let unchanged = if let Some(prev) = self.assets.get_mut(&asset_id)
+            && prev.raw_bytecode == bytecode
+        {
+            if prev.name != name {
+                prev.name = name.clone();
+            }
+            true
+        } else {
+            false
+        };
+        let changed = if unchanged {
+            false
+        } else {
+            let stripped = crate::scene3d::Scene3dTable::decode_script_bytecode(&bytecode);
+            let c = self
+                .assets
+                .get(&asset_id)
+                .is_none_or(|prev| prev.bytecode != stripped);
+            self.assets.insert(
+                asset_id,
+                ScriptAsset {
+                    name,
+                    raw_bytecode: bytecode,
+                    bytecode: stripped,
+                },
+            );
+            c
+        };
         // Re-instantiate waiting scripts (and live scripts when bytecode changed in-place).
-        let targets: Vec<ScriptId> = self
-            .scripts
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                s.alive && s.asset_id == asset_id && (changed || !s.has_any_instance())
-            })
-            .map(|(i, _)| ScriptId(i as u32))
-            .collect();
+        let mut targets: Vec<ScriptId> = Vec::new();
+        for (i, s) in self.scripts.iter_mut().enumerate() {
+            if s.alive
+                && s.asset_id == asset_id
+                && (changed || (!s.has_any_instance() && !s.init_attempted))
+            {
+                if changed {
+                    s.init_attempted = false;
+                }
+                targets.push(ScriptId(i as u32));
+            }
+        }
+        if changed {
+            for &sid in &targets {
+                self.captured_pointers
+                    .retain(|_, (cap_id, ..)| *cap_id != sid);
+                self.last_pointer_positions
+                    .retain(|&(_, cap_id), _| cap_id != sid);
+            }
+        }
         for sid in targets {
             let _ = self.instantiate_script(sid);
         }
@@ -508,6 +990,9 @@ impl ScriptTable {
             s.external = None;
             s.inputs.clear();
             s.video_inputs.clear();
+            self.captured_pointers
+                .retain(|_, (cap_id, ..)| *cap_id != id);
+            self.last_pointer_positions.retain(|&(_, sid), _| sid != id);
             self.free_scripts.push(id);
         }
     }
@@ -641,7 +1126,12 @@ impl ScriptTable {
         }
         s.external = None;
         s.initialized = false;
+        s.init_attempted = false;
         s.last_error = None;
+        self.captured_pointers
+            .retain(|_, (cap_id, ..)| *cap_id != id);
+        self.last_pointer_positions
+            .retain(|&(_, cap_id), _| cap_id != id);
         true
     }
 
@@ -654,11 +1144,13 @@ impl ScriptTable {
                 if s.alive
                     && s.asset_id != u32::MAX
                     && !s.has_any_instance()
+                    && !s.init_attempted
                     && !matches!(s.last_error, Some(ScriptError::Unsupported))
                     && self.assets.contains_key(&s.asset_id)
                 {
                     s.external = None;
                     s.initialized = false;
+                    s.init_attempted = true;
                     s.last_error = Some(ScriptError::Unsupported);
                 }
             }
@@ -672,6 +1164,7 @@ impl ScriptTable {
                 s.alive
                     && s.asset_id != u32::MAX
                     && !s.has_any_instance()
+                    && !s.init_attempted
                     && self.assets.contains_key(&s.asset_id)
             })
             .map(|(i, _)| ScriptId(i as u32))
@@ -737,21 +1230,93 @@ impl ScriptTable {
                 slot.value = next;
                 ch
             }
-            (PROP_SCRIPT_INPUT_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => {
+            (
+                PROP_SCRIPT_INPUT_IMAGE_ASSET_ID,
+                BorrowedValue::Asset(name) | BorrowedValue::Text(name),
+            ) => {
                 let next = if name.is_empty() {
                     ScriptInputValue::Image(None)
                 } else {
-                    ScriptInputValue::Image(Some(name.to_owned()))
+                    ScriptInputValue::Image(Some(ScriptAssetRef::Name(name.to_owned())))
                 };
                 let ch = slot.value != next;
                 slot.value = next;
                 ch
             }
-            (PROP_SCRIPT_INPUT_VIDEO_ASSET_ID, BorrowedValue::Asset(name)) => {
+            (PROP_SCRIPT_INPUT_IMAGE_ASSET_ID, BorrowedValue::Unsigned(aid)) => {
+                let next = if aid == u32::MAX {
+                    ScriptInputValue::Image(None)
+                } else {
+                    ScriptInputValue::Image(Some(ScriptAssetRef::Id(aid)))
+                };
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
+            (
+                PROP_SCRIPT_INPUT_VIDEO_ASSET_ID,
+                BorrowedValue::Asset(name) | BorrowedValue::Text(name),
+            ) => {
                 let next = if name.is_empty() {
                     ScriptInputValue::Video(None)
                 } else {
-                    ScriptInputValue::Video(Some(name.to_owned()))
+                    ScriptInputValue::Video(Some(ScriptAssetRef::Name(name.to_owned())))
+                };
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
+            (PROP_SCRIPT_INPUT_VIDEO_ASSET_ID, BorrowedValue::Unsigned(aid)) => {
+                let next = if aid == u32::MAX {
+                    ScriptInputValue::Video(None)
+                } else {
+                    ScriptInputValue::Video(Some(ScriptAssetRef::Id(aid)))
+                };
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
+            (
+                PROP_SCRIPT_INPUT_MODEL3D_ASSET_ID,
+                BorrowedValue::Asset(name) | BorrowedValue::Text(name),
+            ) => {
+                let next = if name.is_empty() {
+                    ScriptInputValue::Model3d(None)
+                } else {
+                    ScriptInputValue::Model3d(Some(ScriptAssetRef::Name(name.to_owned())))
+                };
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
+            (PROP_SCRIPT_INPUT_MODEL3D_ASSET_ID, BorrowedValue::Unsigned(aid)) => {
+                let next = if aid == u32::MAX {
+                    ScriptInputValue::Model3d(None)
+                } else {
+                    ScriptInputValue::Model3d(Some(ScriptAssetRef::Id(aid)))
+                };
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
+            (
+                PROP_SCRIPT_INPUT_MATERIAL3D_ASSET_ID,
+                BorrowedValue::Asset(name) | BorrowedValue::Text(name),
+            ) => {
+                let next = if name.is_empty() {
+                    ScriptInputValue::Material3d(None)
+                } else {
+                    ScriptInputValue::Material3d(Some(ScriptAssetRef::Name(name.to_owned())))
+                };
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
+            (PROP_SCRIPT_INPUT_MATERIAL3D_ASSET_ID, BorrowedValue::Unsigned(aid)) => {
+                let next = if aid == u32::MAX {
+                    ScriptInputValue::Material3d(None)
+                } else {
+                    ScriptInputValue::Material3d(Some(ScriptAssetRef::Id(aid)))
                 };
                 let ch = slot.value != next;
                 slot.value = next;
@@ -791,10 +1356,19 @@ impl ScriptTable {
         changed
     }
 
+    /// Return the current value stored on a live `ScriptInput` slot.
+    pub fn input_slot_value(&self, slot_id: u32) -> Option<&ScriptInputValue> {
+        self.input_slots
+            .get(slot_id as usize)
+            .filter(|s| s.alive)
+            .map(|s| &s.value)
+    }
+
     /// Write a named input value into a script's `self` table directly.
     pub fn write_script_input(&mut self, id: ScriptId, name: &str, value: ScriptInputValue) {
         let templates = Rc::clone(&self.artboard_templates);
         let images = Rc::clone(&self.image_assets);
+        let images_by_id = Rc::clone(&self.image_assets_by_id);
         #[cfg(feature = "scripting-luau")]
         let instances = Rc::clone(&self.artboard_instances);
         #[cfg(feature = "scripting-luau")]
@@ -815,7 +1389,13 @@ impl ScriptTable {
                 }
                 return;
             }
+            let changed = s.inputs.get(name) != Some(&value);
             s.inputs.insert(name.to_owned(), value.clone());
+            // Allow a previously failed canvas initializer to retry once when a
+            // required input is supplied or corrected in a later command batch.
+            if changed && !s.has_any_instance() && s.init_attempted {
+                s.init_attempted = false;
+            }
             let video_bridge = s.video_inputs.get(name).cloned();
             if let Some(ext) = s.external.as_mut() {
                 apply_external_input(
@@ -824,6 +1404,7 @@ impl ScriptTable {
                     &value,
                     &templates,
                     &images,
+                    &images_by_id,
                     video_bridge,
                     scene_init.as_ref(),
                 );
@@ -866,7 +1447,7 @@ impl ScriptTable {
         if self.vm.is_some() {
             return Ok(());
         }
-        let mut vm = Vm::with_limits(Limits::default())
+        let mut vm = Vm::with_limits(hardened_luau_limits())
             .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
         let counter = Rc::clone(&self.step_counter);
         let budget = Rc::clone(&self.step_budget);
@@ -1197,6 +1778,7 @@ impl ScriptTable {
             if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                 s.external = None;
                 s.initialized = false;
+                s.init_attempted = true;
                 s.last_error = Some(ScriptError::Unsupported);
             }
             return Err(ScriptError::Unsupported);
@@ -1227,6 +1809,7 @@ impl ScriptTable {
         if let Some(mut backend) = self.external_backend.take() {
             let templates = Rc::clone(&self.artboard_templates);
             let images = Rc::clone(&self.image_assets);
+            let images_by_id = Rc::clone(&self.image_assets_by_id);
             let scene_init = self.scene_initializer.clone();
             let res = backend
                 .instantiate(asset_id, &name, &bytecode, protocol)
@@ -1238,6 +1821,7 @@ impl ScriptTable {
                             v,
                             &templates,
                             &images,
+                            &images_by_id,
                             video_snapshot.get(k).cloned(),
                             scene_init.as_ref(),
                         );
@@ -1255,6 +1839,7 @@ impl ScriptTable {
                             s.methods = None;
                         }
                         s.initialized = true;
+                        s.init_attempted = true;
                         s.last_error = None;
                     }
                     Ok(())
@@ -1267,6 +1852,7 @@ impl ScriptTable {
                             s.methods = None;
                         }
                         s.initialized = false;
+                        s.init_attempted = true;
                         s.last_error = None;
                     }
                     Ok(())
@@ -1275,6 +1861,7 @@ impl ScriptTable {
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.external = None;
                         s.initialized = false;
+                        s.init_attempted = true;
                         s.last_error = Some(err.clone());
                     }
                     Err(err)
@@ -1289,6 +1876,7 @@ impl ScriptTable {
             if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                 s.external = None;
                 s.initialized = false;
+                s.init_attempted = true;
                 s.last_error = Some(err.clone());
             }
             Err(err)
@@ -1343,6 +1931,13 @@ impl ScriptTable {
                 let resize = get_optional_fn(vm, &self_table, "resize");
                 let evaluate = get_optional_fn(vm, &self_table, "evaluate");
                 let interpolate = get_optional_fn(vm, &self_table, "interpolate");
+                let pointer_down = get_optional_fn(vm, &self_table, "pointerDown");
+                let pointer_move = get_optional_fn(vm, &self_table, "pointerMove");
+                let pointer_up = get_optional_fn(vm, &self_table, "pointerUp");
+                let pointer_cancel = get_optional_fn(vm, &self_table, "pointerCancel")
+                    .or_else(|| get_optional_fn(vm, &self_table, "pointerExit"));
+                let pointer_wheel = get_optional_fn(vm, &self_table, "pointerWheel")
+                    .or_else(|| get_optional_fn(vm, &self_table, "pointerScroll"));
 
                 if let Some(init_fn) = init.as_ref() {
                     step_counter.set(0);
@@ -1357,6 +1952,11 @@ impl ScriptTable {
                     resize,
                     evaluate,
                     interpolate,
+                    pointer_down,
+                    pointer_move,
+                    pointer_up,
+                    pointer_cancel,
+                    pointer_wheel,
                 })
             })();
 
@@ -1365,12 +1965,14 @@ impl ScriptTable {
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.methods = Some(methods);
                         s.initialized = true;
+                        s.init_attempted = true;
                         s.last_error = None;
                     }
                     Ok(())
                 }
                 Err(err) => {
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
+                        s.init_attempted = true;
                         s.last_error = Some(err.clone());
                     }
                     Err(err)
@@ -1382,6 +1984,7 @@ impl ScriptTable {
     /// Advance all live awake scripts by `dt` seconds via pre-interned `advance(self, dt)`.
     /// Zero cost when `scripts.is_empty()`.
     pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> ScriptAdvanceStats {
+        self.release_sleeping_captures(tree);
         #[cfg(feature = "scripting-luau")]
         let has_vm = self.vm.is_some();
         #[cfg(not(feature = "scripting-luau"))]
@@ -1789,6 +2392,387 @@ impl ScriptTable {
             count
         }
     }
+
+    /// Returns `true` when `pointer_id` is actively captured by a scripted drawable.
+    /// Cancel and release active pointer captures and position history for any dead,
+    /// sleeping, or collapsed `<canvas>` / `ScriptedLayout` node, delivering
+    /// `pointerCancel` to surviving controllers before dropping their captures.
+    pub fn release_sleeping_captures(&mut self, tree: &TreeTable) -> bool {
+        if self.captured_pointers.is_empty() && self.last_pointer_positions.is_empty() {
+            return false;
+        }
+        let inactive: Vec<(ScriptId, bool)> = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                if !s.alive {
+                    return None;
+                }
+                let node_alive = tree.is_idx_alive(s.node);
+                let asleep_or_dead = !node_alive
+                    || tree.any_in_ancestry_has_flag(
+                        s.node,
+                        NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+                    );
+                asleep_or_dead.then_some((ScriptId(i as u32), node_alive))
+            })
+            .collect();
+        if inactive.is_empty() {
+            return false;
+        }
+        let mut to_cancel: Vec<(i32, ScriptId, NodeIdx, f32, f32)> = Vec::new();
+        for &(sid, node_alive) in &inactive {
+            if !node_alive {
+                continue;
+            }
+            for (&pid, &(cap_sid, cap_node, lx, ly)) in &self.captured_pointers {
+                if cap_sid == sid {
+                    to_cancel.push((pid, cap_sid, cap_node, lx, ly));
+                }
+            }
+        }
+        to_cancel.sort_unstable_by_key(|&(pid, ..)| pid);
+        for &(pid, ..) in &to_cancel {
+            self.captured_pointers.remove(&pid);
+        }
+        let mut dirtied = false;
+        for (pid, sid, node, lx, ly) in to_cancel {
+            let res =
+                self.dispatch_pointer_for_node(node, sid, ScriptPointerPhase::Cancel, pid, lx, ly);
+            dirtied |= res.dirtied || res.captured.is_some();
+        }
+        self.captured_pointers
+            .retain(|_, (sid, ..)| !inactive.iter().any(|&(in_sid, _)| in_sid == *sid));
+        self.last_pointer_positions
+            .retain(|&(_, sid), _| !inactive.iter().any(|&(in_sid, _)| in_sid == sid));
+        dirtied
+    }
+
+    #[inline]
+    pub fn is_captured_pointer(&self, pointer_id: i32) -> bool {
+        self.captured_pointers.contains_key(&pointer_id)
+    }
+
+    /// Record that `pointer_id` began an active press gesture.
+    pub fn note_pointer_down(&mut self, pointer_id: i32) {
+        self.active_pointers.insert(pointer_id);
+    }
+
+    /// Clear tracked pointer position history for a completed pointer gesture across all scripts.
+    pub fn clear_pointer_history(&mut self, pointer_id: i32) {
+        self.active_pointers.remove(&pointer_id);
+        self.last_pointer_positions
+            .retain(|&(pid, _), _| pid != pointer_id);
+    }
+
+    /// Cancel any active captured pointer on a script node (or matching `pointer_id`).
+    /// Returns `true` if any cancelled script ran a callback or altered visual state.
+    pub fn pointer_cancel(&mut self, pointer_id: Option<i32>) -> bool {
+        let mut to_cancel: Vec<(i32, ScriptId, NodeIdx, f32, f32)> = match pointer_id {
+            Some(pid) => self
+                .captured_pointers
+                .remove(&pid)
+                .map(|(sid, node, lx, ly)| (pid, sid, node, lx, ly))
+                .into_iter()
+                .collect(),
+            None => self
+                .captured_pointers
+                .drain()
+                .map(|(pid, (sid, node, lx, ly))| (pid, sid, node, lx, ly))
+                .collect(),
+        };
+        to_cancel.sort_by_key(|(pid, ..)| *pid);
+        let mut dirtied = false;
+        for (cap_pid, script_id, node, lx, ly) in to_cancel {
+            let res = self.dispatch_pointer_for_node(
+                node,
+                script_id,
+                ScriptPointerPhase::Cancel,
+                cap_pid,
+                lx,
+                ly,
+            );
+            dirtied |= res.dirtied || res.captured.is_some();
+        }
+        match pointer_id {
+            Some(pid) => {
+                self.active_pointers.remove(&pid);
+                self.last_pointer_positions.retain(|&(p, _), _| p != pid);
+            }
+            None => {
+                self.active_pointers.clear();
+                self.last_pointer_positions.clear();
+            }
+        }
+        dirtied
+    }
+
+    /// Dispatch a pointer event to the scripted drawable owning `node` (at node-local
+    /// coordinates `(local_x, local_y)`).
+    pub fn dispatch_pointer_for_node(
+        &mut self,
+        node: NodeIdx,
+        script_id: ScriptId,
+        phase: ScriptPointerPhase,
+        pointer_id: i32,
+        local_x: f32,
+        local_y: f32,
+    ) -> ScriptPointerDispatch {
+        if phase == ScriptPointerPhase::Down {
+            self.active_pointers.insert(pointer_id);
+        }
+        let (dx, dy) = match phase {
+            ScriptPointerPhase::Down => (0.0, 0.0),
+            ScriptPointerPhase::Move | ScriptPointerPhase::Up | ScriptPointerPhase::Cancel => {
+                match self.last_pointer_positions.get(&(pointer_id, script_id)) {
+                    Some(&(prev_x, prev_y)) => (local_x - prev_x, local_y - prev_y),
+                    None => (0.0, 0.0),
+                }
+            }
+        };
+        let (invoked, consumed) =
+            self.invoke_pointer(script_id, phase, pointer_id, local_x, local_y, dx, dy);
+        match phase {
+            ScriptPointerPhase::Down | ScriptPointerPhase::Move => {
+                self.last_pointer_positions
+                    .insert((pointer_id, script_id), (local_x, local_y));
+            }
+            ScriptPointerPhase::Up | ScriptPointerPhase::Cancel => {
+                self.last_pointer_positions.remove(&(pointer_id, script_id));
+            }
+        }
+        let captured = match phase {
+            ScriptPointerPhase::Down => {
+                if consumed {
+                    self.captured_pointers
+                        .insert(pointer_id, (script_id, node, local_x, local_y));
+                    Some(node)
+                } else {
+                    None
+                }
+            }
+            ScriptPointerPhase::Move => {
+                if let Some((sid, cap_node, px, py)) = self.captured_pointers.get_mut(&pointer_id)
+                    && *sid == script_id
+                {
+                    *px = local_x;
+                    *py = local_y;
+                    Some(*cap_node)
+                } else if consumed {
+                    if self.active_pointers.contains(&pointer_id) {
+                        self.captured_pointers
+                            .insert(pointer_id, (script_id, node, local_x, local_y));
+                    }
+                    Some(node)
+                } else {
+                    None
+                }
+            }
+            ScriptPointerPhase::Up | ScriptPointerPhase::Cancel => {
+                if self
+                    .captured_pointers
+                    .get(&pointer_id)
+                    .is_some_and(|&(sid, ..)| sid == script_id)
+                {
+                    self.captured_pointers.remove(&pointer_id);
+                    Some(node)
+                } else if consumed {
+                    Some(node)
+                } else {
+                    None
+                }
+            }
+        };
+        ScriptPointerDispatch {
+            captured,
+            dirtied: invoked || captured.is_some(),
+        }
+    }
+
+    /// Route an already-captured pointer's `Move`, `Up`, or `Cancel` event to its owning script.
+    pub fn dispatch_captured_pointer(
+        &mut self,
+        phase: ScriptPointerPhase,
+        pointer_id: i32,
+        screen_x: f32,
+        screen_y: f32,
+        world_fn: impl FnOnce(NodeIdx) -> Mat2D,
+    ) -> ScriptPointerDispatch {
+        let Some(&(script_id, node, _, _)) = self.captured_pointers.get(&pointer_id) else {
+            return ScriptPointerDispatch::default();
+        };
+        let world = world_fn(node);
+        let mut inv = Mat2D::default();
+        let pt = nux_kernels::math::vec2d::Vec2D::new(screen_x, screen_y);
+        let local = if world.invert(&mut inv) { inv * pt } else { pt };
+        self.dispatch_pointer_for_node(node, script_id, phase, pointer_id, local.x, local.y)
+    }
+
+    /// Dispatch a wheel event at node-local `(local_x, local_y)` to `script_id`.
+    /// Returns `(consumed, dirtied)`.
+    pub fn dispatch_wheel_for_node(
+        &mut self,
+        script_id: ScriptId,
+        local_x: f32,
+        local_y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> (bool, bool) {
+        let ext_opt = self
+            .scripts
+            .get_mut(script_id.as_usize())
+            .filter(|s| s.alive)
+            .and_then(|s| s.external.take());
+        if let Some(mut ext) = ext_opt {
+            let (invoked, handled) = ext.pointer_wheel(local_x, local_y, dx, dy);
+            if let Some(s) = self.scripts.get_mut(script_id.as_usize()) {
+                s.external = Some(ext);
+            }
+            return (handled, invoked);
+        }
+        #[cfg(feature = "scripting-luau")]
+        {
+            let call = self
+                .scripts
+                .get(script_id.as_usize())
+                .filter(|s| s.alive)
+                .and_then(|s| s.methods.as_ref())
+                .and_then(|m| {
+                    m.pointer_wheel
+                        .as_ref()
+                        .map(|f| (m.self_table.clone(), f.clone()))
+                });
+            let Some((self_table, wheel_fn)) = call else {
+                return (false, false);
+            };
+            let Some(vm) = self.vm.as_mut() else {
+                return (false, false);
+            };
+            self.step_counter.set(0);
+            let consumed = Rc::new(Cell::new(false));
+            let Ok(ev) = vm.create_table() else {
+                return (false, false);
+            };
+            let _ = ev.set(vm, "x", f64::from(local_x));
+            let _ = ev.set(vm, "y", f64::from(local_y));
+            let _ = ev.set(vm, "dx", f64::from(dx));
+            let _ = ev.set(vm, "dy", f64::from(dy));
+            let c_flag = Rc::clone(&consumed);
+            if let Ok(consume_fn) =
+                vm.create_function("WheelEvent.consume", move |_ctx, _: Value| {
+                    c_flag.set(true);
+                    Ok(())
+                })
+            {
+                let _ = ev.set(vm, "consume", consume_fn.clone());
+                let _ = ev.set(vm, "hit", consume_fn);
+            }
+            let handled = match wheel_fn.call::<_, Value>(vm, (self_table, ev)) {
+                Ok(Value::Boolean(true)) => true,
+                Ok(_) => consumed.get(),
+                Err(err) => {
+                    let mapped = self.map_vm_err(err);
+                    if let Some(s) = self.scripts.get_mut(script_id.as_usize()) {
+                        s.last_error = Some(mapped);
+                    }
+                    false
+                }
+            };
+            (handled, true)
+        }
+        #[cfg(not(feature = "scripting-luau"))]
+        {
+            let _ = (local_x, local_y, dx, dy);
+            (false, false)
+        }
+    }
+
+    /// Invoke the pointer handler for `script_id`, returning `(invoked, consumed)`.
+    fn invoke_pointer(
+        &mut self,
+        script_id: ScriptId,
+        phase: ScriptPointerPhase,
+        pointer_id: i32,
+        local_x: f32,
+        local_y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> (bool, bool) {
+        let ext_opt = self
+            .scripts
+            .get_mut(script_id.as_usize())
+            .filter(|s| s.alive)
+            .and_then(|s| s.external.take());
+        if let Some(mut ext) = ext_opt {
+            let (invoked, consumed) =
+                ext.pointer_event(phase, pointer_id, local_x, local_y, dx, dy);
+            if let Some(s) = self.scripts.get_mut(script_id.as_usize()) {
+                s.external = Some(ext);
+            }
+            return (invoked, consumed);
+        }
+        #[cfg(feature = "scripting-luau")]
+        {
+            let call = self
+                .scripts
+                .get(script_id.as_usize())
+                .filter(|s| s.alive)
+                .and_then(|s| s.methods.as_ref())
+                .and_then(|m| {
+                    let f = match phase {
+                        ScriptPointerPhase::Down => m.pointer_down.as_ref(),
+                        ScriptPointerPhase::Move => m.pointer_move.as_ref(),
+                        ScriptPointerPhase::Up => m.pointer_up.as_ref(),
+                        ScriptPointerPhase::Cancel => m.pointer_cancel.as_ref(),
+                    }?;
+                    Some((m.self_table.clone(), f.clone()))
+                });
+            let Some((self_table, handler_fn)) = call else {
+                return (false, false);
+            };
+            let Some(vm) = self.vm.as_mut() else {
+                return (false, false);
+            };
+            self.step_counter.set(0);
+            let consumed = Rc::new(Cell::new(false));
+            let Ok(ev) = vm.create_table() else {
+                return (false, false);
+            };
+            let _ = ev.set(vm, "id", f64::from(pointer_id));
+            let _ = ev.set(vm, "x", f64::from(local_x));
+            let _ = ev.set(vm, "y", f64::from(local_y));
+            let _ = ev.set(vm, "dx", f64::from(dx));
+            let _ = ev.set(vm, "dy", f64::from(dy));
+            let c_flag = Rc::clone(&consumed);
+            if let Ok(consume_fn) =
+                vm.create_function("PointerEvent.consume", move |_ctx, _: Value| {
+                    c_flag.set(true);
+                    Ok(())
+                })
+            {
+                let _ = ev.set(vm, "consume", consume_fn.clone());
+                let _ = ev.set(vm, "hit", consume_fn);
+            }
+            let handled = match handler_fn.call::<_, Value>(vm, (self_table, ev)) {
+                Ok(Value::Boolean(true)) => true,
+                Ok(_) => consumed.get(),
+                Err(err) => {
+                    let mapped = self.map_vm_err(err);
+                    if let Some(s) = self.scripts.get_mut(script_id.as_usize()) {
+                        s.last_error = Some(mapped);
+                    }
+                    false
+                }
+            };
+            (true, handled)
+        }
+        #[cfg(not(feature = "scripting-luau"))]
+        {
+            let _ = (phase, pointer_id, local_x, local_y, dx, dy);
+            (false, false)
+        }
+    }
 }
 
 impl Default for ScriptTable {
@@ -1823,6 +2807,8 @@ fn set_table_input(
         ScriptInputValue::Artboard(None)
         | ScriptInputValue::Image(_)
         | ScriptInputValue::Video(_)
+        | ScriptInputValue::Model3d(_)
+        | ScriptInputValue::Material3d(_)
         | ScriptInputValue::Trigger(_) => table.set(vm, name, Value::Nil),
         ScriptInputValue::Artboard(Some(ab_name)) => {
             let ab_tbl = vm.create_table()?;
@@ -1903,6 +2889,7 @@ fn apply_external_input(
     value: &ScriptInputValue,
     templates: &Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
     images: &Rc<RefCell<HashMap<String, Rc<dyn RenderImage>>>>,
+    images_by_id: &Rc<RefCell<HashMap<u32, Rc<dyn RenderImage>>>>,
     video_bridge: Option<Rc<RefCell<ScriptVideoBridge>>>,
     scene_init: Option<&Rc<dyn Fn(&mut crate::scene::Scene)>>,
 ) {
@@ -1917,15 +2904,18 @@ fn apply_external_input(
                 .and_then(|n| templates.borrow().get(n).cloned());
             ext.set_artboard_with_init(name, tpl, scene_init.cloned());
         }
-        ScriptInputValue::Image(opt_name) => {
-            let img = opt_name
-                .as_deref()
-                .and_then(|n| images.borrow().get(n).cloned());
+        ScriptInputValue::Image(opt_ref) => {
+            let img = match opt_ref {
+                Some(ScriptAssetRef::Id(id)) => images_by_id.borrow().get(id).cloned(),
+                Some(ScriptAssetRef::Name(n)) => images.borrow().get(n).cloned(),
+                None => None,
+            };
             ext.set_image(name, img);
         }
         ScriptInputValue::Video(_) => {
             ext.set_video(name, video_bridge);
         }
+        ScriptInputValue::Model3d(_) | ScriptInputValue::Material3d(_) => {}
         ScriptInputValue::Trigger(_) => {}
     }
 }
