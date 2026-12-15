@@ -475,7 +475,9 @@ fn read_proto(
     }
 
     let mut ic: Vec<std::sync::atomic::AtomicU16> = reserve(vm, code.len())?;
-    ic.resize_with(code.len(), || std::sync::atomic::AtomicU16::new(0));
+    ic.resize_with(code.len(), || {
+        std::sync::atomic::AtomicU16::new(super::IC_UNSET)
+    });
     let proto = Proto {
         maxstacksize,
         numparams,

@@ -123,15 +123,25 @@ impl<T: Default> Arena<T> {
 
     /// Mutable access without the write barrier: only the heap's own
     /// barriered accessors and the collector call it.
-    #[inline]
+    #[inline(always)]
     fn get_mut(&mut self, id: u32) -> &mut T {
-        match self.items.get_mut(id as usize) {
-            Some(item) => item,
-            None => {
-                self.dummy = T::default();
-                &mut self.dummy
-            }
+        if let Some(item) = self.items.get_mut(id as usize) {
+            item
+        } else {
+            Self::reset_dummy(&mut self.dummy)
         }
+    }
+
+    #[inline(always)]
+    fn get_opt_mut(&mut self, id: u32) -> Option<&mut T> {
+        self.items.get_mut(id as usize)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_dummy(dummy: &mut T) -> &mut T {
+        *dummy = T::default();
+        dummy
     }
 
     /// Borrows `src` immutably and distinct `dst` mutably without moving
@@ -1703,7 +1713,11 @@ impl Heap {
     /// and either non-nil or metatable-free, past the write barrier.
     #[inline(always)]
     pub(crate) fn table_set_live_slot(&mut self, id: TableId, key: Value, val: Value) -> bool {
-        if self.tables.get_mut(id.0).set_live_slot(key, val) {
+        if self
+            .tables
+            .get_opt_mut(id.0)
+            .is_some_and(|t| t.set_live_slot(key, val))
+        {
             if val.is_collectable() {
                 self.barrier(GcRef::Table(id.0));
             }
@@ -1722,7 +1736,11 @@ impl Heap {
         idx0: usize,
         val: Value,
     ) -> bool {
-        if self.tables.get_mut(id.0).set_live_array_slot(idx0, val) {
+        if self
+            .tables
+            .get_opt_mut(id.0)
+            .is_some_and(|t| t.set_live_array_slot(idx0, val))
+        {
             if val.is_collectable() {
                 self.barrier(GcRef::Table(id.0));
             }
@@ -1736,7 +1754,11 @@ impl Heap {
     /// `table.pack`), past the write barrier and keeping `aboundary` exact.
     #[inline(always)]
     pub(crate) fn table_set_array_slot(&mut self, id: TableId, idx0: usize, val: Value) -> bool {
-        if self.tables.get_mut(id.0).set_array_slot(idx0, val) {
+        if self
+            .tables
+            .get_opt_mut(id.0)
+            .is_some_and(|t| t.set_array_slot(idx0, val))
+        {
             if val.is_collectable() {
                 self.barrier(GcRef::Table(id.0));
             }
@@ -1786,8 +1808,8 @@ impl Heap {
     ) -> bool {
         if self
             .tables
-            .get_mut(id.0)
-            .set_live_str_slot_cached(key, val, cache)
+            .get_opt_mut(id.0)
+            .is_some_and(|t| t.set_live_str_slot_cached(key, val, cache))
         {
             if val.is_collectable() {
                 self.barrier(GcRef::Table(id.0));

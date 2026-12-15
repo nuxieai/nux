@@ -132,7 +132,7 @@ pub(crate) fn fast_modf(
 }
 
 /// `log(x [, base])`, shared by the library function and `luauF_log`.
-fn log_base(x: f64, base: Option<f64>) -> f64 {
+pub(crate) fn log_base(x: f64, base: Option<f64>) -> f64 {
     match base {
         None => x.ln(),
         Some(2.0) => x.log2(),

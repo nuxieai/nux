@@ -61,10 +61,11 @@ pub(crate) struct Table {
     /// take a `Budget` (budget.rs, rule 2). `array_mut` lends a slice,
     /// which cannot grow.
     array: Vec<Value>,
-    nodes: Vec<Node>,
-    /// C++ `lastfree`: every node at or above it has been handed out.
-    lastfree: usize,
+    nodes: Box<[Node]>,
     pub(crate) meta: Option<TableId>,
+    /// C++ `lastfree`: every node at or above it has been handed out.
+    /// Fits in `u32` because `MAXSIZE == 1 << 26`.
+    lastfree: u32,
     /// Exact dense-prefix length (`array[0..ab]` all non-nil and `array[ab..]`
     /// all nil), or `ABOUNDARY_INVALID` once any hole or sparse element has
     /// been written. Fits in existing struct padding beside `readonly`/`safeenv`.
@@ -85,13 +86,16 @@ pub(crate) struct Table {
     pub(crate) has_gc_array: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Table>() == 64);
+
 impl Default for Table {
     fn default() -> Table {
         Table {
             array: Vec::new(),
-            nodes: Vec::new(),
-            lastfree: 0,
+            nodes: Box::default(),
             meta: None,
+            lastfree: 0,
             aboundary: 0,
             tm_index_slot: Cell::new(TM_SLOT_NONE),
             tm_flags: Cell::new(0),
@@ -291,6 +295,12 @@ impl Table {
     #[inline]
     pub(crate) fn array(&self) -> &[Value] {
         &self.array
+    }
+
+    /// The hash part, read-only.
+    #[inline]
+    pub(crate) fn nodes(&self) -> &[Node] {
+        &self.nodes
     }
 
     /// Swaps two in-bounds array slots without invalidating `aboundary` or
@@ -504,8 +514,12 @@ impl Table {
     }
 
     fn set_sizenode(&mut self, n: usize) {
-        self.nodes = vec![Node::default(); n];
-        self.lastfree = n;
+        self.nodes = if n == 0 {
+            Box::default()
+        } else {
+            vec![Node::default(); n].into_boxed_slice()
+        };
+        self.lastfree = u32::try_from(n).unwrap_or(u32::MAX);
         self.tm_index_slot.set(TM_SLOT_NONE);
         self.tm_flags.set(0);
     }
@@ -542,7 +556,7 @@ impl Table {
         loop {
             let node = self.nodes.get(i)?;
             if let Value::String(s) = node.key
-                && s == key
+                && s.index == key.index
                 && !node.dead
             {
                 return Some(i);
@@ -564,16 +578,23 @@ impl Table {
     /// String lookup accelerated by a per-instruction inline slot cache, with
     /// an inline single-probe miss on the key's main position so absent keys
     /// on non-colliding chains never leave the fast path.
+    ///
+    /// A non-nil `node.val` guarantees `!node.dead` (`dead` is only ever set on
+    /// nil nodes during GC clearing/tracing and cleared on every key insert), so
+    /// a live hit skips both the `dead` load and redundant `StrId::hash` compare.
     #[inline(always)]
     pub(crate) fn get_str_cached(&self, key: StrId, cache: Option<&AtomicU16>) -> Value {
+        let mut tried = usize::MAX;
         if let Some(slot) = cache {
             let idx = usize::from(slot.load(Ordering::Relaxed));
-            if let Some(node) = self.nodes.get(idx)
-                && let Value::String(s) = node.key
-                && s == key
-                && !node.dead
-            {
-                return node.val;
+            if let Some(node) = self.nodes.get(idx) {
+                if let Value::String(s) = node.key
+                    && s.index == key.index
+                    && !node.val.is_nil()
+                {
+                    return node.val;
+                }
+                tried = idx;
             }
         }
         let len = self.nodes.len();
@@ -582,9 +603,10 @@ impl Table {
         }
         let mp = hash_str(key) & len.wrapping_sub(1);
         if let Some(node) = self.nodes.get(mp) {
-            if let Value::String(s) = node.key
-                && s == key
-                && !node.dead
+            if mp != tried
+                && let Value::String(s) = node.key
+                && s.index == key.index
+                && !node.val.is_nil()
             {
                 if let (Some(slot), Ok(idx)) = (cache, u16::try_from(mp)) {
                     slot.store(idx, Ordering::Relaxed);
@@ -608,14 +630,15 @@ impl Table {
         let idx = usize::from(self.tm_index_slot.get());
         if let Some(node) = self.nodes.get(idx)
             && let Value::String(s) = node.key
-            && s == key
-            && !node.dead
+            && s.index == key.index
         {
             if !node.val.is_nil() {
                 return node.val;
             }
-            self.tm_flags.set(self.tm_flags.get() | TM_FLAG_INDEX);
-            return Value::Nil;
+            if !node.dead {
+                self.tm_flags.set(self.tm_flags.get() | TM_FLAG_INDEX);
+                return Value::Nil;
+            }
         }
         self.get_str_hint_miss(key)
     }
@@ -703,12 +726,31 @@ impl Table {
         val: Value,
         budget: &mut Budget,
     ) -> Result<(), TableError> {
-        if let Value::Number(_) = key
-            && let Some(i) = array_index(key)
-            && let Some(slot) = array_slot(i, self.array.len())
-            && self.set_array_slot(slot, val)
-        {
-            return Ok(());
+        if let Value::Number(n) = key {
+            let i = n as i32;
+            if f64::from(i) == n && i >= 1 {
+                let slot = i.wrapping_sub(1) as usize;
+                if slot < self.array.len() {
+                    let _ = self.set_array_slot(slot, val);
+                    return Ok(());
+                }
+                if slot == self.array.len()
+                    && slot < MAXSIZE
+                    && self.nodes.is_empty()
+                    && self.aboundary as usize == slot
+                {
+                    let next_len = next_pow2(slot.saturating_add(1));
+                    let before = self.capacity_bytes();
+                    let after = next_len.saturating_mul(16);
+                    budget
+                        .check(after.saturating_sub(before))
+                        .map_err(|_| TableError::Memory)?;
+                    self.array.resize(next_len, Value::Nil);
+                    let _ = self.set_array_slot(slot, val);
+                    budget.settle(before, self.capacity_bytes());
+                    return Ok(());
+                }
+            }
         }
         if let Some(slot) = self.hash_slot_mut(key) {
             *slot = val;
@@ -718,15 +760,22 @@ impl Table {
             return Ok(());
         }
         let key = Self::new_key(key)?;
-        let before = self.capacity_bytes();
-        if let Some(grown) = self.capacity_after_absent_key(key) {
-            budget
-                .check(grown.saturating_sub(before))
-                .map_err(|_| TableError::Memory)?;
+        let next_array = (self.array.len() as i64).saturating_add(1);
+        if array_index(key) != Some(next_array) && self.insert_node(key, val) {
+            return Ok(());
         }
-        let result = self.newkey(key, val);
+        let (nasize, nh) = self.rehash_sizes(Some(key));
+        let before = self.capacity_bytes();
+        let grown = nasize
+            .saturating_mul(16)
+            .saturating_add(Self::node_bytes(nh));
+        budget
+            .check(grown.saturating_sub(before))
+            .map_err(|_| TableError::Memory)?;
+        let result = self.resize(nasize, nh);
         budget.settle(before, self.capacity_bytes());
-        result
+        result?;
+        self.array_or_newkey(key, val)
     }
 
     /// Hash-part slot lookup for `key` (excluding array-part integers).
@@ -783,13 +832,16 @@ impl Table {
         if self.readonly {
             return false;
         }
-        let no_meta = self.meta.is_none();
-        if let Some(entry) = self.array.get_mut(idx0)
-            && (!entry.is_nil() || no_meta)
-        {
+        if let Some(entry) = self.array.get_mut(idx0) {
+            let was_nil = entry.is_nil();
+            if was_nil && self.meta.is_some() {
+                return false;
+            }
             *entry = val;
             self.has_gc_array |= val.is_collectable();
-            self.note_array_write(idx0, val);
+            if was_nil || val.is_nil() {
+                self.note_array_write(idx0, val);
+            }
             return true;
         }
         false
@@ -804,29 +856,44 @@ impl Table {
         val: Value,
         cache: Option<&AtomicU16>,
     ) -> bool {
-        if self.readonly || self.nodes.is_empty() {
+        if self.readonly {
             return false;
         }
-        let no_meta = self.meta.is_none();
         if let Some(slot) = cache {
             let idx = usize::from(slot.load(Ordering::Relaxed));
             if let Some(node) = self.nodes.get_mut(idx)
                 && let Value::String(s) = node.key
-                && s == key
-                && !node.dead
-                && (!node.val.is_nil() || no_meta)
+                && s.index == key.index
             {
-                node.val = val;
-                self.tm_flags.set(0);
-                return true;
+                if !node.val.is_nil() {
+                    node.val = val;
+                    self.tm_flags.set(0);
+                    return true;
+                }
+                if !node.dead && self.meta.is_none() {
+                    node.val = val;
+                    self.tm_flags.set(0);
+                    return true;
+                }
             }
         }
+        self.set_live_str_slot_cached_miss(key, val, cache)
+    }
+
+    #[inline(never)]
+    fn set_live_str_slot_cached_miss(
+        &mut self,
+        key: StrId,
+        val: Value,
+        cache: Option<&AtomicU16>,
+    ) -> bool {
         let Some(i) = self.find_str(key) else {
             return false;
         };
         if let (Some(slot), Ok(idx)) = (cache, u16::try_from(i)) {
             slot.store(idx, Ordering::Relaxed);
         }
+        let no_meta = self.meta.is_none();
         if let Some(node) = self.nodes.get_mut(i)
             && (!node.val.is_nil() || no_meta)
         {
@@ -848,17 +915,6 @@ impl Table {
             // both zeros one node and `raw_eq` finds either).
             _ => Ok(key),
         }
-    }
-
-    /// C++ `luaH_newkey`: the boundary-invariant trigger, then a free node
-    /// or a rehash.
-    fn newkey(&mut self, key: Value, val: Value) -> Result<(), TableError> {
-        let next_array = (self.array.len() as i64).saturating_add(1);
-        if array_index(key) == Some(next_array) || !self.insert_node(key, val) {
-            self.rehash(Some(key))?;
-            return self.array_or_newkey(key, val);
-        }
-        Ok(())
     }
 
     /// The tail of `luaH_set` after a rehash: the key now goes to the array
@@ -885,7 +941,7 @@ impl Table {
                 return Err(TableError::Overflow);
             }
             self.set_sizenode(size);
-            for node in keep.into_iter().rev() {
+            for node in keep.iter().rev() {
                 if !node.key.is_nil() && !node.val.is_nil() {
                     self.insert_node(node.key, node.val);
                 }
@@ -899,12 +955,9 @@ impl Table {
     fn free_pos(&mut self) -> Option<usize> {
         while self.lastfree > 0 {
             self.lastfree = self.lastfree.saturating_sub(1);
-            if self
-                .nodes
-                .get(self.lastfree)
-                .is_some_and(|n| n.key.is_nil())
-            {
-                return Some(self.lastfree);
+            let pos = self.lastfree as usize;
+            if self.nodes.get(pos).is_some_and(|n| n.key.is_nil()) {
+                return Some(pos);
             }
         }
         None
@@ -1062,41 +1115,6 @@ impl Table {
         size
     }
 
-    /// The capacity in bytes inserting the absent, checked `key` would
-    /// leave when it has to rehash, or `None` when a free node takes it.
-    fn capacity_after_absent_key(&self, key: Value) -> Option<usize> {
-        let next_array = (self.array.len() as i64).saturating_add(1);
-        if array_index(key) != Some(next_array) && self.has_free_node_for(key) {
-            return None;
-        }
-        let (nasize, nhsize) = self.rehash_sizes(Some(key));
-        Some(
-            nasize
-                .saturating_mul(16)
-                .saturating_add(Self::node_bytes(nhsize)),
-        )
-    }
-
-    /// Whether `insert_node(key, _)` would find room without a rehash.
-    fn has_free_node_for(&self, key: Value) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-        let mp = self.main_position(key);
-        if self.nodes.get(mp).is_none_or(|n| n.val.is_nil()) {
-            return true;
-        }
-        self.nodes
-            .get(..self.lastfree)
-            .is_some_and(|nodes| nodes.iter().rev().any(|n| n.key.is_nil()))
-    }
-
-    /// C++ `rehash`.
-    fn rehash(&mut self, ek: Option<Value>) -> Result<(), TableError> {
-        let (nasize, nh) = self.rehash_sizes(ek);
-        self.resize(nasize, nh)
-    }
-
     /// The array and hash sizes C++ `rehash` picks.
     fn rehash_sizes(&self, ek: Option<Value>) -> (usize, usize) {
         let mut nums = [0usize; MAXBITS + 1];
@@ -1145,7 +1163,7 @@ impl Table {
                 }
             }
         }
-        for node in old.into_iter().rev() {
+        for node in old.iter().rev() {
             if !node.key.is_nil() && !node.val.is_nil() {
                 self.array_or_newkey(node.key, node.val)?;
             }
@@ -1240,7 +1258,7 @@ impl Table {
         self.tm_flags.set(0);
         self.array.fill(Value::Nil);
         self.nodes.fill(Node::default());
-        self.lastfree = self.nodes.len();
+        self.lastfree = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
     }
 
     /// C++ `maxn`: the largest positive numeric key, scanning the array
@@ -1336,6 +1354,11 @@ impl Table {
             node_index = node_index.saturating_add(1);
         }
         None
+    }
+
+    #[inline(never)]
+    pub(crate) fn next_from_slow(&self, index: usize) -> Option<(usize, Value, Value)> {
+        self.next_from(index)
     }
 
     /// The cursor after `key` for `next` (C++ `luaH_next`'s index lookup).

@@ -358,6 +358,10 @@ impl LineInfo {
     }
 }
 
+/// Uninitialized sentinel stored in [`Proto::ic`] slots so a cold miss does not
+/// redundantly re-probe hash node `0` before checking the key's main position.
+pub(crate) const IC_UNSET: u16 = u16::MAX;
+
 /// A function prototype, immutable once loaded and verified (except its
 /// relaxed-atomic inline slot cache `ic`).
 #[derive(Debug, Default)]
