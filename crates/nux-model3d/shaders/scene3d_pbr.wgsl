@@ -295,21 +295,38 @@ fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn tonemap_agx(color: vec3<f32>) -> vec3<f32> {
-    // Compact AgX-inspired neutral highlight desaturation curve.
-    let v = max(color, vec3<f32>(0.0));
-    let m = mat3x3<f32>(
-        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
-        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
-        vec3<f32>(0.07922375, 0.07916613, 0.87914297),
+    // Blender AgX minimal log2 + 6th-order polynomial contrast approximation
+    // (returns linear display-referred RGB for the shared 1/2.2 sRGB output stage).
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
     );
-    let inset = m * v;
-    let mapped = inset / (inset + vec3<f32>(0.187) + 0.0001);
-    let out_m = mat3x3<f32>(
-        vec3<f32>(1.19687900, -0.05289685, -0.05297163),
-        vec3<f32>(-0.09802088, 1.15190313, -0.09804345),
-        vec3<f32>(-0.09902975, -0.09896118, 1.15107367),
+    let agx_mat_inv = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
     );
-    return clamp(out_m * mapped, vec3<f32>(0.0), vec3<f32>(1.0));
+    var v = agx_mat * max(color, vec3<f32>(0.0));
+    v = clamp(log2(max(v, vec3<f32>(1e-10))), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    let x = (v - vec3<f32>(min_ev)) / (max_ev - min_ev);
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let poly = 15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - vec3<f32>(0.00232);
+    let srgb_out = clamp(agx_mat_inv * poly, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(
+        vec3<f32>(0.0),
+        pow(max(srgb_out, vec3<f32>(1e-6)), vec3<f32>(2.2)),
+        srgb_out > vec3<f32>(0.0),
+    );
 }
 
 @fragment
