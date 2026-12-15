@@ -1,0 +1,19 @@
+{
+  "name": "Scene3dEventSlot",
+  "key": {
+    "int": 63101,
+    "string": "scene3deventslot"
+  },
+  "extends": "component.json",
+  "description": "Declares an outbound Scene3d event port (named by inherited Component.name) wired to a Primer action.",
+  "properties": {
+    "payloadKind": {
+      "type": "uint",
+      "initialValue": "0",
+      "key": {
+        "int": 63110
+      },
+      "description": "Outbound event payload kind: 0 = None, 1 = Number, 2 = Bool, 3 = String."
+    }
+  }
+}

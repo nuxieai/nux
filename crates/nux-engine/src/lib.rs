@@ -16,6 +16,7 @@ pub mod nxcb;
 pub mod player;
 pub mod rig;
 pub mod scene;
+pub mod scene3d;
 pub mod script;
 pub mod scroll;
 pub mod semantics;
@@ -33,8 +34,8 @@ pub use flight::{
 };
 pub use id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, Model3dId, NodeId, NodeIdx, ObjectRef,
-    PaintId, PathId, ScriptId, ScrollId, SemanticId, ShaderId, ShapeId, SkinId, StackingCtxId,
-    TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
+    PaintId, PathId, Scene3dId, ScriptId, ScrollId, SemanticId, ShaderId, ShapeId, SkinId,
+    StackingCtxId, TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
 };
 pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
 pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
@@ -49,14 +50,16 @@ pub use motion::{
     TransitionValue,
 };
 pub use nux_kernels::text::font_hb::HbFont;
+pub use nux_render_api::GpuCanvasShaderProvenance;
 pub use nxcb::{
     BorrowedValue, CommandIter, CommandRecord, CommandStream, DecodeError, DecodeProblem,
     NxcbBuilder, ObjectRefSlice, SCHEMA_DIGEST, SurfaceFlightRef, SurfaceFlightSlice, TargetSlice,
 };
 pub use player::{
     EngineArtboardDef, EngineDriver, EngineDriverRound, EngineFile, EngineFocusInput,
-    EngineInputChange, EngineMotionMeta, EnginePlayer, EnginePlayerEvent, EnginePointerEvent,
-    EngineStepInput, EngineStepOutput, EngineWriter, MAX_DRIVER_ROUNDS, PlayerError,
+    EngineInputChange, EngineMotionMeta, EngineOrderedReport, EnginePlayer, EnginePlayerEvent,
+    EnginePointerEvent, EngineStepInput, EngineStepOutput, EngineWriter, MAX_DRIVER_ROUNDS,
+    PlayerError,
 };
 pub use rig::{
     BoneEntry, ConstraintEntry, ConstraintKind, RigSolveStats, RigTable, SkinEntry, TendonEntry,
@@ -70,10 +73,14 @@ pub use scene::{
     EngineTextInputState, EngineTextRunGeometry, EngineVisibleVideo, FrameDrawStats,
     OwnedPropertyValue, PressReport, Scene, StepReport, default_property_value,
 };
+pub use scene3d::{
+    Scene3dAdvanceStats, Scene3dAudioCommand, Scene3dEntry, Scene3dReduceMotionPolicy,
+    Scene3dShadowMode, Scene3dTable, ScriptEventPayload, ScriptEventReport,
+};
 pub use script::{
     DEFAULT_SCRIPT_STEP_BUDGET, ExternalScriptBackend, ExternalScriptInstance, ScriptAdvanceStats,
-    ScriptArtboardTemplate, ScriptDrawCmd, ScriptEntry, ScriptError, ScriptInputValue,
-    ScriptProtocol, ScriptTable,
+    ScriptArtboardTemplate, ScriptAssetRef, ScriptDrawCmd, ScriptEntry, ScriptError,
+    ScriptInputValue, ScriptPointerPhase, ScriptProtocol, ScriptTable,
 };
 pub use scroll::{
     DragEntry, SWIPE_PAST_RESISTANCE, SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats, ScrollDirection,

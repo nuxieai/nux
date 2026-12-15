@@ -237,7 +237,7 @@
  * The schema digest this runtime reads command buffers by. A buffer that
  * carries another is refused whole.
  */
-#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 13911416320599076041ull
+#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 3554150957991407489
 
 #define NUX_SCENE_COMMAND_TAG_BEGIN_FLIGHTS 13
 
@@ -1457,6 +1457,16 @@ typedef struct NuxPlayerDriverReport {
    * its end, valid when `has_motion_ended` is true (`0` otherwise).
    */
   uint64_t motion_ended;
+  /**
+   * Whether this report targets a command-created object (such as a `<scene3d>`
+   * node created via NXCB) rather than a loaded local id. A report whose
+   * `struct_size` ends before `has_created_target` carries no created target id.
+   */
+  bool has_created_target;
+  /**
+   * The command-created object id when `has_created_target` is true (`0` otherwise).
+   */
+  uint64_t created_target_id;
 } NuxPlayerDriverReport;
 
 /**
@@ -1762,6 +1772,15 @@ typedef struct NuxPlayerEventView {
   struct NuxStringView target;
   float seconds_delay;
   size_t property_count;
+  /**
+   * Whether this event targets a command-created object (such as a `<scene3d>`
+   * node created via NXCB) rather than a loaded local id or view-model instance.
+   */
+  bool has_created_target;
+  /**
+   * The command-created object id when `has_created_target` is true (`0` otherwise).
+   */
+  uint64_t created_target_id;
 } NuxPlayerEventView;
 
 /**

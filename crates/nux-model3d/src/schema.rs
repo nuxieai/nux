@@ -74,6 +74,8 @@ pub(super) struct Mesh {
     pub primitives: List<Primitive>,
     #[serde(default)]
     pub weights: List<f32>,
+    #[serde(default)]
+    pub extras: Option<Box<RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -12,7 +12,10 @@ pub mod math;
 mod model;
 pub mod orbit;
 pub mod pose;
+pub mod primitive;
+pub mod quat;
 mod schema;
+pub mod spatial;
 
 use budget::Budget;
 pub use error::ReadError;
@@ -22,10 +25,30 @@ pub use model::{
     MAX_MORPH_TARGETS_PER_PRIMITIVE, Material, Mesh, Model, MorphTarget, Node, Primitive, Sampler,
     Skin, SkipReason, SkippedPrimitive, Texture, TextureRef, TextureTransform, Transform, Wrap,
 };
+pub use pose::{MorphWeightOverride, Pose, evaluate_with_morph_overrides, evaluate_with_overrides};
+pub use primitive::{
+    MAX_PROCEDURAL_INDICES, MAX_PROCEDURAL_VERTICES, build_box, build_capsule, build_cylinder,
+    build_from_data, build_plane, build_sphere, compute_mesh_bounds, pack_baked_mesh_bytes,
+    recompute_mesh_normals,
+};
+pub use quat::Quat;
+pub use spatial::{
+    aabb_overlap, invert_mat4, look_at_matrix, ortho_matrix, perspective_matrix, ray_aabb,
+    ray_obb_local, ray_sphere, ray_triangle_mt, screen_to_ray, sphere_aabb_overlap, transform_aabb,
+    world_to_screen,
+};
 
 /// Built-in 4-backend glTF 2.0 metallic-roughness PBR shader precompiled into
 /// RSTB v4 (WebGPU WGSL, WebGL2 GLSL, Apple Metal MSL, Android Vulkan SPIR-V).
 pub const PBR_SHADER_RSTB: &[u8] = include_bytes!("../shaders/model3d_pbr.rstb");
+
+/// Built-in 4-backend `<scene3d>` PBR shader (supports `vs_main` + GPU-instanced
+/// `vs_main_instanced`, 4 dynamic lights, and 24-bit directional shadow map PCF).
+pub const SCENE3D_PBR_SHADER_RSTB: &[u8] = include_bytes!("../shaders/scene3d_pbr.rstb");
+
+/// Built-in 4-backend `<scene3d>` directional shadow depth-pack shader
+/// (supports `vs_main` + GPU-instanced `vs_main_instanced`).
+pub const SCENE3D_SHADOW_SHADER_RSTB: &[u8] = include_bytes!("../shaders/scene3d_shadow.rstb");
 
 /// Reads a binary glTF (`.glb`) or self-contained `.gltf` (with embedded `data:` URIs).
 pub fn read(bytes: &[u8]) -> Result<Model, ReadError> {

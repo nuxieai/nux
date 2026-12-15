@@ -201,6 +201,7 @@ pub struct OwnedPlayerEvent {
     pub properties: Vec<OwnedPlayerEventProperty>,
     pub view_model_instance_id: Option<u64>,
     pub listener_target_local_id: Option<usize>,
+    pub created_target_id: Option<u64>,
     pub field_text: Option<FieldText>,
     pub motion_ended: Option<u64>,
 }

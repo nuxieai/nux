@@ -1,0 +1,21 @@
+{
+  "name": "ScriptInputMaterial3d",
+  "key": {
+    "int": 63103,
+    "string": "scriptinputmaterial3d"
+  },
+  "extends": "custom_property.json",
+  "description": "Supplies a Material3D ShaderAsset (.wgsl) to an owning Scene3d node as a Material3D handle on self[name].",
+  "properties": {
+    "assetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 63112
+      },
+      "description": "Index of the file's ShaderAsset (Material3D hook) supplied to the owning scripted object as a Material3D handle on self[name]."
+    }
+  }
+}

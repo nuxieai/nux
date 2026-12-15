@@ -25,7 +25,10 @@ fn ensure_pointer_event_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Erro
         vm,
         userdata_tags::POINTER_EVENT,
         POINTER_EVENT_METHODS_KEY,
-        &[("hit", pointer_event_hit as HostFn)],
+        &[
+            ("hit", pointer_event_hit as HostFn),
+            ("consume", pointer_event_hit as HostFn),
+        ],
         &[
             ("__index", pointer_event_index as HostFn),
             ("__namecall", pointer_event_namecall),
@@ -35,6 +38,10 @@ fn ensure_pointer_event_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Erro
         userdata_tags::POINTER_EVENT,
         &[
             ("id", |e| f64::from(e.id)),
+            ("x", |e| f64::from(e.position.0)),
+            ("y", |e| f64::from(e.position.1)),
+            ("dx", |e| f64::from(e.delta.0)),
+            ("dy", |e| f64::from(e.delta.1)),
             ("timestamp", |e| f64::from(e.timestamp)),
         ],
     )?;
@@ -56,8 +63,33 @@ struct ScriptedPointerEvent {
     id: i32,
     position: (f32, f32),
     previous_position: (f32, f32),
+    delta: (f32, f32),
     timestamp: f32,
     hit_result: ScriptedPointerHitResultHandle,
+}
+
+pub(super) fn pointer_event_argument(
+    lua: &Lua,
+    id: i32,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+) -> Result<(crate::luau::AnyUserData, ScriptedPointerHitResultHandle)> {
+    lua.with_vm(|vm| ensure_pointer_event_tag(vm).map_err(Error::from))?;
+    let hit_result = Rc::new(Cell::new(ScriptedPointerHitResult::None));
+    let userdata = lua.create_tagged_userdata(
+        ScriptedPointerEvent {
+            id,
+            position: (x, y),
+            previous_position: (x - dx, y - dy),
+            delta: (dx, dy),
+            timestamp: 0.0,
+            hit_result: hit_result.clone(),
+        },
+        userdata_tags::POINTER_EVENT,
+    )?;
+    Ok((userdata, hit_result))
 }
 
 fn check_pointer_event(
@@ -88,6 +120,31 @@ fn pointer_event_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
             ctx.push([x, y, 0.0_f32])?;
             Ok(1)
         }
+        b"x" => {
+            let x = borrow_tagged(&cell, "PointerEvent")?.position.0;
+            ctx.push(f64::from(x))?;
+            Ok(1)
+        }
+        b"y" => {
+            let y = borrow_tagged(&cell, "PointerEvent")?.position.1;
+            ctx.push(f64::from(y))?;
+            Ok(1)
+        }
+        b"delta" => {
+            let (dx, dy) = borrow_tagged(&cell, "PointerEvent")?.delta;
+            ctx.push([dx, dy, 0.0_f32])?;
+            Ok(1)
+        }
+        b"dx" => {
+            let dx = borrow_tagged(&cell, "PointerEvent")?.delta.0;
+            ctx.push(f64::from(dx))?;
+            Ok(1)
+        }
+        b"dy" => {
+            let dy = borrow_tagged(&cell, "PointerEvent")?.delta.1;
+            ctx.push(f64::from(dy))?;
+            Ok(1)
+        }
         b"previousPosition" => {
             let (x, y) = borrow_tagged(&cell, "PointerEvent")?.previous_position;
             ctx.push([x, y, 0.0_f32])?;
@@ -106,7 +163,7 @@ fn pointer_event_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, H
     let method = ctx
         .namecall_method()
         .ok_or_else(|| HostError::new("missing method name"))?;
-    if method.as_slice() == b"hit" {
+    if method.as_slice() == b"hit" || method.as_slice() == b"consume" {
         return pointer_event_hit(ctx);
     }
     Err(HostError::new(format!(
@@ -137,6 +194,7 @@ fn pointer_event_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
             id,
             position: (position[0], position[1]),
             previous_position: (0.0, 0.0),
+            delta: (0.0, 0.0),
             timestamp: 0.0,
             hit_result: Rc::new(Cell::new(ScriptedPointerHitResult::None)),
         },

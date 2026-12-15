@@ -14,8 +14,8 @@ use nux::engine::{
     ApplyError, BatchReceipt, DecodeProblem, EngineDriver, EngineDriverRound, EngineFile,
     EngineFocusInput, EngineInputChange, EnginePlayer, EnginePlayerEvent, EnginePointerEvent,
     EnginePressKind, EngineStepInput, EngineStepOutput, EngineTextEdit, EngineTextEditKind,
-    EngineWriter, HbFont, ObjectRef as EngineObjectRef, SwipeDirection as EngineSwipe,
-    VideoAssetEntry,
+    EngineWriter, HbFont, ObjectRef as EngineObjectRef, ScriptEventPayload,
+    SwipeDirection as EngineSwipe, VideoAssetEntry,
 };
 use nux::page_player::{
     CommandRefusal, FieldText, ObjectRef as LegacyObjectRef, SceneObject,
@@ -32,11 +32,12 @@ use super::player_driver::{
 };
 use super::video::{NuxVideoInfo, NuxVideoInfoCallback};
 use super::{
-    HandleKind, NUX_PLAYER_POINTER_KIND_DOWN, NUX_PLAYER_POINTER_KIND_EXIT,
-    NUX_PLAYER_POINTER_KIND_MOVE, NUX_PLAYER_POINTER_KIND_UP, NuxByteView,
-    NuxPlayerEventPropertyView, NuxPlayerPointerHit, NuxPlayerStep, NuxStatus, NuxStringView,
-    OwnedPlayerPress, OwnedPlayerSwipe, borrowed_byte_slice, register_handle, remove_handle,
-    status_code, with_utf8_view,
+    HandleKind, NUX_PLAYER_EVENT_PROPERTY_KIND_BOOL, NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER,
+    NUX_PLAYER_EVENT_PROPERTY_KIND_STRING, NUX_PLAYER_POINTER_KIND_DOWN,
+    NUX_PLAYER_POINTER_KIND_EXIT, NUX_PLAYER_POINTER_KIND_MOVE, NUX_PLAYER_POINTER_KIND_UP,
+    NuxByteView, NuxPlayerEventPropertyView, NuxPlayerPointerHit, NuxPlayerStep, NuxStatus,
+    NuxStringView, OwnedPlayerPress, OwnedPlayerSwipe, borrowed_byte_slice, register_handle,
+    remove_handle, status_code, with_utf8_view,
 };
 
 /// Convert a C ABI [`SceneObject`] into an [`EngineObjectRef`] on flat command-built nux-engine surfaces.
@@ -494,45 +495,162 @@ impl EngineDriver for EngineCDriver {
         round: EngineDriverRound<'_>,
         writer: &mut EngineWriter<'_>,
     ) -> Result<(), String> {
-        let reports: Vec<NuxPlayerDriverReport> = round
-            .events
-            .iter()
-            .filter_map(|ev| match ev {
-                EnginePlayerEvent::Reported(name) => Some(name.as_str()),
-                _ => None,
-            })
-            .enumerate()
-            .map(|(idx, name)| NuxPlayerDriverReport {
-                struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
-                    .unwrap_or(u32::MAX),
-                event_local_index: idx,
-                event_core_type: 128,
-                name: NuxStringView {
-                    data: name.as_ptr().cast(),
-                    len: name.len(),
+        const PAYLOAD_PROP_NAME: &[u8] = b"payload";
+        let mut prop_storage: Vec<Vec<NuxPlayerEventPropertyView>> =
+            Vec::with_capacity(round.events.len());
+        for ev in round.events {
+            let props = match ev {
+                EnginePlayerEvent::ScriptEvent(sev) => match &sev.payload {
+                    ScriptEventPayload::None => Vec::new(),
+                    ScriptEventPayload::Number(n) => vec![NuxPlayerEventPropertyView {
+                        struct_size: u32::try_from(
+                            std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                        )
+                        .unwrap_or(u32::MAX),
+                        kind: NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER,
+                        name: NuxStringView {
+                            data: PAYLOAD_PROP_NAME.as_ptr().cast(),
+                            len: PAYLOAD_PROP_NAME.len(),
+                        },
+                        number_value: *n as f32,
+                        ..NuxPlayerEventPropertyView::default()
+                    }],
+                    ScriptEventPayload::Bool(b) => vec![NuxPlayerEventPropertyView {
+                        struct_size: u32::try_from(
+                            std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                        )
+                        .unwrap_or(u32::MAX),
+                        kind: NUX_PLAYER_EVENT_PROPERTY_KIND_BOOL,
+                        name: NuxStringView {
+                            data: PAYLOAD_PROP_NAME.as_ptr().cast(),
+                            len: PAYLOAD_PROP_NAME.len(),
+                        },
+                        bool_value: *b,
+                        ..NuxPlayerEventPropertyView::default()
+                    }],
+                    ScriptEventPayload::String(s) => vec![NuxPlayerEventPropertyView {
+                        struct_size: u32::try_from(
+                            std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                        )
+                        .unwrap_or(u32::MAX),
+                        kind: NUX_PLAYER_EVENT_PROPERTY_KIND_STRING,
+                        name: NuxStringView {
+                            data: PAYLOAD_PROP_NAME.as_ptr().cast(),
+                            len: PAYLOAD_PROP_NAME.len(),
+                        },
+                        string_value: NuxByteView {
+                            data: if s.is_empty() {
+                                ptr::null()
+                            } else {
+                                s.as_ptr()
+                            },
+                            len: s.len(),
+                        },
+                        ..NuxPlayerEventPropertyView::default()
+                    }],
                 },
-                url: NuxStringView::default(),
-                target: NuxStringView::default(),
-                seconds_delay: 0.0,
-                has_source_artboard_global_id: false,
-                source_artboard_global_id: 0,
-                has_listener_target: false,
-                listener_target_local_id: 0,
-                path: ptr::null(),
-                path_len: 0,
-                list_items: ptr::null(),
-                list_item_count: 0,
-                properties: ptr::null(),
-                property_count: 0,
-                property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
-                row_keys: ptr::null(),
-                row_key_count: 0,
-                has_field_text: false,
-                field_text: NuxStringView::default(),
-                has_motion_ended: false,
-                motion_ended: 0,
-            })
-            .collect();
+                _ => Vec::new(),
+            };
+            prop_storage.push(props);
+        }
+
+        let mut reports: Vec<NuxPlayerDriverReport> = Vec::with_capacity(round.events.len());
+        let mut reported_event_idx = 0usize;
+        for (ev, props) in round.events.iter().zip(prop_storage.iter()) {
+            match ev {
+                EnginePlayerEvent::Reported(name) => {
+                    let idx = reported_event_idx;
+                    reported_event_idx += 1;
+                    reports.push(NuxPlayerDriverReport {
+                        struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
+                            .unwrap_or(u32::MAX),
+                        event_local_index: idx,
+                        event_core_type: 128,
+                        name: NuxStringView {
+                            data: name.as_ptr().cast(),
+                            len: name.len(),
+                        },
+                        url: NuxStringView::default(),
+                        target: NuxStringView::default(),
+                        seconds_delay: 0.0,
+                        has_source_artboard_global_id: false,
+                        source_artboard_global_id: 0,
+                        has_listener_target: false,
+                        listener_target_local_id: 0,
+                        path: ptr::null(),
+                        path_len: 0,
+                        list_items: ptr::null(),
+                        list_item_count: 0,
+                        properties: ptr::null(),
+                        property_count: 0,
+                        property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                        row_keys: ptr::null(),
+                        row_key_count: 0,
+                        has_field_text: false,
+                        field_text: NuxStringView::default(),
+                        has_motion_ended: false,
+                        motion_ended: 0,
+                        has_created_target: false,
+                        created_target_id: 0,
+                    });
+                }
+                EnginePlayerEvent::ScriptEvent(sev) => {
+                    let idx = reported_event_idx;
+                    reported_event_idx += 1;
+                    let (
+                        has_listener_target,
+                        listener_target_local_id,
+                        has_created_target,
+                        created_target_id,
+                    ) = match sev.object {
+                        Some(EngineObjectRef::Loaded(local)) => (true, local as usize, false, 0),
+                        Some(EngineObjectRef::Id(cid)) => (false, 0, true, cid),
+                        None => (false, 0, false, 0),
+                    };
+                    reports.push(NuxPlayerDriverReport {
+                        struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
+                            .unwrap_or(u32::MAX),
+                        event_local_index: idx,
+                        event_core_type: u32::from(nux::engine::scene3d::TYPE_SCENE3D_EVENT_SLOT),
+                        name: NuxStringView {
+                            data: if sev.name.is_empty() {
+                                ptr::null()
+                            } else {
+                                sev.name.as_ptr().cast()
+                            },
+                            len: sev.name.len(),
+                        },
+                        url: NuxStringView::default(),
+                        target: NuxStringView::default(),
+                        seconds_delay: 0.0,
+                        has_source_artboard_global_id: false,
+                        source_artboard_global_id: 0,
+                        has_listener_target,
+                        listener_target_local_id,
+                        path: ptr::null(),
+                        path_len: 0,
+                        list_items: ptr::null(),
+                        list_item_count: 0,
+                        properties: if props.is_empty() {
+                            ptr::null()
+                        } else {
+                            props.as_ptr()
+                        },
+                        property_count: props.len(),
+                        property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                        row_keys: ptr::null(),
+                        row_key_count: 0,
+                        has_field_text: false,
+                        field_text: NuxStringView::default(),
+                        has_motion_ended: false,
+                        motion_ended: 0,
+                        has_created_target,
+                        created_target_id,
+                    });
+                }
+                _ => {}
+            }
+        }
         let round_view = NuxPlayerDriverRound {
             struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverRound>())
                 .unwrap_or(u32::MAX),

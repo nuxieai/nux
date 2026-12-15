@@ -74,6 +74,8 @@ pub enum NodeKind {
     ShaderInput = 61,
     ShaderPass = 62,
     Model3d = 63,
+    Scene3d = 64,
+    Scene3dEventSlot = 65,
 }
 
 impl NodeKind {
@@ -117,7 +119,9 @@ impl NodeKind {
             573 => return Some(Self::TextStyle),
             574 => return Some(Self::TextInputSelection),
             603 => return Some(Self::ScriptedDrawable),
-            611 | 618 | 621 | 626 | 627 | 631 | 60008 | 60009 => return Some(Self::ScriptInput),
+            611 | 618 | 621 | 626 | 627 | 631 | 60008 | 60009 | 63102 | 63103 => {
+                return Some(Self::ScriptInput);
+            }
             637 => return Some(Self::ScriptedLayout),
             640 => return Some(Self::ScriptedPathEffect),
             647 => return Some(Self::ScriptedTransition),
@@ -143,6 +147,8 @@ impl NodeKind {
             63003..=63011 => return Some(Self::ShaderInput),
             63012 => return Some(Self::ShaderPass),
             63014 => return Some(Self::Model3d),
+            63100 => return Some(Self::Scene3d),
+            63101 => return Some(Self::Scene3dEventSlot),
             _ => {}
         }
         let def = nux_schema::definition_by_type_key(type_key)?;
@@ -273,6 +279,7 @@ impl NodeKind {
                 | Self::ScriptedInterpolator
                 | Self::ShaderDrawable
                 | Self::Model3d
+                | Self::Scene3d
                 | Self::Other
         )
     }
@@ -299,6 +306,7 @@ impl NodeFlags {
     pub const VISIBILITY_EXPLICIT_VISIBLE: Self = Self(1 << 11);
     pub const CLIPS_OVERFLOW: Self = Self(1 << 12);
     pub const HAS_BOX_PAINT: Self = Self(1 << 13);
+    pub const INTERACTIVE_SCRIPT: Self = Self(1 << 14);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -570,6 +578,13 @@ impl TreeTable {
             .get(idx.as_usize())
             .copied()
             .unwrap_or(NodeFlags::NONE)
+    }
+
+    #[inline]
+    pub fn set_flag(&mut self, idx: NodeIdx, flag: NodeFlags, enabled: bool) {
+        if let Some(slot) = self.flags.get_mut(idx.as_usize()) {
+            slot.set(flag, enabled);
+        }
     }
 
     #[inline]

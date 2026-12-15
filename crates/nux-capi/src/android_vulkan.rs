@@ -42,6 +42,7 @@ pub const NUX_ANDROID_VULKAN_PIXEL_FORMAT_RGBA8_PREMULTIPLIED: NuxAndroidVulkanP
 struct PendingPresentation {
     occurrence: Rc<super::ArtboardOccurrence>,
     revision: u64,
+    invalidate_after_present: bool,
 }
 
 enum RenderDelivery {
@@ -91,6 +92,9 @@ impl AndroidVulkanRendererState {
                 .map_err(|status| {
                     ApiFailure::new(status, "pending occurrence acknowledgement failed")
                 })?;
+            if pending.invalidate_after_present {
+                let _ = pending.occurrence.invalidate_render();
+            }
         }
         Ok(())
     }
@@ -617,6 +621,7 @@ fn with_rendered_player<T>(
     session.record_ore_replay_marker();
     let mut recording = session.make_screen_renderer(0);
     recording.save();
+    let needs_pixel_ratio_step;
     if let Some(engine_cell) = player.artboard.engine.as_ref() {
         let mut engine = engine_cell.try_borrow_mut().map_err(|_| {
             ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
@@ -640,6 +645,16 @@ fn with_rendered_player<T>(
         } else {
             None
         };
+        let pixel_ratio = transform
+            .map(|t| t.0[0].hypot(t.0[1]).max(t.0[2].hypot(t.0[3])))
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let _ = engine.player.set_pixel_ratio(pixel_ratio);
+        needs_pixel_ratio_step = engine
+            .player
+            .scene
+            .scene3d
+            .has_pending_pixel_ratio_resize(&engine.player.scene.tree);
         if let Some(transform) = transform {
             recording.transform(transform);
         }
@@ -662,6 +677,7 @@ fn with_rendered_player<T>(
         *state.pending.borrow_mut() = Some(PendingPresentation {
             occurrence: Rc::clone(&player.artboard),
             revision: rendered_revision,
+            invalidate_after_present: needs_pixel_ratio_step,
         });
     }
     if matches!(delivered, RenderDelivery::Completed) {
@@ -674,6 +690,9 @@ fn with_rendered_player<T>(
                     "presented player revision no longer matches the rendered occurrence",
                 )
             })?;
+        if needs_pixel_ratio_step {
+            let _ = player.artboard.invalidate_render();
+        }
     }
     Ok(output)
 }

@@ -19,7 +19,7 @@ use nux_render_api::{
 
 use crate::flight::FlightTable;
 use crate::id::{
-    BoxId, FastMap, ImageId, Model3dId, NodeIdx, PaintId, ScriptId, ShaderId, ShapeId,
+    BoxId, FastMap, ImageId, Model3dId, NodeIdx, PaintId, Scene3dId, ScriptId, ShaderId, ShapeId,
     StackingCtxId, TextId, TextInputId, TextStyleId, VideoId,
 };
 use crate::input::InputTable;
@@ -27,6 +27,7 @@ use crate::layout::LayoutTable;
 use crate::media::MediaTable;
 use crate::model3d::Model3dTable;
 use crate::nxcb::BorrowedValue;
+use crate::scene3d::Scene3dTable;
 use crate::script::ScriptTable;
 use crate::shader::ShaderTable;
 use crate::shape::{ShapeTable, color_modulate_opacity};
@@ -89,6 +90,11 @@ pub enum DrawOp {
     PopShaderEffect { node: NodeIdx, shader_id: ShaderId },
     /// Draw a native `<model3d>` PBR model (`Model3dId` + owning `NodeIdx`).
     Model3d { node: NodeIdx, model_id: Model3dId },
+    /// Draw a procedural `<scene3d>` Luau 3D scene (`Scene3dId` + owning `NodeIdx`).
+    Scene3d {
+        node: NodeIdx,
+        scene3d_id: Scene3dId,
+    },
     /// Recurse into a child stacking context.
     ChildCtx(StackingCtxId),
 }
@@ -131,6 +137,7 @@ pub struct DrawStats {
     pub shaders_drawn: usize,
     pub shader_effects_applied: usize,
     pub models_drawn: usize,
+    pub scene3d_drawn: usize,
     pub clips_pushed: usize,
 }
 
@@ -634,6 +641,7 @@ impl DrawOrder {
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
         models: &mut Model3dTable,
+        scene3d: &mut Scene3dTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
@@ -653,6 +661,7 @@ impl DrawOrder {
             scripts,
             shaders,
             models,
+            scene3d,
             input,
             flights,
             renderer,
@@ -991,6 +1000,12 @@ impl DrawOrder {
                                 model_id: Model3dId(tree.payload(child)),
                             }));
                         }
+                        NodeKind::Scene3d => {
+                            out.push(InterleavedDrawOp::Op(DrawOp::Scene3d {
+                                node: child,
+                                scene3d_id: Scene3dId(tree.payload(child)),
+                            }));
+                        }
                         _ => {}
                     }
                     if !matches!(
@@ -1031,6 +1046,8 @@ impl DrawOrder {
                             | NodeKind::DraggableConstraint
                             | NodeKind::SemanticData
                             | NodeKind::FocusData
+                            | NodeKind::Scene3d
+                            | NodeKind::Scene3dEventSlot
                     ) {
                         if child_effects.is_empty() {
                             self.collect_interleaved_subtree(
@@ -1129,6 +1146,7 @@ impl DrawOrder {
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
         models: &mut Model3dTable,
+        scene3d: &mut Scene3dTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
@@ -1152,6 +1170,7 @@ impl DrawOrder {
             scripts,
             shaders,
             models,
+            scene3d,
             input,
             flights,
             renderer,
@@ -1189,6 +1208,7 @@ impl DrawOrder {
                     scripts,
                     shaders,
                     models,
+                    scene3d,
                     input,
                     flights,
                     renderer,
@@ -1216,6 +1236,7 @@ impl DrawOrder {
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
         models: &mut Model3dTable,
+        scene3d: &mut Scene3dTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
@@ -1236,6 +1257,7 @@ impl DrawOrder {
                 scripts,
                 shaders,
                 models,
+                scene3d,
                 input,
                 flights,
                 renderer,
@@ -1261,6 +1283,7 @@ impl DrawOrder {
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
         models: &mut Model3dTable,
+        scene3d: &mut Scene3dTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
@@ -1293,6 +1316,7 @@ impl DrawOrder {
                 scripts,
                 shaders,
                 models,
+                scene3d,
                 input,
                 flights,
                 renderer,
@@ -1318,6 +1342,7 @@ impl DrawOrder {
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
         models: &mut Model3dTable,
+        scene3d: &mut Scene3dTable,
         input: &InputTable,
         flights: &FlightTable,
         root_renderer: &mut dyn Renderer,
@@ -1527,6 +1552,7 @@ impl DrawOrder {
                     scripts,
                     shaders,
                     models,
+                    scene3d,
                     input,
                     flights,
                     root_renderer,
@@ -2650,6 +2676,27 @@ impl DrawOrder {
                     stats.models_drawn = stats.models_drawn.saturating_add(1);
                 }
             }
+            DrawOp::Scene3d { node, scene3d_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                let opacity = node_opacity(node);
+                if opacity <= 0.0 {
+                    return;
+                }
+                let (w, h) =
+                    crate::scene3d::resolve_scene3d_dimensions(tree, layout, transforms, node);
+                let world = transforms.world(node);
+                if scene3d.draw_scene3d(
+                    scene3d_id, world, w, h, opacity, models, shaders, videos, renderer, factory,
+                ) {
+                    stats.scene3d_drawn = stats.scene3d_drawn.saturating_add(1);
+                }
+            }
         }
     }
 }
@@ -2837,6 +2884,12 @@ fn collect_subtree_ops(
                             model_id: Model3dId(tree.payload(child)),
                         });
                     }
+                    NodeKind::Scene3d => {
+                        out.push(DrawOp::Scene3d {
+                            node: child,
+                            scene3d_id: Scene3dId(tree.payload(child)),
+                        });
+                    }
                     _ => {}
                 }
                 // Skip leaf/metadata subtrees whose children don't emit independent draw ops.
@@ -2886,6 +2939,8 @@ fn collect_subtree_ops(
                         | NodeKind::ShaderInput
                         | NodeKind::ShaderPass
                         | NodeKind::Model3d
+                        | NodeKind::Scene3d
+                        | NodeKind::Scene3dEventSlot
                         | NodeKind::PropertyTransition
                         | NodeKind::LiveStep
                         | NodeKind::LiveStepUnit
@@ -3048,6 +3103,12 @@ fn collect_lifted_node_ops(
             out.push(DrawOp::Model3d {
                 node,
                 model_id: Model3dId(tree.payload(node)),
+            });
+        }
+        NodeKind::Scene3d => {
+            out.push(DrawOp::Scene3d {
+                node,
+                scene3d_id: Scene3dId(tree.payload(node)),
             });
         }
         _ => {}
@@ -3273,6 +3334,9 @@ fn compute_subtree_local_painted_bounds(
                         transforms.height.get(ni).copied().unwrap_or(0.0),
                     )
                 }
+            }
+            NodeKind::Scene3d => {
+                crate::scene3d::resolve_scene3d_dimensions(tree, layout, transforms, node)
             }
             _ => (0.0, 0.0),
         };

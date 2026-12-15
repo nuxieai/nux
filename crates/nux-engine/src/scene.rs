@@ -9,14 +9,17 @@ use std::rc::Rc;
 use nux_kernels::css_layout::{keys as css_keys, style::CssRole};
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D};
 use nux_kernels::text::text_engine::FontRef;
-use nux_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, StrokeJoin};
+use nux_render_api::{
+    Factory, FillRule, RenderImage, Renderer, SharedModel3dAssetCache, StrokeCap, StrokeJoin,
+};
 
 use crate::draw_order::{DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
 use crate::id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, FastMap, FastSet, ImageId, Model3dId, NodeId,
-    NodeIdx, ObjectRef, PaintId, PathId, ScriptId, ScrollId, SemanticId, ShaderId, ShapeId, SkinId,
-    StackingCtxId, TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
+    NodeIdx, ObjectRef, PaintId, PathId, Scene3dId, ScriptId, ScrollId, SemanticId, ShaderId,
+    ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId, TextRunId, TextStyleId,
+    VertexId, VideoId,
 };
 use crate::input::{InputTable, PointerOutcome};
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
@@ -28,10 +31,12 @@ use crate::motion::{
 };
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE};
+use crate::scene3d::{Scene3dAdvanceStats, Scene3dAudioCommand, Scene3dTable, ScriptEventReport};
 use crate::script::{
-    ScriptAdvanceStats, ScriptArtboardTemplate, ScriptError, ScriptInputValue, ScriptProtocol,
-    ScriptTable, TYPE_SCRIPT_INPUT_ARTBOARD, TYPE_SCRIPT_INPUT_BOOLEAN, TYPE_SCRIPT_INPUT_COLOR,
-    TYPE_SCRIPT_INPUT_IMAGE, TYPE_SCRIPT_INPUT_STRING, TYPE_SCRIPT_INPUT_TRIGGER,
+    ScriptAdvanceStats, ScriptArtboardTemplate, ScriptError, ScriptInputValue, ScriptPointerPhase,
+    ScriptProtocol, ScriptTable, TYPE_SCRIPT_INPUT_ARTBOARD, TYPE_SCRIPT_INPUT_BOOLEAN,
+    TYPE_SCRIPT_INPUT_COLOR, TYPE_SCRIPT_INPUT_IMAGE, TYPE_SCRIPT_INPUT_MATERIAL3D,
+    TYPE_SCRIPT_INPUT_MODEL3D, TYPE_SCRIPT_INPUT_STRING, TYPE_SCRIPT_INPUT_TRIGGER,
     TYPE_SCRIPT_INPUT_VIDEO,
 };
 use crate::scroll::{
@@ -114,6 +119,7 @@ pub struct AdvanceStats {
     pub script: ScriptAdvanceStats,
     pub shader: ShaderAdvanceStats,
     pub model3d: Model3dAdvanceStats,
+    pub scene3d: Scene3dAdvanceStats,
     pub layout: LayoutSolveStats,
     pub rig: RigSolveStats,
     pub transforms_updated: usize,
@@ -225,6 +231,9 @@ pub struct StepReport {
     pub focused_node: Option<NodeIdx>,
     pub state_changes: Vec<StateChangeReport>,
     pub reported_events: Vec<String>,
+    pub script_events: Vec<ScriptEventReport>,
+    pub ordered_reports: Vec<crate::player::EngineOrderedReport>,
+    pub audio_commands: Vec<Scene3dAudioCommand>,
     pub owes_time: bool,
 }
 
@@ -422,7 +431,11 @@ fn classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> {
         573 => return Ok(NodeKind::TextStyle),
         574 => return Ok(NodeKind::TextInputSelection),
         603 => return Ok(NodeKind::ScriptedDrawable),
-        611 | 618 | 621 | 626 | 627 | 631 | 60008 | 60009 => return Ok(NodeKind::ScriptInput),
+        611 | 618 | 621 | 626 | 627 | 631 | 60008 | 60009 | 63102 | 63103 => {
+            return Ok(NodeKind::ScriptInput);
+        }
+        63100 => return Ok(NodeKind::Scene3d),
+        63101 => return Ok(NodeKind::Scene3dEventSlot),
         637 => return Ok(NodeKind::ScriptedLayout),
         640 => return Ok(NodeKind::ScriptedPathEffect),
         647 => return Ok(NodeKind::ScriptedTransition),
@@ -647,6 +660,7 @@ pub struct Scene {
     pub scripts: ScriptTable,
     pub shaders: ShaderTable,
     pub models: Model3dTable,
+    pub scene3d: Scene3dTable,
     pub motions: MotionTable,
     pub scrolls: ScrollTable,
     pub input: InputTable,
@@ -673,7 +687,14 @@ pub struct Scene {
     newly_created_epoch: u32,
     pending_presses: Vec<PressReport>,
     pending_swipes: Vec<SwipeReport>,
+    pending_ordered_reports: Vec<crate::player::EngineOrderedReport>,
+    pending_script_event_count: usize,
+    pending_script_event_bytes: usize,
+    pending_motion_report_count: usize,
     pending_focus_changed: bool,
+    /// Interactive `<canvas>` overlays that declined `pointerDown` for a given
+    /// `pointer_id`, suppressed from blocking press-release hit-tests until up/cancel.
+    declined_script_overlays: FastMap<i32, Vec<NodeIdx>>,
 }
 
 /// Expected schema field kind for a host driver property write.
@@ -764,6 +785,7 @@ impl Scene {
         if let Some(h) = transforms.height.get_mut(NodeIdx::ROOT.as_usize()) {
             *h = height;
         }
+        let shared_model3d_gpu_assets = SharedModel3dAssetCache::default();
         Self {
             tree: TreeTable::new(TYPE_ARTBOARD),
             transforms,
@@ -774,7 +796,8 @@ impl Scene {
             videos: VideoTable::new(),
             scripts: ScriptTable::new(),
             shaders: ShaderTable::new(),
-            models: Model3dTable::new(),
+            models: Model3dTable::new_with_shared_gpu_assets(shared_model3d_gpu_assets.clone()),
+            scene3d: Scene3dTable::new_with_shared_gpu_assets(shared_model3d_gpu_assets),
             motions: MotionTable::new(),
             scrolls: ScrollTable::new(),
             input: InputTable::new(),
@@ -799,7 +822,12 @@ impl Scene {
             newly_created_epoch: 0,
             pending_presses: Vec::new(),
             pending_swipes: Vec::new(),
+            pending_ordered_reports: Vec::new(),
+            pending_script_event_count: 0,
+            pending_script_event_bytes: 0,
+            pending_motion_report_count: 0,
             pending_focus_changed: false,
+            declined_script_overlays: FastMap::default(),
         }
     }
 
@@ -846,9 +874,16 @@ impl Scene {
         self.mark_all_text_leaves_dirty();
     }
 
-    /// Register a decoded GPU `RenderImage` for `asset_id` in [`MediaTable`].
+    /// Register a decoded GPU `RenderImage` for `asset_id` in [`MediaTable`]
+    /// (and in script / `<scene3d>` asset tables for ID-bound inputs), preserving
+    /// any existing name alias already associated with `asset_id`.
     pub fn register_image(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) {
-        self.media.register_image(asset_id, image);
+        self.media.register_image(asset_id, Rc::clone(&image));
+        self.scripts
+            .update_image_asset_by_id(asset_id, Rc::clone(&image));
+        if self.scene3d.update_image_asset_by_id(asset_id, image) {
+            self.revision = self.revision.saturating_add(1);
+        }
     }
 
     /// Register a decoded GPU `RenderImage` by both `asset_id` and `name` in
@@ -880,8 +915,15 @@ impl Scene {
             width,
             height,
         );
+        let clean_name = (!name.is_empty()).then_some(name.clone());
         self.scripts
-            .register_image_asset(name.clone(), Rc::clone(&image));
+            .register_image_asset_with_id(asset_id, clean_name.clone(), Rc::clone(&image));
+        if self
+            .scene3d
+            .register_image_asset_with_id(asset_id, clean_name, Rc::clone(&image))
+        {
+            self.revision = self.revision.saturating_add(1);
+        }
         self.videos.register_named_poster(asset_id, name, image);
         self.mark_all_media_leaves_dirty();
     }
@@ -899,9 +941,24 @@ impl Scene {
         width: f32,
         height: f32,
     ) {
+        let name = name.into();
         self.media
-            .register_image_placeholder_sized(asset_id, name, width, height);
+            .register_image_placeholder_sized(asset_id, name.clone(), width, height);
+        let clean_name = (!name.is_empty()).then_some(name.as_str());
+        self.scripts
+            .register_image_placeholder(asset_id, clean_name);
+        if self
+            .scene3d
+            .register_image_placeholder(asset_id, clean_name)
+        {
+            self.revision = self.revision.saturating_add(1);
+        }
         self.mark_all_media_leaves_dirty();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn declined_script_overlays_len(&self) -> usize {
+        self.declined_script_overlays.len()
     }
 
     /// Register or update a committed artboard template for `ScriptInputArtboard`.
@@ -912,7 +969,9 @@ impl Scene {
     /// Re-initialize every live script that binds a `ScriptInputArtboard` so cached
     /// `self.<slot>:instance()` artboards rebuild against updated templates.
     pub fn refresh_script_input_artboards(&mut self) -> bool {
-        self.scripts.refresh_artboard_input_scripts()
+        let changed = self.scripts.refresh_artboard_input_scripts();
+        self.scripts.sync_interactive_flags(&mut self.tree);
+        changed
     }
 
     /// Register a `VideoAsset` metadata/bytes entry in [`VideoTable`].
@@ -956,6 +1015,17 @@ impl Scene {
         if changed {
             self.tree.mark_dirty(NodeIdx::ROOT, DirtyBits::LAYOUT_STYLE);
             self.layout.mark_layout_dirty();
+        }
+    }
+
+    /// Update the active display pixel ratio (artboard-to-surface scale) for
+    /// high-DPI offscreen rendering in `<scene3d>`. Returns `true` when changed.
+    pub fn set_pixel_ratio(&mut self, pixel_ratio: f32) -> bool {
+        if self.scene3d.set_pixel_ratio(pixel_ratio) {
+            self.revision = self.revision.saturating_add(1);
+            true
+        } else {
+            false
         }
     }
 
@@ -1090,18 +1160,109 @@ impl Scene {
                 }
                 ok
             }
+            NodeKind::ScriptInput => {
+                let slot_id = self.tree.payload(idx);
+                if slot_id == u32::MAX {
+                    return false;
+                }
+                let parent = self.tree.parent(idx);
+                if parent.is_some() && self.tree.kind(parent) == NodeKind::Scene3d {
+                    let vid = self.scene3d.slot_hidden_video(slot_id);
+                    if !vid.is_some() {
+                        return false;
+                    }
+                    let ok = self.videos.submit_decoded_frame(vid, image, pts, duration);
+                    if ok && self.scene3d.mark_video_input_dirty(slot_id) {
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                    ok
+                } else {
+                    let vid = self.scripts.slot_hidden_video(slot_id);
+                    if !vid.is_some() {
+                        return false;
+                    }
+                    let ok = self.videos.submit_decoded_frame(vid, image, pts, duration);
+                    if ok {
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                    ok
+                }
+            }
             _ => false,
         }
     }
 
-    /// Register compiled Luau bytecode for `asset_id` in [`ScriptTable`].
+    /// Register compiled Luau bytecode for `asset_id` in [`ScriptTable`] and [`Scene3dTable`].
     pub fn register_script_bytecode(
         &mut self,
         asset_id: u32,
         name: impl Into<String>,
         bytecode: Vec<u8>,
     ) {
-        self.scripts.register_bytecode(asset_id, name, bytecode);
+        let name = name.into();
+        self.scripts
+            .register_bytecode(asset_id, name.clone(), bytecode.clone());
+        self.scripts.sync_interactive_flags(&mut self.tree);
+        if self
+            .scene3d
+            .register_script_bytecode(asset_id, name, bytecode)
+        {
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    /// Instantiate any pending `<canvas>` or `<scene3d>` controllers whose assets
+    /// have now been synchronized, solving layout first when a `<scene3d>` is ready
+    /// so `factory`, `init`, and the initial `update` observe resolved dimensions.
+    pub(crate) fn instantiate_pending_scripts(&mut self) {
+        self.scripts.instantiate_pending();
+        let has_interactive_script = self.scripts.sync_interactive_flags(&mut self.tree);
+        let instantiated_scene3d = self.instantiate_pending_scene3d_with_layout();
+        if instantiated_scene3d > 0 {
+            self.revision = self.revision.saturating_add(1);
+        } else if has_interactive_script {
+            self.resolve_layout_and_transforms();
+        }
+    }
+
+    fn resolve_layout_and_transforms(&mut self) {
+        let layout = self.layout.solve(
+            &mut self.tree,
+            &mut self.transforms,
+            &mut self.texts,
+            &mut self.media,
+            &mut self.videos,
+            &mut self.scripts,
+            &self.input,
+        );
+        if layout.taffy_ran {
+            let _ = self.scrolls.sync_and_advance(
+                0.0,
+                &mut self.tree,
+                &self.layout,
+                &mut self.transforms,
+            );
+        }
+        let _ = self
+            .transforms
+            .update_dirty(&mut self.tree, &mut self.walk_scratch);
+    }
+
+    fn instantiate_pending_scene3d_with_layout(&mut self) -> usize {
+        self.scene3d.refresh_waiting_bound_assets();
+        if !self.scene3d.has_pending_instantiation(&self.tree) {
+            return 0;
+        }
+        self.resolve_layout_and_transforms();
+        for (sid, snode) in self.scene3d.pending_instantiation_nodes(&self.tree) {
+            let (w, h) = self.scene3d_node_size(snode);
+            self.scene3d.sync_initial_size(sid, w, h);
+        }
+        let instantiated = self.scene3d.instantiate_pending(&self.tree);
+        if instantiated > 0 {
+            self.drain_scene3d_events_ordered();
+        }
+        instantiated
     }
 
     /// Synchronizes a `Text` node's `separate_glyphs` shaping flag with its
@@ -1142,6 +1303,9 @@ impl Scene {
         let iface = self
             .shaders
             .register_shader_asset(asset_id, name, artifact_bytes)?;
+        if let Some(reg) = self.shaders.registered_asset(asset_id).cloned() {
+            self.scene3d.sync_shader_asset(reg);
+        }
         self.sync_all_text_shader_separate_glyphs();
         self.draw_order.mark_all_dirty();
         self.revision = self.revision.saturating_add(1);
@@ -1163,6 +1327,9 @@ impl Scene {
             artifact_bytes,
             provenance,
         )?;
+        if let Some(reg) = self.shaders.registered_asset(asset_id).cloned() {
+            self.scene3d.sync_shader_asset(reg);
+        }
         self.sync_all_text_shader_separate_glyphs();
         self.draw_order.mark_all_dirty();
         self.revision = self.revision.saturating_add(1);
@@ -1177,6 +1344,9 @@ impl Scene {
         glb_bytes: &[u8],
     ) -> Result<std::sync::Arc<nux_model3d::Model>, String> {
         let model = self.models.register_glb_asset(asset_id, name, glb_bytes)?;
+        if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
+            self.scene3d.sync_model_asset(reg);
+        }
         self.draw_order.mark_all_dirty();
         self.revision = self.revision.saturating_add(1);
         Ok(model)
@@ -1195,6 +1365,9 @@ impl Scene {
             .models
             .register_glb_asset_revision(asset_id, name, glb_bytes, revision)?;
         if revision == 0 || prev_rev != Some(revision) {
+            if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
+                self.scene3d.sync_model_asset(reg);
+            }
             self.draw_order.mark_all_dirty();
             self.revision = self.revision.saturating_add(1);
         }
@@ -1354,11 +1527,19 @@ impl Scene {
     /// Toggle host reduced-motion preference (`nux_player_set_reduce_motion`).
     pub fn set_reduce_motion(&mut self, reduced: bool) {
         self.reduce_motion = reduced;
+        self.scene3d.set_reduced_motion(reduced);
         if reduced {
+            // Drain any synchronous Scene3D emissions (wheel/trigger/init/pointer)
+            // before publishing reduced-motion snap reports so chronological order holds.
+            self.drain_scene3d_events_ordered();
             let mut mutated_gpu_node = false;
             for w in self.motions.drain_reducible_transitions() {
                 mutated_gpu_node |= self.apply_motion_write(w);
             }
+            // Capture motion end reports queued by `drain_reducible_transitions`
+            // immediately so later pointer/script callbacks never appear ahead of them
+            // in `pending_ordered_reports`.
+            self.drain_motion_reports_ordered(true);
             if mutated_gpu_node {
                 self.revision = self.revision.saturating_add(1);
             }
@@ -1390,6 +1571,8 @@ impl Scene {
                 | NodeKind::ShaderPaint
                 | NodeKind::ShaderInput
                 | NodeKind::Model3d
+                | NodeKind::Scene3d
+                | NodeKind::ScriptInput
         )
     }
 
@@ -1653,6 +1836,31 @@ impl Scene {
                     }
                 }
             }
+            NodeKind::Scene3d => {
+                if let Some(e) = self.scene3d.entry(Scene3dId(self.tree.payload(idx))) {
+                    let v = match property {
+                        crate::scene3d::PROP_SCENE3D_TIME_SCALE => Some(e.time_scale),
+                        crate::scene3d::PROP_SCENE3D_EXPOSURE => Some(e.world.borrow().exposure),
+                        crate::scene3d::PROP_SCENE3D_RESOLUTION_SCALE => Some(e.resolution_scale),
+                        _ => None,
+                    };
+                    if v.is_some() {
+                        return v;
+                    }
+                }
+            }
+            NodeKind::ScriptInput if property == crate::script::PROP_CUSTOM_NUMBER_VALUE => {
+                let slot_id = self.tree.payload(idx);
+                let parent = self.tree.parent(idx);
+                let val = if parent.is_some() && self.tree.kind(parent) == NodeKind::Scene3d {
+                    self.scene3d.input_slot_value(slot_id)
+                } else {
+                    self.scripts.input_slot_value(slot_id)
+                };
+                if let Some(ScriptInputValue::Number(v)) = val {
+                    return Some(*v as f32);
+                }
+            }
             _ => {}
         }
         match property {
@@ -1688,6 +1896,19 @@ impl Scene {
                     None => None,
                 }
             }
+            NodeKind::ScriptInput if property == crate::script::PROP_CUSTOM_COLOR_VALUE => {
+                let slot_id = self.tree.payload(idx);
+                let parent = self.tree.parent(idx);
+                let val = if parent.is_some() && self.tree.kind(parent) == NodeKind::Scene3d {
+                    self.scene3d.input_slot_value(slot_id)
+                } else {
+                    self.scripts.input_slot_value(slot_id)
+                };
+                match val {
+                    Some(ScriptInputValue::Color(c)) => Some(*c),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -1701,6 +1922,18 @@ impl Scene {
         self.tree.set_sleep(idx, asleep);
         if asleep {
             self.shaders.release_asleep_targets(&self.tree);
+            if self.scene3d.release_sleeping_targets(&self.tree) {
+                self.drain_scene3d_events_ordered();
+                self.revision = self.revision.saturating_add(1);
+            }
+            if self.scripts.release_sleeping_captures(&self.tree) {
+                self.revision = self.revision.saturating_add(1);
+            }
+        }
+        let parent = self.tree.parent(idx);
+        if parent.is_some() && self.tree.kind(parent).is_layout_box() {
+            self.layout
+                .mark_children_dirty(BoxId(self.tree.payload(parent)));
         }
         if self.tree.kind(idx) == NodeKind::ShaderPaint {
             let sid = ShaderId(self.tree.payload(idx));
@@ -1951,6 +2184,37 @@ impl Scene {
                     max_y = max_y.max(c.y);
                 }
                 Aabb::new(min_x, min_y, max_x, max_y)
+            } else if self.tree.kind(idx) == NodeKind::ScriptInput {
+                let owner = self.tree.parent(idx);
+                if !owner.is_some() || !self.node_is_drawn(idx.0) || !self.node_is_drawn(owner.0) {
+                    continue;
+                }
+                let (tw, th) = if self.tree.kind(owner) == NodeKind::Scene3d {
+                    self.scene3d_node_size(owner)
+                } else {
+                    self.script_owner_node_size(owner)
+                };
+                if self.transforms.render_opacity(owner) <= 0.0 || tw <= 0.0 || th <= 0.0 {
+                    continue;
+                }
+                let world = self.transforms.world(owner);
+                let corners = [
+                    world * Vec2D::new(0.0, 0.0),
+                    world * Vec2D::new(tw, 0.0),
+                    world * Vec2D::new(0.0, th),
+                    world * Vec2D::new(tw, th),
+                ];
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for c in corners {
+                    min_x = min_x.min(c.x);
+                    min_y = min_y.min(c.y);
+                    max_x = max_x.max(c.x);
+                    max_y = max_y.max(c.y);
+                }
+                Aabb::new(min_x, min_y, max_x, max_y)
             } else {
                 if !self.node_is_drawn(idx.0) {
                     continue;
@@ -2101,6 +2365,14 @@ impl Scene {
                     return None;
                 }
             }
+            NodeKind::Scene3d => {
+                let (w, h) = self.scene3d_node_size(idx);
+                if w > 0.0 || h > 0.0 {
+                    (w, h)
+                } else {
+                    return None;
+                }
+            }
             NodeKind::TextInput => {
                 let r = self.layout.leaf_solved_rect(idx);
                 if r.width > 0.0 || r.height > 0.0 {
@@ -2206,6 +2478,25 @@ impl Scene {
         let _ = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
+        if !self.scene3d.is_empty() {
+            let mut any_resized = false;
+            for (sid, snode) in self.scene3d.alive_nodes() {
+                if self.tree.any_in_ancestry_has_flag(
+                    snode,
+                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+                ) {
+                    continue;
+                }
+                let (w, h) = self.scene3d_node_size(snode);
+                if self.scene3d.notify_resize(sid, w, h) {
+                    any_resized = true;
+                }
+            }
+            if any_resized {
+                self.drain_scene3d_events_ordered();
+                self.revision = self.revision.saturating_add(1);
+            }
+        }
     }
 
     /// Read the current live value of `(slot, property)` matching `kind` (used by
@@ -2481,6 +2772,27 @@ impl Scene {
                             _ => None,
                         }
                     }
+                    NodeKind::Scene3d => {
+                        let e = self.scene3d.entry(Scene3dId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::scene3d::PROP_SCENE3D_SCRIPT_ASSET_ID => {
+                                Some(OwnedPropertyValue::Unsigned(e.script_asset_id))
+                            }
+                            crate::scene3d::PROP_SCENE3D_ENVIRONMENT_PRESET => Some(
+                                OwnedPropertyValue::Unsigned(e.world.borrow().environment as u32),
+                            ),
+                            crate::scene3d::PROP_SCENE3D_TONE_MAPPING => Some(
+                                OwnedPropertyValue::Unsigned(e.world.borrow().tone_mapping as u32),
+                            ),
+                            crate::scene3d::PROP_SCENE3D_SHADOW_MODE => Some(
+                                OwnedPropertyValue::Unsigned(e.world.borrow().shadow_mode as u32),
+                            ),
+                            crate::scene3d::PROP_SCENE3D_REDUCE_MOTION_POLICY => {
+                                Some(OwnedPropertyValue::Unsigned(e.reduce_motion_policy as u32))
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -2559,6 +2871,15 @@ impl Scene {
                             _ => None,
                         }
                     }
+                    NodeKind::Scene3d => {
+                        let e = self.scene3d.entry(Scene3dId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::scene3d::PROP_SCENE3D_PAUSED => {
+                                Some(OwnedPropertyValue::Bool(e.paused))
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -2595,9 +2916,189 @@ impl Scene {
         self.pointer_down_with_id(x, y, 0)
     }
 
+    fn has_enabled_pressable_ancestor(&self, mut cursor: NodeIdx) -> bool {
+        while cursor.is_some() {
+            if self.tree.flags(cursor).contains(NodeFlags::PRESSABLE)
+                && !self.semantics.nearest_disabled(&self.tree, cursor)
+            {
+                return true;
+            }
+            cursor = self.tree.parent(cursor);
+        }
+        false
+    }
+
+    fn set_overlay_interactive_flags(&mut self, nodes: &[NodeIdx], enabled: bool) {
+        for &n in nodes {
+            if self.tree.is_idx_alive(n) {
+                self.tree
+                    .set_flag(n, NodeFlags::INTERACTIVE_SCRIPT, enabled);
+            }
+        }
+    }
+
+    fn prepare_geometry_for_pointer(&mut self, wheel: bool) {
+        let has_interactive_script = if wheel {
+            self.scripts.sync_wheel_interactive_flags(&mut self.tree)
+        } else {
+            self.scripts.sync_interactive_flags(&mut self.tree)
+        };
+        let has_scene3d = !self.scene3d.is_empty();
+        if has_interactive_script || has_scene3d {
+            self.resolve_layout_and_transforms();
+        }
+        if has_scene3d {
+            for (sid, snode) in self.scene3d.alive_nodes() {
+                if self.tree.any_in_ancestry_has_flag(
+                    snode,
+                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+                ) {
+                    continue;
+                }
+                let (w, h) = self.scene3d_node_size(snode);
+                if self.scene3d.notify_resize(sid, w, h) {
+                    self.revision = self.revision.saturating_add(1);
+                }
+            }
+            self.drain_scene3d_events_ordered();
+        }
+    }
+
+    fn dispatch_uncaptured_script_pointer(
+        &mut self,
+        phase: ScriptPointerPhase,
+        pointer_id: i32,
+        x: f32,
+        y: f32,
+        initial_hit: NodeIdx,
+    ) -> Option<NodeIdx> {
+        let mut declined: Vec<NodeIdx> = Vec::new();
+        let mut cursor = Some(initial_hit);
+        let mut captured = None;
+        for _ in 0..16 {
+            let Some(hit_node) = cursor else {
+                break;
+            };
+            let hit_kind = self.tree.kind(hit_node);
+            if !matches!(
+                hit_kind,
+                NodeKind::Scene3d | NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout
+            ) {
+                break;
+            }
+            let mut inv = Mat2D::default();
+            let local = if self.transforms.world(hit_node).invert(&mut inv) {
+                inv * Vec2D::new(x, y)
+            } else {
+                Vec2D::new(x, y)
+            };
+            if hit_kind == NodeKind::Scene3d {
+                let dispatch = self
+                    .scene3d
+                    .dispatch_pointer_for_node(hit_node, phase, pointer_id, local.x, local.y);
+                if dispatch.dirtied {
+                    self.drain_scene3d_events_ordered();
+                    self.revision = self.revision.saturating_add(1);
+                }
+                captured = dispatch.captured;
+                break;
+            }
+            let sid = ScriptId(self.tree.payload(hit_node));
+            let dispatch = self
+                .scripts
+                .dispatch_pointer_for_node(hit_node, sid, phase, pointer_id, local.x, local.y);
+            if dispatch.dirtied {
+                self.revision = self.revision.saturating_add(1);
+            }
+            if let Some(cap_node) = dispatch.captured {
+                captured = Some(cap_node);
+                break;
+            }
+            self.tree
+                .set_flag(hit_node, NodeFlags::INTERACTIVE_SCRIPT, false);
+            declined.push(hit_node);
+            cursor = self.hit_test(x, y);
+        }
+        if !declined.is_empty() {
+            self.set_overlay_interactive_flags(&declined, true);
+        }
+        captured
+    }
+
     /// Dispatch pointer down at `(x, y)` for `pointer_id`.
     pub fn pointer_down_with_id(&mut self, x: f32, y: f32, pointer_id: i32) -> PointerOutcome {
+        self.prepare_geometry_for_pointer(false);
+        self.declined_script_overlays.remove(&pointer_id);
+        let stale_dirtied = if self.scene3d.is_captured_pointer(pointer_id) {
+            self.scene3d.pointer_cancel(Some(pointer_id))
+        } else {
+            false
+        } | if self.scripts.is_captured_pointer(pointer_id) {
+            self.scripts.pointer_cancel(Some(pointer_id))
+        } else {
+            false
+        };
+        if stale_dirtied {
+            self.drain_scene3d_events_ordered();
+            self.revision = self.revision.saturating_add(1);
+        }
+        if self.models.is_orbit_pointer(pointer_id) {
+            self.models.pointer_cancel(Some(pointer_id));
+        }
+        self.scene3d.clear_pointer_history(pointer_id);
+        self.scripts.clear_pointer_history(pointer_id);
+        self.scene3d.note_pointer_down(pointer_id);
+        self.scripts.note_pointer_down(pointer_id);
         let prev_focus = self.input.focused_node();
+
+        // Offer `pointerDown` to front-most interactive `<canvas>` overlays that
+        // do not sit inside an enabled pressable; if a canvas declines (does not
+        // consume), pass hit-testing through to underlying siblings.
+        let mut declined_scripts: Vec<NodeIdx> = Vec::new();
+        let mut pre_script_captured: Option<NodeIdx> = None;
+        if !self.input.has_active_slider_for(pointer_id) {
+            for _ in 0..16 {
+                let Some(hit_node) = self.hit_test(x, y) else {
+                    break;
+                };
+                let hit_kind = self.tree.kind(hit_node);
+                if !matches!(
+                    hit_kind,
+                    NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout
+                ) {
+                    break;
+                }
+                if self.has_enabled_pressable_ancestor(hit_node) {
+                    break;
+                }
+                let mut inv = Mat2D::default();
+                let local = if self.transforms.world(hit_node).invert(&mut inv) {
+                    inv * Vec2D::new(x, y)
+                } else {
+                    Vec2D::new(x, y)
+                };
+                let sid = ScriptId(self.tree.payload(hit_node));
+                let dispatch = self.scripts.dispatch_pointer_for_node(
+                    hit_node,
+                    sid,
+                    ScriptPointerPhase::Down,
+                    pointer_id,
+                    local.x,
+                    local.y,
+                );
+                if dispatch.dirtied {
+                    self.revision = self.revision.saturating_add(1);
+                }
+                if let Some(cap_node) = dispatch.captured {
+                    pre_script_captured = Some(cap_node);
+                    break;
+                }
+                self.tree
+                    .set_flag(hit_node, NodeFlags::INTERACTIVE_SCRIPT, false);
+                declined_scripts.push(hit_node);
+            }
+        }
+
         let mut outcome = self.input.pointer_down_with_id(
             &self.tree,
             &self.transforms,
@@ -2609,6 +3110,19 @@ impl Scene {
             y,
             pointer_id,
         );
+        if !declined_scripts.is_empty() {
+            self.set_overlay_interactive_flags(&declined_scripts, true);
+            if self.input.has_active_press_for(pointer_id)
+                || self.input.has_active_slider_for(pointer_id)
+                || self.input.has_active_scroll_or_drag_for(pointer_id)
+                || outcome
+                    .hit
+                    .is_some_and(|h| self.tree.kind(h) == NodeKind::Scene3d)
+            {
+                self.declined_script_overlays
+                    .insert(pointer_id, declined_scripts);
+            }
+        }
         if self.shaders.dispatch_pointer(
             x,
             y,
@@ -2620,28 +3134,71 @@ impl Scene {
         ) {
             self.revision = self.revision.saturating_add(1);
         }
-        // Arbitrate interactive `<model3d orbit>` through `InputTable`'s clipped
-        // reverse-paint-order hit test so clipped or occluded models never steal
-        // presses and an orbitable model claims the pointer exclusively from scrollers.
-        if !self.input.has_active_slider()
-            && outcome.pressed_node.is_none()
-            && let Some(hit_node) = outcome.hit
-            && self.tree.kind(hit_node) == NodeKind::Model3d
-            && let Some(orbit_node) = self.models.pointer_down_for_node(
-                hit_node,
-                x,
-                y,
-                pointer_id,
-                &self.tree,
-                &self.layout,
-                &self.transforms,
-            )
-        {
-            self.input.cancel_latched_scroll_and_drag(&mut self.scrolls);
+        if let Some(cap_node) = pre_script_captured {
+            self.input
+                .cancel_latched_scroll_and_drag_for_pointer(&mut self.scrolls, pointer_id);
             outcome.scroll_active = None;
             outcome.drag_active = None;
-            outcome.orbit_active = Some(orbit_node);
-            self.revision = self.revision.saturating_add(1);
+            outcome.script_captured = Some(cap_node);
+        } else {
+            // Arbitrate interactive `<model3d orbit>` through `InputTable`'s clipped
+            // reverse-paint-order hit test so clipped or occluded models never steal
+            // presses and an orbitable model claims the pointer exclusively from scrollers.
+            if !self.input.has_active_slider_for(pointer_id)
+                && outcome.pressed_node.is_none()
+                && let Some(hit_node) = outcome.hit
+                && self.tree.kind(hit_node) == NodeKind::Model3d
+                && let Some(orbit_node) = self.models.pointer_down_for_node(
+                    hit_node,
+                    x,
+                    y,
+                    pointer_id,
+                    &self.tree,
+                    &self.layout,
+                    &self.transforms,
+                )
+            {
+                self.input
+                    .cancel_latched_scroll_and_drag_for_pointer(&mut self.scrolls, pointer_id);
+                outcome.scroll_active = None;
+                outcome.drag_active = None;
+                outcome.orbit_active = Some(orbit_node);
+                self.revision = self.revision.saturating_add(1);
+            }
+            // Arbitrate interactive `<scene3d>` pointers through `InputTable`'s clipped
+            // reverse-paint-order hit test.
+            if !self.input.has_active_slider_for(pointer_id)
+                && outcome.pressed_node.is_none()
+                && outcome.orbit_active.is_none()
+                && let Some(hit_node) = outcome.hit
+                && self.tree.kind(hit_node) == NodeKind::Scene3d
+            {
+                let mut inv = Mat2D::default();
+                let local = if self.transforms.world(hit_node).invert(&mut inv) {
+                    inv * Vec2D::new(x, y)
+                } else {
+                    Vec2D::new(x, y)
+                };
+                let dispatch = self.scene3d.dispatch_pointer_for_node(
+                    hit_node,
+                    ScriptPointerPhase::Down,
+                    pointer_id,
+                    local.x,
+                    local.y,
+                );
+                if dispatch.dirtied {
+                    self.drain_scene3d_events_ordered();
+                    self.revision = self.revision.saturating_add(1);
+                }
+                if let Some(cap_node) = dispatch.captured {
+                    self.declined_script_overlays.remove(&pointer_id);
+                    self.input
+                        .cancel_latched_scroll_and_drag_for_pointer(&mut self.scrolls, pointer_id);
+                    outcome.scroll_active = None;
+                    outcome.drag_active = None;
+                    outcome.script_captured = Some(cap_node);
+                }
+            }
         }
         if outcome.focused_node != prev_focus {
             self.pending_focus_changed = true;
@@ -2677,6 +3234,54 @@ impl Scene {
         dt: f32,
         pointer_id: i32,
     ) -> PointerOutcome {
+        self.prepare_geometry_for_pointer(false);
+        // Drop captures for any Scene3D or canvas script node that went asleep or collapsed before routing.
+        if self.scene3d.release_sleeping_targets(&self.tree) {
+            self.drain_scene3d_events_ordered();
+            self.revision = self.revision.saturating_add(1);
+        }
+        if self.scripts.release_sleeping_captures(&self.tree) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        // Route captured `<scene3d>` / `<canvas>` pointers exclusively so they
+        // cannot trigger ancestor scroll/drag gestures while captured.
+        if self.scene3d.is_captured_pointer(pointer_id) {
+            let mut outcome = PointerOutcome::default();
+            let transforms = &self.transforms;
+            let dispatch = self.scene3d.dispatch_captured_pointer(
+                ScriptPointerPhase::Move,
+                pointer_id,
+                x,
+                y,
+                |n| transforms.world(n),
+            );
+            if dispatch.dirtied {
+                self.drain_scene3d_events_ordered();
+                self.revision = self.revision.saturating_add(1);
+            }
+            if let Some(cap_node) = dispatch.captured {
+                outcome.script_captured = Some(cap_node);
+            }
+            return outcome;
+        }
+        if self.scripts.is_captured_pointer(pointer_id) {
+            let mut outcome = PointerOutcome::default();
+            let transforms = &self.transforms;
+            let dispatch = self.scripts.dispatch_captured_pointer(
+                ScriptPointerPhase::Move,
+                pointer_id,
+                x,
+                y,
+                |n| transforms.world(n),
+            );
+            if dispatch.dirtied {
+                self.revision = self.revision.saturating_add(1);
+            }
+            if let Some(cap_node) = dispatch.captured {
+                outcome.script_captured = Some(cap_node);
+            }
+            return outcome;
+        }
         // Route captured `<model3d>` orbit pointers exclusively to orbit so
         // they cannot interfere with another pointer's scroll/drag gesture.
         if self.models.is_orbit_pointer(pointer_id) {
@@ -2686,6 +3291,10 @@ impl Scene {
                 self.revision = self.revision.saturating_add(1);
             }
             return outcome;
+        }
+        let declined_for_move = self.declined_script_overlays.get(&pointer_id).cloned();
+        if let Some(ref nodes) = declined_for_move {
+            self.set_overlay_interactive_flags(nodes, false);
         }
         let mut outcome = self.input.pointer_move_with_id(
             &self.tree,
@@ -2698,6 +3307,9 @@ impl Scene {
             dt,
             pointer_id,
         );
+        if let Some(ref nodes) = declined_for_move {
+            self.set_overlay_interactive_flags(nodes, true);
+        }
         if self.shaders.dispatch_pointer(
             x,
             y,
@@ -2712,6 +3324,26 @@ impl Scene {
         if let Some(orbit_node) = self.models.pointer_move(x, y, dt, pointer_id) {
             outcome.orbit_active = Some(orbit_node);
             self.revision = self.revision.saturating_add(1);
+        }
+        // Deliver non-captured pointer moves to `<scene3d>` and `<canvas>` scripts
+        // while preserving active press, slider, scroll, drag, and orbit ownership.
+        if !self.input.has_active_slider_for(pointer_id)
+            && !self.input.has_active_press_for(pointer_id)
+            && outcome.scroll_active.is_none()
+            && outcome.drag_active.is_none()
+            && outcome.orbit_active.is_none()
+            && let Some(hit_node) = outcome.hit
+            && let Some(cap_node) = self.dispatch_uncaptured_script_pointer(
+                ScriptPointerPhase::Move,
+                pointer_id,
+                x,
+                y,
+                hit_node,
+            )
+        {
+            self.input
+                .cancel_latched_scroll_and_drag_for_pointer(&mut self.scrolls, pointer_id);
+            outcome.script_captured = Some(cap_node);
         }
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
@@ -2744,6 +3376,78 @@ impl Scene {
         pointer_id: i32,
         release_idle_dt: f32,
     ) -> PointerOutcome {
+        let declined_for_up = self.declined_script_overlays.remove(&pointer_id);
+        self.prepare_geometry_for_pointer(false);
+        if self.scene3d.release_sleeping_targets(&self.tree) {
+            self.drain_scene3d_events_ordered();
+            self.revision = self.revision.saturating_add(1);
+        }
+        if self.scripts.release_sleeping_captures(&self.tree) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        if self.scene3d.is_captured_pointer(pointer_id) {
+            if self.shaders.dispatch_pointer(
+                x,
+                y,
+                pointer_id,
+                Some(false),
+                &self.tree,
+                &self.layout,
+                &self.transforms,
+            ) {
+                self.revision = self.revision.saturating_add(1);
+            }
+            let mut outcome = PointerOutcome::default();
+            let transforms = &self.transforms;
+            let dispatch = self.scene3d.dispatch_captured_pointer(
+                ScriptPointerPhase::Up,
+                pointer_id,
+                x,
+                y,
+                |n| transforms.world(n),
+            );
+            if dispatch.dirtied {
+                self.drain_scene3d_events_ordered();
+                self.revision = self.revision.saturating_add(1);
+            }
+            if let Some(cap_node) = dispatch.captured {
+                outcome.script_captured = Some(cap_node);
+            }
+            self.scene3d.clear_pointer_history(pointer_id);
+            self.scripts.clear_pointer_history(pointer_id);
+            return outcome;
+        }
+        if self.scripts.is_captured_pointer(pointer_id) {
+            if self.shaders.dispatch_pointer(
+                x,
+                y,
+                pointer_id,
+                Some(false),
+                &self.tree,
+                &self.layout,
+                &self.transforms,
+            ) {
+                self.revision = self.revision.saturating_add(1);
+            }
+            let mut outcome = PointerOutcome::default();
+            let transforms = &self.transforms;
+            let dispatch = self.scripts.dispatch_captured_pointer(
+                ScriptPointerPhase::Up,
+                pointer_id,
+                x,
+                y,
+                |n| transforms.world(n),
+            );
+            if dispatch.dirtied {
+                self.revision = self.revision.saturating_add(1);
+            }
+            if let Some(cap_node) = dispatch.captured {
+                outcome.script_captured = Some(cap_node);
+            }
+            self.scene3d.clear_pointer_history(pointer_id);
+            self.scripts.clear_pointer_history(pointer_id);
+            return outcome;
+        }
         if self.models.is_orbit_pointer(pointer_id) {
             let mut outcome = PointerOutcome::default();
             if let Some(orbit_node) = self
@@ -2753,7 +3457,15 @@ impl Scene {
                 outcome.orbit_active = Some(orbit_node);
                 self.revision = self.revision.saturating_add(1);
             }
+            self.scene3d.clear_pointer_history(pointer_id);
+            self.scripts.clear_pointer_history(pointer_id);
             return outcome;
+        }
+        let had_ui_gesture = self.input.has_active_press_for(pointer_id)
+            || self.input.has_active_slider_for(pointer_id)
+            || self.input.has_active_scroll_or_drag_for(pointer_id);
+        if let Some(ref nodes) = declined_for_up {
+            self.set_overlay_interactive_flags(nodes, false);
         }
         let mut outcome = self.input.pointer_up_with_id(
             &self.tree,
@@ -2765,6 +3477,9 @@ impl Scene {
             y,
             pointer_id,
         );
+        if let Some(ref nodes) = declined_for_up {
+            self.set_overlay_interactive_flags(nodes, true);
+        }
         if self.shaders.dispatch_pointer(
             x,
             y,
@@ -2782,6 +3497,24 @@ impl Scene {
         {
             outcome.orbit_active = Some(orbit_node);
             self.revision = self.revision.saturating_add(1);
+        }
+        // Deliver non-captured pointer releases to `<scene3d>` and `<canvas>`
+        // scripts only when no press, slider, scroll, drag, swipe, or orbit owned the gesture.
+        if !had_ui_gesture
+            && outcome.clicked_node.is_none()
+            && outcome.swipe.is_none()
+            && outcome.slide.is_none()
+            && outcome.orbit_active.is_none()
+            && let Some(hit_node) = outcome.hit
+            && let Some(cap_node) = self.dispatch_uncaptured_script_pointer(
+                ScriptPointerPhase::Up,
+                pointer_id,
+                x,
+                y,
+                hit_node,
+            )
+        {
+            outcome.script_captured = Some(cap_node);
         }
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
@@ -2827,18 +3560,27 @@ impl Scene {
             outcome.swipe = Some(swipe);
             self.pending_swipes.push(swipe);
         }
+        self.scene3d.clear_pointer_history(pointer_id);
+        self.scripts.clear_pointer_history(pointer_id);
         outcome
     }
 
     /// Cancel any active pointer gesture.
     pub fn pointer_cancel(&mut self) -> PointerOutcome {
+        self.declined_script_overlays.clear();
         self.shaders.clear_pointer_presses();
         self.models.pointer_cancel(None);
+        let dirtied = self.scene3d.pointer_cancel(None) | self.scripts.pointer_cancel(None);
+        if dirtied {
+            self.drain_scene3d_events_ordered();
+            self.revision = self.revision.saturating_add(1);
+        }
         self.input.pointer_cancel(&mut self.scrolls)
     }
 
     /// Cancel an active pointer gesture for `pointer_id`.
     pub fn pointer_cancel_with_id(&mut self, pointer_id: i32) -> PointerOutcome {
+        self.declined_script_overlays.remove(&pointer_id);
         if self.shaders.dispatch_pointer(
             -1.0,
             -1.0,
@@ -2850,7 +3592,27 @@ impl Scene {
         ) {
             self.revision = self.revision.saturating_add(1);
         }
+        if self.scene3d.release_sleeping_targets(&self.tree) {
+            self.drain_scene3d_events_ordered();
+            self.revision = self.revision.saturating_add(1);
+        }
+        if self.scripts.release_sleeping_captures(&self.tree) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        let was_script_captured = self.scene3d.is_captured_pointer(pointer_id)
+            || self.scripts.is_captured_pointer(pointer_id);
         self.models.pointer_cancel(Some(pointer_id));
+        let dirtied = self.scene3d.pointer_cancel(Some(pointer_id))
+            | self.scripts.pointer_cancel(Some(pointer_id));
+        if dirtied {
+            self.drain_scene3d_events_ordered();
+            self.revision = self.revision.saturating_add(1);
+        }
+        // If this pointer was owned exclusively by a Scene3D or canvas capture,
+        // do not wipe unrelated global press/scroll/drag state held by other pointers.
+        if was_script_captured {
+            return PointerOutcome::default();
+        }
         self.input
             .pointer_cancel_with_id(&mut self.scrolls, Some(pointer_id))
     }
@@ -2859,9 +3621,73 @@ impl Scene {
     /// innermost scroll ancestor consumes delta along its enabled axis while it has room,
     /// handing off remaining overflow delta to enclosing scroll containers.
     pub fn scroll_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        let Some(mut cursor) = self.hit_test(x, y) else {
+        self.prepare_geometry_for_pointer(true);
+        let handled = self.scroll_wheel_inner(x, y, dx, dy);
+        let _ = self.scripts.sync_interactive_flags(&mut self.tree);
+        handled
+    }
+
+    fn scroll_wheel_inner(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        let mut declined_scripts: Vec<NodeIdx> = Vec::new();
+        let mut target: Option<NodeIdx> = None;
+        for _ in 0..16 {
+            let Some(hit) = self.hit_test(x, y) else {
+                break;
+            };
+            let hit_kind = self.tree.kind(hit);
+            if matches!(
+                hit_kind,
+                NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout
+            ) {
+                let mut inv = Mat2D::default();
+                let local = if self.transforms.world(hit).invert(&mut inv) {
+                    inv * Vec2D::new(x, y)
+                } else {
+                    Vec2D::new(x, y)
+                };
+                let sid = ScriptId(self.tree.payload(hit));
+                let (consumed, dirtied) = self
+                    .scripts
+                    .dispatch_wheel_for_node(sid, local.x, local.y, dx, dy);
+                if dirtied || consumed {
+                    self.revision = self.revision.saturating_add(1);
+                }
+                if consumed {
+                    self.set_overlay_interactive_flags(&declined_scripts, true);
+                    return true;
+                }
+                self.tree
+                    .set_flag(hit, NodeFlags::INTERACTIVE_SCRIPT, false);
+                declined_scripts.push(hit);
+                continue;
+            }
+            target = Some(hit);
+            break;
+        }
+        if !declined_scripts.is_empty() {
+            self.set_overlay_interactive_flags(&declined_scripts, true);
+        }
+        let Some(mut cursor) = target else {
             return false;
         };
+        if self.tree.kind(cursor) == NodeKind::Scene3d {
+            let mut inv = Mat2D::default();
+            let local = if self.transforms.world(cursor).invert(&mut inv) {
+                inv * Vec2D::new(x, y)
+            } else {
+                Vec2D::new(x, y)
+            };
+            let (consumed, dirtied) = self
+                .scene3d
+                .dispatch_wheel_for_node(cursor, local.x, local.y, dx, dy);
+            self.drain_scene3d_events_ordered();
+            if dirtied || consumed {
+                self.revision = self.revision.saturating_add(1);
+            }
+            if consumed {
+                return true;
+            }
+        }
         let mut rem_x = dx;
         let mut rem_y = dy;
         let mut any_changed = false;
@@ -2920,26 +3746,121 @@ impl Scene {
         next
     }
 
+    fn drain_scene3d_events_ordered(&mut self) {
+        use crate::scene3d::{
+            MAX_PENDING_SCENE3D_EVENTS, MAX_SCENE3D_PENDING_EVENT_BYTES, script_event_bytes,
+        };
+        for mut ev in self.scene3d.take_pending_events() {
+            let ev_bytes = script_event_bytes(&ev.name, &ev.payload);
+            if self.pending_script_event_count >= MAX_PENDING_SCENE3D_EVENTS
+                || self.pending_script_event_bytes.saturating_add(ev_bytes)
+                    > MAX_SCENE3D_PENDING_EVENT_BYTES
+            {
+                if let Some(sid) = self.scene3d.entry_for_node(ev.node)
+                    && let Some(e) = self.scene3d.entry_mut(sid)
+                {
+                    e.last_error = Some(crate::script::ScriptError::Runtime(format!(
+                        "Scene3D unpublished event queue limit exceeded ({MAX_PENDING_SCENE3D_EVENTS} events / {MAX_SCENE3D_PENDING_EVENT_BYTES} bytes)"
+                    )));
+                }
+                continue;
+            }
+            if ev.object.is_none() {
+                ev.object = self.object_ref_for_node(ev.node);
+            }
+            self.pending_script_event_count += 1;
+            self.pending_script_event_bytes =
+                self.pending_script_event_bytes.saturating_add(ev_bytes);
+            self.pending_ordered_reports
+                .push(crate::player::EngineOrderedReport::ScriptEvent(ev));
+        }
+    }
+
+    fn drain_motion_reports_ordered(&mut self, bound_retention: bool) {
+        const MAX_PENDING_MOTION_REPORTS: usize = 1024;
+        let mut reported = Vec::new();
+        self.motions.drain_reported_events(&mut reported);
+        for name in reported {
+            if bound_retention && self.pending_motion_report_count >= MAX_PENDING_MOTION_REPORTS {
+                break;
+            }
+            self.pending_motion_report_count += 1;
+            self.pending_ordered_reports
+                .push(crate::player::EngineOrderedReport::Reported(name));
+        }
+    }
+
+    fn drain_flight_reports_ordered(&mut self, bound_retention: bool) {
+        const MAX_PENDING_MOTION_REPORTS: usize = 1024;
+        let mut completed_flights = Vec::new();
+        self.flights.drain_completed_keyed(&mut completed_flights);
+        for node in completed_flights {
+            if bound_retention && self.pending_motion_report_count >= MAX_PENDING_MOTION_REPORTS {
+                break;
+            }
+            if self.tree.is_idx_alive(node)
+                && let Some(cmd_id) = self.tree.command_id(node)
+            {
+                let name = format!("#f {cmd_id} moveend");
+                self.pending_motion_report_count += 1;
+                self.pending_ordered_reports
+                    .push(crate::player::EngineOrderedReport::Reported(name));
+            }
+        }
+    }
+
     /// Advance the scene by `dt` seconds and return a structured [`StepReport`]
     /// draining presses, swipes, focus changes, and state-machine transitions
     /// recorded since the previous step (matching `nux_player_step`).
     pub fn step(&mut self, dt: f32) -> StepReport {
-        let advance = self.advance(dt);
+        self.step_inner(dt, true, true)
+    }
+
+    /// Advance the scene while deferring Scene3D audio publication until the
+    /// enclosing [`crate::EnginePlayer::step`] succeeds (avoiding committed
+    /// audio state transitions when a host driver later faults).
+    pub(crate) fn step_deferred_audio(&mut self, dt: f32) -> StepReport {
+        self.step_inner(dt, true, false)
+    }
+
+    /// Settle driver-emitted writes within the same frame without replaying
+    /// per-frame `<scene3d>` simulation (`advance(self, dt)`) and while
+    /// deferring audio publication until the full step succeeds.
+    pub(crate) fn step_settle_deferred_audio(&mut self) -> StepReport {
+        self.step_inner(0.0, false, false)
+    }
+
+    fn step_inner(&mut self, dt: f32, run_scene3d_advance: bool, take_audio: bool) -> StepReport {
+        let advance = self.advance_inner(dt, false, run_scene3d_advance);
         let mut state_changes = Vec::new();
         self.motions.drain_state_changes(&mut state_changes);
-        let mut reported_events = Vec::new();
-        self.motions.drain_reported_events(&mut reported_events);
-        let mut completed_flights = Vec::new();
-        self.flights.drain_completed_keyed(&mut completed_flights);
-        for node in completed_flights {
-            if self.tree.is_idx_alive(node)
-                && let Some(cmd_id) = self.tree.command_id(node)
-            {
-                reported_events.push(format!("#f {cmd_id} moveend"));
-            }
-        }
+        // Drain any remaining motion/flight/script reports produced outside `advance`.
+        self.drain_motion_reports_ordered(false);
+        self.drain_flight_reports_ordered(false);
+        self.drain_scene3d_events_ordered();
         let focus_changed = self.pending_focus_changed;
         self.pending_focus_changed = false;
+        let ordered_reports = std::mem::take(&mut self.pending_ordered_reports);
+        self.pending_script_event_count = 0;
+        self.pending_script_event_bytes = 0;
+        self.pending_motion_report_count = 0;
+        let mut reported_events = Vec::new();
+        let mut script_events = Vec::new();
+        for rep in &ordered_reports {
+            match rep {
+                crate::player::EngineOrderedReport::Reported(name) => {
+                    reported_events.push(name.clone());
+                }
+                crate::player::EngineOrderedReport::ScriptEvent(ev) => {
+                    script_events.push(ev.clone());
+                }
+            }
+        }
+        let audio_commands = if take_audio {
+            self.scene3d.take_pending_audio()
+        } else {
+            Vec::new()
+        };
         StepReport {
             owes_time: advance.owes_time,
             advance,
@@ -2949,6 +3870,9 @@ impl Scene {
             focused_node: self.input.focused_node(),
             state_changes,
             reported_events,
+            script_events,
+            ordered_reports,
+            audio_commands,
         }
     }
 
@@ -3766,8 +4690,8 @@ impl Scene {
         if !self.tree.is_idx_alive(raw_node) {
             return None;
         }
-        // A `ShaderInputVideo` metadata node has no layout box of its own:
-        // evaluate visibility against the owning shader's drawable or target node.
+        // A `ShaderInputVideo` or `ScriptInputVideo` metadata node has no layout box of its own:
+        // evaluate visibility against its owning shader/scene3d/script drawable node.
         let (node, w, h) = if self.tree.kind(raw_node) == NodeKind::ShaderInput {
             if self.tree.any_in_ancestry_has_flag(
                 raw_node,
@@ -3781,6 +4705,25 @@ impl Scene {
                 return Some(false);
             };
             (target, tw, th)
+        } else if self.tree.kind(raw_node) == NodeKind::ScriptInput {
+            if self.tree.any_in_ancestry_has_flag(
+                raw_node,
+                NodeFlags(
+                    NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0,
+                ),
+            ) {
+                return Some(false);
+            }
+            let owner = self.tree.parent(raw_node);
+            if !owner.is_some() || !self.tree.is_idx_alive(owner) {
+                return Some(false);
+            }
+            let (tw, th) = if self.tree.kind(owner) == NodeKind::Scene3d {
+                self.scene3d_node_size(owner)
+            } else {
+                self.script_owner_node_size(owner)
+            };
+            (owner, tw, th)
         } else {
             let rect = self.layout.leaf_solved_rect(raw_node);
             let w = if rect.width > 0.0 {
@@ -3808,12 +4751,32 @@ impl Scene {
             return Some(false);
         }
         let world = self.transforms.world(node);
-        let p0 = world * Vec2D::new(0.0, 0.0);
-        let p1 = world * Vec2D::new(w, h);
-        let min_x = p0.x.min(p1.x);
-        let max_x = p0.x.max(p1.x);
-        let min_y = p0.y.min(p1.y);
-        let max_y = p0.y.max(p1.y);
+        let corners = [
+            world * Vec2D::new(0.0, 0.0),
+            world * Vec2D::new(w, 0.0),
+            world * Vec2D::new(0.0, h),
+            world * Vec2D::new(w, h),
+        ];
+        let min_x = corners[0]
+            .x
+            .min(corners[1].x)
+            .min(corners[2].x)
+            .min(corners[3].x);
+        let max_x = corners[0]
+            .x
+            .max(corners[1].x)
+            .max(corners[2].x)
+            .max(corners[3].x);
+        let min_y = corners[0]
+            .y
+            .min(corners[1].y)
+            .min(corners[2].y)
+            .min(corners[3].y);
+        let max_y = corners[0]
+            .y
+            .max(corners[1].y)
+            .max(corners[2].y)
+            .max(corners[3].y);
         // Check ancestor overflow clips.
         let mut cursor = self.tree.parent(node);
         while cursor.is_some() {
@@ -3823,12 +4786,16 @@ impl Scene {
                 if cx || cy {
                     let arect = self.layout.solved_rect(anc_box);
                     let aworld = self.transforms.world(cursor);
-                    let cp0 = aworld * Vec2D::new(0.0, 0.0);
-                    let cp1 = aworld * Vec2D::new(arect.width, arect.height);
-                    let cmin_x = cp0.x.min(cp1.x);
-                    let cmax_x = cp0.x.max(cp1.x);
-                    let cmin_y = cp0.y.min(cp1.y);
-                    let cmax_y = cp0.y.max(cp1.y);
+                    let cc = [
+                        aworld * Vec2D::new(0.0, 0.0),
+                        aworld * Vec2D::new(arect.width, 0.0),
+                        aworld * Vec2D::new(0.0, arect.height),
+                        aworld * Vec2D::new(arect.width, arect.height),
+                    ];
+                    let cmin_x = cc[0].x.min(cc[1].x).min(cc[2].x).min(cc[3].x);
+                    let cmax_x = cc[0].x.max(cc[1].x).max(cc[2].x).max(cc[3].x);
+                    let cmin_y = cc[0].y.min(cc[1].y).min(cc[2].y).min(cc[3].y);
+                    let cmax_y = cc[0].y.max(cc[1].y).max(cc[2].y).max(cc[3].y);
                     if (cx && (max_x <= cmin_x || min_x >= cmax_x))
                         || (cy && (max_y <= cmin_y || min_y >= cmax_y))
                     {
@@ -4448,6 +5415,7 @@ impl Scene {
             &mut self.scripts,
             &mut self.shaders,
             &mut self.models,
+            &mut self.scene3d,
             &self.input,
             &self.flights,
             renderer,
@@ -4491,6 +5459,18 @@ impl Scene {
             self.revision = self.revision.saturating_add(1);
         }
         self.refresh_layout();
+        if !self.scene3d.is_empty() {
+            if self.scene3d.instantiate_pending(&self.tree) > 0 {
+                self.revision = self.revision.saturating_add(1);
+            }
+            // Settle reactive Scene3D `update(self)` / pixel-ratio resize work without
+            // replaying per-frame `advance(self, dt)` or advancing clip clocks.
+            let settled = self.scene3d.advance_inner(0.0, &self.tree, false);
+            self.drain_scene3d_events_ordered();
+            if settled.scenes_advanced > 0 {
+                self.revision = self.revision.saturating_add(1);
+            }
+        }
         true
     }
 
@@ -4534,6 +5514,7 @@ impl Scene {
             &mut self.scripts,
             &mut self.shaders,
             &mut self.models,
+            &mut self.scene3d,
             &self.input,
             &self.flights,
             renderer,
@@ -4565,7 +5546,13 @@ impl Scene {
         let stream = CommandStream::validate(bytes)?;
         let (create_count, box_count) = self.validate_stream(&stream)?;
         let receipt = self.apply_validated_stream(&stream, create_count, box_count);
+        self.scene3d.advance_batch_seq();
         self.scripts.instantiate_pending();
+        let has_interactive_script = self.scripts.sync_interactive_flags(&mut self.tree);
+        let instantiated_scene3d = self.instantiate_pending_scene3d_with_layout();
+        if has_interactive_script && instantiated_scene3d == 0 {
+            self.resolve_layout_and_transforms();
+        }
         self.videos.flush_script_video_commands();
         Ok(receipt)
     }
@@ -4578,6 +5565,15 @@ impl Scene {
     /// exits, spring flights), drops completed exits, re-solves layout if
     /// motions mutated styles, and updates only dirty transform subtrees.
     pub fn advance(&mut self, dt: f32) -> AdvanceStats {
+        self.advance_inner(dt, true, true)
+    }
+
+    fn advance_inner(
+        &mut self,
+        dt: f32,
+        bound_pending_reports: bool,
+        run_scene3d_advance: bool,
+    ) -> AdvanceStats {
         // Drop focus if the focused node is no longer focusable, visible, awake, or enabled.
         if let Some(focused) = self.input.focused_node() {
             let valid = self.tree.is_idx_alive(focused)
@@ -4604,10 +5600,40 @@ impl Scene {
             &self.input,
         );
         self.keep_focused_text_input_caret_in_view();
+        if self.scripts.release_sleeping_captures(&self.tree) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        if !self.scene3d.is_empty() {
+            if self.scene3d.release_sleeping_targets(&self.tree) {
+                self.drain_scene3d_events_ordered();
+                self.revision = self.revision.saturating_add(1);
+            }
+            if run_scene3d_advance {
+                self.scene3d.prepare_frame_dt(dt, &self.tree);
+            }
+            for (sid, snode) in self.scene3d.alive_nodes() {
+                if self.tree.any_in_ancestry_has_flag(
+                    snode,
+                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+                ) {
+                    continue;
+                }
+                let (w, h) = self.scene3d_node_size(snode);
+                self.scene3d.notify_resize(sid, w, h);
+            }
+        }
         let mut scroll =
             self.scrolls
                 .sync_and_advance(dt, &mut self.tree, &self.layout, &mut self.transforms);
         let video = self.videos.advance(dt, &self.tree);
+        self.scripts.instantiate_pending();
+        self.scripts.sync_interactive_flags(&mut self.tree);
+        if self.scene3d.instantiate_pending(&self.tree) > 0 {
+            self.revision = self.revision.saturating_add(1);
+        }
+        // Record any Scene3D events emitted during pointer/wheel/init/resize
+        // BEFORE motions advance so ordered reports preserve chronological order.
+        self.drain_scene3d_events_ordered();
         let script = self.scripts.advance(dt, &self.tree);
         let mut shader = self.shaders.advance(dt, self.reduce_motion, &self.tree);
         let mut model3d = self.models.advance(dt, &self.tree);
@@ -4645,6 +5671,11 @@ impl Scene {
             &mut self.completed_exits_scratch,
         );
 
+        // Drain motion transition/keyframe reports produced by `motions.advance`
+        // BEFORE applying motion writes so any synchronous Scene3D trigger callback
+        // invoked by a keyframe write appears AFTER the reports that preceded it.
+        self.drain_motion_reports_ordered(bound_pending_reports);
+
         let mut motion_mutated_gpu_node = false;
         let writes_len = self.motion_writes_scratch.len();
         for i in 0..writes_len {
@@ -4674,6 +5705,24 @@ impl Scene {
                 self.dropped_nodes_scratch = dropped_tmp;
                 self.revision = self.revision.saturating_add(1);
             }
+        }
+
+        // Record motion transition/entry reports before advancing Scene3D so
+        // ordered reports match execution order.
+        self.drain_motion_reports_ordered(bound_pending_reports);
+
+        // Advance Scene3D controllers AFTER motion property writes and completed
+        // exits so animated ScriptInput* values reach `update(self)` and
+        // `advance(self, dt)` on the exact same frame without double-stepping.
+        let mut scene3d = self
+            .scene3d
+            .advance_inner(dt, &self.tree, run_scene3d_advance);
+        self.drain_scene3d_events_ordered();
+        if scene3d.scenes_advanced > 0 || (dt > 0.0 && scene3d.owes_time) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        if motion_mutated_gpu_node && self.scene3d.any_owes_time(&self.tree) {
+            scene3d.owes_time = true;
         }
 
         // Barrier 1 (Size): capture active `LiveFlight` layout-mode size & corner overrides.
@@ -4763,6 +5812,31 @@ impl Scene {
                     .update_dirty(&mut self.tree, &mut self.walk_scratch),
             );
         }
+        // Synchronize Scene3D logical dimensions after the final layout solve
+        // (post-motions and LiveFlight size barriers) so `scene.width`/`height`,
+        // `screenToRay`, and `worldToScreen` always match the rendered frame.
+        if !self.scene3d.is_empty() && layout.taffy_ran {
+            let mut any_resized = false;
+            for (sid, snode) in self.scene3d.alive_nodes() {
+                if self.tree.any_in_ancestry_has_flag(
+                    snode,
+                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+                ) {
+                    continue;
+                }
+                let (w, h) = self.scene3d_node_size(snode);
+                if self.scene3d.notify_resize(sid, w, h) {
+                    any_resized = true;
+                }
+            }
+            if any_resized {
+                self.drain_scene3d_events_ordered();
+                self.revision = self.revision.saturating_add(1);
+                if self.scene3d.any_owes_time(&self.tree) {
+                    scene3d.owes_time = true;
+                }
+            }
+        }
         // Barriers 3 & 4 (Pose + Settle): sample awake flight endpoints and propagate lifted poses.
         if self.flights.has_active() {
             let lift_changed = self.flights.apply_pose_and_settle(
@@ -4775,6 +5849,7 @@ impl Scene {
             if lift_changed {
                 self.draw_order.mark_all_dirty();
             }
+            self.drain_flight_reports_ordered(bound_pending_reports);
         }
         let mut rig = if self.rigs.is_empty() {
             RigSolveStats::default()
@@ -4805,6 +5880,7 @@ impl Scene {
             script,
             shader,
             model3d,
+            scene3d,
             layout,
             rig,
             transforms_updated,
@@ -4814,10 +5890,36 @@ impl Scene {
                 || script.owes_time
                 || shader.needs_redraw
                 || model3d.needs_redraw
+                || scene3d.owes_time
                 || press_owes_time
                 || caret_owes_time
                 || self.flights.owes_time(),
         }
+    }
+
+    fn scene3d_node_size(&self, node: NodeIdx) -> (f32, f32) {
+        crate::scene3d::resolve_scene3d_dimensions(&self.tree, &self.layout, &self.transforms, node)
+    }
+
+    /// Size of a `<canvas>` (`ScriptedDrawable` / `ScriptedLayout`) node for
+    /// video visibility checks, mirroring `input::hit_test_self`'s fallback chain.
+    fn script_owner_node_size(&self, node: NodeIdx) -> (f32, f32) {
+        let r = self.layout.leaf_solved_rect(node);
+        if r.width > 0.0 || r.height > 0.0 {
+            return (r.width, r.height);
+        }
+        let ni = node.as_usize();
+        let tw = self.transforms.width.get(ni).copied().unwrap_or(0.0);
+        let th = self.transforms.height.get(ni).copied().unwrap_or(0.0);
+        if tw > 0.0 || th > 0.0 {
+            return (tw, th);
+        }
+        let parent = self.tree.parent(node);
+        if parent.is_some() && parent != NodeIdx::ROOT && self.tree.kind(parent) == NodeKind::Box {
+            let pr = self.layout.solved_rect(BoxId(self.tree.payload(parent)));
+            return (pr.width, pr.height);
+        }
+        (0.0, 0.0)
     }
 
     fn validate_stream(&self, stream: &CommandStream<'_>) -> Result<(usize, usize), BatchError> {
@@ -4974,6 +6076,22 @@ impl Scene {
                     let (parent_existing, _, parent_kind, parent_is_new) =
                         resolve_existing_or_new(parent_ref, &batch_created, &dropped_roots)
                             .map_err(err)?;
+                    if matches!(
+                        kind,
+                        TYPE_SCRIPT_INPUT_MODEL3D | TYPE_SCRIPT_INPUT_MATERIAL3D
+                    ) && parent_kind != NodeKind::Scene3d
+                    {
+                        return Err(err(BatchProblem::RefusedKind {
+                            kind,
+                            reason: "3D model and material inputs require a Scene3d parent",
+                        }));
+                    }
+                    if node_kind == NodeKind::Scene3dEventSlot && parent_kind != NodeKind::Scene3d {
+                        return Err(err(BatchProblem::RefusedKind {
+                            kind,
+                            reason: "Scene3dEventSlot requires a Scene3d parent",
+                        }));
+                    }
                     if node_kind.is_layout_box() {
                         if !parent_kind.is_layout_box() {
                             return Err(err(BatchProblem::ParentNotLayoutBox(parent_ref)));
@@ -5726,7 +6844,23 @@ impl Scene {
                             }
                         }
                         NodeKind::ScriptInput => {
-                            let owner_script = if matches!(
+                            let initial = match kind {
+                                TYPE_SCRIPT_INPUT_BOOLEAN => ScriptInputValue::Bool(false),
+                                TYPE_SCRIPT_INPUT_STRING => ScriptInputValue::String(String::new()),
+                                TYPE_SCRIPT_INPUT_COLOR => ScriptInputValue::Color(0xFF1D_1D1D),
+                                TYPE_SCRIPT_INPUT_ARTBOARD => ScriptInputValue::Artboard(None),
+                                TYPE_SCRIPT_INPUT_IMAGE => ScriptInputValue::Image(None),
+                                TYPE_SCRIPT_INPUT_VIDEO => ScriptInputValue::Video(None),
+                                TYPE_SCRIPT_INPUT_MODEL3D => ScriptInputValue::Model3d(None),
+                                TYPE_SCRIPT_INPUT_MATERIAL3D => ScriptInputValue::Material3d(None),
+                                TYPE_SCRIPT_INPUT_TRIGGER => ScriptInputValue::Trigger(0),
+                                _ => ScriptInputValue::Number(0.0),
+                            };
+                            if self.tree.kind(parent_idx) == NodeKind::Scene3d {
+                                let owner = Scene3dId(self.tree.payload(parent_idx));
+                                let slot_id = self.scene3d.alloc_input_slot(owner, initial);
+                                self.tree.set_payload(node_id.idx, slot_id);
+                            } else if matches!(
                                 self.tree.kind(parent_idx),
                                 NodeKind::ScriptedDrawable
                                     | NodeKind::ScriptedLayout
@@ -5734,25 +6868,11 @@ impl Scene {
                                     | NodeKind::ScriptedTransition
                                     | NodeKind::ScriptedInterpolator
                             ) {
-                                ScriptId(self.tree.payload(parent_idx))
-                            } else {
-                                ScriptId::NONE
-                            };
-                            if owner_script.is_some() {
-                                let initial = match kind {
-                                    TYPE_SCRIPT_INPUT_BOOLEAN => ScriptInputValue::Bool(false),
-                                    TYPE_SCRIPT_INPUT_STRING => {
-                                        ScriptInputValue::String(String::new())
-                                    }
-                                    TYPE_SCRIPT_INPUT_COLOR => ScriptInputValue::Color(0xFF1D_1D1D),
-                                    TYPE_SCRIPT_INPUT_ARTBOARD => ScriptInputValue::Artboard(None),
-                                    TYPE_SCRIPT_INPUT_IMAGE => ScriptInputValue::Image(None),
-                                    TYPE_SCRIPT_INPUT_VIDEO => ScriptInputValue::Video(None),
-                                    TYPE_SCRIPT_INPUT_TRIGGER => ScriptInputValue::Trigger(0),
-                                    _ => ScriptInputValue::Number(0.0),
-                                };
+                                let owner_script = ScriptId(self.tree.payload(parent_idx));
                                 let slot_id = self.scripts.alloc_input_slot(owner_script, initial);
                                 self.tree.set_payload(node_id.idx, slot_id);
+                            } else {
+                                self.tree.set_payload(node_id.idx, u32::MAX);
                             }
                         }
                         NodeKind::ShaderDrawable
@@ -5850,6 +6970,21 @@ impl Scene {
                         NodeKind::Model3d => {
                             let mid = self.models.alloc_model(node_id.idx);
                             self.tree.set_payload(node_id.idx, mid.0);
+                        }
+                        NodeKind::Scene3d => {
+                            let sid = self
+                                .scene3d
+                                .alloc_scene3d(node_id.idx, Some(ObjectRef::Id(id)));
+                            self.tree.set_payload(node_id.idx, sid.0);
+                        }
+                        NodeKind::Scene3dEventSlot => {
+                            if self.tree.kind(parent_idx) == NodeKind::Scene3d {
+                                let owner = Scene3dId(self.tree.payload(parent_idx));
+                                let slot_id = self.scene3d.alloc_event_slot(owner);
+                                self.tree.set_payload(node_id.idx, slot_id);
+                            } else {
+                                self.tree.set_payload(node_id.idx, u32::MAX);
+                            }
                         }
                         NodeKind::ScrollConstraint => {
                             let mut cursor = parent_idx;
@@ -6229,6 +7364,13 @@ impl Scene {
                     }
                     if any_node_slept {
                         self.shaders.release_asleep_targets(&self.tree);
+                        if self.scene3d.release_sleeping_targets(&self.tree) {
+                            self.drain_scene3d_events_ordered();
+                            self.revision = self.revision.saturating_add(1);
+                        }
+                        if self.scripts.release_sleeping_captures(&self.tree) {
+                            self.revision = self.revision.saturating_add(1);
+                        }
                     }
                 }
                 CommandRecord::BeginFlights { flights } => {
@@ -6285,6 +7427,27 @@ impl Scene {
     fn drop_node_subtree(&mut self, idx: NodeIdx, out_dropped: &mut Vec<ObjectRef>) {
         let parent_idx = self.tree.parent(idx);
         let ctx = self.tree.stacking_ctx(idx);
+        // Preserve `ScriptInput` owner kind BEFORE `TreeTable::drop_subtree` clears
+        // parent pointers, so dropping a `Scene3d` subtree retires its own input slots
+        // instead of corrupting surviving `<canvas>` input slots.
+        let mut scene3d_input_nodes: std::collections::HashSet<NodeIdx> =
+            std::collections::HashSet::new();
+        {
+            let mut stack = vec![idx];
+            while let Some(cur) = stack.pop() {
+                if self.tree.kind(cur) == NodeKind::ScriptInput {
+                    let p = self.tree.parent(cur);
+                    if p.is_some() && self.tree.kind(p) == NodeKind::Scene3d {
+                        scene3d_input_nodes.insert(cur);
+                    }
+                }
+                let mut child = self.tree.first_child(cur);
+                while child.is_some() {
+                    stack.push(child);
+                    child = self.tree.next_sibling(child);
+                }
+            }
+        }
         self.retire_scratch.clear();
         self.tree.drop_subtree(idx, &mut self.retire_scratch);
         if parent_idx.is_some() && self.tree.kind(parent_idx).is_layout_box() {
@@ -6374,9 +7537,16 @@ impl Scene {
                         .retire_script(ScriptId(self.tree.payload(r_idx)));
                 }
                 NodeKind::ScriptInput => {
-                    let old_video = self.scripts.retire_input_slot(self.tree.payload(r_idx));
-                    if old_video.is_some() {
-                        self.videos.retire_video(old_video);
+                    let slot_id = self.tree.payload(r_idx);
+                    if slot_id != u32::MAX {
+                        let old_video = if scene3d_input_nodes.contains(&r_idx) {
+                            self.scene3d.retire_input_slot(slot_id)
+                        } else {
+                            self.scripts.retire_input_slot(slot_id)
+                        };
+                        if old_video.is_some() {
+                            self.videos.retire_video(old_video);
+                        }
                     }
                 }
                 NodeKind::ShaderDrawable | NodeKind::ShaderEffect | NodeKind::ShaderPaint => {
@@ -6430,6 +7600,40 @@ impl Scene {
                 NodeKind::Model3d => {
                     self.models
                         .retire_model(Model3dId(self.tree.payload(r_idx)));
+                }
+                NodeKind::Scene3d => {
+                    self.scene3d
+                        .retire_scene3d(Scene3dId(self.tree.payload(r_idx)));
+                    if self.pending_script_event_count > 0 {
+                        let before = self.pending_ordered_reports.len();
+                        self.pending_ordered_reports.retain(|rep| {
+                            !matches!(
+                                rep,
+                                crate::player::EngineOrderedReport::ScriptEvent(ev)
+                                    if ev.node == r_idx
+                            )
+                        });
+                        if self.pending_ordered_reports.len() != before {
+                            let mut count = 0usize;
+                            let mut bytes = 0usize;
+                            for rep in &self.pending_ordered_reports {
+                                if let crate::player::EngineOrderedReport::ScriptEvent(ev) = rep {
+                                    count += 1;
+                                    bytes = bytes.saturating_add(
+                                        crate::scene3d::script_event_bytes(&ev.name, &ev.payload),
+                                    );
+                                }
+                            }
+                            self.pending_script_event_count = count;
+                            self.pending_script_event_bytes = bytes;
+                        }
+                    }
+                }
+                NodeKind::Scene3dEventSlot => {
+                    let slot_id = self.tree.payload(r_idx);
+                    if slot_id != u32::MAX {
+                        self.scene3d.retire_event_slot(slot_id);
+                    }
                 }
                 NodeKind::ScrollConstraint => {
                     self.scrolls
@@ -6883,6 +8087,8 @@ impl Scene {
             | NodeKind::ScriptedInterpolator => {
                 let script_id = ScriptId(self.tree.payload(idx));
                 if self.scripts.set_script_property(script_id, property, value) {
+                    self.scripts
+                        .sync_interactive_flag_for(script_id, &mut self.tree);
                     if self.tree.kind(idx) == NodeKind::ScriptedLayout {
                         self.layout.mark_leaf_dirty(idx);
                     }
@@ -6891,37 +8097,104 @@ impl Scene {
             }
             NodeKind::ScriptInput => {
                 let slot_id = self.tree.payload(idx);
-                if property == crate::script::PROP_SCRIPT_INPUT_VIDEO_ASSET_ID
-                    && let BorrowedValue::Asset(name) = value
-                {
-                    let prev_vid = self.scripts.slot_hidden_video(slot_id);
-                    if name.is_empty() {
-                        self.scripts
-                            .set_slot_hidden_video(slot_id, VideoId::NONE, None);
-                        if prev_vid.is_some() {
-                            self.videos.retire_video(prev_vid);
-                        }
-                    } else {
-                        let vid = if prev_vid.is_some() {
-                            prev_vid
-                        } else {
-                            let v = self.videos.alloc_video(idx);
-                            if let Some(entry) = self.videos.video_mut(v) {
-                                entry.drawn_by_script = true;
-                            }
-                            v
-                        };
-                        self.videos.set_video_property(
-                            vid,
-                            crate::media::PROP_IMAGE_ASSET_ID,
-                            BorrowedValue::Asset(name),
-                        );
-                        let bridge = self.videos.ensure_script_bridge(vid);
-                        self.scripts.set_slot_hidden_video(slot_id, vid, bridge);
-                    }
+                if slot_id == u32::MAX {
+                    return false;
                 }
-                if self.scripts.set_input_property(slot_id, property, value) {
-                    return true;
+                let parent = self.tree.parent(idx);
+                let is_scene3d = parent.is_some() && self.tree.kind(parent) == NodeKind::Scene3d;
+                if is_scene3d {
+                    if property == crate::script::PROP_SCRIPT_INPUT_VIDEO_ASSET_ID
+                        && matches!(
+                            value,
+                            BorrowedValue::Asset(_)
+                                | BorrowedValue::Text(_)
+                                | BorrowedValue::Unsigned(_)
+                        )
+                    {
+                        let prev_vid = self.scene3d.slot_hidden_video(slot_id);
+                        let is_empty = match value {
+                            BorrowedValue::Asset(name) | BorrowedValue::Text(name) => {
+                                name.is_empty()
+                            }
+                            BorrowedValue::Unsigned(aid) => aid == u32::MAX,
+                            _ => true,
+                        };
+                        if is_empty {
+                            self.scene3d.set_slot_hidden_video(slot_id, VideoId::NONE);
+                            if prev_vid.is_some() {
+                                self.videos.retire_video(prev_vid);
+                            }
+                        } else {
+                            let vid = if prev_vid.is_some() {
+                                prev_vid
+                            } else {
+                                let v = self.videos.alloc_video(idx);
+                                self.videos.configure_shader_input_video(v);
+                                if let Some(entry) = self.videos.video_mut(v) {
+                                    entry.drawn_by_script = true;
+                                }
+                                v
+                            };
+                            self.videos.set_video_property(
+                                vid,
+                                crate::media::PROP_IMAGE_ASSET_ID,
+                                value,
+                            );
+                            self.scene3d.set_slot_hidden_video(slot_id, vid);
+                        }
+                    }
+                    if self
+                        .scene3d
+                        .set_input_property(slot_id, property, value, &self.tree)
+                    {
+                        self.drain_scene3d_events_ordered();
+                        return true;
+                    }
+                } else {
+                    if property == crate::script::PROP_SCRIPT_INPUT_VIDEO_ASSET_ID
+                        && matches!(
+                            value,
+                            BorrowedValue::Asset(_)
+                                | BorrowedValue::Text(_)
+                                | BorrowedValue::Unsigned(_)
+                        )
+                    {
+                        let prev_vid = self.scripts.slot_hidden_video(slot_id);
+                        let is_empty = match value {
+                            BorrowedValue::Asset(name) | BorrowedValue::Text(name) => {
+                                name.is_empty()
+                            }
+                            BorrowedValue::Unsigned(aid) => aid == u32::MAX,
+                            _ => true,
+                        };
+                        if is_empty {
+                            self.scripts
+                                .set_slot_hidden_video(slot_id, VideoId::NONE, None);
+                            if prev_vid.is_some() {
+                                self.videos.retire_video(prev_vid);
+                            }
+                        } else {
+                            let vid = if prev_vid.is_some() {
+                                prev_vid
+                            } else {
+                                let v = self.videos.alloc_video(idx);
+                                if let Some(entry) = self.videos.video_mut(v) {
+                                    entry.drawn_by_script = true;
+                                }
+                                v
+                            };
+                            self.videos.set_video_property(
+                                vid,
+                                crate::media::PROP_IMAGE_ASSET_ID,
+                                value,
+                            );
+                            let bridge = self.videos.ensure_script_bridge(vid);
+                            self.scripts.set_slot_hidden_video(slot_id, vid, bridge);
+                        }
+                    }
+                    if self.scripts.set_input_property(slot_id, property, value) {
+                        return true;
+                    }
                 }
             }
             NodeKind::ShaderDrawable | NodeKind::ShaderEffect | NodeKind::ShaderPaint => {
@@ -6974,6 +8247,22 @@ impl Scene {
             NodeKind::Model3d => {
                 let model_id = Model3dId(self.tree.payload(idx));
                 if self.models.set_model_property(model_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::Scene3d => {
+                let scene3d_id = Scene3dId(self.tree.payload(idx));
+                if self.scene3d.set_property(scene3d_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::Scene3dEventSlot => {
+                let slot_id = self.tree.payload(idx);
+                if slot_id != u32::MAX
+                    && self
+                        .scene3d
+                        .set_event_slot_property(slot_id, property, value)
+                {
                     return true;
                 }
             }
@@ -7306,6 +8595,13 @@ impl Scene {
                                 self.models.model_mut(Model3dId(self.tree.payload(idx)))
                             {
                                 m.dirty = true;
+                            }
+                        }
+                        NodeKind::Scene3d => {
+                            if let Some(s) =
+                                self.scene3d.entry_mut(Scene3dId(self.tree.payload(idx)))
+                            {
+                                s.world.borrow_mut().dirty_render = true;
                             }
                         }
                         _ => {}
@@ -14068,7 +15364,9 @@ mod tests {
             .register_shader_asset(710, "raw/surf.wgsl", raw_surf_rstb.clone())
             .expect("raw surf");
         assert!(
-            scene_raw.shaders.asset_matches(710, &raw_surf_rstb, None),
+            scene_raw
+                .shaders
+                .asset_matches(710, "raw/surf.wgsl", &raw_surf_rstb, None),
             "asset_matches must match raw unframed RSTB against normalized unsigned envelope"
         );
 
@@ -16098,6 +17396,7 @@ mod tests {
 
         // Multi-pass bloom DAG with a dead 2x pass that also reads nux_prev.
         let bloom_iface = ShaderInterface {
+            material_flags: nux_render_api::Material3dFlags::default(),
             hook_kind: ShaderHookKind::LayerEffect,
             geometry: ShaderGeometryKind::Quad,
             reads: ShaderReadFlags {
@@ -16152,6 +17451,7 @@ mod tests {
 
         // Feedback multi-pass DAG where a reachable pass reads nux_prev.
         let trail_iface = ShaderInterface {
+            material_flags: nux_render_api::Material3dFlags::default(),
             hook_kind: ShaderHookKind::Surface,
             geometry: ShaderGeometryKind::Quad,
             reads: ShaderReadFlags::default(),
@@ -16379,6 +17679,7 @@ mod tests {
 
         // Register a static shader interface with float, vec2, vec3, vec4, color, bool, int fields.
         let iface = ShaderInterface {
+            material_flags: nux_render_api::Material3dFlags::default(),
             hook_kind: ShaderHookKind::Surface,
             geometry: ShaderGeometryKind::Quad,
             reads: ShaderReadFlags::default(),
@@ -17017,6 +18318,7 @@ mod tests {
         // Two-stage full-res DAG asset (stage0 -> stage1), PLUS top-level uses_prev=true
         // coming ONLY from a pruned stage.
         let two_stage_dag = ShaderInterface {
+            material_flags: nux_render_api::Material3dFlags::default(),
             hook_kind: ShaderHookKind::Surface,
             geometry: ShaderGeometryKind::Quad,
             reads: ShaderReadFlags {
@@ -17988,6 +19290,7 @@ mod tests {
 
         // 1. Reachable `<pass>.prev` self-feedback pass (`sim` reads `sim.prev`, `present` reads `sim`).
         let sim_iface = ShaderInterface {
+            material_flags: nux_render_api::Material3dFlags::default(),
             hook_kind: ShaderHookKind::Surface,
             geometry: ShaderGeometryKind::Quad,
             reads: ShaderReadFlags::default(), // uses_time = false, uses_prev = false
@@ -18017,6 +19320,7 @@ mod tests {
 
         // 2. Pruned unreachable `<pass>.prev` pass -> MUST NOT wake continuous frames!
         let pruned_iface = ShaderInterface {
+            material_flags: nux_render_api::Material3dFlags::default(),
             hook_kind: ShaderHookKind::Surface,
             geometry: ShaderGeometryKind::Quad,
             reads: ShaderReadFlags::default(),

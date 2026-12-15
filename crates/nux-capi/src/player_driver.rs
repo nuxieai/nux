@@ -264,6 +264,12 @@ pub struct NuxPlayerDriverReport {
     /// The `CommandId` given to `Play` for the one-shot motion that reached
     /// its end, valid when `has_motion_ended` is true (`0` otherwise).
     pub motion_ended: u64,
+    /// Whether this report targets a command-created object (such as a `<scene3d>`
+    /// node created via NXCB) rather than a loaded local id. A report whose
+    /// `struct_size` ends before `has_created_target` carries no created target id.
+    pub has_created_target: bool,
+    /// The command-created object id when `has_created_target` is true (`0` otherwise).
+    pub created_target_id: u64,
 }
 
 /// The size of a `NuxPlayerDriverReport` that carries field text.
@@ -273,6 +279,10 @@ pub const NUX_PLAYER_DRIVER_REPORT_FIELD_TEXT_SIZE: usize =
 /// The size of a `NuxPlayerDriverReport` that carries `motion_ended`.
 pub const NUX_PLAYER_DRIVER_REPORT_MOTION_ENDED_SIZE: usize =
     std::mem::offset_of!(NuxPlayerDriverReport, motion_ended) + std::mem::size_of::<u64>();
+
+/// The size of a `NuxPlayerDriverReport` that carries `created_target_id`.
+pub const NUX_PLAYER_DRIVER_REPORT_CREATED_TARGET_SIZE: usize =
+    std::mem::offset_of!(NuxPlayerDriverReport, created_target_id) + std::mem::size_of::<u64>();
 
 /// One round of a step. `reports` holds `report_count` reports,
 /// `report_stride` bytes apart: in round 0 the step's own reports and any the
@@ -816,7 +826,7 @@ pub const NUX_SCENE_COMMAND_BUFFER_REVISION: u16 = 1;
 pub const NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE: usize = 24;
 /// The schema digest this runtime reads command buffers by. A buffer that
 /// carries another is refused whole.
-pub const NUX_SCENE_COMMAND_SCHEMA_DIGEST: u64 = 0xc10f47700fe12cc9;
+pub const NUX_SCENE_COMMAND_SCHEMA_DIGEST: u64 = 0x3152e17731312f81;
 /// Command record tags. A `Create` whose parent is
 /// `NUX_SCENE_COMMAND_OBJECT_NONE` makes a part of a motion's definition; a
 /// `Drop` record longer than its element carries an exit, as a `Play`

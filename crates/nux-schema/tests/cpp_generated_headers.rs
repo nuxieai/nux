@@ -261,7 +261,26 @@ fn nuxie_definitions_stay_out_of_the_cpp_registry() {
             ("TextStyleCssText", 61005),
             ("LiveStep", 62001),
             ("LiveStepUnit", 62002),
-            ("LiveFlight", 62003)
+            ("LiveFlight", 62003),
+            ("ShaderDrawable", 63000),
+            ("ShaderEffect", 63001),
+            ("ShaderPaint", 63002),
+            ("ShaderInputFloat", 63003),
+            ("ShaderInputVec2", 63004),
+            ("ShaderInputVec3", 63005),
+            ("ShaderInputVec4", 63006),
+            ("ShaderInputColor", 63007),
+            ("ShaderInputBool", 63008),
+            ("ShaderInputInt", 63009),
+            ("ShaderInputImage", 63010),
+            ("ShaderInputVideo", 63011),
+            ("ShaderPass", 63012),
+            ("Model3dAsset", 63013),
+            ("Model3d", 63014),
+            ("Scene3d", 63100),
+            ("Scene3dEventSlot", 63101),
+            ("ScriptInputModel3d", 63102),
+            ("ScriptInputMaterial3d", 63103),
         ]
     );
 

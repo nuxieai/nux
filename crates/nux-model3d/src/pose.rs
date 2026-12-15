@@ -22,9 +22,50 @@ pub struct Pose {
     pub weights: Vec<Vec<f32>>,
 }
 
+/// Morph target weight override selector: either a numeric target index or a
+/// glTF `mesh.extras.targetNames` name resolved independently on each mesh.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MorphWeightOverride {
+    Index(usize, f32),
+    Named(String, f32),
+}
+
 /// Evaluates both local node transforms and per-node morph target weights for
 /// `animation` at `seconds`, clamped to its keys.
 pub fn evaluate(model: &Model, animation: usize, seconds: f32) -> Pose {
+    evaluate_with_morph_overrides(model, Some(animation), seconds, &[], &[])
+}
+
+/// Evaluates local node transforms and per-node morph target weights, starting
+/// from `animation` at `seconds` (or the model's rest pose when `animation` is
+/// `None`), then applying explicit bone rotation overrides `(node_index, quat)`
+/// and morph target weight overrides `(target_index, weight)`.
+///
+/// Out-of-bounds indices and non-finite or degenerate override inputs are
+/// safely ignored.
+pub fn evaluate_with_overrides(
+    model: &Model,
+    animation: Option<usize>,
+    seconds: f32,
+    bone_rot_overrides: &[(usize, [f32; 4])],
+    morph_overrides: &[(usize, f32)],
+) -> Pose {
+    let wrapped: Vec<MorphWeightOverride> = morph_overrides
+        .iter()
+        .map(|&(idx, w)| MorphWeightOverride::Index(idx, w))
+        .collect();
+    evaluate_with_morph_overrides(model, animation, seconds, bone_rot_overrides, &wrapped)
+}
+
+/// Evaluates local node transforms and per-node morph target weights with
+/// indexed and/or per-mesh named morph target overrides.
+pub fn evaluate_with_morph_overrides(
+    model: &Model,
+    animation: Option<usize>,
+    seconds: f32,
+    bone_rot_overrides: &[(usize, [f32; 4])],
+    morph_overrides: &[MorphWeightOverride],
+) -> Pose {
     let mut parts: Vec<Option<Parts>> = model
         .nodes
         .iter()
@@ -45,7 +86,7 @@ pub fn evaluate(model: &Model, animation: usize, seconds: f32) -> Pose {
         .map(|node_idx| model.rest_morph_weights(node_idx))
         .collect();
 
-    if let Some(animation) = model.animations.get(animation) {
+    if let Some(animation) = animation.and_then(|idx| model.animations.get(idx)) {
         let seconds = if seconds.is_finite() { seconds } else { 0.0 };
         for channel in &animation.channels {
             let Some(sampler) = animation.samplers.get(channel.sampler) else {
@@ -103,6 +144,75 @@ pub fn evaluate(model: &Model, animation: usize, seconds: f32) -> Pose {
             }
         }
     }
+
+    for &(node_idx, raw_rot) in bone_rot_overrides {
+        let Some(norm_rot) = crate::quat::try_normalize(raw_rot) else {
+            continue;
+        };
+        let Some(slot) = parts.get_mut(node_idx) else {
+            continue;
+        };
+        match slot {
+            Some(node_parts) => node_parts.rotation = norm_rot,
+            None => {
+                if let Some(node) = model.nodes.get(node_idx) {
+                    let m = node.transform.matrix();
+                    let translation = [m[12], m[13], m[14]];
+                    let mut sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+                    let sy = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt();
+                    let sz = (m[8] * m[8] + m[9] * m[9] + m[10] * m[10]).sqrt();
+                    // Preserve reflection polarity for matrix-backed nodes with negative determinant.
+                    if crate::math::determinant3(&m) < 0.0 {
+                        sx = -sx;
+                    }
+                    let scale = [
+                        if sx.is_finite() { sx } else { 1.0 },
+                        if sy.is_finite() { sy } else { 1.0 },
+                        if sz.is_finite() { sz } else { 1.0 },
+                    ];
+                    *slot = Some(Parts {
+                        translation,
+                        rotation: norm_rot,
+                        scale,
+                    });
+                }
+            }
+        }
+    }
+
+    for ov in morph_overrides {
+        match ov {
+            MorphWeightOverride::Index(target_idx, weight) => {
+                if !weight.is_finite() {
+                    continue;
+                }
+                for node_weights in &mut weights {
+                    if let Some(slot) = node_weights.get_mut(*target_idx) {
+                        *slot = *weight;
+                    }
+                }
+            }
+            MorphWeightOverride::Named(name, weight) => {
+                if !weight.is_finite() {
+                    continue;
+                }
+                for (node, node_weights) in model.nodes.iter().zip(weights.iter_mut()) {
+                    let Some(mesh_idx) = node.mesh else {
+                        continue;
+                    };
+                    let Some(mesh) = model.meshes.get(mesh_idx) else {
+                        continue;
+                    };
+                    if let Some(target_idx) = mesh.morph_target_names.iter().position(|n| n == name)
+                        && let Some(slot) = node_weights.get_mut(target_idx)
+                    {
+                        *slot = *weight;
+                    }
+                }
+            }
+        }
+    }
+
     let locals = model
         .nodes
         .iter()
@@ -317,6 +427,7 @@ mod tests {
                     primitives: vec![prim],
                     weights: vec![0.25, 0.75],
                     morph_target_count: 2,
+                    morph_target_names: Vec::new(),
                 }],
                 materials: Vec::new(),
                 textures: Vec::new(),
@@ -443,5 +554,159 @@ mod tests {
         );
         let p_bad = evaluate(&malformed, 0, 0.5);
         assert_eq!(p_bad.weights[0], vec![0.25, 0.75]);
+    }
+
+    #[test]
+    fn evaluate_with_overrides_combines_rest_clip_bones_and_morphs_safely() {
+        use std::f32::consts::FRAC_PI_2;
+        use std::sync::Arc;
+
+        use crate::model::{
+            Animation, AnimationSampler, Bounds, Channel, Mesh, MorphTarget, Node, Primitive,
+        };
+        use crate::quat;
+
+        let prim = Primitive {
+            index_in_file: 0,
+            positions: Arc::from([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            normals: None,
+            tangents: None,
+            tex_coords: Vec::new(),
+            colors: None,
+            influences: Vec::new(),
+            indices: Arc::from([0, 1, 2]),
+            material: None,
+            bounds: Bounds::EMPTY,
+            morph_targets: vec![
+                MorphTarget {
+                    positions: Some(Arc::from([[0.0, 1.0, 0.0]; 3])),
+                    normals: None,
+                    tangents: None,
+                },
+                MorphTarget {
+                    positions: Some(Arc::from([[0.0, 0.0, 1.0]; 3])),
+                    normals: None,
+                    tangents: None,
+                },
+            ],
+        };
+        let model = Model {
+            meshes: vec![Mesh {
+                name: Some("HeadMesh".to_owned()),
+                primitives: vec![prim],
+                weights: vec![0.2, 0.3],
+                morph_target_count: 2,
+                morph_target_names: Vec::new(),
+            }],
+            materials: Vec::new(),
+            textures: Vec::new(),
+            images: Vec::new(),
+            nodes: vec![
+                Node {
+                    name: Some("Head".to_owned()),
+                    parent: None,
+                    children: Vec::new(),
+                    transform: Transform::Trs {
+                        translation: [1.0, 2.0, 3.0],
+                        rotation: [0.0, 0.0, 0.0, 1.0],
+                        scale: [2.0, 2.0, 2.0],
+                    },
+                    mesh: Some(0),
+                    skin: None,
+                    weights: None,
+                },
+                Node {
+                    name: Some("Arm".to_owned()),
+                    parent: None,
+                    children: Vec::new(),
+                    transform: Transform::Matrix(math::trs(
+                        [0.0, 5.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0, 1.0, 1.0],
+                    )),
+                    mesh: None,
+                    skin: None,
+                    weights: None,
+                },
+            ],
+            scene: vec![0, 1],
+            skins: Vec::new(),
+            animations: vec![Animation {
+                name: Some("nod".to_owned()),
+                channels: vec![
+                    Channel {
+                        sampler: 0,
+                        node: 0,
+                        path: AnimationPath::Translation,
+                    },
+                    Channel {
+                        sampler: 1,
+                        node: 0,
+                        path: AnimationPath::Weights,
+                    },
+                ],
+                samplers: vec![
+                    AnimationSampler {
+                        times: Arc::from([0.0, 1.0]),
+                        values: Arc::from([1.0, 2.0, 3.0, 5.0, 2.0, 3.0]),
+                        components: 3,
+                        interpolation: Interpolation::Linear,
+                    },
+                    AnimationSampler {
+                        times: Arc::from([0.0, 1.0]),
+                        values: Arc::from([0.0, 0.0, 1.0, 1.0]),
+                        components: 2,
+                        interpolation: Interpolation::Linear,
+                    },
+                ],
+                duration: 1.0,
+            }],
+            draws: Vec::new(),
+            bounds: Bounds::EMPTY,
+            skipped: Vec::new(),
+            order: vec![0, 1],
+        };
+
+        // Rest pose (animation: None) + bone rotation override + morph override.
+        let rot_y = quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
+        let rest_pose = evaluate_with_overrides(
+            &model,
+            None,
+            0.5,
+            &[
+                (0, rot_y),
+                (1, rot_y),
+                (99, rot_y),                    // out-of-bounds ignored
+                (0, [f32::NAN, 0.0, 0.0, 1.0]), // non-finite ignored
+            ],
+            &[
+                (1, 0.85),
+                (99, 1.0),     // out-of-bounds ignored
+                (0, f32::NAN), // non-finite ignored
+            ],
+        );
+        // Node 0 kept rest translation [1, 2, 3] and scale [2, 2, 2], with rot_y applied.
+        let expected_n0 = math::trs([1.0, 2.0, 3.0], rot_y, [2.0, 2.0, 2.0]);
+        for i in 0..16 {
+            assert!((rest_pose.locals[0][i] - expected_n0[i]).abs() < 1e-5);
+        }
+        // Matrix node 1 kept translation [0, 5, 0] and got rot_y applied.
+        let expected_n1 = math::trs([0.0, 5.0, 0.0], rot_y, [1.0, 1.0, 1.0]);
+        for i in 0..16 {
+            assert!((rest_pose.locals[1][i] - expected_n1[i]).abs() < 1e-5);
+        }
+        // Morph target 0 stayed at rest 0.2, target 1 became 0.85.
+        assert!((rest_pose.weights[0][0] - 0.2).abs() < 1e-5);
+        assert!((rest_pose.weights[0][1] - 0.85).abs() < 1e-5);
+        assert!(rest_pose.weights[1].is_empty());
+
+        // Clip playback (t=0.5 -> translation [3,2,3], weights [0.5,0.5]) + bone & morph overrides.
+        let clip_pose = evaluate_with_overrides(&model, Some(0), 0.5, &[(0, rot_y)], &[(0, 0.9)]);
+        let expected_clip_n0 = math::trs([3.0, 2.0, 3.0], rot_y, [2.0, 2.0, 2.0]);
+        for i in 0..16 {
+            assert!((clip_pose.locals[0][i] - expected_clip_n0[i]).abs() < 1e-5);
+        }
+        assert!((clip_pose.weights[0][0] - 0.9).abs() < 1e-5);
+        assert!((clip_pose.weights[0][1] - 0.5).abs() < 1e-5);
     }
 }

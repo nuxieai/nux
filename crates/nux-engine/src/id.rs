@@ -467,6 +467,25 @@ impl Model3dId {
     }
 }
 
+/// Dense 32-bit index into `Scene3dTable`'s procedural 3D scene pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Scene3dId(pub u32);
+
+impl Scene3dId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// Fast non-cryptographic hasher for internal integer-keyed tables (`CommandId`,
 /// `NodeIdx`, `BoxId`, etc.), avoiding SipHash overhead on hot scene paths.
 #[derive(Default)]

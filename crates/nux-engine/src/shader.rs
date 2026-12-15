@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use nux_kernels::math::mat2d::Mat2D;
 use nux_render_api::shader_asset::{RSTB_MAGIC, RstbIndex};
@@ -110,7 +111,7 @@ pub enum ShaderNodeRole {
 pub struct RegisteredShaderAsset {
     pub asset_id: u32,
     pub name: String,
-    pub artifact_bytes: Vec<u8>,
+    pub artifact_bytes: Arc<[u8]>,
     pub provenance: Option<GpuCanvasShaderProvenance>,
     pub interface: ShaderInterface,
 }
@@ -308,7 +309,7 @@ impl ShaderTable {
             RegisteredShaderAsset {
                 asset_id,
                 name: name.clone(),
-                artifact_bytes,
+                artifact_bytes: Arc::from(artifact_bytes),
                 provenance,
                 interface: interface.clone(),
             },
@@ -358,14 +359,15 @@ impl ShaderTable {
     pub fn asset_matches(
         &self,
         asset_id: u32,
+        name: &str,
         bytes: &[u8],
         provenance: Option<&GpuCanvasShaderProvenance>,
     ) -> bool {
         self.assets.get(&asset_id).is_some_and(|a| {
-            if a.provenance.as_ref() != provenance {
+            if a.name != name || a.provenance.as_ref() != provenance {
                 return false;
             }
-            if a.artifact_bytes.as_slice() == bytes {
+            if a.artifact_bytes.as_ref() == bytes {
                 return true;
             }
             provenance.is_none()

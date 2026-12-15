@@ -5,6 +5,7 @@
 //! zero `wgpu` dependency. On headless/recording factories (`factory.ore().is_none()`),
 //! returns `Ok(None)` cleanly.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -148,26 +149,83 @@ pub struct Model3dPassParams<'a> {
     pub height: u32,
 }
 
-struct UploadedPrimitive {
-    vertex_buffer: AnyResourceHandle,
-    index_buffer: AnyResourceHandle,
-    index_count: u32,
+pub(crate) struct UploadedPrimitive {
+    pub(crate) vertex_buffer: AnyResourceHandle,
+    pub(crate) index_buffer: AnyResourceHandle,
+    pub(crate) index_count: u32,
 }
 
-struct UploadedModelImage {
-    _texture: AnyResourceHandle,
-    view: AnyResourceHandle,
+pub(crate) struct UploadedModelImage {
+    pub(crate) _texture: AnyResourceHandle,
+    pub(crate) view: AnyResourceHandle,
 }
 
-struct UploadedModelTexture {
-    image_index: usize,
-    sampler: AnyResourceHandle,
+pub(crate) struct UploadedModelTexture {
+    pub(crate) image_index: usize,
+    pub(crate) sampler: AnyResourceHandle,
 }
 
-struct UploadedModelAsset {
-    primitives: Vec<Option<UploadedPrimitive>>,
-    images: Vec<Option<UploadedModelImage>>,
-    textures: Vec<Option<UploadedModelTexture>>,
+/// Hard byte cap for multi-asset retention in the shared static glTF GPU asset
+/// cache across `<model3d>` and `<scene3d>` (128 MiB: accommodates common
+/// multi-texture models such as 4x2048x2048 RGBA8 with full mip chains ~85.3 MiB
+/// while bounding multi-asset working sets).
+pub const MAX_SHARED_MODEL3D_GPU_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Single-asset ceiling strictly above the worst-case output accepted by
+/// `nuxie_model3d::try_bake_model` (`MAX_BAKED_VERTICES * 56` + `MAX_BAKED_INDICES * 4`
+/// + `< 2 * MAX_DECODED_TEXTURE_BYTES` with mipmaps ≈ 258 MiB). Guarantees any
+/// admitted model stays renderable on its own after evicting other cached assets.
+pub const MAX_SINGLE_MODEL3D_ASSET_GPU_BYTES: u64 = 288 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn shared_model3d_cache_limit(single_asset: bool) -> u64 {
+    if single_asset {
+        MAX_SINGLE_MODEL3D_ASSET_GPU_BYTES
+    } else {
+        MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+    }
+}
+
+pub(crate) fn estimate_model_asset_gpu_bytes(
+    primitives: &[Model3dMeshPrimitiveData<'_>],
+    images: &[Model3dImageData<'_>],
+) -> u64 {
+    let mut total = 0u64;
+    for prim in primitives {
+        if prim.vertex_bytes.is_empty() || prim.index_bytes.is_empty() || prim.index_count == 0 {
+            continue;
+        }
+        total = total
+            .saturating_add(prim.vertex_bytes.len() as u64)
+            .saturating_add(prim.index_bytes.len() as u64);
+    }
+    for img in images {
+        let valid_pixels = img.width > 0
+            && img.height > 0
+            && (img.width as usize)
+                .checked_mul(img.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .is_some_and(|expected| img.rgba_pixels.len() == expected);
+        if !valid_pixels {
+            continue;
+        }
+        let mut mw = img.width;
+        let mut mh = img.height;
+        let mips = mip_level_count(mw, mh);
+        for _ in 0..mips {
+            total = total.saturating_add((mw as u64).saturating_mul(mh as u64).saturating_mul(4));
+            mw = (mw / 2).max(1);
+            mh = (mh / 2).max(1);
+        }
+    }
+    total
+}
+
+pub(crate) struct UploadedModelAsset {
+    pub(crate) primitives: Vec<Option<UploadedPrimitive>>,
+    pub(crate) images: Vec<Option<UploadedModelImage>>,
+    pub(crate) textures: Vec<Option<UploadedModelTexture>>,
+    pub(crate) gpu_bytes: u64,
 }
 
 struct CompiledPbrPipelines {
@@ -203,11 +261,11 @@ impl CompiledPbrPipelines {
     }
 }
 
-struct RetainedDepthTarget {
-    _texture: AnyResourceHandle,
-    view: AnyResourceHandle,
-    width: u32,
-    height: u32,
+pub(crate) struct RetainedDepthTarget {
+    pub(crate) _texture: AnyResourceHandle,
+    pub(crate) view: AnyResourceHandle,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 /// Per-`<model3d>` instance retained GPU targets (color canvas, depth buffer,
@@ -226,12 +284,29 @@ impl Model3dSurfaceState {
     }
 }
 
+/// Shared uploaded glTF GPU resource cache (`asset_id -> UploadedModelAsset`)
+/// shared between [`Model3dGpuCache`] and [`crate::Scene3dGpuCache`] within a scene
+/// so rendering the same `.glb` through both `<model3d>` and `<scene3d>` reuses
+/// vertex buffers, index buffers, textures, and mipmaps without duplication.
+#[derive(Clone, Default)]
+pub struct SharedModel3dAssetCache(pub(crate) Rc<RefCell<HashMap<u32, UploadedModelAsset>>>);
+
+impl SharedModel3dAssetCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Shared ORE PBR pipeline and uploaded mesh/texture cache for all `<model3d>`
 /// instances owned by a scene.
 #[derive(Default)]
 pub struct Model3dGpuCache {
     pipelines: Option<CompiledPbrPipelines>,
-    uploaded_assets: HashMap<u32, UploadedModelAsset>,
+    uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_sampler: Option<AnyResourceHandle>,
@@ -242,13 +317,24 @@ impl Model3dGpuCache {
         Self::default()
     }
 
+    pub fn new_with_shared_assets(uploaded_assets: SharedModel3dAssetCache) -> Self {
+        Self {
+            uploaded_assets,
+            ..Self::default()
+        }
+    }
+
+    pub fn shared_assets(&self) -> SharedModel3dAssetCache {
+        self.uploaded_assets.clone()
+    }
+
     pub fn invalidate_asset(&mut self, asset_id: u32) {
-        self.uploaded_assets.remove(&asset_id);
+        self.uploaded_assets.0.borrow_mut().remove(&asset_id);
     }
 
     pub fn clear(&mut self) {
         self.pipelines = None;
-        self.uploaded_assets.clear();
+        self.uploaded_assets.0.borrow_mut().clear();
         self.fallback_white_tex = None;
         self.fallback_normal_tex = None;
         self.fallback_sampler = None;
@@ -293,85 +379,166 @@ impl Model3dGpuCache {
         };
 
         // Upload mesh buffers and deduplicated straight-alpha RGBA8 glTF images
-        // (with mipmap chains) for `asset_id` once and reuse across all frames.
-        if !self.uploaded_assets.contains_key(&params.asset_id) {
-            let mut ctx = ore.borrow_mut();
-            let mut uploaded_prims = Vec::with_capacity(params.primitives.len());
-            for prim in params.primitives {
-                if prim.vertex_bytes.is_empty()
-                    || prim.index_bytes.is_empty()
-                    || prim.index_count == 0
-                {
-                    uploaded_prims.push(None);
-                    continue;
+        // (with mipmap chains) for `asset_id` once and reuse across all frames
+        // and across `<model3d>` + `<scene3d>` renderers sharing this cache.
+        {
+            let mut assets_map = self.uploaded_assets.0.borrow_mut();
+            let (existing_prims, existing_imgs, existing_texs) = assets_map
+                .get(&params.asset_id)
+                .map_or((0, 0, 0), |existing| {
+                    (
+                        existing.primitives.len(),
+                        existing.images.len(),
+                        existing.textures.len(),
+                    )
+                });
+            let needs_full = !assets_map.contains_key(&params.asset_id);
+            let needs_tail = !needs_full
+                && (existing_prims < params.primitives.len()
+                    || existing_imgs < params.images.len()
+                    || existing_texs < params.textures.len());
+            if needs_full || needs_tail {
+                let total_asset_bytes =
+                    estimate_model_asset_gpu_bytes(params.primitives, params.images);
+                let single_limit = shared_model3d_cache_limit(true);
+                if total_asset_bytes > single_limit {
+                    return Err(format!(
+                        "model3d static GPU cache budget exceeded ({total_asset_bytes} > {single_limit} bytes)"
+                    ));
                 }
-                ctx.clearLastError();
-                let vb = ctx
-                    .makeBuffer(&BufferDesc {
-                        usage: BufferUsage::vertex,
-                        size: prim.vertex_bytes.len() as u32,
-                        data: Some(prim.vertex_bytes),
-                        immutable: true,
-                        label: Some("nux.model3d.vb"),
-                    })
-                    .ok_or_else(|| format!("model3d vertex buffer failed: {}", ctx.lastError()))?;
-                ctx.clearLastError();
-                let ib = ctx
-                    .makeBuffer(&BufferDesc {
-                        usage: BufferUsage::index,
-                        size: prim.index_bytes.len() as u32,
-                        data: Some(prim.index_bytes),
-                        immutable: true,
-                        label: Some("nux.model3d.ib"),
-                    })
-                    .ok_or_else(|| format!("model3d index buffer failed: {}", ctx.lastError()))?;
-                uploaded_prims.push(Some(UploadedPrimitive {
-                    vertex_buffer: vb,
-                    index_buffer: ib,
-                    index_count: prim.index_count,
-                }));
-            }
-
-            let mut uploaded_images = Vec::with_capacity(params.images.len());
-            for img in params.images {
-                let uploaded_img =
-                    if img.width == 0 || img.height == 0 || img.rgba_pixels.is_empty() {
+                let existing_bytes = assets_map
+                    .get(&params.asset_id)
+                    .map_or(0u64, |a| a.gpu_bytes);
+                let delta_bytes = total_asset_bytes.saturating_sub(existing_bytes);
+                let mut cache_bytes: u64 = assets_map.values().map(|a| a.gpu_bytes).sum();
+                if cache_bytes.saturating_add(delta_bytes) > MAX_SHARED_MODEL3D_GPU_CACHE_BYTES {
+                    let evict_ids: Vec<u32> = assets_map
+                        .keys()
+                        .copied()
+                        .filter(|&k| k != params.asset_id)
+                        .collect();
+                    for k in evict_ids {
+                        if cache_bytes.saturating_add(delta_bytes)
+                            <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+                        {
+                            break;
+                        }
+                        if let Some(removed) = assets_map.remove(&k) {
+                            cache_bytes = cache_bytes.saturating_sub(removed.gpu_bytes);
+                        }
+                    }
+                    if cache_bytes.saturating_add(delta_bytes) > single_limit {
+                        return Err(format!(
+                            "model3d static GPU cache budget exceeded ({} > {single_limit} bytes)",
+                            cache_bytes.saturating_add(delta_bytes)
+                        ));
+                    }
+                }
+                // Stage all fallible allocations BEFORE inserting/extending `assets_map`
+                // so a mid-upload GPU allocation failure never publishes a partial asset.
+                let mut ctx = ore.borrow_mut();
+                let mut new_primitives =
+                    Vec::with_capacity(params.primitives.len().saturating_sub(existing_prims));
+                for prim in params.primitives.iter().skip(existing_prims) {
+                    if prim.vertex_bytes.is_empty()
+                        || prim.index_bytes.is_empty()
+                        || prim.index_count == 0
+                    {
+                        new_primitives.push(None);
+                        continue;
+                    }
+                    ctx.clearLastError();
+                    let vb = ctx
+                        .makeBuffer(&BufferDesc {
+                            usage: BufferUsage::vertex,
+                            size: prim.vertex_bytes.len() as u32,
+                            data: Some(prim.vertex_bytes),
+                            immutable: true,
+                            label: Some("nux.model3d.vb"),
+                        })
+                        .ok_or_else(|| {
+                            format!("model3d vertex buffer failed: {}", ctx.lastError())
+                        })?;
+                    ctx.clearLastError();
+                    let ib = ctx
+                        .makeBuffer(&BufferDesc {
+                            usage: BufferUsage::index,
+                            size: prim.index_bytes.len() as u32,
+                            data: Some(prim.index_bytes),
+                            immutable: true,
+                            label: Some("nux.model3d.ib"),
+                        })
+                        .ok_or_else(|| {
+                            format!("model3d index buffer failed: {}", ctx.lastError())
+                        })?;
+                    new_primitives.push(Some(UploadedPrimitive {
+                        vertex_buffer: vb,
+                        index_buffer: ib,
+                        index_count: prim.index_count,
+                    }));
+                }
+                let mut new_images =
+                    Vec::with_capacity(params.images.len().saturating_sub(existing_imgs));
+                for img in params.images.iter().skip(existing_imgs) {
+                    let valid_pixels = img.width > 0
+                        && img.height > 0
+                        && (img.width as usize)
+                            .checked_mul(img.height as usize)
+                            .and_then(|n| n.checked_mul(4))
+                            .is_some_and(|expected| img.rgba_pixels.len() == expected);
+                    let uploaded_img = if !valid_pixels {
                         None
                     } else {
-                        upload_rgba_texture_with_mipmaps(&mut *ctx, *img).ok()
+                        // Propagate transient GPU upload failures so the shared asset
+                        // cache does not permanently retain missing textures.
+                        Some(upload_rgba_texture_with_mipmaps(&mut *ctx, *img)?)
                     };
-                uploaded_images.push(uploaded_img);
-            }
-
-            let mut uploaded_textures = Vec::with_capacity(params.textures.len());
-            for tex in params.textures {
-                let uploaded_tex = if uploaded_images
-                    .get(tex.image_index)
-                    .is_some_and(Option::is_some)
-                {
-                    make_model3d_sampler(&mut *ctx, tex.sampler)
-                        .ok()
-                        .map(|sampler| UploadedModelTexture {
+                    new_images.push(uploaded_img);
+                }
+                let mut new_textures =
+                    Vec::with_capacity(params.textures.len().saturating_sub(existing_texs));
+                let existing_entry = assets_map.get(&params.asset_id);
+                for tex in params.textures.iter().skip(existing_texs) {
+                    let has_img = if tex.image_index < existing_imgs {
+                        existing_entry
+                            .and_then(|e| e.images.get(tex.image_index))
+                            .is_some_and(Option::is_some)
+                    } else {
+                        new_images
+                            .get(tex.image_index - existing_imgs)
+                            .is_some_and(Option::is_some)
+                    };
+                    let uploaded_tex = if has_img {
+                        Some(UploadedModelTexture {
                             image_index: tex.image_index,
-                            sampler,
+                            sampler: make_model3d_sampler(&mut *ctx, tex.sampler)?,
                         })
-                } else {
-                    None
-                };
-                uploaded_textures.push(uploaded_tex);
+                    } else {
+                        None
+                    };
+                    new_textures.push(uploaded_tex);
+                }
+                if needs_full {
+                    assets_map.insert(
+                        params.asset_id,
+                        UploadedModelAsset {
+                            primitives: new_primitives,
+                            images: new_images,
+                            textures: new_textures,
+                            gpu_bytes: total_asset_bytes,
+                        },
+                    );
+                } else if let Some(entry) = assets_map.get_mut(&params.asset_id) {
+                    entry.primitives.extend(new_primitives);
+                    entry.images.extend(new_images);
+                    entry.textures.extend(new_textures);
+                    entry.gpu_bytes = total_asset_bytes;
+                }
             }
-
-            self.uploaded_assets.insert(
-                params.asset_id,
-                UploadedModelAsset {
-                    primitives: uploaded_prims,
-                    images: uploaded_images,
-                    textures: uploaded_textures,
-                },
-            );
         }
 
-        let Some(uploaded_asset) = self.uploaded_assets.get(&params.asset_id) else {
+        let assets_guard = self.uploaded_assets.0.borrow();
+        let Some(uploaded_asset) = assets_guard.get(&params.asset_id) else {
             return Ok(None);
         };
         let uploaded = &uploaded_asset.primitives;
@@ -677,7 +844,7 @@ fn sampler_desc_for_spec(spec: Model3dSamplerSpec) -> SamplerDesc<'static> {
     }
 }
 
-fn make_model3d_sampler(
+pub(crate) fn make_model3d_sampler(
     ctx: &mut dyn ContextApi,
     spec: Model3dSamplerSpec,
 ) -> Result<AnyResourceHandle, String> {
@@ -798,7 +965,7 @@ fn upload_rgba_mip(
     .map_err(|e| format!("model3d texture mip {mip_level} upload failed: {e:?}"))
 }
 
-fn upload_rgba_texture_with_mipmaps(
+pub(crate) fn upload_rgba_texture_with_mipmaps(
     ctx: &mut dyn ContextApi,
     img: Model3dImageData<'_>,
 ) -> Result<UploadedModelImage, String> {
@@ -853,7 +1020,7 @@ fn upload_rgba_texture_with_mipmaps(
     })
 }
 
-fn make_solid_1x1_texture(
+pub(crate) fn make_solid_1x1_texture(
     ctx: &mut dyn ContextApi,
     rgba: [u8; 4],
     label: &str,
@@ -891,7 +1058,7 @@ fn make_solid_1x1_texture(
     Ok((tex, view))
 }
 
-fn ensure_depth_target(
+pub(crate) fn ensure_depth_target(
     ctx: &mut dyn ContextApi,
     slot: &mut Option<RetainedDepthTarget>,
     width: u32,

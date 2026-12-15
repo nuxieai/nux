@@ -20,8 +20,11 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // (62001–62003). Keyed lists add KeyedRowArtboard (60003), and spring
     // easings SpringInterpolator (60004), transitions PropertyTransition
     // (60005), AnimationFollow (60006), DragSource (60007), ScriptInputImage
-    // (60008), and ScriptInputVideo (60009).
-    assert_eq!(DEFINITIONS.len(), 382);
+    // (60008), and ScriptInputVideo (60009). Declarative GPU shaders and native
+    // 3D models add ShaderDrawable..Model3d (63000–63014), and procedural Luau
+    // 3D scenes add Scene3d (63100), Scene3dEventSlot (63101),
+    // ScriptInputModel3d (63102), and ScriptInputMaterial3d (63103).
+    assert_eq!(DEFINITIONS.len(), 401);
     assert!(definition_by_name("Folder").is_none());
     assert!(definition_by_type_key(102).is_none());
     assert_eq!(
@@ -70,7 +73,10 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // TextValueRun's pressable (60050) is a Nuxie augmentation.
     // PropertyTransition's endEvent (60051) and StateMachineLayer's
     // blendMode, mixValue, and mixInputId (60052 to 60054) add four more.
-    assert_eq!(runtime_property_count, 868);
+    // Declarative GPU shaders and Model3d (63000–63073) add 59, and Scene3d,
+    // Scene3dEventSlot, ScriptInputModel3d, and ScriptInputMaterial3d
+    // (63100–63112) add 12 more.
+    assert_eq!(runtime_property_count, 939);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -83,8 +89,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // visibility, which holds), BoxGradient's 9, BoxPaint's 4 and BoxShadow's
     // spread.
     // LiveFlight's progress, pathX, pathY, fade, four corners and seven shadow
-    // controls add 15; text limits do not animate.
-    assert_eq!(animatable_property_count, 328);
+    // controls add 15; text limits do not animate. Declarative GPU shaders and
+    // Model3d add 33, and Scene3d's paused, timeScale, and exposure add 3.
+    assert_eq!(animatable_property_count, 364);
 
     let grouped_property_count = DEFINITIONS
         .iter()
@@ -122,7 +129,10 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // ScriptInputImage and ScriptInputVideo's two (60048, 60049), and
     // TextValueRun's pressable (60050), PropertyTransition's endEvent (60051),
     // and StateMachineLayer's blendMode, mixValue, and mixInputId (60052 to 60054).
-    assert_eq!(described_property_count, 624);
+    // Declarative GPU shaders and Model3d add 40 described properties, and
+    // Scene3d, Scene3dEventSlot, ScriptInputModel3d, and ScriptInputMaterial3d
+    // add 12 more.
+    assert_eq!(described_property_count, 676);
 }
 
 #[test]
@@ -1383,6 +1393,145 @@ fn script_input_image_and_video_definitions_match_schema() {
         assert_eq!(asset_id.name, "assetId");
         assert_eq!(asset_id.runtime_type, FieldKind::Uint);
         assert_eq!(asset_id.declared_type, "Id");
+        assert_eq!(
+            asset_id.stored_field_initializer(),
+            Some(StoredFieldInitializer::Uint(u64::from(u32::MAX)))
+        );
+        assert!(object_supports_property(type_key, prop_key));
+        assert_eq!(
+            core_registry_field_kind_by_property_key(prop_key),
+            Some(CoreRegistryFieldKind::Uint)
+        );
+    }
+}
+
+#[test]
+fn scene3d_definitions_match_schema() {
+    let scene3d = definition_by_type_key(63100).expect("Scene3d");
+    assert_eq!(scene3d.name, "Scene3d");
+    assert_eq!(scene3d.runtime_parent, Some("Drawable"));
+    assert!(scene3d.is_a("Drawable"));
+    assert!(scene3d.is_a("Component"));
+    assert!(object_supports_property(63100, 4)); // inherited Component.name
+
+    let script_asset_id = scene3d.property_by_key(63100).expect("scriptAssetId");
+    assert_eq!(script_asset_id.name, "scriptAssetId");
+    assert_eq!(script_asset_id.declared_type, "Id");
+    assert_eq!(script_asset_id.runtime_type, FieldKind::Uint);
+    assert!(nux_schema::is_id_property_key(63100));
+    assert_eq!(
+        script_asset_id.stored_field_initializer(),
+        Some(StoredFieldInitializer::Uint(u64::from(u32::MAX)))
+    );
+
+    let expected_props: [(u16, &str, FieldKind, StoredFieldInitializer, bool, bool); 8] = [
+        (
+            63101,
+            "paused",
+            FieldKind::Bool,
+            StoredFieldInitializer::Bool(false),
+            true,
+            true,
+        ),
+        (
+            63102,
+            "timeScale",
+            FieldKind::Double,
+            StoredFieldInitializer::Double(1.0),
+            true,
+            true,
+        ),
+        (
+            63103,
+            "environmentPreset",
+            FieldKind::Uint,
+            StoredFieldInitializer::Uint(0),
+            true,
+            false,
+        ),
+        (
+            63104,
+            "exposure",
+            FieldKind::Double,
+            StoredFieldInitializer::Double(1.0),
+            true,
+            true,
+        ),
+        (
+            63105,
+            "toneMapping",
+            FieldKind::Uint,
+            StoredFieldInitializer::Uint(0),
+            true,
+            false,
+        ),
+        (
+            63106,
+            "shadowMode",
+            FieldKind::Uint,
+            StoredFieldInitializer::Uint(0),
+            true,
+            false,
+        ),
+        (
+            63107,
+            "resolutionScale",
+            FieldKind::Double,
+            StoredFieldInitializer::Double(1.0),
+            true,
+            false,
+        ),
+        (
+            63108,
+            "reduceMotionPolicy",
+            FieldKind::Uint,
+            StoredFieldInitializer::Uint(0),
+            true,
+            false,
+        ),
+    ];
+    for (key, name, kind, init, bindable, animates) in expected_props {
+        let prop = scene3d.property_by_key(key).expect(name);
+        assert_eq!(prop.name, name);
+        assert_eq!(prop.runtime_type, kind);
+        assert_eq!(prop.stored_field_initializer(), Some(init));
+        assert_eq!(prop.bindable, bindable);
+        assert_eq!(prop.animates, animates);
+        assert!(object_supports_property(63100, key));
+        assert_eq!(
+            core_registry_field_kind_by_property_key(key),
+            CoreRegistryFieldKind::from_field_kind(kind)
+        );
+    }
+
+    let event_slot = definition_by_type_key(63101).expect("Scene3dEventSlot");
+    assert_eq!(event_slot.name, "Scene3dEventSlot");
+    assert_eq!(event_slot.runtime_parent, Some("Component"));
+    assert!(object_supports_property(63101, 4));
+    let payload_kind = event_slot.property_by_key(63110).expect("payloadKind");
+    assert_eq!(payload_kind.name, "payloadKind");
+    assert_eq!(payload_kind.runtime_type, FieldKind::Uint);
+    assert_eq!(
+        payload_kind.stored_field_initializer(),
+        Some(StoredFieldInitializer::Uint(0))
+    );
+    assert_eq!(
+        core_registry_field_kind_by_property_key(63110),
+        Some(CoreRegistryFieldKind::Uint)
+    );
+
+    for (type_key, name, prop_key) in [
+        (63102, "ScriptInputModel3d", 63111),
+        (63103, "ScriptInputMaterial3d", 63112),
+    ] {
+        let def = definition_by_type_key(type_key).expect(name);
+        assert_eq!(def.name, name);
+        assert_eq!(def.runtime_parent, Some("CustomProperty"));
+        let asset_id = def.property_by_key(prop_key).expect("assetId");
+        assert_eq!(asset_id.name, "assetId");
+        assert_eq!(asset_id.declared_type, "Id");
+        assert_eq!(asset_id.runtime_type, FieldKind::Uint);
+        assert!(nux_schema::is_id_property_key(prop_key));
         assert_eq!(
             asset_id.stored_field_initializer(),
             Some(StoredFieldInitializer::Uint(u64::from(u32::MAX)))

@@ -217,6 +217,9 @@ pub struct VideoEntry {
     pub has_first_frame: bool,
     pub frame_pts: f64,
     pub frame_image: Option<Rc<dyn RenderImage>>,
+    /// Monotonic counter incremented on every accepted host frame (even when the
+    /// host recycles a ring of `RenderImage` textures with repeating identities).
+    pub frame_revision: u64,
     pub pending_actions: Vec<VideoDecoderAction>,
     pub events: VecDeque<EngineVideoEvent>,
     pub media_event_mask: u32,
@@ -269,6 +272,7 @@ impl VideoEntry {
             has_first_frame: false,
             frame_pts: 0.0,
             frame_image: None,
+            frame_revision: 0,
             pending_actions: Vec::new(),
             events: VecDeque::new(),
             media_event_mask: 0,
@@ -469,6 +473,17 @@ impl VideoTable {
         self.assets.get(&asset_id)
     }
 
+    /// Look up the monotonic frame revision for video `id`, distinguishing
+    /// newly presented frames even when a hardware texture ring recycles
+    /// `RenderImage::image_identity()`.
+    #[inline]
+    pub fn frame_revision(&self, id: VideoId) -> u64 {
+        self.videos
+            .get(id.as_usize())
+            .filter(|v| v.alive)
+            .map_or(0, |v| v.frame_revision)
+    }
+
     /// Look up the current decoded frame (or poster) for a dedicated video
     /// playback instance `id` (for `ShaderInputVideo`).
     pub fn render_image_for_video(&self, id: VideoId) -> Option<&dyn RenderImage> {
@@ -533,9 +548,14 @@ impl VideoTable {
     }
 
     pub fn alloc_video(&mut self, node: NodeIdx) -> VideoId {
-        let entry = VideoEntry::new(node);
+        let mut entry = VideoEntry::new(node);
         if let Some(reused) = self.free_videos.pop() {
             if let Some(slot) = self.videos.get_mut(reused.as_usize()) {
+                // Preserve monotonically increasing generations across slot reuse so
+                // late host decoder frames from a retired video cannot match the new slot.
+                entry.seek_generation = slot.seek_generation.saturating_add(1);
+                entry.decoder_generation = slot.decoder_generation.saturating_add(1);
+                entry.source_generation = slot.source_generation.saturating_add(1);
                 *slot = entry;
             }
             reused
@@ -733,6 +753,7 @@ impl VideoTable {
             return false;
         };
         v.frame_image = Some(image);
+        v.frame_revision = v.frame_revision.wrapping_add(1);
         v.frame_pts = pts;
         if let Some(dur) = duration
             && dur.is_finite()
@@ -1385,6 +1406,7 @@ impl VideoTable {
         let was_first = !v.has_first_frame;
         let was_seeking = v.state == VideoPlaybackState::Seeking;
         v.frame_image = Some(image);
+        v.frame_revision = v.frame_revision.wrapping_add(1);
         v.frame_pts = pts;
         v.has_first_frame = true;
         if v.wants_play() || was_seeking {

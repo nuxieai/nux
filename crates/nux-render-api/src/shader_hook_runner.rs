@@ -2210,6 +2210,7 @@ mod tests {
                     reads: vec!["extract".to_owned(), "blur_v".to_owned()],
                 },
             ],
+            material_flags: crate::nxif::Material3dFlags::default(),
         };
 
         // 1000x1000 base:
@@ -2444,6 +2445,7 @@ mod tests {
                     reads: vec![],
                 },
             ],
+            material_flags: crate::nxif::Material3dFlags::default(),
         };
         assert!(!iface.effective_uses_prev());
         // Single 100x100 surface (40_000 bytes), NOT ping-pong 80_000 bytes!
@@ -2492,6 +2494,7 @@ mod tests {
                     reads: vec!["sim".to_owned()],
                 },
             ],
+            material_flags: crate::nxif::Material3dFlags::default(),
         };
 
         assert!(iface.uses_feedback());
