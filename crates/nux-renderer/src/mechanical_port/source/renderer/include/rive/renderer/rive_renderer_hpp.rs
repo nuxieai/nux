@@ -256,6 +256,7 @@ pub struct ClipElement {
     pub stroke: Option<StrokeParams>,
     pub feather: f32,
     pub forceClosed: bool,
+    pub isEmpty: bool,
 }
 impl ClipElement {
     pub unsafe fn new(
@@ -284,6 +285,7 @@ impl ClipElement {
             stroke,
             feather,
             forceClosed: force_closed,
+            isEmpty: false,
         };
         unsafe {
             value.reset(
@@ -324,6 +326,7 @@ impl ClipElement {
         self.stroke = stroke;
         self.feather = feather;
         self.forceClosed = force_closed;
+        self.isEmpty = false;
     }
     pub fn isEquivalent(
         &self,

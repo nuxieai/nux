@@ -84,9 +84,29 @@ pub use native_webgl2::{WebGl2Factory, WebGl2Frame};
 pub use mechanical_port::webgl2::scratch_pass_browser_tests::run_scratch_pass_browser_tests;
 
 mod tessellation_relocation;
-pub(crate) use tessellation_relocation::relocate_tessellation_logically;
-#[cfg(test)]
-pub(crate) use tessellation_relocation::relocate_tessellation_logically_with_scratch;
+
+#[cfg(all(
+    feature = "with-rive-tools",
+    any(
+        feature = "native-vulkan-experimental",
+        feature = "native-webgpu-experimental",
+        feature = "native-webgl2-experimental",
+        all(
+            feature = "native-metal-experimental",
+            any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "tvos",
+                target_os = "visionos"
+            )
+        )
+    )
+))]
+#[doc(hidden)]
+pub fn verify_streaming_relocation_and_arena_invariants() {
+    mechanical_port::source::renderer::include::rive::renderer::trivial_block_allocator_hpp::verify_allocator_invariants();
+    mechanical_port::source::renderer::src::draw_cpp::verify_clockwise_atomic_split_relocation_and_clip_cull();
+}
 
 #[cfg(all(feature = "renderer-metal", test))]
 mod feather_lut;

@@ -1188,8 +1188,10 @@ use crate::mechanical_port::source::renderer::include::rive::renderer::rive_rend
     ClipElement, RenderState, RiveRenderer, StrokeParams,
 };
 use crate::mechanical_port::source::renderer::src::draw_cpp::{
-    make_clip_reset, make_image_mesh_draw, make_image_rect_draw, make_path_draw_from_source,
-    make_path_draw_from_source_with_clockwise_override,
+    make_clip_reset_value, make_image_mesh_draw_value, make_image_rect_draw_value,
+    make_path_draw_from_source_in_arena,
+    make_path_draw_from_source_with_clockwise_override_in_arena, ImageMeshDrawAllocation,
+    ImageRectDrawAllocation,
 };
 use nux_render_api::{
     Aabb, BlendMode, FillRule, Mat2D, RawPath, RenderPaintStyle, RenderPath as ApiRenderPath,
@@ -1355,33 +1357,44 @@ fn max_scale(m: Mat2D) -> f32 {
     result.max(0.0).sqrt()
 }
 const MATH_EPSILON: f32 = 1.0 / 4096.0;
-fn own_path(
-    mut owner: Box<crate::mechanical_port::source::renderer::src::draw_cpp::PathDrawAllocation>,
+#[inline]
+unsafe fn arena_own_image_rect(
+    context: *mut RenderContext,
+    owner: ImageRectDrawAllocation,
 ) -> DrawUniquePtr {
-    let draw = owner.draw_ptr();
-    unsafe { DrawUniquePtr::from_owner(draw, owner) }
+    unsafe {
+        DrawUniquePtr::from_arena(
+            (&mut *context).perFrameAllocator(),
+            owner,
+            ImageRectDrawAllocation::draw_ptr,
+        )
+    }
 }
-fn own_image_rect(
-    mut owner: Box<
-        crate::mechanical_port::source::renderer::src::draw_cpp::ImageRectDrawAllocation,
-    >,
+#[inline]
+unsafe fn arena_own_image_mesh(
+    context: *mut RenderContext,
+    owner: ImageMeshDrawAllocation,
 ) -> DrawUniquePtr {
-    let draw = owner.draw_ptr();
-    unsafe { DrawUniquePtr::from_owner(draw, owner) }
+    unsafe {
+        DrawUniquePtr::from_arena(
+            (&mut *context).perFrameAllocator(),
+            owner,
+            ImageMeshDrawAllocation::draw_ptr,
+        )
+    }
 }
-fn own_image_mesh(
-    mut owner: Box<
-        crate::mechanical_port::source::renderer::src::draw_cpp::ImageMeshDrawAllocation,
-    >,
+#[inline]
+unsafe fn arena_own_clip(
+    context: *mut RenderContext,
+    owner: crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::ClipReset,
 ) -> DrawUniquePtr {
-    let draw = owner.draw_ptr();
-    unsafe { DrawUniquePtr::from_owner(draw, owner) }
-}
-fn own_clip(
-    mut owner: Box<crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::ClipReset>,
-) -> DrawUniquePtr {
-    let draw = core::ptr::addr_of_mut!(owner.base);
-    unsafe { DrawUniquePtr::from_owner(draw, owner) }
+    unsafe {
+        DrawUniquePtr::from_arena(
+            (&mut *context).perFrameAllocator(),
+            owner,
+            |clip| core::ptr::addr_of_mut!(clip.base),
+        )
+    }
 }
 fn invert_clockwise_path(
     path: &RiveRenderPath,
@@ -1629,6 +1642,7 @@ impl RiveRenderer {
         }
         for clip in self.m_clipStack.iter_mut() {
             clip.clipID = 0;
+            clip.isEmpty = false;
         }
     }
     pub unsafe fn clipRectImplSource(&mut self, mut rect: Aabb, original_path: &RiveRenderPath) {
@@ -1682,6 +1696,7 @@ impl RiveRenderer {
         force_closed: bool,
         bounds_out: Option<&mut gpu::IAABB>,
     ) {
+        unsafe { self.sync_frame_allocator_epoch() };
         if path.getBounds().is_empty_or_nan() {
             if let Some(bounds) = bounds_out {
                 *bounds = gpu::IAABB::default();
@@ -1748,6 +1763,13 @@ impl RiveRenderer {
                 )
             });
         } else {
+            if self.m_clipStack[height].isEmpty {
+                if let Some(bounds) = bounds_out {
+                    *bounds = gpu::IAABB::default();
+                }
+                self.current_state_mut().overallClipPixelBounds = gpu::IAABB::default();
+                return;
+            }
             if let Some(bounds) = bounds_out {
                 *bounds = self.m_clipStack[height].pixelBounds;
             }
@@ -1761,49 +1783,76 @@ impl RiveRenderer {
         }
         self.current_state_mut().clipStackHeight = height + 1;
     }
-    pub fn clipAndPushDrawSource(&mut self, mut draw: DrawUniquePtr) {
-        if draw.0.is_null() {
-            return;
+    pub fn clipAndPushDrawSource(&mut self, draw: DrawUniquePtr) -> bool {
+        self.clip_and_push_draw_inner(draw)
+    }
+
+    fn clip_and_push_draw_inner(&mut self, mut draw: DrawUniquePtr) -> bool {
+        // Scope guard mirrors source `AutoResetInternalDrawBatch`: always clears
+        // partially prepared arena-owned clip batches on every exit or unwind so
+        // frame teardown never resets the arena while batch owners remain live.
+        struct AutoResetInternalDrawBatch<'a>(&'a mut RiveRenderer);
+        impl Drop for AutoResetInternalDrawBatch<'_> {
+            fn drop(&mut self) {
+                self.0.m_internalDrawBatch.clear();
+            }
         }
-        if unsafe { self.m_context.as_ref() }.map_or(true, |c| {
+        let guard = AutoResetInternalDrawBatch(self);
+        if draw.0.is_null() {
+            return false;
+        }
+        if unsafe { guard.0.m_context.as_ref() }.map_or(true, |c| {
             c.isOutsideCurrentFrameExecutable(unsafe { &*draw.0 }.pixelBounds())
         }) {
-            return;
+            return false;
         }
         for _attempt in 0..2 {
             // Source AutoResetInternalDrawBatch starts every attempt empty and
             // clears clip updates and partial target pushes on scope exit.
-            self.m_internalDrawBatch.clear();
-            match unsafe { self.applyClipSource(draw.0) } {
+            guard.0.m_internalDrawBatch.clear();
+            match unsafe { guard.0.applyClipSource(draw.0) } {
                 ApplyClipResult::fullyClipped => {
-                    self.m_internalDrawBatch.clear();
-                    return;
+                    return false;
                 }
                 ApplyClipResult::failure => {
-                    unsafe { &mut *self.m_context }.logicalFlushExecutable();
+                    unsafe { &mut *guard.0.m_context }.logicalFlushExecutable();
                 }
                 ApplyClipResult::success => {
-                    self.m_internalDrawBatch.push(draw);
-                    let draw_count = self.m_internalDrawBatch.len();
+                    guard.0.m_internalDrawBatch.push(draw);
+                    let draw_count = guard.0.m_internalDrawBatch.len();
                     let ok = unsafe {
-                        (&mut *self.m_context)
-                            .pushDrawsExecutable(&mut self.m_internalDrawBatch, draw_count)
+                        (&mut *guard.0.m_context)
+                            .pushDrawsExecutable(&mut guard.0.m_internalDrawBatch, draw_count)
                     };
                     if ok {
-                        self.m_internalDrawBatch.clear();
-                        return;
+                        return true;
                     }
-                    unsafe { &mut *self.m_context }.logicalFlushExecutable();
-                    draw = self.m_internalDrawBatch.pop().unwrap();
+                    unsafe { &mut *guard.0.m_context }.logicalFlushExecutable();
+                    draw = guard.0.m_internalDrawBatch.pop().unwrap();
                 }
             }
             // Source AutoResetInternalDrawBatch clears only after the flush
             // has consumed any clip-update owners from this attempt.
-            self.m_internalDrawBatch.clear();
+            guard.0.m_internalDrawBatch.clear();
         }
         eprintln!(
             "RiveRenderer::clipAndPushDraw failed. The draw and/or clip stack are too complex."
         );
+        false
+    }
+
+    /// Pushes an arena-allocated draw and immediately rewinds the bump cursor
+    /// back to `mark` if the draw was rejected (e.g. clipped out by an empty
+    /// clip path), keeping rejected draws at zero net arena memory growth.
+    #[inline]
+    unsafe fn clip_and_push_arena_draw(
+        &mut self,
+        mark: crate::mechanical_port::source::renderer::include::rive::renderer::trivial_block_allocator_hpp::ArenaMark,
+        draw: DrawUniquePtr,
+    ) {
+        if !self.clipAndPushDrawSource(draw) {
+            unsafe { (&mut *self.m_context).perFrameAllocator().rewind_to(mark) };
+        }
     }
     pub unsafe fn applyClipSource(&mut self, draw: *mut gpu::Draw) -> ApplyClipResult {
         if draw.is_null() {
@@ -1841,9 +1890,9 @@ impl RiveRenderer {
             && current == 0
             && current_id != 0
         {
-            let reset=make_clip_reset(*unsafe{(&*self.m_context).getClipContentBounds(current_id)},current_id,gpu::DrawContents::none,crate::mechanical_port::source::renderer::include::rive::renderer::draw_hpp::ClipResetAction::clearPreviousClip);
+            let reset=make_clip_reset_value(*unsafe{(&*self.m_context).getClipContentBounds(current_id)},current_id,gpu::DrawContents::none,crate::mechanical_port::source::renderer::include::rive::renderer::draw_hpp::ClipResetAction::clearPreviousClip);
             if !unsafe { (&*self.m_context).isOutsideCurrentFrameExecutable(reset.pixelBounds()) } {
-                self.m_internalDrawBatch.push(own_clip(reset));
+                self.m_internalDrawBatch.push(unsafe { arena_own_clip(self.m_context, reset) });
             }
         }
         for i in start..height {
@@ -1870,8 +1919,8 @@ impl RiveRenderer {
                 rule = FillRule::Clockwise;
                 bounds = None;
             }
-            let owner = unsafe {
-                make_path_draw_from_source(
+            let ptr = unsafe {
+                make_path_draw_from_source_in_arena(
                     &mut *self.m_context,
                     clip.matrix,
                     None,
@@ -1883,11 +1932,20 @@ impl RiveRenderer {
                     bounds,
                 )
             };
-            let Some(owner) = owner else {
-                // Bounds were already validated: an empty clip excludes all draws.
+            let Some(ptr) = ptr else {
+                // Bounds were already validated: an empty clip excludes all draws
+                // under every active render state sharing this clip entry, as well
+                // as future save/restore scopes that reuse this `ClipElement`.
+                clip.isEmpty = true;
+                for state in self.m_renderStateStack.iter_mut().rev() {
+                    if state.clipStackHeight <= i {
+                        break;
+                    }
+                    state.overallClipPixelBounds = gpu::IAABB::default();
+                }
                 return ApplyClipResult::fullyClipped;
             };
-            let draw_bounds = *owner.draw.pixelBounds();
+            let draw_bounds = *unsafe { (&*ptr.0).pixelBounds() };
             let outer = if current != 0 {
                 *unsafe { (&*self.m_context).getTightenedClipBounds(current) }
             } else {
@@ -1908,8 +1966,7 @@ impl RiveRenderer {
                 return ApplyClipResult::failure;
             }
             clip.clipID = id;
-            let contents = owner.draw.combinedDrawContents();
-            let mut ptr = own_path(owner);
+            let contents = unsafe { (&*ptr.0).combinedDrawContents() };
             unsafe {
                 (&mut *ptr.0).setClipID(id);
                 if !(&*self.m_context).isOutsideCurrentFrameExecutable(&draw_bounds) {
@@ -1918,11 +1975,11 @@ impl RiveRenderer {
             }
             if current != 0 && interlock == gpu::InterlockMode::depthStencil {
                 let reset_bounds = *unsafe { (&*self.m_context).getClipContentBounds(current) };
-                let reset=make_clip_reset(reset_bounds,current,contents,crate::mechanical_port::source::renderer::include::rive::renderer::draw_hpp::ClipResetAction::intersectPreviousClip);
+                let reset=make_clip_reset_value(reset_bounds,current,contents,crate::mechanical_port::source::renderer::include::rive::renderer::draw_hpp::ClipResetAction::intersectPreviousClip);
                 if !unsafe {
                     (&*self.m_context).isOutsideCurrentFrameExecutable(reset.pixelBounds())
                 } {
-                    self.m_internalDrawBatch.push(own_clip(reset));
+                    self.m_internalDrawBatch.push(unsafe { arena_own_clip(self.m_context, reset) });
                 }
             }
             current = id;
@@ -2006,7 +2063,13 @@ impl RendererContract for RiveRenderer {
         debug_assert!(!uv.get().is_null());
         debug_assert!(!indices.get().is_null());
         let Some(instances) = instances else { return };
-        if instances.borrow().count() == 0 || self.current_state().overallClipPixelBounds.empty() {
+        if instances.borrow().count() == 0
+            || self.current_state().overallClipPixelBounds.empty()
+            || unsafe {
+                (&*self.m_context)
+                    .isOutsideCurrentFrameExecutable(&self.current_state().overallClipPixelBounds)
+            }
+        {
             return;
         }
         let state = self.current_state();
@@ -2016,8 +2079,13 @@ impl RendererContract for RiveRenderer {
         if unsafe { (&*self.m_context).frameInterlockMode() } == gpu::InterlockMode::atomics {
             let data = instances.borrow();
             for instance in data.instance_data() {
+                if self.current_state().overallClipPixelBounds.empty() {
+                    break;
+                }
+                unsafe { self.sync_frame_allocator_epoch() };
+                let mark = unsafe { (&mut *self.m_context).perFrameAllocator().mark() };
                 let mut draw = unsafe {
-                    make_image_mesh_draw(
+                    make_image_mesh_draw_value(
                         FULLSCREEN_PIXEL_BOUNDS,
                         mul(matrix, instance.transform),
                         BlendMode::SrcOver,
@@ -2046,11 +2114,14 @@ impl RendererContract for RiveRenderer {
                 };
                 draw.draw.uv_translate = instance.uv_translate;
                 draw.draw.uv_scale = instance.uv_scale;
-                self.clipAndPushDrawSource(own_image_mesh(draw));
+                let ptr = unsafe { arena_own_image_mesh(self.m_context, draw) };
+                unsafe { self.clip_and_push_arena_draw(mark, ptr) };
             }
         } else {
+            unsafe { self.sync_frame_allocator_epoch() };
+            let mark = unsafe { (&mut *self.m_context).perFrameAllocator().mark() };
             let mut draw = unsafe {
-                make_image_mesh_draw(
+                make_image_mesh_draw_value(
                     FULLSCREEN_PIXEL_BOUNDS,
                     matrix,
                     BlendMode::SrcOver,
@@ -2079,7 +2150,8 @@ impl RendererContract for RiveRenderer {
             }
             draw.draw.instances = Some(instances.clone());
             draw.draw.modulated_opacity = opacity;
-            self.clipAndPushDrawSource(own_image_mesh(draw));
+            let ptr = unsafe { arena_own_image_mesh(self.m_context, draw) };
+            unsafe { self.clip_and_push_arena_draw(mark, ptr) };
         }
     }
     fn save(&mut self) {
@@ -2236,28 +2308,40 @@ impl RendererContract for RiveRenderer {
             } else {
                 0xffffffff
             };
-            self.clipAndPushDrawSource(own_image_rect(unsafe {
-                make_image_rect_draw(
-                    matrix.map_bounds(Aabb::new(0.0, 0.0, 1.0, 1.0)).round_out(),
-                    matrix,
-                    q.getBlendMode(),
-                    q.getAdditiveness(),
-                    super::draw_cpp::color_modulate(
-                        color,
-                        self.current_state().modulatedColor,
-                        self.current_state().modulatedOpacity,
-                    ),
-                    ref_rcp(q.getImageTexture()),
-                    ref_rcp(q.getGradient().cast_mut()),
-                    q.getImageSampler(),
-                    gpu::DrawContents::none,
-                    0,
-                    None,
-                    image_matrix,
-                    gradient_matrix,
-                    q.getInverseGradientTransform(),
-                )
-            }));
+            let pixel_bounds = matrix.map_bounds(Aabb::new(0.0, 0.0, 1.0, 1.0)).round_out();
+            let clipped_bounds = pixel_bounds.intersect(self.current_state().overallClipPixelBounds);
+            if !clipped_bounds.empty()
+                && !unsafe { (&*self.m_context).isOutsideCurrentFrameExecutable(&clipped_bounds) }
+            {
+                unsafe { self.sync_frame_allocator_epoch() };
+                let mark = unsafe { (&mut *self.m_context).perFrameAllocator().mark() };
+                let ptr = unsafe {
+                    arena_own_image_rect(
+                        self.m_context,
+                        make_image_rect_draw_value(
+                            pixel_bounds,
+                            matrix,
+                            q.getBlendMode(),
+                            q.getAdditiveness(),
+                            super::draw_cpp::color_modulate(
+                                color,
+                                self.current_state().modulatedColor,
+                                self.current_state().modulatedOpacity,
+                            ),
+                            ref_rcp(q.getImageTexture()),
+                            ref_rcp(q.getGradient().cast_mut()),
+                            q.getImageSampler(),
+                            gpu::DrawContents::none,
+                            0,
+                            None,
+                            image_matrix,
+                            gradient_matrix,
+                            q.getInverseGradientTransform(),
+                        ),
+                    )
+                };
+                unsafe { self.clip_and_push_arena_draw(mark, ptr) };
+            }
             self.restore();
             return;
         }
@@ -2273,12 +2357,15 @@ impl RendererContract for RiveRenderer {
             && !q.getIsStroked()
             && p.getFillRule() != FillRule::Clockwise
             && !frame.clockwiseFillOverride;
+        let clip_bounds = Some(self.current_state().overallClipPixelBounds);
         if q.getFeather() != 0.0 && !q.getIsStroked() {
             let matrix_max_scale = max_scale(self.current_state().matrix);
             if q.getFeather() * matrix_max_scale > 1.0 {
                 let softened = p.makeSoftenedCopyForFeathering(q.getFeather(), matrix_max_scale);
-                let owner = unsafe {
-                    make_path_draw_from_source_with_clockwise_override(
+                unsafe { self.sync_frame_allocator_epoch() };
+                let mark = unsafe { (&mut *self.m_context).perFrameAllocator().mark() };
+                let ptr = unsafe {
+                    make_path_draw_from_source_with_clockwise_override_in_arena(
                         &mut *self.m_context,
                         self.current_state().matrix,
                         image_matrix,
@@ -2288,18 +2375,21 @@ impl RendererContract for RiveRenderer {
                         self.current_state().modulatedOpacity,
                         self.current_state().modulatedColor,
                         None,
+                        clip_bounds,
                         clockwise_override_feather,
                     )
                 };
-                if let Some(owner) = owner {
-                    self.clipAndPushDrawSource(own_path(owner));
+                if let Some(ptr) = ptr {
+                    unsafe { self.clip_and_push_arena_draw(mark, ptr) };
                 }
                 return;
             }
         }
         let path_owner = unsafe { ref_rcp(path.cast::<RiveRenderPath>()) };
-        let owner = unsafe {
-            make_path_draw_from_source_with_clockwise_override(
+        unsafe { self.sync_frame_allocator_epoch() };
+        let mark = unsafe { (&mut *self.m_context).perFrameAllocator().mark() };
+        let ptr = unsafe {
+            make_path_draw_from_source_with_clockwise_override_in_arena(
                 &mut *self.m_context,
                 self.current_state().matrix,
                 image_matrix,
@@ -2309,11 +2399,12 @@ impl RendererContract for RiveRenderer {
                 self.current_state().modulatedOpacity,
                 self.current_state().modulatedColor,
                 None,
+                clip_bounds,
                 clockwise_override_feather,
             )
         };
-        if let Some(owner) = owner {
-            self.clipAndPushDrawSource(own_path(owner));
+        if let Some(ptr) = ptr {
+            unsafe { self.clip_and_push_arena_draw(mark, ptr) };
         }
     }
     unsafe fn clipPath(&mut self, path: *mut RenderPath) {
@@ -2402,28 +2493,39 @@ impl RendererContract for RiveRenderer {
                 .matrix
                 .map_bounds(Aabb::new(0.0, 0.0, 1.0, 1.0))
                 .round_out();
-            self.clipAndPushDrawSource(own_image_rect(unsafe {
-                make_image_rect_draw(
-                    b,
-                    self.current_state().matrix,
-                    blend,
-                    additiveness,
-                    super::draw_cpp::color_modulate(
-                        0xffffffff,
-                        self.current_state().modulatedColor,
-                        final_opacity,
-                    ),
-                    texture,
-                    rcp::new(),
-                    sampler,
-                    gpu::DrawContents::none,
-                    0,
-                    None,
-                    Mat2D::IDENTITY,
-                    Mat2D::IDENTITY,
-                    Mat2D::IDENTITY,
-                )
-            }));
+            let clipped = b.intersect(clip_bounds);
+            if !clipped.empty()
+                && !unsafe { (&*self.m_context).isOutsideCurrentFrameExecutable(&clipped) }
+            {
+                unsafe { self.sync_frame_allocator_epoch() };
+                let mark = unsafe { (&mut *self.m_context).perFrameAllocator().mark() };
+                let ptr = unsafe {
+                    arena_own_image_rect(
+                        self.m_context,
+                        make_image_rect_draw_value(
+                            b,
+                            self.current_state().matrix,
+                            blend,
+                            additiveness,
+                            super::draw_cpp::color_modulate(
+                                0xffffffff,
+                                self.current_state().modulatedColor,
+                                final_opacity,
+                            ),
+                            texture,
+                            rcp::new(),
+                            sampler,
+                            gpu::DrawContents::none,
+                            0,
+                            None,
+                            Mat2D::IDENTITY,
+                            Mat2D::IDENTITY,
+                            Mat2D::IDENTITY,
+                        ),
+                    )
+                };
+                unsafe { self.clip_and_push_arena_draw(mark, ptr) };
+            }
         } else {
             if self.m_unitRectPath.is_none() {
                 *self.m_unitRectPath = Some(make_rcp(RiveRenderPath::default));
@@ -2497,6 +2599,10 @@ impl RendererContract for RiveRenderer {
             || uv.get().is_null()
             || indices.get().is_null()
             || self.current_state().overallClipPixelBounds.empty()
+            || unsafe {
+                (&*self.m_context)
+                    .isOutsideCurrentFrameExecutable(&self.current_state().overallClipPixelBounds)
+            }
         {
             return;
         }
@@ -2507,30 +2613,38 @@ impl RendererContract for RiveRenderer {
             return;
         }
         let final_opacity = (opacity * self.current_state().modulatedOpacity).max(0.0);
-        self.clipAndPushDrawSource(own_image_mesh(unsafe {
-            make_image_mesh_draw(
-                FULLSCREEN_PIXEL_BOUNDS,
-                self.current_state().matrix,
-                blend,
-                additiveness,
-                super::draw_cpp::color_modulate(
-                    0xffffffff,
-                    self.current_state().modulatedColor,
-                    final_opacity,
+        unsafe { self.sync_frame_allocator_epoch() };
+        let mark = unsafe { (&mut *self.m_context).perFrameAllocator().mark() };
+        let ptr = unsafe {
+            arena_own_image_mesh(
+                self.m_context,
+                make_image_mesh_draw_value(
+                    FULLSCREEN_PIXEL_BOUNDS,
+                    self.current_state().matrix,
+                    blend,
+                    additiveness,
+                    super::draw_cpp::color_modulate(
+                        0xffffffff,
+                        self.current_state().modulatedColor,
+                        final_opacity,
+                    ),
+                    texture,
+                    sampler,
+                    gpu::DrawContents::none,
+                    0,
+                    None,
+                    crate::mechanical_port::source::include::rive::refcnt_hpp::static_rcp_cast(
+                        vertices,
+                    ),
+                    crate::mechanical_port::source::include::rive::refcnt_hpp::static_rcp_cast(uv),
+                    crate::mechanical_port::source::include::rive::refcnt_hpp::static_rcp_cast(
+                        indices,
+                    ),
+                    index_count,
                 ),
-                texture,
-                sampler,
-                gpu::DrawContents::none,
-                0,
-                None,
-                crate::mechanical_port::source::include::rive::refcnt_hpp::static_rcp_cast(
-                    vertices,
-                ),
-                crate::mechanical_port::source::include::rive::refcnt_hpp::static_rcp_cast(uv),
-                crate::mechanical_port::source::include::rive::refcnt_hpp::static_rcp_cast(indices),
-                index_count,
             )
-        }));
+        };
+        unsafe { self.clip_and_push_arena_draw(mark, ptr) };
     }
     fn modulateOpacity(&mut self, opacity: f32) {
         let current = self.current_state().modulatedOpacity;

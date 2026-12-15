@@ -5392,6 +5392,17 @@ impl RenderContext {
         #[cfg(debug_assertions)]
         debug_assert!(!self.m_did_begin_frame);
         self.resetContainers();
+        if let Some(flush) = self.m_logical_flushes.first_mut() {
+            flush.m_draw_list.release_storage();
+        }
+        if let Some(allocator) = self.m_per_frame_allocator.as_mut() {
+            allocator.release_storage();
+        }
+        self.m_num_chops_allocator.release_storage();
+        self.m_chop_vertices_allocator.release_storage();
+        self.m_tangent_pairs_allocator.release_storage();
+        self.m_polar_segment_counts_allocator.release_storage();
+        self.m_parametric_segment_counts_allocator.release_storage();
         self.setResourceSizes(ResourceAllocationCounts::default(), false);
         self.m_max_recent_resource_requirements = ResourceAllocationCounts::default();
         self.m_last_resource_trim_time_in_seconds = self.m_impl.contract().secondsNow();
@@ -7661,18 +7672,16 @@ impl LogicalFlush {
         max_z_index: i16,
         has_dst_blend_barriers: bool,
     ) {
-        let context = unsafe { self.m_ctx.as_mut() };
         debug_assert_eq!(self.m_pending_barriers, gpu::BarrierFlags::none);
-        if context.frameInterlockMode() == gpu::InterlockMode::atomics
-            && features.atomicPLSInitNeedsDraw
-        {
+        let frame_interlock = unsafe { self.m_ctx.as_ref() }.frameInterlockMode();
+        if frame_interlock == gpu::InterlockMode::atomics && features.atomicPLSInitNeedsDraw {
             self.m_draw_list.push_back(gpu::DrawBatch::new(
                 gpu::DrawType::renderPassInitialize, self.m_baseline_shader_misc_flags,
                 gpu::DrawContents::none, 1, 0, nux_render_api::BlendMode::SrcOver,
                 crate::mechanical_port::source::include::rive::shapes::paint::image_sampler_hpp::ImageSampler::LinearClamp(),
                 gpu::BarrierFlags::none,
             ));
-        } else if context.frameInterlockMode() == gpu::InterlockMode::depthStencil
+        } else if frame_interlock == gpu::InterlockMode::depthStencil
             && self.m_flush_desc.colorLoadAction == gpu::LoadAction::preserveRenderTarget
             && features.msaaColorPreserveNeedsDraw
             && self.m_flush_desc.msaaSampleCount > 1
@@ -7698,7 +7707,7 @@ impl LogicalFlush {
                 gpu::BarrierFlags::plsAtomic | gpu::BarrierFlags::drawBatchBreak,
             ),
             gpu::InterlockMode::clockwiseAtomic => {
-                if context
+                if unsafe { self.m_ctx.as_ref() }
                     .m_indirect_draw_list
                     .first()
                     .map_or(true, |entry| entry.sortKey >= 0)
@@ -7724,7 +7733,22 @@ impl LogicalFlush {
                     & (1u32 << (DEPTH_Z_INDEX_BIT_COUNT - 1)))
                     != 0
         );
-        let entries = context.m_indirect_draw_list.clone();
+        // Temporarily move the sorted list out so no `&mut RenderContext` borrow
+        // spans `draw.pushToRenderContext(...)`, then restore via fresh reborrow.
+        struct RestoreIndirectDrawList {
+            ctx: NonNull<RenderContext>,
+            entries: Vec<DrawSortEntry>,
+        }
+        impl Drop for RestoreIndirectDrawList {
+            fn drop(&mut self) {
+                unsafe { self.ctx.as_mut() }.m_indirect_draw_list =
+                    core::mem::take(&mut self.entries);
+            }
+        }
+        let entries_guard = RestoreIndirectDrawList {
+            ctx: self.m_ctx,
+            entries: core::mem::take(&mut unsafe { self.m_ctx.as_mut() }.m_indirect_draw_list),
+        };
         let mut prior: Option<i64> = None;
         let mut last_dst_blend_group = 0i16;
         let mut first_dst_blend_batch: *mut gpu::DrawBatch = core::ptr::null_mut();
@@ -7733,7 +7757,7 @@ impl LogicalFlush {
         let mut first_cwa_clip_batch: *mut gpu::DrawBatch = core::ptr::null_mut();
         let mut has_cwa_clip_read_barrier = false;
         let mut current_group_has_cwa_clip_update = false;
-        for entry in entries {
+        for &entry in &entries_guard.entries {
             let signed_key = entry.sortKey;
             debug_assert!(prior.map_or(true, |previous| signed_key >= previous));
             let key = signed_key.unsigned_abs();
@@ -7766,9 +7790,10 @@ impl LogicalFlush {
                 draw.blendMode() != nux_render_api::BlendMode::SrcOver,
                 draw.hasAdvancedBlend()
             );
+            let base_group_contents =
+                unsafe { self.m_ctx.as_ref() }.m_base_draw_group_contents[base_group as usize];
             debug_assert!(
-                (context.m_base_draw_group_contents[base_group as usize].0
-                    & draw.combinedDrawContents().0)
+                (base_group_contents.0 & draw.combinedDrawContents().0)
                     == draw.combinedDrawContents().0
             );
             if let Some(previous) = prior {
@@ -7810,9 +7835,7 @@ impl LogicalFlush {
             if has_dst_blend_barriers
                 && subpass == 0
                 && base_group != last_dst_blend_group
-                && (context.m_base_draw_group_contents[base_group as usize].0
-                    & gpu::DrawContents::advancedBlend.0)
-                    != 0
+                && (base_group_contents.0 & gpu::DrawContents::advancedBlend.0) != 0
             {
                 debug_assert!(base_group > last_dst_blend_group);
                 self.pushBarriersExecutable(
@@ -7896,6 +7919,7 @@ impl LogicalFlush {
                 }
             }
         }
+        drop(entries_guard);
     }
 
     unsafe fn addBatchToDstBarrierListExecutable(&mut self, batch: *mut gpu::DrawBatch) {
