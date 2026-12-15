@@ -671,6 +671,28 @@ impl Core {
         Ok(frame)
     }
 
+    /// [`Core::enter_lua_fixed`] when the callee is the running closure itself
+    /// (self-recursion): pulls `proto_id` from the caller frame it already
+    /// touches to save `savedpc`, avoiding function-arena and proto-table
+    /// lookups.
+    #[inline(always)]
+    pub(crate) fn enter_lua_fixed_self(
+        &mut self,
+        func: usize,
+        id: FnId,
+        proto: &Proto,
+        nargs: usize,
+        nresults: i32,
+        savedpc: usize,
+    ) -> VmResult<Frame> {
+        let proto_id = self
+            .exec
+            .frames
+            .last()
+            .map_or(ProtoId::default(), Frame::lua_proto);
+        self.enter_lua_fixed(func, (id, proto_id), proto, nargs, nresults, savedpc)
+    }
+
     /// `RETURN` from the plain Lua frame `done` to the plain Lua `caller`
     /// below it ([`Frames::pop_plain`] popped it): the `n` results at
     /// `first` move down to `done.func ..` by register moves, nil up to

@@ -132,7 +132,8 @@ fn abs(vm: &mut Core, args: Args) -> VmResult<usize> {
     ret_v(vm, map(v, f32::abs))
 }
 
-fn signf(v: f32) -> f32 {
+#[inline]
+pub(crate) fn signf(v: f32) -> f32 {
     if v > 0.0 {
         1.0
     } else if v < 0.0 {
@@ -147,7 +148,8 @@ fn sign(vm: &mut Core, args: Args) -> VmResult<usize> {
     ret_v(vm, map(v, signf))
 }
 
-fn clampf(v: f32, min: f32, max: f32) -> f32 {
+#[inline]
+pub(crate) fn clampf(v: f32, min: f32, max: f32) -> f32 {
     let r = if v < min { min } else { v };
     if r > max { max } else { r }
 }

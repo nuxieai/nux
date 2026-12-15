@@ -265,6 +265,10 @@ impl Core {
         roots.extend(self.tm_names().iter().map(|&s| Value::String(s)));
         roots.extend(self.type_names().iter().map(|&s| Value::String(s)));
         roots.extend(self.vec_keys.iter().map(|&s| Value::String(s)));
+        roots.push(Value::String(self.str_n));
+        roots.push(Value::String(self.str_hash));
+        roots.push(Value::String(self.str_true));
+        roots.push(Value::String(self.str_false));
         roots.extend(self.pinned.iter().copied());
         roots.extend(self.host_errors.iter().copied());
         if let Some(name) = self.namecall {

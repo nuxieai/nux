@@ -161,10 +161,11 @@ const _: () = {
     assert!(!std::mem::needs_drop::<Frame>());
 };
 
-/// A slot or count as a frame stores it.
-#[inline]
+/// A slot or count as a frame stores it (`Limits::max_stack_slots` is
+/// clamped below `u32::MAX` and bytecode lengths fit `u32`).
+#[inline(always)]
 fn narrow(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
+    n as u32
 }
 
 impl Frame {
@@ -307,12 +308,18 @@ pub struct Core {
     /// The metatable shared by all vectors (C++ `mt[LUA_TVECTOR]`), set by
     /// the vector library.
     pub(crate) vector_meta: Option<TableId>,
-    pub(crate) tm_names: Vec<StrId>,
+    pub(crate) tm_names: [StrId; TM_NAMES.len()],
     /// The interned type names, in `Value::type_index` order (GC roots).
-    type_names: Vec<StrId>,
+    pub(crate) type_names: [StrId; crate::value::TYPE_NAMES.len()],
     /// The 6 vector component keys (`x`, `X`, `y`, `Y`, `z`, `Z`), interned
     /// once and rooted so `GETTABLEKS` compares `StrId`s directly.
     pub(crate) vec_keys: [StrId; 6],
+    /// Well-known small strings interned once and rooted (`"n"`, `"#"`,
+    /// `"true"`, `"false"`).
+    pub(crate) str_n: StrId,
+    pub(crate) str_hash: StrId,
+    pub(crate) str_true: StrId,
+    pub(crate) str_false: StrId,
     /// The running thread and the main thread.
     pub(crate) current: ThreadId,
     pub(crate) main_thread: ThreadId,
@@ -388,18 +395,18 @@ impl Core {
         }
         let globals = heap.new_table(0, 32)?;
         let registry = heap.new_table(0, 4)?;
-        let mut tm_names = Vec::with_capacity(TM_NAMES.len());
-        for name in TM_NAMES {
-            tm_names.push(heap.intern(name.as_bytes())?);
+        let mut tm_names = [StrId::default(); TM_NAMES.len()];
+        for (slot, name) in tm_names.iter_mut().zip(TM_NAMES) {
+            *slot = heap.intern(name.as_bytes())?;
         }
         if let Some(&mode) = tm_names.get(Tm::Mode as usize) {
             heap.set_mode_key(mode);
         }
         // Interned once, so `type` and its fast body look a name up
         // (docs/luau-safe-vm-call-path.md, 4.2).
-        let mut type_names = Vec::with_capacity(crate::value::TYPE_NAMES.len());
-        for name in crate::value::TYPE_NAMES {
-            type_names.push(heap.intern(name.as_bytes())?);
+        let mut type_names = [StrId::default(); crate::value::TYPE_NAMES.len()];
+        for (slot, name) in type_names.iter_mut().zip(crate::value::TYPE_NAMES) {
+            *slot = heap.intern(name.as_bytes())?;
         }
         let vec_keys = [
             heap.intern(b"x")?,
@@ -409,6 +416,10 @@ impl Core {
             heap.intern(b"z")?,
             heap.intern(b"Z")?,
         ];
+        let str_n = heap.intern(b"n")?;
+        let str_hash = heap.intern(b"#")?;
+        let str_true = heap.intern(b"true")?;
+        let str_false = heap.intern(b"false")?;
         // The main thread's initial stack, an external buffer like every
         // thread stack (budget.rs, rule 4).
         heap.charge_external(INITIAL_STACK.saturating_mul(16))?;
@@ -433,6 +444,10 @@ impl Core {
             tm_names,
             type_names,
             vec_keys,
+            str_n,
+            str_hash,
+            str_true,
+            str_false,
             current: main_thread,
             main_thread,
             frameless: 0,
@@ -1024,8 +1039,10 @@ impl Core {
     }
 
     /// C++ `VM_INTERRUPT`: asks the host's interrupt, if it has one, and
-    /// raises its error.
-    #[inline]
+    /// raises its error. Kept out of line so every interrupt site in the
+    /// dispatch loop costs a single branch when disabled.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn interrupt(&mut self, host: &mut dyn Dispatch) -> VmResult<()> {
         if !self.interrupt_on {
             return Ok(());
@@ -1034,5 +1051,12 @@ impl Core {
             Ok(()) => Ok(()),
             Err(e) => Err(self.raise_host_error(e)),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn interrupt_at(&mut self, host: &mut dyn Dispatch, pc: usize) -> VmResult<()> {
+        self.exec.pc = pc;
+        self.interrupt(host)
     }
 }

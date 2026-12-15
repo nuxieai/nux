@@ -23,8 +23,8 @@
 
 use crate::heap::Heap;
 use crate::libs::{base, bit32, buffer, integer, math, string, table, vector};
-use crate::value::Value;
-use crate::vm::Core;
+use crate::value::{StrId, TableId, Value};
+use crate::vm::{Core, Tm};
 
 /// A fast body: the VM, the result register `ra` (the call's function
 /// slot), the results the call wants (`-1` for all), up to three
@@ -41,94 +41,142 @@ pub(crate) struct FastEntry {
     pub(crate) allocates: bool,
 }
 
+/// Out-of-line transcendental unary math builtins so external `libm` calls do
+/// not bloat `run_frames` or clobber its callee-saved FP registers.
+#[inline(never)]
+fn try_inline1_libm(id: u8, x: f64) -> Option<Value> {
+    let r = match id {
+        3 => x.acos(),
+        4 => x.asin(),
+        6 => x.atan(),
+        8 => x.cosh(),
+        9 => x.cos(),
+        11 => x.exp(),
+        16 => x.log10(),
+        17 => x.ln(),
+        23 => x.sinh(),
+        24 => x.sin(),
+        26 => x.tanh(),
+        27 => x.tan(),
+        _ => return None,
+    };
+    Some(Value::Number(r))
+}
+
+/// Out-of-line string-to-number parse for `FASTCALL1` `tonumber(s)`.
+#[inline(never)]
+fn tonumber_str(heap: &Heap, s: StrId) -> Value {
+    crate::num::str2d(heap.str_bytes(s)).map_or(Value::Nil, Value::Number)
+}
+
+/// Out-of-line `typeof(v)` when `v` may have a `__type` metatable field
+/// (`String`, `Vector`, or `Userdata`).
+#[inline(never)]
+fn typeof_with_meta(
+    a0: Value,
+    heap: &Heap,
+    type_names: &[StrId; 12],
+    tm_type: StrId,
+    string_meta: Option<TableId>,
+    vector_meta: Option<TableId>,
+) -> Value {
+    let mt = match a0 {
+        Value::String(_) => string_meta,
+        Value::Vector(_) => vector_meta,
+        Value::Userdata(id) => heap.userdata(id).meta,
+        _ => None,
+    };
+    if let Some(mt) = mt
+        && let Value::String(name) = heap.table(mt).get_str(tm_type)
+    {
+        return Value::String(name);
+    }
+    Value::String(type_names.get(a0.type_index()).copied().unwrap_or_default())
+}
+
+/// Out-of-line `getmetatable(v)` when `v` has a metatable.
+#[inline(never)]
+fn getmetatable_of(heap: &Heap, mt: TableId, tm_metatable: StrId) -> Value {
+    let protected = heap.table(mt).get_str(tm_metatable);
+    if protected.is_nil() {
+        Value::Table(mt)
+    } else {
+        protected
+    }
+}
+
 /// Pure 1-argument builtin fast path for `FASTCALL1`, executed inline inside
 /// the interpreter's register window without dropping `regs` or indirect calls.
 #[inline(always)]
-pub(crate) fn try_inline1(id: u8, a0: Value, heap: &Heap) -> Option<Value> {
+pub(crate) fn try_inline1(
+    id: u8,
+    a0: &Value,
+    heap: &Heap,
+    type_names: &[StrId; 12],
+    tm_names: &[StrId; 22],
+    string_meta: Option<TableId>,
+    vector_meta: Option<TableId>,
+) -> Option<Value> {
     match id {
-        // math unary
-        2 => match a0 {
+        // math unary (hardware instructions inline)
+        2 => match *a0 {
             Value::Number(x) => Some(Value::Number(x.abs())),
             _ => None,
         },
-        3 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.acos())),
-            _ => None,
-        },
-        4 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.asin())),
-            _ => None,
-        },
-        6 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.atan())),
-            _ => None,
-        },
-        7 => match a0 {
+        7 => match *a0 {
             Value::Number(x) => Some(Value::Number(x.ceil())),
             _ => None,
         },
-        8 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.cosh())),
-            _ => None,
-        },
-        9 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.cos())),
-            _ => None,
-        },
-        10 => match a0 {
+        10 => match *a0 {
             Value::Number(x) => Some(Value::Number(x / (std::f64::consts::PI / 180.0))),
             _ => None,
         },
-        11 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.exp())),
-            _ => None,
-        },
-        12 => match a0 {
+        12 => match *a0 {
             Value::Number(x) => Some(Value::Number(x.floor())),
             _ => None,
         },
-        16 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.log10())),
-            _ => None,
-        },
-        17 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.ln())),
-            _ => None,
-        },
-        22 => match a0 {
+        22 => match *a0 {
             Value::Number(x) => Some(Value::Number(x * (std::f64::consts::PI / 180.0))),
             _ => None,
         },
-        23 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.sinh())),
-            _ => None,
-        },
-        24 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.sin())),
-            _ => None,
-        },
-        25 => match a0 {
+        25 => match *a0 {
             Value::Number(x) => Some(Value::Number(x.sqrt())),
             _ => None,
         },
-        26 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.tanh())),
-            _ => None,
-        },
-        27 => match a0 {
-            Value::Number(x) => Some(Value::Number(x.tan())),
+        // math unary (libm transcendentals out of line)
+        3 | 4 | 6 | 8 | 9 | 11 | 16 | 17 | 23 | 24 | 26 | 27 => match *a0 {
+            Value::Number(x) => try_inline1_libm(id, x),
             _ => None,
         },
         // bit32 unary
-        30 => match a0 {
+        30 => match *a0 {
             Value::Number(x) => Some(Value::Number(f64::from(!bit32::num2unsigned(x)))),
             _ => None,
         },
-        43 => match a0 {
+        40 => Some(Value::String(
+            type_names.get(a0.type_index()).copied().unwrap_or_default(),
+        )),
+        43 => match *a0 {
             Value::String(s) => Some(Value::Number(heap.str_bytes(s).len() as f64)),
             _ => None,
         },
-        47 => match a0 {
+        44 => match *a0 {
+            Value::String(_) | Value::Vector(_) | Value::Userdata(_) => Some(typeof_with_meta(
+                *a0,
+                heap,
+                type_names,
+                tm_names.get(Tm::Type as usize).copied().unwrap_or_default(),
+                string_meta,
+                vector_meta,
+            )),
+            other => Some(Value::String(
+                type_names
+                    .get(other.type_index())
+                    .copied()
+                    .unwrap_or_default(),
+            )),
+        },
+        47 => match *a0 {
             Value::Number(x) => Some(Value::Number(if x > 0.0 {
                 1.0
             } else if x < 0.0 {
@@ -138,69 +186,107 @@ pub(crate) fn try_inline1(id: u8, a0: Value, heap: &Heap) -> Option<Value> {
             })),
             _ => None,
         },
-        48 => match a0 {
+        48 => match *a0 {
             Value::Number(x) => Some(Value::Number(x.round())),
             _ => None,
         },
-        55 => match a0 {
+        55 => match *a0 {
             Value::Number(x) => Some(Value::Number(f64::from(
                 bit32::num2unsigned(x).leading_zeros(),
             ))),
             _ => None,
         },
-        56 => match a0 {
+        56 => match *a0 {
             Value::Number(x) => Some(Value::Number(f64::from(
                 bit32::num2unsigned(x).trailing_zeros(),
             ))),
             _ => None,
         },
-        64 => match a0 {
+        58 => match *a0 {
+            Value::Table(t) => Some(Value::Number(heap.table(t).len() as f64)),
+            Value::String(s) => Some(Value::Number(heap.str_bytes(s).len() as f64)),
+            _ => None,
+        },
+        60 => {
+            let mt = match *a0 {
+                Value::Table(t) => heap.table(t).meta,
+                Value::String(_) => string_meta,
+                Value::Vector(_) => vector_meta,
+                Value::Userdata(id) => heap.userdata(id).meta,
+                _ => None,
+            };
+            Some(match mt {
+                None => Value::Nil,
+                Some(mt) => getmetatable_of(
+                    heap,
+                    mt,
+                    tm_names
+                        .get(Tm::Metatable as usize)
+                        .copied()
+                        .unwrap_or_default(),
+                ),
+            })
+        }
+        62 => match *a0 {
+            Value::Number(x) => Some(Value::Number(x)),
+            Value::String(s) => Some(tonumber_str(heap, s)),
+            _ => Some(Value::Nil),
+        },
+        64 => match *a0 {
             Value::Number(x) => Some(Value::Number(f64::from(
                 bit32::num2unsigned(x).swap_bytes(),
             ))),
             _ => None,
         },
         // vector unary
-        78 | 250 => match a0 {
+        78 | 250 => match *a0 {
             Value::Vector(v) => Some(Value::Number(vector::magnitude_fast(v))),
             _ => None,
         },
-        79 => match a0 {
+        79 => match *a0 {
             Value::Vector([x, y, z]) => {
                 let inv = 1.0 / (x * x + y * y + z * z).sqrt();
                 Some(Value::Vector([x * inv, y * inv, z * inv]))
             }
             _ => None,
         },
-        82 => match a0 {
+        82 => match *a0 {
             Value::Vector([x, y, z]) => Some(Value::Vector([x.floor(), y.floor(), z.floor()])),
             _ => None,
         },
-        83 => match a0 {
+        83 => match *a0 {
             Value::Vector([x, y, z]) => Some(Value::Vector([x.ceil(), y.ceil(), z.ceil()])),
             _ => None,
         },
-        84 => match a0 {
+        84 => match *a0 {
             Value::Vector([x, y, z]) => Some(Value::Vector([x.abs(), y.abs(), z.abs()])),
             _ => None,
         },
-        91 => match a0 {
+        85 => match *a0 {
+            Value::Vector([x, y, z]) => Some(Value::Vector([
+                vector::signf(x),
+                vector::signf(y),
+                vector::signf(z),
+            ])),
+            _ => None,
+        },
+        91 => match *a0 {
             Value::Number(x) => Some(Value::Boolean(x.is_nan())),
             _ => None,
         },
-        92 => match a0 {
+        92 => match *a0 {
             Value::Number(x) => Some(Value::Boolean(x.is_infinite())),
             _ => None,
         },
-        93 => match a0 {
+        93 => match *a0 {
             Value::Number(x) => Some(Value::Boolean(x.is_finite())),
             _ => None,
         },
-        243 => match a0 {
+        243 => match *a0 {
             Value::Number(x) => Some(Value::Number(f64::from(x as f32))),
             _ => None,
         },
-        248 => match a0 {
+        248 => match *a0 {
             Value::Vector([x, y, z]) => {
                 Some(Value::Number(f64::from(z.mul_add(z, x.mul_add(x, y * y)))))
             }
@@ -210,9 +296,24 @@ pub(crate) fn try_inline1(id: u8, a0: Value, heap: &Heap) -> Option<Value> {
     }
 }
 
+/// Out-of-line binary math builtins that call `libm` or have multi-step
+/// scaling (`atan2`, `fmod`, `ldexp`, `log`, `pow`).
+#[inline(never)]
+fn try_inline2_libm(id: u8, x: f64, y: f64) -> Option<Value> {
+    let r = match id {
+        5 => x.atan2(y),
+        13 => x % y,
+        15 => math::ldexp_fast(x, y as i32),
+        17 => math::log_base(x, Some(y)),
+        21 => x.powf(y),
+        _ => return None,
+    };
+    Some(Value::Number(r))
+}
+
 #[inline(always)]
-fn buf_read<const N: usize>(heap: &Heap, a0: Value, a1: Value) -> Option<[u8; N]> {
-    let (Value::Buffer(id), Value::Number(offset)) = (a0, a1) else {
+fn buf_read<const N: usize>(heap: &Heap, a0: &Value, a1: &Value) -> Option<[u8; N]> {
+    let (&Value::Buffer(id), &Value::Number(offset)) = (a0, a1) else {
         return None;
     };
     let start = (offset as i32) as u32 as usize;
@@ -222,8 +323,8 @@ fn buf_read<const N: usize>(heap: &Heap, a0: Value, a1: Value) -> Option<[u8; N]
 }
 
 #[inline(always)]
-fn buf_write<const N: usize>(heap: &mut Heap, a0: Value, a1: Value, bytes: [u8; N]) -> bool {
-    let (Value::Buffer(id), Value::Number(offset)) = (a0, a1) else {
+fn buf_write<const N: usize>(heap: &mut Heap, a0: &Value, a1: &Value, bytes: [u8; N]) -> bool {
+    let (&Value::Buffer(id), &Value::Number(offset)) = (a0, a1) else {
         return false;
     };
     let start = (offset as i32) as u32 as usize;
@@ -239,35 +340,21 @@ fn buf_write<const N: usize>(heap: &mut Heap, a0: Value, a1: Value, bytes: [u8; 
 
 /// Pure 2-argument builtin fast path for `FASTCALL2` / `FASTCALL2K`.
 #[inline(always)]
-pub(crate) fn try_inline2(id: u8, a0: Value, a1: Value, heap: &Heap) -> Option<Value> {
+pub(crate) fn try_inline2(id: u8, a0: &Value, a1: &Value, heap: &Heap) -> Option<Value> {
     match id {
-        5 => match (a0, a1) {
-            (Value::Number(x), Value::Number(y)) => Some(Value::Number(x.atan2(y))),
+        5 | 13 | 15 | 17 | 21 => match (*a0, *a1) {
+            (Value::Number(x), Value::Number(y)) => try_inline2_libm(id, x, y),
             _ => None,
         },
-        13 => match (a0, a1) {
-            (Value::Number(x), Value::Number(y)) => Some(Value::Number(x % y)),
-            _ => None,
-        },
-        15 => match (a0, a1) {
-            (Value::Number(x), Value::Number(e)) => {
-                Some(Value::Number(math::ldexp_fast(x, e as i32)))
-            }
-            _ => None,
-        },
-        18 => match (a0, a1) {
+        18 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(y)) => Some(Value::Number(if y > x { y } else { x })),
             _ => None,
         },
-        19 => match (a0, a1) {
+        19 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(y)) => Some(Value::Number(if y < x { y } else { x })),
             _ => None,
         },
-        21 => match (a0, a1) {
-            (Value::Number(x), Value::Number(y)) => Some(Value::Number(x.powf(y))),
-            _ => None,
-        },
-        28 => match (a0, a1) {
+        28 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(s)) => {
                 let s = s as i32 as u32;
                 (s < 32).then(|| {
@@ -278,66 +365,74 @@ pub(crate) fn try_inline2(id: u8, a0: Value, a1: Value, heap: &Heap) -> Option<V
             }
             _ => None,
         },
-        29 => match (a0, a1) {
+        29 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(y)) => Some(Value::Number(f64::from(
                 bit32::num2unsigned(x) & bit32::num2unsigned(y),
             ))),
             _ => None,
         },
-        31 => match (a0, a1) {
+        31 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(y)) => Some(Value::Number(f64::from(
                 bit32::num2unsigned(x) | bit32::num2unsigned(y),
             ))),
             _ => None,
         },
-        32 => match (a0, a1) {
+        32 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(y)) => Some(Value::Number(f64::from(
                 bit32::num2unsigned(x) ^ bit32::num2unsigned(y),
             ))),
             _ => None,
         },
-        33 => match (a0, a1) {
+        33 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(y)) => Some(Value::Boolean(
                 (bit32::num2unsigned(x) & bit32::num2unsigned(y)) != 0,
             )),
             _ => None,
         },
-        35 => match (a0, a1) {
+        34 => match (*a0, *a1) {
+            (Value::Number(x), Value::Number(f)) => {
+                let f = f as i32 as u32;
+                (f < 32)
+                    .then(|| Value::Number(f64::from(bit32::num2unsigned(x).wrapping_shr(f) & 1)))
+            }
+            _ => None,
+        },
+        35 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(s)) => Some(Value::Number(f64::from(
                 bit32::num2unsigned(x).rotate_left(s as i32 as u32),
             ))),
             _ => None,
         },
-        36 => match (a0, a1) {
+        36 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(s)) => {
                 let s = s as i32 as u32;
                 (s < 32).then(|| Value::Number(f64::from(bit32::num2unsigned(x).wrapping_shl(s))))
             }
             _ => None,
         },
-        38 => match (a0, a1) {
+        38 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(s)) => Some(Value::Number(f64::from(
                 bit32::num2unsigned(x).rotate_right(s as i32 as u32),
             ))),
             _ => None,
         },
-        39 => match (a0, a1) {
+        39 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(s)) => {
                 let s = s as i32 as u32;
                 (s < 32).then(|| Value::Number(f64::from(bit32::num2unsigned(x).wrapping_shr(s))))
             }
             _ => None,
         },
-        50 => match a0 {
-            Value::Table(t) => Some(heap.table(t).get(a1)),
+        50 => match *a0 {
+            Value::Table(t) => Some(heap.table(t).get(*a1)),
             _ => None,
         },
-        51 => Some(Value::Boolean(a0.raw_eq(a1))),
-        54 => match (a0, a1) {
+        51 => Some(Value::Boolean(a0.raw_eq(*a1))),
+        54 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(y)) => Some(Value::Vector([x as f32, y as f32, 0.0])),
             _ => None,
         },
-        59 => match (a0, a1) {
+        59 => match (*a0, *a1) {
             (Value::Number(x), Value::Number(fw)) => {
                 let fw = fw as i32;
                 let f = (fw & 31) as u32;
@@ -358,7 +453,7 @@ pub(crate) fn try_inline2(id: u8, a0: Value, a1: Value, heap: &Heap) -> Option<V
         72 => buf_read::<4>(heap, a0, a1).map(|b| Value::Number(f64::from(u32::from_le_bytes(b)))),
         74 => buf_read::<4>(heap, a0, a1).map(|b| Value::Number(f64::from(f32::from_le_bytes(b)))),
         76 => buf_read::<8>(heap, a0, a1).map(|b| Value::Number(f64::from_le_bytes(b))),
-        80 => match (a0, a1) {
+        80 => match (*a0, *a1) {
             (Value::Vector(a), Value::Vector(b)) => Some(Value::Vector([
                 a[1] * b[2] - a[2] * b[1],
                 a[2] * b[0] - a[0] * b[2],
@@ -366,11 +461,11 @@ pub(crate) fn try_inline2(id: u8, a0: Value, a1: Value, heap: &Heap) -> Option<V
             ])),
             _ => None,
         },
-        81 | 249 => match (a0, a1) {
+        81 | 249 => match (*a0, *a1) {
             (Value::Vector(a), Value::Vector(b)) => Some(Value::Number(vector::dot_fast(a, b))),
             _ => None,
         },
-        87 => match (a0, a1) {
+        87 => match (*a0, *a1) {
             (Value::Vector(a), Value::Vector(b)) => Some(Value::Vector([
                 if b[0] < a[0] { b[0] } else { a[0] },
                 if b[1] < a[1] { b[1] } else { a[1] },
@@ -378,7 +473,7 @@ pub(crate) fn try_inline2(id: u8, a0: Value, a1: Value, heap: &Heap) -> Option<V
             ])),
             _ => None,
         },
-        88 => match (a0, a1) {
+        88 => match (*a0, *a1) {
             (Value::Vector(a), Value::Vector(b)) => Some(Value::Vector([
                 if b[0] > a[0] { b[0] } else { a[0] },
                 if b[1] > a[1] { b[1] } else { a[1] },
@@ -392,28 +487,133 @@ pub(crate) fn try_inline2(id: u8, a0: Value, a1: Value, heap: &Heap) -> Option<V
 
 /// Pure 3-argument builtin fast path for `FASTCALL3`.
 #[inline(always)]
-pub(crate) fn try_inline3(id: u8, a0: Value, a1: Value, a2: Value) -> Option<Value> {
+pub(crate) fn try_inline3(id: u8, a0: &Value, a1: &Value, a2: &Value) -> Option<Value> {
     match id {
-        46 => match (a0, a1, a2) {
+        18 => match (*a0, *a1, *a2) {
+            (Value::Number(x), Value::Number(y), Value::Number(z)) => {
+                let m = if y > x { y } else { x };
+                Some(Value::Number(if z > m { z } else { m }))
+            }
+            _ => None,
+        },
+        19 => match (*a0, *a1, *a2) {
+            (Value::Number(x), Value::Number(y), Value::Number(z)) => {
+                let m = if y < x { y } else { x };
+                Some(Value::Number(if z < m { z } else { m }))
+            }
+            _ => None,
+        },
+        29 => match (*a0, *a1, *a2) {
+            (Value::Number(x), Value::Number(y), Value::Number(z)) => Some(Value::Number(
+                f64::from(bit32::num2unsigned(x) & bit32::num2unsigned(y) & bit32::num2unsigned(z)),
+            )),
+            _ => None,
+        },
+        31 => match (*a0, *a1, *a2) {
+            (Value::Number(x), Value::Number(y), Value::Number(z)) => Some(Value::Number(
+                f64::from(bit32::num2unsigned(x) | bit32::num2unsigned(y) | bit32::num2unsigned(z)),
+            )),
+            _ => None,
+        },
+        32 => match (*a0, *a1, *a2) {
+            (Value::Number(x), Value::Number(y), Value::Number(z)) => Some(Value::Number(
+                f64::from(bit32::num2unsigned(x) ^ bit32::num2unsigned(y) ^ bit32::num2unsigned(z)),
+            )),
+            _ => None,
+        },
+        33 => match (*a0, *a1, *a2) {
+            (Value::Number(x), Value::Number(y), Value::Number(z)) => Some(Value::Boolean(
+                (bit32::num2unsigned(x) & bit32::num2unsigned(y) & bit32::num2unsigned(z)) != 0,
+            )),
+            _ => None,
+        },
+        34 => match (*a0, *a1, *a2) {
+            (Value::Number(x), Value::Number(f), Value::Number(w)) => {
+                let f = f as i32;
+                let w = w as i32;
+                if f >= 0 && w > 0 && i64::from(f).saturating_add(i64::from(w)) <= 32 {
+                    let m = !0xffff_fffe_u32.wrapping_shl(w.wrapping_sub(1) as u32);
+                    Some(Value::Number(f64::from(
+                        bit32::num2unsigned(x).wrapping_shr(f as u32) & m,
+                    )))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        37 => match (*a0, *a1, *a2) {
+            (Value::Number(x), Value::Number(v), Value::Number(f)) => {
+                let f = f as i32 as u32;
+                if f < 32 {
+                    let n = bit32::num2unsigned(x);
+                    let v = bit32::num2unsigned(v);
+                    let r = (n & !1u32.wrapping_shl(f)) | (v & 1).wrapping_shl(f);
+                    Some(Value::Number(f64::from(r)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        46 => match (*a0, *a1, *a2) {
             (Value::Number(v), Value::Number(lo), Value::Number(hi)) if lo <= hi => {
                 let r = if v < lo { lo } else { v };
                 Some(Value::Number(if r > hi { hi } else { r }))
             }
             _ => None,
         },
-        54 => match (a0, a1, a2) {
+        54 => match (*a0, *a1, *a2) {
             (Value::Number(x), Value::Number(y), Value::Number(z)) => {
                 Some(Value::Vector([x as f32, y as f32, z as f32]))
             }
             _ => None,
         },
-        89 => match (a0, a1, a2) {
+        86 => match (*a0, *a1, *a2) {
+            (Value::Vector(v), Value::Vector(lo), Value::Vector(hi))
+                if lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2] =>
+            {
+                Some(Value::Vector([
+                    vector::clampf(v[0], lo[0], hi[0]),
+                    vector::clampf(v[1], lo[1], hi[1]),
+                    vector::clampf(v[2], lo[2], hi[2]),
+                ]))
+            }
+            _ => None,
+        },
+        87 => match (*a0, *a1, *a2) {
+            (Value::Vector(a), Value::Vector(b), Value::Vector(c)) => {
+                let m0 = if b[0] < a[0] { b[0] } else { a[0] };
+                let m1 = if b[1] < a[1] { b[1] } else { a[1] };
+                let m2 = if b[2] < a[2] { b[2] } else { a[2] };
+                Some(Value::Vector([
+                    if c[0] < m0 { c[0] } else { m0 },
+                    if c[1] < m1 { c[1] } else { m1 },
+                    if c[2] < m2 { c[2] } else { m2 },
+                ]))
+            }
+            _ => None,
+        },
+        88 => match (*a0, *a1, *a2) {
+            (Value::Vector(a), Value::Vector(b), Value::Vector(c)) => {
+                let m0 = if b[0] > a[0] { b[0] } else { a[0] };
+                let m1 = if b[1] > a[1] { b[1] } else { a[1] };
+                let m2 = if b[2] > a[2] { b[2] } else { a[2] };
+                Some(Value::Vector([
+                    if c[0] > m0 { c[0] } else { m0 },
+                    if c[1] > m1 { c[1] } else { m1 },
+                    if c[2] > m2 { c[2] } else { m2 },
+                ]))
+            }
+            _ => None,
+        },
+        89 => match (*a0, *a1, *a2) {
             (Value::Number(a), Value::Number(b), Value::Number(t)) => {
                 Some(Value::Number(if t == 1.0 { b } else { a + (b - a) * t }))
             }
             _ => None,
         },
-        90 | 252 => match (a0, a1, a2) {
+        90 | 252 => match (*a0, *a1, *a2) {
             (Value::Vector(a), Value::Vector(b), Value::Number(t)) => {
                 let t = t as f32;
                 let lf = |x: f32, y: f32| if t == 1.0 { y } else { (y - x).mul_add(t, x) };
@@ -431,8 +631,14 @@ pub(crate) fn try_inline3(id: u8, a0: Value, a1: Value, a2: Value) -> Option<Val
 
 /// 0-result 3-argument buffer write fast path for `FASTCALL3`.
 #[inline(always)]
-pub(crate) fn try_inline3_write(id: u8, a0: Value, a1: Value, a2: Value, heap: &mut Heap) -> bool {
-    let Value::Number(x) = a2 else {
+pub(crate) fn try_inline3_write(
+    id: u8,
+    a0: &Value,
+    a1: &Value,
+    a2: &Value,
+    heap: &mut Heap,
+) -> bool {
+    let Value::Number(x) = *a2 else {
         return false;
     };
     match id {
