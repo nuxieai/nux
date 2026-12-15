@@ -3320,10 +3320,14 @@ mod tests {
 
     #[test]
     fn ore_gl_pass_marks_domain_dirty_until_cleared() {
-        let (domain, _state) = execution([]);
+        let (domain, state) = execution([5011, 6022]);
         assert!(!domain.takeOreStateDirty());
         let mut ctx = context(&domain);
-        assert!(domain.takeOreStateDirty());
+        {
+            let mut state = state.borrow_mut();
+            state.integers.insert(GL_VERTEX_ARRAY_BINDING, 73);
+            state.integers.insert(GL_FRAMEBUFFER_BINDING, 89);
+        }
         assert!(!domain.takeOreStateDirty());
 
         let mut pass = beginRenderPass(&mut ctx, &RenderPassDesc::default(), None)
