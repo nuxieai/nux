@@ -6,7 +6,7 @@ The 1.2.0 release plays Magic Move in place: a Screen change flies matched eleme
 
 The 1.1.0 release adds the reference-counted shared command-queue executor for native SDK operations. It preserves ABI v4 and existing scene handles. Hosts can submit owned callbacks, close admission while draining accepted work, observe termination, and wait safely from other threads. See [the executor contract](nux-capi-executor.md).
 
-`NuxRuntimeAndroid.zip` is the immutable native runtime input consumed by
+`NuxAndroid.zip` is the immutable native runtime input consumed by
 `nuxie-android`. It is built directly from `nux-capi`; no JNI or Kotlin SDK
 code is part of this archive.
 
@@ -58,10 +58,10 @@ make nux-capi-android
 The build writes these four release assets under
 `target/nux-capi-android/`:
 
-- `NuxRuntimeAndroid.zip`
-- `NuxRuntimeAndroid.json`
-- `NuxRuntimeAndroid-BUILD_INPUTS.json`
-- `NuxRuntimeAndroid-SIZE_REPORT.json`
+- `NuxAndroid.zip`
+- `NuxAndroid.json`
+- `NuxAndroid-BUILD_INPUTS.json`
+- `NuxAndroid-SIZE_REPORT.json`
 
 The build refuses dirty source, unpinned compiler tools, unexpected compiler
 overrides, missing ABI-v4 inventories, a noncanonical archive tree, or any
@@ -293,9 +293,9 @@ After the qualified commit has landed as `origin/main`, create and push the tag
 at that exact commit:
 
 ```sh
-git tag android-runtime-v0.10.0 <full-source-sha>
-git push origin android-runtime-v0.10.0
-tools/publish-nux-capi-android-release.sh android-runtime-v0.10.0
+git tag nux-android-v0.10.0 <full-source-sha>
+git push origin nux-android-v0.10.0
+tools/publish-nux-capi-android-release.sh nux-android-v0.10.0
 ```
 
 The publisher requires a clean checkout whose `HEAD`, `origin/main`, local

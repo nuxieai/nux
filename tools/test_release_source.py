@@ -25,7 +25,7 @@ class ReleaseSourceTest(unittest.TestCase):
             python = root / 'bin/python3'
             python.write_text(r'''#!/bin/sh
 case "$1 $2" in
-  *android_runtime_contract.py\ release-tag) echo android-runtime-v1.2.3 ;;
+  *android_runtime_contract.py\ release-tag) echo nux-android-v1.2.3 ;;
   *json-scalar.py*) echo "$TEST_SOURCE" ;;
   *) echo passed-source-guards; exit 70 ;;
 esac
@@ -44,7 +44,7 @@ esac
                 self.command('git', 'add', '.', cwd=root)
                 self.command('git', 'commit', '-m', 'Side branch', cwd=root)
             source = self.command('git', 'rev-parse', 'HEAD', cwd=root)
-            tag = f'{platform}-runtime-v1.2.3'
+            tag = f'nux-{platform}-v1.2.3'
             self.command('git', 'tag', tag, cwd=root)
             self.command('git', 'checkout', 'main', cwd=root)
             (root / 'later').write_text('main advances\n')
@@ -56,7 +56,7 @@ esac
             self.command('git', 'checkout', '--detach', source, cwd=root)
             artifacts = root / 'target/release'
             artifacts.mkdir(parents=True)
-            names = ['NuxRuntime.xcframework.zip', 'NuxRuntime-iOS.xcframework.zip', 'artifact-set.json', 'SIZE_REPORT.json'] if platform == 'apple' else ['NuxRuntimeAndroid.zip', 'NuxRuntimeAndroid.json', 'NuxRuntimeAndroid-BUILD_INPUTS.json', 'NuxRuntimeAndroid-SIZE_REPORT.json']
+            names = ['Nux.xcframework.zip', 'Nux-iOS.xcframework.zip', 'artifact-set.json', 'SIZE_REPORT.json'] if platform == 'apple' else ['NuxAndroid.zip', 'NuxAndroid.json', 'NuxAndroid-BUILD_INPUTS.json', 'NuxAndroid-SIZE_REPORT.json']
             for asset in names:
                 (artifacts / asset).write_text('{}')
             if dirty:

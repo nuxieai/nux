@@ -115,12 +115,12 @@ build_root="${output_root}/build"
 stripped_root="${build_root}/stripped"
 headers_dir="${build_root}/Headers"
 universal_root="${build_root}/universal"
-full_framework="${output_root}/full/NuxRuntime.xcframework"
-ios_framework="${output_root}/ios/NuxRuntime.xcframework"
-full_archive="${output_root}/NuxRuntime.xcframework.zip"
-ios_archive="${output_root}/NuxRuntime-iOS.xcframework.zip"
-simulator_framework="${output_root}/simulator/NuxRuntime.xcframework"
-simulator_archive="${output_root}/NuxRuntime-simulator.xcframework.zip"
+full_framework="${output_root}/full/Nux.xcframework"
+ios_framework="${output_root}/ios/Nux.xcframework"
+full_archive="${output_root}/Nux.xcframework.zip"
+ios_archive="${output_root}/Nux-iOS.xcframework.zip"
+simulator_framework="${output_root}/simulator/Nux.xcframework"
+simulator_archive="${output_root}/Nux-simulator.xcframework.zip"
 metadata_path="${output_root}/artifact-set.json"
 size_report_path="${output_root}/SIZE_REPORT.json"
 build_inputs_path="${build_root}/BUILD_INPUTS.json"
@@ -258,8 +258,8 @@ document = {
     "artifacts": [
         {
             "kind": "simulator-only",
-            "archiveName": "NuxRuntime-simulator.xcframework.zip",
-            "bundleName": "NuxRuntime.xcframework",
+            "archiveName": "Nux-simulator.xcframework.zip",
+            "bundleName": "Nux.xcframework",
             "swiftPackageChecksum": checksum,
             "targets": ["aarch64-apple-ios-sim"],
         },
@@ -277,7 +277,7 @@ PY
     verification_root="$(mktemp -d "${TMPDIR:-/tmp}/nux-capi-simulator.XXXXXX")"
     trap 'rm -rf "${verification_root}"' EXIT
     ditto -x -k "${simulator_archive}" "${verification_root}"
-    diff -rq "${simulator_framework}" "${verification_root}/NuxRuntime.xcframework" >/dev/null
+    diff -rq "${simulator_framework}" "${verification_root}/Nux.xcframework" >/dev/null
     plutil -lint "${simulator_framework}/Info.plist" >/dev/null
     test "$(find "${simulator_framework}" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | paste -sd ' ' -)" \
         = "BUILD_INPUTS.json Info.plist LICENSE THIRD_PARTY_NOTICES.md ios-arm64-simulator"
@@ -367,15 +367,15 @@ document = {
     "artifacts": [
         {
             "kind": "full-apple",
-            "archiveName": "NuxRuntime.xcframework.zip",
-            "bundleName": "NuxRuntime.xcframework",
+            "archiveName": "Nux.xcframework.zip",
+            "bundleName": "Nux.xcframework",
             "swiftPackageChecksum": full_checksum,
             "targets": full_targets,
         },
         {
             "kind": "ios-only",
-            "archiveName": "NuxRuntime-iOS.xcframework.zip",
-            "bundleName": "NuxRuntime.xcframework",
+            "archiveName": "Nux-iOS.xcframework.zip",
+            "bundleName": "Nux.xcframework",
             "swiftPackageChecksum": ios_checksum,
             "targets": ios_targets,
         },

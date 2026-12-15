@@ -1,4 +1,4 @@
-module NuxRuntimeC {
+module NuxC {
     header "nux_capi_apple.h"
     export *
     link framework "Foundation"

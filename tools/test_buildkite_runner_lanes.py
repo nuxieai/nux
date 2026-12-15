@@ -52,7 +52,7 @@ class LaneTests(unittest.TestCase):
         android = graph['steps'][-1]
         self.assertEqual(android['agents']['nuxie-platform'], 'linux')
         self.assertEqual(android['if'], 'build.source == "schedule"')
-        self.assertIn('target/nux-capi-android/NuxRuntimeAndroid*', android['artifact_paths'])
+        self.assertIn('target/nux-capi-android/NuxAndroid*', android['artifact_paths'])
         self.assertEqual(self.execute(android), [
             ['tools/bazel/install.sh'], ['make', 'nux-capi-android-contract-test', 'nux-capi-android'],
         ])

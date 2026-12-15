@@ -110,15 +110,15 @@ def valid_distribution_metadata() -> dict[str, object]:
         "artifacts": [
             {
                 "kind": "full-apple",
-                "archiveName": "NuxRuntime.xcframework.zip",
-                "bundleName": "NuxRuntime.xcframework",
+                "archiveName": "Nux.xcframework.zip",
+                "bundleName": "Nux.xcframework",
                 "swiftPackageChecksum": "d" * 64,
                 "targets": APPLE_TARGETS,
             },
             {
                 "kind": "ios-only",
-                "archiveName": "NuxRuntime-iOS.xcframework.zip",
-                "bundleName": "NuxRuntime.xcframework",
+                "archiveName": "Nux-iOS.xcframework.zip",
+                "bundleName": "Nux.xcframework",
                 "swiftPackageChecksum": "e" * 64,
                 "targets": IOS_TARGETS,
             },
@@ -131,8 +131,8 @@ def valid_simulator_only_metadata() -> dict[str, object]:
     metadata["artifacts"] = [
         {
             "kind": "simulator-only",
-            "archiveName": "NuxRuntime-simulator.xcframework.zip",
-            "bundleName": "NuxRuntime.xcframework",
+            "archiveName": "Nux-simulator.xcframework.zip",
+            "bundleName": "Nux.xcframework",
             "swiftPackageChecksum": "f" * 64,
             "targets": ["aarch64-apple-ios-sim"],
         }
@@ -349,7 +349,7 @@ class DistributionContractTests(unittest.TestCase):
         for field, value, message in (
             ("targets", ["aarch64-apple-ios", "aarch64-apple-ios-sim"], "exact target set"),
             ("targets", ["x86_64-apple-ios"], "exact target set"),
-            ("archiveName", "NuxRuntime.xcframework.zip", "noncanonical archive name"),
+            ("archiveName", "Nux.xcframework.zip", "noncanonical archive name"),
             ("swiftPackageChecksum", "not-a-checksum", "malformed SwiftPM checksum"),
         ):
             with self.subTest(field=field, value=value):
