@@ -2973,6 +2973,35 @@ fn fast_native_calls_enforce_max_stack_slots_and_protected_results() -> TestResu
             ok4 && a == 7.0 && b == 8.0 && c.is_none(),
             "xpcall with nresults=4 returns true, 7, 8, nil",
         )?;
+
+        // `table.find` fast path on a dense array table that also has hash keys
+        // (miss and hash-tail hit, from `init = 1` and `init > array.len()`).
+        let call_find3 = vm.load(
+            b"call_find3",
+            &v3_chunk(
+                &[],
+                6,
+                4,
+                &[insn_abc(op::CALL, 0, 4, 2), insn_abc(op::RETURN, 0, 2, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+        let find_fn: Function = table_lib.get(&mut vm, "find")?;
+        let mixed = vm.create_table()?;
+        for i in 1..=8i64 {
+            mixed.set(&mut vm, i, (i * 10) as f64)?;
+        }
+        mixed.set(&mut vm, "tag", "hash_present")?;
+        let miss: Option<f64> = call_find3.call(&mut vm, (&find_fn, &mixed, 999.0f64, 1.0f64))?;
+        let hit_arr: Option<f64> = call_find3.call(&mut vm, (&find_fn, &mixed, 80.0f64, 1.0f64))?;
+        let miss_after: Option<f64> =
+            call_find3.call(&mut vm, (&find_fn, &mixed, 80.0f64, 9.0f64))?;
+        check(
+            miss.is_none() && hit_arr == Some(8.0) && miss_after.is_none(),
+            "table.find handles mixed array+hash tables cleanly",
+        )?;
     }
 
     Ok(())

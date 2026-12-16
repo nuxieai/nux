@@ -287,40 +287,64 @@ def build_results_doc(
     }
 
 
-def load_ok_benches(doc: dict[str, Any]) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for bench_id, entry in doc.get("benches", {}).items():
-        if entry.get("status") != "ok":
+def _valid_positive_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def classify_benches(doc: dict[str, Any]) -> tuple[dict[str, float], list[str]]:
+    ok: dict[str, float] = {}
+    failed: list[str] = []
+    raw_benches = doc.get("benches")
+    if not isinstance(raw_benches, dict):
+        return ok, failed
+    for bench_id, entry in sorted(raw_benches.items()):
+        if not isinstance(entry, dict) or entry.get("status") != "ok":
+            failed.append(bench_id)
             continue
-        passes = entry.get("pass_medians_ms") or []
-        if passes:
-            out[bench_id] = min(float(v) for v in passes)
-        elif entry.get("median_ms") is not None:
-            out[bench_id] = float(entry["median_ms"])
-    return out
+        passes = entry.get("pass_medians_ms")
+        if isinstance(passes, list) and passes:
+            parsed = [_valid_positive_float(v) for v in passes]
+            if any(v is None for v in parsed):
+                failed.append(bench_id)
+                continue
+            ok[bench_id] = min(v for v in parsed if v is not None)
+        else:
+            med = _valid_positive_float(entry.get("median_ms"))
+            if med is None:
+                failed.append(bench_id)
+                continue
+            ok[bench_id] = med
+    return ok, failed
+
+
+def load_ok_benches(doc: dict[str, Any]) -> dict[str, float]:
+    return classify_benches(doc)[0]
 
 
 def compare_docs(
     nuxie_doc: dict[str, Any], cpp_doc: dict[str, Any]
-) -> tuple[list[tuple[float, str, float, float]], list[str]]:
-    nuxie = load_ok_benches(nuxie_doc)
-    cpp = load_ok_benches(cpp_doc)
+) -> tuple[list[tuple[float, str, float, float]], list[str], list[str]]:
+    nuxie_ok, nuxie_failed = classify_benches(nuxie_doc)
+    cpp_ok, cpp_failed = classify_benches(cpp_doc)
+    failed = sorted(set(nuxie_failed) | set(cpp_failed))
     rows: list[tuple[float, str, float, float]] = []
-    for bench_id in sorted(set(nuxie) & set(cpp)):
-        cpp_ms = cpp[bench_id]
-        nux_ms = nuxie[bench_id]
-        if cpp_ms <= 0.0 or nux_ms <= 0.0:
-            continue
+    for bench_id in sorted(set(nuxie_ok) & set(cpp_ok)):
+        cpp_ms = cpp_ok[bench_id]
+        nux_ms = nuxie_ok[bench_id]
         rows.append((nux_ms / cpp_ms, bench_id, cpp_ms, nux_ms))
     rows.sort()
-    only = sorted(set(nuxie) ^ set(cpp))
-    return rows, only
+    only = sorted((set(nuxie_ok) ^ set(cpp_ok)) - set(failed))
+    return rows, only, failed
 
 
 def format_comparison(
     rows: list[tuple[float, str, float, float]],
     only: list[str],
     *,
+    failed: list[str] | None = None,
     markdown: bool = False,
 ) -> str:
     lines: list[str] = []
@@ -336,6 +360,8 @@ def format_comparison(
             lines.append(f"{ratio:7.2f}x  {cpp_ms:10.3f} {nux_ms:10.3f}  {bench_id}")
     lines.append("")
     lines.append(f"benches compared: {len(rows)}; only in one file: {only or 'none'}")
+    if failed:
+        lines.append(f"failed/invalid benches: {failed}")
     ratios = [r[0] for r in rows]
     gm = geomean(ratios)
     if gm is not None:
@@ -481,6 +507,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Write schema-1 JSON for the live nuxie run to this path.",
     )
     ap.add_argument(
+        "--allow-unlabelled-clock",
+        action="store_true",
+        help="Allow --nuxie-json-in files that omit meta.clock (legacy wall-clock JSON).",
+    )
+    ap.add_argument(
         "--markdown",
         action="store_true",
         help="Format the comparison table as GitHub-flavored Markdown.",
@@ -544,12 +575,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 2
             clock = (meta or {}).get("clock")
-            if clock not in (None, "wall"):
-                print(
-                    f"compare_cpp: --nuxie-json-in has meta.clock={clock!r}, expected 'wall' "
-                    "(compare_cpp measures wall-clock ms)",
-                    file=sys.stderr,
-                )
+            if clock != "wall" and not (clock is None and args.allow_unlabelled_clock):
+                if clock is None:
+                    print(
+                        "compare_cpp: --nuxie-json-in is missing meta.clock='wall' "
+                        "(record with `--meta clock=wall` or pass --allow-unlabelled-clock for legacy wall-clock files)",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"compare_cpp: --nuxie-json-in has meta.clock={clock!r}, expected 'wall' "
+                        "(compare_cpp measures wall-clock ms)",
+                        file=sys.stderr,
+                    )
                 return 2
             preloaded_nuxie_doc = loaded
         elif err := _validate_executable(nuxie_bin, "--nuxie-bin"):
@@ -631,9 +669,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"compare_cpp: {exc}", file=sys.stderr)
                 return 2
 
-        rows, only = compare_docs(nuxie_doc, cpp_doc)
-        print(format_comparison(rows, only, markdown=args.markdown))
-        return 0 if rows else 1
+        rows, only, failed = compare_docs(nuxie_doc, cpp_doc)
+        print(format_comparison(rows, only, failed=failed, markdown=args.markdown))
+        return 0 if (rows and not failed) else 1
 
 
 if __name__ == "__main__":
