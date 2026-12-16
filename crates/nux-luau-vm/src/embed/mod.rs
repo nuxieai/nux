@@ -1345,12 +1345,12 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         } else {
             CallMode::Counted
         };
-        let cont = Cont::Host(HostCont {
+        let cont = Cont::Host(Box::new(HostCont {
             k: self.cont,
             data: self.data,
             catch: None,
             results_from: func,
-        });
+        }));
         self.vm.request.set_by_host(Request::Call {
             func,
             nargs,
@@ -1373,7 +1373,7 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         } else {
             CallMode::CountedYieldable
         };
-        let cont = Cont::Host(HostCont {
+        let cont = Cont::Host(Box::new(HostCont {
             k: self.cont,
             data: self.data,
             catch: Some(Catch {
@@ -1382,7 +1382,7 @@ impl<L: LoanFamily> HostCtx<'_, L> {
                 saved,
             }),
             results_from: func,
-        });
+        }));
         self.vm.request.set_by_host(Request::Call {
             func,
             nargs,
@@ -1411,12 +1411,12 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         }
         let data = self.data;
         let cont = self.cont.map(|k| {
-            Cont::Host(HostCont {
+            Cont::Host(Box::new(HostCont {
                 k: Some(k),
                 data,
                 catch: None,
                 results_from: 0,
-            })
+            }))
         });
         self.vm.request.set_by_host(Request::Yield { n, cont });
         Ok(0)
@@ -1839,6 +1839,7 @@ impl Function {
         match vm.heap.function_mut(id) {
             HeapFunction::Lua(closure) => {
                 closure.env = env;
+                vm.env_changed = true;
                 Ok(true)
             }
             HeapFunction::Native(_) => Ok(false),

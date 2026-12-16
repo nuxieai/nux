@@ -178,6 +178,9 @@ impl Frame {
     pub(crate) const THREAD_BASE: u8 = 4;
     /// The frame has an entry on the pending side stack.
     pub(crate) const PENDING: u8 = 8;
+    /// A Lua frame whose closure shares the caller's environment table (when
+    /// `Core::env_changed` is false, `RETURN` reuses `env_safe` directly).
+    pub(crate) const SAME_ENV: u8 = 16;
 
     #[inline]
     pub(crate) fn lua(
@@ -188,6 +191,19 @@ impl Frame {
         closure: FnId,
         proto: ProtoId,
     ) -> Frame {
+        Self::lua_env(func, base, top, nresults, closure, proto, false)
+    }
+
+    #[inline]
+    pub(crate) fn lua_env(
+        func: usize,
+        base: usize,
+        top: usize,
+        nresults: i32,
+        closure: FnId,
+        proto: ProtoId,
+        same_env: bool,
+    ) -> Frame {
         Frame {
             func: narrow(func),
             base: narrow(base),
@@ -196,7 +212,11 @@ impl Frame {
             closure,
             proto,
             nresults,
-            flags: Frame::LUA,
+            flags: if same_env {
+                Frame::LUA | Frame::SAME_ENV
+            } else {
+                Frame::LUA
+            },
         }
     }
 
@@ -277,7 +297,8 @@ impl Frame {
     /// entry, not a host boundary, not a thread's base.
     #[inline]
     pub(crate) fn is_plain_lua(&self) -> bool {
-        self.flags == Frame::LUA
+        (self.flags & (Frame::LUA | Frame::BOUNDARY | Frame::THREAD_BASE | Frame::PENDING))
+            == Frame::LUA
     }
 
     #[inline]
@@ -363,6 +384,9 @@ pub struct Core {
     /// `lua_registeruserdatadirectfieldget`): `GETTABLEKS` asks the host
     /// (`Host::direct_field`) only for those tags.
     pub(crate) direct_field_tags: u128,
+    /// Set once `setfenv` or host `set_environment` mutates any Lua closure's
+    /// environment table; disables the `Frame::SAME_ENV` `RETURN` shortcut.
+    pub(crate) env_changed: bool,
     /// `coroutine.resume`, for `Thread::resume` from the host.
     pub(crate) resume_fn: Option<FnId>,
 }
@@ -469,6 +493,7 @@ impl Core {
             interrupt_on: false,
             tag_metas: Vec::new(),
             direct_field_tags: 0,
+            env_changed: false,
             resume_fn: None,
         })
     }

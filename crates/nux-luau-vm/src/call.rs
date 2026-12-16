@@ -196,7 +196,7 @@ pub(crate) struct HostCont {
 /// (code in the core) or a host function's (an entry the driver runs).
 pub(crate) enum Cont {
     Lib(LibCont),
-    Host(HostCont),
+    Host(Box<HostCont>),
 }
 
 impl Cont {
@@ -216,7 +216,7 @@ pub(crate) enum Wait {
     #[default]
     Idle,
     /// A Lua frame whose instruction waits on a metamethod.
-    Op(crate::interp::Finish),
+    Op(Box<crate::interp::Finish>),
     /// A native waiting on the callee it requested.
     Native(Cont),
     /// A native whose callee finished; its continuation runs next.
@@ -624,6 +624,7 @@ impl Core {
     /// Inlined into the loop: out of line it spills every register on
     /// entry and returns the frame through memory.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn enter_lua_fixed(
         &mut self,
         func: usize,
@@ -632,6 +633,7 @@ impl Core {
         nargs: usize,
         nresults: i32,
         savedpc: usize,
+        same_env: bool,
     ) -> VmResult<Frame> {
         let infos = self.exec.frames.len().saturating_add(1);
         if infos >= self.limits.max_calls {
@@ -665,37 +667,16 @@ impl Core {
         {
             caller.set_savedpc(savedpc);
         }
-        let frame = Frame::lua(func, base, top, nresults, id, proto_id);
+        let frame = Frame::lua_env(func, base, top, nresults, id, proto_id, same_env);
         self.exec.frames.push(frame);
         self.exec.top = top;
         Ok(frame)
     }
 
-    /// [`Core::enter_lua_fixed`] when the callee is the running closure itself
-    /// (self-recursion): pulls `proto_id` from the caller frame it already
-    /// touches to save `savedpc`, avoiding function-arena and proto-table
-    /// lookups.
-    #[inline(always)]
-    pub(crate) fn enter_lua_fixed_self(
-        &mut self,
-        func: usize,
-        id: FnId,
-        proto: &Proto,
-        nargs: usize,
-        nresults: i32,
-        savedpc: usize,
-    ) -> VmResult<Frame> {
-        let proto_id = self
-            .exec
-            .frames
-            .last()
-            .map_or(ProtoId::default(), Frame::lua_proto);
-        self.enter_lua_fixed(func, (id, proto_id), proto, nargs, nresults, savedpc)
-    }
-
     /// [`Core::enter_lua`] for a vararg prototype, called directly from `CALL`
     /// with the prototype already looked up.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn enter_lua_vararg(
         &mut self,
         func: usize,
@@ -704,6 +685,7 @@ impl Core {
         nargs: usize,
         nresults: i32,
         savedpc: usize,
+        same_env: bool,
     ) -> VmResult<Frame> {
         let infos = self.exec.frames.len().saturating_add(1);
         if infos >= self.limits.max_calls {
@@ -742,7 +724,7 @@ impl Core {
         {
             caller.set_savedpc(savedpc);
         }
-        let frame = Frame::lua(func, argtop, top, nresults, id, proto_id);
+        let frame = Frame::lua_env(func, argtop, top, nresults, id, proto_id, same_env);
         self.exec.frames.push(frame);
         self.exec.top = top;
         Ok(frame)
@@ -862,13 +844,14 @@ impl Core {
         self.frameless = u32::try_from(base).unwrap_or(0);
         let args = Args { base, nargs };
         let result = match native {
-            NativeFn::Plain(f) => f(self, args),
+            NativeFn::Plain(f) | NativeFn::MathRandom(f) => f(self, args),
             NativeFn::Interruptible(f) => f(self, host, args),
             NativeFn::HostPlain(hid, data) => host
                 .call_plain(self, hid, data, args)
                 .map_err(|e| self.raise_host_error(e)),
             NativeFn::Resumable(_)
             | NativeFn::Pcall(_)
+            | NativeFn::Xpcall(_)
             | NativeFn::Format(_)
             | NativeFn::Sort(_)
             | NativeFn::TableFind(_)
@@ -1080,9 +1063,10 @@ impl Core {
                     return Err(self.type_error(Value::Function(closure), "call"));
                 };
                 match native.func {
-                    NativeFn::Plain(f) => f(self, args),
+                    NativeFn::Plain(f) | NativeFn::MathRandom(f) => f(self, args),
                     NativeFn::Resumable(f)
                     | NativeFn::Pcall(f)
+                    | NativeFn::Xpcall(f)
                     | NativeFn::Format(f)
                     | NativeFn::Sort(f)
                     | NativeFn::TableFind(f)
@@ -1269,7 +1253,7 @@ impl Core {
             };
             let caller_top = caller.top();
             let Some(callee) = self.exec.frames.top_pending().and_then(|p| match &p.wait {
-                Wait::Native(Cont::Lib(LibCont::Protected(c))) => c.pcall_callee(),
+                Wait::Native(Cont::Lib(LibCont::Protected(c))) => Some(c.protected_callee()),
                 _ => None,
             }) else {
                 break caller_top;
@@ -1292,7 +1276,7 @@ impl Core {
                 }
                 Ok(Flow::Inline)
             }
-            Wait::Op(finish) => self.finish_op(finish, done.func()),
+            Wait::Op(finish) => self.finish_op(*finish, done.func()),
             Wait::Native(cont) => {
                 if let Some(pending) = self.exec.frames.top_pending() {
                     pending.wait = Wait::Ready(cont, Outcome::Ok);
@@ -1308,20 +1292,18 @@ impl Core {
         }
     }
 
-    /// `CALL` of `pcall` (the native `id` at `func`, with `nargs >= 1`)
-    /// protecting a Lua function (docs/luau-safe-vm-register-window.md,
-    /// 4.7): leaves exactly the frames the native leaves after its request
-    /// (`pcall` in libs/base.rs, then `begin_request`), without running it:
-    /// `pcall`'s native frame waiting on its `Protected` continuation, which
-    /// is what catches, and the callee's frame above it. Uses
-    /// [`Core::enter_lua_fixed`] when the callee is not vararg and returns
-    /// the callee's frame so the dispatch loop can `switch_to!` directly.
-    #[inline]
-    pub(crate) fn enter_pcall(
+    /// `CALL` of `pcall` or `xpcall` (the native `id` at `func`) protecting a
+    /// Lua function (`handler` is `Some(h)` for `xpcall`, `None` for `pcall`):
+    /// leaves the exact native + callee frame stack that `libs::base::{pcall,xpcall}`
+    /// builds, without entering `step_native`, and returns the callee's frame
+    /// so the dispatch loop can `switch_to!` directly.
+    #[inline(never)]
+    pub(crate) fn enter_protected(
         &mut self,
         (func, id, nargs, nresults): (usize, FnId, usize, i32),
         callee_fn: (FnId, ProtoId),
         callee_proto: &Proto,
+        handler: Option<Value>,
         savedpc: usize,
     ) -> VmResult<Frame> {
         self.exec.pc = savedpc;
@@ -1339,11 +1321,25 @@ impl Core {
         }
         let saved = self.saved_calls();
         let mode = crate::libs::base::protected_mode(self);
+        let (callee_slot, callee_nargs, cont) = if let Some(h) = handler {
+            let callee_slot = base.saturating_add(1);
+            self.set(base, h);
+            self.set(callee_slot, Value::Function(callee_fn.0));
+            (
+                callee_slot,
+                nargs.saturating_sub(2),
+                crate::libs::base::Protected::xpcall(callee_slot, base, saved),
+            )
+        } else {
+            (
+                base,
+                nargs.saturating_sub(1),
+                crate::libs::base::Protected::pcall(base, saved),
+            )
+        };
         self.exec.frames.push_pending(
             Frame::native(func, base, need, nresults, id, nargs),
-            Wait::Native(Cont::Lib(LibCont::Protected(
-                crate::libs::base::Protected::pcall(base, saved),
-            ))),
+            Wait::Native(Cont::Lib(LibCont::Protected(cont))),
         );
         self.exec.top = argtop;
         match mode {
@@ -1357,19 +1353,26 @@ impl Core {
                 }
             }
         }
-        let callee_nargs = nargs.saturating_sub(1);
         let frame = if !callee_proto.is_vararg {
             self.enter_lua_fixed(
-                base,
+                callee_slot,
                 callee_fn,
                 callee_proto,
                 callee_nargs,
                 crate::vm::MULTRET,
                 savedpc,
+                false,
             )?
         } else {
-            self.enter_lua(base, callee_fn.0, callee_nargs, crate::vm::MULTRET)?;
-            self.exec.frames.last().copied().unwrap_or_default()
+            self.enter_lua_vararg(
+                callee_slot,
+                callee_fn,
+                callee_proto,
+                callee_nargs,
+                crate::vm::MULTRET,
+                savedpc,
+                false,
+            )?
         };
         if matches!(mode, CallMode::Counted | CallMode::CountedYieldable)
             && let Some(pending) = self.exec.frames.top_pending_or_insert()
@@ -1379,12 +1382,35 @@ impl Core {
         Ok(frame)
     }
 
-    /// `pcall`'s callee returned its results to `callee ..` (the slot
-    /// above `pcall`'s): `pcall` returns `true` and them. What
-    /// `Protected::resume` and then `finish_native` do, with the results
-    /// left where they are (`pcall`'s callee is its first argument): `true`
-    /// lands in `pcall`'s own slot, just below. Returns `pcall`'s frame,
-    /// popped, for [`Core::deliver`] to hand its results on.
+    /// Finishes `total` results already sitting at `func .. func + total`:
+    /// pads with nil if `nresults > total` and sets `exec.top` without
+    /// self-copying `func ..` over itself.
+    #[inline]
+    fn finish_results_in_place(
+        &mut self,
+        func: usize,
+        total: usize,
+        nresults: i32,
+    ) -> VmResult<()> {
+        if let Ok(want) = usize::try_from(nresults) {
+            let end = func.saturating_add(want);
+            if want > total {
+                if end > self.exec.stack.len() {
+                    self.ensure_stack(end)?;
+                }
+                self.fill_nil(func.saturating_add(total), end);
+            }
+            self.exec.top = end;
+        } else {
+            self.exec.top = func.saturating_add(total);
+        }
+        Ok(())
+    }
+
+    /// `pcall`/`xpcall`'s callee returned its results to `callee ..`: the
+    /// protected call returns `true` and them in place (`true` at `func`,
+    /// results at `func + 1 ..`), returning the popped frame for
+    /// [`Core::deliver`].
     fn pcall_returned(&mut self, callee: usize) -> VmResult<Option<(Frame, Option<Pending>)>> {
         let n = self.exec.top.saturating_sub(callee);
         let Some((done, pending)) = self.exec.frames.pop() else {
@@ -1396,8 +1422,7 @@ impl Core {
             self.copy_slots(callee, first, n);
         }
         self.set(func, Value::Boolean(true));
-        self.move_results(func, func, n.saturating_add(1), done.nresults())?;
-        self.safepoint();
+        self.finish_results_in_place(func, n.saturating_add(1), done.nresults())?;
         Ok(Some((done, pending)))
     }
 
@@ -1416,9 +1441,8 @@ impl Core {
         } else {
             self.copy_slots(at, func.saturating_add(1), n);
             self.set(func, Value::Boolean(true));
-            self.move_results(func, func, n.saturating_add(1), done.nresults())?;
+            self.finish_results_in_place(func, n.saturating_add(1), done.nresults())?;
         }
-        self.safepoint();
         self.deliver(done, pending)
     }
 
