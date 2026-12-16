@@ -34,10 +34,4 @@ impl AstNode {
             core::ptr::null_mut()
         }
     }
-
-    #[inline]
-    pub fn as_stat_const(&self) -> *const AstStat {
-        let node = self as *const AstNode as *mut AstNode;
-        unsafe { (*node).as_stat() as *const AstStat }
-    }
 }

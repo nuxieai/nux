@@ -12,10 +12,3 @@ impl AstVisitable for AstStatRepeat {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_stat_repeat_visit(this: *mut AstStatRepeat, visitor: *mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

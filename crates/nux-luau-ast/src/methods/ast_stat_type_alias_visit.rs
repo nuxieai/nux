@@ -31,13 +31,3 @@ impl AstVisitable for AstStatTypeAlias {
         }
     }
 }
-
-#[export_name = "luaur_ast_stat_type_alias_visit"]
-pub extern "C" fn ast_stat_type_alias_visit(
-    this: *const AstStatTypeAlias,
-    visitor: *mut dyn AstVisitor,
-) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

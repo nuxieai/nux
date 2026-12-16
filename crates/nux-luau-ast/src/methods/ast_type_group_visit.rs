@@ -11,8 +11,3 @@ impl AstVisitable for AstTypeGroup {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_type_group_visit(this: &AstTypeGroup, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}

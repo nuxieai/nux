@@ -19,10 +19,3 @@ impl crate::visit::AstVisitable for AstExprTable {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_table_visit(this: *const AstExprTable, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(visitor);
-    }
-}

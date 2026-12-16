@@ -14,10 +14,3 @@ impl AstVisitable for AstTypeError {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_type_error_visit(this: *mut AstTypeError, visitor: *mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

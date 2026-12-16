@@ -27,11 +27,3 @@ impl AstNode {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_node_as_type(node: *mut AstNode) -> *mut AstType {
-    if node.is_null() {
-        return core::ptr::null_mut();
-    }
-    unsafe { (*node).as_type() }
-}

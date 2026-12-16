@@ -12,10 +12,3 @@ impl AstVisitable for AstStatWhile {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_stat_while_visit(this: *const AstStatWhile, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(visitor);
-    }
-}

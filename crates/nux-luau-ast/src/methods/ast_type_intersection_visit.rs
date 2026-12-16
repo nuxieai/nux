@@ -14,10 +14,3 @@ impl AstVisitable for AstTypeIntersection {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_type_intersection_visit(this: *const AstTypeIntersection, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(visitor);
-    }
-}

@@ -22,8 +22,3 @@ impl AstVisitable for AstTypeTable {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_type_table_visit(this: &AstTypeTable, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}

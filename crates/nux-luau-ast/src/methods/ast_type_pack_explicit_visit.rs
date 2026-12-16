@@ -19,10 +19,3 @@ impl AstVisitable for AstTypePackExplicit {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_type_pack_explicit_visit(this: *mut AstTypePackExplicit, visitor: *mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

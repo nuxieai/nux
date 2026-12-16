@@ -13,10 +13,3 @@ impl AstVisitable for AstExprInterpString {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_interp_string_visit(this: *mut AstExprInterpString, visitor: *mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

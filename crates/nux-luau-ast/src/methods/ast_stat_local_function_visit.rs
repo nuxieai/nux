@@ -14,13 +14,3 @@ impl AstVisitable for AstStatLocalFunction {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_stat_local_function_visit(
-    this: *mut AstStatLocalFunction,
-    visitor: *mut dyn AstVisitor,
-) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

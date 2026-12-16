@@ -14,10 +14,3 @@ impl AstVisitable for AstTypeUnion {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_type_union_visit(this: *const AstTypeUnion, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(visitor);
-    }
-}

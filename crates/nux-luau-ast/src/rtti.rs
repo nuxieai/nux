@@ -127,19 +127,6 @@ pub unsafe fn ast_node_as<T: AstNodeClass>(node: *mut AstNode) -> *mut T {
     }
 }
 
-/// `const` variant of [`ast_node_as`] for `*const AstNode`.
-///
-/// # Safety
-/// Same precondition as [`ast_node_as`].
-#[inline]
-pub unsafe fn ast_node_as_const<T: AstNodeClass>(node: *const AstNode) -> *const T {
-    if !node.is_null() && (*node).class_index == T::CLASS_INDEX {
-        node.cast::<T>()
-    } else {
-        core::ptr::null()
-    }
-}
-
 /// CST spelling of [`ast_rtti_index`] (CST and AST share the index function but
 /// separate index spaces). Provided so `LUAU_CST_RTTI(Class)` translations can
 /// read naturally as `cst_rtti_index("CstX")`.

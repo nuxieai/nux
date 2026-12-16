@@ -10,8 +10,3 @@ impl AstVisitable for AstTypeReference {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_type_reference_visit(this: &AstTypeReference, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}

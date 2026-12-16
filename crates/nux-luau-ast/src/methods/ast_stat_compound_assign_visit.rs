@@ -12,13 +12,3 @@ impl AstVisitable for AstStatCompoundAssign {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_stat_compound_assign_visit(
-    this: *mut AstStatCompoundAssign,
-    visitor: *mut dyn AstVisitor,
-) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

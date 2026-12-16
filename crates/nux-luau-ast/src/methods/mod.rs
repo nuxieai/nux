@@ -71,7 +71,6 @@ pub mod ast_name_ast_name_ast;
 pub mod ast_name_ast_name_ast_alt_b;
 pub mod ast_name_operator_eq_ast;
 pub mod ast_name_operator_eq_ast_alt_b;
-pub mod ast_name_operator_lt;
 pub mod ast_name_operator_ne_ast;
 pub mod ast_name_operator_ne_ast_alt_b;
 pub mod ast_name_table_add_static;

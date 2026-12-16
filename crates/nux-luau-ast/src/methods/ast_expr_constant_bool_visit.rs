@@ -7,10 +7,3 @@ impl AstVisitable for AstExprConstantBool {
         visitor.visit_expr_constant_bool(self as *const Self as *mut core::ffi::c_void);
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_constant_bool_visit(this: *mut AstExprConstantBool, visitor: *mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

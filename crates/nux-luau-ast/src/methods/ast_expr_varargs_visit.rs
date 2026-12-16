@@ -7,8 +7,3 @@ impl AstVisitable for AstExprVarargs {
         visitor.visit_expr_varargs(self as *const Self as *mut core::ffi::c_void);
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_varargs_visit(this: &AstExprVarargs, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}

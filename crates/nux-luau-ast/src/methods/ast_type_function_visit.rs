@@ -15,8 +15,3 @@ impl AstVisitable for AstTypeFunction {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_type_function_visit(this: &AstTypeFunction, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}
