@@ -630,26 +630,15 @@ fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32
     decoded.truncate(info.buffer_size());
     let mut pixels = match (info.color_type, info.bit_depth) {
         (png::ColorType::Rgba, png::BitDepth::Eight) => decoded,
-        (png::ColorType::Rgb, png::BitDepth::Eight) => decoded
-            .chunks_exact(3)
-            .filter_map(|rgb| match *rgb {
-                [r, g, b] => Some([r, g, b, 255]),
-                _ => None,
-            })
-            .flatten()
-            .collect(),
-        (png::ColorType::Grayscale, png::BitDepth::Eight) => decoded
-            .into_iter()
-            .flat_map(|value| [value, value, value, 255])
-            .collect(),
-        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => decoded
-            .chunks_exact(2)
-            .filter_map(|pixel| match *pixel {
-                [gray, alpha] => Some([gray, gray, gray, alpha]),
-                _ => None,
-            })
-            .flatten()
-            .collect(),
+        (png::ColorType::Rgb, png::BitDepth::Eight) => {
+            expand_pixels_to_rgba::<3>(&decoded, |[r, g, b]| [r, g, b, 255])?
+        }
+        (png::ColorType::Grayscale, png::BitDepth::Eight) => {
+            expand_pixels_to_rgba::<1>(&decoded, |[value]| [value, value, value, 255])?
+        }
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
+            expand_pixels_to_rgba::<2>(&decoded, |[gray, alpha]| [gray, gray, gray, alpha])?
+        }
         _ => return None,
     };
     #[cfg(feature = "icc")]
@@ -692,11 +681,15 @@ unsafe extern "C" {
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
     fn CFRelease(cf: *const c_void);
     fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *const c_void;
+    fn CGImageSourceGetStatus(source: *const c_void) -> i32;
+    fn CGImageSourceGetStatusAtIndex(source: *const c_void, index: usize) -> i32;
     fn CGImageSourceCreateImageAtIndex(
         source: *const c_void,
         index: usize,
         options: *const c_void,
     ) -> *const c_void;
+    fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+    fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
     fn CGImageGetAlphaInfo(image: *const c_void) -> u32;
     fn CGImageGetWidth(image: *const c_void) -> usize;
     fn CGImageGetHeight(image: *const c_void) -> usize;
@@ -717,16 +710,305 @@ unsafe extern "C" {
 }
 
 #[cfg(target_vendor = "apple")]
+fn crc32_png_chunk(chunk_type: &[u8; 4], payload: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in chunk_type.iter().chain(payload.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0u8..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xedb8_8320_u32 & mask);
+        }
+    }
+    !crc
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_complete_png_container(data: &[u8]) -> bool {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut offset = 8usize;
+    let mut chunk_index = 0usize;
+    let mut seen_idat = false;
+    while let Some(header) = data.get(offset..).and_then(|rest| rest.get(..8)) {
+        let Ok(header): Result<&[u8; 8], _> = header.try_into() else {
+            return false;
+        };
+        let [l0, l1, l2, l3, t0, t1, t2, t3] = *header;
+        let Ok(chunk_len) = usize::try_from(u32::from_be_bytes([l0, l1, l2, l3])) else {
+            return false;
+        };
+        let Some(payload_start) = offset.checked_add(8) else {
+            return false;
+        };
+        let Some(payload_end) = payload_start.checked_add(chunk_len) else {
+            return false;
+        };
+        let Some(crc_end) = payload_end.checked_add(4) else {
+            return false;
+        };
+        let Some(payload) = data.get(payload_start..payload_end) else {
+            return false;
+        };
+        let Some(crc_bytes) = data.get(payload_end..crc_end) else {
+            return false;
+        };
+        let Ok(crc_bytes): Result<&[u8; 4], _> = crc_bytes.try_into() else {
+            return false;
+        };
+        let chunk_type = [t0, t1, t2, t3];
+        if crc32_png_chunk(&chunk_type, payload) != u32::from_be_bytes(*crc_bytes) {
+            return false;
+        }
+        if chunk_index == 0 && (chunk_type != *b"IHDR" || chunk_len != 13) {
+            return false;
+        }
+        if chunk_type == *b"IDAT" {
+            seen_idat = true;
+        }
+        if chunk_type == *b"IEND" {
+            return seen_idat && chunk_len == 0;
+        }
+        offset = crc_end;
+        chunk_index = chunk_index.saturating_add(1);
+    }
+    false
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_complete_jpeg_container(data: &[u8]) -> bool {
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return false;
+    }
+    let mut offset = 2usize;
+    let mut seen_sof = false;
+    let mut seen_sos = false;
+    let mut pending_marker: Option<u8> = None;
+    loop {
+        let marker = if let Some(marker) = pending_marker.take() {
+            marker
+        } else {
+            if data.get(offset) != Some(&0xff) {
+                return false;
+            }
+            while data.get(offset) == Some(&0xff) {
+                let Some(next) = offset.checked_add(1) else {
+                    return false;
+                };
+                offset = next;
+            }
+            let Some(&marker) = data.get(offset) else {
+                return false;
+            };
+            let Some(next) = offset.checked_add(1) else {
+                return false;
+            };
+            offset = next;
+            marker
+        };
+        match marker {
+            0xd9 => return seen_sof && seen_sos,
+            0x00 | 0xd8 => return false,
+            0x01 | 0xd0..=0xd7 => {}
+            _ => {
+                let Some(len_bytes) = data.get(offset..).and_then(|rest| rest.get(..2)) else {
+                    return false;
+                };
+                let Ok(len_bytes): Result<&[u8; 2], _> = len_bytes.try_into() else {
+                    return false;
+                };
+                let seg_len = usize::from(u16::from_be_bytes(*len_bytes));
+                if seg_len < 2 {
+                    return false;
+                }
+                let Some(next_offset) = offset.checked_add(seg_len) else {
+                    return false;
+                };
+                if next_offset > data.len() {
+                    return false;
+                }
+                offset = next_offset;
+                if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                    seen_sof = true;
+                }
+                if marker == 0xda {
+                    seen_sos = true;
+                    // Scan entropy-coded bytes until the next non-stuffed, non-RST marker.
+                    loop {
+                        let Some(&byte) = data.get(offset) else {
+                            return false;
+                        };
+                        let Some(next) = offset.checked_add(1) else {
+                            return false;
+                        };
+                        offset = next;
+                        if byte != 0xff {
+                            continue;
+                        }
+                        while data.get(offset) == Some(&0xff) {
+                            let Some(next) = offset.checked_add(1) else {
+                                return false;
+                            };
+                            offset = next;
+                        }
+                        let Some(&next_byte) = data.get(offset) else {
+                            return false;
+                        };
+                        let Some(next) = offset.checked_add(1) else {
+                            return false;
+                        };
+                        offset = next;
+                        if next_byte == 0x00 || matches!(next_byte, 0xd0..=0xd7) {
+                            continue;
+                        }
+                        pending_marker = Some(next_byte);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_complete_webp_container(data: &[u8]) -> bool {
+    let Some(header) = data.get(..12) else {
+        return false;
+    };
+    let Ok(header): Result<&[u8; 12], _> = header.try_into() else {
+        return false;
+    };
+    let [
+        b'R',
+        b'I',
+        b'F',
+        b'F',
+        s0,
+        s1,
+        s2,
+        s3,
+        b'W',
+        b'E',
+        b'B',
+        b'P',
+    ] = *header
+    else {
+        return false;
+    };
+    let Ok(riff_size) = usize::try_from(u32::from_le_bytes([s0, s1, s2, s3])) else {
+        return false;
+    };
+    if riff_size < 4 {
+        return false;
+    }
+    let Some(riff_end) = riff_size.checked_add(8) else {
+        return false;
+    };
+    if riff_end > data.len() {
+        return false;
+    }
+    let mut offset = 12usize;
+    let mut seen_image_chunk = false;
+    while offset < riff_end {
+        let Some(chunk_header) = data.get(offset..).and_then(|rest| rest.get(..8)) else {
+            return false;
+        };
+        let Ok(chunk_header): Result<&[u8; 8], _> = chunk_header.try_into() else {
+            return false;
+        };
+        let [c0, c1, c2, c3, n0, n1, n2, n3] = *chunk_header;
+        let Ok(chunk_size) = usize::try_from(u32::from_le_bytes([n0, n1, n2, n3])) else {
+            return false;
+        };
+        let Some(payload_start) = offset.checked_add(8) else {
+            return false;
+        };
+        let Some(chunk_end) = payload_start.checked_add(chunk_size) else {
+            return false;
+        };
+        if chunk_end > riff_end {
+            return false;
+        }
+        let Some(payload) = data.get(payload_start..chunk_end) else {
+            return false;
+        };
+        match [c0, c1, c2, c3] {
+            [b'V', b'P', b'8', b' '] => {
+                let Some(vp8_head) = payload.get(..10) else {
+                    return false;
+                };
+                let Ok(vp8_head): Result<&[u8; 10], _> = vp8_head.try_into() else {
+                    return false;
+                };
+                let [ft0, ft1, ft2, sc0, sc1, sc2, _, _, _, _] = *vp8_head;
+                if (ft0 & 1) != 0 || [sc0, sc1, sc2] != [0x9d, 0x01, 0x2a] {
+                    return false;
+                }
+                let Ok(first_part_size) =
+                    usize::try_from(u32::from_le_bytes([ft0, ft1, ft2, 0]) >> 5)
+                else {
+                    return false;
+                };
+                let Some(min_payload) = 10usize.checked_add(first_part_size) else {
+                    return false;
+                };
+                if chunk_size < min_payload {
+                    return false;
+                }
+                seen_image_chunk = true;
+            }
+            [b'V', b'P', b'8', b'L'] => {
+                if payload.len() < 5 || payload.first() != Some(&0x2f) {
+                    return false;
+                }
+                seen_image_chunk = true;
+            }
+            [b'A', b'N', b'M', b'F'] => {
+                seen_image_chunk = true;
+            }
+            _ => {}
+        }
+        let pad = chunk_size & 1;
+        let Some(next_offset) = chunk_end.checked_add(pad) else {
+            return false;
+        };
+        if next_offset > riff_end {
+            return false;
+        }
+        offset = next_offset;
+    }
+    seen_image_chunk && offset == riff_end
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_complete_apple_image_container(data: &[u8]) -> bool {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        is_complete_png_container(data)
+    } else if data.starts_with(&[0xff, 0xd8]) {
+        is_complete_jpeg_container(data)
+    } else if is_webp_container(data) {
+        is_complete_webp_container(data)
+    } else {
+        false
+    }
+}
+
+#[cfg(target_vendor = "apple")]
 fn decode_apple_image_rgba(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    const IMAGE_STATUS_COMPLETE: i32 = 0;
     const ALPHA_PREMULTIPLIED_LAST: u32 = 1;
     const ALPHA_NONE: u32 = 0;
     const ALPHA_NONE_SKIP_LAST: u32 = 5;
     const ALPHA_NONE_SKIP_FIRST: u32 = 6;
     const BYTE_ORDER_32_BIG: u32 = 4 << 12;
     const BLEND_MODE_COPY: i32 = 17;
+
+    if !is_complete_apple_image_container(data) {
+        return None;
+    }
 
     let data_length = isize::try_from(data.len()).ok()?;
     let encoded = unsafe { CFDataCreate(std::ptr::null(), data.as_ptr(), data_length) };
@@ -738,11 +1020,30 @@ fn decode_apple_image_rgba(
     if source.is_null() {
         return None;
     }
+    let source_status = unsafe { CGImageSourceGetStatus(source) };
+    let index_status = unsafe { CGImageSourceGetStatusAtIndex(source, 0) };
+    if source_status != IMAGE_STATUS_COMPLETE || index_status != IMAGE_STATUS_COMPLETE {
+        unsafe { CFRelease(source) };
+        return None;
+    }
     let image = unsafe { CGImageSourceCreateImageAtIndex(source, 0, std::ptr::null()) };
     unsafe { CFRelease(source) };
     if image.is_null() {
         return None;
     }
+    // Force ImageIO's pixel decoder to materialize pixels and reject silent
+    // partial/corrupt streams that return a lazy CGImageRef with a failing data provider.
+    let provider = unsafe { CGImageGetDataProvider(image) };
+    if provider.is_null() {
+        unsafe { CFRelease(image) };
+        return None;
+    }
+    let decoded_provider_data = unsafe { CGDataProviderCopyData(provider) };
+    if decoded_provider_data.is_null() {
+        unsafe { CFRelease(image) };
+        return None;
+    }
+    unsafe { CFRelease(decoded_provider_data) };
 
     let image_width = unsafe { CGImageGetWidth(image) };
     let image_height = unsafe { CGImageGetHeight(image) };
@@ -855,39 +1156,25 @@ fn decode_portable_jpeg_rgba(
     #[cfg(feature = "icc")]
     let icc_profile = decoder.icc_profile();
     let mut pixels: Vec<u8> = match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 => decoded
-            .into_iter()
-            .flat_map(|value| [value, value, value, 255])
-            .collect(),
-        jpeg_decoder::PixelFormat::L16 => decoded
-            .chunks_exact(2)
-            .filter_map(|value| match *value {
-                [hi, _] => Some([hi, hi, hi, 255]),
-                _ => None,
-            })
-            .flatten()
-            .collect(),
-        jpeg_decoder::PixelFormat::RGB24 => decoded
-            .chunks_exact(3)
-            .filter_map(|rgb| match *rgb {
-                [r, g, b] => Some([r, g, b, 255]),
-                _ => None,
-            })
-            .flatten()
-            .collect(),
-        jpeg_decoder::PixelFormat::CMYK32 => decoded
-            .chunks_exact(4)
-            .filter_map(|cmyk| match *cmyk {
-                [c, m, y, k] => Some([
+        jpeg_decoder::PixelFormat::L8 => {
+            expand_pixels_to_rgba::<1>(&decoded, |[value]| [value, value, value, 255])?
+        }
+        jpeg_decoder::PixelFormat::L16 => {
+            expand_pixels_to_rgba::<2>(&decoded, |[hi, _]| [hi, hi, hi, 255])?
+        }
+        jpeg_decoder::PixelFormat::RGB24 => {
+            expand_pixels_to_rgba::<3>(&decoded, |[r, g, b]| [r, g, b, 255])?
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            expand_pixels_to_rgba::<4>(&decoded, |[c, m, y, k]| {
+                [
                     scale_u8_div_255(c, k),
                     scale_u8_div_255(m, k),
                     scale_u8_div_255(y, k),
                     255,
-                ]),
-                _ => None,
-            })
-            .flatten()
-            .collect(),
+                ]
+            })?
+        }
     };
     #[cfg(feature = "icc")]
     if let Some(profile) = icc_profile {
@@ -920,14 +1207,7 @@ fn decode_webp_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u3
     let mut pixels = if has_alpha {
         decoded
     } else {
-        decoded
-            .chunks_exact(3)
-            .filter_map(|rgb| match *rgb {
-                [r, g, b] => Some([r, g, b, 255]),
-                _ => None,
-            })
-            .flatten()
-            .collect()
+        expand_pixels_to_rgba::<3>(&decoded, |[r, g, b]| [r, g, b, 255])?
     };
     #[cfg(feature = "icc")]
     if let Some(profile) = icc_profile {
@@ -1142,6 +1422,21 @@ fn preflight_webp(data: &[u8]) -> Option<(u32, u32)> {
     let dimensions = parse_webp_dimensions(data)?;
     decoded_rgba_len(dimensions.0, dimensions.1)?;
     Some(dimensions)
+}
+
+#[cfg(any(not(target_vendor = "apple"), test))]
+fn expand_pixels_to_rgba<const N: usize>(
+    src: &[u8],
+    convert: impl Fn([u8; N]) -> [u8; 4],
+) -> Option<Vec<u8>> {
+    let (chunks, _) = src.as_chunks::<N>();
+    let out_len = chunks.len().checked_mul(4)?;
+    let mut out = zeroed_buffer(out_len)?;
+    let (out_chunks, _) = out.as_chunks_mut::<4>();
+    for (input, output) in chunks.iter().zip(out_chunks.iter_mut()) {
+        *output = convert(*input);
+    }
+    Some(out)
 }
 
 fn zeroed_buffer(len: usize) -> Option<Vec<u8>> {
@@ -1572,5 +1867,82 @@ mod tests {
         bad_vp8l.extend_from_slice(&5u32.to_le_bytes());
         bad_vp8l.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(super::parse_webp_dimensions(&bad_vp8l), None);
+    }
+
+    #[test]
+    fn rejects_truncated_and_corrupt_png_jpeg_and_webp_payloads() {
+        fn extract_stream_image(stream: &str) -> Vec<u8> {
+            stream
+                .lines()
+                .find_map(|line| line.strip_prefix("decodeImage "))
+                .and_then(|line| line.split_once("data="))
+                .map(|(_, hex)| {
+                    hex.as_bytes()
+                        .chunks_exact(2)
+                        .map(|pair| {
+                            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .expect("stream image fixture")
+        }
+
+        // Real corpus PNG (image_aa_border): full passes, half / missing IEND / corrupt IDAT fail.
+        let png_bytes = extract_stream_image(include_str!(
+            "../../../fixtures/renderer/streams/gm/image_aa_border.rive-stream"
+        ));
+        assert!(validate_encoded_image(&png_bytes).is_some());
+        assert_eq!(
+            validate_encoded_image(&png_bytes[..png_bytes.len() / 2]),
+            None
+        );
+        assert_eq!(
+            validate_encoded_image(&png_bytes[..png_bytes.len() - 12]),
+            None
+        );
+        let mut corrupt_png = png_bytes.clone();
+        let mid = corrupt_png.len() / 2;
+        corrupt_png[mid] ^= 0xff;
+        assert_eq!(validate_encoded_image(&corrupt_png), None);
+
+        // Real corpus JPEG (clipping_and_draw_order): full passes, half / missing EOI fail.
+        let jpg_bytes = extract_stream_image(include_str!(
+            "../../../fixtures/renderer/streams/riv/clipping_and_draw_order.rive-stream"
+        ));
+        assert!(validate_encoded_image(&jpg_bytes).is_some());
+        assert_eq!(
+            validate_encoded_image(&jpg_bytes[..jpg_bytes.len() / 2]),
+            None
+        );
+        assert_eq!(
+            validate_encoded_image(&jpg_bytes[..jpg_bytes.len() - 2]),
+            None
+        );
+
+        // Complete WebP: full passes, half / minus 1 byte fail.
+        let pixels: Vec<u8> = (0..(16 * 16 * 4)).map(|i| (i % 251) as u8).collect();
+        let mut webp_bytes = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_bytes)
+            .encode(&pixels, 16, 16, image_webp::ColorType::Rgba8)
+            .expect("WebP encodes");
+        assert!(validate_encoded_image(&webp_bytes).is_some());
+        assert_eq!(
+            validate_encoded_image(&webp_bytes[..webp_bytes.len() / 2]),
+            None
+        );
+        assert_eq!(
+            validate_encoded_image(&webp_bytes[..webp_bytes.len() - 1]),
+            None
+        );
+    }
+
+    #[test]
+    fn expand_pixels_to_rgba_preserves_exact_allocation_capacity() {
+        let rgb = vec![12u8; 300 * 300 * 3];
+        let rgba = super::expand_pixels_to_rgba::<3>(&rgb, |[r, g, b]| [r, g, b, 255])
+            .expect("exact RGB->RGBA expansion");
+        assert_eq!(rgba.len(), 300 * 300 * 4);
+        assert_eq!(rgba.capacity(), 300 * 300 * 4);
+        assert_eq!(&rgba[..4], &[12, 12, 12, 255]);
     }
 }
