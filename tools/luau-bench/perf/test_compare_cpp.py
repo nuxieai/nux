@@ -575,6 +575,199 @@ sys.stderr.buffer.write(b"warn: \\x80\\x81\\n")
                 raw_doc["benches"]["micro_tests__test_Factorial"]["median_ms"], 3.25
             )
 
+    def test_unlabelled_clock_partial_failures_and_invalid_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "tests__good.lua").write_text("-- good\n", encoding="utf-8")
+            (scripts_dir / "tests__broken.lua").write_text(
+                "-- broken\n", encoding="utf-8"
+            )
+            stub_cpp = _write_executable(
+                root / "partial_cpp",
+                f"""#!{sys.executable}
+import sys
+from pathlib import Path
+stem = Path(sys.argv[-1]).stem
+if stem == "tests__good":
+    print("|><|good|><|5.0||_||")
+else:
+    sys.stderr.write("cpp failed\\n")
+    sys.exit(1)
+""",
+            )
+
+            # 1. Unlabelled `meta` (missing `clock`) is rejected by default and
+            #    accepted only with `--allow-unlabelled-clock`.
+            unlabelled_json = root / "unlabelled.json"
+            unlabelled_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "benches": {
+                            "tests__good": {
+                                "status": "ok",
+                                "median_ms": 10.0,
+                                "pass_medians_ms": [10.0],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_default = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "good",
+                        "--nuxie-json-in",
+                        str(unlabelled_json),
+                    ]
+                )
+            self.assertEqual(rc_default, 2)
+            self.assertIn("--allow-unlabelled-clock", stderr.getvalue())
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_allowed = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "good",
+                        "--nuxie-json-in",
+                        str(unlabelled_json),
+                        "--allow-unlabelled-clock",
+                    ]
+                )
+            self.assertEqual(rc_allowed, 0)
+            self.assertIn("2.00x", stdout.getvalue())
+
+            # Explicit non-wall clock is still rejected even with --allow-unlabelled-clock.
+            instr_json = root / "instr.json"
+            instr_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "meta": {"clock": "instructions"},
+                        "benches": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_instr = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "good",
+                        "--nuxie-json-in",
+                        str(instr_json),
+                        "--allow-unlabelled-clock",
+                    ]
+                )
+            self.assertEqual(rc_instr, 2)
+            self.assertIn("instructions", stderr.getvalue())
+
+            # 2. Both VMs fail `tests__broken` while `tests__good` succeeds:
+            #    prints partial ratio, reports failed bench, and exits nonzero.
+            both_fail_json = root / "both_fail.json"
+            both_fail_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "meta": {"clock": "wall"},
+                        "benches": {
+                            "tests__good": {
+                                "status": "ok",
+                                "median_ms": 10.0,
+                                "pass_medians_ms": [10.0],
+                            },
+                            "tests__broken": {
+                                "status": "error",
+                                "errors": ["nuxie failed"],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_partial = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(both_fail_json),
+                    ]
+                )
+            self.assertEqual(rc_partial, 1)
+            out_partial = stdout.getvalue()
+            self.assertIn("2.00x", out_partial)
+            self.assertIn("failed/invalid benches: ['tests__broken']", out_partial)
+
+            # 3. Null/non-finite timing samples do not raise TypeError and are
+            #    reported as failed/invalid while valid benches still render.
+            nonfinite_json = root / "nonfinite.json"
+            nonfinite_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "meta": {"clock": "wall"},
+                        "benches": {
+                            "tests__good": {
+                                "status": "ok",
+                                "median_ms": 10.0,
+                                "pass_medians_ms": [10.0],
+                            },
+                            "tests__nan": {
+                                "status": "ok",
+                                "median_ms": None,
+                                "pass_medians_ms": [None],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_nan = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "good",
+                        "--nuxie-json-in",
+                        str(nonfinite_json),
+                    ]
+                )
+            self.assertEqual(rc_nan, 1)
+            out_nan = stdout.getvalue()
+            self.assertIn("2.00x", out_nan)
+            self.assertIn("failed/invalid benches: ['tests__nan']", out_nan)
+
 
 if __name__ == "__main__":
     unittest.main()

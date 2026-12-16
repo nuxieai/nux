@@ -792,9 +792,41 @@ pub(crate) fn find_fast(
         }
     }
     if table.nodes().is_empty() {
-        Some(Value::Nil)
+        return Some(Value::Nil);
+    }
+    Some(find_fast_hash_tail(table, needle, init, start))
+}
+
+#[cold]
+#[inline(never)]
+fn find_fast_hash_tail(
+    table: &crate::table::Table,
+    needle: Value,
+    init: i32,
+    start: usize,
+) -> Value {
+    let arr_len = table.array().len();
+    let mut i = if start < arr_len {
+        let arr_end = i32::try_from(arr_len).unwrap_or(i32::MAX);
+        let Some(next) = next_find_index(arr_end) else {
+            return Value::Nil;
+        };
+        next
     } else {
-        None
+        init
+    };
+    loop {
+        let e = table.get_int(i64::from(i));
+        if e.is_nil() {
+            return Value::Nil;
+        }
+        if needle.raw_eq(e) {
+            return Value::Number(f64::from(i));
+        }
+        match next_find_index(i) {
+            Some(next) => i = next,
+            None => return Value::Nil,
+        }
     }
 }
 
