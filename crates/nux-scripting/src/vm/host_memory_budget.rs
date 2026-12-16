@@ -196,7 +196,9 @@ impl HostMemoryCharge {
             return Ok(());
         }
         let budget = HostMemoryBudget::for_lua(lua)?;
-        budget.charge(self.bytes)?;
+        if self.bytes > 0 {
+            budget.charge(self.bytes)?;
+        }
         self.budget = Some(budget);
         Ok(())
     }
@@ -207,9 +209,15 @@ impl HostMemoryCharge {
             return Ok(());
         }
         let budget = HostMemoryBudget::for_vm(vm);
-        budget.charge(self.bytes)?;
+        if self.bytes > 0 {
+            budget.charge(self.bytes)?;
+        }
         self.budget = Some(budget);
         Ok(())
+    }
+
+    pub(crate) fn is_attached(&self) -> bool {
+        self.budget.is_some()
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -243,6 +251,9 @@ impl HostMemoryCharge {
         let Some(growth) = bytes.checked_sub(self.bytes) else {
             return Ok(());
         };
+        if growth == 0 {
+            return Ok(());
+        }
         if let Some(budget) = &self.budget {
             budget.charge(growth)?;
         }
@@ -265,6 +276,9 @@ impl HostMemoryCharge {
     /// Sets the charge to exactly `bytes`, refunding a decrease, for a
     /// container that released its capacity.
     pub(crate) fn set(&mut self, bytes: usize) -> Result<()> {
+        if bytes == self.bytes {
+            return Ok(());
+        }
         match self.bytes.checked_sub(bytes) {
             Some(decrease) => {
                 if let Some(budget) = &self.budget {
@@ -289,7 +303,9 @@ impl std::fmt::Debug for HostMemoryCharge {
 
 impl Drop for HostMemoryCharge {
     fn drop(&mut self) {
-        if let Some(budget) = &self.budget {
+        if self.bytes > 0
+            && let Some(budget) = &self.budget
+        {
             budget.refund(self.bytes);
         }
     }
@@ -379,6 +395,37 @@ mod tests {
         assert_eq!(grown_capacity(8, 3, 2), 8);
         assert_eq!(grown_capacity(8, 8, 100), 108);
         assert_eq!(grown_capacity(usize::MAX, usize::MAX, 1), usize::MAX);
+    }
+
+    #[test]
+    fn zero_byte_charge_fast_paths_preserve_accounting() {
+        let lua = Lua::new();
+        HostMemoryBudget::install(&lua, 64).unwrap();
+        let budget = HostMemoryBudget::for_lua(&lua).unwrap();
+
+        let mut charge = HostMemoryCharge::default();
+        assert!(!charge.is_attached());
+        charge.attach(&lua).unwrap();
+        assert!(charge.is_attached());
+        assert_eq!(budget.used(), 0);
+
+        charge.reserve_to(0).unwrap();
+        charge.set(0).unwrap();
+        assert_eq!(budget.used(), 0);
+
+        charge.reserve_to(32).unwrap();
+        assert_eq!(budget.used(), 32);
+        charge.reserve_to(32).unwrap();
+        charge.set(32).unwrap();
+        assert_eq!(budget.used(), 32);
+
+        assert!(charge.reserve_to(65).is_err());
+        assert_eq!(budget.used(), 32);
+
+        charge.set(0).unwrap();
+        assert_eq!(budget.used(), 0);
+        drop(charge);
+        assert_eq!(budget.used(), 0);
     }
 }
 

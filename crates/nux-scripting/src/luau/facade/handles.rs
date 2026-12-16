@@ -165,7 +165,11 @@ impl Table {
     }
 
     pub fn get_field<V: FromLua>(&self, field: &str) -> Result<V> {
-        self.get(field)
+        let value = self.with(|vm, t| {
+            let v: vm::Value = t.get_field(vm, field).map_err(Error::from_vm)?;
+            self.lift(vm, v)
+        })?;
+        V::from_lua(value, &self.lua)
     }
 
     pub fn raw_set<K: IntoLua, V: IntoLua>(&self, key: K, value: V) -> Result<()> {

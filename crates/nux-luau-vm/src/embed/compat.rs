@@ -297,14 +297,18 @@ impl<L: LoanFamily> Vm<L> {
     /// collector freed, then the roots of dropped handles (a payload's
     /// destructor may drop handles, so those go in the same drain).
     pub(crate) fn drain_freed(&mut self) {
-        let (call, call_k) = (self.compat_entry(CALL), self.compat_entry(CALL_K));
-        for (id, slot) in self.core.heap.take_freed_natives() {
-            if id == call || id == call_k {
-                self.host.release(slot);
+        if self.core.heap.has_freed_natives() {
+            let (call, call_k) = (self.compat_entry(CALL), self.compat_entry(CALL_K));
+            for (id, slot) in self.core.heap.take_freed_natives() {
+                if id == call || id == call_k {
+                    self.host.release(slot);
+                }
             }
         }
-        for key in self.core.heap.take_freed_userdata() {
-            self.host.release_payload(key);
+        if self.core.heap.has_freed_userdata() {
+            for key in self.core.heap.take_freed_userdata() {
+                self.host.release_payload(key);
+            }
         }
         self.release_dropped_handles();
     }
@@ -323,6 +327,9 @@ impl<L: LoanFamily> Vm<L> {
 
     /// Releases the roots of dropped handles (allocation-free).
     fn release_dropped_handles(&mut self) {
+        if self.host.release_queue.is_empty() {
+            return;
+        }
         let released = self.host.release_queue.take();
         for &root in &released {
             self.core.roots.release(root);

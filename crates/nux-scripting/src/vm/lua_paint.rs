@@ -132,6 +132,36 @@ impl RendererBindings {
 
 pub(super) struct ScriptedPaintData(pub(super) RuntimeScriptPaint);
 
+#[derive(Clone, Copy)]
+enum PaintField {
+    Style,
+    Join,
+    Cap,
+    Thickness,
+    BlendMode,
+    Feather,
+    Color,
+    Gradient,
+    GradientTransform,
+    Copy,
+}
+
+fn match_paint_field(bytes: &[u8]) -> Option<PaintField> {
+    match bytes {
+        b"style" => Some(PaintField::Style),
+        b"join" => Some(PaintField::Join),
+        b"cap" => Some(PaintField::Cap),
+        b"thickness" => Some(PaintField::Thickness),
+        b"blendMode" => Some(PaintField::BlendMode),
+        b"feather" => Some(PaintField::Feather),
+        b"color" => Some(PaintField::Color),
+        b"gradient" => Some(PaintField::Gradient),
+        b"gradientTransform" => Some(PaintField::GradientTransform),
+        b"copy" => Some(PaintField::Copy),
+        _ => None,
+    }
+}
+
 fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let Some(cell) = ctx.to_userdata_tagged::<ScriptedPaintData>(1, PAINT_DATA_USERDATA_TAG) else {
         return Err(ctx.type_error(1, "PaintData"));
@@ -141,9 +171,9 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         ctx.push(vm::Value::Nil)?;
         return Ok(1);
     };
-    let bytes = s.as_bytes(ctx)?;
-    match bytes.as_slice() {
-        b"style" => {
+    let field = s.with_bytes(ctx, match_paint_field)?;
+    match field {
+        Some(PaintField::Style) => {
             let style = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("PaintData is in use"))?
@@ -151,7 +181,7 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                 .style;
             ctx.push(style_name(style))?;
         }
-        b"join" => {
+        Some(PaintField::Join) => {
             let join = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("PaintData is in use"))?
@@ -159,7 +189,7 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                 .join;
             ctx.push(join_name(join))?;
         }
-        b"cap" => {
+        Some(PaintField::Cap) => {
             let cap = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("PaintData is in use"))?
@@ -167,7 +197,7 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                 .cap;
             ctx.push(cap_name(cap))?;
         }
-        b"thickness" => {
+        Some(PaintField::Thickness) => {
             let thickness = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("PaintData is in use"))?
@@ -175,7 +205,7 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                 .thickness;
             ctx.push(f64::from(thickness))?;
         }
-        b"blendMode" => {
+        Some(PaintField::BlendMode) => {
             let blend_mode = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("PaintData is in use"))?
@@ -183,7 +213,7 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                 .blend_mode();
             ctx.push(blend_mode_name(blend_mode))?;
         }
-        b"feather" => {
+        Some(PaintField::Feather) => {
             let feather = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("PaintData is in use"))?
@@ -191,7 +221,7 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                 .feather;
             ctx.push(f64::from(feather))?;
         }
-        b"color" => {
+        Some(PaintField::Color) => {
             let color = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("PaintData is in use"))?
@@ -199,7 +229,7 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                 .color;
             ctx.push(f64::from(color))?;
         }
-        b"gradientTransform" => push_mat2d(ctx, Mat2D::IDENTITY)?,
+        Some(PaintField::GradientTransform) => push_mat2d(ctx, Mat2D::IDENTITY)?,
         _ => ctx.push(vm::Value::Nil)?,
     }
     Ok(1)
@@ -606,10 +636,7 @@ fn push_scripted_paint(
     ctx: &mut HostCtx<'_>,
     paint: ScriptedPaint,
 ) -> std::result::Result<usize, HostError> {
-    let ud = crate::luau::run_in_script_boundary(|| {
-        Ok(ctx.create_userdata_tagged(paint, PAINT_USERDATA_TAG)?)
-    })?;
-    ctx.push(ud)?;
+    crate::luau::run_in_script_boundary(|| ctx.push_userdata_tagged(paint, PAINT_USERDATA_TAG))?;
     Ok(1)
 }
 
@@ -692,16 +719,17 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
 }
 
 fn paint_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    if method.as_slice() == b"copy" {
-        return paint_copy(ctx);
-    }
-    Err(HostError::new(format!(
-        "attempt to call missing method '{}' of Paint",
-        String::from_utf8_lossy(&method)
-    )))
+    let is_copy: std::result::Result<(), HostError> =
+        ctx.with_namecall_method(|method| match method {
+            Some(b"copy") => Ok(()),
+            Some(other) => Err(HostError::new(format!(
+                "attempt to call missing method '{}' of Paint",
+                String::from_utf8_lossy(other)
+            ))),
+            None => Err(HostError::new("missing method name")),
+        });
+    is_copy?;
+    paint_copy(ctx)
 }
 
 fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -711,58 +739,58 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         ctx.push(vm::Value::Nil)?;
         return Ok(1);
     };
-    let bytes = s.as_bytes(ctx)?;
-    match bytes.as_slice() {
-        b"style" => {
+    let field = s.with_bytes(ctx, match_paint_field)?;
+    match field {
+        Some(PaintField::Style) => {
             let style = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("Paint is in use"))?
                 .style;
             ctx.push(style_name(style))?;
         }
-        b"join" => {
+        Some(PaintField::Join) => {
             let join = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("Paint is in use"))?
                 .join;
             ctx.push(join_name(join))?;
         }
-        b"cap" => {
+        Some(PaintField::Cap) => {
             let cap = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("Paint is in use"))?
                 .cap;
             ctx.push(cap_name(cap))?;
         }
-        b"thickness" => {
+        Some(PaintField::Thickness) => {
             let thickness = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("Paint is in use"))?
                 .thickness;
             ctx.push(f64::from(thickness))?;
         }
-        b"blendMode" => {
+        Some(PaintField::BlendMode) => {
             let blend_mode = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("Paint is in use"))?
                 .blend_mode;
             ctx.push(blend_mode_name(blend_mode))?;
         }
-        b"feather" => {
+        Some(PaintField::Feather) => {
             let feather = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("Paint is in use"))?
                 .feather;
             ctx.push(f64::from(feather))?;
         }
-        b"color" => {
+        Some(PaintField::Color) => {
             let color = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("Paint is in use"))?
                 .color;
             ctx.push(f64::from(color))?;
         }
-        b"gradient" => {
+        Some(PaintField::Gradient) => {
             let gradient = {
                 let this = cell
                     .try_borrow()
@@ -778,14 +806,14 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
                 None => ctx.push(vm::Value::Nil)?,
             }
         }
-        b"gradientTransform" => {
+        Some(PaintField::GradientTransform) => {
             let transform = cell
                 .try_borrow()
                 .map_err(|_| HostError::new("Paint is in use"))?
                 .gradient_transform;
             push_mat2d(ctx, transform)?;
         }
-        b"copy" => {
+        Some(PaintField::Copy) => {
             if let Ok(vm::Value::Table(methods)) = ctx.named_registry_value(PAINT_METHODS_KEY) {
                 let value: vm::Value = methods.raw_get(ctx, key)?;
                 ctx.push(value)?;
@@ -793,7 +821,7 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
                 ctx.push(vm::Value::Nil)?;
             }
         }
-        _ => ctx.push(vm::Value::Nil)?,
+        None => ctx.push(vm::Value::Nil)?,
     }
     Ok(1)
 }
@@ -832,9 +860,18 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
     let vm::Value::String(ref s) = key else {
         return Err(HostError::new("unknown Paint field"));
     };
-    let bytes = s.as_bytes(ctx)?;
-    match bytes.as_slice() {
-        b"style" => {
+    let field: std::result::Result<PaintField, HostError> = s.with_bytes(ctx, |bytes| {
+        match_paint_field(bytes)
+            .filter(|field| !matches!(field, PaintField::Copy))
+            .ok_or_else(|| {
+                HostError::new(format!(
+                    "unknown field '{}'",
+                    String::from_utf8_lossy(bytes)
+                ))
+            })
+    })?;
+    match field? {
+        PaintField::Style => {
             let style = parse_style_vm(ctx, &value)?;
             update_paint_field(
                 ctx,
@@ -843,7 +880,7 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 |paint| paint.style(style),
             )?;
         }
-        b"join" => {
+        PaintField::Join => {
             let join = parse_join_vm(ctx, &value)?;
             update_paint_field(
                 ctx,
@@ -852,11 +889,11 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 |paint| paint.join(join),
             )?;
         }
-        b"cap" => {
+        PaintField::Cap => {
             let cap = parse_cap_vm(ctx, &value)?;
             update_paint_field(ctx, &cell, |this| this.cap = cap, |paint| paint.cap(cap))?;
         }
-        b"thickness" => {
+        PaintField::Thickness => {
             let thickness = check_f32_setter_vm(ctx, &value)?;
             if thickness.is_finite() {
                 update_paint_field(
@@ -874,7 +911,7 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 )?;
             }
         }
-        b"blendMode" => {
+        PaintField::BlendMode => {
             let blend_mode = parse_blend_mode_vm(ctx, &value)?;
             update_paint_field(
                 ctx,
@@ -890,7 +927,7 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 },
             )?;
         }
-        b"feather" => {
+        PaintField::Feather => {
             let feather = check_f32_setter_vm(ctx, &value)?;
             if feather.is_finite() {
                 update_paint_field(
@@ -903,7 +940,7 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 report_non_finite_vm(ctx, "paint.feather", "was ignored", &format!("{feather}"))?;
             }
         }
-        b"color" => {
+        PaintField::Color => {
             let color = color_value_vm(&value)?;
             update_paint_field(
                 ctx,
@@ -912,7 +949,7 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 |paint| paint.color(color),
             )?;
         }
-        b"gradient" => {
+        PaintField::Gradient => {
             let gradient = extract_gradient_vm(ctx, &value)?;
             let (render_paint, gradient_slot) = {
                 let this = cell
@@ -936,7 +973,7 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 Ok(())
             })?;
         }
-        b"gradientTransform" => {
+        PaintField::GradientTransform => {
             let transform = extract_mat2d_vm(ctx, &value)?;
             if let Some(values) = non_finite_matrix(&transform) {
                 report_non_finite_vm(
@@ -954,11 +991,8 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 |paint| paint.shader_transform(transform),
             )?;
         }
-        other => {
-            return Err(HostError::new(format!(
-                "unknown field '{}'",
-                String::from_utf8_lossy(other)
-            )));
+        PaintField::Copy => {
+            return Err(HostError::new("unknown field 'copy'"));
         }
     }
     Ok(0)
@@ -968,14 +1002,13 @@ fn check_f32_setter_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<f
     match value {
         vm::Value::Number(v) => Ok(*v as f32),
         vm::Value::Integer(v) => Ok(*v as f32),
-        vm::Value::String(s) => {
-            let bytes = s.as_bytes(ctx)?;
-            let text = String::from_utf8_lossy(&bytes);
+        vm::Value::String(s) => s.with_bytes(ctx, |bytes| {
+            let text = String::from_utf8_lossy(bytes);
             text.trim()
                 .parse::<f64>()
                 .map(|v| v as f32)
                 .map_err(|_| HostError::raw("error converting Lua string to f32"))
-        }
+        })?,
         other => Err(HostError::raw(format!(
             "error converting Lua {} to f32",
             other.type_name()
@@ -1009,12 +1042,17 @@ fn color_value_vm(value: &vm::Value) -> std::result::Result<ColorInt, HostError>
     }
 }
 
-fn string_value_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<String, HostError> {
+fn with_string_value_vm<R>(
+    ctx: &vm::Vm,
+    value: &vm::Value,
+    f: impl FnOnce(&str) -> std::result::Result<R, HostError>,
+) -> std::result::Result<R, HostError> {
     match value {
-        vm::Value::String(s) => {
-            let bytes = s.as_bytes(ctx)?;
-            String::from_utf8(bytes).map_err(|_| HostError::raw("expected UTF-8 string"))
-        }
+        vm::Value::String(s) => s.with_bytes(ctx, |bytes| {
+            let text =
+                std::str::from_utf8(bytes).map_err(|_| HostError::raw("expected UTF-8 string"))?;
+            f(text)
+        })?,
         _ => Err(HostError::raw("expected string")),
     }
 }
@@ -1023,13 +1061,13 @@ fn parse_style_vm(
     ctx: &vm::Vm,
     value: &vm::Value,
 ) -> std::result::Result<RenderPaintStyle, HostError> {
-    match string_value_vm(ctx, value)?.as_str() {
+    with_string_value_vm(ctx, value, |text| match text {
         "stroke" => Ok(RenderPaintStyle::Stroke),
         "fill" => Ok(RenderPaintStyle::Fill),
         other => Err(HostError::raw(format!(
             "'{other}' is not a valid PaintStyle"
         ))),
-    }
+    })
 }
 
 pub(super) fn style_name(style: RenderPaintStyle) -> &'static str {
@@ -1040,14 +1078,14 @@ pub(super) fn style_name(style: RenderPaintStyle) -> &'static str {
 }
 
 fn parse_join_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<StrokeJoin, HostError> {
-    match string_value_vm(ctx, value)?.as_str() {
+    with_string_value_vm(ctx, value, |text| match text {
         "miter" => Ok(StrokeJoin::Miter),
         "round" => Ok(StrokeJoin::Round),
         "bevel" => Ok(StrokeJoin::Bevel),
         other => Err(HostError::raw(format!(
             "'{other}' is not a valid StrokeJoin"
         ))),
-    }
+    })
 }
 
 pub(super) fn join_name(join: StrokeJoin) -> &'static str {
@@ -1059,14 +1097,14 @@ pub(super) fn join_name(join: StrokeJoin) -> &'static str {
 }
 
 fn parse_cap_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<StrokeCap, HostError> {
-    match string_value_vm(ctx, value)?.as_str() {
+    with_string_value_vm(ctx, value, |text| match text {
         "butt" => Ok(StrokeCap::Butt),
         "round" => Ok(StrokeCap::Round),
         "square" => Ok(StrokeCap::Square),
         other => Err(HostError::raw(format!(
             "'{other}' is not a valid StrokeCap"
         ))),
-    }
+    })
 }
 
 pub(super) fn cap_name(cap: StrokeCap) -> &'static str {
@@ -1081,7 +1119,9 @@ fn parse_blend_mode_vm(
     ctx: &vm::Vm,
     value: &vm::Value,
 ) -> std::result::Result<BlendMode, HostError> {
-    parse_blend_mode_name(&string_value_vm(ctx, value)?).map_err(|e| HostError::raw(e.to_string()))
+    with_string_value_vm(ctx, value, |text| {
+        parse_blend_mode_name(text).map_err(|e| HostError::raw(e.to_string()))
+    })
 }
 
 pub(super) fn parse_blend_mode_name(value: &str) -> Result<BlendMode> {

@@ -280,8 +280,7 @@ fn require_registered_module(
 /// keep in step, nothing to restore when the nested entry fails. A VM that
 /// cannot be reached counts as running (no reset).
 fn script_running(lua: &Lua) -> bool {
-    lua.with_vm(|vm| Ok(vm.inspect_stack(0).is_some()))
-        .unwrap_or(true)
+    lua.with_vm(|vm| Ok(vm.has_active_frames())).unwrap_or(true)
 }
 
 const SCRIPT_VM_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -1083,6 +1082,7 @@ pub struct ScriptVm {
     execution_budget: Option<ScriptExecutionBudget>,
     module_execution_timing: Rc<ModuleExecutionTiming>,
     rive_globals_installed: Cell<bool>,
+    view_model_frame_context: ScriptViewModelFrameContext,
     renderer_bindings: RendererBindings,
     view_models: BTreeMap<String, ScriptViewModel>,
     default_context_view_model: Option<ScriptViewModel>,
@@ -1493,11 +1493,71 @@ impl ProtectedScriptCall for Function {
         args: impl IntoLuaMulti,
     ) -> Result<R> {
         let lua = self.lua();
-        let scope = crate::gpu_canvas::enter_script_call_gpu_scope(&lua);
+        let scope = enter_fast_gpu_scope(&lua);
         let result = self.call_with(loan, args);
-        exit_script_call_gpu_scope(&lua, &scope);
+        exit_fast_gpu_scope(&lua, &scope);
         result
     }
+}
+
+pub(super) struct FastGpuScope {
+    bindings: Option<RendererBindings>,
+    open_canvas_frame_token: u64,
+    open_render_pass_token: u64,
+}
+
+fn enter_fast_gpu_scope_with_bindings(bindings: RendererBindings) -> FastGpuScope {
+    let open_canvas_frame_token = bindings.next_open_canvas_frame_token();
+    let open_render_pass_token = bindings.ore_context().map_or(0, |context| {
+        context
+            .try_borrow()
+            .map_or(0, |context| context.nextRenderPassToken())
+    });
+    FastGpuScope {
+        bindings: Some(bindings),
+        open_canvas_frame_token,
+        open_render_pass_token,
+    }
+}
+
+pub(super) fn enter_fast_gpu_scope(lua: &Lua) -> FastGpuScope {
+    let Some(bindings) = RendererBindings::for_lua(lua) else {
+        return FastGpuScope {
+            bindings: None,
+            open_canvas_frame_token: 0,
+            open_render_pass_token: 0,
+        };
+    };
+    enter_fast_gpu_scope_with_bindings(bindings)
+}
+
+pub(super) fn exit_fast_gpu_scope(lua: &Lua, scope: &FastGpuScope) {
+    let fallback;
+    let bindings = match &scope.bindings {
+        Some(bindings) => bindings,
+        None => {
+            fallback = RendererBindings::for_lua(lua);
+            let Some(bindings) = &fallback else {
+                return;
+            };
+            bindings
+        }
+    };
+    // The logging context is read only when there is something to report.
+    let logging = || LoggingScriptingContext::for_lua(lua).unwrap_or_default();
+    let report = |closed: Result<bool>, warning: &str| match closed {
+        Ok(true) => logging().print_error(Some(warning.as_bytes())),
+        Ok(false) => {}
+        Err(error) => logging().log_error(&error),
+    };
+    report(
+        crate::gpu_canvas::close_orphan_render_pass(bindings, scope.open_render_pass_token),
+        "GPU render pass left open at script return. Call :finish() on render passes before returning.",
+    );
+    report(
+        lua_canvas::close_orphan_canvas_frames(bindings, scope.open_canvas_frame_token),
+        "Canvas frame left open at script return. Call canvas:endFrame() before returning.",
+    );
 }
 
 fn exit_script_call_gpu_scope(lua: &Lua, scope: &crate::gpu_canvas::ScriptCallGpuScope) {
@@ -1595,7 +1655,9 @@ pub struct LuaScriptInstance {
     execution_budget: Option<ScriptExecutionBudget>,
     script_safepoints: Option<Rc<Cell<usize>>>,
     script_cycle_active: Option<Rc<Cell<bool>>>,
+    view_model_frame_context: ScriptViewModelFrameContext,
     renderer_bindings: RendererBindings,
+    vm_owned_renderer_bindings: bool,
     context_view_model: Rc<RefCell<Option<ScriptViewModel>>>,
     context_present: Rc<Cell<bool>>,
     context_source: Rc<RefCell<Option<ScriptedContextSource>>>,
@@ -1616,6 +1678,7 @@ pub struct LuaScriptInstance {
 
 struct LuaScriptInstanceInit {
     table: Table,
+    view_model_frame_context: ScriptViewModelFrameContext,
     renderer_bindings: RendererBindings,
     context_view_model: Rc<RefCell<Option<ScriptViewModel>>>,
     context_present: Rc<Cell<bool>>,
@@ -1649,7 +1712,9 @@ impl LuaScriptInstance {
             execution_budget: None,
             script_safepoints: None,
             script_cycle_active: None,
+            view_model_frame_context: frame_context.clone(),
             renderer_bindings: RendererBindings::new(frame_context),
+            vm_owned_renderer_bindings: false,
             context_view_model: Rc::new(RefCell::new(None)),
             context_present: Rc::new(Cell::new(false)),
             context_source: Rc::new(RefCell::new(None)),
@@ -1672,6 +1737,7 @@ impl LuaScriptInstance {
     fn with_renderer_bindings(init: LuaScriptInstanceInit) -> Self {
         let LuaScriptInstanceInit {
             table,
+            view_model_frame_context,
             renderer_bindings,
             context_view_model,
             context_present,
@@ -1707,7 +1773,9 @@ impl LuaScriptInstance {
             execution_budget,
             script_safepoints,
             script_cycle_active,
+            view_model_frame_context,
             renderer_bindings,
+            vm_owned_renderer_bindings: true,
             context_view_model,
             context_present,
             context_source,
@@ -1756,6 +1824,14 @@ impl LuaScriptInstance {
             let lua = table.lua();
             nested = script_running(&lua);
         }
+        self.reset_execution_budget_if_outer(nested);
+    }
+
+    fn reset_execution_budget_in_vm(&self, vm: &crate::luau::vm::Vm) {
+        self.reset_execution_budget_if_outer(vm.has_active_frames());
+    }
+
+    fn reset_execution_budget_if_outer(&self, nested: bool) {
         if nested {
             return;
         }
@@ -1774,6 +1850,14 @@ impl LuaScriptInstance {
         }
     }
 
+    fn enter_instance_gpu_scope(&self, lua: &Lua) -> FastGpuScope {
+        if self.vm_owned_renderer_bindings {
+            enter_fast_gpu_scope_with_bindings(self.renderer_bindings.clone())
+        } else {
+            enter_fast_gpu_scope(lua)
+        }
+    }
+
     fn call_method_value(
         &mut self,
         method: ScriptMethod,
@@ -1784,7 +1868,13 @@ impl LuaScriptInstance {
     }
 
     fn enter_property_owner(&self, lua: &Lua) -> view_model::ScriptedPropertyOwnerScope {
-        ScriptViewModelFrameContext::for_lua(lua).enter_owner(self.property_listener_owner.clone())
+        if self.vm_owned_renderer_bindings {
+            self.view_model_frame_context
+                .enter_owner(self.property_listener_owner.clone())
+        } else {
+            ScriptViewModelFrameContext::for_lua(lua)
+                .enter_owner(self.property_listener_owner.clone())
+        }
     }
 
     fn call_method_value_with_current_budget(
@@ -1847,27 +1937,43 @@ impl LuaScriptInstance {
         &mut self,
         args: &[ScriptValue],
     ) -> std::result::Result<bool, ScriptError> {
-        self.reset_execution_budget();
-        let Some(table) = self.table.clone() else {
+        let Some(table) = self.table.as_ref() else {
+            self.reset_execution_budget();
             return Ok(false);
         };
         let lua = table.lua();
-        let mut call_args = MultiValue::with_capacity(args.len().saturating_add(1));
-        call_args.push_back(Value::Table(table.clone()));
-        for arg in args {
-            call_args.push_back(script_value_to_lua(&lua, arg));
-        }
-        let field: Value = table
-            .get_field(ScriptMethod::Advance.as_str())
-            .map_err(|error| self.script_error(error))?;
-        let Value::Function(function) = field else {
-            return Ok(false);
-        };
+        let raw_table = table
+            .raw()
+            .map_err(|error| self.script_error(error))?
+            .clone();
         let _property_owner = self.enter_property_owner(&lua);
-        function
-            .protected_call::<Value>(call_args)
-            .map(|value| !matches!(value, Value::Nil | Value::Boolean(false)))
-            .map_err(|error| self.script_error(error))
+        let gpu_scope = self.enter_instance_gpu_scope(&lua);
+        let result = lua.with_vm(|vm| {
+            self.reset_execution_budget_in_vm(vm);
+            let outcome = match args {
+                [] => raw_table.call_method_one(vm, ScriptMethod::Advance.as_str(), &[]),
+                [arg] => {
+                    let arg = script_value_to_vm(vm, arg)?;
+                    raw_table.call_method_one(vm, ScriptMethod::Advance.as_str(), &[arg])
+                }
+                many => {
+                    let mut vm_args = Vec::with_capacity(many.len());
+                    for arg in many {
+                        vm_args.push(script_value_to_vm(vm, arg)?);
+                    }
+                    raw_table.call_method_one(vm, ScriptMethod::Advance.as_str(), &vm_args)
+                }
+            }
+            .map_err(Error::from)?;
+            Ok(outcome.is_some_and(|value| {
+                !matches!(
+                    value,
+                    crate::luau::vm::Value::Nil | crate::luau::vm::Value::Boolean(false)
+                )
+            }))
+        });
+        exit_fast_gpu_scope(&lua, &gpu_scope);
+        result.map_err(|error| self.script_error(error))
     }
 
     fn dispose_script_lifetime(&mut self) {
@@ -2073,8 +2179,7 @@ impl LuaScriptInstance {
         method: ScriptDataConverterMethod,
         value: Option<ScriptValue>,
     ) -> std::result::Result<ScriptDataConverterOptionalCall, ScriptError> {
-        self.reset_execution_budget();
-        let host_commands_before = self.resource_limits.host_command_count();
+        let host_commands_before = Cell::new(self.resource_limits.host_command_count());
         let conversion_error = |error: Error| {
             // C++ ScriptedDataConverter::applyConversion consumes protected
             // failures and keeps its cached value. Do not escalate a pure
@@ -2086,34 +2191,49 @@ impl LuaScriptInstance {
             // conversion. Preserve atomic rollback if this failed call emitted
             // any, and never recover from resource exhaustion.
             if error_result.resource_code().is_some()
-                || self.resource_limits.host_command_count() != host_commands_before
+                || self.resource_limits.host_command_count() != host_commands_before.get()
             {
                 self.resource_limits.observe_callback_failure(&error);
             }
             error_result
         };
-        let Some(table) = self.table.clone() else {
+        let Some(table) = self.table.as_ref() else {
+            self.reset_execution_budget();
             return Ok(ScriptDataConverterOptionalCall::Missing);
-        };
-        let field: Value = table
-            .get_field(method.as_str())
-            .map_err(&conversion_error)?;
-        let Value::Function(function) = field else {
-            return Ok(ScriptDataConverterOptionalCall::Missing);
-        };
-        let Some(value) = value else {
-            return Ok(ScriptDataConverterOptionalCall::UnsupportedInput);
         };
         let lua = table.lua();
-        let input = lua_data_value::create_data_value(&lua, value).map_err(&conversion_error)?;
+        let raw_table = table.raw().map_err(&conversion_error)?.clone();
         let _property_owner = self.enter_property_owner(&lua);
-        let output: Value = function
-            .protected_call((table, input))
-            .map_err(&conversion_error)?;
-        let output = lua_data_value::lua_todatavalue(&output).map_err(&conversion_error)?;
-        Ok(ScriptDataConverterOptionalCall::Returned(
-            output.unwrap_or(ScriptValue::Nil),
-        ))
+        let gpu_scope = self.enter_instance_gpu_scope(&lua);
+        let result = lua.with_vm(|vm| {
+            self.reset_execution_budget_in_vm(vm);
+            host_commands_before.set(self.resource_limits.host_command_count());
+            let field: crate::luau::vm::Value = raw_table
+                .get_field(vm, method.as_str())
+                .map_err(Error::from)?;
+            let crate::luau::vm::Value::Function(raw_fn) = field else {
+                return Ok(ScriptDataConverterOptionalCall::Missing);
+            };
+            let Some(value) = value else {
+                return Ok(ScriptDataConverterOptionalCall::UnsupportedInput);
+            };
+            let input = lua_data_value::create_data_value_vm(vm, value)?;
+            let output = raw_fn
+                .call_one(
+                    vm,
+                    &[
+                        crate::luau::vm::Value::Table(raw_table),
+                        crate::luau::vm::Value::UserData(input),
+                    ],
+                )
+                .map_err(Error::from)?;
+            let output = lua_data_value::lua_todatavalue_vm(vm, &output)?;
+            Ok(ScriptDataConverterOptionalCall::Returned(
+                output.unwrap_or(ScriptValue::Nil),
+            ))
+        });
+        exit_fast_gpu_scope(&lua, &gpu_scope);
+        result.map_err(&conversion_error)
     }
 }
 
@@ -2347,6 +2467,7 @@ impl ScriptVm {
         Ok(Box::new(LuaScriptInstance::with_renderer_bindings(
             LuaScriptInstanceInit {
                 table: instance,
+                view_model_frame_context: self.view_model_frame_context.clone(),
                 renderer_bindings: self.renderer_bindings.clone(),
                 context_view_model,
                 context_present,
@@ -2477,6 +2598,7 @@ impl ScriptVm {
             Ok(Box::new(LuaScriptInstance::with_renderer_bindings(
                 LuaScriptInstanceInit {
                     table: instance,
+                    view_model_frame_context: self.view_model_frame_context.clone(),
                     renderer_bindings: self.renderer_bindings.clone(),
                     context_view_model,
                     context_present,
@@ -2551,6 +2673,7 @@ impl ScriptVm {
             execution_budget: None,
             module_execution_timing,
             rive_globals_installed: Cell::new(false),
+            view_model_frame_context: view_model_frame_context.clone(),
             renderer_bindings: RendererBindings::new(view_model_frame_context),
             view_models: BTreeMap::new(),
             default_context_view_model: None,
@@ -3482,6 +3605,7 @@ impl ScriptVm {
     pub fn script_instance_from_table(&self, table: Table) -> LuaScriptInstance {
         LuaScriptInstance::with_renderer_bindings(LuaScriptInstanceInit {
             table,
+            view_model_frame_context: self.view_model_frame_context.clone(),
             renderer_bindings: self.renderer_bindings.clone(),
             context_view_model: Rc::new(RefCell::new(None)),
             context_present: Rc::new(Cell::new(false)),
@@ -3652,6 +3776,7 @@ impl RuntimeScriptingVm for ScriptVm {
         Ok(Box::new(LuaScriptInstance::with_renderer_bindings(
             LuaScriptInstanceInit {
                 table: instance,
+                view_model_frame_context: self.view_model_frame_context.clone(),
                 renderer_bindings: self.renderer_bindings.clone(),
                 context_view_model,
                 context_present,
@@ -3854,27 +3979,33 @@ impl ScriptInstance for LuaScriptInstance {
     }
 
     fn has_method(&self, method: ScriptMethod) -> std::result::Result<bool, ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
+        let Some(table) = self.table.as_ref() else {
+            self.reset_execution_budget();
             return Ok(false);
-        }
-        let table = self.live_table()?;
+        };
+        let raw_table = table.raw().map_err(|error| self.script_error(error))?;
         // ScriptingVM::hasMethod uses lua_getfield, including __index, and
         // accepts only LUA_TFUNCTION (not merely a truthy/callable value).
-        let value: Value = match table
-            .get_field(method.as_str())
-            .map_err(|error| self.script_error(error))?
-        {
-            Value::Function(f) => Value::Function(f),
-            _ if method == ScriptMethod::PointerCancel => table
-                .get_field(ScriptMethod::PointerExit.as_str())
-                .map_err(|error| self.script_error(error))?,
-            _ if method == ScriptMethod::PointerScroll => table
-                .get_field("pointerWheel")
-                .map_err(|error| self.script_error(error))?,
-            other => other,
-        };
-        Ok(matches!(value, Value::Function(_)))
+        table
+            .lua()
+            .with_vm(|vm| {
+                self.reset_execution_budget_in_vm(vm);
+                let value: crate::luau::vm::Value = raw_table
+                    .get_field(vm, method.as_str())
+                    .map_err(Error::from)?;
+                let value = match value {
+                    crate::luau::vm::Value::Function(_) => value,
+                    _ if method == ScriptMethod::PointerCancel => raw_table
+                        .get_field(vm, ScriptMethod::PointerExit.as_str())
+                        .map_err(Error::from)?,
+                    _ if method == ScriptMethod::PointerScroll => raw_table
+                        .get_field(vm, "pointerWheel")
+                        .map_err(Error::from)?,
+                    other => other,
+                };
+                Ok(matches!(value, crate::luau::vm::Value::Function(_)))
+            })
+            .map_err(|error| self.script_error(error))
     }
 
     fn call_method(
@@ -3954,31 +4085,68 @@ impl ScriptInstance for LuaScriptInstance {
         args: &[f32],
         _host: &mut dyn ScriptHost,
     ) -> std::result::Result<ScriptOptionalNumberResult, ScriptError> {
-        self.reset_execution_budget();
-        let Some(table) = self.table.clone() else {
-            return Ok(ScriptOptionalNumberResult::Missing);
-        };
-        let value: Value = table
-            .get_field(method.as_str())
-            .map_err(|error| self.script_error(error))?;
-        let Value::Function(function) = value else {
+        let Some(table) = self.table.as_ref() else {
+            self.reset_execution_budget();
             return Ok(ScriptOptionalNumberResult::Missing);
         };
         let lua = table.lua();
-        let mut call_args = MultiValue::with_capacity(args.len().saturating_add(1));
-        call_args.push_back(Value::Table(table));
-        for value in args {
-            call_args.push_back(Value::Number(f64::from(*value)));
-        }
-        let _property_owner = self.enter_property_owner(&lua);
-        let returned: Value = function
-            .protected_call(call_args)
-            .map_err(|error| self.script_error(error))?;
-        let number = lua
-            .coerce_number(returned)
+        let raw_table = table
+            .raw()
             .map_err(|error| self.script_error(error))?
-            .unwrap_or(0.0) as f32;
-        Ok(ScriptOptionalNumberResult::Returned(number))
+            .clone();
+        let _property_owner = self.enter_property_owner(&lua);
+        let gpu_scope = self.enter_instance_gpu_scope(&lua);
+        let result = lua.with_vm(|vm| {
+            use crate::luau::vm::Value as VmValue;
+            self.reset_execution_budget_in_vm(vm);
+            let outcome = match args {
+                [] => raw_table.call_method_one(vm, method.as_str(), &[]),
+                [a] => raw_table.call_method_one(
+                    vm,
+                    method.as_str(),
+                    &[VmValue::Number(f64::from(*a))],
+                ),
+                [a, b] => raw_table.call_method_one(
+                    vm,
+                    method.as_str(),
+                    &[
+                        VmValue::Number(f64::from(*a)),
+                        VmValue::Number(f64::from(*b)),
+                    ],
+                ),
+                [a, b, c] => raw_table.call_method_one(
+                    vm,
+                    method.as_str(),
+                    &[
+                        VmValue::Number(f64::from(*a)),
+                        VmValue::Number(f64::from(*b)),
+                        VmValue::Number(f64::from(*c)),
+                    ],
+                ),
+                many => {
+                    let vm_args: Vec<VmValue> = many
+                        .iter()
+                        .map(|v| VmValue::Number(f64::from(*v)))
+                        .collect();
+                    raw_table.call_method_one(vm, method.as_str(), &vm_args)
+                }
+            }
+            .map_err(Error::from)?;
+            let Some(returned) = outcome else {
+                return Ok(ScriptOptionalNumberResult::Missing);
+            };
+            let number = match returned {
+                VmValue::Number(n) => n,
+                VmValue::Integer(i) => i as f64,
+                other => vm
+                    .coerce_number(&other)
+                    .map_err(Error::from)?
+                    .unwrap_or(0.0),
+            } as f32;
+            Ok(ScriptOptionalNumberResult::Returned(number))
+        });
+        exit_fast_gpu_scope(&lua, &gpu_scope);
+        result.map_err(|error| self.script_error(error))
     }
 
     fn call_advance_truthy(
@@ -4402,25 +4570,38 @@ impl ScriptInstance for LuaScriptInstance {
         &self,
         method: ScriptDataConverterMethod,
     ) -> std::result::Result<bool, ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
+        let Some(table) = self.table.as_ref() else {
+            self.reset_execution_budget();
             return Ok(false);
-        }
-        let table = self.live_table()?;
-        let value: Value = table
-            .get_field(method.as_str())
-            .map_err(|error| self.script_error(error))?;
-        Ok(matches!(value, Value::Function(_)))
+        };
+        let raw_table = table.raw().map_err(|error| self.script_error(error))?;
+        table
+            .lua()
+            .with_vm(|vm| {
+                self.reset_execution_budget_in_vm(vm);
+                let value: crate::luau::vm::Value = raw_table
+                    .get_field(vm, method.as_str())
+                    .map_err(Error::from)?;
+                Ok(matches!(value, crate::luau::vm::Value::Function(_)))
+            })
+            .map_err(|error| self.script_error(error))
     }
 
     fn get_input(&self, name: &str) -> std::result::Result<ScriptValue, ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
+        let Some(table) = self.table.as_ref() else {
+            self.reset_execution_budget();
             return Ok(ScriptValue::Nil);
-        }
-        let table = self.live_table()?;
-        let value: Value = table.get(name).map_err(|error| self.script_error(error))?;
-        script_value_from_lua(value).map_err(|error| self.script_error(error))
+        };
+        let raw_table = table.raw().map_err(|error| self.script_error(error))?;
+        table
+            .lua()
+            .with_vm(|vm| {
+                self.reset_execution_budget_in_vm(vm);
+                let value: crate::luau::vm::Value =
+                    raw_table.get_field(vm, name).map_err(Error::from)?;
+                script_value_from_vm(vm, &value)
+            })
+            .map_err(|error| self.script_error(error))
     }
 
     fn set_input(
@@ -4428,14 +4609,18 @@ impl ScriptInstance for LuaScriptInstance {
         name: &str,
         value: ScriptValue,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
+        let Some(table) = self.table.as_ref() else {
+            self.reset_execution_budget();
             return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
+        };
+        let raw_table = table.raw().map_err(|error| self.script_error(error))?;
         table
-            .set(name, script_value_to_lua(&lua, &value))
+            .lua()
+            .with_vm(|vm| {
+                self.reset_execution_budget_in_vm(vm);
+                let vm_val = script_value_to_vm(vm, &value)?;
+                raw_table.set_field(vm, name, vm_val).map_err(Error::from)
+            })
             .map_err(|error| self.script_error(error))
     }
 
@@ -4635,6 +4820,58 @@ fn tracked_script_error(
     }
 }
 
+fn script_value_to_vm(
+    vm: &mut crate::luau::vm::Vm,
+    value: &ScriptValue,
+) -> Result<crate::luau::vm::Value> {
+    use crate::luau::vm::Value as VmValue;
+    Ok(match value {
+        ScriptValue::Nil => VmValue::Nil,
+        ScriptValue::Bool(value) => VmValue::Boolean(*value),
+        ScriptValue::Number(value) => VmValue::Number(*value),
+        ScriptValue::String(value) => {
+            VmValue::String(vm.create_string(value.as_bytes()).map_err(Error::from)?)
+        }
+        ScriptValue::CoreString(value) => VmValue::String(
+            vm.create_string(value.as_c_str_bytes())
+                .map_err(Error::from)?,
+        ),
+        ScriptValue::Color(value) => VmValue::Number(f64::from(*value)),
+        ScriptValue::Vec2 { x, y } => VmValue::Vector([*x, *y, 0.0]),
+        ScriptValue::Vec3 { x, y, z } => VmValue::Vector([*x, *y, *z]),
+    })
+}
+
+fn script_value_from_vm(
+    vm: &crate::luau::vm::Vm,
+    value: &crate::luau::vm::Value,
+) -> Result<ScriptValue> {
+    use crate::luau::vm::Value as VmValue;
+    Ok(match value {
+        VmValue::Nil => ScriptValue::Nil,
+        VmValue::Boolean(value) => ScriptValue::Bool(*value),
+        VmValue::Integer(value) => ScriptValue::Number(*value as f64),
+        VmValue::Number(value) => ScriptValue::Number(*value),
+        VmValue::String(value) => value
+            .with_bytes(vm, |bytes| match std::str::from_utf8(bytes) {
+                Ok(text) => ScriptValue::String(text.to_owned()),
+                Err(_) => ScriptValue::CoreString(ScriptCoreString::from_bytes(bytes.to_vec())),
+            })
+            .map_err(Error::from)?,
+        VmValue::Vector([x, y, z]) => ScriptValue::Vec3 {
+            x: *x,
+            y: *y,
+            z: *z,
+        },
+        other => {
+            return Err(Error::runtime(format!(
+                "cannot convert Lua {} to runtime ScriptValue",
+                other.type_name()
+            )));
+        }
+    })
+}
+
 fn script_value_to_lua(lua: &Lua, value: &ScriptValue) -> Value {
     match value {
         ScriptValue::Nil => Value::Nil,
@@ -4726,6 +4963,162 @@ mod context_init_tests {
                 .to_string()
                 .contains("lookup failed")
         );
+    }
+
+    #[test]
+    fn fast_script_instance_callbacks_inputs_and_converters() {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        let src = r#"
+            return function()
+                local backing = { count = 0 }
+                return setmetatable({
+                    advance = function(self, dt)
+                        backing.count += 1
+                        if dt < 0 then
+                            return false
+                        end
+                        return dt > 0 and {} or nil
+                    end,
+                    transform = function(self, f)
+                        return f * f
+                    end,
+                    convert = function(self, input)
+                        if input:isNumber() then
+                            local out = DataValue.number()
+                            out.value = input.value * 3
+                            return out
+                        end
+                        return input
+                    end,
+                }, {
+                    __index = function(_, k)
+                        if k == "col_ok" then
+                            return type(backing.col) == "number"
+                                and backing.col == Color.rgb(0x11, 0x22, 0x33)
+                        end
+                        return backing[k]
+                    end,
+                    __newindex = function(_, k, v)
+                        backing[k] = v
+                    end,
+                })
+            end
+            "#;
+        let generator: Function = vm.lua.load(src).eval().unwrap();
+        let prog = ScriptProgram { generator };
+        let mut inst = vm.instantiate_registered_script(&prog).unwrap();
+        let mut host = NoopScriptHost;
+
+        // Advance fast path: truthy table, falsy false, falsy nil.
+        assert!(inst.call_advance_truthy(0.16, &mut host).unwrap());
+        assert!(!inst.call_advance_truthy(-1.0, &mut host).unwrap());
+        assert!(!inst.call_advance_truthy(0.0, &mut host).unwrap());
+
+        // Interpolator fast path.
+        let t = inst
+            .call_interpolator(ScriptInterpolatorMethod::Transform, &[0.5], &mut host)
+            .unwrap();
+        match t {
+            ScriptOptionalNumberResult::Returned(v) => {
+                assert!((v - 0.25).abs() < 1e-6, "expected 0.25, got {v}");
+            }
+            other => panic!("expected Returned(0.25), got {other:?}"),
+        }
+
+        // Data converter fast path: present convert + missing reverseConvert + unsupported input.
+        assert!(
+            inst.has_data_converter_method(ScriptDataConverterMethod::Convert)
+                .unwrap()
+        );
+        assert!(
+            !inst
+                .has_data_converter_method(ScriptDataConverterMethod::ReverseConvert)
+                .unwrap()
+        );
+        let conv = inst
+            .call_optional_data_converter(
+                ScriptDataConverterMethod::Convert,
+                Some(ScriptValue::Number(4.0)),
+            )
+            .unwrap();
+        assert_eq!(
+            conv,
+            ScriptDataConverterOptionalCall::Returned(ScriptValue::Number(12.0))
+        );
+        let missing_conv = inst
+            .call_optional_data_converter(
+                ScriptDataConverterMethod::ReverseConvert,
+                Some(ScriptValue::Number(4.0)),
+            )
+            .unwrap();
+        assert_eq!(missing_conv, ScriptDataConverterOptionalCall::Missing);
+        let unsupported = inst
+            .call_optional_data_converter(ScriptDataConverterMethod::Convert, None)
+            .unwrap();
+        assert_eq!(
+            unsupported,
+            ScriptDataConverterOptionalCall::UnsupportedInput
+        );
+
+        // get_input / set_input fast paths honor __index / __newindex metamethods.
+        assert_eq!(inst.get_input("count").unwrap(), ScriptValue::Number(3.0));
+        inst.set_input("tag", ScriptValue::String("ok".to_owned()))
+            .unwrap();
+        assert_eq!(
+            inst.get_input("tag").unwrap(),
+            ScriptValue::String("ok".to_owned())
+        );
+        inst.set_input(
+            "raw",
+            ScriptValue::CoreString(ScriptCoreString::from_bytes(vec![0xff, 0xfe])),
+        )
+        .unwrap();
+        assert_eq!(
+            inst.get_input("raw").unwrap(),
+            ScriptValue::CoreString(ScriptCoreString::from_bytes(vec![0xff, 0xfe]))
+        );
+        inst.set_input(
+            "pos",
+            ScriptValue::Vec3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            inst.get_input("pos").unwrap(),
+            ScriptValue::Vec3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            }
+        );
+
+        // Packed Color inputs must remain Luau numbers (matching Color.rgb literals).
+        let packed = 0xff11_2233u32;
+        inst.set_input("col", ScriptValue::Color(packed)).unwrap();
+        assert_eq!(
+            inst.get_input("col").unwrap(),
+            ScriptValue::Number(f64::from(packed))
+        );
+        assert_eq!(
+            inst.get_input("col_ok").unwrap(),
+            ScriptValue::Bool(true),
+            "ScriptValue::Color must be stored as a Luau number matching Color.rgb"
+        );
+
+        // Standalone LuaScriptInstance::new picks up a later-installed ScriptViewModelFrameContext.
+        let bare_lua = Lua::new();
+        let bare_table: Table = bare_lua
+            .load("return { advance = function() return true end }")
+            .eval()
+            .unwrap();
+        let mut bare_inst = LuaScriptInstance::new(bare_table);
+        let late_ctx = ScriptViewModelFrameContext::default();
+        bare_lua.set_app_data(late_ctx.clone());
+        assert!(bare_inst.call_advance_truthy(0.016, &mut host).unwrap());
     }
 
     #[derive(Debug)]
@@ -5144,6 +5537,88 @@ mod context_init_tests {
     }
 
     #[test]
+    fn converter_error_outside_cycle_snapshots_host_commands_after_budget_reset() {
+        let vm = ScriptVm::new();
+        vm.install_rive_globals().unwrap();
+        let host = crate::host_commands::HostCommandHost::install(
+            &vm,
+            "bridge",
+            crate::host_commands::HostCommandLimits::default(),
+        )
+        .unwrap();
+        let table: Table = vm
+            .lua()
+            .load(
+                r#"
+            local bridge = require("bridge")
+            return {
+                advance = function(self)
+                    bridge.command("prior", { ok = true })
+                    return true
+                end,
+                convert = function(self, value)
+                    error("pure conversion failure")
+                end,
+                reverseConvert = function(self, value)
+                    bridge.command("partial", { escaped = false })
+                    error("failed conversion after effect")
+                end,
+            }
+        "#,
+            )
+            .eval()
+            .unwrap();
+        let mut instance = vm.script_instance_from_table(table);
+        let mut script_host = NoopScriptHost;
+        let _checkpoint = host.begin_cycle();
+
+        // Prior call outside an explicit script cycle emits 1 command.
+        assert!(
+            instance
+                .call_advance_truthy(0.016, &mut script_host)
+                .unwrap()
+        );
+        let _ = host.drain_effects();
+
+        // A failing converter with 0 effects must NOT escalate to callback_failure.
+        assert!(
+            instance
+                .call_optional_data_converter(
+                    ScriptDataConverterMethod::Convert,
+                    Some(ScriptValue::String("bad".into())),
+                )
+                .is_err()
+        );
+        assert_eq!(
+            host.callback_failure(),
+            None,
+            "pure converter error after a prior command must not escalate after budget reset"
+        );
+
+        // Repeat prior command (count == 1), then run a failing converter emitting 1 command.
+        let _checkpoint2 = host.begin_cycle();
+        assert!(
+            instance
+                .call_advance_truthy(0.016, &mut script_host)
+                .unwrap()
+        );
+        assert!(
+            instance
+                .call_optional_data_converter(
+                    ScriptDataConverterMethod::ReverseConvert,
+                    Some(ScriptValue::String("bad".into())),
+                )
+                .is_err()
+        );
+        assert!(
+            host.callback_failure()
+                .expect("failing converter with an effect must escalate even when count matches prior cycle")
+                .contains("failed conversion after effect")
+        );
+        let _ = host.drain_effects();
+    }
+
+    #[test]
     fn missing_or_non_function_converter_advance_is_not_callable() {
         for (label, non_function) in [("missing", None), ("number", Some(17_i64))] {
             let lua = Lua::new();
@@ -5288,13 +5763,14 @@ mod context_init_tests {
         let first_table: Table = generator
             .call(first_context.clone())
             .expect("first script table");
-        let bindings = RendererBindings::new(frame_context);
+        let bindings = RendererBindings::new(frame_context.clone());
         let mut factory = PersistentFactory::new(NullFactory::new());
         bindings
             .bootstrap_render_context(&mut factory)
             .expect("pre-import render context");
         let mut instance = LuaScriptInstance::with_renderer_bindings(LuaScriptInstanceInit {
             table: first_table,
+            view_model_frame_context: frame_context,
             renderer_bindings: bindings,
             context_view_model,
             context_present,
@@ -5408,13 +5884,14 @@ mod context_init_tests {
         let first_table: Table = generator
             .call(first_context.clone())
             .expect("first script table");
-        let bindings = RendererBindings::new(frame_context);
+        let bindings = RendererBindings::new(frame_context.clone());
         let mut factory = PersistentFactory::new(NullFactory::new());
         bindings
             .bootstrap_render_context(&mut factory)
             .expect("pre-import render context");
         let mut instance = LuaScriptInstance::with_renderer_bindings(LuaScriptInstanceInit {
             table: first_table,
+            view_model_frame_context: frame_context,
             renderer_bindings: bindings,
             context_view_model,
             context_present,
@@ -5976,13 +6453,14 @@ mod context_init_tests {
         )
         .expect("scripted context");
         let table: Table = generator.call(context.clone()).expect("script table");
-        let bindings = RendererBindings::new(frame_context);
+        let bindings = RendererBindings::new(frame_context.clone());
         let mut factory = PersistentFactory::new(NullFactory::new());
         bindings
             .bootstrap_render_context(&mut factory)
             .expect("pre-import render context");
         let mut instance = LuaScriptInstance::with_renderer_bindings(LuaScriptInstanceInit {
             table,
+            view_model_frame_context: frame_context,
             renderer_bindings: bindings,
             context_view_model,
             context_present,

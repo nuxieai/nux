@@ -192,8 +192,7 @@ pub(crate) fn push_tagged_userdata<T: 'static>(
     data: T,
     tag: u8,
 ) -> std::result::Result<usize, HostError> {
-    let ud = create_tagged_userdata(ctx, data, tag)?;
-    ctx.push(ud)?;
+    crate::luau::run_in_script_boundary(|| ctx.push_userdata_tagged(data, tag))?;
     Ok(1)
 }
 
@@ -393,6 +392,23 @@ pub(crate) fn install_methods_and_meta_tag(
     install_builtin_tag_metatable(vm, tag, &metatable)
 }
 
+/// Stack-inline short Lua string key bytes (avoids a heap `Vec<u8>`
+/// allocation on fixed-field `__index` / `__newindex` lookups).
+pub(crate) enum ShortKey {
+    Inline { buf: [u8; 32], len: u8 },
+    Heap(Vec<u8>),
+}
+
+impl ShortKey {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => buf.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
 /// Returns the bytes of `key` only when it is a Luau string of at most
 /// `max_len` bytes, avoiding copying or allocating arbitrarily long keys
 /// during fixed-field `__index`/`__newindex` lookups.
@@ -400,14 +416,25 @@ pub(crate) fn short_key_bytes(
     vm: &vm::Vm,
     key: &vm::Value,
     max_len: usize,
-) -> std::result::Result<Option<Vec<u8>>, HostError> {
+) -> std::result::Result<Option<ShortKey>, HostError> {
     let vm::Value::String(s) = key else {
         return Ok(None);
     };
-    if vm.objlen(key)? > max_len {
-        return Ok(None);
-    }
-    Ok(Some(s.as_bytes(vm)?))
+    Ok(s.with_bytes(vm, |bytes| {
+        if bytes.len() > max_len {
+            return None;
+        }
+        let mut buf = [0u8; 32];
+        if let Some(dst) = buf.get_mut(..bytes.len()) {
+            dst.copy_from_slice(bytes);
+            Some(ShortKey::Inline {
+                buf,
+                len: bytes.len() as u8,
+            })
+        } else {
+            Some(ShortKey::Heap(bytes.to_vec()))
+        }
+    })?)
 }
 
 /// Pushes a method looked up by `key` from the cached read-only method table at
