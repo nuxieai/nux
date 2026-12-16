@@ -351,8 +351,10 @@ runtime-abort-gate:
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-runtime --lib --test work_pool --test work_task
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
-		-p nux-capi --lib -- $(NUX_CAPI_ABORT_SKIP_TESTS)
+		-p nux-runtime --features threading --lib --test work_pool --test work_task
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
+		-p nux-capi --lib -- $(NUX_CAPI_ABORT_SKIP_TESTS)
+	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-capi --test capi --test lifecycle --test layout_size --test player_step \
 		--test video_reclaim_position
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
@@ -377,7 +379,7 @@ runtime-abort-gate:
 LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-apple-product-extension nux-project-data nux-riv-convert nux-sriv nux-video-host nux-runtime nux-capi nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
 LINT_GATE_WARN_CRATES = nux-engine nux-model3d nux-binary nux-render-api nux-kernels nux-ore-metal nux-renderer
 
-.PHONY: lint-gate
+.PHONY: lint-gate lint-gate-android
 lint-gate:
 	@set -e; \
 	tmp=$$(mktemp); \
@@ -394,10 +396,6 @@ lint-gate:
 	$(RUST_BUILD) clippy -p nux-video-host --lib --target wasm32-unknown-unknown --quiet; \
 	echo "== lint-gate (deny, features): nux-capi Android Vulkan =="; \
 	$(RUST_BUILD) clippy -p nux-capi --no-default-features --features android-vulkan,scripting,android-authored-wgsl --lib --quiet; \
-	echo "== lint-gate (deny, android): nux-capi Android Vulkan target =="; \
-	$(RUST_BUILD) clippy -p nux-capi --no-default-features --features android-vulkan,scripting,android-authored-wgsl --lib --target aarch64-linux-android --quiet; \
-	echo "== lint-gate (deny, android): nux-video-host Android target =="; \
-	$(RUST_BUILD) clippy -p nux-video-host --lib --target aarch64-linux-android --quiet; \
 	for crate in $(LINT_GATE_WARN_CRATES); do \
 		if ! $(RUST_BUILD) clippy -p $$crate --lib --quiet >"$$tmp" 2>&1; then \
 			cat "$$tmp" >&2; \
@@ -406,6 +404,16 @@ lint-gate:
 		count=$$(grep -c -- "--> crates/$$crate/src" "$$tmp" || true); \
 		echo "== lint-gate (warn): $$crate -- $$count own-src warning sites =="; \
 	done
+
+# Cross-target Android Clippy checks require the pinned Android NDK, so they
+# run in the Android NDK lane (`make nux-capi-android`) rather than portable
+# `make lint-gate`.
+lint-gate-android:
+	@set -e; \
+	echo "== lint-gate-android (deny): nux-capi Android Vulkan target =="; \
+	$(RUST_BUILD) clippy -p nux-capi --no-default-features --features android-vulkan,scripting,android-authored-wgsl --lib --target aarch64-linux-android --quiet; \
+	echo "== lint-gate-android (deny): nux-video-host Android target =="; \
+	$(RUST_BUILD) clippy -p nux-video-host --lib --target aarch64-linux-android --quiet
 
 # --- Feature compile gate ---------------------------------------------------
 # Code behind a Cargo feature that no CI job builds does not compile in CI, and
@@ -779,6 +787,7 @@ nux-capi-android-plan:
 	tools/build-nux-capi-android.sh --plan
 
 nux-capi-android:
+	$(MAKE) --no-print-directory lint-gate-android
 	tools/build-nux-capi-android.sh
 
 cpp-binary-compare: cpp-probe

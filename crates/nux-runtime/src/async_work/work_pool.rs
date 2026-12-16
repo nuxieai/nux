@@ -36,9 +36,13 @@ fn wait_timeout_while_unpoisoned<'a, T>(
     dur: std::time::Duration,
     mut condition: impl FnMut(&mut T) -> bool,
 ) -> MutexGuard<'a, T> {
-    let mut start: Option<std::time::Instant> = None;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let start = std::time::Instant::now();
     while condition(&mut *guard) {
-        let elapsed = start.get_or_insert_with(std::time::Instant::now).elapsed();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let elapsed = start.elapsed();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let elapsed = dur;
         let Some(remaining) = dur.checked_sub(elapsed) else {
             break;
         };
@@ -325,16 +329,19 @@ fn worker_loop(state: Arc<ThreadedState>) {
             let Some(task) = queue.work_queue.pop_front() else {
                 continue;
             };
+            // Increment `in_flight_count` before releasing `queue` so
+            // `has_pending_work()` (checking `work_queue` -> `in_flight_count`
+            // -> `completed_queue`) cannot observe an empty gap during handoff.
+            state.in_flight_count.fetch_add(1, Ordering::AcqRel);
             task
         };
 
-        state.in_flight_count.fetch_add(1, Ordering::Relaxed);
         if task.is_cancelled() {
             task.set_status(WorkStatus::Cancelled);
             {
                 let mut completed = lock_unpoisoned(&state.completed_queue);
                 completed.push_back(task);
-                state.in_flight_count.fetch_sub(1, Ordering::Relaxed);
+                state.in_flight_count.fetch_sub(1, Ordering::AcqRel);
             }
             state.completed.notify_all();
             continue;
@@ -349,7 +356,7 @@ fn worker_loop(state: Arc<ThreadedState>) {
             task.set_status(WorkStatus::Failed);
         }
         lock_unpoisoned(&state.completed_queue).push_back(task);
-        state.in_flight_count.fetch_sub(1, Ordering::Relaxed);
+        state.in_flight_count.fetch_sub(1, Ordering::AcqRel);
         state.completed.notify_all();
     }
 }
@@ -487,10 +494,10 @@ impl WorkPool {
     }
 
     pub fn has_pending_work(&self) -> bool {
-        if self.state.in_flight_count.load(Ordering::Relaxed) > 0 {
+        if !lock_unpoisoned(&self.state.queue).work_queue.is_empty() {
             return true;
         }
-        if !lock_unpoisoned(&self.state.queue).work_queue.is_empty() {
+        if self.state.in_flight_count.load(Ordering::Acquire) > 0 {
             return true;
         }
         if !lock_unpoisoned(&self.state.completed_queue).is_empty() {
@@ -626,17 +633,39 @@ pub fn rive_has_pending_async_work() -> bool {
     false
 }
 
-#[cfg(all(test, panic = "unwind"))]
+#[cfg(test)]
 mod tests {
     use super::{lock_unpoisoned, wait_timeout_while_unpoisoned};
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn wait_timeout_while_unpoisoned_counts_initial_predicate_time_against_timeout() {
+        let mutex = Mutex::new(());
+        let condvar = Condvar::new();
+        let guard = lock_unpoisoned(&mutex);
+        let started = Instant::now();
+        let mut calls = 0u32;
+        let _guard =
+            wait_timeout_while_unpoisoned(&condvar, guard, Duration::from_millis(30), |_| {
+                calls += 1;
+                std::thread::sleep(Duration::from_millis(50));
+                true
+            });
+        assert_eq!(calls, 1, "expired initial predicate must not sleep again");
+        assert!(
+            started.elapsed() < Duration::from_millis(120),
+            "timeout must not double-sleep after an expensive initial predicate"
+        );
+    }
+
+    #[cfg(panic = "unwind")]
     #[test]
     fn wait_timeout_while_unpoisoned_rechecks_predicate_after_spurious_wakeup_on_poisoned_mutex() {
-        let state = Arc::new((Mutex::new(0u32), Condvar::new()));
+        let state = std::sync::Arc::new((Mutex::new(0u32), Condvar::new()));
         // Poison the mutex cleanly under unwind.
-        let poison_state = Arc::clone(&state);
+        let poison_state = std::sync::Arc::clone(&state);
         let _ = std::thread::spawn(move || {
             let _guard = poison_state.0.lock().expect("initial lock");
             panic!("deliberate poison");
@@ -644,7 +673,7 @@ mod tests {
         .join();
         assert!(state.0.is_poisoned());
 
-        let notifier = Arc::clone(&state);
+        let notifier = std::sync::Arc::clone(&state);
         let handle = std::thread::spawn(move || {
             // Wake the waiter before the target condition is met (unrelated completion).
             std::thread::sleep(Duration::from_millis(20));
