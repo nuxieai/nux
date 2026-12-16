@@ -24,7 +24,6 @@ path = "lib.rs"
 [dependencies]
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
 "harfrust" = { "version" = "0.12" }
-"nux-audio" = { "path" = "../nux-audio" }
 "nux-binary" = { "path" = "../nux-binary" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false }
 "sha2" = { "version" = "0.10" }

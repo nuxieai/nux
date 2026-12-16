@@ -340,14 +340,12 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertEqual(tests(both, "other"), {"other__unit_test": False})
 
     def test_native_tools_do_not_widen_shipping_registry(self):
-        audio = self.package("nux-audio", '[features]\naudio-device = ["dep:cpal"]\n[dependencies]\ncpal = { version = "0.16", optional = true }\n')
-        capi = self.package("nux-capi", '[dependencies]\nnux-audio = { path = "../nux-audio" }\n')
+        capi = self.package("nux-capi", '')
         replay = self.package("renderer-replay", '[features]\nnative-metal = ["dep:objc2"]\nnative-ore-metal = ["native-metal"]\n[dependencies]\nobjc2 = { version = "0.6", optional = true }\n')
-        packages = collect_packages([audio, capi, replay])
+        packages = collect_packages([capi, replay])
         for package, features, expected_registry in (
             ("nux-capi", [], "@runtime_crates"),
-            ("nux-audio", [], "@runtime_crates"),
-            ("nux-audio", ["audio-device"], "@runtime_native_tools_crates"),
+            ("renderer-replay", [], "@runtime_crates"),
             ("renderer-replay", ["native-metal"], "@runtime_native_tools_crates"),
             ("renderer-replay", ["native-ore-metal"], "@runtime_native_tools_crates"),
         ):
@@ -356,10 +354,8 @@ class RuntimeBuildTest(unittest.TestCase):
             build = (self.root / labels[0][2:].replace(":" + package, "/BUILD.bazel")).read_text()
             registry_load = next(line for line in build.splitlines() if '"all_crate_deps"' in line)
             self.assertEqual(registry_load.split('"')[1], expected_registry + "//:defs.bzl")
-            if package == "nux-capi":
-                package_directory = self.root / labels[0][2:].split(":")[0]
-                audio_build = (package_directory.parent / "nux-audio/BUILD.bazel").read_text()
-                self.assertNotIn('crate_deps(["cpal"]', audio_build)
+            if package == "renderer-replay" and not features:
+                self.assertNotIn('crate_deps(["objc2"]', build)
 
     def test_bazel_uses_absolute_cache_location_and_preserves_spaces(self):
         executable = self.root / "bazel with spaces"

@@ -13,13 +13,12 @@ build = false
 path = "lib.rs"
 
 [features]
-"default" = ["android-authored-wgsl", "apple-authored-msl", "browser-audio-host", "compiler", "js-host-seed", "luau", "luau-host"]
+"default" = ["android-authored-wgsl", "apple-authored-msl", "compiler", "js-host-seed", "luau", "luau-host"]
 "strict-fp" = ["nux-runtime/strict-fp"]
 "compiler" = ["luau", "dep:nux-luau-common", "dep:nux-luau-ast", "dep:nux-luau-bytecode", "dep:nux-luau-compiler"]
 "js-host-seed" = ["nux-runtime/js-host-seed"]
 "apple-authored-msl" = ["luau"]
 "android-authored-wgsl" = ["luau"]
-"browser-audio-host" = []
 "luau" = ["luau-host", "dep:nux-luau-vm"]
 "luau-host" = ["dep:nux-image-codec", "dep:nux-render-api", "dep:nux-ore-metal"]
 

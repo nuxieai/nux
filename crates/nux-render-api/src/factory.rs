@@ -2,10 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{
-    Aabb, AudioDecodeError, AudioSource, DecodedFont, Factory, FillRule, FontDecodeError, RawPath,
-    RenderPath,
-};
+use crate::{Aabb, DecodedFont, Factory, FillRule, FontDecodeError, RawPath, RenderPath};
 
 pub(super) fn make_render_path_from_aabb<F: Factory + ?Sized>(
     factory: &mut F,
@@ -28,8 +25,4 @@ pub(super) fn decode_font_owned(data: Vec<u8>) -> Result<DecodedFont, FontDecode
     Ok(DecodedFont {
         bytes: Arc::new(data),
     })
-}
-
-pub(super) fn decode_audio(data: &[u8]) -> Result<Arc<AudioSource>, AudioDecodeError> {
-    AudioSource::from_encoded(data.to_vec()).map(Arc::new)
 }

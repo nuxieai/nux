@@ -1,5 +1,5 @@
 //! Shared non-legacy Nuxie runtime utilities (math, text shaping, layout,
-//! audio, video playback state machines, async work pool, clock, scripting
+//! video playback state machines, async work pool, clock, scripting
 //! host traits, and focus/scroll contracts).
 
 pub mod async_work;
@@ -54,8 +54,4 @@ pub const GAMEPAD_BATCH_WIRE_VERSION: u32 = 2;
 pub const GAMEPAD_BATCH_MAX_BUTTONS: u8 = 32;
 pub const GAMEPAD_BATCH_MAX_AXES: u8 = 16;
 
-pub use nux_audio::{
-    AudioArtboardId, AudioDecodeError, AudioEngine, AudioEngineError, AudioFormat, AudioReader,
-    AudioRenderer, AudioRendererNode, AudioSound, AudioSource,
-};
 pub use nux_render_api::{Mat2D, PersistentFactoryContext, Renderer};

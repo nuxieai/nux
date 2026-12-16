@@ -33,7 +33,6 @@ path = "lib.rs"
 "harfrust" = { "version" = "0.12" }
 "nux-kernels" = { "path" = "../nux-kernels" }
 "nux-script-signature" = { "path" = "../nux-script-signature" }
-"nux-audio" = { "path" = "../nux-audio" }
 "nux-binary" = { "path" = "../nux-binary" }
 "nux-image-codec" = { "path" = "../nux-image-codec" }
 "nux-render-api" = { "path" = "../nux-render-api" }

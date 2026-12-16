@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "crates/nux-video-host",
-    "crates/nux-audio",
     "crates/nux-binary",
     "crates/nux-image-codec",
     "crates/nux-model3d",
@@ -42,10 +41,6 @@ members = [
 exclude = [
     "vendor/taffy-0.15.0-nuxie-css",
     "vendor/jpeg-decoder-0.3.2-rive-v9f",
-    "vendor/symphonia-bundle-flac-0.5.5",
-    "vendor/symphonia-bundle-mp3-0.5.5",
-    "vendor/symphonia-format-riff-0.5.5",
-    "vendor/symphonia-utils-xiph-0.5.5",
     "vendor/vk-mem-0.5.0",
 ]
 resolver = "3"
@@ -68,22 +63,13 @@ jpeg-decoder = { path = "vendor/jpeg-decoder-0.3.2-rive-v9f" }
 # same requested-em coordinate space as pinned HarfBuzz 13.1.1.
 skrifa = { path = "vendor/skrifa-0.45.1-rive-harfbuzz" }
 
-# Metadata-free audio fork (docs/symphonia-fork.md): the Apple runtime decodes
-# audio samples but never exposes container tags or artwork. These component
-# patches keep the exact Symphonia decoders while allowing that unused metadata
-# path (and encoding_rs's charset tables) to be disabled.
-symphonia-bundle-flac = { path = "vendor/symphonia-bundle-flac-0.5.5" }
-symphonia-bundle-mp3 = { path = "vendor/symphonia-bundle-mp3-0.5.5" }
-symphonia-format-riff = { path = "vendor/symphonia-format-riff-0.5.5" }
-symphonia-utils-xiph = { path = "vendor/symphonia-utils-xiph-0.5.5" }
-
 # Vulkan campaign fork: vk-mem 0.5.0 with Rive's exact pinned VMA 3.3.0
 # header, Vulkan SDK 1.4.321 headers, and authored dynamic-function predicate.
 vk-mem = { path = "vendor/vk-mem-0.5.0" }
 
 # Panic-freedom lint discipline for the runtime crates.
 # Opted into per-crate via `lints.workspace = true` by the SDK runtime crates
-# only (nux-audio, nux-runtime, nux-binary, nux-ore-metal,
+# only (nux-runtime, nux-binary, nux-ore-metal,
 # nux-schema, nux, nux-capi) --
 # NOT the tools/ crates and NOT nux-scripting (active external work area).
 # These are `[lints.clippy]` entries, so they fire only under `cargo clippy`

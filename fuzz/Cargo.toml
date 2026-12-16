@@ -85,8 +85,4 @@ debug = 1
 [patch.crates-io]
 jpeg-decoder = { path = "../vendor/jpeg-decoder-0.3.2-rive-v9f" }
 skrifa = { path = "../vendor/skrifa-0.45.1-rive-harfbuzz" }
-symphonia-bundle-flac = { path = "../vendor/symphonia-bundle-flac-0.5.5" }
-symphonia-bundle-mp3 = { path = "../vendor/symphonia-bundle-mp3-0.5.5" }
-symphonia-format-riff = { path = "../vendor/symphonia-format-riff-0.5.5" }
-symphonia-utils-xiph = { path = "../vendor/symphonia-utils-xiph-0.5.5" }
 taffy = { path = "../vendor/taffy-0.15.0-nuxie-css" }

@@ -32,8 +32,7 @@ history, not maintained as another implementation authority.
   selected WebGPU and WebGL2 products, both `wasm32-unknown-unknown`.
 - [Apple release contract](nux-capi-apple-release.md)
 - [Android release contract](nux-capi-android-release.md)
-- [Audio parity](audio-core-parity.md)
-- [Luau fork](luau-fork.md) and [Symphonia fork](symphonia-fork.md)
+- [Luau fork](luau-fork.md)
 
 ## Validation and evidence
 

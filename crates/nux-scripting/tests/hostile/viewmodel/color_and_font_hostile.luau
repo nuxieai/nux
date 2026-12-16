@@ -1,7 +1,7 @@
 --! attacks: font property set to hostile values (decoded garbage, wrong types) and stale font handles; expect: ok; within: 10s; viewmodels: data_bind_font_test.riv
 local inst = Data.ViewModel1.new()
 local f = inst:getFont("fontSource")
-for _, v in ipairs({1, "x", {}, true, print, Audio.Ring.create(8), Path.new()}) do
+for _, v in ipairs({1, "x", {}, true, print, Paint.new(), Path.new()}) do
   pcall(function() f.value = v end)
 end
 pcall(function() f.value = nil end)

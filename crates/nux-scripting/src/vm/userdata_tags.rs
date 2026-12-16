@@ -51,7 +51,7 @@ enum UserdataTag {
     ContourMeasure = 14 + 68,
     PathMeasure = 14 + 69,
 
-    // Batch C: Image, Mesh, Blob, Video & Audio (remaining 17 types: 84..=100)
+    // Batch C: Image, Mesh, Blob & Video (7 types: 84..=90)
     Image,
     ImageSampler,
     VertexBuffer,
@@ -59,16 +59,6 @@ enum UserdataTag {
     ImageMeshInstances,
     Blob,
     VideoController,
-    AudioSource,
-    AudioSound,
-    AudioStreamController,
-    AudioProcessor,
-    AudioRing,
-    AudioSnapshot,
-    AudioPcmReader,
-    AudioBlob,
-    AudioRegionView,
-    AudioRegion,
 
     // Batch D: GPU Canvas ORE (11 types: 101..=111)
     OreCanvas,
@@ -145,16 +135,6 @@ pub(crate) const TRIANGLE_BUFFER: u8 = UserdataTag::TriangleBuffer as u8;
 pub(crate) const IMAGE_MESH_INSTANCES: u8 = UserdataTag::ImageMeshInstances as u8;
 pub(crate) const BLOB: u8 = UserdataTag::Blob as u8;
 pub(crate) const VIDEO_CONTROLLER: u8 = UserdataTag::VideoController as u8;
-pub(crate) const AUDIO_SOURCE: u8 = UserdataTag::AudioSource as u8;
-pub(crate) const AUDIO_SOUND: u8 = UserdataTag::AudioSound as u8;
-pub(crate) const AUDIO_STREAM_CONTROLLER: u8 = UserdataTag::AudioStreamController as u8;
-pub(crate) const AUDIO_PROCESSOR: u8 = UserdataTag::AudioProcessor as u8;
-pub(crate) const AUDIO_RING: u8 = UserdataTag::AudioRing as u8;
-pub(crate) const AUDIO_SNAPSHOT: u8 = UserdataTag::AudioSnapshot as u8;
-pub(crate) const AUDIO_PCM_READER: u8 = UserdataTag::AudioPcmReader as u8;
-pub(crate) const AUDIO_BLOB: u8 = UserdataTag::AudioBlob as u8;
-pub(crate) const AUDIO_REGION_VIEW: u8 = UserdataTag::AudioRegionView as u8;
-pub(crate) const AUDIO_REGION: u8 = UserdataTag::AudioRegion as u8;
 
 // Batch D: GPU Canvas ORE
 pub(crate) const ORE_CANVAS: u8 = UserdataTag::OreCanvas as u8;
@@ -1099,7 +1079,6 @@ mod tests {
                     | (1_u128 << POINTER_EVENT)
                     | (1_u128 << DATA_VALUE)
                     | (1_u128 << PROMISE)
-                    | (1_u128 << AUDIO_SOURCE)
                     | (1_u128 << IMAGE)
                     | (1_u128 << VERTEX_BUFFER)
                     | (1_u128 << FONT);

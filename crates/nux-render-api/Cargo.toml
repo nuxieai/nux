@@ -16,7 +16,6 @@ text-dict-compressed = []
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
 harfrust = "0.12"
-nux-audio = { path = "../nux-audio" }
 nux-binary = { path = "../nux-binary" }
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
 sha2 = "0.10"
