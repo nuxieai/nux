@@ -155,9 +155,12 @@ def run_external_suite(
     timeout: float = 120.0,
     vm_label: str = "cpp",
 ) -> dict[str, Any]:
+    resolved_bin = external_bin.resolve()
     extra = list(extra_args or [])
     env = _wall_env()
     benches: dict[str, dict[str, Any]] = {}
+    script_bench_ids: dict[str, set[str]] = {}
+    script_errors: dict[str, list[str]] = {}
     passes: list[dict[str, Any]] = []
 
     for pass_num in range(1, runs + 1):
@@ -165,19 +168,19 @@ def run_external_suite(
         started = time.monotonic()
         for stem, path in scripts:
             lines, err = run_external_script(
-                external_bin, extra, path, timeout=timeout, env=env
+                resolved_bin, extra, path, timeout=timeout, env=env
             )
             if err is not None:
-                entry = benches.setdefault(stem, {"pass_medians_ms": [], "errors": []})
-                entry["errors"].append(err)
+                script_errors.setdefault(stem, []).append(err)
                 continue
             assert lines is not None
             parsed = script_benches(stem, lines)
             if not parsed:
-                entry = benches.setdefault(stem, {"pass_medians_ms": [], "errors": []})
-                entry["errors"].append("no report line printed")
+                script_errors.setdefault(stem, []).append("no report line printed")
                 continue
+            seen = script_bench_ids.setdefault(stem, set())
             for bench_id, times_ms in parsed:
+                seen.add(bench_id)
                 entry = benches.setdefault(
                     bench_id, {"pass_medians_ms": [], "errors": []}
                 )
@@ -198,12 +201,18 @@ def run_external_suite(
             }
         )
 
+    for stem, errs in script_errors.items():
+        targets = sorted(script_bench_ids.get(stem) or [stem])
+        for bench_id in targets:
+            entry = benches.setdefault(bench_id, {"pass_medians_ms": [], "errors": []})
+            entry["errors"].extend(errs)
+
     return build_results_doc(
         vm_label=vm_label,
         runs=runs,
         meta={
             "clock": "wall",
-            "bin": str(external_bin),
+            "bin": str(resolved_bin),
             "args": extra,
             "date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "os": sys.platform,
@@ -324,10 +333,12 @@ def run_nuxie_live(
     *,
     runs: int,
     filter_substring: str | None,
-    json_out: Path,
+    stage_out: Path,
+    json_out: Path | None = None,
 ) -> dict[str, Any]:
+    resolved_bin = nuxie_bin.resolve()
     cmd = [
-        str(nuxie_bin),
+        str(resolved_bin),
         "run",
         "--scripts",
         str(scripts_dir),
@@ -336,18 +347,28 @@ def run_nuxie_live(
         "--runs",
         str(runs),
         "--json",
-        str(json_out),
+        str(stage_out),
         "--meta",
         "clock=wall",
     ]
     if filter_substring:
         cmd.extend(["--filter", filter_substring])
     proc = subprocess.run(cmd, env=_wall_env(), check=False)
-    if proc.returncode != 0 and not json_out.exists():
+    if not stage_out.exists():
         raise RuntimeError(
-            f"nuxie runner exited with status {proc.returncode} without writing {json_out}"
+            f"nuxie runner exited with status {proc.returncode} without writing JSON output"
         )
-    return json.loads(json_out.read_text(encoding="utf-8"))
+    text = stage_out.read_text(encoding="utf-8")
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"nuxie runner exited with status {proc.returncode} and wrote invalid JSON: {exc}"
+        ) from exc
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(text, encoding="utf-8")
+    return doc
 
 
 def _validate_executable(path: Path, label: str) -> str | None:
@@ -453,11 +474,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.runs < 1:
         print("compare_cpp: --runs must be at least 1", file=sys.stderr)
         return 2
-    if err := _validate_executable(args.external_bin, "--external-bin"):
+    if not math.isfinite(args.timeout) or args.timeout <= 0.0:
+        print("compare_cpp: --timeout must be a positive finite number", file=sys.stderr)
+        return 2
+    external_bin = args.external_bin.resolve()
+    if err := _validate_executable(external_bin, "--external-bin"):
         print(f"compare_cpp: {err}", file=sys.stderr)
         return 2
-    if not args.cpp_only and args.nuxie_json_in is None:
-        if err := _validate_executable(args.nuxie_bin, "--nuxie-bin"):
+    nuxie_bin = args.nuxie_bin.resolve()
+    preloaded_nuxie_doc: dict[str, Any] | None = None
+    if not args.cpp_only:
+        if args.nuxie_json_in is not None:
+            try:
+                loaded = json.loads(args.nuxie_json_in.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(
+                    f"compare_cpp: failed to read --nuxie-json-in {args.nuxie_json_in}: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+            if not isinstance(loaded, dict):
+                print(
+                    f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} must contain a JSON object",
+                    file=sys.stderr,
+                )
+                return 2
+            clock = (loaded.get("meta") or {}).get("clock")
+            if clock not in (None, "wall"):
+                print(
+                    f"compare_cpp: --nuxie-json-in has meta.clock={clock!r}, expected 'wall' "
+                    "(compare_cpp measures wall-clock ms)",
+                    file=sys.stderr,
+                )
+                return 2
+            preloaded_nuxie_doc = loaded
+        elif err := _validate_executable(nuxie_bin, "--nuxie-bin"):
             print(
                 f"compare_cpp: {err} (build with `python3 tools/bazel/runtime.py build --release -p luau-bench --bin luau-bench` "
                 "or pass --nuxie-json-in / --cpp-only)",
@@ -498,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         cpp_doc = run_external_suite(
-            args.external_bin,
+            external_bin,
             scripts,
             runs=args.runs,
             extra_args=args.external_args,
@@ -519,25 +570,18 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0 if summary["ok"] == summary["benches"] else 1
 
-        if args.nuxie_json_in is not None:
-            try:
-                nuxie_doc = json.loads(args.nuxie_json_in.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                print(
-                    f"compare_cpp: failed to read --nuxie-json-in {args.nuxie_json_in}: {exc}",
-                    file=sys.stderr,
-                )
-                return 2
+        if preloaded_nuxie_doc is not None:
+            nuxie_doc = preloaded_nuxie_doc
         else:
-            nuxie_out = args.nuxie_json or (tmp_dir / "nuxie.json")
-            nuxie_out.parent.mkdir(parents=True, exist_ok=True)
+            stage_out = tmp_dir / "nuxie_live.json"
             try:
                 nuxie_doc = run_nuxie_live(
-                    args.nuxie_bin,
+                    nuxie_bin,
                     scripts_dir,
                     runs=args.runs,
                     filter_substring=args.filter,
-                    json_out=nuxie_out,
+                    stage_out=stage_out,
+                    json_out=args.nuxie_json,
                 )
             except RuntimeError as exc:
                 print(f"compare_cpp: {exc}", file=sys.stderr)

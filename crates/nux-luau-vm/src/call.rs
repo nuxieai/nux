@@ -1386,27 +1386,45 @@ impl Core {
         Ok(frame)
     }
 
-    /// Finishes `total` results already sitting at `func .. func + total`:
-    /// pads with nil if `nresults > total` and sets `exec.top` without
-    /// self-copying `func ..` over itself.
+    /// Finishes a `true, results..` return from `pcall`, `xpcall`, or
+    /// `coroutine.resume`: checks stack capacity before mutating slots, writes
+    /// `true` at `func` and copies up to `want - 1` results from `src` to
+    /// `func + 1 ..` (omitting self-copy when `src == func + 1`), padding with
+    /// `nil` if `want > n + 1`.
     #[inline]
-    pub(in crate::protocol) fn finish_results_in_place(
+    pub(in crate::protocol) fn finish_true_results(
         &mut self,
         func: usize,
-        total: usize,
+        src: usize,
+        n: usize,
         nresults: i32,
     ) -> VmResult<()> {
+        let first = func.saturating_add(1);
         if let Ok(want) = usize::try_from(nresults) {
             let end = func.saturating_add(want);
+            let total = n.saturating_add(1);
             if want > total {
-                if end > self.exec.stack.len() {
-                    self.ensure_stack(end)?;
-                }
+                self.ensure_stack(end)?;
+            }
+            if want == 0 {
+                self.exec.top = func;
+                return Ok(());
+            }
+            let copy = n.min(want.saturating_sub(1));
+            if src != first && copy > 0 {
+                self.copy_slots(src, first, copy);
+            }
+            self.set(func, Value::Boolean(true));
+            if want > total {
                 self.fill_nil(func.saturating_add(total), end);
             }
             self.exec.top = end;
         } else {
-            self.exec.top = func.saturating_add(total);
+            if src != first && n > 0 {
+                self.copy_slots(src, first, n);
+            }
+            self.set(func, Value::Boolean(true));
+            self.exec.top = first.saturating_add(n);
         }
         Ok(())
     }
@@ -1420,13 +1438,7 @@ impl Core {
         let Some((done, pending)) = self.exec.frames.pop() else {
             return Ok(None);
         };
-        let func = done.func();
-        let first = func.saturating_add(1);
-        if callee != first {
-            self.copy_slots(callee, first, n);
-        }
-        self.set(func, Value::Boolean(true));
-        self.finish_results_in_place(func, n.saturating_add(1), done.nresults())?;
+        self.finish_true_results(done.func(), callee, n, done.nresults())?;
         Ok(Some((done, pending)))
     }
 
@@ -1443,9 +1455,7 @@ impl Core {
         if wrap {
             self.move_results(func, at, n, done.nresults())?;
         } else {
-            self.copy_slots(at, func.saturating_add(1), n);
-            self.set(func, Value::Boolean(true));
-            self.finish_results_in_place(func, n.saturating_add(1), done.nresults())?;
+            self.finish_true_results(func, at, n, done.nresults())?;
         }
         self.deliver(done, pending)
     }

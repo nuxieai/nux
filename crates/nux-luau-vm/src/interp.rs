@@ -2708,6 +2708,14 @@ impl Core {
                                             && c <= 2
                                             && self.exec.frames.len().saturating_add(1)
                                                 < self.limits.max_calls
+                                            && {
+                                                let need = callee
+                                                    .saturating_add(1)
+                                                    .saturating_add(nargs)
+                                                    .saturating_add(MIN_STACK);
+                                                need <= base.saturating_add(WINDOW)
+                                                    && need <= self.limits.max_stack_slots
+                                            }
                                             && let Some(r) = crate::libs::math::random_fast(
                                                 &mut self.rng_state,
                                                 regs,
@@ -2749,7 +2757,15 @@ impl Core {
                                     NativeFn::TableFind(_)
                                         if c <= 2
                                             && self.exec.frames.len().saturating_add(1)
-                                                < self.limits.max_calls =>
+                                                < self.limits.max_calls
+                                            && {
+                                                let need = callee
+                                                    .saturating_add(1)
+                                                    .saturating_add(nargs)
+                                                    .saturating_add(MIN_STACK);
+                                                need <= base.saturating_add(WINDOW)
+                                                    && need <= self.limits.max_stack_slots
+                                            } =>
                                     {
                                         if let Some(res) = crate::libs::table::find_fast(
                                             &self.heap, regs, a, nargs,
@@ -2833,6 +2849,8 @@ impl Core {
                                 CallSlow::SameFrame => refresh_env!(),
                                 CallSlow::SwitchLua(frame, env, next_pc) => {
                                     switch_to!(frame, protos.get(frame.lua_proto()), env, next_pc);
+                                    env_safe =
+                                        update_env(env_safe, env, self.heap.table(env).safeenv);
                                 }
                                 CallSlow::ReenterFrame => continue 'frame,
                                 CallSlow::Exit(exit) => return Ok(exit),
@@ -2898,6 +2916,11 @@ impl Core {
                                         protos.get(caller.lua_proto()),
                                         caller_env,
                                         next_pc
+                                    );
+                                    env_safe = update_env(
+                                        env_safe,
+                                        caller_env,
+                                        self.heap.table(caller_env).safeenv,
                                     );
                                 }
                                 CallSlow::Exit(exit) => return Ok(exit),
