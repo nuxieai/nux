@@ -1050,6 +1050,7 @@ dependencies = [
  "image-webp",
  "jpeg-decoder",
  "moxcms",
+ "nux-image-codec",
  "nux-render-stream",
  "png",
 ]
