@@ -59,7 +59,7 @@ def main():
     outputs = {}
     # Cargo.Bazel.lock is a separate crate_universe pin. Regeneration retains
     # the flattened Cargo lock that produced it; --reset-lock is explicit.
-    optional_features = resolve_native_features(packages, {"nux-image-codec": ["icc", "admission"]})
+    optional_features = resolve_native_features(packages, {"nux-image-codec": ["icc"]})
     registry_graphs = {
         "cargo": {**graphs, "optional-features": optional_features},
         "native-tools-cargo": {

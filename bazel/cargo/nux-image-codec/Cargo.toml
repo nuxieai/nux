@@ -13,21 +13,14 @@ build = false
 path = "lib.rs"
 
 [features]
-"default" = ["admission", "icc"]
+"default" = ["icc"]
 "icc" = ["dep:moxcms"]
-"admission" = ["dep:image-webp"]
 
 [dependencies]
+"image-webp" = { "version" = "0.2.4" }
 "jpeg-decoder" = { "version" = "0.3", "default-features" = false, "features" = ["rive_v9f"], "path" = "../jpeg-decoder" }
 "moxcms" = { "version" = "0.8.1", "optional" = true }
 "png" = { "version" = "0.18" }
 
 [dev-dependencies]
-"nux-image-codec" = { "path" = "../nux-image-codec", "features" = ["admission"] }
 "nux-render-stream" = { "path" = "../nux-render-stream" }
-
-[target."cfg(not(target_vendor = \"apple\"))".dependencies]
-"image-webp" = { "version" = "0.2.4" }
-
-[target."cfg(target_vendor = \"apple\")".dependencies]
-"image-webp" = { "version" = "0.2.4", "optional" = true }

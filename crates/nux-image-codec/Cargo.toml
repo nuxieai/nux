@@ -8,30 +8,18 @@ repository.workspace = true
 [features]
 default = []
 # Optional software ICC-to-sRGB conversion via moxcms on non-Apple targets.
-# Apple targets decode through ImageIO/CoreGraphics with native system color
-# management, while SDK builds on Android/Wasm omit moxcms (~225 KB) by default
-# (UNIV-1647).
+# Apple targets (macOS and iOS) decode through ImageIO/CoreGraphics with native
+# system color management, while SDK builds on Android/Wasm omit moxcms
+# (~225 KB) by default (UNIV-1647).
 icc = ["dep:moxcms"]
-# Strict full-stream image admission (`validate_encoded_image*`) on Apple
-# targets using `image-webp` alongside `png` and `jpeg-decoder`, so
-# publishing/editor admission rejects partial/truncated streams that Apple
-# ImageIO silently decodes as partial images. Apple shipping SDK targets omit
-# `admission` so `image-webp` is not linked into mobile binaries (UNIV-1647).
-admission = ["dep:image-webp"]
 
 [dependencies]
+image-webp = "0.2.4"
 jpeg-decoder = { version = "0.3", default-features = false, features = ["rive_v9f"] }
 moxcms = { version = "0.8.1", optional = true }
 png = "0.18"
 
-[target.'cfg(not(target_vendor = "apple"))'.dependencies]
-image-webp = "0.2.4"
-
-[target.'cfg(target_vendor = "apple")'.dependencies]
-image-webp = { version = "0.2.4", optional = true }
-
 [dev-dependencies]
-nux-image-codec = { path = ".", features = ["admission"] }
 nux-render-stream = { path = "../nux-render-stream" }
 
 [lints]
