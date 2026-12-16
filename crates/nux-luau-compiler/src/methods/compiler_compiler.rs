@@ -9,16 +9,18 @@ use nux_luau_ast::records::location::Location;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    #[allow(clippy::self_named_constructors)]
     pub fn compiler(
-        bytecode: &mut BytecodeBuilder,
+        bytecode: &'a mut BytecodeBuilder<'enc>,
         options: &CompileOptions,
-        names: &mut AstNameTable,
-    ) -> Compiler {
+        names: &'a mut AstNameTable,
+    ) -> Compiler<'a, 'enc> {
         let export_name = names.get_or_add_c_str(c"__EXP".as_ptr());
 
         let mut compiler = Compiler {
-            bytecode: bytecode as *mut BytecodeBuilder,
+            error: None,
+            bytecode,
             options: *options,
             functions: DenseHashMap::new(core::ptr::null_mut()),
             locals: DenseHashMap::new(core::ptr::null_mut()),
@@ -39,7 +41,7 @@ impl Compiler {
             expr_changes: Vec::new(),
             local_changes: Vec::new(),
             builtin_types: BuiltinAstTypes::new(options.vector_type),
-            names: names as *mut AstNameTable,
+            names,
             exports: Exports::new(AstLocal::new(
                 export_name,
                 Location::default(),
@@ -49,7 +51,7 @@ impl Compiler {
                 core::ptr::null_mut(),
                 true,
             )),
-            builtins_fold: core::ptr::null(),
+            builtins_fold: false,
             builtins_fold_library_k: false,
             reg_top: 0,
             stack_size: 0,
@@ -74,10 +76,10 @@ impl Compiler {
     }
 }
 
-pub fn compiler_compiler(
-    bytecode: &mut BytecodeBuilder,
+pub fn compiler_compiler<'a, 'enc>(
+    bytecode: &'a mut BytecodeBuilder<'enc>,
     options: &CompileOptions,
-    names: &mut AstNameTable,
-) -> Compiler {
+    names: &'a mut AstNameTable,
+) -> Compiler<'a, 'enc> {
     Compiler::compiler(bytecode, options, names)
 }

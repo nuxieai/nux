@@ -9,7 +9,10 @@ impl crate::records::lexer::Lexer {
         for i in (crate::records::lexeme::Type::Reserved_BEGIN.0 as usize)
             ..(crate::records::lexeme::Type::Reserved_END.0 as usize)
         {
-            if word == kReserved[i - (crate::records::lexeme::Type::Reserved_BEGIN.0 as usize)] {
+            if kReserved
+                .get(i.saturating_sub(crate::records::lexeme::Type::Reserved_BEGIN.0 as usize))
+                .is_some_and(|&r| word == r)
+            {
                 return true;
             }
         }

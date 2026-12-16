@@ -2,7 +2,7 @@ use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn hint_temporary_expr_reg_type(
         &mut self,
         expr: *mut AstExpr,

@@ -1,25 +1,30 @@
-use crate::records::parse_error::ParseError;
-use crate::records::parser::Parser;
+use crate::records::parser::{ParseAbort, Parser};
 
 impl Parser {
-    pub fn increment_recursion_counter(&mut self, context: &str) {
-        self.recursion_counter += 1;
+    pub fn increment_recursion_counter(&mut self, context: &str) -> Result<(), ParseAbort> {
+        self.recursion_counter = self.recursion_counter.saturating_add(1);
 
         let limit = nux_luau_common::FInt::LuauRecursionLimit.get();
 
         if self.recursion_counter > limit as u32 {
-            ParseError::raise(
-                self.lexer.current().location,
-                format_args!(
+            let loc = self.lexer.current().location;
+            return Err(self.abort_parse(
+                loc,
+                alloc::fmt::format(format_args!(
                     "Exceeded allowed recursion depth; simplify your {} to make the code compile",
                     context
-                ),
-            );
+                )),
+            ));
         }
+
+        Ok(())
     }
 }
 
 #[allow(non_snake_case)]
-pub fn parser_increment_recursion_counter(parser: &mut Parser, context: &str) {
-    parser.increment_recursion_counter(context);
+pub fn parser_increment_recursion_counter(
+    parser: &mut Parser,
+    context: &str,
+) -> Result<(), ParseAbort> {
+    parser.increment_recursion_counter(context)
 }

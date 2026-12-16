@@ -49,10 +49,17 @@ impl<K> Default for DenseHashDefault<K> {
     }
 }
 
-impl<K: Hash> DenseHasher<K> for DenseHashDefault<K> {
-    fn hash(&self, key: &K) -> usize {
+impl<K> DenseHashDefault<K> {
+    #[inline]
+    pub fn hash_value<Q: Hash + ?Sized>(key: &Q) -> usize {
         let mut hasher = FnvHasher(0xcbf2_9ce4_8422_2325);
         key.hash(&mut hasher);
         hasher.finish() as usize
+    }
+}
+
+impl<K: Hash> DenseHasher<K> for DenseHashDefault<K> {
+    fn hash(&self, key: &K) -> usize {
+        Self::hash_value(key)
     }
 }

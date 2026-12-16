@@ -1,6 +1,6 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn add_child_function(&mut self, fid: u32) -> i16 {
         if let Some(cache) = self.proto_map.find(&fid) {
             return *cache;

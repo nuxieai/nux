@@ -15,35 +15,41 @@ impl Lexer {
         }
 
         let size = data.len();
-        let mut write = 0;
-        let mut i = 0;
+        let mut write = 0usize;
+        let mut i = 0usize;
 
-        while i < size {
-            if data[i] != b'\\' {
-                data[write] = data[i];
-                write += 1;
-                i += 1;
+        while let Some(&b) = data.get(i) {
+            if b != b'\\' {
+                if let Some(slot) = data.get_mut(write) {
+                    *slot = b;
+                }
+                write = write.saturating_add(1);
+                i = i.saturating_add(1);
                 continue;
             }
 
-            if i + 1 == size {
+            let Some(&esc_byte) = data.get(i.saturating_add(1)) else {
                 return false;
-            }
+            };
 
-            let escape = data[i + 1] as char;
-            i += 2; // skip \e
+            let escape = esc_byte as char;
+            i = i.saturating_add(2); // skip \e
 
             match escape {
                 '\n' => {
-                    data[write] = b'\n';
-                    write += 1;
+                    if let Some(slot) = data.get_mut(write) {
+                        *slot = b'\n';
+                    }
+                    write = write.saturating_add(1);
                 }
 
                 '\r' => {
-                    data[write] = b'\n';
-                    write += 1;
-                    if i < size && data[i] == b'\n' {
-                        i += 1;
+                    if let Some(slot) = data.get_mut(write) {
+                        *slot = b'\n';
+                    }
+                    write = write.saturating_add(1);
+                    if data.get(i).copied() == Some(b'\n') {
+                        i = i.saturating_add(1);
                     }
                 }
 
@@ -53,50 +59,52 @@ impl Lexer {
 
                 'x' => {
                     // hex escape codes are exactly 2 hex digits long
-                    if i + 2 > size {
+                    let Some(hex_slice) = data.get(i..i.saturating_add(2)) else {
                         return false;
-                    }
+                    };
 
                     let mut code: u32 = 0;
 
-                    for j in 0..2 {
-                        let ch = data[i + j] as char;
+                    for &hb in hex_slice {
+                        let ch = hb as char;
                         if !is_hex_digit(ch) {
                             return false;
                         }
 
                         // use or trick to convert to lower case
-                        code = 16 * code
-                            + (if is_digit(ch) {
-                                (ch as u32) - ('0' as u32)
-                            } else {
-                                ((ch as u32) | 32) - ('a' as u32) + 10
-                            });
+                        let digit = if is_digit(ch) {
+                            (ch as u32).wrapping_sub('0' as u32)
+                        } else {
+                            ((ch as u32) | 32).wrapping_sub('a' as u32).wrapping_add(10)
+                        };
+                        code = code.wrapping_mul(16).wrapping_add(digit);
                     }
 
-                    data[write] = code as u8;
-                    write += 1;
-                    i += 2;
+                    if let Some(slot) = data.get_mut(write) {
+                        *slot = code as u8;
+                    }
+                    write = write.saturating_add(1);
+                    i = i.saturating_add(2);
                 }
 
                 'z' => {
-                    while i < size && is_space(data[i] as char) {
-                        i += 1;
+                    while data.get(i).is_some_and(|&c| is_space(c as char)) {
+                        i = i.saturating_add(1);
                     }
                 }
 
                 'u' => {
                     // unicode escape codes are at least 3 characters including braces
-                    if i + 3 > size {
+                    if i.saturating_add(3) > size {
                         return false;
                     }
 
-                    if data[i] != b'{' {
+                    if data.get(i).copied() != Some(b'{') {
                         return false;
                     }
-                    i += 1;
+                    i = i.saturating_add(1);
 
-                    if i < size && data[i] == b'}' {
+                    if data.get(i).copied() == Some(b'}') {
                         return false;
                     }
 
@@ -104,11 +112,11 @@ impl Lexer {
 
                     let mut found_brace = false;
                     for _ in 0..16 {
-                        if i == size {
+                        let Some(&ub) = data.get(i) else {
                             return false;
-                        }
+                        };
 
-                        let ch = data[i] as char;
+                        let ch = ub as char;
 
                         if ch == '}' {
                             found_brace = true;
@@ -121,49 +129,62 @@ impl Lexer {
 
                         // use or trick to convert to lower case.
                         // C++ `code` is `unsigned int` and wraps on overflow.
-                        code = code.wrapping_mul(16).wrapping_add(if is_digit(ch) {
-                            (ch as u32) - ('0' as u32)
+                        let digit = if is_digit(ch) {
+                            (ch as u32).wrapping_sub('0' as u32)
                         } else {
-                            ((ch as u32) | 32) - ('a' as u32) + 10
-                        });
-                        i += 1;
+                            ((ch as u32) | 32).wrapping_sub('a' as u32).wrapping_add(10)
+                        };
+                        code = code.wrapping_mul(16).wrapping_add(digit);
+                        i = i.saturating_add(1);
                     }
 
-                    if !found_brace || i == size || data[i] != b'}' {
+                    if !found_brace || data.get(i).copied() != Some(b'}') {
                         return false;
                     }
-                    i += 1;
+                    i = i.saturating_add(1);
 
-                    let utf8_len = to_utf_8(&mut data[write..], code);
+                    let Some(dst) = data.get_mut(write..) else {
+                        return false;
+                    };
+                    let utf8_len = to_utf_8(dst, code);
                     if utf8_len == 0 {
                         return false;
                     }
 
-                    write += utf8_len;
+                    write = write.saturating_add(utf8_len);
                 }
 
                 _ => {
                     if is_digit(escape) {
-                        let mut code = (escape as u32) - ('0' as u32);
+                        let mut code = (escape as u32).wrapping_sub('0' as u32);
 
                         for _ in 0..2 {
-                            if i == size || !is_digit(data[i] as char) {
+                            let Some(&db) = data.get(i) else {
+                                break;
+                            };
+                            if !is_digit(db as char) {
                                 break;
                             }
 
-                            code = 10 * code + ((data[i] as u32) - ('0' as u32));
-                            i += 1;
+                            code = code
+                                .wrapping_mul(10)
+                                .wrapping_add((db as u32).wrapping_sub('0' as u32));
+                            i = i.saturating_add(1);
                         }
 
                         if code > 255 {
                             return false;
                         }
 
-                        data[write] = code as u8;
-                        write += 1;
+                        if let Some(slot) = data.get_mut(write) {
+                            *slot = code as u8;
+                        }
+                        write = write.saturating_add(1);
                     } else {
-                        data[write] = unescape(escape) as u8;
-                        write += 1;
+                        if let Some(slot) = data.get_mut(write) {
+                            *slot = unescape(escape) as u8;
+                        }
+                        write = write.saturating_add(1);
                     }
                 }
             }

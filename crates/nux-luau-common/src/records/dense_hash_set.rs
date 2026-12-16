@@ -51,12 +51,14 @@ where
     pub fn insert(&mut self, key: K) -> &K {
         self.impl_.rehash_if_full(&key);
         let idx = self.impl_.insert_unsafe(key);
-        &self.impl_.data[idx]
+        self.impl_.data.get(idx).expect("inserted slot in bounds")
     }
 
     /// `const Key* find(const Key&) const`. Reference: `DenseHash.h:498-501`.
     pub fn find(&self, key: &K) -> Option<&K> {
-        self.impl_.find(key).map(|idx| &self.impl_.data[idx])
+        self.impl_
+            .find(key)
+            .and_then(|idx| self.impl_.data.get(idx))
     }
 
     /// std-style alias for generated Rust that spelled C++ `find` as `get`.
@@ -75,15 +77,16 @@ where
     pub fn insert_mut(&mut self, key: K) -> &mut K {
         self.impl_.rehash_if_full(&key);
         let idx = self.impl_.insert_unsafe(key);
-        &mut self.impl_.data[idx]
+        self.impl_
+            .data
+            .get_mut(idx)
+            .expect("inserted slot in bounds")
     }
 
     /// Mutable analogue of `find`.
     pub fn find_mut(&mut self, key: &K) -> Option<&mut K> {
-        match self.impl_.find(key) {
-            Some(idx) => Some(&mut self.impl_.data[idx]),
-            None => None,
-        }
+        let idx = self.impl_.find(key)?;
+        self.impl_.data.get_mut(idx)
     }
 
     /// `contains`. Reference: `DenseHash.h:503-506`.

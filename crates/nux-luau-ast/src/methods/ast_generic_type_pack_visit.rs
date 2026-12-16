@@ -4,11 +4,11 @@ use crate::visit::AstVisitable;
 
 impl AstVisitable for AstGenericTypePack {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_generic_type_pack(self as *const Self as *mut core::ffi::c_void) {
-            if !self.default_value.is_null() {
-                unsafe {
-                    crate::visit::ast_type_pack_visit(self.default_value, visitor);
-                }
+        if visitor.visit_generic_type_pack(self as *const Self as *mut core::ffi::c_void)
+            && !self.default_value.is_null()
+        {
+            unsafe {
+                crate::visit::ast_type_pack_visit(self.default_value, visitor);
             }
         }
     }

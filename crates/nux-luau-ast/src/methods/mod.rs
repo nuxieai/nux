@@ -344,7 +344,6 @@ pub mod location_shift;
 pub mod parse_error_get_location;
 pub mod parse_error_get_message;
 pub mod parse_error_parse_error;
-pub mod parse_error_raise;
 pub mod parse_error_what;
 pub mod parse_errors_get_errors;
 pub mod parse_errors_parse_errors;

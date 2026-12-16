@@ -24,14 +24,14 @@ fn evaluates_numeric_arithmetic_and_deduplicates_results() {
     let lhs = func.add_const(&number(7.0));
     let rhs = func.add_const(&number(3.0));
     let existing = func.add_const(&number(10.0));
-    let ops = BcVmConstImpl::new(&mut func);
+    let ops = BcVmConstImpl::new();
 
     assert_eq!(
-        ops.evaluate(&lhs, &rhs, LuauOpcode::LOP_ADD),
+        ops.evaluate(&mut func, &lhs, &rhs, LuauOpcode::LOP_ADD),
         Some(existing)
     );
     let quotient = ops
-        .evaluate(&lhs, &rhs, LuauOpcode::LOP_IDIV)
+        .evaluate(&mut func, &lhs, &rhs, LuauOpcode::LOP_IDIV)
         .expect("constant quotient");
     assert_eq!(func.const_op(quotient).value.as_number(), 2.0);
 }
@@ -41,18 +41,21 @@ fn evaluates_division_by_zero_with_ieee_results() {
     let mut func = BcFunction::default();
     let one = func.add_const(&number(1.0));
     let zero = func.add_const(&number(0.0));
-    let ops = BcVmConstImpl::new(&mut func);
+    let ops = BcVmConstImpl::new();
 
     let div = ops
-        .evaluate(&one, &zero, LuauOpcode::LOP_DIV)
+        .evaluate(&mut func, &one, &zero, LuauOpcode::LOP_DIV)
         .expect("division by zero is folded");
     let idiv = ops
-        .evaluate(&one, &zero, LuauOpcode::LOP_IDIV)
+        .evaluate(&mut func, &one, &zero, LuauOpcode::LOP_IDIV)
         .expect("floor division by zero is folded");
 
     assert_eq!(func.const_op(div).value.as_number(), f64::INFINITY);
     assert_eq!(func.const_op(idiv).value.as_number(), f64::INFINITY);
-    assert_eq!(ops.evaluate(&one, &zero, LuauOpcode::LOP_MOD), None);
+    assert_eq!(
+        ops.evaluate(&mut func, &one, &zero, LuauOpcode::LOP_MOD),
+        None
+    );
 }
 
 #[test]
@@ -90,12 +93,12 @@ fn preserves_luau_truthiness_and_optional_comparisons() {
         value: BcImmValue::Boolean(false),
     };
     let false_op = func.add_imm_value(&false_imm);
-    let ops = BcVmConstImpl::new(&mut func);
+    let ops = BcVmConstImpl::new();
 
-    assert!(ops.falsey(&nil));
-    assert!(ops.falsey(&false_op));
-    assert_eq!(ops.eq_int(&number, 1), Some(true));
-    assert_eq!(ops.eq_bool(&number, true), None);
+    assert!(ops.falsey(&func, &nil));
+    assert!(ops.falsey(&func, &false_op));
+    assert_eq!(ops.eq_int(&func, &number, 1), Some(true));
+    assert_eq!(ops.eq_bool(&func, &number, true), None);
 }
 
 #[test]
@@ -155,7 +158,7 @@ fn sccp_rewrites_folded_immediate_arithmetic_to_loadn() {
         .ops
         .extend([lhs, rhs, idiv]);
 
-    let ops = BcVmConstImpl::new(&mut func);
+    let ops = BcVmConstImpl::new();
     fold_constants(&mut func, &ops);
 
     let folded = &func.instructions[idiv.index as usize];
@@ -201,7 +204,7 @@ fn fold_vm_constant_arithmetic(opcode: LuauOpcode, value: f64) -> LuauOpcode {
         .ops
         .extend([load, arithmetic]);
 
-    let ops = BcVmConstImpl::new(&mut func);
+    let ops = BcVmConstImpl::new();
     fold_constants(&mut func, &ops);
     func.instructions[arithmetic.index as usize].op
 }

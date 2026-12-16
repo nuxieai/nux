@@ -278,10 +278,10 @@ pub fn fold_binary(
         AstExprBinaryOp::Concat => {
             if la.r#type == Type::Type_String
                 && ra.r#type == Type::Type_String
-                && (la.string_length + ra.string_length) <= K_CONSTANT_FOLD_STRING_LIMIT
+                && la.string_length.saturating_add(ra.string_length) <= K_CONSTANT_FOLD_STRING_LIMIT
             {
                 result.r#type = Type::Type_String;
-                result.string_length = la.string_length + ra.string_length;
+                result.string_length = la.string_length.saturating_add(ra.string_length);
                 if la.string_length == 0 {
                     result.data = ConstantData::String(ra.data.as_string());
                 } else if ra.string_length == 0 {

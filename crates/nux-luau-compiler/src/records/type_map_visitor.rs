@@ -18,7 +18,7 @@ use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 #[derive(Debug)]
-pub struct TypeMapVisitor<'a> {
+pub struct TypeMapVisitor<'a, 'enc> {
     pub(crate) function_types: &'a mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
     pub(crate) local_types: &'a mut DenseHashMap<*mut AstLocal, LuauBytecodeType>,
     pub(crate) expr_types: &'a mut DenseHashMap<*mut AstExpr, LuauBytecodeType>,
@@ -28,7 +28,7 @@ pub struct TypeMapVisitor<'a> {
     pub(crate) builtin_calls: &'a DenseHashMap<*mut AstExprCall, i32>,
     pub(crate) globals: &'a DenseHashMap<AstName, Global>,
     pub(crate) library_member_type_cb: LibraryMemberTypeCallback,
-    pub(crate) bytecode: &'a mut BytecodeBuilder,
+    pub(crate) bytecode: &'a mut BytecodeBuilder<'enc>,
 
     pub(crate) type_aliases: DenseHashMap<AstName, *mut AstStatTypeAlias>,
     pub(crate) type_alias_stack: Vec<(AstName, *mut AstStatTypeAlias)>,
@@ -37,7 +37,7 @@ pub struct TypeMapVisitor<'a> {
     pub(crate) function_return_types: DenseHashMap<*mut AstLocal, *const AstType>,
 }
 
-impl<'a> AstVisitor for TypeMapVisitor<'a> {
+impl<'a, 'enc> AstVisitor for TypeMapVisitor<'a, 'enc> {
     fn visit_stat_block(&mut self, node: *mut core::ffi::c_void) -> bool {
         self.visit_ast_stat_block(node as *mut nux_luau_ast::records::ast_stat_block::AstStatBlock)
     }

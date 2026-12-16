@@ -17,13 +17,14 @@ impl Lexeme {
 
             let mut depth: u32 = 0;
             loop {
-                depth += 1;
-                if *data_ptr.add(length + depth as usize) == b']' as core::ffi::c_char {
+                depth = depth.saturating_add(1);
+                if *data_ptr.add(length.saturating_add(depth as usize)) == b']' as core::ffi::c_char
+                {
                     break;
                 }
             }
 
-            depth - 1
+            depth.saturating_sub(1)
         }
     }
 }

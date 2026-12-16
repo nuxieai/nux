@@ -10,7 +10,8 @@ impl BcFunction {
             kind,
             value: BcImmValue::default_for_kind(kind),
         };
+        let idx = self.immediates.len() as u32;
         self.immediates.push(imm);
-        BcOp::bc_op_bc_op_kind_u32(BcOpKind::Imm, (self.immediates.len() - 1) as u32)
+        BcOp::bc_op_bc_op_kind_u32(BcOpKind::Imm, idx)
     }
 }

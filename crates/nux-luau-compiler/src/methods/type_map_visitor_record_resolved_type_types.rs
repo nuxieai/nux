@@ -4,13 +4,13 @@ use nux_luau_ast::records::ast_type::AstType;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
-impl<'a> TypeMapVisitor<'a> {
+impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     pub fn record_resolved_type_ast_expr_ast_type(
         &mut self,
         expr: *mut AstExpr,
         ty: *const AstType,
     ) -> LuauBytecodeType {
-        unsafe {
+        {
             let ty = self.resolve_aliases_deprecated(ty);
 
             *self.resolved_exprs.get_or_insert(expr) = ty;

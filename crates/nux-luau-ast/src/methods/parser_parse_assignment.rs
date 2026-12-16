@@ -19,17 +19,20 @@ use crate::records::position::Position;
 use crate::records::temp_vector::TempVector;
 
 impl Parser {
-    pub fn parse_assignment(&mut self, mut initial: *mut AstExpr) -> *mut AstStat {
+    pub fn parse_assignment(
+        &mut self,
+        mut initial: *mut AstExpr,
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         if !self.is_expr_l_value(initial) {
             initial = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                self.report_l_value_error(initial) as *mut AstExpr
+                self.report_l_value_error(initial)? as *mut AstExpr
             } else {
                 let expressions = self.copy_initializer_list_t(&[initial]);
                 self.report_expr_error(
                     unsafe { (*initial).base.location },
                     expressions,
                     format_args!("Assigned expression must be a variable or a field"),
-                ) as *mut AstExpr
+                )? as *mut AstExpr
             };
         }
 
@@ -43,25 +46,25 @@ impl Parser {
             }
             self.next_lexeme();
 
-            let mut expr = self.parse_primary_expr(true);
+            let mut expr = self.parse_primary_expr(true)?;
 
             if !self.is_expr_l_value(expr) {
                 expr = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                    self.report_l_value_error(expr) as *mut AstExpr
+                    self.report_l_value_error(expr)? as *mut AstExpr
                 } else {
                     let expressions = self.copy_initializer_list_t(&[expr]);
                     self.report_expr_error(
                         unsafe { (*expr).base.location },
                         expressions,
                         format_args!("Assigned expression must be a variable or a field"),
-                    ) as *mut AstExpr
+                    )? as *mut AstExpr
                 };
             }
 
             vars.push_back(expr);
         }
 
-        let equals_found = self.expect_and_consume_char('=', "assignment");
+        let equals_found = self.expect_and_consume_char('=', "assignment")?;
         let equals_position = if equals_found {
             self.lexer.previous_location().begin
         } else {
@@ -77,7 +80,7 @@ impl Parser {
             } else {
                 None
             },
-        );
+        )?;
 
         let vars_array = self.copy_temp_vector_t(&vars);
         let values_array = self.copy_temp_vector_t(&values);
@@ -96,17 +99,15 @@ impl Parser {
         if self.options.store_cst_data {
             let vars_comma = self.copy_temp_vector_t(&vars_comma_positions);
             let values_comma = self.copy_temp_vector_t(&values_comma_positions);
-            let cst_node = unsafe {
-                (*self.allocator).alloc(CstStatAssign::new(
-                    vars_comma,
-                    equals_position,
-                    values_comma,
-                ))
-            };
+            let cst_node = self.alloc(CstStatAssign::new(
+                vars_comma,
+                equals_position,
+                values_comma,
+            ));
             self.cst_node_map
                 .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
         }
 
-        node as *mut AstStat
+        Ok(node as *mut AstStat)
     }
 }

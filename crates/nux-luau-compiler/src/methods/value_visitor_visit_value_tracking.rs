@@ -19,12 +19,12 @@ impl ValueVisitor {
                 let var_ptr = *node_ref
                     .vars
                     .as_slice()
-                    .get(i as usize)
+                    .get(i)
                     .unwrap_or(&core::ptr::null_mut());
                 let init_ptr = *node_ref
                     .values
                     .as_slice()
-                    .get(i as usize)
+                    .get(i)
                     .unwrap_or(&core::ptr::null_mut());
                 self.variables.get_or_insert(var_ptr).init = init_ptr;
             }
@@ -33,7 +33,7 @@ impl ValueVisitor {
                 let var_ptr = *node_ref
                     .vars
                     .as_slice()
-                    .get(i as usize)
+                    .get(i)
                     .unwrap_or(&core::ptr::null_mut());
                 self.variables.get_or_insert(var_ptr).init = core::ptr::null_mut();
             }

@@ -29,6 +29,12 @@ impl CompileError {
             c_message,
         }
     }
+
+    /// Build a `CompileError` from `format_args!(...)` on the error path.
+    #[cold]
+    pub(crate) fn from_args(location: Location, args: core::fmt::Arguments<'_>) -> CompileError {
+        Self::new(location, alloc::fmt::format(args))
+    }
 }
 
 /// Build a NUL-terminated C string from `s`. Compile-error messages never

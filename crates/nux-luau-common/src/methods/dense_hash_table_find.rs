@@ -22,9 +22,9 @@ where
     }
 
     let hashmod = table.capacity.wrapping_sub(1);
-    let mut bucket = (table.hasher.hash(key) & hashmod) as usize;
+    let mut bucket = table.hasher.hash(key) & hashmod;
 
-    for probe in 0..=hashmod as usize {
+    for probe in 0..=hashmod {
         let Some(probe_item) = table.data.get(bucket) else {
             return core::ptr::null();
         };
@@ -38,7 +38,7 @@ where
             return core::ptr::null();
         }
 
-        bucket = (bucket.wrapping_add(probe).wrapping_add(1)) & hashmod as usize;
+        bucket = (bucket.wrapping_add(probe).wrapping_add(1)) & hashmod;
     }
 
     LUAU_ASSERT!(false);

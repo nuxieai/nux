@@ -13,14 +13,12 @@ impl Parser {
         &mut self,
         start: Position,
         based_on_expr: &mut AstExpr,
-    ) -> *mut AstExpr {
+    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
         let mut cst_node: *mut CstExprExplicitTypeInstantiation = core::ptr::null_mut();
         if self.options.store_cst_data {
-            cst_node = unsafe {
-                (*self.allocator).alloc(CstExprExplicitTypeInstantiation::new(
-                    CstTypeInstantiation::default(),
-                ))
-            };
+            cst_node = self.alloc(CstExprExplicitTypeInstantiation::new(
+                CstTypeInstantiation::default(),
+            ));
         }
 
         let mut end_location = Location::default();
@@ -31,15 +29,13 @@ impl Parser {
                 core::ptr::null_mut()
             },
             Some(&mut end_location),
-        );
+        )?;
 
-        let expr = unsafe {
-            (*self.allocator).alloc(AstExprInstantiate::new(
-                Location::new(start, end_location.end),
-                based_on_expr as *mut AstExpr,
-                types_or_packs,
-            ))
-        };
+        let expr = self.alloc(AstExprInstantiate::new(
+            Location::new(start, end_location.end),
+            based_on_expr as *mut AstExpr,
+            types_or_packs,
+        ));
 
         if self.options.store_cst_data {
             self.cst_node_map.try_insert(
@@ -48,6 +44,6 @@ impl Parser {
             );
         }
 
-        expr as *mut AstExpr
+        Ok(expr as *mut AstExpr)
     }
 }

@@ -5,7 +5,7 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'func, 'ops> Sccp<'func, 'ops> {
     pub fn get_fallthrough(&self, block_op: BcOp) -> Option<BcOp> {
-        let block = &self.func().blocks[block_op.index as usize];
+        let block = self.func().blocks.get(block_op.index as usize)?;
         let mut fallthrough = None;
         for successor in block.successors.iter() {
             if successor.kind == BcBlockEdgeKind::Fallthrough {

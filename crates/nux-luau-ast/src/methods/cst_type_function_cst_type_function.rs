@@ -5,6 +5,7 @@ use crate::records::position::Position;
 use crate::rtti::CstNodeClass;
 
 impl CstTypeFunction {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         open_generics_position: Position,
         generics_comma_positions: AstArray<Position>,
@@ -32,6 +33,7 @@ impl CstTypeFunction {
 }
 
 #[allow(non_snake_case)]
+#[allow(clippy::too_many_arguments)]
 pub fn cst_type_function_cst_type_function(
     open_generics_position: Position,
     generics_comma_positions: AstArray<Position>,

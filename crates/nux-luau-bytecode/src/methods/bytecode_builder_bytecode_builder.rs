@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
-impl BytecodeBuilder {
-    pub fn new(encoder: Option<*mut dyn BytecodeEncoder>) -> Self {
+impl<'enc> BytecodeBuilder<'enc> {
+    pub fn new(encoder: Option<&'enc mut dyn BytecodeEncoder>) -> Self {
         let constant_map = DenseHashMap::new(ConstantKey {
             r#type: crate::enums::r#type::Type::Type_Nil,
             value: !0u64,
@@ -22,10 +22,7 @@ impl BytecodeBuilder {
 
         let proto_map = DenseHashMap::new(!0u32);
 
-        let string_table = DenseHashMap::new(StringRef {
-            data: core::ptr::null(),
-            length: 0,
-        });
+        let string_table = DenseHashMap::new(StringRef::default());
 
         let mut result = BytecodeBuilder {
             functions: Vec::new(),
@@ -69,18 +66,13 @@ impl BytecodeBuilder {
             dump_function_ptr: None,
         };
 
-        // preallocate some buffers that are very likely to grow anyway; this works around std::vector's inefficient growth policy for small arrays
         result.insns.reserve(32);
         result.lines.reserve(32);
         result.constants.reserve(16);
         result.protos.reserve(16);
         result.functions.reserve(8);
 
-        // LUAU_ASSERT(stringTable.find(StringRef{"", 0}) == nullptr);
-        let empty_key = StringRef {
-            data: b"\0".as_ptr() as *const i8,
-            length: 0,
-        };
+        let empty_key = StringRef::from_bytes(&[]);
         LUAU_ASSERT!(result.string_table.find(&empty_key).is_none());
 
         result

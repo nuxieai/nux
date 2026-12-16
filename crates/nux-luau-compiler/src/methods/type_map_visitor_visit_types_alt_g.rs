@@ -5,7 +5,7 @@ use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_type::AstType;
 use nux_luau_common::enums::luau_bytecode_type::{LuauBytecodeType, LBC_TYPE_ANY};
 
-impl<'a> TypeMapVisitor<'a> {
+impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     pub fn visit_ast_expr_local(&mut self, node: *mut AstExprLocal) -> bool {
         unsafe {
             if node.is_null() {

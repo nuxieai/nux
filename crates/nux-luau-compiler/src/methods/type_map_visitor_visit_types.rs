@@ -3,7 +3,7 @@ use crate::records::type_map_visitor::TypeMapVisitor;
 use nux_luau_ast::records::ast_stat::AstStat;
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
 
-pub fn visit_ast_stat_block(this: &mut TypeMapVisitor<'_>, node: *mut AstStatBlock) -> bool {
+pub fn visit_ast_stat_block(this: &mut TypeMapVisitor<'_, '_>, node: *mut AstStatBlock) -> bool {
     unsafe {
         if node.is_null() {
             return false;
@@ -13,7 +13,7 @@ pub fn visit_ast_stat_block(this: &mut TypeMapVisitor<'_>, node: *mut AstStatBlo
 
         let alias_stack_top = type_map_visitor_push_type_aliases(this, node);
 
-        for stat_ptr in (*block).body.as_slice() {
+        for stat_ptr in block.body.as_slice() {
             let stat: &mut AstStat = &mut **stat_ptr;
             nux_luau_ast::visit::ast_stat_visit(stat, this);
         }
@@ -24,7 +24,7 @@ pub fn visit_ast_stat_block(this: &mut TypeMapVisitor<'_>, node: *mut AstStatBlo
     false
 }
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_stat_block(&mut self, node: *mut AstStatBlock) -> bool {
         visit_ast_stat_block(self, node)
     }

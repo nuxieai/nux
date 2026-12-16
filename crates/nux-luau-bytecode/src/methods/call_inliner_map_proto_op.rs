@@ -8,7 +8,8 @@ impl<'a> CallInliner<'a> {
         LUAU_ASSERT!(target_proto_op.kind == BcOpKind::VmProto);
         BcOp::bc_op_bc_op_kind_u32(
             BcOpKind::VmProto,
-            self.caller_proto_size_before_inline + target_proto_op.index,
+            self.caller_proto_size_before_inline
+                .saturating_add(target_proto_op.index),
         )
     }
 }

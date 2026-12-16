@@ -12,10 +12,10 @@ impl CstStatFor {
     ) -> Self {
         Self {
             base: CstNode::new(Self::CLASS_INDEX),
-            annotation_colon_position: annotation_colon_position,
-            equals_position: equals_position,
-            end_comma_position: end_comma_position,
-            step_comma_position: step_comma_position,
+            annotation_colon_position,
+            equals_position,
+            end_comma_position,
+            step_comma_position,
         }
     }
 }

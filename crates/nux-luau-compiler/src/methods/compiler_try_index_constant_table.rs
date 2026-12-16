@@ -11,7 +11,7 @@ use nux_luau_ast::records::ast_expr_table::AstExprTable;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::item_ast::ItemKind;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn try_index_constant_table(&mut self, expr: *mut AstExprIndexName) -> *mut AstExpr {
         unsafe {
             if expr.is_null() {
@@ -24,20 +24,16 @@ impl Compiler {
                 return core::ptr::null_mut();
             }
 
-            let lv = self.variables.find(&(*table_local).local);
-            if lv.is_none() {
+            let Some(&lv) = self.variables.find(&(*table_local).local) else {
                 return core::ptr::null_mut();
-            }
-            let lv = *lv.unwrap();
+            };
             if lv.written || lv.init.is_null() {
                 return core::ptr::null_mut();
             }
 
-            let table_kind = self.table_constants.find(&(*table_local).local);
-            if table_kind.is_none() {
+            let Some(&table_kind) = self.table_constants.find(&(*table_local).local) else {
                 return core::ptr::null_mut();
-            }
-            let table_kind = *table_kind.unwrap();
+            };
             if table_kind != TableConstantKind::ConstantTable {
                 return core::ptr::null_mut();
             }
@@ -51,23 +47,21 @@ impl Compiler {
 
             for item in (*table).items.as_slice() {
                 if item.kind == ItemKind::Record || item.kind == ItemKind::General {
-                    let key_constant = self.constants.find(&item.key);
-                    if key_constant.is_none() {
-                        match_value = core::ptr::null_mut();
-                    } else {
-                        let key_constant = key_constant.unwrap();
+                    if let Some(key_constant) = self.constants.find(&item.key) {
                         if key_constant.r#type == Type::Type_String
                             && key_constant.string_length != 0
                         {
-                            let key_name = unsafe {
+                            let key_name = {
                                 let arr = key_constant.get_string();
-                                (*self.names).get_or_add(arr.data, arr.size as usize)
+                                self.names.get_or_add(arr.data, arr.size)
                             };
 
                             if key_name.operator_eq_ast_name(&(*expr).index) {
                                 match_value = item.value;
                             }
                         }
+                    } else {
+                        match_value = core::ptr::null_mut();
                     }
                 }
             }

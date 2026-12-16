@@ -17,20 +17,34 @@ use nux_luau_common::enums::luau_bytecode_tag::{
 };
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn finalize(&mut self) {
         LUAU_ASSERT!(self.bytecode.is_empty());
 
-        for i in 0..self.userdata_types.len() {
-            if self.userdata_types[i].used {
-                let sref = {
-                    let name = &self.userdata_types[i].name;
-                    StringRef {
-                        data: name.as_ptr() as *const i8,
-                        length: name.len(),
-                    }
-                };
-                self.userdata_types[i].nameRef = self.add_string_table_entry(sref);
+        let dump_code =
+            (self.dump_flags & crate::enums::dump_flags::DumpFlags::Dump_Code as u32) != 0;
+        for ut in &mut self.userdata_types {
+            if ut.used {
+                let bytes = ut.name.as_bytes();
+                let hash = StringRef::hash_bytes(bytes);
+                let new_index = (self.string_table.size() as u32).saturating_add(1);
+                let mut inserted_key: Option<StringRef> = None;
+                let result = self.string_table.find_or_insert_by(
+                    hash,
+                    |k| k.data.as_deref() == Some(bytes),
+                    || {
+                        let sref = StringRef::from_bytes(bytes);
+                        if dump_code {
+                            inserted_key = Some(sref.clone());
+                        }
+                        sref
+                    },
+                    || new_index,
+                );
+                if let Some(key) = inserted_key {
+                    self.debug_strings.push(key);
+                }
+                ut.nameRef = result.map_or(new_index, |(&mut idx, _)| idx);
             }
         }
 
@@ -38,11 +52,11 @@ impl BytecodeBuilder {
         let mut capacity: usize = 16;
 
         for (string_ref, _index) in self.string_table.iter() {
-            capacity += string_ref.length + 2;
+            capacity = capacity.saturating_add(string_ref.len()).saturating_add(2);
         }
 
         for func in &self.functions {
-            capacity += func.data.len();
+            capacity = capacity.saturating_add(func.data.len());
         }
 
         // assemble final bytecode blob — taken out of `self` so the buffer is
@@ -68,10 +82,10 @@ impl BytecodeBuilder {
         self.write_string_table(&mut bytecode);
 
         // Write the mapping between used type name indices and their name
-        for i in 0..self.userdata_types.len() {
-            if self.userdata_types[i].used {
-                write_byte(&mut bytecode, (i + 1) as u8);
-                write_var_int(&mut bytecode, self.userdata_types[i].nameRef as u64);
+        for (i, ut) in self.userdata_types.iter().enumerate() {
+            if ut.used {
+                write_byte(&mut bytecode, i.saturating_add(1) as u8);
+                write_var_int(&mut bytecode, ut.nameRef as u64);
             }
         }
 

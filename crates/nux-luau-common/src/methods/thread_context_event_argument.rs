@@ -4,20 +4,15 @@ use crate::records::event::EventData;
 use crate::records::thread_context::ThreadContext;
 
 impl ThreadContext {
-    pub fn event_argument(
-        &mut self,
-        name: *const core::ffi::c_char,
-        value: *const core::ffi::c_char,
-    ) {
+    pub fn event_argument(&mut self, name: &str, value: &str) {
         let pos = self.data.len() as u32;
-        unsafe {
-            let mut p = name;
-            while !p.is_null() && *p != 0 {
-                self.data.push(*p);
-                p = p.add(1);
+        for b in name.bytes() {
+            if b == 0 {
+                break;
             }
-            self.data.push(0);
+            self.data.push(b as core::ffi::c_char);
         }
+        self.data.push(0);
         self.events.push(Event {
             r#type: EventType::ArgName,
             token: 0,
@@ -25,14 +20,13 @@ impl ThreadContext {
         });
 
         let pos = self.data.len() as u32;
-        unsafe {
-            let mut p = value;
-            while !p.is_null() && *p != 0 {
-                self.data.push(*p);
-                p = p.add(1);
+        for b in value.bytes() {
+            if b == 0 {
+                break;
             }
-            self.data.push(0);
+            self.data.push(b as core::ffi::c_char);
         }
+        self.data.push(0);
         self.events.push(Event {
             r#type: EventType::ArgValue,
             token: 0,

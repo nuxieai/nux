@@ -8,17 +8,14 @@ pub fn parse_integer_64(result: &mut i64, data: &str, base: i32) -> ConstantNumb
     // We use a helper to simulate C strtoll/strtoull behavior on a substring.
     // The C++ code expects the string to end with 'i\0' after the number.
     if base == 10 {
-        // Find the 'i' suffix
-        let i_pos = data.find('i');
-        if i_pos.is_none()
-            || i_pos.unwrap() == 0
-            || data.get(i_pos.unwrap() + 1..).unwrap_or("") != ""
-        {
+        let Some(num_str) = data.strip_suffix('i') else {
+            return ConstantNumberParseResult::Malformed;
+        };
+        if num_str.is_empty() || num_str.contains('i') {
             return ConstantNumberParseResult::Malformed;
         }
 
-        let num_str = &data[..i_pos.unwrap()];
-        match i64::from_str_radix(num_str, 10) {
+        match num_str.parse::<i64>() {
             Ok(val) => {
                 *result = val;
                 ConstantNumberParseResult::Ok
@@ -42,15 +39,13 @@ pub fn parse_integer_64(result: &mut i64, data: &str, base: i32) -> ConstantNumb
         }
 
         // hex and binary literals represent bit patterns covering the full uint64 range
-        let i_pos = data.find('i');
-        if i_pos.is_none()
-            || i_pos.unwrap() == 0
-            || data.get(i_pos.unwrap() + 1..).unwrap_or("") != ""
-        {
+        let Some(num_str) = data.strip_suffix('i') else {
+            return ConstantNumberParseResult::Malformed;
+        };
+        if num_str.is_empty() || num_str.contains('i') {
             return ConstantNumberParseResult::Malformed;
         }
 
-        let num_str = &data[..i_pos.unwrap()];
         match u64::from_str_radix(num_str, base as u32) {
             Ok(u) => {
                 *result = u as i64;

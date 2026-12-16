@@ -5,7 +5,7 @@ use nux_luau_ast::records::ast_type::AstType;
 use nux_luau_common::enums::luau_bytecode_type::{LuauBytecodeType, LBC_TYPE_ANY};
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
-impl<'a> TypeMapVisitor<'a> {
+impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     pub fn record_resolved_type_ast_local_ast_type(
         &mut self,
         local: *mut AstLocal,

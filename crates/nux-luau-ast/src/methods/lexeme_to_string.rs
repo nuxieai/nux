@@ -19,6 +19,7 @@ const kReserved: [&str; 21] = [
 
 impl Lexeme {
     #[allow(non_snake_case)]
+    #[allow(clippy::inherent_to_string)]
     pub fn to_string(&self) -> String {
         // The active union member is selected by `self.r#type`; reading the
         // matching member is sound for these arms.
@@ -113,9 +114,9 @@ impl Lexeme {
                 let type_val = self.r#type.0;
                 if type_val < Type::Char_END.0 {
                     format!("'{}'", type_val as u8 as char)
-                } else if type_val >= Type::Reserved_BEGIN.0 && type_val < Type::Reserved_END.0 {
-                    let index = (type_val - Type::Reserved_BEGIN.0) as usize;
-                    format!("'{}'", kReserved[index])
+                } else if (Type::Reserved_BEGIN.0..Type::Reserved_END.0).contains(&type_val) {
+                    let index = type_val.saturating_sub(Type::Reserved_BEGIN.0) as usize;
+                    format!("'{}'", kReserved.get(index).copied().unwrap_or(""))
                 } else {
                     String::from("<unknown>")
                 }

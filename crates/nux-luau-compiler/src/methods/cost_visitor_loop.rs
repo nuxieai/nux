@@ -2,13 +2,13 @@ use crate::records::cost::Cost;
 use crate::records::cost_visitor::CostVisitor;
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
 
-impl CostVisitor {
+impl CostVisitor<'_> {
     pub fn loop_item(&mut self, body: *mut AstStatBlock, iter_cost: Cost, factor: i32) {
         let before = self.result;
 
         self.result = Cost::default();
 
-        unsafe {
+        {
             if !body.is_null() {
                 self.visit_ast_stat_block(body as *mut core::ffi::c_void);
             }
@@ -21,7 +21,7 @@ impl CostVisitor {
 
 #[allow(dead_code)]
 pub fn cost_visitor_loop(
-    this: &mut CostVisitor,
+    this: &mut CostVisitor<'_>,
     body: *mut AstStatBlock,
     iter_cost: Cost,
     factor: i32,

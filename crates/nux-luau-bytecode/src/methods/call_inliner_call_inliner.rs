@@ -1,28 +1,27 @@
 use crate::records::bc_call_fb::BcCallFB;
-use crate::records::bc_function::BcFunction;
+use crate::records::bc_function::{BcFunction, VmConst};
 use crate::records::bc_op::BcOp;
 use crate::records::call_inliner::CallInliner;
-use crate::type_aliases::reg::Reg;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 impl<'a> CallInliner<'a> {
+    #[allow(clippy::self_named_constructors)]
     pub fn call_inliner(
         caller: &'a mut BcFunction,
         target: &'a mut BcFunction,
         call_op: BcOp,
         caller_fb_vec_size: u32,
     ) -> Self {
-        let caller_ptr: *mut BcFunction = caller;
-        let call_ref = unsafe { (&*caller_ptr).inst(call_op) };
-        let call = BcCallFB::from(caller_ptr, call_ref);
-        let call_params = call.params();
-        let target_reg = call.base.get_out_reg();
+        let (call_params, target_reg) = {
+            let call = BcCallFB::<VmConst>::from(caller, call_op);
+            (call.params(), call.base.get_out_reg())
+        };
 
         CallInliner {
             caller,
             target,
-            call,
+            call_op,
             call_params,
             target_reg,
             caller_fb_vec_size,

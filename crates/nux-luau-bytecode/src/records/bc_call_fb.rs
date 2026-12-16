@@ -6,10 +6,8 @@ use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use crate::methods::bc_function_as::BcInstType;
 use crate::methods::bc_inst_helper_create::BcInstHelperCreate;
 use crate::records::bc_function::{BcFunction, VmConst};
-use crate::records::bc_inst::BcInst;
 use crate::records::bc_inst_helper::BcInstHelper;
 use crate::records::bc_op::BcOp;
-use crate::records::bc_ref::BcRef;
 
 #[derive(Debug)]
 pub struct BcCallFB<'a, T = VmConst> {
@@ -20,9 +18,9 @@ pub struct BcCallFB<'a, T = VmConst> {
 impl<'a, T> BcCallFB<'a, T> {
     pub const K_PARAM_START_INPUT: u32 = 4;
 
-    pub fn from(graph: *mut BcFunction, inst: BcRef<'a, BcInst>) -> Self {
+    pub fn from(graph: &'a mut BcFunction, op: BcOp) -> Self {
         Self {
-            base: BcInstHelper::new(unsafe { &mut *graph }, inst),
+            base: BcInstHelper::new(graph, op),
             _marker: PhantomData,
         }
     }
@@ -74,10 +72,4 @@ impl<T> BcInstType for BcCallFB<'_, T> {
 
 impl<T> BcInstHelperCreate for BcCallFB<'_, T> {
     const OPCODE: LuauOpcode = LuauOpcode::LOP_CALLFB;
-}
-
-impl<'a, T> From<(&'a BcFunction, BcRef<'a, BcInst>)> for BcCallFB<'a, T> {
-    fn from((graph, inst): (&'a BcFunction, BcRef<'a, BcInst>)) -> Self {
-        Self::from(graph as *const BcFunction as *mut BcFunction, inst)
-    }
 }

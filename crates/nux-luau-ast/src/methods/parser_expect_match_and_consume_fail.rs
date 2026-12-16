@@ -13,7 +13,7 @@ impl Parser {
             type_: Type,
             begin: &MatchLexeme,
             extra: Option<&str>,
-        ) {
+        ) -> Result<(), crate::records::parser::ParseAbort> {
             let type_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), type_).to_string();
             let match_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), begin.type_).to_string();
 
@@ -27,11 +27,11 @@ impl Parser {
                         "Expected {} (to close {} at column {}), got {}{}",
                         type_string,
                         match_string,
-                        begin.position.column + 1,
+                        begin.position.column.saturating_add(1),
                         current_lexeme.to_string(),
                         extra_str
                     ),
-                );
+                )?;
             } else {
                 self.report(
                     current_lexeme.location,
@@ -39,12 +39,13 @@ impl Parser {
                         "Expected {} (to close {} at line {}), got {}{}",
                         type_string,
                         match_string,
-                        begin.position.line + 1,
+                        begin.position.line.saturating_add(1),
                         current_lexeme.to_string(),
                         extra_str
                     ),
-                );
+                )?;
             }
+        Ok(())
         }
     }
 }

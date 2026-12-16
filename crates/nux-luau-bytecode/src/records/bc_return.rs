@@ -20,9 +20,9 @@ pub struct BcReturn<'a, T = VmConst> {
 impl<'a, T> BcReturn<'a, T> {
     pub const K_VALUES_START_INPUT: u32 = 1;
 
-    pub fn from(graph: *mut BcFunction, inst: BcRef<'a, BcInst>) -> Self {
+    pub fn from(graph: &'a mut BcFunction, op: BcOp) -> Self {
         Self {
-            base: BcInstHelper::new(unsafe { &mut *graph }, inst),
+            base: BcInstHelper::new(graph, op),
             _marker: PhantomData,
         }
     }

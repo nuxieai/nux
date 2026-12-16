@@ -1,18 +1,24 @@
 use crate::enums::bc_op_kind::BcOpKind;
 use crate::records::bc_inst::BcInst;
-use crate::records::bc_op::BcOp;
 use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
-use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl<'a> BytecodeGraphSerializer<'a> {
+impl BytecodeGraphSerializer<'_, '_> {
     pub fn get_vm_const_input_raw(&mut self, insn: &mut BcInst, index: u8) -> u32 {
-        LUAU_ASSERT!((index as usize) < insn.ops.len());
-        let inp: BcOp = insn.ops[index as usize];
-        LUAU_ASSERT!(inp.kind == BcOpKind::VmConst);
-        LUAU_ASSERT!((inp.index as usize) < self.func.constants.len());
+        let Some(&inp) = insn.ops.get(index as usize) else {
+            self.error = true;
+            return 0;
+        };
+        if inp.kind != BcOpKind::VmConst || (inp.index as usize) >= self.func.constants.len() {
+            self.error = true;
+            return 0;
+        }
         if let Some(consts) = &self.consts {
-            LUAU_ASSERT!((inp.index as usize) < consts.len());
-            consts[inp.index as usize] as u32
+            if let Some(&remapped) = consts.get(inp.index as usize) {
+                remapped
+            } else {
+                self.error = true;
+                0
+            }
         } else {
             inp.index
         }

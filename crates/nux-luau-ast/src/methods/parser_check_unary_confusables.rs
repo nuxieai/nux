@@ -3,12 +3,14 @@ use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 
 impl Parser {
-    pub fn check_unary_confusables(&mut self) -> Option<AstExprUnaryOp> {
+    pub fn check_unary_confusables(
+        &mut self,
+    ) -> Result<Option<AstExprUnaryOp>, crate::records::parser::ParseAbort> {
         let curr = self.lexer.current();
 
         // early-out: need to check if this is a possible confusable quickly
         if curr.r#type != Type('!' as i32) {
-            return None;
+            return Ok(None);
         }
 
         // slow path: possible confusable
@@ -18,14 +20,16 @@ impl Parser {
             self.report_location_c_char_item(
                 start,
                 format_args!("Unexpected '!'; did you mean 'not'?"),
-            );
-            return Some(AstExprUnaryOp::Not);
+            )?;
+            return Ok(Some(AstExprUnaryOp::Not));
         }
 
-        None
+        Ok(None)
     }
 }
 
-pub fn parser_check_unary_confusables(this: &mut Parser) -> Option<AstExprUnaryOp> {
+pub fn parser_check_unary_confusables(
+    this: &mut Parser,
+) -> Result<Option<AstExprUnaryOp>, crate::records::parser::ParseAbort> {
     this.check_unary_confusables()
 }

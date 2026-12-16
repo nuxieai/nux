@@ -17,14 +17,14 @@ where
         return expr;
     }
 
-    let group = unsafe { ast_node_as::<AstExprGroup>(node as *mut AstNode) };
-    if !group.is_null() {
-        return unwrap_expr_of_type::<T>(unsafe { (*group).expr });
+    if let Some(group) = unsafe { ast_node_as::<AstExprGroup>(node as *mut AstNode).as_ref() } {
+        return unwrap_expr_of_type::<T>(group.expr);
     }
 
-    let assertion = unsafe { ast_node_as::<AstExprTypeAssertion>(node as *mut AstNode) };
-    if !assertion.is_null() {
-        return unwrap_expr_of_type::<T>(unsafe { (*assertion).expr });
+    if let Some(assertion) =
+        unsafe { ast_node_as::<AstExprTypeAssertion>(node as *mut AstNode).as_ref() }
+    {
+        return unwrap_expr_of_type::<T>(assertion.expr);
     }
 
     core::ptr::null_mut()

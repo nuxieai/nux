@@ -14,9 +14,9 @@ impl CstStatForIn {
             base: CstNode {
                 class_index: <Self as CstNodeClass>::CLASS_INDEX,
             },
-            vars_annotation_colon_positions: vars_annotation_colon_positions,
-            vars_comma_positions: vars_comma_positions,
-            values_comma_positions: values_comma_positions,
+            vars_annotation_colon_positions,
+            vars_comma_positions,
+            values_comma_positions,
         }
     }
 }

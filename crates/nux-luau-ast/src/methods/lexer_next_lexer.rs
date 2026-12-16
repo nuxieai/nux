@@ -4,6 +4,7 @@ use crate::records::lexeme::Lexeme;
 use crate::records::lexer::Lexer;
 
 impl Lexer {
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> &Lexeme {
         let skip_comments = self.skip_comments;
         self.next_with(skip_comments, true)

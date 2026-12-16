@@ -2,7 +2,7 @@ use crate::functions::get_global_state::get_global_state;
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn can_import(&self, expr: *mut AstExprGlobal) -> bool {
         if self.options.optimization_level < 1 {
             return false;

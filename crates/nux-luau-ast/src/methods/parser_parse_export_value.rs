@@ -27,7 +27,7 @@ impl Parser {
         &mut self,
         stat: *mut AstStat,
         keyword_location: Location,
-    ) -> *mut AstStat {
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let local_stat = unsafe {
             crate::rtti::ast_node_as::<AstStatLocal>(stat as *mut crate::records::ast_node::AstNode)
         };
@@ -47,7 +47,7 @@ impl Parser {
                         format_args!("Duplicate exported identifier '{}'", unsafe {
                             core::ffi::CStr::from_ptr((*local).name.value).to_string_lossy()
                         }),
-                    );
+                    )?;
                     continue;
                 }
 
@@ -66,7 +66,7 @@ impl Parser {
             );
         }
 
-        stat
+        Ok(stat)
     }
 
     pub fn parse_export_value(
@@ -75,19 +75,19 @@ impl Parser {
         keyword_position: Position,
         attributes: &AstArray<*mut AstAttr>,
         cst_attr_lists: *mut TempVector<'_, *mut CstAttrList>,
-    ) -> *mut AstStat {
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         if self.function_stack.len() != 1 || self.recursion_counter != 1 {
             self.report_location_c_char_item(
                 *start,
                 format_args!("'export' may only be applied to top-level statements"),
-            );
+            )?;
         }
 
         if self.has_module_return {
             self.report_location_c_char_item(
                 *start,
                 format_args!("Exporting values is not compatible with top-level return (export/return conflict)"),
-            );
+            )?;
         }
 
         if attributes.size != 0 && self.lexer.current().r#type != Type::ReservedFunction {
@@ -97,17 +97,17 @@ impl Parser {
                     "Expected 'function' after export declaration with attribute, but got {} instead",
                     self.lexer.current().to_string()
                 ),
-            );
+            )?;
         }
 
-        if self.lexer.current().r#type == Type::ReservedLocal {
+        Ok(if self.lexer.current().r#type == Type::ReservedLocal {
             let local_keyword_location = self.lexer.current().location;
 
             if self.lexer.lookahead().r#type == Type::ReservedFunction {
                 self.report_location_c_char_item(
                     *start,
                     format_args!("'export' must be followed by an identifier or 'function'; try removing 'local'"),
-                );
+                )?;
                 return self.parse_local(
                     *start,
                     local_keyword_location.begin,
@@ -129,16 +129,16 @@ impl Parser {
                 },
                 false,
                 core::ptr::null_mut(),
-            );
+            )?;
             return self.export_local_stat_value(stat, local_keyword_location);
         } else if self.lexer.current().r#type == Type::ReservedFunction {
             let func_stat =
-                self.parse_local(*start, keyword_position, attributes, true, cst_attr_lists);
+                self.parse_local(*start, keyword_position, attributes, true, cst_attr_lists)?;
             if !crate::rtti::ast_node_is::<
                 crate::records::ast_stat_local_function::AstStatLocalFunction,
             >(func_stat as *mut crate::records::ast_node::AstNode)
             {
-                return func_stat;
+                return Ok(func_stat);
             }
 
             let func = unsafe {
@@ -153,7 +153,7 @@ impl Parser {
                     format_args!("Duplicate exported identifier '{}'", unsafe {
                         core::ffi::CStr::from_ptr((*name).name.value).to_string_lossy()
                     }),
-                );
+                )?;
             }
 
             unsafe {
@@ -163,7 +163,7 @@ impl Parser {
             func_stat
         } else if self.lexer.current().r#type == Type::Name
             && AstName::ast_name_c_char(self.lexer.current().data.as_name())
-                .operator_eq_c_char(b"const\0".as_ptr() as *const core::ffi::c_char)
+                .operator_eq_c_char(c"const".as_ptr())
         {
             let const_keyword_location = self.lexer.current().location;
             self.next_lexeme();
@@ -172,7 +172,7 @@ impl Parser {
                 self.report_location_c_char_item(
                     *start,
                     format_args!("'export' must be followed by an identifier or 'function'"),
-                );
+                )?;
                 return self.parse_local(
                     *start,
                     const_keyword_location.begin,
@@ -194,15 +194,15 @@ impl Parser {
                 },
                 true,
                 core::ptr::null_mut(),
-            );
+            )?;
             return self.export_local_stat_value(stat, const_keyword_location);
         } else if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
             && self.lexer.current().r#type == Type::Name
             && AstName::ast_name_c_char(self.lexer.current().data.as_name())
-                .operator_eq_c_char(b"class\0".as_ptr() as *const core::ffi::c_char)
+                .operator_eq_c_char(c"class".as_ptr())
         {
             self.next_lexeme();
-            let stat = self.parse_class_stat(start, true);
+            let stat = self.parse_class_stat(start, true)?;
             let class_stat = unsafe { stat as *mut crate::records::ast_stat_class::AstStatClass };
             if !class_stat.is_null() {
                 let name = unsafe { (*class_stat).name };
@@ -214,7 +214,7 @@ impl Parser {
                         format_args!("Duplicate exported class '{}'", unsafe {
                             core::ffi::CStr::from_ptr((*name).name.value).to_string_lossy()
                         }),
-                    );
+                    )?;
                 }
 
                 unsafe {
@@ -234,7 +234,7 @@ impl Parser {
                     size: 0,
                 },
                 format_args!("'export' must be followed by an identifier or 'function'"),
-            ) as *mut AstStat
-        }
+            )? as *mut AstStat
+        })
     }
 }

@@ -3,7 +3,7 @@ use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::constant::{Constant, ConstantValue};
 use crate::records::constant_key::ConstantKey;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn add_import(&mut self, iid: u32) -> i32 {
         let c = Constant {
             r#type: Type::Type_Import,

@@ -1,11 +1,12 @@
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::location::Location;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn set_debug_line_location(&mut self, location: &Location) {
         if self.options.debug_level >= 1 {
-            unsafe {
-                (*self.bytecode).set_debug_line((location.begin.line + 1) as i32);
+            {
+                self.bytecode
+                    .set_debug_line(location.begin.line.saturating_add(1) as i32);
             }
         }
     }

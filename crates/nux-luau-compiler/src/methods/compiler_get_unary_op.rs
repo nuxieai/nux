@@ -2,8 +2,8 @@ use nux_luau_ast::records::ast_expr_unary::AstExprUnaryOp;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl crate::records::compiler::Compiler {
-    pub fn get_unary_op(&mut self, op: AstExprUnaryOp) -> LuauOpcode {
+impl crate::records::compiler::Compiler<'_, '_> {
+    pub fn get_unary_op(&self, op: AstExprUnaryOp) -> LuauOpcode {
         match op {
             AstExprUnaryOp::Not => LuauOpcode::LOP_NOT,
             AstExprUnaryOp::Minus => LuauOpcode::LOP_MINUS,

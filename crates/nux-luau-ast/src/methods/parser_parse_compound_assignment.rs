@@ -11,7 +11,7 @@ impl Parser {
         &mut self,
         mut initial: *mut AstExpr,
         op: AstExprBinaryOp,
-    ) -> *mut AstStat {
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         // C++ REASSIGNS `initial` to an error node and FALLS THROUGH to
         // nextLexeme()+parseExpr() — it does NOT return here. The port returned
         // early, so when the LHS is not an lvalue the operator (`+=` etc.) was
@@ -19,42 +19,39 @@ impl Parser {
         // same token forever, allocating until the process OOMs (machine crash).
         if !self.is_expr_l_value(initial) {
             initial = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                self.report_l_value_error(initial)
+                self.report_l_value_error(initial)?
             } else {
                 let expressions = self.copy_initializer_list_t(&[initial]);
                 self.report_expr_error(
                     unsafe { (*initial).base.location },
                     expressions,
                     format_args!("Assigned expression must be a variable or a field"),
-                )
+                )?
             } as *mut AstExpr;
         }
 
         let op_position = self.lexer.current().location.begin;
         self.next_lexeme();
 
-        let value = self.parse_expr_i32(0);
+        let value = self.parse_expr_i32(0)?;
 
-        let node = unsafe {
-            (*self.allocator).alloc(AstStatCompoundAssign::new(
-                Location::new(unsafe { (*initial).base.location.begin }, unsafe {
-                    (*value).base.location.end
-                }),
-                op,
-                initial,
-                value,
-            ))
-        };
+        let node = self.alloc(AstStatCompoundAssign::new(
+            Location::new(unsafe { (*initial).base.location.begin }, unsafe {
+                (*value).base.location.end
+            }),
+            op,
+            initial,
+            value,
+        ));
 
         if self.options.store_cst_data {
-            let cst_node =
-                unsafe { (*self.allocator).alloc(CstStatCompoundAssign::new(op_position)) };
+            let cst_node = self.alloc(CstStatCompoundAssign::new(op_position));
             self.cst_node_map.try_insert(
                 node as *mut crate::records::ast_node::AstNode,
                 cst_node as *mut crate::records::cst_node::CstNode,
             );
         }
 
-        node as *mut AstStat
+        Ok(node as *mut AstStat)
     }
 }

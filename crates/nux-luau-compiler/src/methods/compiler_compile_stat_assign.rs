@@ -1,95 +1,93 @@
+use crate::enums::kind::Kind;
 use crate::records::assignment::Assignment;
 use crate::records::compiler::Compiler;
-use crate::records::reg_scope::RegScope;
-use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Compiler {
-    pub fn compile_stat_assign(&mut self, stat: *mut AstStatAssign) {
-        unsafe {
-            let stat_ref = &*stat;
-            let mut rs = self.reg_scope_compiler();
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn compile_stat_assign(
+        &mut self,
+        stat: *mut AstStatAssign,
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
+        let stat_ref = unsafe { &*stat };
+        let stat_vars = stat_ref.vars.as_slice();
+        let stat_values = stat_ref.values.as_slice();
+        let mut rs = self.reg_scope_compiler();
 
-            if stat_ref.vars.size == 1 && stat_ref.values.size == 1 {
-                let var = self.compile_l_value(*stat_ref.vars.data, &mut rs);
-                if var.kind == crate::enums::kind::Kind::Kind_Local {
-                    self.compile_expr(*stat_ref.values.data, var.reg, false);
-                } else {
-                    let reg = self.compile_expr_auto(*stat_ref.values.data, &mut rs);
-                    self.set_debug_line_ast_node(
-                        *stat_ref.vars.data as *mut nux_luau_ast::records::ast_node::AstNode,
-                    );
-                    self.compile_assign(&var, reg, *stat_ref.vars.data);
-                }
-                return;
+        if let ([var_expr], [val_expr]) = (stat_vars, stat_values) {
+            let var = self.compile_l_value(*var_expr, &mut rs)?;
+            if var.kind == Kind::Kind_Local {
+                self.compile_expr(*val_expr, var.reg, false)?;
+            } else {
+                let reg = self.compile_expr_auto(*val_expr, &mut rs)?;
+                self.set_debug_line_ast_node(
+                    *var_expr as *mut nux_luau_ast::records::ast_node::AstNode,
+                );
+                self.compile_assign(&var, reg, *var_expr)?;
             }
+            return Ok(());
+        }
 
-            let mut vars = Vec::with_capacity(stat_ref.vars.size);
-            for i in 0..stat_ref.vars.size {
-                vars.push(Assignment {
-                    lvalue: self.compile_l_value(*stat_ref.vars.data.add(i), &mut rs),
-                    conflict_reg: Assignment::kInvalidReg,
-                    value_reg: Assignment::kInvalidReg,
-                });
-            }
+        let mut vars = Vec::with_capacity(stat_vars.len());
+        for &var_expr in stat_vars {
+            vars.push(Assignment {
+                lvalue: self.compile_l_value(var_expr, &mut rs)?,
+                conflict_reg: Assignment::kInvalidReg,
+                value_reg: Assignment::kInvalidReg,
+            });
+        }
 
-            self.resolve_assign_conflicts(stat as *mut _, &mut vars, &stat_ref.values);
+        self.resolve_assign_conflicts(stat as *mut _, &mut vars, &stat_ref.values)?;
 
-            for i in 0..stat_ref.vars.size.min(stat_ref.values.size) {
-                let value = *stat_ref.values.data.add(i);
-                if i + 1 == stat_ref.values.size && stat_ref.vars.size > stat_ref.values.size {
-                    let rest = (stat_ref.vars.size - stat_ref.values.size + 1) as u32;
-                    let temp = self.alloc_reg(stat as *mut _, rest);
-                    self.compile_expr_temp_n(value, temp, rest as u8, true);
-                    for j in i..stat_ref.vars.size {
-                        vars[j].value_reg = temp + (j - i) as u8;
-                    }
-                } else {
-                    let var = &mut vars[i];
-                    if var.lvalue.kind == crate::enums::kind::Kind::Kind_Local {
-                        var.value_reg = if var.conflict_reg == Assignment::kInvalidReg {
-                            var.lvalue.reg
-                        } else {
-                            var.conflict_reg
-                        };
-                        self.compile_expr(value, var.value_reg, false);
-                    } else {
-                        var.value_reg = self.compile_expr_auto(value, &mut rs);
+        let paired = stat_vars.len().min(stat_values.len());
+        for (i, &value) in stat_values.iter().take(paired).enumerate() {
+            if i.saturating_add(1) == stat_values.len() && stat_vars.len() > stat_values.len() {
+                let rest = stat_vars
+                    .len()
+                    .saturating_sub(stat_values.len())
+                    .saturating_add(1) as u32;
+                let temp = self.alloc_reg(stat as *mut _, rest)?;
+                self.compile_expr_temp_n(value, temp, rest as u8, true)?;
+                if let Some(tail) = vars.get_mut(i..) {
+                    for (offset, var) in tail.iter_mut().enumerate() {
+                        var.value_reg = temp.wrapping_add(offset as u8);
                     }
                 }
-            }
-
-            for i in stat_ref.vars.size..stat_ref.values.size {
-                self.compile_expr_side(*stat_ref.values.data.add(i));
-            }
-
-            for (i, var) in vars.iter().enumerate() {
-                LUAU_ASSERT!(var.value_reg != Assignment::kInvalidReg);
-                if var.lvalue.kind != crate::enums::kind::Kind::Kind_Local {
-                    self.set_debug_line_location(&var.lvalue.location);
-                    let target_expr = if i < stat_ref.vars.size {
-                        *stat_ref.vars.data.add(i)
+            } else if let Some(var) = vars.get_mut(i) {
+                if var.lvalue.kind == Kind::Kind_Local {
+                    var.value_reg = if var.conflict_reg == Assignment::kInvalidReg {
+                        var.lvalue.reg
                     } else {
-                        core::ptr::null_mut()
+                        var.conflict_reg
                     };
-                    self.compile_assign(&var.lvalue, var.value_reg, target_expr);
-                }
-            }
-
-            for var in vars {
-                if var.lvalue.kind == crate::enums::kind::Kind::Kind_Local
-                    && var.value_reg != var.lvalue.reg
-                {
-                    (*self.bytecode).emit_abc(
-                        LuauOpcode::LOP_MOVE,
-                        var.lvalue.reg,
-                        var.value_reg,
-                        0,
-                    );
+                    self.compile_expr(value, var.value_reg, false)?;
+                } else {
+                    var.value_reg = self.compile_expr_auto(value, &mut rs)?;
                 }
             }
         }
+
+        for &extra_val in stat_values.get(stat_vars.len()..).unwrap_or(&[]) {
+            self.compile_expr_side(extra_val)?;
+        }
+
+        for (i, var) in vars.iter().enumerate() {
+            LUAU_ASSERT!(var.value_reg != Assignment::kInvalidReg);
+            if var.lvalue.kind != Kind::Kind_Local {
+                self.set_debug_line_location(&var.lvalue.location);
+                let target_expr = stat_vars.get(i).copied().unwrap_or(core::ptr::null_mut());
+                self.compile_assign(&var.lvalue, var.value_reg, target_expr)?;
+            }
+        }
+
+        for var in vars {
+            if var.lvalue.kind == Kind::Kind_Local && var.value_reg != var.lvalue.reg {
+                self.bytecode
+                    .emit_abc(LuauOpcode::LOP_MOVE, var.lvalue.reg, var.value_reg, 0);
+            }
+        }
+
+        Ok(())
     }
 }

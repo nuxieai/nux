@@ -1,13 +1,12 @@
 use crate::enums::bc_imm_kind::BcImmKind;
 use crate::enums::bc_op_kind::BcOpKind;
 use crate::enums::bc_vm_const_kind::BcVmConstKind;
+use crate::records::bc_function::BcFunction;
 use crate::records::bc_op::BcOp;
 use crate::records::bc_vm_const_impl::BcVmConstImpl;
 
 impl BcVmConstImpl {
-    pub fn eq_bc_op(&self, lhs_op: &BcOp, rhs_op: &BcOp) -> Option<bool> {
-        let func = unsafe { &mut *self.func };
-
+    pub fn eq_bc_op(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> Option<bool> {
         if lhs_op.kind == BcOpKind::VmConst && rhs_op.kind == BcOpKind::VmConst {
             let lhs = func.const_op_ref(*lhs_op);
             let rhs = func.const_op_ref(*rhs_op);
@@ -33,15 +32,14 @@ impl BcVmConstImpl {
         }
 
         if lhs_op.kind == BcOpKind::VmConst && rhs_op.kind == BcOpKind::Imm {
-            let lhs_kind = func.const_op_ref(*lhs_op).kind;
-            let lhs_bool = func.const_op_ref(*lhs_op).value.as_bool();
-            let rhs = *func.imm_op(*rhs_op);
-            if lhs_kind == BcVmConstKind::Boolean && rhs.kind == BcImmKind::Boolean {
-                return Some(lhs_bool == rhs.value.as_bool());
+            let lhs = func.const_op_ref(*lhs_op);
+            let rhs = func.immediates.get(rhs_op.index as usize)?;
+            if lhs.kind == BcVmConstKind::Boolean && rhs.kind == BcImmKind::Boolean {
+                return Some(lhs.value.as_bool() == rhs.value.as_bool());
             }
         } else if lhs_op.kind == BcOpKind::Imm && rhs_op.kind == BcOpKind::Imm {
-            let lhs = *func.imm_op(*lhs_op);
-            let rhs = *func.imm_op(*rhs_op);
+            let lhs = func.immediates.get(lhs_op.index as usize)?;
+            let rhs = func.immediates.get(rhs_op.index as usize)?;
             if lhs.kind == BcImmKind::Boolean && rhs.kind == BcImmKind::Boolean {
                 return Some(lhs.value.as_bool() == rhs.value.as_bool());
             }
@@ -53,8 +51,8 @@ impl BcVmConstImpl {
         None
     }
 
-    pub fn eq_bool(&self, lhs_op: &BcOp, rhs: bool) -> Option<bool> {
-        let lhs = unsafe { &*self.func }.const_op_ref(*lhs_op);
+    pub fn eq_bool(&self, func: &BcFunction, lhs_op: &BcOp, rhs: bool) -> Option<bool> {
+        let lhs = func.const_op_ref(*lhs_op);
         if lhs.kind == BcVmConstKind::Boolean {
             Some(lhs.value.as_bool() == rhs)
         } else {
@@ -62,8 +60,8 @@ impl BcVmConstImpl {
         }
     }
 
-    pub fn eq_int(&self, lhs_op: &BcOp, rhs: i32) -> Option<bool> {
-        let lhs = unsafe { &*self.func }.const_op_ref(*lhs_op);
+    pub fn eq_int(&self, func: &BcFunction, lhs_op: &BcOp, rhs: i32) -> Option<bool> {
+        let lhs = func.const_op_ref(*lhs_op);
         match lhs.kind {
             BcVmConstKind::Number => Some(rhs as f64 == lhs.value.as_number()),
             BcVmConstKind::Integer => Some(rhs as i64 == lhs.value.as_integer()),

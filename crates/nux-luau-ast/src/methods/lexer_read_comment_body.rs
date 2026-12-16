@@ -33,7 +33,7 @@ impl Lexer {
             Location::new(start, self.position()),
             Type::Comment,
             unsafe { self.buffer.add(start_offset as usize) },
-            (self.offset - start_offset) as usize,
+            self.offset.saturating_sub(start_offset) as usize,
         )
     }
 }

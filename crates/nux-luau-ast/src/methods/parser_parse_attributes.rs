@@ -10,7 +10,7 @@ impl Parser {
     pub fn parse_attributes(
         &mut self,
         cst_attr_lists: *mut TempVector<'_, *mut CstAttrList>,
-    ) -> AstArray<*mut AstAttr> {
+    ) -> Result<AstArray<*mut AstAttr>, crate::records::parser::ParseAbort> {
         let r#type = self.lexer.current().r#type;
 
         nux_luau_common::macros::luau_assert::LUAU_ASSERT!(
@@ -23,12 +23,12 @@ impl Parser {
             || self.lexer.current().r#type == Type::AttributeOpen
         {
             if self.lexer.current().r#type == Type::Attribute {
-                self.parse_attribute(&mut attributes);
+                self.parse_attribute(&mut attributes)?;
             } else {
-                self.parse_attr_list(&mut attributes, cst_attr_lists);
+                self.parse_attr_list(&mut attributes, cst_attr_lists)?;
             }
         }
 
-        self.copy_temp_vector_t(&attributes)
+        Ok(self.copy_temp_vector_t(&attributes))
     }
 }

@@ -12,7 +12,7 @@ impl Parser {
             &mut self,
             type_: Type,
             begin: &MatchLexeme,
-        ) -> bool {
+        ) -> Result<bool, crate::records::parser::ParseAbort> {
             if let Some(end_mismatch_suspect) = self.end_mismatch_suspect {
                 if end_mismatch_suspect.type_ != Type::Eof && end_mismatch_suspect.position.line > begin.position.line {
                     let match_string = Lexeme::new(
@@ -24,15 +24,15 @@ impl Parser {
                     let suggestion = format!(
                         "; did you forget to close {} at line {}?",
                         match_string,
-                        end_mismatch_suspect.position.line + 1
+                        end_mismatch_suspect.position.line.saturating_add(1)
                     );
 
-                    self.expect_match_and_consume_fail(type_, begin, Some(&suggestion));
+                    self.expect_match_and_consume_fail(type_, begin, Some(&suggestion))?;
                 } else {
-                    self.expect_match_and_consume_fail(type_, begin, None);
+                    self.expect_match_and_consume_fail(type_, begin, None)?;
                 }
             } else {
-                self.expect_match_and_consume_fail(type_, begin, None);
+                self.expect_match_and_consume_fail(type_, begin, None)?;
             }
 
             // check if this is an extra token and the expected token is next
@@ -41,10 +41,10 @@ impl Parser {
                 self.next_lexeme();
                 self.next_lexeme();
 
-                return true;
+                return Ok(true);
             }
 
-            false
+            Ok(false)
         }
     }
 }

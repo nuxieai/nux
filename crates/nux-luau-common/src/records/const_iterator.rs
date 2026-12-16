@@ -20,10 +20,7 @@ where
     type Item = &'a I;
 
     fn next(&mut self) -> Option<&'a I> {
-        if self.index >= self.table.capacity {
-            return None;
-        }
-        let item = &self.table.data[self.index];
+        let item = self.table.data.get(self.index)?;
         self.index = self.table.next_occupied(self.index);
         Some(item)
     }

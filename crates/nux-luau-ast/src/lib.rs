@@ -38,4 +38,5 @@ pub mod testdata;
 pub mod type_aliases;
 pub mod visit;
 
-pub static mut LUAU_TELEMETRY_PARSED_RETURN_TYPE_VARIADIC_WITH_TYPE_SUFFIX: bool = false;
+pub static LUAU_TELEMETRY_PARSED_RETURN_TYPE_VARIADIC_WITH_TYPE_SUFFIX:
+    core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

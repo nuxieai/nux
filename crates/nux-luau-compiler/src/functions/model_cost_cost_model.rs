@@ -20,11 +20,11 @@ pub fn model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dens
     // C++ indexes `vars[i]` directly and never touches `vars` when varCount == 0.
     // `slice::from_raw_parts(null, 0)` is UB in Rust (pointer must be non-null even
     // for len 0), so index the raw pointer directly to match C++ semantics.
-    let mut i = 0;
-    while i < var_count && i < 7 {
+    let limit = var_count.min(7);
+    for i in 0..limit {
         let var_ptr = unsafe { *vars.add(i) };
-        *visitor.vars.get_or_insert(var_ptr) = 0xffu64 << (i * 8 + 8);
-        i += 1;
+        let shift = i.wrapping_mul(8).wrapping_add(8);
+        *visitor.vars.get_or_insert(var_ptr) = 0xffu64 << shift;
     }
 
     unsafe {

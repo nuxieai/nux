@@ -21,8 +21,10 @@ impl BitSet {
 
     pub(crate) fn contains(&self, bucket: usize) -> bool {
         let word = bucket >> Self::NUM_ELEMENTS_LOG2;
-        let offset = bucket & (Self::NUM_ELEMENTS - 1);
-        ((self.data[word] >> offset) & 1) != 0
+        let offset = bucket & Self::NUM_ELEMENTS.saturating_sub(1);
+        self.data
+            .get(word)
+            .is_some_and(|w| ((w >> offset) & 1) != 0)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -31,18 +33,20 @@ impl BitSet {
 
     pub(crate) fn set(&mut self, bucket: usize, value: bool) {
         let word = bucket >> Self::NUM_ELEMENTS_LOG2;
-        let offset = bucket & (Self::NUM_ELEMENTS - 1);
+        let offset = bucket & Self::NUM_ELEMENTS.saturating_sub(1);
         let mask = 1u64 << offset;
 
-        if value {
-            self.data[word] |= mask;
-        } else {
-            self.data[word] &= !mask;
+        if let Some(slot) = self.data.get_mut(word) {
+            if value {
+                *slot |= mask;
+            } else {
+                *slot &= !mask;
+            }
         }
     }
 
     pub(crate) fn word_at(&self, index: usize) -> u64 {
-        self.data[index]
+        self.data.get(index).copied().unwrap_or(0)
     }
 
     pub(crate) fn num_words(&self) -> usize {
@@ -58,8 +62,12 @@ impl BitSet {
                 }
 
                 let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                Some(word_index * Self::NUM_ELEMENTS + bit)
+                word &= word.wrapping_sub(1);
+                Some(
+                    word_index
+                        .wrapping_mul(Self::NUM_ELEMENTS)
+                        .wrapping_add(bit),
+                )
             })
         })
     }

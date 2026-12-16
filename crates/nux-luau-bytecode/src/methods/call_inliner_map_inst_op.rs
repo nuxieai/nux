@@ -8,7 +8,8 @@ impl<'a> CallInliner<'a> {
         LUAU_ASSERT!(target_inst.kind == BcOpKind::Inst);
         BcOp::bc_op_bc_op_kind_u32(
             BcOpKind::Inst,
-            self.caller_inst_size_before_inline + target_inst.index,
+            self.caller_inst_size_before_inline
+                .saturating_add(target_inst.index),
         )
     }
 }

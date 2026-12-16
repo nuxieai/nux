@@ -1,3 +1,4 @@
+use crate::records::bc_function::VmConst;
 use crate::records::bc_get_var_args::BcGetVarArgs;
 use crate::records::bc_load_nil::BcLoadNil;
 use crate::records::bc_move::BcMove;
@@ -7,38 +8,31 @@ use crate::type_aliases::reg::Reg;
 
 impl<'a> CallInliner<'a> {
     pub fn replace_get_var_arg(&mut self, caller_block_op: BcOp, target_get_var_args_op: BcOp) {
-        let target = self.target as *mut crate::records::bc_function::BcFunction;
-        let target_get_var_args_ref = unsafe { (&*target).inst(target_get_var_args_op) };
-        let mut get_var_args = BcGetVarArgs::<crate::records::bc_function::VmConst>::from(
-            target,
-            target_get_var_args_ref,
-        );
-        let count = get_var_args.values_count();
-        let count = if count < 0 {
-            std::cmp::max(
-                0,
-                self.call_params.len() as i32 - self.target.numparams as i32,
-            ) as usize
+        let (raw_count, start_reg) = {
+            let mut get_var_args =
+                BcGetVarArgs::<VmConst>::from(self.target, target_get_var_args_op);
+            (get_var_args.values_count(), get_var_args.start_reg())
+        };
+        let numparams = self.target.numparams as usize;
+        let count = if raw_count < 0 {
+            self.call_params.len().saturating_sub(numparams)
         } else {
-            count as usize
+            raw_count as usize
         };
 
         let mut moves = Vec::new();
         for i in 0..count {
-            let target_reg = get_var_args.start_reg() as u32 + i as u32;
-            let caller_reg = self.map_to_caller_reg(target_reg as Reg) as Reg;
+            let target_reg = (start_reg as u32).wrapping_add(i as u32);
+            let caller_reg = self.map_to_caller_reg(target_reg as Reg);
 
-            if (self.target.numparams as usize + i) < self.call_params.len() {
-                let mut move_op =
-                    BcMove::<crate::records::bc_function::VmConst>::create(self.caller);
-                let src_op = self.call_params[self.target.numparams as usize + i];
+            if let Some(&src_op) = self.call_params.get(numparams.saturating_add(i)) {
+                let mut move_op = BcMove::<VmConst>::create(self.caller);
                 move_op.set_src(src_op);
                 move_op.set_out_reg(caller_reg);
                 move_op.append_to(caller_block_op);
                 moves.push(move_op.op());
             } else {
-                let mut load_nil =
-                    BcLoadNil::<crate::records::bc_function::VmConst>::create(self.caller);
+                let mut load_nil = BcLoadNil::<VmConst>::create(self.caller);
                 load_nil.set_out_reg(caller_reg);
                 load_nil.append_to(caller_block_op);
                 moves.push(load_nil.op());

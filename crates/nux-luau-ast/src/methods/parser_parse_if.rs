@@ -18,23 +18,17 @@ use crate::records::parser::Parser;
 use crate::rtti::ast_node_as;
 
 impl Parser {
-    pub fn parse_if(&mut self) -> *mut AstStat {
-        let start = self.lexer.current().location;
-
-        self.next_lexeme(); // if / elseif
-
-        let cond = self.parse_expr_i32(0);
-
-        let match_then = *self.lexer.current();
-        let mut then_location: Option<Location> = None;
-        if self.expect_and_consume_type(Type::ReservedThen, "if statement") {
-            then_location = Some(match_then.location);
-        }
-
-        let thenbody = self.parse_block();
-
+    #[inline(never)]
+    fn parse_if_tail(
+        &mut self,
+        start: Location,
+        cond: *mut crate::records::ast_expr::AstExpr,
+        match_then: MatchLexeme,
+        then_location: Option<Location>,
+        thenbody: *mut AstStatBlock,
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let mut elsebody: *mut AstStat = core::ptr::null_mut();
-        let mut end = start;
+        let end;
         let mut else_location: Option<Location> = None;
 
         if self.lexer.current().r#type == Type::ReservedElseif {
@@ -42,9 +36,9 @@ impl Parser {
                 (*thenbody).has_end = true;
             }
             let old_recursion_count = self.recursion_counter;
-            self.increment_recursion_counter("elseif");
+            self.increment_recursion_counter("elseif")?;
             else_location = Some(self.lexer.current().location);
-            elsebody = self.parse_if();
+            elsebody = self.parse_if()?;
             end = unsafe { (*elsebody).base.location };
             self.recursion_counter = old_recursion_count;
         } else {
@@ -54,23 +48,21 @@ impl Parser {
                 unsafe {
                     (*thenbody).has_end = true;
                 }
-                else_location = Some(self.lexer.current().location);
-                match_then_else = *self.lexer.current();
+                let else_loc = self.lexer.current().location;
+                else_location = Some(else_loc);
+                match_then_else = MatchLexeme::new(self.lexer.current());
                 self.next_lexeme();
 
-                let else_block = self.parse_block();
+                let else_block = self.parse_block()?;
                 unsafe {
-                    (*else_block).base.base.location.begin = match_then_else.location.end;
+                    (*else_block).base.base.location.begin = else_loc.end;
                 }
                 elsebody = else_block as *mut AstStat;
             }
 
             end = self.lexer.current().location;
 
-            let has_end = self.expect_match_end_and_consume(
-                Type::ReservedEnd,
-                &MatchLexeme::new(&match_then_else),
-            );
+            let has_end = self.expect_match_end_and_consume(Type::ReservedEnd, &match_then_else)?;
 
             if !elsebody.is_null() {
                 let else_block = unsafe { ast_node_as::<AstStatBlock>(elsebody as *mut AstNode) };
@@ -86,15 +78,33 @@ impl Parser {
             }
         }
 
-        unsafe {
-            (*self.allocator).alloc(AstStatIf::new(
-                Location::new(start.begin, end.end),
-                cond,
-                thenbody,
-                elsebody,
-                then_location,
-                else_location,
-            )) as *mut AstStat
-        }
+        Ok(self.alloc(AstStatIf::new(
+            Location::new(start.begin, end.end),
+            cond,
+            thenbody,
+            elsebody,
+            then_location,
+            else_location,
+        )) as *mut AstStat)
+    }
+
+    pub fn parse_if(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+        let start = self.lexer.current().location;
+
+        self.next_lexeme(); // if / elseif
+
+        let cond = self.parse_expr_i32(0)?;
+
+        let then_loc = self.lexer.current().location;
+        let match_then = MatchLexeme::new(self.lexer.current());
+        let then_location = if self.expect_and_consume_type(Type::ReservedThen, "if statement")? {
+            Some(then_loc)
+        } else {
+            None
+        };
+
+        let thenbody = self.parse_block()?;
+
+        self.parse_if_tail(start, cond, match_then, then_location, thenbody)
     }
 }

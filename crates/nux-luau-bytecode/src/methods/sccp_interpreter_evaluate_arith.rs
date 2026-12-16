@@ -1,30 +1,38 @@
 use crate::enums::bc_imm_kind::BcImmKind;
 use crate::enums::constness::Constness;
+use crate::records::bc_function::BcFunction;
 use crate::records::bc_op::BcOp;
 use crate::records::constness_lattice::ConstnessLattice;
 use crate::records::sccp_interpreter::SccpInterpreter;
+use crate::records::sccp_state::SccpState;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a> SccpInterpreter<'a> {
     pub fn evaluate_arith(
         &mut self,
+        state: &mut SccpState,
         opcode: LuauOpcode,
-        func: &crate::records::bc_function::BcFunction,
+        func: &mut BcFunction,
         inst_op: BcOp,
     ) -> ConstnessLattice {
-        let inst = &func.instructions[inst_op.index as usize];
-        let lhs = inst.ops[0];
-        let rhs = inst.ops[1];
-        let state = unsafe { &mut *self.state };
+        let Some((lhs, rhs)) = func.instructions.get(inst_op.index as usize).and_then(|i| {
+            let lhs = *i.ops.first()?;
+            let rhs = *i.ops.get(1)?;
+            Some((lhs, rhs))
+        }) else {
+            return ConstnessLattice::from_kind(Constness::NotAConstant);
+        };
         let lhs_constness = state.operand_lattice(&lhs);
         let rhs_constness = state.operand_lattice(&rhs);
 
         if lhs_constness.kind == Constness::ImmConstant
             && rhs_constness.kind == Constness::ImmConstant
         {
-            let lhs_imm = lhs_constness.imm_const.expect("immediate lattice");
-            let rhs_imm = rhs_constness.imm_const.expect("immediate lattice");
+            let (Some(lhs_imm), Some(rhs_imm)) = (lhs_constness.imm_const, rhs_constness.imm_const)
+            else {
+                return ConstnessLattice::from_kind(Constness::NotAConstant);
+            };
 
             if lhs_imm.kind == BcImmKind::Int && rhs_imm.kind == BcImmKind::Int {
                 let lv = lhs_imm.value.as_int();
@@ -43,21 +51,29 @@ impl<'a> SccpInterpreter<'a> {
                     return ConstnessLattice::from_kind(Constness::NotAConstant);
                 }
 
+                let lv64 = i64::from(lv);
+                let rv64 = i64::from(rv);
                 let result = match opcode {
-                    LuauOpcode::LOP_ADD => i64::from(lv) + i64::from(rv),
-                    LuauOpcode::LOP_SUB => i64::from(lv) - i64::from(rv),
-                    LuauOpcode::LOP_MUL => i64::from(lv) * i64::from(rv),
+                    LuauOpcode::LOP_ADD => lv64.wrapping_add(rv64),
+                    LuauOpcode::LOP_SUB => lv64.wrapping_sub(rv64),
+                    LuauOpcode::LOP_MUL => lv64.wrapping_mul(rv64),
                     LuauOpcode::LOP_MOD => {
-                        let mut remainder = i64::from(lv) % i64::from(rv);
+                        let Some(mut remainder) = lv64.checked_rem(rv64) else {
+                            return ConstnessLattice::from_kind(Constness::NotAConstant);
+                        };
                         if remainder != 0 && ((lv < 0) != (rv < 0)) {
-                            remainder += i64::from(rv);
+                            remainder = remainder.wrapping_add(rv64);
                         }
                         remainder
                     }
                     LuauOpcode::LOP_IDIV => {
-                        let mut result = i64::from(lv) / i64::from(rv);
-                        if result < 0 && (i64::from(lv) % i64::from(rv)) != 0 {
-                            result -= 1;
+                        let (Some(mut result), Some(rem)) =
+                            (lv64.checked_div(rv64), lv64.checked_rem(rv64))
+                        else {
+                            return ConstnessLattice::from_kind(Constness::NotAConstant);
+                        };
+                        if result < 0 && rem != 0 {
+                            result = result.wrapping_sub(1);
                         }
                         result
                     }
@@ -79,12 +95,10 @@ impl<'a> SccpInterpreter<'a> {
         } else if lhs_constness.kind == Constness::VmConstant
             && rhs_constness.kind == Constness::VmConstant
         {
-            if let Some(vm_const) = self.impl_.evaluate(
-                &lhs_constness.vm_const.expect("VM constant lattice"),
-                &rhs_constness.vm_const.expect("VM constant lattice"),
-                opcode,
-            ) {
-                return ConstnessLattice::from_vm_const(Constness::VmConstant, vm_const);
+            if let (Some(lhs_vm), Some(rhs_vm)) = (lhs_constness.vm_const, rhs_constness.vm_const) {
+                if let Some(vm_const) = self.impl_.evaluate(func, &lhs_vm, &rhs_vm, opcode) {
+                    return ConstnessLattice::from_vm_const(Constness::VmConstant, vm_const);
+                }
             }
             return ConstnessLattice::from_kind(Constness::NotAConstant);
         } else if lhs_constness.kind == Constness::Undetermined

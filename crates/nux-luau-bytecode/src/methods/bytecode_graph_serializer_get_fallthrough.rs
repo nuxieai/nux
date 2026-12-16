@@ -3,7 +3,7 @@ use crate::records::bc_block::BcBlock;
 use crate::records::bc_op::BcOp;
 use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
 
-impl<'a> BytecodeGraphSerializer<'a> {
+impl BytecodeGraphSerializer<'_, '_> {
     pub fn get_fallthrough(&self, block: &BcBlock) -> Option<BcOp> {
         for edge in &block.successors {
             if edge.kind == BcBlockEdgeKind::Fallthrough {

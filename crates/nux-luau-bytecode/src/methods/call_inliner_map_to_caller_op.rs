@@ -17,7 +17,7 @@ impl<'a> CallInliner<'a> {
             BcOpKind::Inst => self.map_inst_op(target_op),
             BcOpKind::Block => self.map_block_op(target_op),
             BcOpKind::Imm => {
-                let imm = self.target.imm_op(target_op).clone();
+                let imm = *self.target.imm_op(target_op);
                 self.caller.immediates.push(imm);
                 BcOp::bc_op_bc_op_kind_u32(
                     BcOpKind::Imm,
@@ -66,7 +66,10 @@ impl<'a> CallInliner<'a> {
             BcOpKind::VmReg => {
                 if target_op.index < self.target.numparams as u32 {
                     LUAU_ASSERT!(target_op.index < self.call_params.len() as u32);
-                    self.call_params[target_op.index as usize]
+                    self.call_params
+                        .get(target_op.index as usize)
+                        .copied()
+                        .unwrap_or_default()
                 } else {
                     BcOp::bc_op_bc_op_kind_u32(
                         BcOpKind::VmReg,

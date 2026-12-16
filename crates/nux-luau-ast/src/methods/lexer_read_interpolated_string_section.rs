@@ -41,7 +41,7 @@ impl Lexer {
                             Location::new(start, self.position()),
                             Type::BrokenInterpDoubleBrace,
                             unsafe { self.buffer.add(start_offset as usize) },
-                            (self.offset - start_offset) as usize,
+                            self.offset.saturating_sub(start_offset) as usize,
                         );
                         self.consume();
                         self.consume();
@@ -53,7 +53,7 @@ impl Lexer {
                         Location::new(start, self.position()),
                         format_type,
                         unsafe { self.buffer.add(start_offset as usize) },
-                        (self.offset - start_offset - 1) as usize,
+                        self.offset.saturating_sub(start_offset).saturating_sub(1) as usize,
                     );
                 }
 
@@ -67,7 +67,7 @@ impl Lexer {
             Location::new(start, self.position()),
             end_type,
             unsafe { self.buffer.add(start_offset as usize) },
-            (self.offset - start_offset - 1) as usize,
+            self.offset.saturating_sub(start_offset).saturating_sub(1) as usize,
         )
     }
 }

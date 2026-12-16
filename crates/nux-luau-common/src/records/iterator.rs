@@ -26,11 +26,8 @@ where
     type Item = &'a mut I;
 
     fn next(&mut self) -> Option<&'a mut I> {
-        for item in self.inner.by_ref() {
-            if !self.eq.eq(Iface::get_key(item), &self.empty_key) {
-                return Some(item);
-            }
-        }
-        None
+        self.inner
+            .by_ref()
+            .find(|item| !self.eq.eq(Iface::get_key(item), &self.empty_key))
     }
 }

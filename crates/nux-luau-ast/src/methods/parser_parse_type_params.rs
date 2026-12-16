@@ -16,12 +16,85 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::FFlag;
 
 impl Parser {
+    #[inline(never)]
+    fn parse_type_param_open_paren(
+        &mut self,
+    ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
+        let begin_loc = self.lexer.current().location;
+        let mut type_ = core::ptr::null_mut();
+        let mut type_pack = core::ptr::null_mut();
+        let c = self.lexer.current().r#type;
+
+        if c != Type::Char_PIPE && c != Type::Char_AMPERSAND {
+            let type_or_type_pack = self.parse_simple_type(true, false)?;
+            type_ = type_or_type_pack.r#type;
+            type_pack = type_or_type_pack.type_pack;
+        }
+
+        if !type_pack.is_null() {
+            let explicit_type_pack = unsafe {
+                crate::rtti::ast_node_as::<AstTypePackExplicit>(
+                    type_pack as *mut crate::records::ast_node::AstNode,
+                )
+            };
+            if !explicit_type_pack.is_null()
+                && unsafe { (*explicit_type_pack).type_list.tail_type.is_null() }
+                && unsafe { (*explicit_type_pack).type_list.types.size == 1 }
+                && is_type_follow(self.lexer.current().r#type)
+            {
+                let parenthesized_type =
+                    unsafe { *(*explicit_type_pack).type_list.types.data.add(0) };
+
+                let parenthesized_loc = unsafe { (*parenthesized_type).base.location };
+                let type_group =
+                    self.alloc(AstTypeGroup::new(parenthesized_loc, parenthesized_type));
+
+                if self.options.store_cst_data {
+                    if let Some(cst_node) = self
+                        .cst_node_map
+                        .find(&(explicit_type_pack as *mut crate::records::ast_node::AstNode))
+                    {
+                        if !cst_node.is_null() {
+                            let cst_explicit_type_pack = unsafe {
+                                crate::rtti::cst_node_as::<CstTypePackExplicit>(*cst_node)
+                            };
+                            if !cst_explicit_type_pack.is_null() {
+                                let close_pos =
+                                    unsafe { (*cst_explicit_type_pack).close_parentheses_position };
+                                let cst_node_group = self.alloc(CstTypeGroup::new(close_pos));
+                                self.cst_node_map.try_insert(
+                                    type_group as *mut crate::records::ast_node::AstNode,
+                                    cst_node_group as *mut crate::records::cst_node::CstNode,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                Ok(AstTypeOrPack {
+                    r#type: self.parse_type_suffix(type_group as *mut AstType, &begin_loc)?,
+                    type_pack: core::ptr::null_mut(),
+                })
+            } else {
+                Ok(AstTypeOrPack {
+                    r#type: core::ptr::null_mut(),
+                    type_pack,
+                })
+            }
+        } else {
+            Ok(AstTypeOrPack {
+                r#type: self.parse_type_suffix(type_, &begin_loc)?,
+                type_pack: core::ptr::null_mut(),
+            })
+        }
+    }
+
     pub fn parse_type_params(
         &mut self,
         opening_position: Option<&mut Position>,
         mut comma_positions: Option<&mut TempVector<'_, Position>>,
         closing_position: Option<&mut Position>,
-    ) -> AstArray<AstTypeOrPack> {
+    ) -> Result<AstArray<AstTypeOrPack>, crate::records::parser::ParseAbort> {
         let mut parameters: Vec<AstTypeOrPack> = Vec::new();
 
         if self.lexer.current().r#type == Type::Less {
@@ -33,95 +106,18 @@ impl Parser {
 
             loop {
                 if should_parse_type_pack(&mut self.lexer) {
-                    let type_pack = self.parse_type_pack();
+                    let type_pack = self.parse_type_pack()?;
                     parameters.push(AstTypeOrPack {
                         r#type: core::ptr::null_mut(),
                         type_pack,
                     });
                 } else if self.lexer.current().r#type == Type::Char_OPEN {
-                    let begin_loc = self.lexer.current().location;
-                    let mut type_ = core::ptr::null_mut();
-                    let mut type_pack = core::ptr::null_mut();
-                    let c = self.lexer.current().r#type;
-
-                    if c != Type::Char_PIPE && c != Type::Char_AMPERSAND {
-                        let type_or_type_pack = self.parse_simple_type(true, false);
-                        type_ = type_or_type_pack.r#type;
-                        type_pack = type_or_type_pack.type_pack;
-                    }
-
-                    if !type_pack.is_null() {
-                        let explicit_type_pack = unsafe {
-                            crate::rtti::ast_node_as::<AstTypePackExplicit>(
-                                type_pack as *mut crate::records::ast_node::AstNode,
-                            )
-                        };
-                        if !explicit_type_pack.is_null()
-                            && unsafe { (*explicit_type_pack).type_list.tail_type.is_null() }
-                            && unsafe { (*explicit_type_pack).type_list.types.size == 1 }
-                            && is_type_follow(self.lexer.current().r#type)
-                        {
-                            let parenthesized_type =
-                                unsafe { *(*explicit_type_pack).type_list.types.data.add(0) };
-
-                            let type_group = unsafe {
-                                (*self.allocator).alloc(AstTypeGroup::new(
-                                    (*parenthesized_type).base.location,
-                                    parenthesized_type,
-                                ))
-                            };
-
-                            if self.options.store_cst_data {
-                                if let Some(cst_node) = self.cst_node_map.find(
-                                    &(explicit_type_pack as *mut crate::records::ast_node::AstNode),
-                                ) {
-                                    if !cst_node.is_null() {
-                                        let cst_explicit_type_pack = unsafe {
-                                            crate::rtti::cst_node_as::<CstTypePackExplicit>(
-                                                *cst_node,
-                                            )
-                                        };
-                                        if !cst_explicit_type_pack.is_null() {
-                                            let close_pos = unsafe {
-                                                (*cst_explicit_type_pack).close_parentheses_position
-                                            };
-                                            let cst_node_group = unsafe {
-                                                (*self.allocator)
-                                                    .alloc(CstTypeGroup::new(close_pos))
-                                            };
-                                            self.cst_node_map.try_insert(
-                                                type_group
-                                                    as *mut crate::records::ast_node::AstNode,
-                                                cst_node_group
-                                                    as *mut crate::records::cst_node::CstNode,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-
-                            parameters.push(AstTypeOrPack {
-                                r#type: self
-                                    .parse_type_suffix(type_group as *mut AstType, &begin_loc),
-                                type_pack: core::ptr::null_mut(),
-                            });
-                        } else {
-                            parameters.push(AstTypeOrPack {
-                                r#type: core::ptr::null_mut(),
-                                type_pack,
-                            });
-                        }
-                    } else {
-                        parameters.push(AstTypeOrPack {
-                            r#type: self.parse_type_suffix(type_, &begin_loc),
-                            type_pack: core::ptr::null_mut(),
-                        });
-                    }
+                    parameters.push(self.parse_type_param_open_paren()?);
                 } else if self.lexer.current().r#type == Type::Greater && parameters.is_empty() {
                     break;
                 } else {
                     parameters.push(AstTypeOrPack {
-                        r#type: self.parse_type_bool(false),
+                        r#type: self.parse_type_bool(false)?,
                         type_pack: core::ptr::null_mut(),
                     });
                 }
@@ -137,7 +133,7 @@ impl Parser {
             }
 
             let closing_bracket_found =
-                self.expect_match_and_consume('>', &MatchLexeme::new(&begin), false);
+                self.expect_match_and_consume('>', &MatchLexeme::new(&begin), false)?;
             if let Some(pos) = closing_position {
                 if closing_bracket_found {
                     *pos = self.lexer.previous_location().begin;
@@ -145,6 +141,6 @@ impl Parser {
             }
         }
 
-        self.copy_initializer_list_t(&parameters)
+        Ok(self.copy_initializer_list_t(&parameters))
     }
 }

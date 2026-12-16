@@ -8,7 +8,7 @@ pub(crate) fn ceillog2(v: i32) -> i32 {
     if v == 1 {
         0
     } else {
-        log2(v - 1) + 1
+        log2(v.saturating_sub(1)).saturating_add(1)
     }
 }
 

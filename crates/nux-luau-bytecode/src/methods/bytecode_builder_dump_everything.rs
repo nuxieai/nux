@@ -2,7 +2,7 @@ use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::function::Function;
 use nux_luau_common::functions::format_append::formatAppend;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn dump_everything(&self) -> String {
         let mut result = String::new();
 

@@ -24,9 +24,18 @@ use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
+/// Zero-sized sentinel returned on fatal compile error.
+///
+/// The actual `CompileError` is stored in `Compiler::error` so recursive
+/// compiler frames return a compact, `Copy`, `Drop`-free `Result<T, CompileAbort>`
+/// instead of carrying a 56-byte `CompileError` on every stack frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompileAbort;
+
 #[derive(Debug)]
-pub struct Compiler {
-    pub bytecode: *mut BytecodeBuilder,
+pub struct Compiler<'a, 'enc> {
+    pub(crate) error: Option<crate::records::compile_error::CompileError>,
+    pub bytecode: &'a mut BytecodeBuilder<'enc>,
     pub options: crate::records::compile_options::CompileOptions,
     pub functions: DenseHashMap<*mut AstExprFunction, Function>,
     pub locals: DenseHashMap<*mut AstLocal, Local>,
@@ -47,9 +56,9 @@ pub struct Compiler {
     pub expr_changes: Vec<crate::records::expr_constant_change::ExprConstantChange>,
     pub local_changes: Vec<crate::records::local_constant_change::LocalConstantChange>,
     pub builtin_types: BuiltinAstTypes,
-    pub names: *mut AstNameTable,
+    pub names: &'a mut AstNameTable,
     pub exports: Exports,
-    pub builtins_fold: *const DenseHashMap<*mut AstExprCall, i32>,
+    pub builtins_fold: bool,
     pub builtins_fold_library_k: bool,
     pub reg_top: u32,
     pub stack_size: u32,
@@ -66,4 +75,37 @@ pub struct Compiler {
     pub loops: Vec<Loop>,
     pub inline_frames: Vec<InlineFrame>,
     pub captures: Vec<Capture>,
+}
+
+impl Compiler<'_, '_> {
+    #[cold]
+    pub(crate) fn abort_compile(
+        &mut self,
+        location: nux_luau_ast::records::location::Location,
+        args: core::fmt::Arguments<'_>,
+    ) -> CompileAbort {
+        self.error.get_or_insert_with(|| {
+            crate::records::compile_error::CompileError::from_args(location, args)
+        });
+        CompileAbort
+    }
+
+    #[cold]
+    pub(crate) fn abort_with_error(
+        &mut self,
+        error: crate::records::compile_error::CompileError,
+    ) -> CompileAbort {
+        self.error.get_or_insert(error);
+        CompileAbort
+    }
+
+    #[cold]
+    pub(crate) fn take_error(&mut self) -> crate::records::compile_error::CompileError {
+        self.error.take().unwrap_or_else(|| {
+            crate::records::compile_error::CompileError::new(
+                nux_luau_ast::records::location::Location::default(),
+                String::from("compilation failed"),
+            )
+        })
+    }
 }

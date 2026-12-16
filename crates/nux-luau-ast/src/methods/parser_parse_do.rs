@@ -9,7 +9,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 
 impl Parser {
-    pub fn parse_do(&mut self) -> *mut AstStat {
+    pub fn parse_do(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
 
         let match_do = *self.lexer.current();
@@ -17,7 +17,7 @@ impl Parser {
 
         let stats_start = self.lexer.current().location.begin;
 
-        let body = self.parse_block();
+        let body = self.parse_block()?;
 
         unsafe {
             (*body).base.base.location.begin = start.begin;
@@ -27,7 +27,7 @@ impl Parser {
         let has_end = self.expect_match_end_and_consume(
             crate::records::lexeme::Type::ReservedEnd,
             &MatchLexeme::new(&match_do),
-        );
+        )?;
         unsafe {
             (*body).has_end = has_end;
         }
@@ -43,14 +43,13 @@ impl Parser {
             } else {
                 Position::missing()
             };
-            let cst_node =
-                unsafe { (*self.allocator).alloc(CstStatDo::new(stats_start, end_position)) };
+            let cst_node = self.alloc(CstStatDo::new(stats_start, end_position));
             self.cst_node_map.try_insert(
                 body as *mut crate::records::ast_node::AstNode,
                 cst_node as *mut crate::records::cst_node::CstNode,
             );
         }
 
-        body as *mut AstStat
+        Ok(body as *mut AstStat)
     }
 }

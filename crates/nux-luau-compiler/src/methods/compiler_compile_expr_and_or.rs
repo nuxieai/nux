@@ -5,8 +5,13 @@ use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr_binary::AstExprBinary;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
-impl Compiler {
-    pub fn compile_expr_and_or(&mut self, expr: *mut AstExprBinary, target: u8, target_temp: bool) {
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn compile_expr_and_or(
+        &mut self,
+        expr: *mut AstExprBinary,
+        target: u8,
+        target_temp: bool,
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
             let expr_ref = &*expr;
             let and_ = expr_ref.op == nux_luau_ast::records::ast_expr_binary::AstExprBinaryOp::And;
@@ -22,16 +27,16 @@ impl Compiler {
                         },
                         target,
                         target_temp,
-                    );
-                    return;
+                    )?;
+                    return Ok(());
                 }
             }
 
             if !self.is_condition_fast(expr_ref.left) {
                 if let reg = self.get_expr_local_reg(expr_ref.right) {
                     if reg >= 0 {
-                        let lr = self.compile_expr_auto(expr_ref.left, &mut rs);
-                        (*self.bytecode).emit_abc(
+                        let lr = self.compile_expr_auto(expr_ref.left, &mut rs)?;
+                        self.bytecode.emit_abc(
                             if and_ {
                                 LuauOpcode::LOP_AND
                             } else {
@@ -41,14 +46,14 @@ impl Compiler {
                             lr,
                             reg as u8,
                         );
-                        return;
+                        return Ok(());
                     }
                 }
 
-                let cid = self.get_constant_index(expr_ref.right);
-                if cid >= 0 && cid <= 255 {
-                    let lr = self.compile_expr_auto(expr_ref.left, &mut rs);
-                    (*self.bytecode).emit_abc(
+                let cid = self.get_constant_index(expr_ref.right)?;
+                if (0..=255).contains(&cid) {
+                    let lr = self.compile_expr_auto(expr_ref.left, &mut rs)?;
+                    self.bytecode.emit_abc(
                         if and_ {
                             LuauOpcode::LOP_ANDK
                         } else {
@@ -58,24 +63,26 @@ impl Compiler {
                         lr,
                         cid as u8,
                     );
-                    return;
+                    return Ok(());
                 }
             }
 
             let reg = if target_temp {
                 target
             } else {
-                self.alloc_reg(expr as *mut _, 1)
+                self.alloc_reg(expr as *mut _, 1)?
             };
             let mut skip_jump = Vec::new();
-            self.compile_condition_value(expr_ref.left, &reg, &mut skip_jump, !and_);
-            self.compile_expr_temp(expr_ref.right, reg);
-            let move_label = (*self.bytecode).emit_label();
-            self.patch_jumps(expr as *mut _, &mut skip_jump, move_label);
+            self.compile_condition_value(expr_ref.left, &reg, &mut skip_jump, !and_)?;
+            self.compile_expr_temp(expr_ref.right, reg)?;
+            let move_label = self.bytecode.emit_label();
+            self.patch_jumps(expr as *mut _, &skip_jump, move_label)?;
 
             if target != reg {
-                (*self.bytecode).emit_abc(LuauOpcode::LOP_MOVE, target, reg, 0);
+                self.bytecode.emit_abc(LuauOpcode::LOP_MOVE, target, reg, 0);
             }
         }
+
+        Ok(())
     }
 }

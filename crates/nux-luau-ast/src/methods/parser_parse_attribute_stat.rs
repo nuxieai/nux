@@ -11,17 +11,19 @@ use crate::records::parser::Parser;
 use crate::records::temp_vector::TempVector;
 
 impl Parser {
-    pub fn parse_attribute_stat(&mut self) -> *mut AstStat {
+    pub fn parse_attribute_stat(
+        &mut self,
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let start_location = self.lexer.current().location;
         let mut cst_attr_lists =
             TempVector::<*mut CstAttrList>::new(&mut self.scratch_cst_attr_list);
         let cst_attr_lists_ptr = &mut cst_attr_lists as *mut _;
-        let attributes = self.parse_attributes(cst_attr_lists_ptr);
+        let attributes = self.parse_attributes(cst_attr_lists_ptr)?;
         let current_type = self.lexer.current().r#type;
 
-        match current_type {
+        Ok(match current_type {
             Type::ReservedFunction => {
-                self.parse_function_stat(&attributes, cst_attr_lists_ptr) as *mut AstStat
+                self.parse_function_stat(&attributes, cst_attr_lists_ptr)? as *mut AstStat
             }
             Type::ReservedLocal => {
                 let attr_loc =
@@ -33,7 +35,7 @@ impl Parser {
                     &attributes,
                     false,
                     cst_attr_lists_ptr,
-                ) as *mut AstStat
+                )?
             }
             Type::Name => {
                 let current = self.lexer.current();
@@ -63,7 +65,7 @@ impl Parser {
                         keyword_loc.begin,
                         &attributes,
                         cst_attr_lists_ptr,
-                    ) as *mut AstStat
+                    )?
                 } else if unsafe {
                     AstName::operator_eq_c_char(
                         &AstName {
@@ -87,7 +89,7 @@ impl Parser {
                         &attributes,
                         true,
                         cst_attr_lists_ptr,
-                    ) as *mut AstStat
+                    )?
                 } else if self.options.allow_declaration_syntax
                     && unsafe {
                         AstName::operator_eq_c_char(
@@ -98,21 +100,20 @@ impl Parser {
                         )
                     }
                 {
-                    let expr = self.parse_primary_expr(true);
-                    self.parse_declaration(&unsafe { (*expr).base.location }, &attributes)
-                        as *mut AstStat
+                    let expr = self.parse_primary_expr(true)?;
+                    self.parse_declaration(&unsafe { (*expr).base.location }, &attributes)?
                 } else {
-                    self.parse_attribute_stat_fallthrough_to_error(&attributes) as *mut AstStat
+                    self.parse_attribute_stat_fallthrough_to_error(&attributes)? as *mut AstStat
                 }
             }
-            _ => self.parse_attribute_stat_fallthrough_to_error(&attributes) as *mut AstStat,
-        }
+            _ => self.parse_attribute_stat_fallthrough_to_error(&attributes)? as *mut AstStat,
+        })
     }
 
     fn parse_attribute_stat_fallthrough_to_error(
         &mut self,
         _attributes: &crate::records::ast_array::AstArray<*mut AstAttr>,
-    ) -> *mut AstStatError {
+    ) -> Result<*mut AstStatError, crate::records::parser::ParseAbort> {
         let current = self.lexer.current();
         let loc = current.location;
 

@@ -3,8 +3,11 @@ use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::constant::Constant;
 use crate::records::table_shape::TableShape;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn add_constant_table(&mut self, shape: &TableShape) -> i32 {
+        if shape.length > TableShape::kMaxLength {
+            return -1;
+        }
         if let Some(cache) = self.table_shape_map.find(shape) {
             return *cache;
         }
@@ -26,8 +29,8 @@ impl BytecodeBuilder {
             ),
         };
 
-        self.table_shape_map.try_insert(shape.clone(), id as i32);
-        self.table_shapes.push(shape.clone());
+        self.table_shape_map.try_insert(*shape, id as i32);
+        self.table_shapes.push(*shape);
         self.constants.push(value);
 
         id as i32

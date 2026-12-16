@@ -3,7 +3,7 @@ use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::class_shape::ClassShape;
 use crate::records::constant::{Constant, ConstantValue};
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn add_class_shape(&mut self, shape: ClassShape) -> i32 {
         let id = self.constants.len() as u32;
 

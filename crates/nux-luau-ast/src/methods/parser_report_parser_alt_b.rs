@@ -7,12 +7,18 @@ impl Parser {
         &mut self,
         location: Location,
         format: core::fmt::Arguments<'_>,
-    ) {
-        self.report(location, format);
+    ) -> Result<(), crate::records::parser::ParseAbort> {
+        self.report(location, format)?;
+        Ok(())
     }
 }
 
 #[allow(non_snake_case)]
-pub fn parser_report(parser: &mut Parser, location: Location, format: core::fmt::Arguments<'_>) {
-    parser.report_location_c_char_item(location, format);
+pub fn parser_report(
+    parser: &mut Parser,
+    location: Location,
+    format: core::fmt::Arguments<'_>,
+) -> Result<(), crate::records::parser::ParseAbort> {
+    parser.report_location_c_char_item(location, format)?;
+    Ok(())
 }

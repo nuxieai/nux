@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum Type {
@@ -6,11 +6,6 @@ pub enum Type {
     Native,
     Deprecated,
     DebugNoinline,
+    #[default]
     Unknown,
-}
-
-impl Default for Type {
-    fn default() -> Self {
-        Self::Unknown
-    }
 }

@@ -12,7 +12,7 @@ where
 
     unsafe {
         let first = *array.data;
-        let last = *array.data.add(array.size - 1);
+        let last = *array.data.add(array.size.saturating_sub(1));
 
         Location {
             begin: (*first).as_ref().location.begin,

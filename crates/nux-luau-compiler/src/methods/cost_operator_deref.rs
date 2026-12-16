@@ -3,9 +3,10 @@ use crate::records::cost::Cost;
 
 impl Cost {
     pub fn operator_mul(&self, other: i32) -> Cost {
-        let mut result = Cost::default();
-        result.model = parallel_mul_sat(self.model, other);
-        result
+        Cost {
+            model: parallel_mul_sat(self.model, other),
+            constant: 0,
+        }
     }
 }
 

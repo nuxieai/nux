@@ -254,30 +254,24 @@ where
     /// returns the slot index. The caller must `rehash_if_full` first.
     pub(crate) fn insert_unsafe(&mut self, key: K) -> usize {
         debug_assert!(!self.eq.eq(&key, &self.empty_key));
-        let hashmod = self.capacity - 1;
+        let hashmod = self.capacity.saturating_sub(1);
         let mut bucket = self.hasher.hash(&key) & hashmod;
         for probe in 0..=hashmod {
-            if self
-                .eq
-                .eq(Iface::get_key(&self.data[bucket]), &self.empty_key)
-            {
-                Iface::set_key(&mut self.data[bucket], key);
-                self.count += 1;
-                return bucket;
+            if let Some(slot) = self.data.get_mut(bucket) {
+                if self.eq.eq(Iface::get_key(slot), &self.empty_key) {
+                    Iface::set_key(slot, key);
+                    self.count = self.count.saturating_add(1);
+                    return bucket;
+                }
+                if self.eq.eq(Iface::get_key(slot), &key) {
+                    return bucket;
+                }
             }
-            if self.eq.eq(Iface::get_key(&self.data[bucket]), &key) {
-                return bucket;
-            }
-            bucket = (bucket + probe + 1) & hashmod;
+            bucket = bucket.wrapping_add(probe).wrapping_add(1) & hashmod;
         }
-        let occupied = self
-            .data
-            .iter()
-            .filter(|item| !self.eq.eq(Iface::get_key(item), &self.empty_key))
-            .count();
         unreachable!(
-            "dense hash table is full: capacity={}, count={}, occupied={}",
-            self.capacity, self.count, occupied
+            "dense hash table is full: capacity={}, count={}",
+            self.capacity, self.count
         );
     }
 
@@ -289,27 +283,94 @@ where
         if self.eq.eq(key, &self.empty_key) {
             return None;
         }
-        let hashmod = self.capacity - 1;
+        let hashmod = self.capacity.saturating_sub(1);
         let mut bucket = self.hasher.hash(key) & hashmod;
         for probe in 0..=hashmod {
-            let k = Iface::get_key(&self.data[bucket]);
+            let slot = self.data.get(bucket)?;
+            let k = Iface::get_key(slot);
             if self.eq.eq(k, key) {
                 return Some(bucket);
             }
             if self.eq.eq(k, &self.empty_key) {
                 return None;
             }
-            bucket = (bucket + probe + 1) & hashmod;
+            bucket = bucket.wrapping_add(probe).wrapping_add(1) & hashmod;
         }
-        let occupied = self
-            .data
-            .iter()
-            .filter(|item| !self.eq.eq(Iface::get_key(item), &self.empty_key))
-            .count();
-        unreachable!(
-            "dense hash table is full: capacity={}, count={}, occupied={}",
-            self.capacity, self.count, occupied
-        );
+        None
+    }
+
+    /// Returns the slot index matching precomputed `hash` and predicate
+    /// `matches`, without constructing an owned `K`.
+    pub(crate) fn find_by(
+        &self,
+        hash: usize,
+        mut matches: impl FnMut(&K) -> bool,
+    ) -> Option<usize> {
+        if self.count == 0 {
+            return None;
+        }
+        let hashmod = self.capacity.saturating_sub(1);
+        let mut bucket = hash & hashmod;
+        for probe in 0..=hashmod {
+            let slot = self.data.get(bucket)?;
+            let k = Iface::get_key(slot);
+            if self.eq.eq(k, &self.empty_key) {
+                return None;
+            }
+            if matches(k) {
+                return Some(bucket);
+            }
+            bucket = bucket.wrapping_add(probe).wrapping_add(1) & hashmod;
+        }
+        None
+    }
+
+    /// Look up by precomputed `hash` and predicate `matches`; if absent, insert
+    /// `make_key()` using the same `hash` without re-hashing or re-probing on
+    /// steady-state misses. Returns `(slot_index, fresh)`.
+    pub(crate) fn find_or_insert_by(
+        &mut self,
+        hash: usize,
+        mut matches: impl FnMut(&K) -> bool,
+        make_key: impl FnOnce() -> K,
+    ) -> Option<(usize, bool)> {
+        if self.capacity > 0 {
+            let hashmod = self.capacity.saturating_sub(1);
+            let mut bucket = hash & hashmod;
+            for probe in 0..=hashmod {
+                let slot = self.data.get_mut(bucket)?;
+                let k = Iface::get_key(slot);
+                if self.eq.eq(k, &self.empty_key) {
+                    if self.count < (self.capacity.saturating_mul(3) >> 2) {
+                        let key = make_key();
+                        debug_assert!(!self.eq.eq(&key, &self.empty_key));
+                        Iface::set_key(slot, key);
+                        self.count = self.count.saturating_add(1);
+                        return Some((bucket, true));
+                    }
+                    break;
+                }
+                if matches(k) {
+                    return Some((bucket, false));
+                }
+                bucket = bucket.wrapping_add(probe).wrapping_add(1) & hashmod;
+            }
+        }
+        self.rehash();
+        let key = make_key();
+        debug_assert!(!self.eq.eq(&key, &self.empty_key));
+        let hashmod = self.capacity.saturating_sub(1);
+        let mut bucket = hash & hashmod;
+        for probe in 0..=hashmod {
+            let slot = self.data.get_mut(bucket)?;
+            if self.eq.eq(Iface::get_key(slot), &self.empty_key) {
+                Iface::set_key(slot, key);
+                self.count = self.count.saturating_add(1);
+                return Some((bucket, true));
+            }
+            bucket = bucket.wrapping_add(probe).wrapping_add(1) & hashmod;
+        }
+        None
     }
 
     /// Grows to `16` (from empty) or `2×` capacity, re-inserting live items.
@@ -317,15 +378,16 @@ where
         let newsize = if self.capacity == 0 {
             16
         } else {
-            self.capacity * 2
+            self.capacity.saturating_mul(2)
         };
         let mut newtable = Self::new(self.empty_key.clone(), newsize);
-        for i in 0..self.capacity {
-            if !self.eq.eq(Iface::get_key(&self.data[i]), &self.empty_key) {
-                let key = Iface::get_key(&self.data[i]).clone();
+        for slot in self.data.iter_mut() {
+            if !self.eq.eq(Iface::get_key(slot), &self.empty_key) {
+                let key = Iface::get_key(slot).clone();
                 let idx = newtable.insert_unsafe(key);
-                newtable.data[idx] =
-                    mem::replace(&mut self.data[i], Iface::make_empty(&self.empty_key));
+                if let Some(dst) = newtable.data.get_mut(idx) {
+                    *dst = mem::replace(slot, Iface::make_empty(&self.empty_key));
+                }
             }
         }
         debug_assert_eq!(self.count, newtable.count);
@@ -338,7 +400,7 @@ where
     /// overwriting an existing key when full must NOT rehash (upstream relies on
     /// iterators surviving an overwrite-merge).
     pub(crate) fn rehash_if_full(&mut self, key: &K) {
-        if self.count >= self.capacity * 3 / 4 && self.find(key).is_none() {
+        if self.count >= (self.capacity.saturating_mul(3) >> 2) && self.find(key).is_none() {
             self.rehash();
         }
     }
@@ -360,13 +422,12 @@ where
 
     /// Index of the first occupied slot (== `capacity` when empty). Iterator seed.
     pub(crate) fn first_occupied(&self) -> usize {
-        let mut start = 0;
-        while start < self.capacity
-            && self
-                .eq
-                .eq(Iface::get_key(&self.data[start]), &self.empty_key)
-        {
-            start += 1;
+        let mut start = 0usize;
+        while let Some(slot) = self.data.get(start) {
+            if !self.eq.eq(Iface::get_key(slot), &self.empty_key) {
+                break;
+            }
+            start = start.saturating_add(1);
         }
         start
     }
@@ -374,13 +435,11 @@ where
     /// Index of the next occupied slot strictly after `index`.
     pub(crate) fn next_occupied(&self, mut index: usize) -> usize {
         loop {
-            index += 1;
-            if index >= self.capacity
-                || !self
-                    .eq
-                    .eq(Iface::get_key(&self.data[index]), &self.empty_key)
-            {
-                break;
+            index = index.saturating_add(1);
+            match self.data.get(index) {
+                None => break,
+                Some(slot) if !self.eq.eq(Iface::get_key(slot), &self.empty_key) => break,
+                Some(_) => {}
             }
         }
         index

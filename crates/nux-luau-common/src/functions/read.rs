@@ -1,15 +1,33 @@
-pub fn read<T: Copy>(data: &[u8], offset: &mut usize) -> T {
-    let size = core::mem::size_of::<T>();
-    assert!(*offset + size <= data.len(), "read out of bounds");
+pub trait ReadLe: Sized + Copy {
+    fn try_read_le(data: &[u8], offset: &mut usize) -> Option<Self>;
+}
 
-    let mut result = core::mem::MaybeUninit::<T>::uninit();
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr().add(*offset),
-            result.as_mut_ptr() as *mut u8,
-            size,
-        );
-        *offset += size;
-        result.assume_init()
-    }
+macro_rules! impl_read_le {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl ReadLe for $ty {
+                #[inline]
+                fn try_read_le(data: &[u8], offset: &mut usize) -> Option<Self> {
+                    const SIZE: usize = core::mem::size_of::<$ty>();
+                    let end = offset.checked_add(SIZE)?;
+                    let slice = data.get(*offset..end)?;
+                    let bytes: [u8; SIZE] = slice.try_into().ok()?;
+                    *offset = end;
+                    Some(<$ty>::from_le_bytes(bytes))
+                }
+            }
+        )*
+    };
+}
+
+impl_read_le!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
+
+#[inline]
+pub fn try_read<T: ReadLe>(data: &[u8], offset: &mut usize) -> Option<T> {
+    T::try_read_le(data, offset)
+}
+
+#[inline]
+pub fn read<T: ReadLe>(data: &[u8], offset: &mut usize) -> T {
+    T::try_read_le(data, offset).expect("read out of bounds")
 }

@@ -1,13 +1,19 @@
 use crate::enums::bc_vm_const_kind::BcVmConstKind;
 use crate::functions::find_or_add_const::find_or_add_const;
+use crate::records::bc_function::BcFunction;
 use crate::records::bc_op::BcOp;
 use crate::records::bc_vm_const::{BcVmConst, BcVmConstValue};
 use crate::records::bc_vm_const_impl::BcVmConstImpl;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 impl BcVmConstImpl {
-    pub fn evaluate(&self, lhs_op: &BcOp, rhs_op: &BcOp, op: LuauOpcode) -> Option<BcOp> {
-        let func = unsafe { &mut *self.func };
+    pub fn evaluate(
+        &self,
+        func: &mut BcFunction,
+        lhs_op: &BcOp,
+        rhs_op: &BcOp,
+        op: LuauOpcode,
+    ) -> Option<BcOp> {
         let (a, b) = {
             let lhs = func.const_op_ref(*lhs_op);
             let rhs = func.const_op_ref(*rhs_op);

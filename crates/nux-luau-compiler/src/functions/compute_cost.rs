@@ -6,15 +6,12 @@ pub fn compute_cost(model: u64, vars_const: *const bool, var_count: usize) -> i3
         return cost;
     }
 
-    // C++ indexes `varsConst[i]` directly; `slice::from_raw_parts(null, 0)` is UB
-    // in Rust, so index the raw pointer directly to match C++ (vars_const may be
-    // null when var_count == 0).
-    let mut i = 0;
-    while i < var_count && i < 7 {
-        let discount = ((model >> (i * 8 + 8)) & 0x7f) as i32;
+    let limit = var_count.min(7);
+    for i in 0..limit {
+        let shift = i.wrapping_mul(8).wrapping_add(8);
+        let discount = ((model >> shift) & 0x7f) as i32;
         let is_const = unsafe { *vars_const.add(i) };
-        cost -= discount * (is_const as i32);
-        i += 1;
+        cost = cost.saturating_sub(discount.saturating_mul(i32::from(is_const)));
     }
 
     cost

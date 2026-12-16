@@ -6,9 +6,13 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 
 impl Parser {
-    pub fn parse_index_name(&mut self, context: &str, previous: &Position) -> Name {
-        if let Some(name) = self.parse_name_opt(context) {
-            return name;
+    pub fn parse_index_name(
+        &mut self,
+        context: &str,
+        previous: &Position,
+    ) -> Result<Name, crate::records::parser::ParseAbort> {
+        if let Some(name) = self.parse_name_opt(context)? {
+            return Ok(name);
         }
 
         // If we have a reserved keyword next at the same line, assume it's an incomplete name
@@ -26,15 +30,15 @@ impl Parser {
 
             self.next_lexeme();
 
-            return result;
+            return Ok(result);
         }
 
         let mut location = self.lexer.current().location;
         location.end = location.begin;
 
-        Name {
+        Ok(Name {
             name: self.name_error,
             location,
-        }
+        })
     }
 }

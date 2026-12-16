@@ -10,7 +10,7 @@ impl CstStatReturn {
             base: CstNode {
                 class_index: <Self as CstNodeClass>::CLASS_INDEX,
             },
-            comma_positions: comma_positions,
+            comma_positions,
         }
     }
 }

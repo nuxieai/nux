@@ -1,20 +1,21 @@
 use crate::enums::bc_imm_kind::BcImmKind;
 use crate::enums::bc_op_kind::BcOpKind;
 use crate::enums::bc_vm_const_kind::BcVmConstKind;
+use crate::records::bc_function::BcFunction;
 use crate::records::bc_op::BcOp;
 use crate::records::bc_vm_const_impl::BcVmConstImpl;
 
 impl BcVmConstImpl {
-    pub fn falsey(&self, falsey_op: &BcOp) -> bool {
-        let func = unsafe { &mut *self.func };
+    pub fn falsey(&self, func: &BcFunction, falsey_op: &BcOp) -> bool {
         if falsey_op.kind == BcOpKind::VmConst {
             let vm_const = func.const_op_ref(*falsey_op);
             return vm_const.kind == BcVmConstKind::Nil
                 || (vm_const.kind == BcVmConstKind::Boolean && !vm_const.value.as_bool());
         }
         if falsey_op.kind == BcOpKind::Imm {
-            let imm = *func.imm_op(*falsey_op);
-            return imm.kind == BcImmKind::Boolean && !imm.value.as_bool();
+            if let Some(imm) = func.immediates.get(falsey_op.index as usize) {
+                return imm.kind == BcImmKind::Boolean && !imm.value.as_bool();
+            }
         }
         false
     }

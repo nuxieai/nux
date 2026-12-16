@@ -3,7 +3,6 @@ use crate::functions::get_base_type_string::get_base_type_string;
 use crate::records::bytecode_builder::BytecodeBuilder;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::CStr;
 use nux_luau_common::enums::luau_bytecode_type::{LuauBytecodeType, LBC_TYPE_OPTIONAL_BIT};
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::functions::format_append::formatAppend;
@@ -12,7 +11,7 @@ use nux_luau_common::functions::get_op_length::get_op_length;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::macros::luau_insn_op::LUAU_INSN_OP;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn dump_current_function(&self, dumpinstoffs: &mut Vec<i32>) -> String {
         if (self.dump_flags & (DumpFlags::Dump_Code as u32 | DumpFlags::Dump_Constants as u32)) == 0
         {
@@ -20,38 +19,35 @@ impl BytecodeBuilder {
         }
 
         let mut last_line = -1;
-        let mut next_remark = 0;
+        let mut next_remark = 0usize;
         let mut result = String::new();
 
         if self.dump_flags & DumpFlags::Dump_Locals as u32 != 0 {
-            for i in 0..self.debug_locals.len() {
-                let l = &self.debug_locals[i as usize];
-
+            for (i, l) in self.debug_locals.iter().enumerate() {
                 if l.startpc == l.endpc {
                     LUAU_ASSERT!(l.startpc < self.lines.len() as u32);
+                    let start_line = self.lines.get(l.startpc as usize).copied().unwrap_or(0);
 
                     formatAppend(
                         &mut result,
                         format_args!(
                             "local {}: reg {}, start pc {} line {}, no live range\n",
-                            i, l.reg, l.startpc, self.lines[l.startpc as usize]
+                            i, l.reg, l.startpc, start_line
                         ),
                     );
                 } else {
                     LUAU_ASSERT!(l.startpc < l.endpc);
                     LUAU_ASSERT!(l.startpc < self.lines.len() as u32);
                     LUAU_ASSERT!(l.endpc <= self.lines.len() as u32);
+                    let start_line = self.lines.get(l.startpc as usize).copied().unwrap_or(0);
+                    let end_pc = l.endpc.saturating_sub(1);
+                    let end_line = self.lines.get(end_pc as usize).copied().unwrap_or(0);
 
                     formatAppend(
                         &mut result,
                         format_args!(
                             "local {}: reg {}, start pc {} line {}, end pc {} line {}\n",
-                            i,
-                            l.reg,
-                            l.startpc,
-                            self.lines[l.startpc as usize],
-                            l.endpc - 1,
-                            self.lines[(l.endpc - 1) as usize]
+                            i, l.reg, l.startpc, start_line, end_pc, end_line
                         ),
                     );
                 }
@@ -59,36 +55,29 @@ impl BytecodeBuilder {
         }
 
         if self.dump_flags & DumpFlags::Dump_Types as u32 != 0 {
-            let typeinfo_bytes = &self.functions.last().unwrap().typeinfo;
+            if let Some(last_fn) = self.functions.last() {
+                for (arg_idx, &et) in last_fn.typeinfo.iter().skip(2).enumerate() {
+                    let name = match self.try_get_userdata_type_name(LuauBytecodeType(et as u16)) {
+                        Some(s) => s,
+                        None => get_base_type_string(et),
+                    };
+                    let optional = if (et as u16 & LBC_TYPE_OPTIONAL_BIT.0) != 0 {
+                        "?"
+                    } else {
+                        ""
+                    };
 
-            for i in 2..typeinfo_bytes.len() {
-                let et = typeinfo_bytes[i];
-
-                // C++ `name = userdata ? userdata : getBaseTypeString(et)`.
-                let name = match self.try_get_userdata_type_name(LuauBytecodeType(et as u16)) {
-                    Some(s) => alloc::borrow::Cow::Borrowed(s),
-                    None => unsafe { CStr::from_ptr(get_base_type_string(et)).to_string_lossy() },
-                };
-                let optional = if (et as u16 & LBC_TYPE_OPTIONAL_BIT.0) != 0 {
-                    "?"
-                } else {
-                    ""
-                };
-
-                formatAppend(
-                    &mut result,
-                    format_args!("R{}: {}{} [argument]\n", i - 2, name, optional),
-                );
+                    formatAppend(
+                        &mut result,
+                        format_args!("R{}: {}{} [argument]\n", arg_idx, name, optional),
+                    );
+                }
             }
 
-            for i in 0..self.typed_upvals.len() {
-                let l = &self.typed_upvals[i];
-
+            for (i, l) in self.typed_upvals.iter().enumerate() {
                 let name = match self.try_get_userdata_type_name(l.r#type) {
-                    Some(s) => alloc::borrow::Cow::Borrowed(s),
-                    None => unsafe {
-                        CStr::from_ptr(get_base_type_string(l.r#type.0 as u8)).to_string_lossy()
-                    },
+                    Some(s) => s,
+                    None => get_base_type_string(l.r#type.0 as u8),
                 };
                 let optional = if (l.r#type.0 & LBC_TYPE_OPTIONAL_BIT.0) != 0 {
                     "?"
@@ -99,14 +88,10 @@ impl BytecodeBuilder {
                 formatAppend(&mut result, format_args!("U{}: {}{}\n", i, name, optional));
             }
 
-            for i in 0..self.typed_locals.len() {
-                let l = &self.typed_locals[i];
-
+            for l in &self.typed_locals {
                 let name = match self.try_get_userdata_type_name(l.r#type) {
-                    Some(s) => alloc::borrow::Cow::Borrowed(s),
-                    None => unsafe {
-                        CStr::from_ptr(get_base_type_string(l.r#type.0 as u8)).to_string_lossy()
-                    },
+                    Some(s) => s,
+                    None => get_base_type_string(l.r#type.0 as u8),
                 };
                 let optional = if (l.r#type.0 & LBC_TYPE_OPTIONAL_BIT.0) != 0 {
                     "?"
@@ -133,115 +118,114 @@ impl BytecodeBuilder {
         }
 
         if self.dump_flags & DumpFlags::Dump_Code as u32 != 0 {
-            let mut labels = vec![-1; self.insns.len()];
+            let mut labels = vec![-1i32; self.insns.len()];
 
-            let mut i = 0;
-            while i < self.insns.len() {
-                let target = get_jump_target(self.insns[i], i as u32);
+            let mut i = 0usize;
+            while let Some(&insn) = self.insns.get(i) {
+                let target = get_jump_target(insn, i as u32);
 
-                if target >= 0 {
-                    LUAU_ASSERT!((target as usize) < self.insns.len());
-                    labels[target as usize] = 0;
+                if let Ok(target_idx) = usize::try_from(target) {
+                    LUAU_ASSERT!(target_idx < self.insns.len());
+                    if let Some(slot) = labels.get_mut(target_idx) {
+                        *slot = 0;
+                    }
                 }
 
-                let op: LuauOpcode =
-                    unsafe { core::mem::transmute(LUAU_INSN_OP(self.insns[i]) as u8) };
-                let op_len = get_op_length(op) as usize;
-                i += op_len;
+                let op = LuauOpcode::from(LUAU_INSN_OP(insn) as u8);
+                let op_len = usize::try_from(get_op_length(op)).unwrap_or(1).max(1);
+                i = i.saturating_add(op_len);
                 LUAU_ASSERT!(i <= self.insns.len());
             }
 
-            let mut next_label = 0;
+            let mut next_label = 0i32;
 
-            for i in 0..labels.len() {
-                if labels[i] == 0 {
-                    labels[i] = next_label;
-                    next_label += 1;
+            for label in &mut labels {
+                if *label == 0 {
+                    *label = next_label;
+                    next_label = next_label.saturating_add(1);
                 }
             }
 
-            dumpinstoffs.resize(self.insns.len() + 1, -1);
+            dumpinstoffs.resize(self.insns.len().saturating_add(1), -1);
 
-            let mut i = 0;
-            while i < self.insns.len() {
-                let code = &self.insns[i];
-                let op = LUAU_INSN_OP(*code) as u8;
+            let mut i = 0usize;
+            while let Some(&code) = self.insns.get(i) {
+                let op = LUAU_INSN_OP(code) as u8;
 
-                dumpinstoffs[i] = result.len() as i32;
+                if let Some(slot) = dumpinstoffs.get_mut(i) {
+                    *slot = result.len() as i32;
+                }
 
                 // C++: `if (op == LOP_PREPVARARGS) { i++; continue; }` — the vararg
                 // prologue is a call-dispatch header with no "interesting" info and
-                // is never disassembled. (The prior `op == 32` was a mistranslated
-                // literal; LOP_PREPVARARGS is 65, so the skip never fired and the
-                // header reached `dump_instruction`'s unsupported-opcode assert.)
+                // is never disassembled.
                 if op == LuauOpcode::LOP_PREPVARARGS as u8 {
-                    i += 1;
+                    i = i.saturating_add(1);
                     continue;
                 }
 
                 if self.dump_flags & DumpFlags::Dump_Remarks as u32 != 0 {
-                    while next_remark < self.debug_remarks.len()
-                        && self.debug_remarks[next_remark].0 == i as u32
-                    {
-                        let remark_start = self.debug_remarks[next_remark].1 as usize;
-                        let remark_end = if next_remark + 1 < self.debug_remarks.len() {
-                            self.debug_remarks[next_remark + 1].1 as usize
-                        } else {
-                            self.debug_remark_buffer.len()
-                        };
-                        // C++ reads `debugRemarkBuffer.c_str() + offset` — a C-string that stops
-                        // at the null terminator. remark_end points at the *next* remark (past this
-                        // remark's '\0'), so slice only up to the terminator.
-                        let remark_str = self.debug_remark_buffer[remark_start..remark_end]
-                            .split('\0')
-                            .next()
+                    while let Some(&(remark_pc, remark_off)) = self.debug_remarks.get(next_remark) {
+                        if remark_pc != i as u32 {
+                            break;
+                        }
+                        let remark_start = remark_off as usize;
+                        let remark_end = self
+                            .debug_remarks
+                            .get(next_remark.saturating_add(1))
+                            .map_or(self.debug_remark_buffer.len(), |r| r.1 as usize);
+                        let remark_str = self
+                            .debug_remark_buffer
+                            .get(remark_start..remark_end)
+                            .and_then(|s| s.split('\0').next())
                             .unwrap_or("");
                         formatAppend(&mut result, format_args!("REMARK {}\n", remark_str));
-                        next_remark += 1;
+                        next_remark = next_remark.saturating_add(1);
                     }
                 }
 
                 if self.dump_flags & DumpFlags::Dump_Source as u32 != 0 {
-                    let line = self.lines[i];
+                    let line = self.lines.get(i).copied().unwrap_or(0);
 
                     if line > 0 && line != last_line {
-                        LUAU_ASSERT!(((line - 1) as usize) < self.dump_source.len());
-                        formatAppend(
-                            &mut result,
-                            format_args!("{:5}: {}\n", line, self.dump_source[(line - 1) as usize]),
-                        );
+                        let line_idx = (line.saturating_sub(1)) as usize;
+                        LUAU_ASSERT!(line_idx < self.dump_source.len());
+                        if let Some(src_line) = self.dump_source.get(line_idx) {
+                            formatAppend(&mut result, format_args!("{:5}: {}\n", line, src_line));
+                        }
                         last_line = line;
                     }
                 }
 
                 if self.dump_flags & DumpFlags::Dump_Lines as u32 != 0 {
-                    formatAppend(&mut result, format_args!("{}: ", self.lines[i]));
+                    let line = self.lines.get(i).copied().unwrap_or(0);
+                    formatAppend(&mut result, format_args!("{}: ", line));
                 }
 
-                if labels[i] != -1 {
-                    formatAppend(&mut result, format_args!("L{}: ", labels[i]));
+                let cur_label = labels.get(i).copied().unwrap_or(-1);
+                if cur_label != -1 {
+                    formatAppend(&mut result, format_args!("L{}: ", cur_label));
                 }
 
-                let target = get_jump_target(*code, i as u32);
-                let target_label = if target >= 0 {
-                    labels[target as usize]
-                } else {
-                    -1
-                };
+                let target = get_jump_target(code, i as u32);
+                let target_label = usize::try_from(target)
+                    .ok()
+                    .and_then(|idx| labels.get(idx).copied())
+                    .unwrap_or(-1);
 
-                // Pass the full remaining instruction stream (not just one word):
-                // multi-word ops (LOADKX, GETIMPORT, FASTCALL2K, NEWCLASSMEMBER,
-                // CMPPROTO, …) read their aux word via `code[1]`, which would be
-                // out of bounds on a length-1 slice. C++ passes a bare pointer.
-                self.dump_instruction(&self.insns[i..], &mut result, target_label);
+                if let Some(slice) = self.insns.get(i..) {
+                    self.dump_instruction(slice, &mut result, target_label);
+                }
 
-                let op: LuauOpcode = unsafe { core::mem::transmute(op) };
-                let op_len = get_op_length(op) as usize;
-                i += op_len;
+                let op = LuauOpcode::from(op);
+                let op_len = usize::try_from(get_op_length(op)).unwrap_or(1).max(1);
+                i = i.saturating_add(op_len);
                 LUAU_ASSERT!(i <= self.insns.len());
             }
 
-            dumpinstoffs[self.insns.len()] = result.len() as i32;
+            if let Some(slot) = dumpinstoffs.get_mut(self.insns.len()) {
+                *slot = result.len() as i32;
+            }
         }
 
         result

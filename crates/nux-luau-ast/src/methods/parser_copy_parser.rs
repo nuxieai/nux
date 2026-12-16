@@ -16,7 +16,7 @@ impl Parser {
             // allocator is a *mut Allocator in the Parser struct
             let storage = crate::records::allocator::Allocator::allocate(
                 &mut *self.allocator,
-                core::mem::size_of::<T>() * size,
+                core::mem::size_of::<T>().saturating_mul(size),
             ) as *mut T;
 
             result.data = storage;

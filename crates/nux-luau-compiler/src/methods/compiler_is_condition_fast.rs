@@ -8,7 +8,7 @@ use nux_luau_ast::records::ast_expr_group::AstExprGroup;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn is_condition_fast(&mut self, node: *mut AstExpr) -> bool {
         unsafe {
             if node.is_null() {
@@ -18,7 +18,7 @@ impl Compiler {
             let cv = self.constants.find(&node);
 
             if let Some(constant) = cv {
-                if (*constant).r#type != Type::Type_Unknown {
+                if constant.r#type != Type::Type_Unknown {
                     return true;
                 }
             }

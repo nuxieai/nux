@@ -5,17 +5,17 @@ use nux_luau_common::macros::luau_noinline::LUAU_NOINLINE;
 
 impl Parser {
     LUAU_NOINLINE! {
-        pub fn report_function_args_error(&mut self, func: *mut AstExpr, self_flag: bool) -> *mut AstExpr {
+        pub fn report_function_args_error(&mut self, func: *mut AstExpr, self_flag: bool) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
             let current_lexeme = self.lexer.current();
             let func_loc = unsafe { (*func).base.location };
 
-            if self_flag && current_lexeme.location.begin.line != func_loc.end.line {
+            Ok(if self_flag && current_lexeme.location.begin.line != func_loc.end.line {
                 let expressions = self.copy_initializer_list_t(&[func]);
                 self.report_expr_error(
                     func_loc,
                     expressions,
                     format_args!("Expected function call arguments after '('"),
-                ) as *mut AstExpr
+                )? as *mut AstExpr
             } else {
                 // Read everything off `current_lexeme` (which borrows self.lexer)
                 // BEFORE the `&mut self` calls below, or the borrow conflicts.
@@ -29,8 +29,8 @@ impl Parser {
                         "Expected '(', '{{' or <string> when parsing function call, got {}",
                         lexeme_str
                     ),
-                ) as *mut AstExpr
-            }
+                )? as *mut AstExpr
+            })
         }
     }
 }

@@ -4,30 +4,28 @@ use crate::records::loop_jump::LoopJump;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn patch_loop_jumps(
         &mut self,
         node: *mut AstNode,
         old_jumps: usize,
         end_label: usize,
         cont_label: usize,
-    ) {
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
         LUAU_ASSERT!(old_jumps <= self.loop_jumps.len());
 
-        for i in old_jumps..self.loop_jumps.len() {
-            let lj: &LoopJump = &self.loop_jumps[i];
-
+        let jumps: Vec<LoopJump> = self.loop_jumps.get(old_jumps..).unwrap_or(&[]).to_vec();
+        for lj in jumps {
             match lj.r#type {
                 Type::Break => {
-                    self.patch_jump(node, lj.label, end_label);
+                    self.patch_jump(node, lj.label, end_label)?;
                 }
                 Type::Continue => {
-                    self.patch_jump(node, lj.label, cont_label);
-                }
-                _ => {
-                    LUAU_ASSERT!(!true);
+                    self.patch_jump(node, lj.label, cont_label)?;
                 }
             }
         }
+
+        Ok(())
     }
 }

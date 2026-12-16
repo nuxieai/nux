@@ -40,7 +40,7 @@ where
             return;
         }
         self.pairs.push((k.clone(), v));
-        self.indices.insert(k, self.pairs.len() - 1);
+        self.indices.insert(k, self.pairs.len().saturating_sub(1));
     }
 
     pub fn clear(&mut self) {
@@ -62,14 +62,14 @@ where
     }
 
     pub fn get(&self, k: &K) -> Option<&V> {
-        self.indices.get(k).map(|&i| &self.pairs[i].1)
+        self.indices
+            .get(k)
+            .and_then(|&i| self.pairs.get(i).map(|pair| &pair.1))
     }
 
     pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
-        match self.indices.get(k) {
-            Some(&i) => Some(&mut self.pairs[i].1),
-            None => None,
-        }
+        let &i = self.indices.get(k)?;
+        self.pairs.get_mut(i).map(|pair| &mut pair.1)
     }
 
     /// C++ `operator[]`: returns the value for `k`, default-inserting it at
@@ -78,12 +78,15 @@ where
     where
         V: Default,
     {
-        if let Some(&i) = self.indices.get(&k) {
-            return &mut self.pairs[i].1;
-        }
-        self.pairs.push((k.clone(), V::default()));
-        self.indices.insert(k, self.pairs.len() - 1);
-        &mut self.pairs.last_mut().unwrap().1
+        let idx = if let Some(&i) = self.indices.get(&k) {
+            i
+        } else {
+            let idx = self.pairs.len();
+            self.pairs.push((k.clone(), V::default()));
+            self.indices.insert(k, idx);
+            idx
+        };
+        &mut self.pairs.get_mut(idx).expect("index in bounds").1
     }
 
     /// C++ `find`: position of `k` in insertion order, or `None` (`end()`).
@@ -100,7 +103,7 @@ where
         self.pairs.remove(removed);
         for index in self.indices.values_mut() {
             if *index > removed {
-                *index -= 1;
+                *index = index.saturating_sub(1);
             }
         }
     }

@@ -36,22 +36,26 @@ pub fn has_native_comment_directive(hotcomments: &[HotComment]) -> bool {
     false
 }
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn end_function(&mut self, maxstacksize: u8, numupvalues: u8, flags: u8, cost: u64) {
         LUAU_ASSERT!(self.current_function != u32::MAX);
 
         let current_function = self.current_function;
         let dump = if let Some(dump_fn) = self.dump_function_ptr {
-            let mut dumpinstoffs =
-                core::mem::take(&mut self.functions[current_function as usize].dumpinstoffs);
+            let mut dumpinstoffs = self
+                .functions
+                .get_mut(current_function as usize)
+                .map(|f| core::mem::take(&mut f.dumpinstoffs))
+                .unwrap_or_default();
             let dump = dump_fn(self, &mut dumpinstoffs);
-            self.functions[current_function as usize].dumpinstoffs = dumpinstoffs;
+            if let Some(func) = self.functions.get_mut(current_function as usize) {
+                func.dumpinstoffs = dumpinstoffs;
+            }
             Some(dump)
         } else {
             None
         };
-        {
-            let func = &mut self.functions[current_function as usize];
+        if let Some(func) = self.functions.get_mut(current_function as usize) {
             func.maxstacksize = maxstacksize;
             func.numupvalues = numupvalues;
 
@@ -60,19 +64,21 @@ impl BytecodeBuilder {
             }
         }
 
-        if let Some(encoder) = self.encoder {
-            unsafe {
-                (*encoder).encode(&mut self.insns);
-            }
+        if let Some(encoder) = self.encoder.as_deref_mut() {
+            encoder.encode(&mut self.insns);
         }
 
-        let mut data = Vec::with_capacity(32 + self.insns.len() * 7);
+        let mut data = Vec::with_capacity(self.insns.len().saturating_mul(7).saturating_add(32));
         self.write_function(&mut data, current_function, flags, cost);
-        self.functions[current_function as usize].data = data;
+        if let Some(func) = self.functions.get_mut(current_function as usize) {
+            func.data = data;
+        }
 
         self.current_function = u32::MAX;
         self.pending_owned_strings.clear();
-        self.total_instruction_count += self.insns.len();
+        self.total_instruction_count = self
+            .total_instruction_count
+            .saturating_add(self.insns.len());
 
         if nux_luau_common::FFlag::LuauVirtualBcBuilder.get() {
             self.clear_state();

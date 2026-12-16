@@ -10,7 +10,7 @@ impl CstTypeTable {
                 class_index: <Self as CstNodeClass>::CLASS_INDEX,
             },
             items,
-            is_array: is_array,
+            is_array,
         }
     }
 }

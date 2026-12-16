@@ -2,7 +2,7 @@ use crate::records::type_map_visitor::TypeMapVisitor;
 use nux_luau_ast::records::ast_expr_group::AstExprGroup;
 use nux_luau_ast::visit;
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_expr_group(&mut self, node: *mut AstExprGroup) -> bool {
         unsafe {
             let expr = (*node).expr;

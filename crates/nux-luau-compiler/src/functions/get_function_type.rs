@@ -18,17 +18,21 @@ pub(crate) fn get_function_type(
     type_aliases: &DenseHashMap<AstName, *mut AstStatTypeAlias>,
     host_vector_type: *const c_char,
     userdata_types: &DenseHashMap<AstName, u8>,
-    bytecode: &mut BytecodeBuilder,
+    bytecode: &mut BytecodeBuilder<'_>,
 ) -> Vec<u8> {
     let func_ref = unsafe { &*func };
     let self_ = !func_ref.self_.is_null();
 
     let mut type_info = Vec::new();
     let args_size = func_ref.args.as_slice().len();
-    type_info.reserve(args_size + (self_ as usize) + 2);
+    type_info.reserve(
+        args_size
+            .saturating_add(usize::from(self_))
+            .saturating_add(2),
+    );
 
     type_info.push(LBC_TYPE_FUNCTION.0 as u8);
-    type_info.push(((self_ as usize) + args_size) as u8);
+    type_info.push(usize::from(self_).saturating_add(args_size) as u8);
 
     if self_ {
         type_info.push(LBC_TYPE_TABLE.0 as u8);

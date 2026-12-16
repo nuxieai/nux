@@ -38,12 +38,12 @@ use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 
 #[derive(Debug, Clone)]
-pub struct ConstUpvalueVisitor {
-    pub(crate) self_: *mut Compiler,
+pub struct ConstUpvalueVisitor<'b, 'a, 'enc> {
+    pub(crate) self_: &'b Compiler<'a, 'enc>,
     pub(crate) upvals: Vec<*mut AstLocal>,
 }
 
-impl AstVisitor for ConstUpvalueVisitor {
+impl AstVisitor for ConstUpvalueVisitor<'_, '_, '_> {
     fn visit_expr_local(&mut self, node: *mut core::ffi::c_void) -> bool {
         self.visit_ast_expr_local(node.cast())
     }

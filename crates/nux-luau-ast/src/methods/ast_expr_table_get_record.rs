@@ -33,15 +33,13 @@ impl AstExprTable {
 /// `strcmp(value.data, key) == 0` where `value` is a (non-nul-terminated) byte
 /// array stored as `char`s and `key` is a nul-terminated C string.
 fn char_array_eq_cstr(value: &[core::ffi::c_char], key: *const core::ffi::c_char) -> bool {
-    let mut i = 0usize;
-    loop {
-        let k = unsafe { *key.add(i) } as u8;
-        if k == 0 {
-            return i == value.len();
-        }
-        if i >= value.len() || (value[i] as u32) != k as u32 {
-            return false;
-        }
-        i += 1;
+    if key.is_null() {
+        return false;
     }
+    let key_bytes = unsafe { core::ffi::CStr::from_ptr(key) }.to_bytes();
+    value.len() == key_bytes.len()
+        && value
+            .iter()
+            .zip(key_bytes.iter())
+            .all(|(&c, &k)| (c as u8) == k)
 }

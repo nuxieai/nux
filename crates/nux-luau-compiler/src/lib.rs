@@ -12,7 +12,6 @@
     unused_imports,
     unused_mut,
     unused_parens,
-    unused_unsafe,
     unused_variables
 )]
 
@@ -31,7 +30,6 @@ mod rung8_tests;
 mod rung9_tests;
 pub mod type_aliases;
 
-#[cfg(panic = "unwind")]
 pub use functions::compile::{
     compile_source, compile_source_bytes, compile_source_bytes_checked, CompileSourceError,
     SafeCompileOptions,

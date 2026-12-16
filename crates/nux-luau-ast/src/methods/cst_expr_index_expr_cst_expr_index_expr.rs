@@ -9,8 +9,8 @@ impl CstExprIndexExpr {
             base: CstNode {
                 class_index: <Self as CstNodeClass>::CLASS_INDEX,
             },
-            open_bracket_position: open_bracket_position,
-            close_bracket_position: close_bracket_position,
+            open_bracket_position,
+            close_bracket_position,
         }
     }
 }

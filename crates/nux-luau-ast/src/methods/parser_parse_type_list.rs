@@ -24,7 +24,7 @@ impl Parser {
         result_names: &mut TempVector<'_, Option<AstArgumentName>>,
         comma_positions: *mut TempVector<'_, Position>,
         name_colon_positions: *mut TempVector<'_, Position>,
-    ) -> *mut AstTypePack {
+    ) -> Result<*mut AstTypePack, crate::records::parser::ParseAbort> {
         loop {
             if should_parse_type_pack(&mut self.lexer) {
                 return self.parse_type_pack();
@@ -60,7 +60,7 @@ impl Parser {
                         (*name_colon_positions).push_back(begin);
                     }
                 }
-                self.expect_and_consume_char(':', "");
+                self.expect_and_consume_char(':', "")?;
             } else if !result_names.empty() {
                 // If we have a type with named arguments, provide elements for all types
                 result_names.push_back(None);
@@ -71,7 +71,7 @@ impl Parser {
                 }
             }
 
-            let ty = self.parse_type_bool(false);
+            let ty = self.parse_type_bool(false)?;
             result.push_back(ty);
             if self.lexer.current().r#type != Type(b',' as i32) {
                 break;
@@ -90,11 +90,11 @@ impl Parser {
                 self.report(
                     loc,
                     format_args!("Expected type after ',' but got ')' instead"),
-                );
+                )?;
                 break;
             }
         }
 
-        core::ptr::null_mut()
+        Ok(core::ptr::null_mut())
     }
 }

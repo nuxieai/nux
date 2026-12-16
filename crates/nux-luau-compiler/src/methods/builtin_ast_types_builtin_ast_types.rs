@@ -23,7 +23,7 @@ impl BuiltinAstTypes {
                 None,
                 loc,
                 false,
-                empty_arr.clone(),
+                empty_arr,
                 core::ptr::null_mut(),
             )
         };

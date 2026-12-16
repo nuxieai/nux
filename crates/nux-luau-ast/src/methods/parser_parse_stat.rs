@@ -13,51 +13,16 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 
 impl Parser {
-    pub fn parse_stat(&mut self) -> *mut AstStat {
-        match self.lexer.current().r#type {
-            Type::ReservedIf => return self.parse_if(),
-            Type::ReservedWhile => return self.parse_while(),
-            Type::ReservedDo => return self.parse_do(),
-            Type::ReservedFor => return self.parse_for(),
-            Type::ReservedRepeat => return self.parse_repeat(),
-            Type::ReservedFunction => {
-                return self.parse_function_stat(
-                    &AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
-                    core::ptr::null_mut(),
-                ) as *mut AstStat;
-            }
-            Type::ReservedLocal => {
-                let start = self.lexer.current().location;
-                return self.parse_local(
-                    start,
-                    start.begin,
-                    &AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
-                    false,
-                    core::ptr::null_mut(),
-                );
-            }
-            Type::ReservedReturn => return self.parse_return(),
-            Type::ReservedBreak => return self.parser_parse_break(),
-            Type::Attribute | Type::AttributeOpen => return self.parse_attribute_stat(),
-            _ => {}
-        }
-
+    #[inline(never)]
+    fn parse_stat_after_keywords(
+        &mut self,
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
-        let expr = self.parse_primary_expr(true);
+        let expr = self.parse_primary_expr(true)?;
 
-        if unsafe {
-            crate::rtti::ast_node_is::<AstExprCall>(unsafe { &*std::ptr::addr_of!((*expr).base) })
-        } {
-            return unsafe {
-                (*self.allocator).alloc(AstStatExpr::new((*expr).base.location, expr))
-                    as *mut AstStat
-            };
+        if unsafe { crate::rtti::ast_node_is::<AstExprCall>(&(*expr).base) } {
+            let expr_loc = unsafe { (*expr).base.location };
+            return Ok(self.alloc(AstStatExpr::new(expr_loc, expr)) as *mut AstStat);
         }
 
         let current_type = self.lexer.current().r#type;
@@ -155,16 +120,14 @@ impl Parser {
             );
         }
 
-        if self.options.allow_declaration_syntax {
-            if ident.operator_eq_c_char(c"declare".as_ptr()) {
-                return self.parse_declaration(
-                    &unsafe { (*expr).base.location },
-                    &AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
-                );
-            }
+        if self.options.allow_declaration_syntax && ident.operator_eq_c_char(c"declare".as_ptr()) {
+            return self.parse_declaration(
+                &unsafe { (*expr).base.location },
+                &AstArray {
+                    data: core::ptr::null_mut(),
+                    size: 0,
+                },
+            );
         }
 
         if start
@@ -177,7 +140,7 @@ impl Parser {
         let expr_location = unsafe { (*expr).base.location };
         let exprs = self.copy_initializer_list_t(&[expr]);
 
-        self.report_stat_error(
+        Ok(self.report_stat_error(
             expr_location,
             exprs,
             AstArray {
@@ -185,6 +148,40 @@ impl Parser {
                 size: 0,
             },
             format_args!("Incomplete statement: expected assignment or a function call"),
-        ) as *mut AstStat
+        )? as *mut AstStat)
+    }
+
+    pub fn parse_stat(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+        match self.lexer.current().r#type {
+            Type::ReservedIf => self.parse_if(),
+            Type::ReservedWhile => self.parse_while(),
+            Type::ReservedDo => self.parse_do(),
+            Type::ReservedFor => self.parse_for(),
+            Type::ReservedRepeat => self.parse_repeat(),
+            Type::ReservedFunction => Ok(self.parse_function_stat(
+                &AstArray {
+                    data: core::ptr::null_mut(),
+                    size: 0,
+                },
+                core::ptr::null_mut(),
+            )? as *mut AstStat),
+            Type::ReservedLocal => {
+                let start = self.lexer.current().location;
+                self.parse_local(
+                    start,
+                    start.begin,
+                    &AstArray {
+                        data: core::ptr::null_mut(),
+                        size: 0,
+                    },
+                    false,
+                    core::ptr::null_mut(),
+                )
+            }
+            Type::ReservedReturn => self.parse_return(),
+            Type::ReservedBreak => self.parser_parse_break(),
+            Type::Attribute | Type::AttributeOpen => self.parse_attribute_stat(),
+            _ => self.parse_stat_after_keywords(),
+        }
     }
 }

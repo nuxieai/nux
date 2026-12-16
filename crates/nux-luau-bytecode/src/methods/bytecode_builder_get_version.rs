@@ -1,7 +1,7 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::FFlag;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn get_version(&self) -> u8 {
         if FFlag::DebugLuauUserDefinedClasses.get() {
             return nux_luau_common::enums::luau_bytecode_tag::LBC_VERSION_CLASSES.0 as u8;

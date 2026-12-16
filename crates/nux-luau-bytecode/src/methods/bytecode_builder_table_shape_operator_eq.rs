@@ -8,7 +8,7 @@ impl TableShape {
         }
 
         let len = self.length as usize;
-        if self.keys[..len] != other.keys[..len] {
+        if self.keys.get(..len) != other.keys.get(..len) {
             return false;
         }
 
@@ -16,10 +16,8 @@ impl TableShape {
             return false;
         }
 
-        if self.hasConstants {
-            if self.constants[..len] != other.constants[..len] {
-                return false;
-            }
+        if self.hasConstants && self.constants.get(..len) != other.constants.get(..len) {
+            return false;
         }
 
         true

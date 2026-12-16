@@ -5,7 +5,7 @@ use nux_luau_ast::records::ast_stat_block::AstStatBlock;
 use nux_luau_ast::records::ast_stat_type_alias::AstStatTypeAlias;
 
 pub fn type_map_visitor_push_type_aliases<'a>(
-    this: &mut TypeMapVisitor<'a>,
+    this: &mut TypeMapVisitor<'a, '_>,
     block: *mut AstStatBlock,
 ) -> usize {
     let alias_stack_top = this.type_alias_stack.len();
@@ -28,7 +28,7 @@ pub fn type_map_visitor_push_type_aliases<'a>(
                 let alias_ref: &mut AstStatTypeAlias = &mut *alias_ptr;
 
                 let prev_alias =
-                    if let Some(alias_ptr) = this.type_aliases.find(&alias_ref.name).map(|p| *p) {
+                    if let Some(alias_ptr) = this.type_aliases.find(&alias_ref.name).copied() {
                         alias_ptr
                     } else {
                         core::ptr::null_mut()

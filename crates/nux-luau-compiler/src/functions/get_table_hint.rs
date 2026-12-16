@@ -1,9 +1,7 @@
-use core::ffi::c_char;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_ast::records::ast_expr_table::AstExprTable;
-use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::rtti;
 
@@ -17,19 +15,20 @@ pub fn get_table_hint(expr: *mut AstExpr) -> *mut AstExprTable {
         return table;
     }
 
-    let call = unsafe { rtti::ast_node_as::<AstExprCall>(expr as *mut AstNode) };
-    if !call.is_null() {
-        let call_ref = unsafe { &*call };
-        if !call_ref.self_ && call_ref.args.size == 2 {
-            let func = unsafe { rtti::ast_node_as::<AstExprGlobal>(call_ref.func as *mut AstNode) };
-            if !func.is_null() {
-                let func_ref = unsafe { &*func };
-                if func_ref.name.operator_eq_c_char(c"setmetatable".as_ptr()) {
-                    let arg0 = unsafe { *call_ref.args.data.add(0) };
-                    let table_arg =
-                        unsafe { rtti::ast_node_as::<AstExprTable>(arg0 as *mut AstNode) };
-                    if !table_arg.is_null() {
-                        return table_arg;
+    if let Some(call_ref) =
+        unsafe { rtti::ast_node_as::<AstExprCall>(expr as *mut AstNode).as_ref() }
+    {
+        if !call_ref.self_ {
+            if let [arg0, _] = *call_ref.args.as_slice() {
+                if let Some(func_ref) = unsafe {
+                    rtti::ast_node_as::<AstExprGlobal>(call_ref.func as *mut AstNode).as_ref()
+                } {
+                    if func_ref.name.operator_eq_c_char(c"setmetatable".as_ptr()) {
+                        let table_arg =
+                            unsafe { rtti::ast_node_as::<AstExprTable>(arg0 as *mut AstNode) };
+                        if !table_arg.is_null() {
+                            return table_arg;
+                        }
                     }
                 }
             }

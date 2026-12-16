@@ -2,7 +2,7 @@ use crate::functions::format_append::formatAppend;
 use alloc::string::String;
 
 pub fn escape(s: &str, escape_for_interp_string: bool) -> String {
-    let mut r = String::with_capacity(s.len() + 50);
+    let mut r = String::with_capacity(s.len().saturating_add(50));
 
     for &c in s.as_bytes() {
         if c >= b' ' && c != b'\\' && c != b'\'' && c != b'\"' && c != b'`' && c != b'{' {

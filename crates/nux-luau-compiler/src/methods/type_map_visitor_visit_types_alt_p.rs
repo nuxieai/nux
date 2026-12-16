@@ -3,9 +3,9 @@ use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_constant_number::AstExprConstantNumber;
 use nux_luau_ast::records::ast_type::AstType;
 
-impl<'a> TypeMapVisitor<'a> {
+impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     pub fn visit_ast_expr_constant_number(&mut self, node: *mut AstExprConstantNumber) -> bool {
-        unsafe {
+        {
             if node.is_null() {
                 return false;
             }

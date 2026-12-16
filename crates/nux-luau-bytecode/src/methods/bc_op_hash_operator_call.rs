@@ -1,20 +1,11 @@
 use crate::records::bc_op::BcOp;
 use crate::records::bc_op_hash::BcOpHash;
-use core::hash::{Hash, Hasher};
 use nux_luau_common::records::dense_hash_table::DenseHasher;
 
 impl BcOpHash {
     pub fn operator_call(&self, p: &BcOp) -> usize {
-        let mut res: usize = 0;
-        let size = core::mem::size_of::<BcOp>().min(core::mem::size_of::<usize>());
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                p as *const BcOp as *const u8,
-                &mut res as *mut usize as *mut u8,
-                size,
-            );
-        }
-        res
+        let packed = ((p.kind as u64) << 32) | (p.index as u64);
+        (packed ^ (packed >> 32)) as usize
     }
 }
 

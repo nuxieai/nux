@@ -6,7 +6,7 @@ use nux_luau_ast::records::ast_table_indexer::AstTableIndexer;
 use nux_luau_ast::records::ast_type_table::AstTypeTable;
 use nux_luau_ast::rtti;
 
-impl<'a> TypeMapVisitor<'a> {
+impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     pub fn try_get_table_indexer(&self, expr: *mut AstExpr) -> *mut AstTableIndexer {
         unsafe {
             if let Some(type_ptr) = self.resolved_exprs.find(&expr) {

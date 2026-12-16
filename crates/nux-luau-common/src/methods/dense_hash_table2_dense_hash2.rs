@@ -45,7 +45,7 @@ where
         let hash_shift = if buckets == 0 {
             64
         } else {
-            (64 - count_trailing_zeroes(buckets as u64)) as u8
+            64usize.saturating_sub(count_trailing_zeroes(buckets as u64)) as u8
         };
 
         Self {
@@ -70,7 +70,9 @@ where
             self.destroy();
         } else {
             for bucket in self.used_table.iter() {
-                self.data[bucket] = None;
+                if let Some(slot) = self.data.get_mut(bucket) {
+                    *slot = None;
+                }
             }
             self.used_table.clear();
         }
@@ -106,8 +108,10 @@ where
 
         if !result.found {
             self.used_table.set(result.bucket, true);
-            self.data[result.bucket] = Some(Iface::make(key));
-            self.count += 1;
+            if let Some(slot) = self.data.get_mut(result.bucket) {
+                *slot = Some(Iface::make(key));
+            }
+            self.count = self.count.saturating_add(1);
         }
 
         result.bucket
@@ -126,17 +130,20 @@ where
         let new_size = if self.capacity == 0 {
             16
         } else {
-            self.capacity * 2
+            self.capacity.saturating_mul(2)
         };
         let mut new_table = Self::new(new_size);
 
         for bucket in self.used_table.iter() {
-            let item = self.data[bucket].take().expect("occupied bucket");
-            let result = new_table.get_bucket(Iface::get_key(&item));
-            debug_assert!(!result.found);
-            new_table.used_table.set(result.bucket, true);
-            new_table.count += 1;
-            new_table.data[result.bucket] = Some(item);
+            if let Some(item) = self.data.get_mut(bucket).and_then(Option::take) {
+                let result = new_table.get_bucket(Iface::get_key(&item));
+                debug_assert!(!result.found);
+                new_table.used_table.set(result.bucket, true);
+                new_table.count = new_table.count.saturating_add(1);
+                if let Some(slot) = new_table.data.get_mut(result.bucket) {
+                    *slot = Some(item);
+                }
+            }
         }
 
         debug_assert_eq!(self.count, new_table.count);
@@ -147,7 +154,7 @@ where
     }
 
     pub(crate) fn rehash_if_full(&mut self, key: &K) {
-        if self.count >= self.capacity * 3 / 4 && self.find(key).is_none() {
+        if self.count >= (self.capacity.saturating_mul(3) >> 2) && self.find(key).is_none() {
             self.grow();
         }
     }
@@ -172,7 +179,7 @@ where
 
     fn get_bucket(&self, key: &K) -> BucketResult {
         debug_assert!(self.count < self.capacity);
-        let hash_mod = self.capacity - 1;
+        let hash_mod = self.capacity.saturating_sub(1);
         let mut bucket = self.do_hash(key);
 
         loop {
@@ -182,47 +189,52 @@ where
                     found: false,
                 };
             }
-            if self.eq.eq(
-                Iface::get_key(self.data[bucket].as_ref().expect("occupied bucket")),
-                key,
-            ) {
-                return BucketResult {
-                    bucket,
-                    found: true,
-                };
+            if let Some(Some(item)) = self.data.get(bucket) {
+                if self.eq.eq(Iface::get_key(item), key) {
+                    return BucketResult {
+                        bucket,
+                        found: true,
+                    };
+                }
             }
-            bucket = (bucket + 1) & hash_mod;
+            bucket = bucket.wrapping_add(1) & hash_mod;
         }
     }
 
     fn do_erase(&mut self, bucket: usize) {
         let mut i = bucket;
         let mut j = bucket;
-        let hash_mod = self.capacity - 1;
+        let hash_mod = self.capacity.saturating_sub(1);
 
         loop {
-            j = (j + 1) & hash_mod;
+            j = j.wrapping_add(1) & hash_mod;
             if !self.used_table.contains(j) {
                 break;
             }
 
-            let r = self.do_hash(Iface::get_key(
-                self.data[j].as_ref().expect("occupied bucket"),
-            ));
+            let Some(Some(item)) = self.data.get(j) else {
+                break;
+            };
+            let r = self.do_hash(Iface::get_key(item));
             let left = i.wrapping_sub(r) & hash_mod;
             let right = j.wrapping_sub(r) & hash_mod;
 
             if left < right {
                 self.used_table.set(i, true);
                 self.used_table.set(j, false);
-                self.data[i] = self.data[j].take();
+                let moved = self.data.get_mut(j).and_then(Option::take);
+                if let Some(dst) = self.data.get_mut(i) {
+                    *dst = moved;
+                }
                 i = j;
             }
         }
 
         self.used_table.set(i, false);
-        self.data[i] = None;
-        self.count -= 1;
+        if let Some(slot) = self.data.get_mut(i) {
+            *slot = None;
+        }
+        self.count = self.count.saturating_sub(1);
     }
 }
 
@@ -232,7 +244,9 @@ impl<'a, I> Iterator for DenseHashTable2ConstIterator<'a, I> {
     fn next(&mut self) -> Option<Self::Item> {
         for (index, item) in self.inner.by_ref() {
             if self.used_table.contains(index) {
-                return Some(item.as_ref().expect("occupied bucket"));
+                if let Some(val) = item.as_ref() {
+                    return Some(val);
+                }
             }
         }
         None
@@ -245,7 +259,9 @@ impl<'a, I> Iterator for DenseHashTable2Iterator<'a, I> {
     fn next(&mut self) -> Option<Self::Item> {
         for (index, item) in self.inner.by_ref() {
             if self.used_table.contains(index) {
-                return Some(item.as_mut().expect("occupied bucket"));
+                if let Some(val) = item.as_mut() {
+                    return Some(val);
+                }
             }
         }
         None

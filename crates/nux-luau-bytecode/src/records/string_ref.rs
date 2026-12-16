@@ -1,49 +1,62 @@
-use core::hash::{Hash, Hasher};
+use alloc::sync::Arc;
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Safe, cheaply-cloneable byte-string handle for bytecode string tables.
+///
+/// `data == None` represents the vacant-slot sentinel in `DenseHashMap`
+/// (matching C++ `StringRef { nullptr, 0 }`). `data == Some(bytes)` represents
+/// an actual string, including the empty string `""` (`Some(Arc::from(&[][..]))`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StringRef {
-    pub(crate) data: *const i8,
-    pub(crate) length: usize,
+    pub(crate) data: Option<Arc<[u8]>>,
+}
+
+impl core::hash::Hash for StringRef {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.data.as_deref().hash(state);
+    }
 }
 
 impl StringRef {
-    pub fn new(data: *const i8, length: usize) -> Self {
-        Self { data, length }
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            data: Some(Arc::from(bytes)),
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        Self::from_bytes(s.as_bytes())
+    }
+
+    pub fn from_arc(bytes: Arc<[u8]>) -> Self {
+        Self { data: Some(bytes) }
     }
 
     #[inline]
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        if self.data.is_null() {
-            &[]
-        } else {
-            unsafe { core::slice::from_raw_parts(self.data as *const u8, self.length) }
-        }
+    pub fn as_bytes(&self) -> &[u8] {
+        self.data.as_deref().unwrap_or(&[])
     }
-}
 
-// C++ `BytecodeBuilder::StringRef::operator==`:
-//   (data && other.data) ? (length == other.length && memcmp(...) == 0) : (data == other.data)
-// i.e. content comparison when both pointers are non-null, otherwise raw-pointer
-// equality (so the DenseHashMap's {null, 0} empty-key sentinel still matches itself).
-// The derived impl compared the raw pointer, so the same string reached via two
-// different buffers (e.g. an AstName key vs a string-literal key, both "f") failed to
-// dedup and produced duplicate string-table / constant entries.
-impl PartialEq for StringRef {
-    fn eq(&self, other: &Self) -> bool {
-        if !self.data.is_null() && !other.data.is_null() {
-            self.length == other.length && self.as_bytes() == other.as_bytes()
-        } else {
-            self.data == other.data
-        }
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_bytes().len()
     }
-}
 
-impl Eq for StringRef {}
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_bytes().is_empty()
+    }
 
-// C++ `StringRefHash` hashes the content range (`hashRange(data, length)`); equal
-// content must hash equally for the dedup map.
-impl Hash for StringRef {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_bytes().hash(state);
+    #[inline]
+    pub fn hash_bytes(bytes: &[u8]) -> usize {
+        nux_luau_common::type_aliases::dense_hash_default::DenseHashDefault::<Self>::hash_value(
+            &Some(bytes),
+        )
+    }
+
+    #[inline]
+    pub fn is_sentinel(&self) -> bool {
+        self.data.is_none()
     }
 }

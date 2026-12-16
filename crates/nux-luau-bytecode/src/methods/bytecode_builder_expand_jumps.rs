@@ -1,7 +1,4 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
-use crate::records::debug_local_bytecode_builder::DebugLocal;
-use crate::records::jump::Jump;
-use crate::records::typed_local_bytecode_builder::TypedLocal;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::functions::get_op_length::getOpLength;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
@@ -9,7 +6,7 @@ use nux_luau_common::macros::luau_insn_d::LUAU_INSN_D;
 use nux_luau_common::macros::luau_insn_e::LUAU_INSN_E;
 use nux_luau_common::macros::luau_insn_op::LUAU_INSN_OP;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn expand_jumps(&mut self) -> Vec<u32> {
         if !self.has_long_jumps {
             return Vec::new();
@@ -47,53 +44,60 @@ impl BytecodeBuilder {
         let mut standalone_jumpx: Vec<(usize, usize)> = Vec::new();
 
         let mut i: usize = 0;
-        while i < self.insns.len() {
-            let op = LUAU_INSN_OP(self.insns[i]) as u8;
+        while let Some(&insn) = self.insns.get(i) {
+            let op = LUAU_INSN_OP(insn) as u8;
             LUAU_ASSERT!(op < LuauOpcode::LOP__COUNT as u8);
 
             if op == LuauOpcode::LOP_JUMPX as u8 {
-                let target = self.insns.get(i).and_then(|&insn| {
-                    i32::try_from(i)
-                        .ok()?
-                        .checked_add(1)?
-                        .checked_add(LUAU_INSN_E(insn))
-                        .and_then(|t| usize::try_from(t).ok())
-                });
+                let target = i32::try_from(i)
+                    .ok()
+                    .and_then(|pc| pc.checked_add(1)?.checked_add(LUAU_INSN_E(insn)))
+                    .and_then(|t| usize::try_from(t).ok());
                 match target {
                     Some(target) => standalone_jumpx.push((i, target)),
                     None => self.jump_overflow = true,
                 }
             }
 
-            if current_jump < self.jumps.len() && self.jumps[current_jump].source == i as u32 {
-                let offset = (self.jumps[current_jump].target as i32)
-                    - (self.jumps[current_jump].source as i32)
-                    - 1;
+            if let Some(jump) = self.jumps.get(current_jump) {
+                if jump.source == i as u32 {
+                    let offset = (jump.target as i32)
+                        .wrapping_sub(jump.source as i32)
+                        .wrapping_sub(1);
 
-                if offset.abs() > K_MAX_JUMP_DISTANCE_CONSERVATIVE {
-                    // insert jump trampoline as described above; we keep JUMPX offset uninitialized in this pass
-                    newinsns.push(LuauOpcode::LOP_JUMP as u32 | (1 << 16));
-                    newinsns.push(LuauOpcode::LOP_JUMPX as u32);
+                    if offset.saturating_abs() > K_MAX_JUMP_DISTANCE_CONSERVATIVE {
+                        // insert jump trampoline as described above; we keep JUMPX offset uninitialized in this pass
+                        newinsns.push(LuauOpcode::LOP_JUMP as u32 | (1 << 16));
+                        newinsns.push(LuauOpcode::LOP_JUMPX as u32);
 
-                    newlines.push(self.lines[i]);
-                    newlines.push(self.lines[i]);
+                        let line = self.lines.get(i).copied().unwrap_or(0);
+                        newlines.push(line);
+                        newlines.push(line);
 
-                    pending_trampolines += 1;
+                        pending_trampolines = pending_trampolines.saturating_add(1);
+                    }
+
+                    current_jump = current_jump.saturating_add(1);
                 }
-
-                current_jump += 1;
             }
 
-            let oplen = getOpLength(unsafe { core::mem::transmute::<u8, LuauOpcode>(op) });
+            let oplen = usize::try_from(getOpLength(LuauOpcode::from(op)))
+                .unwrap_or(1)
+                .max(1);
 
             // copy instruction and line info to the new stream
             for _ in 0..oplen {
-                remap[i] = newinsns.len() as u32;
+                let Some(&word) = self.insns.get(i) else {
+                    break;
+                };
+                if let Some(slot) = remap.get_mut(i) {
+                    *slot = newinsns.len() as u32;
+                }
 
-                newinsns.push(self.insns[i]);
-                newlines.push(self.lines[i]);
+                newinsns.push(word);
+                newlines.push(self.lines.get(i).copied().unwrap_or(0));
 
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
 
@@ -103,39 +107,51 @@ impl BytecodeBuilder {
         // now we need to recompute offsets for jump instructions - we could not do this in the first pass because the offsets are between *target*
         // instructions
         for jump in &mut self.jumps {
-            let offset = (jump.target as i32) - (jump.source as i32) - 1;
-            let newoffset =
-                (remap[jump.target as usize] as i32) - (remap[jump.source as usize] as i32) - 1;
+            let offset = (jump.target as i32)
+                .wrapping_sub(jump.source as i32)
+                .wrapping_sub(1);
+            let Some(&remapped_target) = remap.get(jump.target as usize) else {
+                self.jump_overflow = true;
+                continue;
+            };
+            let Some(&remapped_source) = remap.get(jump.source as usize) else {
+                self.jump_overflow = true;
+                continue;
+            };
+            let newoffset = (remapped_target as i32)
+                .wrapping_sub(remapped_source as i32)
+                .wrapping_sub(1);
 
-            if offset.abs() > K_MAX_JUMP_DISTANCE_CONSERVATIVE {
+            if offset.saturating_abs() > K_MAX_JUMP_DISTANCE_CONSERVATIVE {
                 // fix up jump trampoline
-                let trampoline_pos = remap[jump.source as usize] as usize - 1;
-                let op_pos = trampoline_pos + 1;
+                let Some(trampoline_pos) = (remapped_source as usize).checked_sub(1) else {
+                    self.jump_overflow = true;
+                    continue;
+                };
+                let op_pos = remapped_source as usize;
 
-                let (left, right) = newinsns.split_at_mut(op_pos);
-                let insnt = &mut left[trampoline_pos];
-                let insnj = &mut right[0];
+                if let Some(insnt) = newinsns.get_mut(trampoline_pos) {
+                    LUAU_ASSERT!(LUAU_INSN_OP(*insnt) == LuauOpcode::LOP_JUMPX as u32);
 
-                LUAU_ASSERT!(LUAU_INSN_OP(*insnt) == LuauOpcode::LOP_JUMPX as u32);
+                    // patch JUMPX to JUMPX to target location; note that newoffset is the offset of the jump *relative to OP*, so we need to add 1 to make it
+                    // relative to JUMPX
+                    *insnt &= 0xff;
+                    *insnt |= (newoffset.wrapping_add(1) as u32) << 8;
+                }
 
-                // patch JUMPX to JUMPX to target location; note that newoffset is the offset of the jump *relative to OP*, so we need to add 1 to make it
-                // relative to JUMPX
-                *insnt &= 0xff;
-                *insnt |= ((newoffset + 1) as u32) << 8;
+                if let Some(insnj) = newinsns.get_mut(op_pos) {
+                    // patch OP to OP -2
+                    *insnj &= 0xffff;
+                    *insnj |= ((-2i16) as u32) << 16;
+                }
 
-                // patch OP to OP -2
-                *insnj &= 0xffff;
-                *insnj |= ((-2i16) as u32) << 16;
-
-                pending_trampolines -= 1;
-            } else {
-                let insn = &mut newinsns[remap[jump.source as usize] as usize];
-
+                pending_trampolines = pending_trampolines.saturating_sub(1);
+            } else if let Some(insn) = newinsns.get_mut(remapped_source as usize) {
                 // make sure jump instruction had the correct offset before we started
                 LUAU_ASSERT!(LUAU_INSN_D(*insn) == offset);
 
                 // patch instruction with the new offset
-                LUAU_ASSERT!(i32::from((newoffset as i16)) == newoffset);
+                LUAU_ASSERT!(i32::from(newoffset as i16) == newoffset);
 
                 *insn &= 0xffff;
                 *insn |= (newoffset as u32) << 16;
@@ -179,23 +195,39 @@ impl BytecodeBuilder {
         for debug_local in &mut self.debug_locals {
             // endpc is exclusive, to get the right remapping, we need to remap the location before the end
             if debug_local.startpc != debug_local.endpc {
-                debug_local.endpc = remap[(debug_local.endpc - 1) as usize] + 1;
-            } else {
-                debug_local.endpc = remap[debug_local.endpc as usize];
+                if let Some(&mapped) = debug_local
+                    .endpc
+                    .checked_sub(1)
+                    .and_then(|idx| remap.get(idx as usize))
+                {
+                    debug_local.endpc = mapped.saturating_add(1);
+                }
+            } else if let Some(&mapped) = remap.get(debug_local.endpc as usize) {
+                debug_local.endpc = mapped;
             }
 
-            debug_local.startpc = remap[debug_local.startpc as usize];
+            if let Some(&mapped) = remap.get(debug_local.startpc as usize) {
+                debug_local.startpc = mapped;
+            }
         }
 
         for typed_local in &mut self.typed_locals {
             // endpc is exclusive, to get the right remapping, we need to remap the location before the end
             if typed_local.startpc != typed_local.endpc {
-                typed_local.endpc = remap[(typed_local.endpc - 1) as usize] + 1;
-            } else {
-                typed_local.endpc = remap[typed_local.endpc as usize];
+                if let Some(&mapped) = typed_local
+                    .endpc
+                    .checked_sub(1)
+                    .and_then(|idx| remap.get(idx as usize))
+                {
+                    typed_local.endpc = mapped.saturating_add(1);
+                }
+            } else if let Some(&mapped) = remap.get(typed_local.endpc as usize) {
+                typed_local.endpc = mapped;
             }
 
-            typed_local.startpc = remap[typed_local.startpc as usize];
+            if let Some(&mapped) = remap.get(typed_local.startpc as usize) {
+                typed_local.startpc = mapped;
+            }
         }
 
         remap

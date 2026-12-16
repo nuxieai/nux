@@ -9,7 +9,7 @@ impl Parser {
         &mut self,
         binary_priority: &[BinaryOpPriority],
         limit: u32,
-    ) -> Option<AstExprBinaryOp> {
+    ) -> Result<Option<AstExprBinaryOp>, crate::records::parser::ParseAbort> {
         let curr = *self.lexer.current();
 
         // early-out: need to check if this is a possible confusable quickly
@@ -17,7 +17,7 @@ impl Parser {
             && curr.r#type != Type('|' as i32)
             && curr.r#type != Type('!' as i32)
         {
-            return None;
+            return Ok(None);
         }
 
         // slow path: possible confusable
@@ -27,7 +27,10 @@ impl Parser {
         if curr.r#type == Type('&' as i32)
             && next.r#type == Type('&' as i32)
             && curr.location.end == next.location.begin
-            && binary_priority[AstExprBinaryOp::And as usize].left as u32 > limit
+            && binary_priority
+                .get(AstExprBinaryOp::And as usize)
+                .map_or(0, |p| p.left) as u32
+                > limit
         {
             self.next_lexeme();
             self.report(
@@ -36,12 +39,15 @@ impl Parser {
                     end: next.location.end,
                 },
                 format_args!("Unexpected '&&'; did you mean 'and'?"),
-            );
-            return Some(AstExprBinaryOp::And);
+            )?;
+            return Ok(Some(AstExprBinaryOp::And));
         } else if curr.r#type == Type('|' as i32)
             && next.r#type == Type('|' as i32)
             && curr.location.end == next.location.begin
-            && binary_priority[AstExprBinaryOp::Or as usize].left as u32 > limit
+            && binary_priority
+                .get(AstExprBinaryOp::Or as usize)
+                .map_or(0, |p| p.left) as u32
+                > limit
         {
             self.next_lexeme();
             self.report(
@@ -50,12 +56,15 @@ impl Parser {
                     end: next.location.end,
                 },
                 format_args!("Unexpected '||'; did you mean 'or'?"),
-            );
-            return Some(AstExprBinaryOp::Or);
+            )?;
+            return Ok(Some(AstExprBinaryOp::Or));
         } else if curr.r#type == Type('!' as i32)
             && next.r#type == Type('=' as i32)
             && curr.location.end == next.location.begin
-            && binary_priority[AstExprBinaryOp::CompareNe as usize].left as u32 > limit
+            && binary_priority
+                .get(AstExprBinaryOp::CompareNe as usize)
+                .map_or(0, |p| p.left) as u32
+                > limit
         {
             self.next_lexeme();
             self.report(
@@ -64,11 +73,11 @@ impl Parser {
                     end: next.location.end,
                 },
                 format_args!("Unexpected '!='; did you mean '~='?"),
-            );
-            return Some(AstExprBinaryOp::CompareNe);
+            )?;
+            return Ok(Some(AstExprBinaryOp::CompareNe));
         }
 
-        None
+        Ok(None)
     }
 }
 
@@ -76,6 +85,6 @@ pub fn parser_check_binary_confusables(
     this: &mut Parser,
     binary_priority: &[BinaryOpPriority],
     limit: u32,
-) -> Option<AstExprBinaryOp> {
+) -> Result<Option<AstExprBinaryOp>, crate::records::parser::ParseAbort> {
     this.check_binary_confusables(binary_priority, limit)
 }

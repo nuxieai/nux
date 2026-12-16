@@ -9,8 +9,8 @@ impl CstStatDo {
             base: CstNode {
                 class_index: <Self as CstNodeClass>::CLASS_INDEX,
             },
-            stats_start_position: stats_start_position,
-            end_position: end_position,
+            stats_start_position,
+            end_position,
         }
     }
 }

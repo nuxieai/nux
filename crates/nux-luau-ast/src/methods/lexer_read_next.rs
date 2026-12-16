@@ -56,12 +56,9 @@ impl Lexer {
             '}' => {
                 self.consume();
 
-                if self.brace_stack.is_empty() {
+                let Some(brace_stack_top) = self.brace_stack.pop() else {
                     return Lexeme::from_char(Location::with_length(start, 1), '}');
-                }
-
-                let brace_stack_top = *self.brace_stack.last().unwrap();
-                self.brace_stack.pop();
+                };
 
                 if brace_stack_top != BraceType::InterpolatedString {
                     return Lexeme::from_char(Location::with_length(start, 1), '}');
@@ -134,7 +131,7 @@ impl Lexer {
                         Lexeme::new(Location::with_length(start, 2), Type::Dot2)
                     }
                 } else if is_digit(self.peekch()) {
-                    self.read_number(&start, self.offset - 1)
+                    self.read_number(&start, self.offset.saturating_sub(1))
                 } else {
                     Lexeme::from_char(Location::with_length(start, 1), '.')
                 }
@@ -240,7 +237,7 @@ impl Lexer {
                         Lexeme::with_name(
                             Location::new(start, self.position()),
                             Type::Attribute,
-                            b"\0".as_ptr() as *const core::ffi::c_char,
+                            c"".as_ptr(),
                         )
                     }
                 }

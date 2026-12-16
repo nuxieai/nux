@@ -2,7 +2,7 @@ use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::constant::Constant;
 use crate::records::constant_key::ConstantKey;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn add_constant(&mut self, key: ConstantKey, value: Constant) -> i32 {
         if let Some(cache) = self.constant_map.find(&key) {
             return *cache;

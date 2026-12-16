@@ -10,7 +10,7 @@ impl Location {
             begin,
             end: Position {
                 line: begin.line,
-                column: begin.column + length,
+                column: begin.column.saturating_add(length),
             },
         }
     }

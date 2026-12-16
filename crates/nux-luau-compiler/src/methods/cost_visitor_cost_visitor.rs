@@ -5,14 +5,15 @@ use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
-impl CostVisitor {
+impl<'a> CostVisitor<'a> {
+    #[allow(clippy::self_named_constructors)]
     pub fn cost_visitor(
-        builtins: &DenseHashMap<*mut AstExprCall, i32>,
-        constants: &DenseHashMap<*mut AstExpr, Constant>,
+        builtins: &'a DenseHashMap<*mut AstExprCall, i32>,
+        constants: &'a DenseHashMap<*mut AstExpr, Constant>,
     ) -> Self {
         Self {
-            builtins: builtins as *const DenseHashMap<*mut AstExprCall, i32>,
-            constants: constants as *const DenseHashMap<*mut AstExpr, Constant>,
+            builtins,
+            constants,
             vars: DenseHashMap::new(core::ptr::null_mut()),
             result: Cost::default(),
         }

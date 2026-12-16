@@ -5,9 +5,9 @@ docs/luaur-client-path-safe.md section 8 (lane F); evidence:
 docs/evidence/luaur-client-path-lane-h4-2026-11-14.md.
 
 Three runs, each to its end whatever the others do:
-1. nux-luau-vm and nux-scripting test suites built with -Cpanic=abort
-   (NUX_RUNTIME_PANIC=abort, .bazelrc config panic-abort), minus the tests
-   in excluded-tests.txt and the corpus test (run 2 prints its table).
+1. nux-luau-{common,bytecode,ast,compiler,vm} and nux-scripting test suites
+   built with -Cpanic=abort (NUX_RUNTIME_PANIC=abort, .bazelrc config panic-abort),
+   minus the tests in excluded-tests.txt and the corpus test (run 2 prints its table).
 2. the hostile corpus (crates/nux-scripting/tests/hostile) under abort;
 3. the hostile corpus under the default unwind strategy.
 Exit status is 1 when any run failed.
@@ -21,7 +21,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 EXCLUDED = Path(__file__).resolve().parent / "excluded-tests.txt"
-PACKAGES = {"nux-luau-vm": ROOT / "crates/nux-luau-vm", "nux-scripting": ROOT / "crates/nux-scripting"}
+PACKAGES = {
+    "nux-luau-common": ROOT / "crates/nux-luau-common",
+    "nux-luau-bytecode": ROOT / "crates/nux-luau-bytecode",
+    "nux-luau-ast": ROOT / "crates/nux-luau-ast",
+    "nux-luau-compiler": ROOT / "crates/nux-luau-compiler",
+    "nux-luau-vm": ROOT / "crates/nux-luau-vm",
+    "nux-scripting": ROOT / "crates/nux-scripting",
+}
 
 
 def excluded_tests():
@@ -68,8 +75,20 @@ def main():
     for name in tests:
         skips += ["--skip", name]
     results = {
-        "abort suites": run("abort suites (nux-luau-vm, nux-scripting)",
-                            ["-p", "nux-luau-vm", "-p", "nux-scripting", "--", *skips], abort=True),
+        "abort suites": run(
+            "abort suites (nux-luau-{common,bytecode,ast,compiler,vm}, nux-scripting)",
+            [
+                "-p", "nux-luau-common",
+                "-p", "nux-luau-bytecode",
+                "-p", "nux-luau-ast",
+                "-p", "nux-luau-compiler",
+                "-p", "nux-luau-vm",
+                "-p", "nux-scripting",
+                "--",
+                *skips,
+            ],
+            abort=True,
+        ),
         "abort corpus": run("hostile corpus, panic=abort",
                             ["-p", "nux-scripting", "--test", "hostile_corpus", "--", "--nocapture"], abort=True),
         "unwind corpus": run("hostile corpus, panic=unwind",

@@ -1,31 +1,27 @@
-use crate::records::bc_block::BcBlock;
-use crate::records::bc_inst::BcInst;
 use crate::records::bc_inst_helper::BcInstHelper;
-use crate::records::bc_ref::BcRef;
+use crate::records::bc_op::BcOp;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl BcInstHelper<'_> {
-    pub fn insert_before(&mut self, op: BcRef<'_, BcInst>) {
-        let op_block = unsafe { (*op.operator_arrow()).block };
+    pub fn insert_before(&mut self, target_op: BcOp) {
+        let Some(op_block) = self
+            .graph
+            .instructions
+            .get(target_op.index as usize)
+            .map(|inst| inst.block)
+        else {
+            LUAU_ASSERT!(false);
+            return;
+        };
 
-        // inst->block = op->block;
-        unsafe {
-            (*self.inst.operator_arrow()).block = op_block;
-        }
+        self.operator_deref_mut().block = op_block;
 
-        // BcRef<BcBlock> block = graph.block(op->block);
-        let block_ref = self.graph.block(op_block);
-        let block: &mut BcBlock = unsafe { &mut *block_ref.operator_arrow() };
-
-        // auto it = std::find(block->ops.begin(), block->ops.end(), op.op);
-        let it = block.ops.iter().position(|&x| x == op.op);
-
-        // LUAU_ASSERT(it != block->ops.end());
+        let self_op = self.op;
+        let block = self.graph.block_op(op_block);
+        let it = block.ops.iter().position(|&x| x == target_op);
         LUAU_ASSERT!(it.is_some());
-
-        // block->ops.insert(it, inst.op);
         if let Some(index) = it {
-            block.ops.insert(index, self.inst.op);
+            block.ops.insert(index, self_op);
         }
     }
 }

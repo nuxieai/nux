@@ -17,7 +17,9 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
                     continue;
                 }
                 let (phis, ops, successors) = {
-                    let block = &self.func().blocks[block_op.index as usize];
+                    let Some(block) = self.func().blocks.get(block_op.index as usize) else {
+                        continue;
+                    };
                     (
                         block.phis.clone(),
                         block.ops.clone(),

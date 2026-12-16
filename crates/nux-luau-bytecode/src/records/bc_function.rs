@@ -16,7 +16,7 @@ use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 
 pub type VmConst = BcVmConst;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BcFunction {
     pub maxstacksize: u8,
     pub numparams: u8,
@@ -47,35 +47,4 @@ pub struct BcFunction {
     pub locals: Vec<DebugLocal>,
 
     pub regs: RegMap,
-}
-
-impl Default for BcFunction {
-    fn default() -> Self {
-        Self {
-            maxstacksize: 0,
-            numparams: 0,
-            nups: 0,
-            is_vararg: false,
-            flags: 0,
-            blocks: Vec::new(),
-            instructions: Vec::new(),
-            constants: Vec::new(),
-            immediates: Vec::new(),
-            phis: Vec::new(),
-            projections: Vec::new(),
-            table_shapes: Vec::new(),
-            class_shapes: Vec::new(),
-            entry_block: BcOp::new(),
-            exit_block: BcOp::new(),
-            type_info: Vec::new(),
-            upvalue_types: Vec::new(),
-            local_types: Vec::new(),
-            protos: Vec::new(),
-            debugname: Arc::default(),
-            linedefined: 0,
-            upvalue_names: Vec::new(),
-            locals: Vec::new(),
-            regs: RegMap::default(),
-        }
-    }
 }

@@ -4,11 +4,10 @@ use core::ffi::c_char;
 
 #[allow(non_snake_case)]
 pub fn cstring_c_char(v: *const c_char) -> Constant {
-    let mut len = 0;
-    unsafe {
-        while *v.add(len) != 0 {
-            len += 1;
-        }
-    }
+    let len = if v.is_null() {
+        0
+    } else {
+        unsafe { core::ffi::CStr::from_ptr(v).to_bytes().len() }
+    };
     cstring_c_char_usize(v, len)
 }

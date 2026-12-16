@@ -13,7 +13,8 @@ use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
-impl<'a> TypeMapVisitor<'a> {
+impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         function_types: &'a mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
         local_types: &'a mut DenseHashMap<*mut AstLocal, LuauBytecodeType>,
@@ -24,7 +25,7 @@ impl<'a> TypeMapVisitor<'a> {
         builtin_calls: &'a DenseHashMap<*mut AstExprCall, i32>,
         globals: &'a DenseHashMap<AstName, Global>,
         library_member_type_cb: LibraryMemberTypeCallback,
-        bytecode: &'a mut BytecodeBuilder,
+        bytecode: &'a mut BytecodeBuilder<'enc>,
     ) -> Self {
         Self {
             function_types,

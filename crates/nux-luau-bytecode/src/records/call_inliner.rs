@@ -1,6 +1,4 @@
-use crate::records::bc_call_fb::BcCallFB;
 use crate::records::bc_function::BcFunction;
-use crate::records::bc_move::BcMove;
 use crate::records::bc_op::BcOp;
 use crate::records::bc_op_hash::BcOpHash;
 use crate::type_aliases::reg::Reg;
@@ -12,7 +10,7 @@ use nux_luau_common::records::dense_hash_set::DenseHashSet;
 pub struct CallInliner<'a> {
     pub(crate) caller: &'a mut BcFunction,
     pub(crate) target: &'a mut BcFunction,
-    pub(crate) call: BcCallFB<'a>,
+    pub(crate) call_op: BcOp,
     pub(crate) call_params: Vec<BcOp>,
     pub(crate) target_reg: Reg,
     pub(crate) caller_fb_vec_size: u32,

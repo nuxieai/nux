@@ -6,7 +6,7 @@ use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_type::AstType;
 use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction;
 
-pub fn visit_ast_expr_call(this: &mut TypeMapVisitor<'_>, node: *mut AstExprCall) -> bool {
+pub fn visit_ast_expr_call(this: &mut TypeMapVisitor<'_, '_>, node: *mut AstExprCall) -> bool {
     unsafe {
         if node.is_null() {
             return true;
@@ -16,7 +16,12 @@ pub fn visit_ast_expr_call(this: &mut TypeMapVisitor<'_>, node: *mut AstExprCall
         let builtin_calls_entry = this.builtin_calls.find(&node);
 
         if let Some(&bfid) = builtin_calls_entry {
-            let builtin = core::mem::transmute::<u8, LuauBuiltinFunction>(bfid as u8);
+            let Some(builtin) = u8::try_from(bfid)
+                .ok()
+                .and_then(LuauBuiltinFunction::from_u8)
+            else {
+                return true;
+            };
             match builtin {
                 LuauBuiltinFunction::LBF_NONE
                 | LuauBuiltinFunction::LBF_ASSERT
@@ -234,7 +239,7 @@ pub fn visit_ast_expr_call(this: &mut TypeMapVisitor<'_>, node: *mut AstExprCall
     true
 }
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_expr_call(&mut self, node: *mut AstExprCall) -> bool {
         visit_ast_expr_call(self, node)
     }

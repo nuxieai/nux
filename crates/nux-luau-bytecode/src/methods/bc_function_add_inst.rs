@@ -15,6 +15,9 @@ impl BcFunction {
             useCount: 0,
             line: 0,
         });
-        BcOp::bc_op_bc_op_kind_u32(BcOpKind::Inst, (self.instructions.len() - 1) as u32)
+        BcOp::bc_op_bc_op_kind_u32(
+            BcOpKind::Inst,
+            self.instructions.len().saturating_sub(1) as u32,
+        )
     }
 }

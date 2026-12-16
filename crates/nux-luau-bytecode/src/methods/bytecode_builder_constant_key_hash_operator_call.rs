@@ -6,39 +6,34 @@ use crate::records::constant_key_hash::ConstantKeyHash;
 impl ConstantKeyHash {
     pub fn call(&self, key: &ConstantKey) -> usize {
         if key.r#type == Type::Type_Vectorf {
-            let mut i = [0u32; 4];
-            // Safety: ConstantKey.value and ConstantKey.extra1 are contiguous u64 fields.
-            // [u32; 4] is also 16 bytes.
-            unsafe {
-                let src_ptr = &key.value as *const u64 as *const u8;
-                core::ptr::copy_nonoverlapping(src_ptr, i.as_mut_ptr() as *mut u8, 16);
-            }
+            let mut i0 = key.value as u32;
+            let mut i1 = (key.value >> 32) as u32;
+            let mut i2 = key.extra1 as u32;
+            let mut i3 = (key.extra1 >> 32) as u32;
 
             // scramble bits to make sure that integer coordinates have entropy in lower bits
-            i[0] ^= i[0] >> 17;
-            i[1] ^= i[1] >> 17;
-            i[2] ^= i[2] >> 17;
-            i[3] ^= i[3] >> 17;
+            i0 ^= i0 >> 17;
+            i1 ^= i1 >> 17;
+            i2 ^= i2 >> 17;
+            i3 ^= i3 >> 17;
 
             // Optimized Spatial Hashing for Collision Detection of Deformable Objects
-            let h = (i[0].wrapping_mul(73856093))
-                ^ (i[1].wrapping_mul(19349663))
-                ^ (i[2].wrapping_mul(83492791))
-                ^ (i[3].wrapping_mul(39916801));
+            let h = i0.wrapping_mul(73856093)
+                ^ i1.wrapping_mul(19349663)
+                ^ i2.wrapping_mul(83492791)
+                ^ i3.wrapping_mul(39916801);
 
             h as usize
         } else if key.r#type == Type::Type_Vectord {
-            let mut i = [key.value, key.extra1, key.extra2, key.extra3];
+            let i0 = key.value ^ (key.value >> 32);
+            let i1 = key.extra1 ^ (key.extra1 >> 32);
+            let i2 = key.extra2 ^ (key.extra2 >> 32);
+            let i3 = key.extra3 ^ (key.extra3 >> 32);
 
-            i[0] ^= i[0] >> 32;
-            i[1] ^= i[1] >> 32;
-            i[2] ^= i[2] >> 32;
-            i[3] ^= i[3] >> 32;
-
-            let h = (i[0].wrapping_mul(73856093) as u32)
-                ^ (i[1].wrapping_mul(19349663) as u32)
-                ^ (i[2].wrapping_mul(83492791) as u32)
-                ^ (i[3].wrapping_mul(39916801) as u32);
+            let h = (i0.wrapping_mul(73856093) as u32)
+                ^ (i1.wrapping_mul(19349663) as u32)
+                ^ (i2.wrapping_mul(83492791) as u32)
+                ^ (i3.wrapping_mul(39916801) as u32);
 
             h as usize
         } else {

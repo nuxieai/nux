@@ -62,7 +62,7 @@ impl BuiltinVisitor {
                     let dot = find_dot(current);
 
                     if !dot.is_null() {
-                        let library_len = (dot as usize) - (current as usize);
+                        let library_len = (dot as usize).saturating_sub(current as usize);
                         let (library, _) = names.get_with_type(current, library_len);
                         let name_ptr = dot.add(1);
                         let name = names.get(name_ptr);
@@ -77,8 +77,11 @@ impl BuiltinVisitor {
                             };
 
                             let bfid = get_builtin_function_id(&builtin, options);
-                            if bfid >= 0 && (bfid as usize) < 256 {
-                                builtin_is_disabled[bfid as usize] = true;
+                            if let Some(slot) = usize::try_from(bfid)
+                                .ok()
+                                .and_then(|i| builtin_is_disabled.get_mut(i))
+                            {
+                                *slot = true;
                             }
                         }
                     } else {
@@ -92,8 +95,11 @@ impl BuiltinVisitor {
                             };
 
                             let bfid = get_builtin_function_id(&builtin, options);
-                            if bfid >= 0 && (bfid as usize) < 256 {
-                                builtin_is_disabled[bfid as usize] = true;
+                            if let Some(slot) = usize::try_from(bfid)
+                                .ok()
+                                .and_then(|i| builtin_is_disabled.get_mut(i))
+                            {
+                                *slot = true;
                             }
                         }
                     }

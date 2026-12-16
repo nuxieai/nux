@@ -8,13 +8,13 @@ macro_rules! JUMP_TO {
         #[allow(non_snake_case)]
         pub(crate) fn $name(
             &self,
-        ) -> crate::records::bc_ref::BcRef<crate::records::bc_block::BcBlock> {
+        ) -> $crate::records::bc_ref::BcRef<$crate::records::bc_block::BcBlock> {
             self.getBlock($idx)
         }
 
         paste::paste! {
             #[allow(non_snake_case)]
-            pub(crate) fn [<set $name>](&mut self, block: crate::records::bc_op::BcOp) {
+            pub(crate) fn [<set $name>](&mut self, block: $crate::records::bc_op::BcOp) {
                 self.setBcOp($idx, block);
             }
         }

@@ -12,6 +12,8 @@ impl<'a> BytecodeGraphParser<'a> {
             return;
         }
         LUAU_ASSERT!(source.is_some());
-        self.func.add_use_inst(inst, source.unwrap());
+        if let Some(src) = source {
+            self.func.add_use_inst(inst, src);
+        }
     }
 }

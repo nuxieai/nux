@@ -4,8 +4,11 @@ use nux_luau_ast::records::ast_stat_for_in::AstStatForIn;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Compiler {
-    pub fn compile_stat_for_in(&mut self, stat: *mut AstStatForIn) {
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn compile_stat_for_in(
+        &mut self,
+        stat: *mut AstStatForIn,
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
             let stat_ref = &*stat;
             let mut rs = self.reg_scope_compiler();
@@ -20,13 +23,14 @@ impl Compiler {
             });
             self.has_loops = true;
 
-            let regs = self.alloc_reg(stat as *mut _, 3);
+            let regs = self.alloc_reg(stat as *mut _, 3)?;
 
-            self.compile_expr_list_temp(&stat_ref.values, regs, 3, true);
+            self.compile_expr_list_temp(&stat_ref.values, regs, 3, true)?;
 
-            let vars = self.alloc_reg(stat as *mut _, core::cmp::max(stat_ref.vars.size as u32, 2));
-            LUAU_ASSERT!(vars == regs + 3);
-            let vars_alloc_pc = (*self.bytecode).get_debug_pc();
+            let vars =
+                self.alloc_reg(stat as *mut _, core::cmp::max(stat_ref.vars.size as u32, 2))?;
+            LUAU_ASSERT!(vars == regs.wrapping_add(3));
+            let vars_alloc_pc = self.bytecode.get_debug_pc();
 
             let mut skip_op = LuauOpcode::LOP_FORGPREP;
 
@@ -71,32 +75,32 @@ impl Compiler {
                 }
             }
 
-            let skip_label = (*self.bytecode).emit_label();
+            let skip_label = self.bytecode.emit_label();
 
-            (*self.bytecode).emit_ad(skip_op, regs, 0);
+            self.bytecode.emit_ad(skip_op, regs, 0);
 
-            let loop_label = (*self.bytecode).emit_label();
+            let loop_label = self.bytecode.emit_label();
 
             for i in 0..stat_ref.vars.size {
                 self.push_local(
-                    *stat_ref.vars.data.add(i as usize),
-                    (vars + i as u8) as u8,
+                    *stat_ref.vars.data.add(i),
+                    vars.wrapping_add(i as u8),
                     vars_alloc_pc,
-                );
+                )?;
             }
 
-            self.compile_stat(stat_ref.body as *mut _);
+            self.compile_stat(stat_ref.body as *mut _)?;
 
             self.close_locals(old_locals);
             self.pop_locals(old_locals);
 
             self.set_debug_line_ast_node(stat as *mut _);
 
-            let cont_label = (*self.bytecode).emit_label();
-            let back_label = (*self.bytecode).emit_label();
+            let cont_label = self.bytecode.emit_label();
+            let back_label = self.bytecode.emit_label();
 
-            (*self.bytecode).emit_ad(LuauOpcode::LOP_FORGLOOP, regs, 0);
-            (*self.bytecode).emit_aux(
+            self.bytecode.emit_ad(LuauOpcode::LOP_FORGLOOP, regs, 0);
+            self.bytecode.emit_aux(
                 if skip_op == LuauOpcode::LOP_FORGPREP_INEXT {
                     0x80000000
                 } else {
@@ -104,12 +108,12 @@ impl Compiler {
                 } | stat_ref.vars.size as u32,
             );
 
-            let end_label = (*self.bytecode).emit_label();
+            let end_label = self.bytecode.emit_label();
 
-            self.patch_jump(stat as *mut _, skip_label, back_label);
-            self.patch_jump(stat as *mut _, back_label, loop_label);
+            self.patch_jump(stat as *mut _, skip_label, back_label)?;
+            self.patch_jump(stat as *mut _, back_label, loop_label)?;
 
-            self.patch_loop_jumps(stat as *mut _, old_jumps, end_label, cont_label);
+            self.patch_loop_jumps(stat as *mut _, old_jumps, end_label, cont_label)?;
             self.loop_jumps.resize(
                 old_jumps,
                 crate::records::loop_jump::LoopJump {
@@ -120,5 +124,7 @@ impl Compiler {
 
             self.loops.pop();
         }
+
+        Ok(())
     }
 }

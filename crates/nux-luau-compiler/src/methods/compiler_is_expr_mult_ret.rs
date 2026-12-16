@@ -6,14 +6,13 @@ use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn is_expr_mult_ret(&mut self, node: *mut AstExpr) -> bool {
         unsafe {
             let expr = nux_luau_ast::rtti::ast_node_as::<AstExprCall>(node as *mut AstNode);
             if expr.is_null() {
-                return nux_luau_ast::rtti::ast_node_as::<AstExprVarargs>(node as *mut AstNode)
-                    .is_null()
-                    == false;
+                return !nux_luau_ast::rtti::ast_node_as::<AstExprVarargs>(node as *mut AstNode)
+                    .is_null();
             }
 
             if self.options.optimization_level <= 1 {
@@ -39,7 +38,7 @@ impl Compiler {
                 self.functions.find(&func)
             };
 
-            if fi.map_or(false, |fi| fi.returns_one) {
+            if fi.is_some_and(|fi| fi.returns_one) {
                 return false;
             }
 

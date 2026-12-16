@@ -9,7 +9,7 @@ impl CstExprTypeAssertion {
             base: CstNode {
                 class_index: <Self as CstNodeClass>::CLASS_INDEX,
             },
-            op_position: op_position,
+            op_position,
         }
     }
 }

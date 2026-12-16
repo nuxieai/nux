@@ -6,7 +6,9 @@ use crate::records::confusable::Confusable;
 #[allow(non_snake_case)]
 pub fn find_confusable(codepoint: u32) -> *const core::ffi::c_char {
     match K_CONFUSABLES.binary_search_by(|probe| probe.codepoint.cmp(&codepoint)) {
-        Ok(index) => K_CONFUSABLES[index].text.as_ptr(),
+        Ok(index) => K_CONFUSABLES
+            .get(index)
+            .map_or(core::ptr::null(), |c| c.text.as_ptr()),
         Err(_) => core::ptr::null(),
     }
 }

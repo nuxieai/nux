@@ -15,6 +15,7 @@ use crate::records::builtin_ast_types::BuiltinAstTypes;
 use crate::records::type_map_visitor::TypeMapVisitor;
 use crate::type_aliases::library_member_type_callback::LibraryMemberTypeCallback;
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_type_map(
     function_types: &mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
     local_types: &mut DenseHashMap<*mut AstLocal, LuauBytecodeType>,
@@ -26,7 +27,7 @@ pub fn build_type_map(
     builtin_calls: &DenseHashMap<*mut AstExprCall, i32>,
     globals: &DenseHashMap<AstName, Global>,
     library_member_type_cb: LibraryMemberTypeCallback,
-    bytecode: &mut BytecodeBuilder,
+    bytecode: &mut BytecodeBuilder<'_>,
 ) {
     let mut visitor = TypeMapVisitor::new(
         function_types,

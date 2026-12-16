@@ -22,56 +22,64 @@ pub fn deprecated_args_validator(
         )];
     }
 
-    let first_arg = unsafe { *args.as_slice().get_unchecked(0) };
+    let Some(&first_arg) = args.as_slice().first() else {
+        return Vec::new();
+    };
+    let Some(first_expr) = (unsafe { first_arg.as_ref() }) else {
+        return Vec::new();
+    };
 
-    if !crate::rtti::ast_node_is::<AstExprTable>(unsafe {
-        &*(first_arg as *mut crate::records::ast_node::AstNode)
-    }) {
+    if !crate::rtti::ast_node_is::<AstExprTable>(&first_expr.base) {
         return vec![(
-            unsafe { (*first_arg).base.location },
+            first_expr.base.location,
             String::from("Unknown argument type for @deprecated"),
         )];
     }
 
-    let table = unsafe {
+    let Some(table) = (unsafe {
         crate::rtti::ast_node_as::<AstExprTable>(
             first_arg as *mut crate::records::ast_node::AstNode,
         )
+        .as_ref()
+    }) else {
+        return Vec::new();
     };
     let mut errors = Vec::new();
 
-    for item in unsafe { (*table).items.iter() } {
+    for item in table.items.iter() {
         if item.kind == ItemKind::Record {
-            let key_expr = unsafe {
+            let Some(key_expr) = (unsafe {
                 crate::rtti::ast_node_as::<AstExprConstantString>(
                     item.key as *mut crate::records::ast_node::AstNode,
                 )
+                .as_ref()
+            }) else {
+                continue;
             };
-            let key_string_array = unsafe { (*key_expr).value };
-            let key = String::from_iter(key_string_array.iter().map(|&c| c as u8 as char));
+            let key = String::from_iter(key_expr.value.iter().map(|&c| c as u8 as char));
 
             if key != "use" && key != "reason" {
                 errors.push((
-                    unsafe { (*item.key).base.location },
+                    key_expr.base.base.location,
                     format(format_args!(
                         "Unknown argument '{}' for @deprecated. Only string constants for 'use' and 'reason' are allowed",
                         key
                     )),
                 ));
-            } else if !crate::rtti::ast_node_is::<AstExprConstantString>(unsafe {
-                &*(item.value as *mut crate::records::ast_node::AstNode)
-            }) {
-                errors.push((
-                    unsafe { (*item.value).base.location },
-                    format(format_args!(
-                        "Only constant string allowed as value for '{}'",
-                        key
-                    )),
-                ));
+            } else if let Some(val_expr) = unsafe { item.value.as_ref() } {
+                if !crate::rtti::ast_node_is::<AstExprConstantString>(&val_expr.base) {
+                    errors.push((
+                        val_expr.base.location,
+                        format(format_args!(
+                            "Only constant string allowed as value for '{}'",
+                            key
+                        )),
+                    ));
+                }
             }
-        } else {
+        } else if let Some(val_expr) = unsafe { item.value.as_ref() } {
             errors.push((
-                unsafe { (*item.value).base.location },
+                val_expr.base.location,
                 String::from(
                     "Only constants keys 'use' and 'reason' are allowed for @deprecated attribute",
                 ),

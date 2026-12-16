@@ -6,9 +6,7 @@ impl Parser {
     pub fn restore_locals(&mut self, offset: u32) {
         let offset = offset as usize;
 
-        for i in (offset + 1..=self.local_stack.len()).rev() {
-            let l_ptr = self.local_stack[i - 1];
-
+        for &l_ptr in self.local_stack.get(offset..).unwrap_or(&[]).iter().rev() {
             // Safety: local_stack holds live arena pointers; `l` borrows the arena,
             // not `self`, so the local_map mutation below does not alias it.
             let l = unsafe { &*l_ptr };

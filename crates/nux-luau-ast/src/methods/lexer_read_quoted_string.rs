@@ -31,7 +31,7 @@ impl Lexer {
             Location::new(start, self.position()),
             Type::QuotedString,
             unsafe { self.buffer.add(start_offset as usize) },
-            (self.offset - start_offset - 1) as usize,
+            self.offset.saturating_sub(start_offset).saturating_sub(1) as usize,
         )
     }
 }

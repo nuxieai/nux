@@ -10,7 +10,7 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 fn format_escaped_bytes(result: &mut String, bytes: &[u8]) {
     for &b in bytes {
-        if b < b' ' || b >= 0x7f {
+        if !(b' '..0x7f).contains(&b) {
             formatAppend(result, format_args!("\\x{:02X}", b));
         } else {
             formatAppend(result, format_args!("{}", b as char));
@@ -26,10 +26,15 @@ fn format_utf8_or_escaped(result: &mut String, bytes: &[u8]) {
     }
 }
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn dump_constant(&self, result: &mut String, k: i32, detailed: bool) {
-        LUAU_ASSERT!((k as u32) < self.constants.len() as u32);
-        let data = &self.constants[k as usize];
+        let Some(data) = usize::try_from(k)
+            .ok()
+            .and_then(|idx| self.constants.get(idx))
+        else {
+            LUAU_ASSERT!(false);
+            return;
+        };
 
         match data.r#type {
             Type::Type_Nil => formatAppend(result, format_args!("nil")),
@@ -52,15 +57,15 @@ impl BytecodeBuilder {
                 formatAppend(result, format_args!("{}", data.value.as_integer64()))
             }
             Type::Type_Vectorf => {
-                let v = data.value.as_vectorf();
-                if v[3] == 0.0 {
+                let [v0, v1, v2, v3] = data.value.as_vectorf();
+                if v3 == 0.0 {
                     formatAppend(
                         result,
                         format_args!(
                             "{}, {}, {}",
-                            format_g(v[0] as f64, 9),
-                            format_g(v[1] as f64, 9),
-                            format_g(v[2] as f64, 9)
+                            format_g(v0 as f64, 9),
+                            format_g(v1 as f64, 9),
+                            format_g(v2 as f64, 9)
                         ),
                     );
                 } else {
@@ -68,25 +73,25 @@ impl BytecodeBuilder {
                         result,
                         format_args!(
                             "{}, {}, {}, {}",
-                            format_g(v[0] as f64, 9),
-                            format_g(v[1] as f64, 9),
-                            format_g(v[2] as f64, 9),
-                            format_g(v[3] as f64, 9)
+                            format_g(v0 as f64, 9),
+                            format_g(v1 as f64, 9),
+                            format_g(v2 as f64, 9),
+                            format_g(v3 as f64, 9)
                         ),
                     );
                 }
             }
             Type::Type_Vectord => {
-                let v = data.value.as_vectord();
+                let [v0, v1, v2, v3] = data.value.as_vectord();
                 if nux_luau_common::FFlag::LuauCompileEmitVectorDouble.get() {
-                    if v[3] == 0.0 {
+                    if v3 == 0.0 {
                         formatAppend(
                             result,
                             format_args!(
                                 "{}, {}, {}",
-                                format_g(v[0], 17),
-                                format_g(v[1], 17),
-                                format_g(v[2], 17)
+                                format_g(v0, 17),
+                                format_g(v1, 17),
+                                format_g(v2, 17)
                             ),
                         );
                     } else {
@@ -94,53 +99,56 @@ impl BytecodeBuilder {
                             result,
                             format_args!(
                                 "{}, {}, {}, {}",
-                                format_g(v[0], 17),
-                                format_g(v[1], 17),
-                                format_g(v[2], 17),
-                                format_g(v[3], 17)
+                                format_g(v0, 17),
+                                format_g(v1, 17),
+                                format_g(v2, 17),
+                                format_g(v3, 17)
                             ),
                         );
                     }
+                } else if v3 as f32 == 0.0 {
+                    formatAppend(
+                        result,
+                        format_args!(
+                            "{}, {}, {}",
+                            format_g(v0 as f32 as f64, 9),
+                            format_g(v1 as f32 as f64, 9),
+                            format_g(v2 as f32 as f64, 9)
+                        ),
+                    );
                 } else {
-                    if v[3] as f32 == 0.0 {
-                        formatAppend(
-                            result,
-                            format_args!(
-                                "{}, {}, {}",
-                                format_g(v[0] as f32 as f64, 9),
-                                format_g(v[1] as f32 as f64, 9),
-                                format_g(v[2] as f32 as f64, 9)
-                            ),
-                        );
-                    } else {
-                        formatAppend(
-                            result,
-                            format_args!(
-                                "{}, {}, {}, {}",
-                                format_g(v[0] as f32 as f64, 9),
-                                format_g(v[1] as f32 as f64, 9),
-                                format_g(v[2] as f32 as f64, 9),
-                                format_g(v[3] as f32 as f64, 9)
-                            ),
-                        );
-                    }
+                    formatAppend(
+                        result,
+                        format_args!(
+                            "{}, {}, {}, {}",
+                            format_g(v0 as f32 as f64, 9),
+                            format_g(v1 as f32 as f64, 9),
+                            format_g(v2 as f32 as f64, 9),
+                            format_g(v3 as f32 as f64, 9)
+                        ),
+                    );
                 }
             }
             Type::Type_String => {
                 let str_idx = data.value.as_string();
-                let str = &self.debug_strings[str_idx as usize - 1];
-                let bytes = str.as_bytes();
+                let Some(s) = (str_idx as usize)
+                    .checked_sub(1)
+                    .and_then(|idx| self.debug_strings.get(idx))
+                else {
+                    return;
+                };
+                let bytes = s.as_bytes();
                 if printableStringConstant(bytes) {
                     if let Ok(text) = core::str::from_utf8(bytes) {
-                        if str.length < 32 {
-                            formatAppend(result, format_args!("'{:.*}'", str.length, text));
+                        if s.len() < 32 {
+                            formatAppend(result, format_args!("'{:.*}'", s.len(), text));
                         } else {
                             formatAppend(result, format_args!("'{:.*}'...", 32, text));
                         }
                     } else {
                         formatAppend(result, format_args!("'"));
                         format_escaped_bytes(result, bytes.get(..32).unwrap_or(bytes));
-                        if str.length >= 32 {
+                        if s.len() >= 32 {
                             formatAppend(result, format_args!("'..."));
                         } else {
                             formatAppend(result, format_args!("'"));
@@ -149,7 +157,7 @@ impl BytecodeBuilder {
                 } else {
                     formatAppend(result, format_args!("'"));
                     format_escaped_bytes(result, bytes.get(..32).unwrap_or(bytes));
-                    if str.length >= 32 {
+                    if s.len() >= 32 {
                         formatAppend(result, format_args!("'..."));
                     } else {
                         formatAppend(result, format_args!("'"));
@@ -166,86 +174,106 @@ impl BytecodeBuilder {
                     &mut id1,
                     &mut id2,
                 );
-                if count > 0 {
-                    let id = self.constants[id0 as usize];
+                let ids = [id0, id1, id2];
+                for (part_idx, &id_val) in ids
+                    .iter()
+                    .take(usize::try_from(count).unwrap_or(0))
+                    .enumerate()
+                {
+                    let Some(&id) = usize::try_from(id_val)
+                        .ok()
+                        .and_then(|i| self.constants.get(i))
+                    else {
+                        break;
+                    };
                     let id_str = id.value.as_string();
                     LUAU_ASSERT!(
                         id.r#type == Type::Type_String
                             && id_str as usize <= self.debug_strings.len()
                     );
-                    let str = &self.debug_strings[id_str as usize - 1];
-                    format_utf8_or_escaped(result, str.as_bytes());
-
-                    if count > 1 {
-                        let id = self.constants[id1 as usize];
-                        let id_str = id.value.as_string();
-                        LUAU_ASSERT!(
-                            id.r#type == Type::Type_String
-                                && id_str as usize <= self.debug_strings.len()
-                        );
-                        let str = &self.debug_strings[id_str as usize - 1];
+                    let Some(s) = (id_str as usize)
+                        .checked_sub(1)
+                        .and_then(|i| self.debug_strings.get(i))
+                    else {
+                        break;
+                    };
+                    if part_idx > 0 {
                         formatAppend(result, format_args!("."));
-                        format_utf8_or_escaped(result, str.as_bytes());
                     }
-
-                    if count > 2 {
-                        let id = self.constants[id2 as usize];
-                        let id_str = id.value.as_string();
-                        LUAU_ASSERT!(
-                            id.r#type == Type::Type_String
-                                && id_str as usize <= self.debug_strings.len()
-                        );
-                        let str = &self.debug_strings[id_str as usize - 1];
-                        formatAppend(result, format_args!("."));
-                        format_utf8_or_escaped(result, str.as_bytes());
-                    }
+                    format_utf8_or_escaped(result, s.as_bytes());
                 }
             }
             Type::Type_Table => {
                 if detailed {
-                    let shape = &self.table_shapes[data.value.as_table() as usize];
+                    let Some(shape) = self.table_shapes.get(data.value.as_table() as usize) else {
+                        return;
+                    };
                     let sizenode = if shape.length > 0 {
-                        1u32 << (ceillog_2(shape.length as i32) as u32)
+                        1u32.checked_shl(ceillog_2(shape.length as i32) as u32)
+                            .unwrap_or(0)
                     } else {
                         0u32
                     };
-                    let mask = if sizenode > 0 { sizenode - 1 } else { 0u32 };
+                    let mask = sizenode.saturating_sub(1);
 
-                    let mut slots = vec![0u32; shape.length as usize];
+                    let shape_len = (shape.length as usize).min(shape.keys.len());
+                    let mut slots = vec![0u32; shape_len];
                     let mut slot_owner = vec![!0u32; sizenode as usize];
 
-                    for i in 0..shape.length as usize {
-                        let key_const = &self.constants[shape.keys[i] as usize];
+                    for (i, slot_entry) in slots.iter_mut().enumerate() {
+                        let Some(&key_id) = shape.keys.get(i) else {
+                            break;
+                        };
+                        let Some(key_const) = usize::try_from(key_id)
+                            .ok()
+                            .and_then(|idx| self.constants.get(idx))
+                        else {
+                            continue;
+                        };
                         let key_str = key_const.value.as_string();
                         LUAU_ASSERT!(key_const.r#type == Type::Type_String && key_str != 0);
-                        let str = &self.debug_strings[key_str as usize - 1];
-                        let hash = bytecode_builder_get_string_hash(*str);
-                        slots[i] = hash & mask;
+                        let Some(s) = (key_str as usize)
+                            .checked_sub(1)
+                            .and_then(|idx| self.debug_strings.get(idx))
+                        else {
+                            continue;
+                        };
+                        let hash = bytecode_builder_get_string_hash(s);
+                        let slot = hash & mask;
+                        *slot_entry = slot;
 
-                        if slot_owner[slots[i] as usize] == !0u32 {
-                            slot_owner[slots[i] as usize] = i as u32;
+                        if let Some(owner) = slot_owner.get_mut(slot as usize) {
+                            if *owner == !0u32 {
+                                *owner = i as u32;
+                            }
                         }
                     }
 
                     formatAppend(result, format_args!("{{"));
 
-                    for i in 0..shape.length as usize {
+                    for (i, &slot) in slots.iter().enumerate() {
                         if i > 0 {
                             formatAppend(result, format_args!(", "));
                         }
 
                         formatAppend(result, format_args!("["));
-                        self.dump_constant(result, shape.keys[i], false);
+                        if let Some(&key_id) = shape.keys.get(i) {
+                            self.dump_constant(result, key_id, false);
+                        }
                         formatAppend(result, format_args!("]"));
 
-                        if shape.hasConstants && shape.constants[i] != -1 {
-                            formatAppend(result, format_args!(" = "));
-                            self.dump_constant(result, shape.constants[i], false);
+                        if shape.hasConstants {
+                            if let Some(&const_id) = shape.constants.get(i) {
+                                if const_id != -1 {
+                                    formatAppend(result, format_args!(" = "));
+                                    self.dump_constant(result, const_id, false);
+                                }
+                            }
                         }
 
-                        formatAppend(result, format_args!(" #{}", slots[i]));
+                        formatAppend(result, format_args!(" #{}", slot));
 
-                        if slot_owner[slots[i] as usize] != i as u32 {
+                        if slot_owner.get(slot as usize).copied() != Some(i as u32) {
                             formatAppend(result, format_args!(" (conflict)"));
                         }
                     }
@@ -256,7 +284,9 @@ impl BytecodeBuilder {
                 }
             }
             Type::Type_Closure => {
-                let func = &self.functions[data.value.as_closure() as usize];
+                let Some(func) = self.functions.get(data.value.as_closure() as usize) else {
+                    return;
+                };
                 if detailed {
                     if !func.dumpname.is_empty() {
                         formatAppend(result, format_args!("function {}", func.dumpname));
@@ -268,15 +298,27 @@ impl BytecodeBuilder {
                 }
             }
             Type::Type_ClassShape => {
-                let cs = &self.class_shapes[data.value.as_class_shape() as usize];
-                let class_name_const = &self.constants[cs.className as usize];
+                let Some(cs) = self.class_shapes.get(data.value.as_class_shape() as usize) else {
+                    return;
+                };
+                let Some(class_name_const) = usize::try_from(cs.className)
+                    .ok()
+                    .and_then(|idx| self.constants.get(idx))
+                else {
+                    return;
+                };
                 let class_name_str = class_name_const.value.as_string();
                 LUAU_ASSERT!(
                     class_name_const.r#type == Type::Type_String
                         && class_name_str as usize <= self.debug_strings.len()
                 );
-                let str = &self.debug_strings[class_name_str as usize - 1];
-                let bytes = str.as_bytes();
+                let Some(s) = (class_name_str as usize)
+                    .checked_sub(1)
+                    .and_then(|idx| self.debug_strings.get(idx))
+                else {
+                    return;
+                };
+                let bytes = s.as_bytes();
                 LUAU_ASSERT!(printableStringConstant(bytes));
                 formatAppend(result, format_args!("class "));
                 format_utf8_or_escaped(result, bytes);

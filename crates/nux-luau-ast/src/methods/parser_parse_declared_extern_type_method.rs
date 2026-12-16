@@ -28,12 +28,12 @@ impl Parser {
     pub fn parse_declared_extern_type_method(
         &mut self,
         attributes: &AstArray<*mut AstAttr>,
-    ) -> AstDeclaredExternTypeProperty {
+    ) -> Result<AstDeclaredExternTypeProperty, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
 
         self.next_lexeme();
 
-        let fn_name = self.parse_name("function name");
+        let fn_name = self.parse_name("function name")?;
 
         // TODO: generic method declarations CLI-39909
         let generics: AstArray<*mut AstGenericType> = AstArray {
@@ -46,7 +46,7 @@ impl Parser {
         };
 
         let match_paren = *self.lexer.current();
-        self.expect_and_consume_char('(', "function parameter list start");
+        self.expect_and_consume_char('(', "function parameter list start")?;
 
         let mut args = TempVector::new(&mut self.scratch_binding);
 
@@ -60,14 +60,14 @@ impl Parser {
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 false,
-            );
+            )?;
             vararg = v;
             vararg_annotation = va;
         }
 
-        self.expect_match_and_consume(')', &MatchLexeme::new(&match_paren), false);
+        self.expect_match_and_consume(')', &MatchLexeme::new(&match_paren), false)?;
 
-        let mut ret_types = self.parse_optional_return_type(None);
+        let mut ret_types = self.parse_optional_return_type(None)?;
         if ret_types.is_null() {
             let loc = self.lexer.current().location;
             let type_list = AstTypeList {
@@ -77,8 +77,7 @@ impl Parser {
                 },
                 tail_type: core::ptr::null_mut(),
             };
-            ret_types = unsafe { (*self.allocator).alloc(AstTypePackExplicit::new(loc, type_list)) }
-                as *mut AstTypePack;
+            ret_types = self.alloc(AstTypePackExplicit::new(loc, type_list)) as *mut AstTypePack;
         }
         let end = *self.lexer.previous_location();
 
@@ -100,15 +99,15 @@ impl Parser {
                     size: 0,
                 },
                 format_args!("'self' must be present as the unannotated first parameter"),
-            );
-            return AstDeclaredExternTypeProperty {
+            )?;
+            return Ok(AstDeclaredExternTypeProperty {
                 name: fn_name.name,
                 name_location: fn_name.location,
                 ty: err as *mut AstType,
                 is_method: true,
                 location: Location::default(),
                 access: AstTableAccess::ReadWrite,
-            };
+            });
         }
 
         // Skip the first index ('self').
@@ -130,7 +129,7 @@ impl Parser {
                         size: 0,
                     },
                     format_args!("All declaration parameters aside from 'self' must be annotated"),
-                );
+                )?;
                 vars.push_back(err as *mut AstType);
             }
         }
@@ -139,7 +138,7 @@ impl Parser {
             self.report(
                 start,
                 format_args!("All declaration parameters aside from 'self' must be annotated"),
-            );
+            )?;
         }
 
         let arg_types = AstTypeList {
@@ -148,8 +147,7 @@ impl Parser {
         };
         let arg_names = self.copy_temp_vector_t(&var_names);
 
-        let fn_type = unsafe {
-            (*self.allocator).alloc(AstTypeFunction::ast_type_function_location_ast_array_ast_attr_ast_array_ast_generic_type_ast_array_ast_generic_type_pack_ast_type_list_ast_array_optional_ast_argument_name_ast_type_pack(
+        let fn_type = self.alloc(AstTypeFunction::ast_type_function_location_ast_array_ast_attr_ast_array_ast_generic_type_ast_array_ast_generic_type_pack_ast_type_list_ast_array_optional_ast_argument_name_ast_type_pack(
                 Location::new(start.begin, end.end),
                 *attributes,
                 generics,
@@ -157,16 +155,15 @@ impl Parser {
                 arg_types,
                 arg_names,
                 ret_types,
-            )) as *mut AstType
-        };
+            )) as *mut AstType;
 
-        AstDeclaredExternTypeProperty {
+        Ok(AstDeclaredExternTypeProperty {
             name: fn_name.name,
             name_location: fn_name.location,
             ty: fn_type,
             is_method: true,
             location: Location::new(start.begin, end.end),
             access: AstTableAccess::ReadWrite,
-        }
+        })
     }
 }

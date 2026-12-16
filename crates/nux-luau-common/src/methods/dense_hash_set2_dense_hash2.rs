@@ -27,13 +27,17 @@ where
     pub fn insert(&mut self, key: K) -> &K {
         self.impl_.rehash_if_full(&key);
         let bucket = self.impl_.insert_unsafe(key);
-        self.impl_.data[bucket].as_ref().expect("occupied bucket")
+        self.impl_
+            .data
+            .get(bucket)
+            .and_then(Option::as_ref)
+            .expect("occupied bucket")
     }
 
     pub fn find(&self, key: &K) -> Option<&K> {
         self.impl_
             .find(key)
-            .map(|bucket| self.impl_.data[bucket].as_ref().expect("occupied bucket"))
+            .and_then(|bucket| self.impl_.data.get(bucket).and_then(Option::as_ref))
     }
 
     pub fn contains(&self, key: &K) -> bool {

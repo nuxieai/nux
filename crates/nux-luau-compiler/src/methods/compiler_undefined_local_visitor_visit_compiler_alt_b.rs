@@ -2,17 +2,18 @@ use crate::records::undefined_local_visitor::UndefinedLocalVisitor;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl UndefinedLocalVisitor {
+impl UndefinedLocalVisitor<'_, '_, '_> {
     pub fn visit_ast_expr_function(&mut self, node: *mut AstExprFunction) -> bool {
         unsafe {
-            let f = (*self.self_).functions.find(&node);
-            LUAU_ASSERT!(f.is_some());
-            let f = f.unwrap();
+            let Some(f) = self.self_.functions.find(&node) else {
+                LUAU_ASSERT!(false);
+                return false;
+            };
 
             for uv in &f.upvals {
                 LUAU_ASSERT!((*(*uv)).function_depth < (*node).function_depth);
 
-                if (*(*uv)).function_depth == (*node).function_depth - 1 {
+                if (*(*uv)).function_depth == (*node).function_depth.saturating_sub(1) {
                     self.check(*uv);
                 }
             }

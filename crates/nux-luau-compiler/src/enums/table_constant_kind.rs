@@ -1,14 +1,9 @@
 #[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TableConstantKind {
+    #[default]
     ConstantTable,
     NotConstant,
-}
-
-impl Default for TableConstantKind {
-    fn default() -> Self {
-        Self::ConstantTable
-    }
 }
 
 impl nux_luau_common::records::dense_hash_table::DenseDefault for TableConstantKind {

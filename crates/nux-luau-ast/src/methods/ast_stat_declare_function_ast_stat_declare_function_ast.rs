@@ -12,6 +12,7 @@ use crate::rtti::AstNodeClass;
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 
 impl AstStatDeclareFunction {
+    #[allow(clippy::too_many_arguments)]
     pub fn new_simple(
         location: Location,
         name: AstName,
@@ -47,6 +48,7 @@ impl AstStatDeclareFunction {
 }
 
 #[allow(non_snake_case)]
+#[allow(clippy::too_many_arguments)]
 pub fn ast_stat_declare_function_location_ast_name_location_ast_array_ast_generic_type_ast_array_ast_generic_type_pack_ast_type_list_ast_array_ast_argument_name_bool_location_ast_type_pack(
     location: Location,
     name: AstName,

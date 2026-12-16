@@ -8,17 +8,17 @@ impl Parser {
         value: char,
         begin: &MatchLexeme,
         search_for_missing: bool,
-    ) -> bool {
+    ) -> Result<bool, crate::records::parser::ParseAbort> {
         let r#type = Type(value as i32);
 
-        if self.lexer.current().r#type != r#type {
-            self.expect_match_and_consume_fail(r#type, begin, None);
+        Ok(if self.lexer.current().r#type != r#type {
+            self.expect_match_and_consume_fail(r#type, begin, None)?;
 
             self.expect_match_and_consume_recover(value, begin, search_for_missing)
         } else {
             self.next_lexeme();
 
             true
-        }
+        })
     }
 }

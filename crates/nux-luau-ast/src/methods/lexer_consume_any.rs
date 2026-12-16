@@ -7,11 +7,11 @@ impl Lexer {
         unsafe {
             let ch = *self.buffer.add(self.offset as usize) as u8 as char;
             if is_newline(ch) {
-                self.line += 1;
-                self.line_offset = self.offset + 1;
+                self.line = self.line.saturating_add(1);
+                self.line_offset = self.offset.saturating_add(1);
             }
         }
 
-        self.offset += 1;
+        self.offset = self.offset.saturating_add(1);
     }
 }

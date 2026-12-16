@@ -33,17 +33,21 @@ impl Parser {
                     let text_ptr = lexeme.data.as_data() as *const u8;
                     if *text_ptr == b'!' {
                         let mut end = lexeme.get_length();
-                        while end > 0 && is_space(*text_ptr.add(end as usize - 1) as char) {
-                            end -= 1;
+                        while end > 0
+                            && is_space(*text_ptr.add((end as usize).saturating_sub(1)) as char)
+                        {
+                            end = end.saturating_sub(1);
                         }
 
                         // A byte source (`Parser::parse_bytes`) may hold any
                         // byte here; directives are ASCII, so a lossy copy
                         // keeps them and never builds an invalid `str`.
-                        let content = alloc::string::String::from_utf8_lossy(
-                            core::slice::from_raw_parts(text_ptr.add(1), (end - 1) as usize),
-                        )
-                        .into_owned();
+                        let content =
+                            alloc::string::String::from_utf8_lossy(core::slice::from_raw_parts(
+                                text_ptr.add(1),
+                                end.saturating_sub(1) as usize,
+                            ))
+                            .into_owned();
 
                         self.hotcomments
                             .push(crate::records::hot_comment::HotComment {

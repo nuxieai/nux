@@ -16,28 +16,33 @@ impl Allocator {
         unsafe {
             if !self.root.is_null() {
                 let data_ptr = (*self.root).data.as_ptr() as usize;
-                let result = (data_ptr + self.offset + align - 1) & !(align - 1);
+                let align_mask = align.saturating_sub(1);
+                let result = data_ptr
+                    .saturating_add(self.offset)
+                    .saturating_add(align_mask)
+                    & !align_mask;
 
-                if result + size <= data_ptr + (*self.root).data.len() {
-                    self.offset = result - data_ptr + size;
-                    return result as *mut u8;
+                if let (Some(end), Some(cap_end)) = (
+                    result.checked_add(size),
+                    data_ptr.checked_add((*self.root).data.len()),
+                ) {
+                    if end <= cap_end {
+                        self.offset = result.saturating_sub(data_ptr).saturating_add(size);
+                        return result as *mut u8;
+                    }
                 }
             }
 
             // allocate new page
             let default_page_data_size = core::mem::size_of::<[u8; 8192]>();
             let page_data_offset = core::mem::offset_of!(Page, data);
-            let page_size = if size > default_page_data_size {
-                size
-            } else {
-                default_page_data_size
-            };
+            let page_size = size.max(default_page_data_size);
 
-            let layout = Layout::from_size_align(
-                page_data_offset + page_size,
-                core::mem::align_of::<Page>(),
-            )
-            .expect("Invalid layout for Page allocation");
+            let total_size = page_data_offset.saturating_add(page_size);
+            let Ok(layout) = Layout::from_size_align(total_size, core::mem::align_of::<Page>())
+            else {
+                alloc::alloc::handle_alloc_error(Layout::new::<Page>());
+            };
 
             let page_ptr = alloc(layout) as *mut Page;
             if page_ptr.is_null() {

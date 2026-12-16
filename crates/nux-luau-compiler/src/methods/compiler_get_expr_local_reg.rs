@@ -1,7 +1,7 @@
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr::AstExpr;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn get_expr_local_reg(&mut self, node: *mut AstExpr) -> i32 {
         unsafe {
             let expr = self.get_expr_local(node);

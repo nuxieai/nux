@@ -7,10 +7,8 @@ impl BcInstEq {
         if a.op != b.op || a.ops.len() != b.ops.len() {
             return false;
         }
-        for i in 0..a.ops.len() {
-            if a.ops[i] != b.ops[i] {
-                return false;
-            }
+        if a.ops.as_slice() != b.ops.as_slice() {
+            return false;
         }
         true
     }

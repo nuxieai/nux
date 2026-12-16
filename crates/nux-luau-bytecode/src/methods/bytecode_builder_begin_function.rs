@@ -1,15 +1,17 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn begin_function(&mut self, numparams: u8, isvararg: bool) -> u32 {
         LUAU_ASSERT!(self.current_function == u32::MAX);
 
         let id = self.functions.len() as u32;
 
-        let mut func = crate::records::function::Function::default();
-        func.numparams = numparams;
-        func.isvararg = isvararg;
+        let func = crate::records::function::Function {
+            numparams,
+            isvararg,
+            ..crate::records::function::Function::default()
+        };
 
         self.functions.push(func);
 

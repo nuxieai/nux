@@ -4,14 +4,14 @@ use nux_luau_ast::records::ast_stat_type_alias::AstStatTypeAlias;
 use nux_luau_ast::records::ast_type::AstType;
 use nux_luau_ast::records::ast_type_reference::AstTypeReference;
 
-impl<'a> TypeMapVisitor<'a> {
+impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     pub fn resolve_aliases_deprecated(&mut self, ty: *const AstType) -> *const AstType {
         type_map_visitor_resolve_aliases_deprecated(self, ty)
     }
 }
 
 pub fn type_map_visitor_resolve_aliases_deprecated<'a>(
-    this: &mut TypeMapVisitor<'a>,
+    this: &mut TypeMapVisitor<'a, '_>,
     ty: *const AstType,
 ) -> *const AstType {
     if ty.is_null() {
@@ -29,8 +29,7 @@ pub fn type_map_visitor_resolve_aliases_deprecated<'a>(
                 return ty;
             }
 
-            let alias = if let Some(alias_ptr) = this.type_aliases.find(&ref_node.name).map(|p| *p)
-            {
+            let alias = if let Some(alias_ptr) = this.type_aliases.find(&ref_node.name).copied() {
                 alias_ptr
             } else {
                 core::ptr::null_mut()

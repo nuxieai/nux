@@ -4,8 +4,8 @@ use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Compiler {
-    pub fn get_binary_op_arith(&mut self, op: AstExprBinaryOp, k: bool) -> LuauOpcode {
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn get_binary_op_arith(&self, op: AstExprBinaryOp, k: bool) -> LuauOpcode {
         match op {
             AstExprBinaryOp::Add => {
                 if k {

@@ -50,12 +50,19 @@ pub fn luau_compile(
         (source_bytes, opts)
     };
 
+    #[cfg(panic = "unwind")]
     let bytecode = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         compile_bytes_raw(source_bytes, &opts, &ParseOptions::default(), None)
     })) {
         Ok(Ok(bc)) => bc,
         Ok(Err(error)) => BytecodeBuilder::get_error(&error),
         Err(_) => BytecodeBuilder::get_error(":0: compilation failed"),
+    };
+
+    #[cfg(not(panic = "unwind"))]
+    let bytecode = match compile_bytes_raw(source_bytes, &opts, &ParseOptions::default(), None) {
+        Ok(bc) => bc,
+        Err(error) => BytecodeBuilder::get_error(&error),
     };
 
     extern "C" {

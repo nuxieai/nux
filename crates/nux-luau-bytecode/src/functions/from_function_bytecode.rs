@@ -15,9 +15,9 @@ use core::option::Option;
 use nux_luau_common::enums::luau_bytecode_tag::LuauBytecodeTag;
 use nux_luau_common::enums::luau_bytecode_type::{LuauBytecodeType, LBC_TYPE_NIL};
 use nux_luau_common::enums::luau_feedback_type::LuauFeedbackType;
-use nux_luau_common::functions::read::read;
-use nux_luau_common::functions::read_var_int::read_var_int;
-use nux_luau_common::functions::read_var_int_64::read_var_int_64;
+use nux_luau_common::functions::read::try_read;
+use nux_luau_common::functions::read_var_int::try_read_var_int;
+use nux_luau_common::functions::read_var_int_64::try_read_var_int_64;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 #[allow(non_upper_case_globals)]
@@ -93,135 +93,151 @@ pub fn from_function_bytecode(
     let mut offset = 0usize;
 
     let mut read_shared_string = |offset: &mut usize| -> Option<Arc<[u8]>> {
-        let string_id = read_var_int(data, offset) as usize;
+        let string_id = try_read_var_int(data, offset)? as usize;
         strings.get_or_intern(string_id)
     };
 
-    let mut fn_ = BcFunction::default();
+    let mut fn_ = BcFunction {
+        maxstacksize: try_read::<u8>(data, &mut offset)?,
+        numparams: try_read::<u8>(data, &mut offset)?,
+        nups: try_read::<u8>(data, &mut offset)?,
+        is_vararg: try_read::<u8>(data, &mut offset)? != 0,
+        flags: try_read::<u8>(data, &mut offset)?,
+        ..BcFunction::default()
+    };
 
-    fn_.maxstacksize = read::<u8>(&data, &mut offset);
-    fn_.numparams = read::<u8>(&data, &mut offset);
-    fn_.nups = read::<u8>(&data, &mut offset);
-    fn_.is_vararg = read::<u8>(&data, &mut offset) != 0;
-    fn_.flags = read::<u8>(&data, &mut offset);
-
-    let types_size = read_var_int(&data, &mut offset);
+    let types_size = try_read_var_int(data, &mut offset)?;
     if types_size > 0 {
-        let type_info_size = read_var_int(&data, &mut offset);
-        let typed_upval_size = read_var_int(&data, &mut offset);
-        let typed_local_size = read_var_int(&data, &mut offset);
+        let type_info_size = try_read_var_int(data, &mut offset)?;
+        let typed_upval_size = try_read_var_int(data, &mut offset)?;
+        let typed_local_size = try_read_var_int(data, &mut offset)?;
 
         let end = offset.checked_add(type_info_size as usize)?;
         let type_info = data.get(offset..end)?;
         fn_.type_info = type_info.to_vec();
         offset = end;
 
+        let upval_count = typed_upval_size as usize;
+        fn_.upvalue_types.clear();
         fn_.upvalue_types
-            .resize(typed_upval_size as usize, LBC_TYPE_NIL);
-        for i in 0..typed_upval_size as usize {
-            let ty = read::<u8>(&data, &mut offset);
-            fn_.upvalue_types[i] = LuauBytecodeType(ty as u16);
+            .reserve(upval_count.min(data.len().saturating_sub(offset)));
+        for _ in 0..upval_count {
+            let ty = try_read::<u8>(data, &mut offset)?;
+            fn_.upvalue_types.push(LuauBytecodeType(ty as u16));
         }
 
+        let local_count = typed_local_size as usize;
+        fn_.local_types.clear();
         fn_.local_types
-            .resize(typed_local_size as usize, TypedLocal::default());
-        for i in 0..typed_local_size as usize {
-            let ty = read::<u8>(&data, &mut offset);
-            let reg = read::<u8>(&data, &mut offset);
-            let startpc = read_var_int(&data, &mut offset);
-            let endpc = startpc + read_var_int(&data, &mut offset);
-            fn_.local_types[i] = TypedLocal {
+            .reserve(local_count.min(data.len().saturating_sub(offset)));
+        for _ in 0..local_count {
+            let ty = try_read::<u8>(data, &mut offset)?;
+            let reg = try_read::<u8>(data, &mut offset)?;
+            let startpc = try_read_var_int(data, &mut offset)?;
+            let endpc = startpc.checked_add(try_read_var_int(data, &mut offset)?)?;
+            fn_.local_types.push(TypedLocal {
                 r#type: LuauBytecodeType(ty as u16),
                 reg,
                 startpc,
                 endpc,
-            };
+            });
         }
     }
 
-    let codesize = read_var_int(&data, &mut offset) as usize;
+    let codesize = try_read_var_int(data, &mut offset)? as usize;
     let code_bytes = codesize.checked_mul(core::mem::size_of::<Instruction>())?;
     if offset.checked_add(code_bytes)? > data.len() {
         return None;
     }
     let mut code: Vec<Instruction> = Vec::with_capacity(codesize);
     for _ in 0..codesize {
-        code.push(read::<Instruction>(&data, &mut offset));
+        code.push(try_read::<Instruction>(data, &mut offset)?);
     }
 
-    let sizek = read_var_int(&data, &mut offset) as usize;
-    fn_.constants.resize(sizek, BcVmConst::new());
-    for i in 0..sizek {
-        let const_type = read::<u8>(&data, &mut offset);
+    let sizek = try_read_var_int(data, &mut offset)? as usize;
+    fn_.constants.clear();
+    fn_.constants
+        .reserve(sizek.min(data.len().saturating_sub(offset)));
+    for _ in 0..sizek {
+        let const_type = try_read::<u8>(data, &mut offset)?;
+        let mut entry = BcVmConst::new();
         match const_type {
             LBC_CONSTANT_NIL => {
-                fn_.constants[i].kind = BcVmConstKind::Nil;
-                fn_.constants[i].value = BcVmConstValue::Nil;
+                entry.kind = BcVmConstKind::Nil;
+                entry.value = BcVmConstValue::Nil;
             }
             LBC_CONSTANT_BOOLEAN => {
-                fn_.constants[i].kind = BcVmConstKind::Boolean;
-                fn_.constants[i].value =
-                    BcVmConstValue::Boolean(read::<u8>(&data, &mut offset) != 0);
+                entry.kind = BcVmConstKind::Boolean;
+                entry.value = BcVmConstValue::Boolean(try_read::<u8>(data, &mut offset)? != 0);
             }
             LBC_CONSTANT_NUMBER => {
-                fn_.constants[i].kind = BcVmConstKind::Number;
-                fn_.constants[i].value = BcVmConstValue::Number(read::<f64>(&data, &mut offset));
+                entry.kind = BcVmConstKind::Number;
+                entry.value = BcVmConstValue::Number(try_read::<f64>(data, &mut offset)?);
             }
             LBC_CONSTANT_VECTOR => {
-                fn_.constants[i].kind = BcVmConstKind::Vectorf;
-                fn_.constants[i].value = BcVmConstValue::Vectorf([
-                    read::<f32>(&data, &mut offset),
-                    read::<f32>(&data, &mut offset),
-                    read::<f32>(&data, &mut offset),
-                    read::<f32>(&data, &mut offset),
+                entry.kind = BcVmConstKind::Vectorf;
+                entry.value = BcVmConstValue::Vectorf([
+                    try_read::<f32>(data, &mut offset)?,
+                    try_read::<f32>(data, &mut offset)?,
+                    try_read::<f32>(data, &mut offset)?,
+                    try_read::<f32>(data, &mut offset)?,
                 ]);
             }
             LBC_CONSTANT_VECTORD => {
-                fn_.constants[i].kind = BcVmConstKind::Vectord;
-                fn_.constants[i].value = BcVmConstValue::Vectord([
-                    read::<f64>(&data, &mut offset),
-                    read::<f64>(&data, &mut offset),
-                    read::<f64>(&data, &mut offset),
-                    read::<f64>(&data, &mut offset),
+                entry.kind = BcVmConstKind::Vectord;
+                entry.value = BcVmConstValue::Vectord([
+                    try_read::<f64>(data, &mut offset)?,
+                    try_read::<f64>(data, &mut offset)?,
+                    try_read::<f64>(data, &mut offset)?,
+                    try_read::<f64>(data, &mut offset)?,
                 ]);
             }
             LBC_CONSTANT_STRING => {
-                fn_.constants[i].kind = BcVmConstKind::String;
+                entry.kind = BcVmConstKind::String;
                 let s = read_shared_string(&mut offset)?;
-                fn_.constants[i].value = BcVmConstValue::String(s);
+                entry.value = BcVmConstValue::String(s);
             }
             LBC_CONSTANT_IMPORT => {
-                fn_.constants[i].kind = BcVmConstKind::Import;
-                fn_.constants[i].value = BcVmConstValue::Import(read::<u32>(&data, &mut offset));
+                entry.kind = BcVmConstKind::Import;
+                entry.value = BcVmConstValue::Import(try_read::<u32>(data, &mut offset)?);
             }
             LBC_CONSTANT_TABLE | LBC_CONSTANT_TABLE_WITH_CONSTANTS => {
-                fn_.constants[i].kind = BcVmConstKind::Table;
-                fn_.constants[i].value = BcVmConstValue::Table(fn_.table_shapes.len() as u32);
+                entry.kind = BcVmConstKind::Table;
+                entry.value = BcVmConstValue::Table(fn_.table_shapes.len() as u32);
 
-                let mut shape = TableShape::default();
-                shape.length = read_var_int(&data, &mut offset);
-                shape.hasConstants = const_type == LBC_CONSTANT_TABLE_WITH_CONSTANTS;
+                let mut shape = TableShape {
+                    length: try_read_var_int(data, &mut offset)?,
+                    hasConstants: const_type == LBC_CONSTANT_TABLE_WITH_CONSTANTS,
+                    ..TableShape::default()
+                };
+                if shape.length as usize > shape.keys.len() {
+                    return None;
+                }
 
                 for j in 0..shape.length as usize {
-                    let key = read_var_int(&data, &mut offset) as i32;
-                    shape.keys[j] = key;
+                    let key = try_read_var_int(data, &mut offset)? as i32;
+                    if let Some(slot) = shape.keys.get_mut(j) {
+                        *slot = key;
+                    }
                     if shape.hasConstants {
-                        let value = read::<i32>(&data, &mut offset);
-                        shape.constants[j] = value;
+                        let value = try_read::<i32>(data, &mut offset)?;
+                        if let Some(slot) = shape.constants.get_mut(j) {
+                            *slot = value;
+                        }
                     }
                 }
                 fn_.table_shapes.push(shape);
             }
             LBC_CONSTANT_CLOSURE => {
-                fn_.constants[i].kind = BcVmConstKind::Closure;
-                fn_.constants[i].value = BcVmConstValue::Closure(read_var_int(&data, &mut offset));
+                entry.kind = BcVmConstKind::Closure;
+                entry.value = BcVmConstValue::Closure(try_read_var_int(data, &mut offset)?);
             }
             LBC_CONSTANT_INTEGER => {
-                fn_.constants[i].kind = BcVmConstKind::Integer;
-                let is_negative = read::<u8>(&data, &mut offset) != 0;
-                let magnitude = read_var_int_64(&data, &mut offset);
-                fn_.constants[i].value = BcVmConstValue::Integer(if is_negative {
-                    !(magnitude - 1) as i64
+                entry.kind = BcVmConstKind::Integer;
+                let is_negative = try_read::<u8>(data, &mut offset)? != 0;
+                let magnitude = try_read_var_int_64(data, &mut offset)?;
+                entry.value = BcVmConstValue::Integer(if is_negative {
+                    !(magnitude.wrapping_sub(1)) as i64
                 } else {
                     magnitude as i64
                 });
@@ -229,30 +245,34 @@ pub fn from_function_bytecode(
             LBC_CONSTANT_CLASS_SHAPE => {
                 LUAU_ASSERT!(nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get());
 
-                fn_.constants[i].kind = BcVmConstKind::ClassShape;
-                fn_.constants[i].value = BcVmConstValue::ClassShape(fn_.class_shapes.len() as u32);
+                entry.kind = BcVmConstKind::ClassShape;
+                entry.value = BcVmConstValue::ClassShape(fn_.class_shapes.len() as u32);
 
-                let class_name = read_var_int(&data, &mut offset) as i32;
-                let num_props = read_var_int(&data, &mut offset) as usize;
-                let num_methods = read_var_int(&data, &mut offset) as usize;
+                let class_name = try_read_var_int(data, &mut offset)? as i32;
+                let num_props = try_read_var_int(data, &mut offset)? as usize;
+                let num_methods = try_read_var_int(data, &mut offset)? as usize;
                 let mut shape = ClassShape {
                     className: class_name,
                     propertyNames: Vec::new(),
                     methodNames: Vec::new(),
                 };
 
-                shape.propertyNames.reserve(num_props);
-                shape.methodNames.reserve(num_methods);
+                shape
+                    .propertyNames
+                    .reserve(num_props.min(data.len().saturating_sub(offset)));
+                shape
+                    .methodNames
+                    .reserve(num_methods.min(data.len().saturating_sub(offset)));
 
                 for _ in 0..num_props {
                     shape
                         .propertyNames
-                        .push(read_var_int(&data, &mut offset) as i32);
+                        .push(try_read_var_int(data, &mut offset)? as i32);
                 }
                 for _ in 0..num_methods {
                     shape
                         .methodNames
-                        .push(read_var_int(&data, &mut offset) as i32);
+                        .push(try_read_var_int(data, &mut offset)? as i32);
                 }
 
                 fn_.class_shapes.push(shape);
@@ -262,66 +282,72 @@ pub fn from_function_bytecode(
                 return None;
             }
         }
+        fn_.constants.push(entry);
     }
 
-    let psize = read_var_int(&data, &mut offset) as usize;
+    let psize = try_read_var_int(data, &mut offset)? as usize;
     fn_.protos.clear();
-    fn_.protos.reserve(psize);
+    fn_.protos
+        .reserve(psize.min(data.len().saturating_sub(offset)));
     for _ in 0..psize {
-        fn_.protos.push(read_var_int(&data, &mut offset));
+        fn_.protos.push(try_read_var_int(data, &mut offset)?);
     }
 
-    fn_.linedefined = read_var_int(&data, &mut offset);
+    fn_.linedefined = try_read_var_int(data, &mut offset)?;
     fn_.debugname = read_shared_string(&mut offset)?;
 
-    let lineinfo = read::<u8>(&data, &mut offset);
+    let lineinfo = try_read::<u8>(data, &mut offset)?;
     let mut lines: Vec<u32> = Vec::new();
 
     if lineinfo != 0 {
-        let linegaplog2 = read::<u8>(&data, &mut offset) as usize;
+        let linegaplog2 = try_read::<u8>(data, &mut offset)? as usize;
         if codesize == 0 || linegaplog2 >= usize::BITS as usize {
             return None;
         }
 
-        let intervals = ((codesize - 1) >> linegaplog2) + 1;
-        let absoffset = (codesize + 3) & !3;
+        let intervals = codesize
+            .checked_sub(1)?
+            .checked_shr(linegaplog2 as u32)?
+            .checked_add(1)?;
+        let absoffset = codesize.checked_add(3)? & !3;
 
         let mut lineinfo_bytes = vec![0u8; absoffset];
         let mut abslineinfo = vec![0i32; intervals];
 
         let mut lastoffset = 0u8;
-        for i in 0..codesize {
-            lastoffset = lastoffset.wrapping_add(read::<u8>(&data, &mut offset));
-            lineinfo_bytes[i] = lastoffset;
+        for slot in lineinfo_bytes.iter_mut().take(codesize) {
+            lastoffset = lastoffset.wrapping_add(try_read::<u8>(data, &mut offset)?);
+            *slot = lastoffset;
         }
 
         let mut lastline = 0i32;
-        for i in 0..intervals {
-            lastline += read::<i32>(&data, &mut offset);
-            abslineinfo[i] = lastline;
+        for slot in &mut abslineinfo {
+            lastline = lastline.wrapping_add(try_read::<i32>(data, &mut offset)?);
+            *slot = lastline;
         }
 
-        lines.resize(codesize, 0);
-        for i in 0..codesize {
-            let idx = i >> linegaplog2;
-            let abs = abslineinfo[idx];
-            let off = lineinfo_bytes[i] as i32;
-            lines[i] = (abs + off) as u32;
+        lines.reserve(codesize);
+        for (i, &off_byte) in lineinfo_bytes.iter().take(codesize).enumerate() {
+            let idx = i.checked_shr(linegaplog2 as u32).unwrap_or(0);
+            let abs = abslineinfo.get(idx).copied().unwrap_or(0);
+            let off = off_byte as i32;
+            lines.push(abs.wrapping_add(off) as u32);
         }
     }
 
-    let debuginfo = read::<u8>(&data, &mut offset);
+    let debuginfo = try_read::<u8>(data, &mut offset)?;
 
     if debuginfo != 0 {
-        let sizelocvars = read_var_int(&data, &mut offset) as usize;
+        let sizelocvars = try_read_var_int(data, &mut offset)? as usize;
         fn_.locals.clear();
-        fn_.locals.reserve(sizelocvars);
+        fn_.locals
+            .reserve(sizelocvars.min(data.len().saturating_sub(offset)));
 
         for _ in 0..sizelocvars {
             let varname = read_shared_string(&mut offset)?;
-            let startpc = read_var_int(&data, &mut offset);
-            let endpc = read_var_int(&data, &mut offset);
-            let reg = read::<u8>(&data, &mut offset);
+            let startpc = try_read_var_int(data, &mut offset)?;
+            let endpc = try_read_var_int(data, &mut offset)?;
+            let reg = try_read::<u8>(data, &mut offset)?;
             fn_.locals.push(DebugLocal {
                 varname,
                 reg,
@@ -330,9 +356,10 @@ pub fn from_function_bytecode(
             });
         }
 
-        let sizeupvalues = read_var_int(&data, &mut offset) as usize;
+        let sizeupvalues = try_read_var_int(data, &mut offset)? as usize;
         fn_.upvalue_names.clear();
-        fn_.upvalue_names.reserve(sizeupvalues);
+        fn_.upvalue_names
+            .reserve(sizeupvalues.min(data.len().saturating_sub(offset)));
 
         for _ in 0..sizeupvalues {
             let name = read_shared_string(&mut offset)?;
@@ -341,48 +368,44 @@ pub fn from_function_bytecode(
     }
 
     if nux_luau_common::FFlag::LuauCallFeedback.get() {
-        let feedbackvecsize = read_var_int(&data, &mut offset);
+        let feedbackvecsize = try_read_var_int(data, &mut offset)?;
         for _ in 0..feedbackvecsize {
-            let slottype = read::<u8>(&data, &mut offset);
+            let slottype = try_read::<u8>(data, &mut offset)?;
             LUAU_ASSERT!(slottype == LuauFeedbackType::LFT_CALLTARGET as u8);
-            read_var_int(&data, &mut offset);
+            let _ = try_read_var_int(data, &mut offset)?;
         }
     }
 
     if nux_luau_common::FFlag::LuauCostModel.get() && (fn_.flags & 8) != 0 {
-        read_var_int_64(&data, &mut offset);
+        let _ = try_read_var_int_64(data, &mut offset)?;
     }
 
     let mut insns_pc: Vec<u32> = Vec::new();
     let mut graph_parser = BytecodeGraphParser::new(&mut fn_);
-    if !graph_parser.rebuild_graph(&code, &mut lines, &mut insns_pc) {
+    if !graph_parser.rebuild_graph(&code, &lines, &mut insns_pc) {
         return None;
     }
 
     for l in &mut fn_.local_types {
-        l.startpc = if l.startpc < insns_pc.len() as u32 {
-            insns_pc[l.startpc as usize]
-        } else {
-            codesize as u32
-        };
-        l.endpc = if l.endpc < insns_pc.len() as u32 {
-            insns_pc[l.endpc as usize]
-        } else {
-            codesize as u32
-        };
+        l.startpc = insns_pc
+            .get(l.startpc as usize)
+            .copied()
+            .unwrap_or(codesize as u32);
+        l.endpc = insns_pc
+            .get(l.endpc as usize)
+            .copied()
+            .unwrap_or(codesize as u32);
     }
 
     for l in &mut fn_.locals {
-        l.startpc = if l.startpc < insns_pc.len() as u32 {
-            insns_pc[l.startpc as usize]
-        } else {
-            codesize as u32
-        };
-        l.endpc = if l.endpc < insns_pc.len() as u32 {
-            insns_pc[l.endpc as usize]
-        } else {
-            codesize as u32
-        };
+        l.startpc = insns_pc
+            .get(l.startpc as usize)
+            .copied()
+            .unwrap_or(codesize as u32);
+        l.endpc = insns_pc
+            .get(l.endpc as usize)
+            .copied()
+            .unwrap_or(codesize as u32);
     }
 
     Some(fn_)

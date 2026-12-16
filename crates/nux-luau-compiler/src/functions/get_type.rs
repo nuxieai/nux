@@ -28,7 +28,7 @@ pub fn get_type(
     type_aliases: &DenseHashMap<AstName, *mut AstStatTypeAlias>,
     host_vector_type: *const core::ffi::c_char,
     userdata_types: &DenseHashMap<AstName, u8>,
-    bytecode: &mut BytecodeBuilder,
+    bytecode: &mut BytecodeBuilder<'_>,
     seen_aliases: &mut DenseHashSet<AstName>,
 ) -> LuauBytecodeType {
     if ty.is_null() {
@@ -84,14 +84,18 @@ pub fn get_type(
 
         if let Some(userdata_index) = userdata_types.find(&ref_node.name) {
             bytecode.use_userdata_type(*userdata_index as u32);
-            return LuauBytecodeType(LBC_TYPE_TAGGED_USERDATA_BASE.0 + *userdata_index as u16);
+            return LuauBytecodeType(
+                LBC_TYPE_TAGGED_USERDATA_BASE
+                    .0
+                    .saturating_add(u16::from(*userdata_index)),
+            );
         }
 
         // not primitive or alias or generic => host-provided, we assume userdata for now
         return LBC_TYPE_USERDATA;
-    } else if unsafe { ast_node_is::<AstTypeTable>(node) } {
+    } else if ast_node_is::<AstTypeTable>(node) {
         return LBC_TYPE_TABLE;
-    } else if unsafe { ast_node_is::<AstTypeFunction>(node) } {
+    } else if ast_node_is::<AstTypeFunction>(node) {
         return LBC_TYPE_FUNCTION;
     } else if let Some(un) = unsafe { ast_node_as::<AstTypeUnion>(node).as_ref() } {
         let mut optional = false;
@@ -135,7 +139,7 @@ pub fn get_type(
                     0
                 }),
         );
-    } else if unsafe { ast_node_is::<AstTypeIntersection>(node) } {
+    } else if ast_node_is::<AstTypeIntersection>(node) {
         return LBC_TYPE_ANY;
     } else if let Some(group) = unsafe { ast_node_as::<AstTypeGroup>(node).as_ref() } {
         return get_type(
@@ -147,11 +151,11 @@ pub fn get_type(
             bytecode,
             seen_aliases,
         );
-    } else if unsafe { ast_node_is::<AstTypeOptional>(node) } {
+    } else if ast_node_is::<AstTypeOptional>(node) {
         return LBC_TYPE_NIL;
-    } else if unsafe { ast_node_is::<AstTypeSingletonBool>(node) } {
+    } else if ast_node_is::<AstTypeSingletonBool>(node) {
         return LBC_TYPE_BOOLEAN; // C++ returns LBC_TYPE_BOOLEAN for `true`/`false`
-    } else if unsafe { ast_node_is::<AstTypeSingletonString>(node) } {
+    } else if ast_node_is::<AstTypeSingletonString>(node) {
         return LBC_TYPE_STRING;
     }
 

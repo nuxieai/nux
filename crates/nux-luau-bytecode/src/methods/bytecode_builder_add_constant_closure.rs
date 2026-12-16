@@ -3,7 +3,7 @@ use crate::records::constant::Constant;
 use crate::records::constant::ConstantValue;
 use crate::records::constant_key::ConstantKey;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn add_constant_closure(&mut self, fid: u32) -> i32 {
         let c = Constant {
             r#type: crate::enums::r#type::Type::Type_Closure,

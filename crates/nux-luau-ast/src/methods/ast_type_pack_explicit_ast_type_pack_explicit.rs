@@ -14,7 +14,7 @@ impl AstTypePackExplicit {
                     location,
                 },
             },
-            type_list: type_list,
+            type_list,
         }
     }
 }

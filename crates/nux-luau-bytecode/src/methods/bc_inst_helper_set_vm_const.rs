@@ -12,9 +12,3 @@ impl BcInstHelper<'_> {
         );
     }
 }
-
-impl<'a, T> crate::records::bc_ref::BcRef<'a, T> {
-    pub(crate) fn operator_deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *(self.vec.as_ptr().add(self.op.index as usize) as *mut T) }
-    }
-}

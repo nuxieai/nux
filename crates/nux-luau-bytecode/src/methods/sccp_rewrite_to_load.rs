@@ -7,28 +7,38 @@ use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 impl<'func, 'ops> Sccp<'func, 'ops> {
     pub fn rewrite_to_load(&mut self, op: BcOp, lattice: ConstnessLattice) {
-        let used_ops = self.func().instructions[op.index as usize].ops.clone();
-        for used_op in used_ops.iter().copied() {
-            self.func_mut().erase_use(op, used_op);
-        }
-        let new_operand = if lattice.kind == Constness::VmConstant {
-            lattice.vm_const.expect("VM constant lattice")
-        } else {
-            self.func_mut()
-                .add_imm_value(&lattice.imm_const.expect("immediate lattice"))
+        let Some(used_ops) = self
+            .func()
+            .instructions
+            .get(op.index as usize)
+            .map(|inst| inst.ops.clone())
+        else {
+            return;
         };
-        let inst = &mut self.func_mut().instructions[op.index as usize];
-        inst.ops.clear();
-        if lattice.kind == Constness::VmConstant {
-            inst.op = LuauOpcode::LOP_LOADK;
+        let (new_opcode, new_operand) = if lattice.kind == Constness::VmConstant {
+            let Some(vm_const) = lattice.vm_const else {
+                return;
+            };
+            (LuauOpcode::LOP_LOADK, vm_const)
         } else {
-            let imm = lattice.imm_const.expect("immediate lattice");
-            inst.op = if imm.kind == BcImmKind::Boolean {
+            let Some(imm) = lattice.imm_const else {
+                return;
+            };
+            let imm_op = self.func_mut().add_imm_value(&imm);
+            let opcode = if imm.kind == BcImmKind::Boolean {
                 LuauOpcode::LOP_LOADB
             } else {
                 LuauOpcode::LOP_LOADN
             };
+            (opcode, imm_op)
+        };
+        for used_op in used_ops.iter().copied() {
+            self.func_mut().erase_use(op, used_op);
         }
-        inst.ops.push(new_operand);
+        if let Some(inst) = self.func_mut().instructions.get_mut(op.index as usize) {
+            inst.ops.clear();
+            inst.op = new_opcode;
+            inst.ops.push(new_operand);
+        }
     }
 }

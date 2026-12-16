@@ -14,7 +14,7 @@ impl Parser {
         &mut self,
         cst_node_out: *mut CstTypeInstantiation,
         end_location_out: Option<&mut Location>,
-    ) -> AstArray<AstTypeOrPack> {
+    ) -> Result<AstArray<AstTypeOrPack>, crate::records::parser::ParseAbort> {
         LUAU_ASSERT!(
             self.lexer.current().r#type == crate::records::lexeme::Type::Less
                 && self.lexer.lookahead().r#type == crate::records::lexeme::Type::Less
@@ -48,7 +48,7 @@ impl Parser {
             } else {
                 unsafe { Some(&mut (*cst_node_out).right_arrow_1_position) }
             },
-        );
+        )?;
 
         if !cst_node_out.is_null() {
             unsafe {
@@ -64,8 +64,8 @@ impl Parser {
         }
 
         let begin_match = Lexeme::new(begin.location, begin.r#type);
-        self.expect_match_and_consume('>', &MatchLexeme::new(&begin_match), false);
+        self.expect_match_and_consume('>', &MatchLexeme::new(&begin_match), false)?;
 
-        type_or_packs
+        Ok(type_or_packs)
     }
 }

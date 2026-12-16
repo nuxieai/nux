@@ -4,29 +4,32 @@ use crate::records::bc_op::BcOp;
 
 impl BcInstHelper<'_> {
     pub(crate) fn set_bc_op(&mut self, input_idx: u32, op: BcOp) {
-        if input_idx >= self.operator_deref().ops.len() as u32 {
-            let inst_mut = unsafe {
-                &mut *(self.inst.operator_arrow() as *mut crate::records::bc_inst::BcInst)
-            };
-            inst_mut.ops.resize(input_idx + 1);
+        let idx = input_idx as usize;
+        let inst_mut = self.operator_deref_mut();
+        if idx >= inst_mut.ops.len() {
+            inst_mut.ops.resize(input_idx.saturating_add(1));
         }
-        self.operator_deref_mut().ops[input_idx as usize] = op;
+        if let Some(slot) = inst_mut.ops.get_mut(idx) {
+            *slot = op;
+        }
 
-        let user = self.inst.op;
+        let user = self.op;
         if op.kind == BcOpKind::Inst {
-            let uses = &mut self.graph.instructions[op.index as usize].uses;
-            if !uses.contains(&user) {
-                uses.push(user);
+            if let Some(inst) = self.graph.instructions.get_mut(op.index as usize) {
+                if !inst.uses.contains(&user) {
+                    inst.uses.push(user);
+                }
             }
         } else if op.kind == BcOpKind::Phi {
-            let uses = &mut self.graph.phis[op.index as usize].uses;
-            if !uses.contains(&user) {
-                uses.push(user);
+            if let Some(phi) = self.graph.phis.get_mut(op.index as usize) {
+                if !phi.uses.contains(&user) {
+                    phi.uses.push(user);
+                }
             }
         }
     }
 
     pub(crate) fn operator_deref_mut(&mut self) -> &mut crate::records::bc_inst::BcInst {
-        unsafe { &mut *self.inst.operator_arrow() }
+        self.graph.inst_op(self.op)
     }
 }

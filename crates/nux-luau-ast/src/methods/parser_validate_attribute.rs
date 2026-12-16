@@ -21,7 +21,7 @@ impl Parser {
         attribute_name: &str,
         attributes: &TempVector<'_, *mut AstAttr>,
         args: &AstArray<*mut AstExpr>,
-    ) -> Option<AstAttrType> {
+    ) -> Result<Option<AstAttrType>, crate::records::parser::ParseAbort> {
         // kAttributeEntries (Parser.cpp): name -> (type, optional args validator).
         // Only "deprecated" carries a validator (deprecatedArgsValidator).
         let mut r#type: Option<AstAttrType> = None;
@@ -48,14 +48,17 @@ impl Parser {
         if let Some(attr_type) = r#type {
             // check that attribute is not duplicated
             for i in 0..attributes.size_ {
-                let attr_ptr =
-                    unsafe { *(*attributes.storage).as_ptr().add(attributes.offset + i) };
+                let attr_ptr = unsafe {
+                    *(*attributes.storage)
+                        .as_ptr()
+                        .add(attributes.offset.saturating_add(i))
+                };
                 unsafe {
                     if (*attr_ptr).r#type == attr_type {
                         self.report(
                             loc,
                             format_args!("Cannot duplicate attribute '@{}'", attribute_name),
-                        );
+                        )?;
                     }
                 }
             }
@@ -66,16 +69,16 @@ impl Parser {
                         loc, *args,
                     );
                 for (error_loc, msg) in errors_to_report {
-                    self.report(error_loc, format_args!("{}", msg));
+                    self.report(error_loc, format_args!("{}", msg))?;
                 }
             }
         } else if attribute_name.is_empty() {
-            self.report(loc, format_args!("Attribute name is missing"));
+            self.report(loc, format_args!("Attribute name is missing"))?;
         } else {
-            self.report(loc, format_args!("Invalid attribute '@{}'", attribute_name));
+            self.report(loc, format_args!("Invalid attribute '@{}'", attribute_name))?;
         }
 
-        r#type
+        Ok(r#type)
     }
 }
 
@@ -87,6 +90,6 @@ pub fn parser_validate_attribute(
     attribute_name: &str,
     attributes: &TempVector<'_, *mut AstAttr>,
     args: &AstArray<*mut AstExpr>,
-) -> Option<AstAttrType> {
+) -> Result<Option<AstAttrType>, crate::records::parser::ParseAbort> {
     parser.validate_attribute(loc, attribute_name, attributes, args)
 }

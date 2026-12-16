@@ -10,7 +10,9 @@ impl<'a> crate::records::call_inliner::CallInliner<'a> {
             if let Some(proj_op) = self.call_projections.get(op) {
                 let proj: &mut BcProj = self.caller.proj_op(*proj_op);
                 LUAU_ASSERT!((proj.index as usize) < self.return_ops.len());
-                *op = self.return_ops[proj.index as usize];
+                if let Some(&ret_op) = self.return_ops.get(proj.index as usize) {
+                    *op = ret_op;
+                }
                 self.caller.record_use(*op, consumer);
             }
         }

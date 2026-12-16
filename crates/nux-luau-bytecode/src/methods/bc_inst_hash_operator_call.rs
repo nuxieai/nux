@@ -9,11 +9,7 @@ impl BcInstHash {
 
         h = Self::mix_u32_u32(h, key.op as u32);
         for i in 0..7 {
-            let op_val = if i < key.ops.len() {
-                key.ops[i]
-            } else {
-                BcOp::new()
-            };
+            let op_val = key.ops.get(i).copied().unwrap_or_else(BcOp::new);
             h = Self::mix_u32_bc_op(h, op_val);
         }
 

@@ -3,7 +3,7 @@ use crate::records::parser::Parser;
 use alloc::string::String;
 
 impl Parser {
-    pub fn copy_string(&mut self, data: &String) -> AstArray<core::ffi::c_char> {
+    pub fn copy_string(&mut self, data: &str) -> AstArray<core::ffi::c_char> {
         // C++ `copy(data.c_str(), data.size() + 1)` reads size()+1 bytes because
         // std::string::c_str() is NUL-terminated with a readable size()+1 buffer.
         // Rust's `String` is NOT NUL-terminated and `String::as_ptr()` is a dangling
@@ -18,9 +18,7 @@ impl Parser {
         };
 
         unsafe {
-            let storage =
-                crate::records::allocator::Allocator::allocate(&mut *self.allocator, len + 1)
-                    as *mut core::ffi::c_char;
+            let storage = self.allocate(len.saturating_add(1)) as *mut core::ffi::c_char;
 
             if len > 0 {
                 core::ptr::copy_nonoverlapping(
