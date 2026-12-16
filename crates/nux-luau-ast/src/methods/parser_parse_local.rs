@@ -2,11 +2,10 @@ use crate::enums::type_lexer::Type;
 use crate::functions::is_enough_values::is_enough_values;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
+use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_local::AstStatLocal;
 use crate::records::ast_stat_local_function::AstStatLocalFunction;
-use crate::records::cst_stat_local::CstStatLocal;
-use crate::records::cst_stat_local_function::CstStatLocalFunction;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
@@ -14,6 +13,7 @@ use crate::scratch::{
     ExprScratch, PositionScratch, ScratchBinding, ScratchCstAttrList, ScratchExpr, ScratchLocal,
     ScratchMark, ScratchPosition,
 };
+use alloc::boxed::Box;
 
 impl Parser<'_, '_> {
     pub(crate) fn parse_local(
@@ -74,22 +74,11 @@ impl Parser<'_, '_> {
             ));
 
             if self.options.store_cst_data {
-                let cst_node = if let Some(attr_lists) = cst_attr_lists {
-                    let copied = self.copy_scratch(attr_lists);
-                    self.alloc(CstStatLocalFunction::new_with_attr_lists(
-                        copied,
-                        keyword_position,
-                        function_keyword_position,
-                    ))
-                } else {
-                    self.alloc(CstStatLocalFunction::new(
-                        keyword_position,
-                        function_keyword_position,
-                    ))
-                };
-                self.cst_node_map.try_insert(
-                    node as *mut crate::records::ast_node::AstNode,
-                    cst_node as *mut crate::records::cst_node::CstNode,
+                self.record_cst_stat_local_function(
+                    node as *mut AstNode,
+                    cst_attr_lists,
+                    keyword_position,
+                    function_keyword_position,
                 );
             }
 
@@ -121,10 +110,7 @@ impl Parser<'_, '_> {
                 self.scratch_guard4::<ScratchBinding, ScratchLocal, ScratchExpr, ScratchPosition>();
             let (names, vars, values, values_comma_positions) = guard.marks();
             let p = guard.parser();
-            let mut vars_comma_positions = AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            };
+            let mut vars_comma_positions: Box<[Position]> = Box::default();
 
             if p.options.store_cst_data {
                 p.parse_binding_list(
@@ -179,16 +165,11 @@ impl Parser<'_, '_> {
             ));
 
             if p.options.store_cst_data {
-                let annotation_colons = p.extract_annotation_colon_positions(names);
-                let values_commas = p.copy_scratch(values_comma_positions);
-                let cst_node = p.alloc(CstStatLocal::new(
-                    annotation_colons,
+                p.record_cst_stat_local(
+                    node as *mut AstNode,
+                    names,
                     vars_comma_positions,
-                    values_commas,
-                ));
-                p.cst_node_map.try_insert(
-                    node as *mut crate::records::ast_node::AstNode,
-                    cst_node as *mut crate::records::cst_node::CstNode,
+                    values_comma_positions,
                 );
             }
 

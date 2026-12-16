@@ -3,8 +3,8 @@ use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_name::AstName;
+use crate::records::ast_node::AstNode;
 use crate::records::ast_stat_function::AstStatFunction;
-use crate::records::cst_stat_function::CstStatFunction;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchCstAttrList, ScratchMark};
@@ -63,18 +63,10 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let cst_node = if let Some(attr_lists) = cst_attr_lists {
-                let copied = self.copy_scratch(attr_lists);
-                self.alloc(CstStatFunction::new_with_attr_lists(
-                    copied,
-                    match_function.location.begin,
-                ))
-            } else {
-                self.alloc(CstStatFunction::new(match_function.location.begin))
-            };
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
+            self.record_cst_stat_function(
+                node as *mut AstNode,
+                cst_attr_lists,
+                match_function.location.begin,
             );
         }
 

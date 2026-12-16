@@ -9,8 +9,6 @@
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_type_alias::AstStatTypeAlias;
-use crate::records::cst_node::CstNode;
-use crate::records::cst_stat_type_alias::CstStatTypeAlias;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::name::Name;
@@ -77,16 +75,14 @@ impl Parser<'_, '_> {
         ));
 
         if p.options.store_cst_data {
-            let generics_comma = p.copy_scratch(generics_comma_positions);
-            let cst_node = p.alloc(CstStatTypeAlias::new(
+            p.record_cst_stat_type_alias(
+                node as *mut AstNode,
                 type_keyword_position,
                 generics_open_position,
-                generics_comma,
+                generics_comma_positions,
                 generics_close_position,
                 equals_position,
-            ));
-            p.cst_node_map
-                .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+            );
         }
 
         Ok(node as *mut AstStat)

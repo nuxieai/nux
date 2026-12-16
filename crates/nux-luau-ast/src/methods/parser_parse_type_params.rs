@@ -1,12 +1,11 @@
 use crate::functions::is_type_follow::is_type_follow;
 use crate::functions::should_parse_type_pack::should_parse_type_pack;
 use crate::records::ast_array::AstArray;
+use crate::records::ast_node::AstNode;
 use crate::records::ast_type::AstType;
 use crate::records::ast_type_group::AstTypeGroup;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
-use crate::records::cst_type_group::CstTypeGroup;
-use crate::records::cst_type_pack_explicit::CstTypePackExplicit;
 use crate::records::lexeme::Type;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
@@ -50,25 +49,10 @@ impl Parser<'_, '_> {
                     self.alloc(AstTypeGroup::new(parenthesized_loc, parenthesized_type));
 
                 if self.options.store_cst_data {
-                    if let Some(cst_node) = self
-                        .cst_node_map
-                        .find(&(explicit_type_pack as *mut crate::records::ast_node::AstNode))
-                    {
-                        if !cst_node.is_null() {
-                            let cst_explicit_type_pack = unsafe {
-                                crate::rtti::cst_node_as::<CstTypePackExplicit>(*cst_node)
-                            };
-                            if !cst_explicit_type_pack.is_null() {
-                                let close_pos =
-                                    unsafe { (*cst_explicit_type_pack).close_parentheses_position };
-                                let cst_node_group = self.alloc(CstTypeGroup::new(close_pos));
-                                self.cst_node_map.try_insert(
-                                    type_group as *mut crate::records::ast_node::AstNode,
-                                    cst_node_group as *mut crate::records::cst_node::CstNode,
-                                );
-                            }
-                        }
-                    }
+                    self.record_cst_type_group_from_pack(
+                        explicit_type_pack as *mut AstNode,
+                        type_group as *mut AstNode,
+                    );
                 }
 
                 Ok(AstTypeOrPack {

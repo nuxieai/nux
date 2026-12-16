@@ -1,3 +1,4 @@
+use crate::cst::CstNodeMap;
 use crate::records::allocator::Allocator;
 use crate::records::ast_name::AstName;
 use crate::records::ast_name_table::AstNameTable;
@@ -148,7 +149,9 @@ impl<'src, 'names> Parser<'src, 'names> {
             scratch_position_2: alloc::vec::Vec::new(),
             scratch_cst_attr_list: alloc::vec::Vec::new(),
             scratch_data: alloc::vec::Vec::new(),
-            cst_node_map: DenseHashMap::new(core::ptr::null_mut()),
+            cst_type_instantiations: alloc::vec::Vec::new(),
+            cst_expr_functions: alloc::vec::Vec::new(),
+            cst_node_map: CstNodeMap::new(),
         };
 
         let mut top = Function {

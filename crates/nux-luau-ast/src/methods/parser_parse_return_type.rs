@@ -1,4 +1,5 @@
 use crate::records::ast_array::AstArray;
+use crate::records::ast_node::AstNode;
 use crate::records::ast_type::AstType;
 use crate::records::ast_type_function::AstTypeFunction;
 use crate::records::ast_type_group::AstTypeGroup;
@@ -7,9 +8,6 @@ use crate::records::ast_type_list::AstTypeList;
 use crate::records::ast_type_pack::AstTypePack;
 use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
 use crate::records::ast_type_union::AstTypeUnion;
-use crate::records::cst_type_function::CstTypeFunction;
-use crate::records::cst_type_group::CstTypeGroup;
-use crate::records::cst_type_pack_explicit::CstTypePackExplicit;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -17,6 +15,7 @@ use crate::records::position::Position;
 use crate::scratch::{
     ScratchMark, ScratchOptArgName, ScratchPosition, ScratchPosition2, ScratchType,
 };
+use alloc::boxed::Box;
 
 impl Parser<'_, '_> {
     #[inline(never)]
@@ -37,11 +36,7 @@ impl Parser<'_, '_> {
             },
         ));
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstTypePackExplicit::cst_type_pack_explicit());
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            self.record_cst_type_pack_explicit_empty(node as *mut AstNode);
         }
         Ok(node as *mut AstTypePack)
     }
@@ -67,11 +62,7 @@ impl Parser<'_, '_> {
         {
             let grouped = self.alloc(AstTypeGroup::new(location, first_ty)) as *mut AstType;
             if self.options.store_cst_data {
-                let cst_node = self.alloc(CstTypeGroup::new(close_parentheses_position));
-                self.cst_node_map.try_insert(
-                    grouped as *mut crate::records::ast_node::AstNode,
-                    cst_node as *mut crate::records::cst_node::CstNode,
-                );
+                self.record_cst_type_group(grouped as *mut AstNode, close_parentheses_position);
             }
             grouped
         } else {
@@ -105,21 +96,16 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let cst = if nux_luau_common::FFlag::LuauFunctionReturnTypePackLessTypeGroups.get() {
-                let commas = self.copy_scratch(comma_positions);
-                CstTypePackExplicit::cst_type_pack_explicit_position_position_ast_array_position(
+            if nux_luau_common::FFlag::LuauFunctionReturnTypePackLessTypeGroups.get() {
+                self.record_cst_type_pack_explicit(
+                    node as *mut AstNode,
                     location.begin,
                     close_parentheses_position,
-                    commas,
-                )
+                    comma_positions,
+                );
             } else {
-                CstTypePackExplicit::cst_type_pack_explicit()
-            };
-            let cst_node = self.alloc(cst);
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+                self.record_cst_type_pack_explicit_empty(node as *mut AstNode);
+            }
         }
         Ok(node as *mut AstTypePack)
     }
@@ -143,17 +129,11 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let comma_positions_array = self.copy_scratch(comma_positions);
-            let cst_node = self.alloc(
-                CstTypePackExplicit::cst_type_pack_explicit_position_position_ast_array_position(
-                    location.begin,
-                    close_parentheses_position,
-                    comma_positions_array,
-                ),
-            );
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
+            self.record_cst_type_pack_explicit(
+                node as *mut AstNode,
+                location.begin,
+                close_parentheses_position,
+                comma_positions,
             );
         }
         node as *mut AstTypePack
@@ -170,21 +150,16 @@ impl Parser<'_, '_> {
         comma_positions: ScratchMark<ScratchPosition>,
     ) {
         if !tail.is_null() && unsafe { crate::rtti::ast_node_is::<AstTypeFunction>(&*tail) } {
-            let name_colon_positions_array = self.copy_scratch(name_colon_positions);
-            let comma_positions_array = self.copy_scratch(comma_positions);
-            let cst_node = self.alloc(CstTypeFunction::new(
+            self.record_cst_type_function(
+                tail as *mut AstNode,
                 Position::missing(),
-                AstArray::default(),
+                Box::default(),
                 Position::missing(),
                 open_position,
-                name_colon_positions_array,
-                comma_positions_array,
+                name_colon_positions,
+                comma_positions,
                 close_parentheses_position,
                 return_arrow_position,
-            ));
-            self.cst_node_map.try_insert(
-                tail as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
             );
         }
     }
@@ -206,11 +181,7 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstTypePackExplicit::cst_type_pack_explicit());
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            self.record_cst_type_pack_explicit_empty(node as *mut AstNode);
         }
 
         node as *mut AstTypePack

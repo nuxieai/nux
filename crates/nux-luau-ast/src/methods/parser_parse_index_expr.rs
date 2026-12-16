@@ -1,7 +1,7 @@
 use crate::records::allocator::Allocator;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_index_expr::AstExprIndexExpr;
-use crate::records::cst_expr_index_expr::CstExprIndexExpr;
+use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
@@ -30,17 +30,14 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstExprIndexExpr::new(
+            self.record_cst_expr_index_expr(
+                expr as *mut AstNode,
                 match_bracket.position,
                 if closing_bracket_found {
                     close_bracket_position
                 } else {
                     Position::missing()
                 },
-            ));
-            self.cst_node_map.try_insert(
-                expr as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
             );
         }
 

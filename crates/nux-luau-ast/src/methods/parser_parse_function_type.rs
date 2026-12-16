@@ -19,10 +19,6 @@ impl Parser<'_, '_> {
         use crate::records::ast_type_list::AstTypeList;
         use crate::records::ast_type_pack::AstTypePack;
         use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
-        use crate::records::cst_node::CstNode;
-        use crate::records::cst_type_function::CstTypeFunction;
-        use crate::records::cst_type_group::CstTypeGroup;
-        use crate::records::cst_type_pack_explicit::CstTypePackExplicit;
         use crate::records::lexeme::Type;
         use crate::records::match_lexeme::MatchLexeme;
         use crate::records::position::Position;
@@ -44,7 +40,7 @@ impl Parser<'_, '_> {
                 Some(local_generics_comma_positions),
                 Some(&mut generics_close_position),
             )?;
-            let generics_comma_positions = p.copy_scratch(local_generics_comma_positions);
+            let generics_comma_positions = p.copy_scratch_boxed(local_generics_comma_positions);
             (generics, generic_packs, generics_comma_positions)
         };
 
@@ -108,16 +104,12 @@ impl Parser<'_, '_> {
                 } else {
                     Position::missing()
                 };
-                let comma_positions_array = p.copy_scratch(arg_comma_positions);
-                let cst_node = p.alloc(
-                    CstTypePackExplicit::cst_type_pack_explicit_position_position_ast_array_position(
-                        open_pos,
-                        close_pos,
-                        comma_positions_array,
-                    ),
+                p.record_cst_type_pack_explicit(
+                    node as *mut AstNode,
+                    open_pos,
+                    close_pos,
+                    arg_comma_positions,
                 );
-                p.cst_node_map
-                    .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
                 return Ok(AstTypeOrPack {
                     r#type: core::ptr::null_mut(),
                     type_pack: node as *mut AstTypePack,
@@ -136,9 +128,7 @@ impl Parser<'_, '_> {
                 } else {
                     Position::missing()
                 };
-                let cst_node = p.alloc(CstTypeGroup::new(close_pos));
-                p.cst_node_map
-                    .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+                p.record_cst_type_group(node as *mut AstNode, close_pos);
                 return Ok(AstTypeOrPack {
                     r#type: node as *mut AstType,
                     type_pack: core::ptr::null_mut(),
@@ -164,16 +154,12 @@ impl Parser<'_, '_> {
             } else {
                 Position::missing()
             };
-            let comma_positions_array = p.copy_scratch(arg_comma_positions);
-            let cst_node = p.alloc(
-                CstTypePackExplicit::cst_type_pack_explicit_position_position_ast_array_position(
-                    open_pos,
-                    close_pos,
-                    comma_positions_array,
-                ),
+            p.record_cst_type_pack_explicit(
+                node as *mut AstNode,
+                open_pos,
+                close_pos,
+                arg_comma_positions,
             );
-            p.cst_node_map
-                .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
             return Ok(AstTypeOrPack {
                 r#type: core::ptr::null_mut(),
                 type_pack: node as *mut AstTypePack,
@@ -193,8 +179,6 @@ impl Parser<'_, '_> {
         )?;
 
         if !node.is_null() && unsafe { crate::rtti::ast_node_is::<AstTypeFunction>(&*node) } {
-            let names_colon_array = p.copy_scratch(name_colon_positions);
-            let args_comma_array = p.copy_scratch(arg_comma_positions);
             let open_args_pos = if open_args_found {
                 parameter_start.location.begin
             } else {
@@ -205,18 +189,17 @@ impl Parser<'_, '_> {
             } else {
                 Position::missing()
             };
-            let cst_node = p.alloc(CstTypeFunction::new(
+            p.record_cst_type_function(
+                node as *mut AstNode,
                 generics_open_position,
                 generics_comma_positions,
                 generics_close_position,
                 open_args_pos,
-                names_colon_array,
-                args_comma_array,
+                name_colon_positions,
+                arg_comma_positions,
                 close_args_pos,
                 return_arrow_position,
-            ));
-            p.cst_node_map
-                .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+            );
         }
 
         Ok(AstTypeOrPack {

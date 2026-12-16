@@ -14,30 +14,26 @@ impl Parser<'_, '_> {
 
         let sep = self.table_separator();
         let separator = match sep {
-            crate::enums::separator::Separator::Comma => {
-                crate::records::cst_expr_table::CstExprTableSeparator::Comma
-            }
+            crate::enums::separator::Separator::Comma => crate::cst::CstExprTableSeparator::Comma,
             crate::enums::separator::Separator::Semicolon => {
-                crate::records::cst_expr_table::CstExprTableSeparator::Semicolon
+                crate::cst::CstExprTableSeparator::Semicolon
             }
             crate::enums::separator::Separator::Missing => {
-                crate::records::cst_expr_table::CstExprTableSeparator::Missing
+                crate::cst::CstExprTableSeparator::Missing
             }
         };
-        let separator_position =
-            if separator == crate::records::cst_expr_table::CstExprTableSeparator::Missing {
-                Position::missing()
-            } else {
-                self.lexer.current().location.begin
-            };
-        self.scratch_cst_item
-            .push(crate::records::cst_expr_table::CstExprTableItem {
-                indexer_open_position,
-                indexer_close_position,
-                equals_position,
-                separator,
-                separator_position,
-            });
+        let separator_position = if separator == crate::cst::CstExprTableSeparator::Missing {
+            Position::missing()
+        } else {
+            self.lexer.current().location.begin
+        };
+        self.scratch_cst_item.push(crate::cst::CstExprTableItem {
+            indexer_open_position,
+            indexer_close_position,
+            equals_position,
+            separator,
+            separator_position,
+        });
     }
 
     #[inline(never)]
@@ -218,16 +214,7 @@ impl Parser<'_, '_> {
             ),
         );
 
-        let cst_items_array = p.copy_scratch(cst_items);
-        let cst_node = p.alloc(
-            crate::methods::cst_expr_table_cst_expr_table::cst_expr_table_cst_expr_table(
-                cst_items_array,
-            ),
-        );
-        p.cst_node_map.try_insert(
-            node as *mut crate::records::ast_node::AstNode,
-            cst_node as *mut crate::records::cst_node::CstNode,
-        );
+        p.record_cst_expr_table(node as *mut crate::records::ast_node::AstNode, cst_items);
 
         Ok(node as *mut AstExpr)
     }

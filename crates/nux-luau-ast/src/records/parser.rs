@@ -1,3 +1,7 @@
+use crate::cst::{
+    CstAttrList, CstExprFunction, CstExprTableItem, CstNodeMap, CstTypeInstantiation,
+    CstTypeTableItem,
+};
 use crate::enums::ast_table_access::AstTableAccess;
 use crate::enums::separator::Separator;
 use crate::records::allocator::Allocator;
@@ -21,8 +25,6 @@ use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::ast_type_pack::AstTypePack;
 use crate::records::binding::Binding;
 use crate::records::comment::Comment;
-use crate::records::cst_attr_list::CstAttrList;
-use crate::records::cst_type_instantiation::CstTypeInstantiation;
 use crate::records::function::Function;
 use crate::records::hot_comment::HotComment;
 use crate::records::lexeme::Lexeme;
@@ -37,7 +39,7 @@ use crate::records::position::Position;
 use crate::records::table_indexer_result::TableIndexerResult;
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 use crate::type_aliases::ast_class_member::AstClassMember;
-use crate::type_aliases::cst_node_map::CstNodeMap;
+use alloc::boxed::Box;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 /// Zero-sized sentinel returned on fatal parse abort.
@@ -77,7 +79,7 @@ pub struct Parser<'src, 'names> {
     pub(crate) scratch_attr: Vec<*mut AstAttr>,
     pub(crate) scratch_stat: Vec<*mut AstStat>,
     pub(crate) scratch_string: Vec<AstArray<core::ffi::c_char>>,
-    pub(crate) scratch_string_2: Vec<AstArray<core::ffi::c_char>>,
+    pub(crate) scratch_string_2: Vec<Box<[u8]>>,
     pub(crate) scratch_expr: Vec<*mut AstExpr>,
     pub(crate) scratch_expr_aux: Vec<*mut AstExpr>,
     pub(crate) scratch_name: Vec<AstName>,
@@ -85,21 +87,23 @@ pub struct Parser<'src, 'names> {
     pub(crate) scratch_binding: Vec<Binding>,
     pub(crate) scratch_local: Vec<*mut AstLocal>,
     pub(crate) scratch_table_type_props: Vec<crate::records::ast_table_prop::AstTableProp>,
-    pub(crate) scratch_cst_table_type_props: Vec<crate::records::cst_type_table::Item>,
+    pub(crate) scratch_cst_table_type_props: Vec<CstTypeTableItem>,
     pub(crate) scratch_type: Vec<*mut AstType>,
     pub(crate) scratch_type_or_pack: Vec<AstTypeOrPack>,
     pub(crate) scratch_declared_class_props: Vec<AstDeclaredExternTypeProperty>,
     pub(crate) scratch_class_declarations: Vec<AstClassMember>,
     pub(crate) scratch_item: Vec<crate::records::ast_expr_table::Item>,
-    pub(crate) scratch_cst_item: Vec<crate::records::cst_expr_table::Item>,
+    pub(crate) scratch_cst_item: Vec<CstExprTableItem>,
     pub(crate) scratch_arg_name: Vec<AstArgumentName>,
     pub(crate) scratch_generic_types: Vec<*mut AstGenericType>,
     pub(crate) scratch_generic_type_packs: Vec<*mut AstGenericTypePack>,
     pub(crate) scratch_opt_arg_name: Vec<Option<AstArgumentName>>,
     pub(crate) scratch_position: Vec<Position>,
     pub(crate) scratch_position_2: Vec<Position>,
-    pub(crate) scratch_cst_attr_list: Vec<*mut CstAttrList>,
+    pub(crate) scratch_cst_attr_list: Vec<CstAttrList>,
     pub(crate) scratch_data: Vec<u8>,
+    pub(crate) cst_type_instantiations: Vec<Option<CstTypeInstantiation>>,
+    pub(crate) cst_expr_functions: Vec<Option<Box<CstExprFunction>>>,
     pub(crate) cst_node_map: CstNodeMap,
 }
 

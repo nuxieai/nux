@@ -10,8 +10,6 @@ use crate::records::ast_expr::AstExpr;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_assign::AstStatAssign;
-use crate::records::cst_node::CstNode;
-use crate::records::cst_stat_assign::CstStatAssign;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -97,15 +95,12 @@ impl Parser<'_, '_> {
         let node = p.alloc(AstStatAssign::new(location, vars_array, values_array));
 
         if p.options.store_cst_data {
-            let vars_comma = p.copy_scratch_range(vars_comma_range);
-            let values_comma = p.copy_scratch(values_comma_positions);
-            let cst_node = p.alloc(CstStatAssign::new(
-                vars_comma,
+            p.record_cst_stat_assign(
+                node as *mut AstNode,
+                vars_comma_range,
                 equals_position,
-                values_comma,
-            ));
-            p.cst_node_map
-                .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+                values_comma_positions,
+            );
         }
 
         Ok(node as *mut AstStat)

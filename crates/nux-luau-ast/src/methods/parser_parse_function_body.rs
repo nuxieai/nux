@@ -6,8 +6,6 @@ use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_type_pack::AstTypePack;
 use crate::records::binding::Binding;
-use crate::records::cst_expr_function::CstExprFunction;
-use crate::records::cst_node::CstNode;
 use crate::records::function::Function;
 use crate::records::lexeme::{Lexeme, Type};
 use crate::records::location::Location;
@@ -16,6 +14,7 @@ use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchBinding, ScratchCstAttrList, ScratchMark, ScratchPosition};
+use alloc::boxed::Box;
 
 impl Parser<'_, '_> {
     #[allow(clippy::too_many_arguments)]
@@ -34,22 +33,19 @@ impl Parser<'_, '_> {
             start = unsafe { (*first_attr).base.location };
         }
 
-        let cst_node = if self.options.store_cst_data {
-            self.alloc(CstExprFunction::new())
+        let cst_id = if self.options.store_cst_data {
+            self.alloc_cst_expr_function()
         } else {
-            core::ptr::null_mut()
+            None
         };
 
-        if !cst_node.is_null() {
+        if let Some(id) = cst_id {
             if let Some(attr_lists) = cst_attr_lists {
-                let copied_attr_lists = self.copy_scratch(attr_lists);
-                unsafe {
-                    (*cst_node).attr_lists = copied_attr_lists;
-                }
+                self.cst_expr_function_set_attr_lists(id, attr_lists);
             }
         }
 
-        let (generics, generic_packs) = if !cst_node.is_null() {
+        let (generics, generic_packs) = if let Some(id) = cst_id {
             let mut guard = self.scratch_guard::<ScratchPosition>();
             let local_comma_positions = guard.mark();
             let p = guard.parser();
@@ -61,12 +57,12 @@ impl Parser<'_, '_> {
                 Some(local_comma_positions),
                 Some(&mut close_generics_position),
             )?;
-            let generics_comma_positions = p.copy_scratch(local_comma_positions);
-            unsafe {
-                (*cst_node).open_generics_position = open_generics_position;
-                (*cst_node).close_generics_position = close_generics_position;
-                (*cst_node).generics_comma_positions = generics_comma_positions;
-            }
+            p.cst_expr_function_set_generics(
+                id,
+                open_generics_position,
+                close_generics_position,
+                local_comma_positions,
+            );
             res
         } else {
             self.parse_generic_type_list(false, None, None, None)?
@@ -86,8 +82,8 @@ impl Parser<'_, '_> {
         let mut vararg_annotation: *mut AstTypePack = core::ptr::null_mut();
 
         if p.lexer.current().r#type != Type(')' as i32) {
-            if !cst_node.is_null() {
-                let mut args_comma_positions = AstArray::default();
+            if let Some(id) = cst_id {
+                let mut args_comma_positions: Box<[Position]> = Box::default();
                 let mut vararg_annotation_colon_position = Position::missing();
                 let res = p.parse_binding_list(
                     args,
@@ -97,10 +93,11 @@ impl Parser<'_, '_> {
                     Some(&mut vararg_annotation_colon_position),
                     false,
                 )?;
-                unsafe {
-                    (*cst_node).args_comma_positions = args_comma_positions;
-                    (*cst_node).vararg_annotation_colon_position = vararg_annotation_colon_position;
-                }
+                p.cst_expr_function_set_args(
+                    id,
+                    args_comma_positions,
+                    vararg_annotation_colon_position,
+                );
                 vararg = res.0;
                 vararg_location = res.1;
                 vararg_annotation = res.2;
@@ -125,7 +122,7 @@ impl Parser<'_, '_> {
         p.pop_match_recovery_stop(')' as usize);
 
         let mut return_specifier_position = Position::missing();
-        let typelist = p.parse_optional_return_type(if !cst_node.is_null() {
+        let typelist = p.parse_optional_return_type(if cst_id.is_some() {
             Some(&mut return_specifier_position)
         } else {
             None
@@ -182,15 +179,14 @@ impl Parser<'_, '_> {
             arg_location,
         ));
 
-        if p.options.store_cst_data {
-            let args_annotation_colon_positions = p.extract_annotation_colon_positions(args);
-            unsafe {
-                (*cst_node).function_keyword_position = match_function.location.begin;
-                (*cst_node).args_annotation_colon_positions = args_annotation_colon_positions;
-                (*cst_node).return_specifier_position = return_specifier_position;
-            }
-            p.cst_node_map
-                .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+        if let Some(id) = cst_id {
+            p.finish_cst_expr_function(
+                node as *mut AstNode,
+                id,
+                match_function.location.begin,
+                args,
+                return_specifier_position,
+            );
         }
 
         Ok((node, fun_local))

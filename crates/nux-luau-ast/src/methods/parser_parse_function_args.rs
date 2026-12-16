@@ -10,8 +10,6 @@ use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_call::AstExprCall;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
-use crate::records::cst_expr_call::CstExprCall;
-use crate::records::cst_node::CstNode;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -70,19 +68,17 @@ impl Parser<'_, '_> {
             ));
 
             if p.options.store_cst_data {
-                let comma_positions_array = p.copy_scratch(comma_positions);
                 let close_paren_pos = if closing_paren_found {
                     p.lexer.previous_location().begin
                 } else {
                     Position::missing()
                 };
-                let cst_node = p.alloc(CstExprCall::new(
+                p.record_cst_expr_call(
+                    node as *mut AstNode,
                     match_paren.position,
                     close_paren_pos,
-                    comma_positions_array,
-                ));
-                p.cst_node_map
-                    .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+                    comma_positions,
+                );
             }
 
             node as *mut AstExpr
@@ -109,16 +105,7 @@ impl Parser<'_, '_> {
             ));
 
             if self.options.store_cst_data {
-                let cst_node = self.alloc(CstExprCall::new(
-                    Position::missing(),
-                    Position::missing(),
-                    AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
-                ));
-                self.cst_node_map
-                    .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+                self.record_cst_expr_call_empty(node as *mut AstNode);
             }
 
             node as *mut AstExpr
@@ -146,16 +133,7 @@ impl Parser<'_, '_> {
             ));
 
             if self.options.store_cst_data {
-                let cst_node = self.alloc(CstExprCall::new(
-                    Position::missing(),
-                    Position::missing(),
-                    AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
-                ));
-                self.cst_node_map
-                    .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+                self.record_cst_expr_call_empty(node as *mut AstNode);
             }
 
             node as *mut AstExpr

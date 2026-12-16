@@ -1,7 +1,7 @@
 use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_interp_string::AstExprInterpString;
-use crate::records::cst_expr_interp_string::CstExprInterpString;
+use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchExpr, ScratchPosition, ScratchString, ScratchString2};
@@ -33,8 +33,7 @@ impl Parser<'_, '_> {
             let bytes = current_lexeme.data_bytes(p.lexer.source()).unwrap_or(&[]);
 
             if p.options.store_cst_data {
-                let source_string = p.copy_bytes(bytes);
-                p.scratch_push(source_strings, source_string);
+                p.scratch_push(source_strings, bytes.to_vec().into_boxed_slice());
                 p.scratch_push(string_positions, current_lexeme.location.begin);
             }
 
@@ -129,15 +128,10 @@ impl Parser<'_, '_> {
                     ));
 
                     if p.options.store_cst_data {
-                        let source_strings_array = p.copy_scratch(source_strings);
-                        let string_positions_array = p.copy_scratch(string_positions);
-                        let cst_node = p.alloc(CstExprInterpString::new(
-                            source_strings_array,
-                            string_positions_array,
-                        ));
-                        p.cst_node_map.try_insert(
-                            node as *mut crate::records::ast_node::AstNode,
-                            cst_node as *mut crate::records::cst_node::CstNode,
+                        p.record_cst_expr_interp_string(
+                            node as *mut AstNode,
+                            source_strings,
+                            string_positions,
                         );
                     }
 
@@ -186,16 +180,7 @@ impl Parser<'_, '_> {
         ));
 
         if p.options.store_cst_data {
-            let source_strings_array = p.copy_scratch(source_strings);
-            let string_positions_array = p.copy_scratch(string_positions);
-            let cst_node = p.alloc(CstExprInterpString::new(
-                source_strings_array,
-                string_positions_array,
-            ));
-            p.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            p.record_cst_expr_interp_string(node as *mut AstNode, source_strings, string_positions);
         }
 
         Ok(node as *mut AstExpr)

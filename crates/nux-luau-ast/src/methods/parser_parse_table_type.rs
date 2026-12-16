@@ -1,3 +1,6 @@
+use crate::cst::{
+    CstExprConstantString, CstExprTableSeparator, CstTypeTableItem, CstTypeTableItemKind,
+};
 use crate::enums::ast_table_access::AstTableAccess;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_name::AstName;
@@ -7,15 +10,13 @@ use crate::records::ast_table_prop::AstTableProp;
 use crate::records::ast_type::AstType;
 use crate::records::ast_type_reference::AstTypeReference;
 use crate::records::ast_type_table::AstTypeTable;
-use crate::records::cst_expr_constant_string::CstExprConstantString;
-use crate::records::cst_node::CstNode;
-use crate::records::cst_type_table::{CstTypeTable, CstTypeTable_Item, CstTypeTable_Item_Kind};
 use crate::records::lexeme::{Lexeme, Type};
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchCstTableTypeProps, ScratchTableTypeProps};
+use alloc::boxed::Box;
 
 impl Parser<'_, '_> {
     #[inline(never)]
@@ -80,33 +81,20 @@ impl Parser<'_, '_> {
             indexer,
         ));
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstTypeTable::new(AstArray::default(), true));
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            self.record_cst_type_table_array(node as *mut AstNode);
         }
         Ok(node as *mut AstType)
     }
 
     #[inline(never)]
-    fn table_type_cst_separator(
-        &mut self,
-    ) -> (crate::records::cst_expr_table::Separator, Position) {
+    fn table_type_cst_separator(&mut self) -> (CstExprTableSeparator, Position) {
         let sep = self.table_separator();
         let separator = match sep {
-            crate::enums::separator::Separator::Comma => {
-                crate::records::cst_expr_table::Separator::Comma
-            }
-            crate::enums::separator::Separator::Semicolon => {
-                crate::records::cst_expr_table::Separator::Semicolon
-            }
-            crate::enums::separator::Separator::Missing => {
-                crate::records::cst_expr_table::Separator::Missing
-            }
+            crate::enums::separator::Separator::Comma => CstExprTableSeparator::Comma,
+            crate::enums::separator::Separator::Semicolon => CstExprTableSeparator::Semicolon,
+            crate::enums::separator::Separator::Missing => CstExprTableSeparator::Missing,
         };
-        let separator_position = if separator != crate::records::cst_expr_table::Separator::Missing
-        {
+        let separator_position = if separator != CstExprTableSeparator::Missing {
             self.lexer.current().location.begin
         } else {
             Position::missing()
@@ -130,7 +118,7 @@ impl Parser<'_, '_> {
         }
 
         let string_position = self.lexer.current().location.begin;
-        let mut source_string = AstArray::default();
+        let mut source_string: Box<[u8]> = Box::default();
         let chars = self.parse_char_array(if self.options.store_cst_data {
             Some(&mut source_string)
         } else {
@@ -178,17 +166,13 @@ impl Parser<'_, '_> {
             });
             if self.options.store_cst_data {
                 let (separator, separator_position) = self.table_type_cst_separator();
-                let string_info = self.alloc(CstExprConstantString {
-                    base: CstNode {
-                        class_index:
-                            <CstExprConstantString as crate::rtti::CstNodeClass>::CLASS_INDEX,
-                    },
+                let string_info = Some(Box::new(CstExprConstantString::new(
                     source_string,
-                    quote_style: style,
+                    style,
                     block_depth,
-                });
-                self.scratch_cst_table_type_props.push(CstTypeTable_Item {
-                    kind: CstTypeTable_Item_Kind::StringProperty,
+                )));
+                self.scratch_cst_table_type_props.push(CstTypeTableItem {
+                    kind: CstTypeTableItemKind::StringProperty,
                     indexer_open_position: begin.location.begin,
                     indexer_close_position,
                     colon_position,
@@ -227,14 +211,14 @@ impl Parser<'_, '_> {
             *indexer = table_indexer_result.node;
             if self.options.store_cst_data {
                 let (separator, separator_position) = self.table_type_cst_separator();
-                self.scratch_cst_table_type_props.push(CstTypeTable_Item {
-                    kind: CstTypeTable_Item_Kind::Indexer,
+                self.scratch_cst_table_type_props.push(CstTypeTableItem {
+                    kind: CstTypeTableItemKind::Indexer,
                     indexer_open_position: table_indexer_result.indexer_open_position,
                     indexer_close_position: table_indexer_result.indexer_close_position,
                     colon_position: table_indexer_result.colon_position,
                     separator,
                     separator_position,
-                    string_info: core::ptr::null_mut(),
+                    string_info: None,
                     string_position: Position::missing(),
                 });
             }
@@ -273,14 +257,14 @@ impl Parser<'_, '_> {
 
         if self.options.store_cst_data {
             let (separator, separator_position) = self.table_type_cst_separator();
-            self.scratch_cst_table_type_props.push(CstTypeTable_Item {
-                kind: CstTypeTable_Item_Kind::Property,
+            self.scratch_cst_table_type_props.push(CstTypeTableItem {
+                kind: CstTypeTableItemKind::Property,
                 indexer_open_position: Position::missing(),
                 indexer_close_position: Position::missing(),
                 colon_position,
                 separator,
                 separator_position,
-                string_info: core::ptr::null_mut(),
+                string_info: None,
                 string_position: Position::missing(),
             });
         }
@@ -366,12 +350,7 @@ impl Parser<'_, '_> {
         ));
 
         if p.options.store_cst_data {
-            let cst_items_array = p.copy_scratch(cst_items);
-            let cst_node = p.alloc(CstTypeTable::new(cst_items_array, false));
-            p.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            p.record_cst_type_table(node as *mut AstNode, cst_items);
         }
 
         Ok(node as *mut AstType)

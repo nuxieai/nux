@@ -5,9 +5,9 @@ use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_constant_integer::AstExprConstantInteger;
 use crate::records::ast_expr_constant_number::AstExprConstantNumber;
-use crate::records::cst_expr_constant_integer::CstExprConstantInteger;
-use crate::records::cst_expr_constant_number::CstExprConstantNumber;
+use crate::records::ast_node::AstNode;
 use crate::records::parser::Parser;
+use alloc::boxed::Box;
 use nux_luau_common::FFlag;
 
 impl Parser<'_, '_> {
@@ -20,10 +20,11 @@ impl Parser<'_, '_> {
         self.scratch_data.clear();
         self.scratch_data.extend_from_slice(bytes);
 
-        let mut source_data = AstArray::default();
-        if self.options.store_cst_data {
-            source_data = self.copy_bytes(bytes);
-        }
+        let source_data: Box<[u8]> = if self.options.store_cst_data {
+            bytes.to_vec().into_boxed_slice()
+        } else {
+            Box::default()
+        };
 
         // Remove all internal _
         if self.scratch_data.contains(&b'_') {
@@ -77,17 +78,7 @@ impl Parser<'_, '_> {
                 });
 
                 if self.options.store_cst_data {
-                    let cst_node = self.alloc(CstExprConstantInteger {
-                        base: crate::records::cst_node::CstNode {
-                            class_index:
-                                <CstExprConstantInteger as crate::rtti::CstNodeClass>::CLASS_INDEX,
-                        },
-                        value: source_data,
-                    });
-                    self.cst_node_map.try_insert(
-                        node as *mut crate::records::ast_node::AstNode,
-                        cst_node as *mut crate::records::cst_node::CstNode,
-                    );
+                    self.record_cst_expr_constant_integer(node as *mut AstNode, source_data);
                 }
 
                 node as *mut AstExpr
@@ -119,17 +110,7 @@ impl Parser<'_, '_> {
                 });
 
                 if self.options.store_cst_data {
-                    let cst_node = self.alloc(CstExprConstantNumber {
-                        base: crate::records::cst_node::CstNode {
-                            class_index:
-                                <CstExprConstantNumber as crate::rtti::CstNodeClass>::CLASS_INDEX,
-                        },
-                        value: source_data,
-                    });
-                    self.cst_node_map.try_insert(
-                        node as *mut crate::records::ast_node::AstNode,
-                        cst_node as *mut crate::records::cst_node::CstNode,
-                    );
+                    self.record_cst_expr_constant_number(node as *mut AstNode, source_data);
                 }
 
                 node as *mut AstExpr

@@ -5,7 +5,6 @@ use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_error::AstStatError;
 use crate::records::ast_stat_function::AstStatFunction;
-use crate::records::cst_attr_list::CstAttrList;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchCstAttrList;

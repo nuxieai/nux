@@ -1,7 +1,7 @@
+use crate::records::ast_node::AstNode;
 use crate::records::ast_type_pack::AstTypePack;
 use crate::records::ast_type_pack_generic::AstTypePackGeneric;
 use crate::records::ast_type_pack_variadic::AstTypePackVariadic;
-use crate::records::cst_type_pack_generic::CstTypePackGeneric;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -22,11 +22,7 @@ impl Parser<'_, '_> {
                     name.name,
                 ));
                 if self.options.store_cst_data {
-                    let cst_node = self.alloc(CstTypePackGeneric::new(end.begin));
-                    self.cst_node_map.try_insert(
-                        node as *mut crate::records::ast_node::AstNode,
-                        cst_node as *mut crate::records::cst_node::CstNode,
-                    );
+                    self.record_cst_type_pack_generic(node as *mut AstNode, end.begin);
                 }
                 node as *mut AstTypePack
             } else {

@@ -1,3 +1,4 @@
+use crate::cst::{CstAttrList, CstExprTableItem, CstTypeTableItem};
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
@@ -10,13 +11,11 @@ use crate::records::ast_stat::AstStat;
 use crate::records::ast_table_prop::AstTableProp;
 use crate::records::ast_type::AstType;
 use crate::records::binding::Binding;
-use crate::records::cst_attr_list::CstAttrList;
-use crate::records::cst_expr_table;
-use crate::records::cst_type_table;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 use crate::type_aliases::ast_class_member::AstClassMember;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
@@ -52,11 +51,7 @@ macro_rules! define_scratch_slot {
 define_scratch_slot!(ScratchAttr, scratch_attr, *mut AstAttr);
 define_scratch_slot!(ScratchStat, scratch_stat, *mut AstStat);
 define_scratch_slot!(ScratchString, scratch_string, AstArray<core::ffi::c_char>);
-define_scratch_slot!(
-    ScratchString2,
-    scratch_string_2,
-    AstArray<core::ffi::c_char>
-);
+define_scratch_slot!(ScratchString2, scratch_string_2, Box<[u8]>);
 define_scratch_slot!(ScratchExpr, scratch_expr, *mut AstExpr);
 define_scratch_slot!(ScratchExprAux, scratch_expr_aux, *mut AstExpr);
 define_scratch_slot!(ScratchBinding, scratch_binding, Binding);
@@ -69,7 +64,7 @@ define_scratch_slot!(
 define_scratch_slot!(
     ScratchCstTableTypeProps,
     scratch_cst_table_type_props,
-    cst_type_table::Item
+    CstTypeTableItem
 );
 define_scratch_slot!(ScratchType, scratch_type, *mut AstType);
 define_scratch_slot!(
@@ -83,7 +78,7 @@ define_scratch_slot!(
     AstClassMember
 );
 define_scratch_slot!(ScratchItem, scratch_item, ast_expr_table::Item);
-define_scratch_slot!(ScratchCstItem, scratch_cst_item, cst_expr_table::Item);
+define_scratch_slot!(ScratchCstItem, scratch_cst_item, CstExprTableItem);
 define_scratch_slot!(ScratchArgName, scratch_arg_name, AstArgumentName);
 define_scratch_slot!(
     ScratchGenericTypes,
@@ -102,7 +97,7 @@ define_scratch_slot!(
 );
 define_scratch_slot!(ScratchPosition, scratch_position, Position);
 define_scratch_slot!(ScratchPosition2, scratch_position_2, Position);
-define_scratch_slot!(ScratchCstAttrList, scratch_cst_attr_list, *mut CstAttrList);
+define_scratch_slot!(ScratchCstAttrList, scratch_cst_attr_list, CstAttrList);
 
 /// Selector for helpers that can append expressions into either `scratch_expr`
 /// or `scratch_expr_aux`.
@@ -479,6 +474,49 @@ impl<'src, 'names> Parser<'src, 'names> {
     }
 
     #[inline]
+    pub(crate) fn copy_scratch_boxed<S: ScratchSlot>(&self, mark: ScratchMark<S>) -> Box<[S::Item]>
+    where
+        S::Item: Clone,
+    {
+        let data = self.scratch_slice(mark);
+        if data.is_empty() {
+            Box::default()
+        } else {
+            data.to_vec().into_boxed_slice()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn copy_scratch_range_boxed<S: ScratchSlot>(
+        &self,
+        range: ScratchRange<S>,
+    ) -> Box<[S::Item]>
+    where
+        S::Item: Clone,
+    {
+        let data = S::vec(self).get(range.start..range.end).unwrap_or(&[]);
+        if data.is_empty() {
+            Box::default()
+        } else {
+            data.to_vec().into_boxed_slice()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_scratch_boxed<S: ScratchSlot>(
+        &mut self,
+        mark: ScratchMark<S>,
+    ) -> Box<[S::Item]> {
+        let vec = S::vec_mut(self);
+        let start = mark.start.min(vec.len());
+        if start == vec.len() {
+            Box::default()
+        } else {
+            vec.drain(start..).collect::<Vec<_>>().into_boxed_slice()
+        }
+    }
+
+    #[inline]
     pub(crate) fn push_expr_scratch(&mut self, slot: ExprScratch, expr: *mut AstExpr) {
         match slot {
             ExprScratch::Primary => self.scratch_expr.push(expr),
@@ -570,6 +608,19 @@ mod tests {
                     copied_second.as_slice(),
                     &[Position::new(4, 0), Position::new(5, 0)]
                 );
+                assert_eq!(
+                    second.copy_scratch_range_boxed(first_range).as_ref(),
+                    &[Position::new(1, 0)]
+                );
+                assert_eq!(
+                    second.copy_scratch_boxed(second_mark).as_ref(),
+                    &[Position::new(4, 0), Position::new(5, 0)]
+                );
+                assert_eq!(
+                    second.take_scratch_boxed(second_mark).as_ref(),
+                    &[Position::new(4, 0), Position::new(5, 0)]
+                );
+                assert!(second.scratch_is_empty(second_mark));
             }
             assert_eq!(outer.scratch_slice(outer_mark), &[Position::new(1, 0)]);
         }

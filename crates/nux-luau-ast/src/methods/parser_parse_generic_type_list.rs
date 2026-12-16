@@ -1,6 +1,7 @@
 use crate::records::ast_array::AstArray;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
+use crate::records::ast_node::AstNode;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchGenericTypePacks, ScratchGenericTypes, ScratchMark, ScratchPosition};
@@ -77,15 +78,10 @@ impl Parser<'_, '_> {
                                 type_pack,
                             ));
                             if p.options.store_cst_data {
-                                let cst_node = p.alloc(
-                                    crate::records::cst_generic_type_pack::CstGenericTypePack::new(
-                                        ellipsis_position,
-                                        equals_position,
-                                    ),
-                                );
-                                p.cst_node_map.try_insert(
-                                    node as *mut crate::records::ast_node::AstNode,
-                                    cst_node as *mut crate::records::cst_node::CstNode,
+                                p.record_cst_generic_type_pack(
+                                    node as *mut AstNode,
+                                    ellipsis_position,
+                                    equals_position,
                                 );
                             }
                             p.scratch_push(name_packs, node);
@@ -109,15 +105,10 @@ impl Parser<'_, '_> {
                                 type_pack,
                             ));
                             if p.options.store_cst_data {
-                                let cst_node = p.alloc(
-                                    crate::records::cst_generic_type_pack::CstGenericTypePack::new(
-                                        ellipsis_position,
-                                        equals_position,
-                                    ),
-                                );
-                                p.cst_node_map.try_insert(
-                                    node as *mut crate::records::ast_node::AstNode,
-                                    cst_node as *mut crate::records::cst_node::CstNode,
+                                p.record_cst_generic_type_pack(
+                                    node as *mut AstNode,
+                                    ellipsis_position,
+                                    equals_position,
                                 );
                             }
                             p.scratch_push(name_packs, node);
@@ -137,15 +128,10 @@ impl Parser<'_, '_> {
                             core::ptr::null_mut(),
                         ));
                         if p.options.store_cst_data {
-                            let cst_node = p.alloc(
-                                crate::records::cst_generic_type_pack::CstGenericTypePack::new(
-                                    ellipsis_position,
-                                    Position::missing(),
-                                ),
-                            );
-                            p.cst_node_map.try_insert(
-                                node as *mut crate::records::ast_node::AstNode,
-                                cst_node as *mut crate::records::cst_node::CstNode,
+                            p.record_cst_generic_type_pack(
+                                node as *mut AstNode,
+                                ellipsis_position,
+                                Position::missing(),
                             );
                         }
                         p.scratch_push(name_packs, node);
@@ -161,13 +147,7 @@ impl Parser<'_, '_> {
 
                     let node = p.alloc(AstGenericType::new(name_location, name.name, default_type));
                     if p.options.store_cst_data {
-                        let cst_node = p.alloc(
-                            crate::records::cst_generic_type::CstGenericType::new(equals_position),
-                        );
-                        p.cst_node_map.try_insert(
-                            node as *mut crate::records::ast_node::AstNode,
-                            cst_node as *mut crate::records::cst_node::CstNode,
-                        );
+                        p.record_cst_generic_type(node as *mut AstNode, equals_position);
                     }
                     p.scratch_push(names, node);
                 } else {
@@ -185,14 +165,7 @@ impl Parser<'_, '_> {
                         core::ptr::null_mut(),
                     ));
                     if p.options.store_cst_data {
-                        let cst_node =
-                            p.alloc(crate::records::cst_generic_type::CstGenericType::new(
-                                Position::missing(),
-                            ));
-                        p.cst_node_map.try_insert(
-                            node as *mut crate::records::ast_node::AstNode,
-                            cst_node as *mut crate::records::cst_node::CstNode,
-                        );
+                        p.record_cst_generic_type(node as *mut AstNode, Position::missing());
                     }
                     p.scratch_push(names, node);
                 }

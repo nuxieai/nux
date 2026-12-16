@@ -32,6 +32,7 @@ extern crate alloc;
 
 #[cfg(test)]
 mod ast_visitor_tests;
+pub mod cst;
 pub mod enums;
 pub mod functions;
 #[cfg(test)]

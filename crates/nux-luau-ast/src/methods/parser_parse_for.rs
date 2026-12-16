@@ -14,9 +14,6 @@ use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_for::AstStatFor;
 use crate::records::ast_stat_for_in::AstStatForIn;
 use crate::records::binding::Binding;
-use crate::records::cst_node::CstNode;
-use crate::records::cst_stat_for::CstStatFor;
-use crate::records::cst_stat_for_in::CstStatForIn;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
@@ -25,6 +22,7 @@ use crate::records::position::Position;
 use crate::scratch::{
     ExprScratch, PositionScratch, ScratchBinding, ScratchExpr, ScratchLocal, ScratchPosition,
 };
+use alloc::boxed::Box;
 
 impl Parser<'_, '_> {
     #[inline(never)]
@@ -96,14 +94,13 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstStatFor::new(
+            self.record_cst_stat_for(
+                node as *mut AstNode,
                 varname.colon_position,
                 equals_position,
                 end_comma_position,
                 step_comma_position,
-            ));
-            self.cst_node_map
-                .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+            );
         }
 
         Ok(node as *mut AstStat)
@@ -119,7 +116,7 @@ impl Parser<'_, '_> {
             self.scratch_guard4::<ScratchBinding, ScratchExpr, ScratchPosition, ScratchLocal>();
         let (names, values, values_comma_positions, vars) = guard.marks();
         let p = guard.parser();
-        let mut vars_comma_position: AstArray<Position> = AstArray::default();
+        let mut vars_comma_position: Box<[Position]> = Box::default();
         p.scratch_push(names, varname);
 
         if p.lexer.current().r#type == Type(b',' as i32) {
@@ -198,15 +195,12 @@ impl Parser<'_, '_> {
         ));
 
         if p.options.store_cst_data {
-            let annotation = p.extract_annotation_colon_positions(names);
-            let values_comma = p.copy_scratch(values_comma_positions);
-            let cst_node = p.alloc(CstStatForIn::new(
-                annotation,
+            p.record_cst_stat_for_in(
+                node as *mut AstNode,
+                names,
                 vars_comma_position,
-                values_comma,
-            ));
-            p.cst_node_map
-                .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+                values_comma_positions,
+            );
         }
 
         Ok(node as *mut AstStat)

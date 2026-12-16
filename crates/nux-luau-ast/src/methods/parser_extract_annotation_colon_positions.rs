@@ -1,23 +1,23 @@
-use crate::records::ast_array::AstArray;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::scratch::{ScratchBinding, ScratchMark, ScratchPosition};
+use crate::scratch::{ScratchBinding, ScratchMark};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 impl Parser<'_, '_> {
     pub(crate) fn extract_annotation_colon_positions(
-        &mut self,
+        &self,
         bindings: ScratchMark<ScratchBinding>,
-    ) -> AstArray<Position> {
-        let mut guard = self.scratch_guard::<ScratchPosition>();
-        let positions = guard.mark();
-        let p = guard.parser();
-        let bindings_len = p.scratch_len(bindings);
-        for i in 0..bindings_len {
-            if let Some(colon_position) = p.scratch_get(bindings, i).map(|b| b.colon_position) {
-                p.scratch_push(positions, colon_position);
-            }
+    ) -> Box<[Position]> {
+        let slice = self.scratch_slice(bindings);
+        if slice.is_empty() {
+            Box::default()
+        } else {
+            slice
+                .iter()
+                .map(|b| b.colon_position)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
         }
-
-        p.copy_scratch(positions)
     }
 }

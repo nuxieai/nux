@@ -4,10 +4,7 @@ use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_name::AstName;
-use crate::records::cst_attr::CstAttr;
-use crate::records::cst_attr_list::CstAttrList;
-use crate::records::cst_node::CstNode;
-use crate::records::cst_parametrized_attr::CstParametrizedAttr;
+use crate::records::ast_node::AstNode;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
@@ -86,15 +83,11 @@ impl Parser<'_, '_> {
                         ),
                     );
                     if p.options.store_cst_data {
-                        let copied_arg_commas = p.copy_scratch(arg_comma_positions);
-                        let cst_node = p.alloc(CstParametrizedAttr::new(
+                        p.record_cst_parametrized_attr(
+                            node as *mut AstNode,
                             open_paren_position,
                             close_paren_position,
-                            copied_arg_commas,
-                        ));
-                        p.cst_node_map.try_insert(
-                            node as *mut crate::records::ast_node::AstNode,
-                            cst_node as *mut CstNode,
+                            arg_comma_positions,
                         );
                     }
                     p.scratch_push(attributes, node);
@@ -111,11 +104,7 @@ impl Parser<'_, '_> {
                         ),
                     );
                     if p.options.store_cst_data {
-                        let cst_node = p.alloc(CstAttr::new(false));
-                        p.cst_node_map.try_insert(
-                            node as *mut crate::records::ast_node::AstNode,
-                            cst_node as *mut CstNode,
-                        );
+                        p.record_cst_attr(node as *mut AstNode, false);
                     }
                     p.scratch_push(attributes, node);
                 }
@@ -146,11 +135,7 @@ impl Parser<'_, '_> {
                 ),
             );
             if p.options.store_cst_data {
-                let cst_node = p.alloc(CstAttr::new(false));
-                p.cst_node_map.try_insert(
-                    node as *mut crate::records::ast_node::AstNode,
-                    cst_node as *mut CstNode,
-                );
+                p.record_cst_attr(node as *mut AstNode, false);
             }
             p.scratch_push(attributes, node);
         }
@@ -165,13 +150,7 @@ impl Parser<'_, '_> {
                 } else {
                     Position::missing()
                 };
-                let copied_commas = p.copy_scratch(comma_positions);
-                let cst_list = p.alloc(CstAttrList::new(
-                    open.location.begin,
-                    close_bracket_position,
-                    copied_commas,
-                ));
-                p.scratch_cst_attr_list.push(cst_list);
+                p.push_cst_attr_list(open.location.begin, close_bracket_position, comma_positions);
             }
         }
         Ok(())

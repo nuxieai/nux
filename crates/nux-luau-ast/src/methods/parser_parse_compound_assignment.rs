@@ -1,8 +1,8 @@
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_binary::AstExprBinaryOp;
+use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_compound_assign::AstStatCompoundAssign;
-use crate::records::cst_stat_compound_assign::CstStatCompoundAssign;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
@@ -45,11 +45,7 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstStatCompoundAssign::new(op_position));
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            self.record_cst_stat_compound_assign(node as *mut AstNode, op_position);
         }
 
         Ok(node as *mut AstStat)
