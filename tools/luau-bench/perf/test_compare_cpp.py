@@ -1802,6 +1802,60 @@ print("|><|cpp-workload|><|1.0||_||")
                     bench_support.read_text(encoding="utf-8"), orig_support
                 )
 
+            # 15. Hanging live Nuxie runner times out cleanly (exit 1 + stderr)
+            #     rather than blocking indefinitely, and external script errors are
+            #     reported on stderr even without `--cpp-json`.
+            hanging_nuxie = _write_executable(
+                root / "hanging_nuxie",
+                f"""#!{sys.executable}
+import time
+time.sleep(5)
+""",
+            )
+            stderr16 = io.StringIO()
+            with contextlib.redirect_stderr(stderr16):
+                rc_hang = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--nuxie-bin",
+                        str(hanging_nuxie),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "case",
+                        "--timeout",
+                        "0.2",
+                    ]
+                )
+            self.assertEqual(rc_hang, 1)
+            self.assertIn("nuxie runner timed out", stderr16.getvalue())
+
+            failing_cpp = _write_executable(
+                root / "failing_cpp",
+                f"""#!{sys.executable}
+import sys
+sys.stderr.write("syntax boom\\n")
+sys.exit(1)
+""",
+            )
+            stdout6 = io.StringIO()
+            stderr17 = io.StringIO()
+            with contextlib.redirect_stdout(stdout6), contextlib.redirect_stderr(stderr17):
+                rc_cpp_err = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(failing_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "case",
+                        "--cpp-only",
+                    ]
+                )
+            self.assertEqual(rc_cpp_err, 1)
+            self.assertIn("case: exit 1: syntax boom", stderr17.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
