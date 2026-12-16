@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Optional live benchmark comparison against an external C++ `luau` CLI binary.
+
+Runs merged upstream Luau bench scripts through a user-supplied C++ `luau` CLI
+executable (not required in CI), parses `bench_support.lua` report lines into
+the standard `luau-bench` schema-1 JSON format, and compares live wall-clock
+medians against `nux-luau-vm` (`luau-bench run --vm nuxie`) or an existing
+schema-1 `nuxie` wall-clock JSON file.
+
+Examples:
+  # Live side-by-side comparison (auto-merges scripts into a temp dir):
+  python3 tools/luau-bench/perf/compare_cpp.py --external-bin /path/to/luau --runs 3
+
+  # Compare against C++ Luau with extra CLI flags (e.g. -O2 --codegen):
+  python3 tools/luau-bench/perf/compare_cpp.py --external-bin /path/to/luau \\
+      --external-arg=-O2 --filter OOP_ --markdown
+
+  # Record schema-1 JSON from C++ Luau only (usable with compare.py / luau-bench compare):
+  python3 tools/luau-bench/perf/compare_cpp.py --external-bin /path/to/luau \\
+      --cpp-only --cpp-json /tmp/cpp-wall.json
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+SCHEMA = 1
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_MERGE_SCRIPT = REPO_ROOT / "tests" / "luau-bench" / "merge.py"
+DEFAULT_NUXIE_BIN = REPO_ROOT / "target" / "release" / "luau-bench__bin"
+
+
+def round3(value: float) -> float:
+    return round(value, 3)
+
+
+def parse_report(line: str) -> tuple[str, list[float]] | None:
+    """Parse one `bench.runCode` report line: `|><|desc|><|t1|><|t2||_||`."""
+    line = line.rstrip("\r\n")
+    start = line.find("|><|")
+    if start < 0 or not line.endswith("||_||"):
+        return None
+    body = line[start : -len("||_||")]
+    fields = body.split("|><|")[1:]
+    if len(fields) < 2:
+        return None
+    description = fields[0]
+    times_ms: list[float] = []
+    for raw in fields[1:]:
+        try:
+            val = float(raw)
+        except ValueError:
+            return None
+        if not math.isfinite(val):
+            return None
+        times_ms.append(val)
+    return (description, times_ms)
+
+
+def script_benches(script: str, lines: list[str]) -> list[tuple[str, list[float]]]:
+    """Match `tools/luau-bench/src/lib.rs::script_benches` naming rules."""
+    reports = [r for line in lines if (r := parse_report(line)) is not None]
+    if len(reports) == 1:
+        return [(script, reports[0][1])]
+    return [(f"{script}/{desc}", times) for desc, times in reports]
+
+
+def geomean(values: list[float]) -> float | None:
+    if not values or any(v <= 0.0 for v in values):
+        return None
+    return math.exp(sum(math.log(v) for v in values) / len(values))
+
+
+def _load_average() -> list[float]:
+    try:
+        return [round(x, 2) for x in os.getloadavg()]
+    except (AttributeError, OSError):
+        return []
+
+
+def _wall_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("LUAU_BENCH_CLOCK", None)
+    return env
+
+
+def discover_scripts(
+    scripts_dir: Path,
+    *,
+    filter_substring: str | None = None,
+    include_nuxie: bool = False,
+) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
+    for entry in sorted(scripts_dir.iterdir()):
+        if entry.suffix != ".lua" or not entry.is_file():
+            continue
+        stem = entry.stem
+        if not include_nuxie and stem.startswith("nuxie__"):
+            continue
+        if filter_substring and filter_substring not in stem:
+            continue
+        found.append((stem, entry))
+    return found
+
+
+def run_external_script(
+    external_bin: Path,
+    extra_args: list[str],
+    script_path: Path,
+    *,
+    timeout: float,
+    env: dict[str, str],
+) -> tuple[list[str] | None, str | None]:
+    cmd = [str(external_bin), *extra_args, str(script_path)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"timed out after {timeout:.0f}s"
+    except OSError as exc:
+        return None, str(exc)
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        msg = detail[0] if detail else f"exit status {proc.returncode}"
+        return None, f"exit {proc.returncode}: {msg}"
+    return proc.stdout.splitlines(), None
+
+
+def run_external_suite(
+    external_bin: Path,
+    scripts: list[tuple[str, Path]],
+    *,
+    runs: int = 1,
+    extra_args: list[str] | None = None,
+    timeout: float = 120.0,
+    vm_label: str = "cpp",
+) -> dict[str, Any]:
+    extra = list(extra_args or [])
+    env = _wall_env()
+    benches: dict[str, dict[str, Any]] = {}
+    passes: list[dict[str, Any]] = []
+
+    for pass_num in range(1, runs + 1):
+        load_before = _load_average()
+        started = time.monotonic()
+        for stem, path in scripts:
+            lines, err = run_external_script(
+                external_bin, extra, path, timeout=timeout, env=env
+            )
+            if err is not None:
+                entry = benches.setdefault(stem, {"pass_medians_ms": [], "errors": []})
+                entry["errors"].append(err)
+                continue
+            assert lines is not None
+            parsed = script_benches(stem, lines)
+            if not parsed:
+                entry = benches.setdefault(stem, {"pass_medians_ms": [], "errors": []})
+                entry["errors"].append("no report line printed")
+                continue
+            for bench_id, times_ms in parsed:
+                entry = benches.setdefault(
+                    bench_id, {"pass_medians_ms": [], "errors": []}
+                )
+                entry["pass_medians_ms"].append(statistics.median(times_ms))
+        seconds = round(time.monotonic() - started, 1)
+        load_after = _load_average()
+        print(
+            f"[cpp pass {pass_num}/{runs}] {len(scripts)} script(s) in {seconds:.1f}s",
+            file=sys.stderr,
+        )
+        passes.append(
+            {
+                "pass": pass_num,
+                "seconds": seconds,
+                "load_before": load_before,
+                "load_after": load_after,
+                "over_max_load": False,
+            }
+        )
+
+    return build_results_doc(
+        vm_label=vm_label,
+        runs=runs,
+        meta={
+            "clock": "wall",
+            "bin": str(external_bin),
+            "args": extra,
+            "date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "os": sys.platform,
+            "arch": platform.machine(),
+            "cpus": os.cpu_count() or 0,
+        },
+        passes=passes,
+        raw_benches=benches,
+    )
+
+
+def build_results_doc(
+    *,
+    vm_label: str,
+    runs: int,
+    meta: dict[str, Any],
+    passes: list[dict[str, Any]],
+    raw_benches: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    bench_map: dict[str, Any] = {}
+    ok_medians: list[float] = []
+    for bench_id in sorted(raw_benches):
+        entry = raw_benches[bench_id]
+        errors = entry.get("errors") or []
+        pass_medians = entry.get("pass_medians_ms") or []
+        if not errors and pass_medians:
+            med = statistics.median(pass_medians)
+            ok_medians.append(med)
+            bench_map[bench_id] = {
+                "status": "ok",
+                "median_ms": round3(med),
+                "pass_medians_ms": [round3(v) for v in pass_medians],
+            }
+        else:
+            bench_map[bench_id] = {"status": "error", "errors": list(errors)}
+    gm = geomean(ok_medians)
+    return {
+        "schema": SCHEMA,
+        "vm": vm_label,
+        "runs": runs,
+        "aggregate": (
+            "per bench: median of the script's reported runs "
+            "(bench_support: 20 kept of 24) per pass, then median across passes"
+        ),
+        "meta": meta,
+        "passes": passes,
+        "summary": {
+            "benches": len(bench_map),
+            "ok": len(ok_medians),
+            "geomean_ms": round3(gm) if gm is not None else None,
+        },
+        "benches": bench_map,
+    }
+
+
+def load_ok_benches(doc: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for bench_id, entry in doc.get("benches", {}).items():
+        if entry.get("status") != "ok":
+            continue
+        passes = entry.get("pass_medians_ms") or []
+        if passes:
+            out[bench_id] = min(float(v) for v in passes)
+        elif entry.get("median_ms") is not None:
+            out[bench_id] = float(entry["median_ms"])
+    return out
+
+
+def compare_docs(
+    nuxie_doc: dict[str, Any], cpp_doc: dict[str, Any]
+) -> tuple[list[tuple[float, str, float, float]], list[str]]:
+    nuxie = load_ok_benches(nuxie_doc)
+    cpp = load_ok_benches(cpp_doc)
+    rows: list[tuple[float, str, float, float]] = []
+    for bench_id in sorted(set(nuxie) & set(cpp)):
+        cpp_ms = cpp[bench_id]
+        nux_ms = nuxie[bench_id]
+        if cpp_ms <= 0.0 or nux_ms <= 0.0:
+            continue
+        rows.append((nux_ms / cpp_ms, bench_id, cpp_ms, nux_ms))
+    rows.sort()
+    only = sorted(set(nuxie) ^ set(cpp))
+    return rows, only
+
+
+def format_comparison(
+    rows: list[tuple[float, str, float, float]],
+    only: list[str],
+    *,
+    markdown: bool = False,
+) -> str:
+    lines: list[str] = []
+    if markdown:
+        lines.append("| # | bench | cpp ms | nuxie ms | nuxie/cpp |")
+        lines.append("| ---: | --- | ---: | ---: | ---: |")
+        for i, (ratio, bench_id, cpp_ms, nux_ms) in enumerate(rows, 1):
+            lines.append(
+                f"| {i} | `{bench_id}` | {cpp_ms:.3f} | {nux_ms:.3f} | {ratio:.2f}x |"
+            )
+    else:
+        for ratio, bench_id, cpp_ms, nux_ms in rows:
+            lines.append(f"{ratio:7.2f}x  {cpp_ms:10.3f} {nux_ms:10.3f}  {bench_id}")
+    lines.append("")
+    lines.append(f"benches compared: {len(rows)}; only in one file: {only or 'none'}")
+    ratios = [r[0] for r in rows]
+    gm = geomean(ratios)
+    if gm is not None:
+        lines.append(
+            f"nuxie/cpp geomean {gm:.3f}x, median {statistics.median(ratios):.3f}x, "
+            f"min {min(ratios):.2f}x, max {max(ratios):.2f}x"
+        )
+    return "\n".join(lines)
+
+
+def run_nuxie_live(
+    nuxie_bin: Path,
+    scripts_dir: Path,
+    *,
+    runs: int,
+    filter_substring: str | None,
+    json_out: Path,
+) -> dict[str, Any]:
+    cmd = [
+        str(nuxie_bin),
+        "run",
+        "--scripts",
+        str(scripts_dir),
+        "--vm",
+        "nuxie",
+        "--runs",
+        str(runs),
+        "--json",
+        str(json_out),
+        "--meta",
+        "clock=wall",
+    ]
+    if filter_substring:
+        cmd.extend(["--filter", filter_substring])
+    proc = subprocess.run(cmd, env=_wall_env(), check=False)
+    if proc.returncode != 0 and not json_out.exists():
+        raise RuntimeError(
+            f"nuxie runner exited with status {proc.returncode} without writing {json_out}"
+        )
+    return json.loads(json_out.read_text(encoding="utf-8"))
+
+
+def _validate_executable(path: Path, label: str) -> str | None:
+    if not path.exists():
+        return f"{label} does not exist: {path}"
+    if not path.is_file():
+        return f"{label} is not a file: {path}"
+    if not os.access(path, os.X_OK):
+        return f"{label} is not executable: {path}"
+    return None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description=(
+            "Optionally benchmark an upstream C++ `luau` CLI binary and compare "
+            "live wall-clock results against `nux-luau-vm`."
+        )
+    )
+    ap.add_argument(
+        "--external-bin",
+        "--cpp-bin",
+        dest="external_bin",
+        type=Path,
+        required=True,
+        help="Path to external C++ `luau` CLI executable.",
+    )
+    ap.add_argument(
+        "--external-arg",
+        "--cpp-arg",
+        dest="external_args",
+        action="append",
+        default=[],
+        help="Extra CLI flag forwarded before the script path (repeatable).",
+    )
+    ap.add_argument(
+        "--scripts",
+        type=Path,
+        default=None,
+        help="Directory of merged .lua scripts (default: run tests/luau-bench/merge.py into a temp dir).",
+    )
+    ap.add_argument(
+        "--runs",
+        type=int,
+        default=1,
+        help="Number of whole-suite passes per VM (default: 1).",
+    )
+    ap.add_argument(
+        "--filter",
+        default=None,
+        help="Only run scripts whose filename stem contains this substring.",
+    )
+    ap.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="Per-script timeout in seconds for the external binary (default: 120).",
+    )
+    ap.add_argument(
+        "--include-nuxie-benches",
+        action="store_true",
+        help="Also pass `nuxie__*` scripts to the external binary (skipped by default).",
+    )
+    ap.add_argument(
+        "--nuxie-bin",
+        type=Path,
+        default=DEFAULT_NUXIE_BIN,
+        help=f"Path to `luau-bench` binary (default: {DEFAULT_NUXIE_BIN}).",
+    )
+    ap.add_argument(
+        "--nuxie-json-in",
+        type=Path,
+        default=None,
+        help="Reuse an existing schema-1 wall-clock nuxie JSON instead of running nuxie live.",
+    )
+    ap.add_argument(
+        "--cpp-only",
+        action="store_true",
+        help="Only run the external binary (skip nuxie and comparison table).",
+    )
+    ap.add_argument(
+        "--cpp-json",
+        type=Path,
+        default=None,
+        help="Write schema-1 JSON for the external binary to this path.",
+    )
+    ap.add_argument(
+        "--nuxie-json",
+        type=Path,
+        default=None,
+        help="Write schema-1 JSON for the live nuxie run to this path.",
+    )
+    ap.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Format the comparison table as GitHub-flavored Markdown.",
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.runs < 1:
+        print("compare_cpp: --runs must be at least 1", file=sys.stderr)
+        return 2
+    if err := _validate_executable(args.external_bin, "--external-bin"):
+        print(f"compare_cpp: {err}", file=sys.stderr)
+        return 2
+    if not args.cpp_only and args.nuxie_json_in is None:
+        if err := _validate_executable(args.nuxie_bin, "--nuxie-bin"):
+            print(
+                f"compare_cpp: {err} (build with `python3 tools/bazel/runtime.py build --release -p luau-bench --bin luau-bench` "
+                "or pass --nuxie-json-in / --cpp-only)",
+                file=sys.stderr,
+            )
+            return 2
+
+    with tempfile.TemporaryDirectory(prefix="luau_bench_cpp_") as tmp:
+        tmp_dir = Path(tmp)
+        if args.scripts is not None:
+            scripts_dir = args.scripts
+            if not scripts_dir.is_dir():
+                print(
+                    f"compare_cpp: --scripts directory not found: {scripts_dir}",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            scripts_dir = tmp_dir / "scripts"
+            merge = subprocess.run(
+                [sys.executable, str(DEFAULT_MERGE_SCRIPT), "--out", str(scripts_dir)],
+                check=False,
+            )
+            if merge.returncode != 0:
+                print("compare_cpp: merge.py failed", file=sys.stderr)
+                return 2
+
+        scripts = discover_scripts(
+            scripts_dir,
+            filter_substring=args.filter,
+            include_nuxie=args.include_nuxie_benches,
+        )
+        if not scripts:
+            print(
+                f"compare_cpp: no matching .lua scripts in {scripts_dir}",
+                file=sys.stderr,
+            )
+            return 2
+
+        cpp_doc = run_external_suite(
+            args.external_bin,
+            scripts,
+            runs=args.runs,
+            extra_args=args.external_args,
+            timeout=args.timeout,
+        )
+        if args.cpp_json is not None:
+            args.cpp_json.parent.mkdir(parents=True, exist_ok=True)
+            args.cpp_json.write_text(
+                json.dumps(cpp_doc, indent=2) + "\n", encoding="utf-8"
+            )
+            print(f"compare_cpp: wrote {args.cpp_json}", file=sys.stderr)
+
+        if args.cpp_only:
+            summary = cpp_doc["summary"]
+            print(
+                f"cpp: {summary['benches']} benches, {summary['ok']} ok, "
+                f"geomean {summary['geomean_ms']} ms"
+            )
+            return 0 if summary["ok"] == summary["benches"] else 1
+
+        if args.nuxie_json_in is not None:
+            try:
+                nuxie_doc = json.loads(args.nuxie_json_in.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(
+                    f"compare_cpp: failed to read --nuxie-json-in {args.nuxie_json_in}: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            nuxie_out = args.nuxie_json or (tmp_dir / "nuxie.json")
+            nuxie_out.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                nuxie_doc = run_nuxie_live(
+                    args.nuxie_bin,
+                    scripts_dir,
+                    runs=args.runs,
+                    filter_substring=args.filter,
+                    json_out=nuxie_out,
+                )
+            except RuntimeError as exc:
+                print(f"compare_cpp: {exc}", file=sys.stderr)
+                return 2
+
+        rows, only = compare_docs(nuxie_doc, cpp_doc)
+        print(format_comparison(rows, only, markdown=args.markdown))
+        return 0 if rows else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
