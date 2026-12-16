@@ -3466,5 +3466,13 @@ fn safepoint_runs_after_protected_and_coroutine_returns() -> TestResult {
         )?;
     }
 
+    // Inline pending continuations stay compact without heap-boxing per call.
+    check(
+        std::mem::size_of::<crate::interp::Finish>() <= 32
+            && std::mem::size_of::<crate::call::HostCont>() <= 48
+            && std::mem::size_of::<crate::frames::Pending>() <= 88,
+        "Finish, HostCont, and Pending must remain compact and inline",
+    )?;
+
     Ok(())
 }

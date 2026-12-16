@@ -1060,6 +1060,150 @@ print("|><|huge|><|1e308|><|1e308||_||")
             self.assertIn("2.00x", out_ovf)
             self.assertIn("failed/invalid benches: ['tests__fast/b']", out_ovf)
 
+    def test_unmatched_benches_loaded_host_json_and_huge_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "tests__a.lua").write_text("-- a\n", encoding="utf-8")
+            (scripts_dir / "tests__b.lua").write_text("-- b\n", encoding="utf-8")
+
+            marker = root / "cpp_ran"
+            stub_cpp = _write_executable(
+                root / "stub_cpp",
+                f"""#!{sys.executable}
+import sys
+from pathlib import Path
+Path({str(marker)!r}).write_text("ran", encoding="utf-8")
+stem = Path(sys.argv[-1]).stem
+print(f"|><|{{stem}}|><|1.0||_||")
+""",
+            )
+
+            # 1. Saved JSON with a pass flagged `over_max_load: true` is rejected
+            #    with exit 2 before launching the external C++ binary.
+            loaded_json = root / "loaded.json"
+            loaded_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "runs": 1,
+                        "meta": {"clock": "wall"},
+                        "passes": [
+                            {
+                                "pass": 1,
+                                "seconds": 1.0,
+                                "load_before": [10.0],
+                                "load_after": [10.0],
+                                "over_max_load": True,
+                            }
+                        ],
+                        "benches": {
+                            "tests__a": {
+                                "status": "ok",
+                                "median_ms": 1.0,
+                                "pass_medians_ms": [1.0],
+                            },
+                            "tests__b": {
+                                "status": "ok",
+                                "median_ms": 1.0,
+                                "pass_medians_ms": [1.0],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_loaded = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(loaded_json),
+                    ]
+                )
+            self.assertEqual(rc_loaded, 2)
+            self.assertIn("over_max_load", stderr.getvalue())
+            self.assertFalse(marker.exists())
+
+            # 2. Huge `--timeout 1e20` fails cleanly with exit 2 (no OverflowError).
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_huge_timeout = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--timeout",
+                        "1e20",
+                        "--cpp-only",
+                    ]
+                )
+            self.assertEqual(rc_huge_timeout, 2)
+            self.assertIn("--timeout", stderr.getvalue())
+            self.assertFalse(marker.exists())
+
+            # 3. Missing selected benchmark in `--nuxie-json-in` prints partial results
+            #    but exits 1 unless `--allow-partial` is passed.
+            partial_json = root / "partial.json"
+            partial_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "runs": 1,
+                        "meta": {"clock": "wall"},
+                        "passes": [{"pass": 1, "over_max_load": False}],
+                        "benches": {
+                            "tests__a": {
+                                "status": "ok",
+                                "median_ms": 2.0,
+                                "pass_medians_ms": [2.0],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_unmatched = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(partial_json),
+                    ]
+                )
+            self.assertEqual(rc_unmatched, 1)
+            out_unmatched = stdout.getvalue()
+            self.assertIn("2.00x", out_unmatched)
+            self.assertIn("only in one file: ['tests__b']", out_unmatched)
+
+            stdout2 = io.StringIO()
+            with contextlib.redirect_stdout(stdout2):
+                rc_allow_partial = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(partial_json),
+                        "--allow-partial",
+                    ]
+                )
+            self.assertEqual(rc_allow_partial, 0)
+            self.assertIn("only in one file: ['tests__b']", stdout2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
