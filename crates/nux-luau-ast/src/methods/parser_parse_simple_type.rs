@@ -18,11 +18,6 @@ use crate::records::ast_type_reference::AstTypeReference;
 use crate::records::ast_type_singleton_bool::AstTypeSingletonBool;
 use crate::records::ast_type_singleton_string::AstTypeSingletonString;
 use crate::records::ast_type_typeof::AstTypeTypeof;
-use crate::records::cst_expr_constant_string::CstExprConstantString;
-use crate::records::cst_node::CstNode;
-use crate::records::cst_type_reference::CstTypeReference;
-use crate::records::cst_type_singleton_string::CstTypeSingletonString;
-use crate::records::cst_type_typeof::CstTypeTypeof;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::name::Name;
@@ -30,6 +25,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::rtti::AstNodeClass;
 use crate::scratch::ScratchPosition;
+use alloc::boxed::Box;
 
 impl Parser<'_, '_> {
     #[inline(never)]
@@ -54,7 +50,8 @@ impl Parser<'_, '_> {
             expr,
         )) as *mut AstType;
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstTypeTypeof::new(
+            self.record_cst_type_typeof(
+                node as *mut AstNode,
                 if open_paren_found {
                     typeof_begin.location.begin
                 } else {
@@ -65,9 +62,7 @@ impl Parser<'_, '_> {
                 } else {
                     Position::missing()
                 },
-            ));
-            self.cst_node_map
-                .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+            );
         }
         Ok(AstTypeOrPack {
             r#type: node,
@@ -117,15 +112,13 @@ impl Parser<'_, '_> {
             parameters,
             prefix_local,
         )) as *mut AstType;
-        let copied_commas = p.copy_scratch(parameters_comma_positions);
-        let cst_node = p.alloc(CstTypeReference::new(
+        p.record_cst_type_reference(
+            node as *mut AstNode,
             prefix_point_position,
             parameters_opening_position,
-            copied_commas,
+            parameters_comma_positions,
             parameters_closing_position,
-        ));
-        p.cst_node_map
-            .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+        );
         Ok(AstTypeOrPack {
             r#type: node,
             type_pack: core::ptr::null_mut(),
@@ -291,10 +284,7 @@ impl Parser<'_, '_> {
                 block_depth = bd;
             }
 
-            let mut original_string = AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            };
+            let mut original_string: Box<[u8]> = Box::default();
 
             if let Some(value) = self.parse_char_array(if self.options.store_cst_data {
                 Some(&mut original_string)
@@ -303,13 +293,12 @@ impl Parser<'_, '_> {
             }) {
                 let node = self.alloc(AstTypeSingletonString::new(start, value)) as *mut AstType;
                 if self.options.store_cst_data {
-                    let cst_node = self.alloc(CstTypeSingletonString::new(
+                    self.record_cst_type_singleton_string(
+                        node as *mut AstNode,
                         original_string,
                         style,
                         block_depth,
-                    ));
-                    self.cst_node_map
-                        .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+                    );
                 }
                 return Ok(AstTypeOrPack {
                     r#type: node,

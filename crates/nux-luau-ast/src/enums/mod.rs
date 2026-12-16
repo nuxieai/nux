@@ -2,7 +2,6 @@ pub mod ast_table_access;
 pub mod brace_type;
 pub mod constant_number_parse_result;
 pub mod kind_ast;
-pub mod kind_cst;
 pub mod mode;
 pub mod op_ast;
 pub mod op_ast_alt_b;

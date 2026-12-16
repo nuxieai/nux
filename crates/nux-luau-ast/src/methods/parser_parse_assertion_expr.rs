@@ -1,6 +1,6 @@
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_type_assertion::AstExprTypeAssertion;
-use crate::records::cst_expr_type_assertion::CstExprTypeAssertion;
+use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
 use crate::records::parser::{ParseAbort, Parser};
 use crate::records::position::Position;
@@ -24,11 +24,7 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstExprTypeAssertion::new(op_position));
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            self.record_cst_expr_type_assertion(node as *mut AstNode, op_position);
         }
 
         Ok(node as *mut AstExpr)

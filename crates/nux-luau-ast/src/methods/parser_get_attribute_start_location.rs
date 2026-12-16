@@ -17,7 +17,7 @@ impl Parser<'_, '_> {
             .map(|&attr| unsafe { (*attr).base.location });
         let first_cst_position = cst_attr_lists
             .and_then(|lists| self.scratch_first(lists))
-            .map(|&list| unsafe { (*list).at_bracket_position });
+            .map(|list| list.at_bracket_position);
 
         match (first_attr_location, first_cst_position) {
             (Some(attr_loc), Some(at_bracket_pos)) => {

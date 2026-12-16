@@ -1,3 +1,4 @@
+use crate::cst::CstNodeMap;
 use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::lexeme::Type;
@@ -34,9 +35,7 @@ impl Parser<'static, 'static> {
                     alloc::string::String::from("Source size exceeds maximum supported length"),
                 )],
                 comment_locations: Vec::new(),
-                cst_node_map: nux_luau_common::records::dense_hash_map::DenseHashMap::new(
-                    core::ptr::null_mut(),
-                ),
+                cst_node_map: CstNodeMap::new(),
             };
         }
 
@@ -73,12 +72,7 @@ impl Parser<'static, 'static> {
                     hotcomments: std::mem::take(&mut p.hotcomments),
                     errors: std::mem::take(&mut p.parse_errors),
                     comment_locations: std::mem::take(&mut p.comment_locations),
-                    cst_node_map: core::mem::replace(
-                        &mut p.cst_node_map,
-                        nux_luau_common::records::dense_hash_map::DenseHashMap::new(
-                            core::ptr::null_mut(),
-                        ),
-                    ),
+                    cst_node_map: core::mem::take(&mut p.cst_node_map),
                 }
             }
             Err(crate::records::parser::ParseAbort) => ParseNodeResult {
@@ -87,12 +81,7 @@ impl Parser<'static, 'static> {
                 hotcomments: Vec::new(),
                 errors: std::mem::take(&mut p.parse_errors),
                 comment_locations: Vec::new(),
-                cst_node_map: core::mem::replace(
-                    &mut p.cst_node_map,
-                    nux_luau_common::records::dense_hash_map::DenseHashMap::new(
-                        core::ptr::null_mut(),
-                    ),
-                ),
+                cst_node_map: core::mem::take(&mut p.cst_node_map),
             },
         }
     }

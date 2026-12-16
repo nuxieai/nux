@@ -1,7 +1,7 @@
 use crate::records::allocator::Allocator;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_if_else::AstExprIfElse;
-use crate::records::cst_expr_if_else::CstExprIfElse;
+use crate::records::ast_node::AstNode;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -57,10 +57,11 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstExprIfElse::new(then_position, else_position, is_else_if));
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
+            self.record_cst_expr_if_else(
+                node as *mut AstNode,
+                then_position,
+                else_position,
+                is_else_if,
             );
         }
 

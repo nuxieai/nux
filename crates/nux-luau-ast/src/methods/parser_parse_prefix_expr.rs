@@ -1,7 +1,7 @@
 use crate::enums::type_lexer::Type;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_group::AstExprGroup;
-use crate::records::cst_expr_group::CstExprGroup;
+use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::{ParseAbort, Parser};
@@ -42,11 +42,7 @@ impl Parser<'_, '_> {
             } else {
                 Position::missing()
             };
-            let cst_node = self.alloc(CstExprGroup::new(close_pos));
-            self.cst_node_map.try_insert(
-                expr_group as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            self.record_cst_expr_group(expr_group as *mut AstNode, close_pos);
         }
 
         Ok(expr_group as *mut AstExpr)

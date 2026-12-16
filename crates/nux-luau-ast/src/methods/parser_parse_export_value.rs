@@ -4,7 +4,6 @@ use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_local::AstStatLocal;
-use crate::records::cst_attr_list::CstAttrList;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::name::Name;

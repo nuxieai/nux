@@ -10,8 +10,8 @@
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_binary::{AstExprBinary, AstExprBinary_Op};
 use crate::records::ast_expr_unary::{AstExprUnary, AstExprUnaryOp};
+use crate::records::ast_node::AstNode;
 use crate::records::binary_op_priority::BinaryOpPriority;
-use crate::records::cst_expr_op::CstExprOp;
 use crate::records::location::Location;
 use crate::records::parser::{ParseAbort, Parser};
 use crate::records::position::Position;
@@ -54,11 +54,7 @@ impl Parser<'_, '_> {
         let end = unsafe { (*subexpr).base.location.end };
         let node = self.alloc(AstExprUnary::new(Location::new(start, end), uop, subexpr));
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstExprOp::new(op_position));
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            self.record_cst_expr_op(node as *mut AstNode, op_position);
         }
         node as *mut AstExpr
     }
@@ -80,11 +76,7 @@ impl Parser<'_, '_> {
             right,
         ));
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstExprOp::new(op_position));
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            self.record_cst_expr_op(node as *mut AstNode, op_position);
         }
         node as *mut AstExpr
     }

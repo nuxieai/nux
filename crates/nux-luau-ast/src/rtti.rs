@@ -18,7 +18,6 @@
 //! the `rtti_indices_unique` test enforces over the full node set.
 
 use crate::records::ast_node::AstNode;
-use crate::records::cst_node::CstNode;
 
 /// Stable per-type class index, the analog of `AstRtti<Class>::value`. FNV-1a
 /// over the class name, folded to a positive `i32` so it can never collide with
@@ -127,52 +126,13 @@ pub unsafe fn ast_node_as<T: AstNodeClass>(node: *mut AstNode) -> *mut T {
     }
 }
 
-/// CST spelling of [`ast_rtti_index`] (CST and AST share the index function but
-/// separate index spaces). Provided so `LUAU_CST_RTTI(Class)` translations can
-/// read naturally as `cst_rtti_index("CstX")`.
-#[inline]
-pub const fn cst_rtti_index(name: &str) -> i32 {
-    ast_rtti_index(name)
-}
-
-/// CST analog of [`AstNodeClass`] — the `LUAU_CST_RTTI(Class)` macro, which
-/// expands to `static int CstClassIndex()`. CST nodes form a separate RTTI
-/// space (`gCstRttiIndex`) and a `CstNode*` is never cross-cast to an `AstNode*`,
-/// so reusing [`ast_rtti_index`] for the index value is sound — uniqueness only
-/// has to hold among CST names ([`tests::cst_rtti_indices_unique`]).
-pub trait CstNodeClass {
-    /// The node's CST RTTI id; mirrors `T::CstClassIndex()`.
-    const CLASS_INDEX: i32;
-}
-
-/// `cstNode->is<T>()`.
-#[inline]
-pub fn cst_node_is<T: CstNodeClass>(node: &CstNode) -> bool {
-    node.class_index == T::CLASS_INDEX
-}
-
-/// `cstNode->as<T>()` — downcast a base `*mut CstNode` to `*mut T`, or null on
-/// mismatch.
-///
-/// # Safety
-/// `node` must be null or point to a live CST node whose first field is
-/// (transitively) a `CstNode` — i.e. any generated `#[repr(C)]` CST node struct.
-#[inline]
-pub unsafe fn cst_node_as<T: CstNodeClass>(node: *mut CstNode) -> *mut T {
-    if !node.is_null() && (*node).class_index == T::CLASS_INDEX {
-        node.cast::<T>()
-    } else {
-        core::ptr::null_mut()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::ast_rtti_index;
     use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
 
-    /// The full set of `LUAU_RTTI(Class)` names in `Ast.h` / `Cst.h`. The C++
+    /// The full set of `LUAU_RTTI(Class)` names in `Ast.h`. The C++
     /// guarantees uniqueness by construction (`++gAstRttiIndex`); our hash-based
     /// scheme must be checked. If a future node collides, add a salt to its name
     /// here and in its `impl AstNodeClass`.
@@ -263,66 +223,5 @@ mod tests {
         );
         // Positivity: leaves room for negative sentinels.
         assert!(ast_rtti_index("AstExprGroup") >= 0);
-    }
-
-    /// The full set of `LUAU_CST_RTTI(Class)` names in `Cst.h`. CST nodes share
-    /// the index function with AST nodes but a separate index *space*, so only
-    /// CST-vs-CST uniqueness matters.
-    const CST_RTTI_NAMES: &[&str] = &[
-        "CstExprGroup",
-        "CstExprConstantNumber",
-        "CstExprConstantInteger",
-        "CstExprConstantString",
-        "CstExprCall",
-        "CstExprIndexExpr",
-        "CstExprFunction",
-        "CstExprTable",
-        "CstExprOp",
-        "CstExprTypeAssertion",
-        "CstExprIfElse",
-        "CstExprInterpString",
-        "CstExprExplicitTypeInstantiation",
-        "CstStatDo",
-        "CstStatRepeat",
-        "CstStatReturn",
-        "CstStatLocal",
-        "CstStatFor",
-        "CstStatForIn",
-        "CstStatAssign",
-        "CstStatCompoundAssign",
-        "CstStatFunction",
-        "CstStatLocalFunction",
-        "CstGenericType",
-        "CstGenericTypePack",
-        "CstStatTypeAlias",
-        "CstStatTypeFunction",
-        "CstTypeReference",
-        "CstTypeTable",
-        "CstTypeFunction",
-        "CstTypeTypeof",
-        "CstTypeUnion",
-        "CstTypeIntersection",
-        "CstTypeSingletonString",
-        "CstTypeGroup",
-        "CstTypePackExplicit",
-        "CstTypePackGeneric",
-    ];
-
-    #[test]
-    fn cst_rtti_indices_unique() {
-        let mut seen: BTreeMap<i32, &str> = BTreeMap::new();
-        let mut collisions: Vec<(&str, &str, i32)> = Vec::new();
-        for &name in CST_RTTI_NAMES {
-            let idx = ast_rtti_index(name);
-            if let Some(&prev) = seen.get(&idx) {
-                collisions.push((prev, name, idx));
-            } else {
-                seen.insert(idx, name);
-            }
-        }
-        assert!(
-            collisions.is_empty(),
-            "CST RTTI index collisions: {collisions:?}"
-        );
     }
 }

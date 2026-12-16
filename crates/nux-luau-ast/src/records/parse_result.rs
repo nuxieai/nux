@@ -25,7 +25,7 @@ impl Default for ParseResult {
             hotcomments: Vec::new(),
             errors: Vec::new(),
             comment_locations: Vec::new(),
-            cst_node_map: CstNodeMap::new(core::ptr::null_mut()),
+            cst_node_map: CstNodeMap::new(),
             lexemes: Vec::new(),
         }
     }

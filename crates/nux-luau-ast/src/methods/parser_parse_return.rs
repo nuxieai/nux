@@ -1,6 +1,6 @@
+use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_return::AstStatReturn;
-use crate::records::cst_stat_return::CstStatReturn;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -36,12 +36,7 @@ impl Parser<'_, '_> {
         ));
 
         if p.options.store_cst_data {
-            let comma_positions_array = p.copy_scratch(comma_positions);
-            let cst_node = p.alloc(CstStatReturn::new(comma_positions_array));
-            p.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            p.record_cst_stat_return(node as *mut AstNode, comma_positions);
         }
 
         if nux_luau_common::FFlag::LuauExportValueSyntax.get() && p.function_stack.len() == 1 {

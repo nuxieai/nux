@@ -2,8 +2,7 @@ use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_name::AstName;
-use crate::records::cst_attr::CstAttr;
-use crate::records::cst_node::CstNode;
+use crate::records::ast_node::AstNode;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchAttr, ScratchMark};
@@ -34,11 +33,7 @@ impl Parser<'_, '_> {
         self.scratch_push(attributes, node);
 
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstAttr::new(true));
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut CstNode,
-            );
+            self.record_cst_attr(node as *mut AstNode, true);
         }
         Ok(())
     }

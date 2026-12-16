@@ -90,7 +90,7 @@ fn type_pack_explicit_with_cst() {
     };
     let result = fixture.parse_result("type T = () -> (number, ...string)", options);
     assert!(result.errors.is_empty());
-    unsafe {
+    let key = unsafe {
         assert!(!result.root.is_null());
         assert_eq!((*result.root).body.size, 1);
         let alias = as_node::<AstStatTypeAlias>((*(*result.root).body.data).cast());
@@ -102,14 +102,14 @@ fn type_pack_explicit_with_cst() {
         let pack = &*pack;
         assert_eq!(pack.type_list.types.size, 1);
         assert!(!pack.type_list.tail_type.is_null());
-        let key = pack as *const AstTypePackExplicit as *mut AstNode;
-        let cst = result.cst_node_map.find(&key).unwrap();
-        let cst = &*((*cst) as *const crate::records::cst_type_pack_explicit::CstTypePackExplicit);
-        assert_eq!(cst.open_parentheses_position, Position::new(0, 15));
-        assert_eq!(cst.close_parentheses_position, Position::new(0, 33));
-        assert_eq!(cst.comma_positions.size, 1);
-        assert_eq!(*cst.comma_positions.data, Position::new(0, 22));
-    }
+        pack as *const AstTypePackExplicit as *mut AstNode
+    };
+    let Some(crate::cst::CstNode::TypePackExplicit(cst)) = result.cst_node_map.find(key) else {
+        panic!("expected CstNode::TypePackExplicit");
+    };
+    assert_eq!(cst.open_parentheses_position, Position::new(0, 15));
+    assert_eq!(cst.close_parentheses_position, Position::new(0, 33));
+    assert_eq!(cst.comma_positions.as_ref(), &[Position::new(0, 22)]);
 }
 
 impl Fixture {

@@ -1,9 +1,9 @@
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
 use crate::records::ast_expr_function::AstExprFunction;
+use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_type_function::AstStatTypeFunction;
-use crate::records::cst_stat_type_function::CstStatTypeFunction;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::name::Name;
@@ -63,13 +63,10 @@ impl Parser<'_, '_> {
         ));
 
         if self.options.store_cst_data {
-            let cst_node = self.alloc(CstStatTypeFunction::new(
+            self.record_cst_stat_type_function(
+                node as *mut AstNode,
                 type_keyword_position,
                 match_fn.location.begin,
-            ));
-            self.cst_node_map.try_insert(
-                node as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
             );
         }
 

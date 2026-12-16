@@ -1,16 +1,16 @@
-use crate::records::ast_array::AstArray;
 use crate::records::ast_type_pack::AstTypePack;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchBinding, ScratchMark, ScratchPosition};
+use alloc::boxed::Box;
 
 impl Parser<'_, '_> {
     pub(crate) fn parse_binding_list(
         &mut self,
         result: ScratchMark<ScratchBinding>,
         allow_dot_3: bool,
-        comma_positions: Option<&mut AstArray<Position>>,
+        comma_positions: Option<&mut Box<[Position]>>,
         initial_comma_position: Option<Position>,
         vararg_annotation_colon_position: Option<&mut Position>,
         is_const: bool,
@@ -41,7 +41,7 @@ impl Parser<'_, '_> {
                 }
 
                 if let Some(commas_out) = comma_positions {
-                    *commas_out = p.copy_scratch(local_comma_positions);
+                    *commas_out = p.copy_scratch_boxed(local_comma_positions);
                 }
 
                 return Ok((true, vararg_location, tail_annotation));
@@ -63,7 +63,7 @@ impl Parser<'_, '_> {
         }
 
         if let Some(commas_out) = comma_positions {
-            *commas_out = p.copy_scratch(local_comma_positions);
+            *commas_out = p.copy_scratch_boxed(local_comma_positions);
         }
 
         Ok((false, Location::default(), core::ptr::null_mut()))

@@ -1,7 +1,7 @@
 use crate::records::allocator::Allocator;
+use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_block::AstStatBlock;
-use crate::records::cst_stat_do::CstStatDo;
 use crate::records::lexeme::Lexeme;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
@@ -43,11 +43,7 @@ impl Parser<'_, '_> {
             } else {
                 Position::missing()
             };
-            let cst_node = self.alloc(CstStatDo::new(stats_start, end_position));
-            self.cst_node_map.try_insert(
-                body as *mut crate::records::ast_node::AstNode,
-                cst_node as *mut crate::records::cst_node::CstNode,
-            );
+            self.record_cst_stat_do(body as *mut AstNode, stats_start, end_position);
         }
 
         Ok(body as *mut AstStat)

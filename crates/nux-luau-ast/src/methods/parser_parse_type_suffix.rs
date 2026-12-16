@@ -1,9 +1,8 @@
+use crate::records::ast_node::AstNode;
 use crate::records::ast_type::AstType;
 use crate::records::ast_type_intersection::AstTypeIntersection;
 use crate::records::ast_type_optional::AstTypeOptional;
 use crate::records::ast_type_union::AstTypeUnion;
-use crate::records::cst_type_intersection::CstTypeIntersection;
-use crate::records::cst_type_union::CstTypeUnion;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -59,11 +58,10 @@ impl Parser<'_, '_> {
             let copied_parts = self.copy_scratch(parts);
             let node = self.alloc(AstTypeUnion::new(location, copied_parts));
             if self.options.store_cst_data {
-                let copied_seps = self.copy_scratch(separator_positions);
-                let cst_node = self.alloc(CstTypeUnion::new(leading_position, copied_seps));
-                self.cst_node_map.try_insert(
-                    node as *mut crate::records::ast_node::AstNode,
-                    cst_node as *mut crate::records::cst_node::CstNode,
+                self.record_cst_type_union(
+                    node as *mut AstNode,
+                    leading_position,
+                    separator_positions,
                 );
             }
             return Ok(node as *mut AstType);
@@ -73,11 +71,10 @@ impl Parser<'_, '_> {
             let copied_parts = self.copy_scratch(parts);
             let node = self.alloc(AstTypeIntersection::new(location, copied_parts));
             if self.options.store_cst_data {
-                let copied_seps = self.copy_scratch(separator_positions);
-                let cst_node = self.alloc(CstTypeIntersection::new(leading_position, copied_seps));
-                self.cst_node_map.try_insert(
-                    node as *mut crate::records::ast_node::AstNode,
-                    cst_node as *mut crate::records::cst_node::CstNode,
+                self.record_cst_type_intersection(
+                    node as *mut AstNode,
+                    leading_position,
+                    separator_positions,
                 );
             }
             return Ok(node as *mut AstType);
