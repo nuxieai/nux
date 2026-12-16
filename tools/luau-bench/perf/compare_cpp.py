@@ -46,6 +46,11 @@ def round3(value: float) -> float:
     return round(value, 3)
 
 
+def _is_report_candidate(line: str) -> bool:
+    stripped = line.rstrip("\r\n")
+    return stripped.find("|><|") >= 0 and stripped.endswith("||_||")
+
+
 def parse_report(line: str) -> tuple[str, list[float]] | None:
     """Parse one `bench.runCode` report line: `|><|desc|><|t1|><|t2||_||`."""
     line = line.rstrip("\r\n")
@@ -63,18 +68,35 @@ def parse_report(line: str) -> tuple[str, list[float]] | None:
             val = float(raw)
         except ValueError:
             return None
-        if not math.isfinite(val):
+        if not math.isfinite(val) or val <= 0.0:
             return None
         times_ms.append(val)
     return (description, times_ms)
 
 
+def parse_script_reports(
+    script: str, lines: list[str]
+) -> tuple[list[tuple[str, list[float]]], str | None]:
+    """Parse all report lines for `script`, rejecting any malformed/non-positive report."""
+    reports: list[tuple[str, list[float]]] = []
+    for line in lines:
+        if not _is_report_candidate(line):
+            continue
+        parsed = parse_report(line)
+        if parsed is None:
+            return [], f"invalid report line: {line.strip()!r}"
+        reports.append(parsed)
+    if not reports:
+        return [], "no report line printed"
+    if len(reports) == 1:
+        return [(script, reports[0][1])], None
+    return [(f"{script}/{desc}", times) for desc, times in reports], None
+
+
 def script_benches(script: str, lines: list[str]) -> list[tuple[str, list[float]]]:
     """Match `tools/luau-bench/src/lib.rs::script_benches` naming rules."""
-    reports = [r for line in lines if (r := parse_report(line)) is not None]
-    if len(reports) == 1:
-        return [(script, reports[0][1])]
-    return [(f"{script}/{desc}", times) for desc, times in reports]
+    reports, _ = parse_script_reports(script, lines)
+    return reports
 
 
 def geomean(values: list[float]) -> float | None:
@@ -176,9 +198,9 @@ def run_external_suite(
                 script_errors.setdefault(stem, []).append(err)
                 continue
             assert lines is not None
-            parsed = script_benches(stem, lines)
-            if not parsed:
-                script_errors.setdefault(stem, []).append("no report line printed")
+            parsed, parse_err = parse_script_reports(stem, lines)
+            if parse_err is not None:
+                script_errors.setdefault(stem, []).append(parse_err)
                 continue
             pass_ids = [bench_id for bench_id, _ in parsed]
             pass_id_set = set(pass_ids)

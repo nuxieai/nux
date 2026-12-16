@@ -768,6 +768,47 @@ else:
             self.assertIn("2.00x", out_nan)
             self.assertIn("failed/invalid benches: ['tests__nan']", out_nan)
 
+            # 4. External binary emitting one valid report + one NaN report, or a
+            #    negative timing, must fail the pass instead of marking ok.
+            mixed_nan_cpp = _write_executable(
+                root / "mixed_nan_cpp",
+                f"""#!{sys.executable}
+print("|><|good|><|5.0||_||")
+print("|><|bad|><|NaN||_||")
+""",
+            )
+            neg_cpp = _write_executable(
+                root / "neg_cpp",
+                f"""#!{sys.executable}
+print("|><|neg|><|-1.5||_||")
+""",
+            )
+            for label, runner in [("mixed_nan", mixed_nan_cpp), ("neg", neg_cpp)]:
+                out_json = root / f"{label}.json"
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc_bad = compare_cpp.main(
+                        [
+                            "--external-bin",
+                            str(runner),
+                            "--scripts",
+                            str(scripts_dir),
+                            "--filter",
+                            "good",
+                            "--cpp-only",
+                            "--cpp-json",
+                            str(out_json),
+                        ]
+                    )
+                self.assertEqual(rc_bad, 1, f"{label} must fail")
+                doc = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(doc["summary"]["ok"], 0, f"{label} must have 0 ok")
+                self.assertEqual(
+                    doc["benches"]["tests__good"]["status"],
+                    "error",
+                    f"{label} must mark script error",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

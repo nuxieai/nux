@@ -1357,11 +1357,7 @@ impl Table {
             self.aboundary = ABOUNDARY_INVALID;
         }
         for node in &mut self.nodes {
-            if node.val.is_nil() {
-                if node.key.is_collectable() {
-                    node.dead = true;
-                }
-            } else if cleared(node.key) || cleared(node.val) {
+            if !node.val.is_nil() && (cleared(node.key) || cleared(node.val)) {
                 node.val = Value::Nil;
                 node.dead = node.key.is_collectable();
             }

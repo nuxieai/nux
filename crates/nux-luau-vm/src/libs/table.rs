@@ -233,7 +233,7 @@ fn concat_array(
     first_k: i32,
 ) -> VmResult<usize> {
     let mut stack_buf = [0u8; 2048];
-    let buf_cap = if vm.heap.check_alloc(stack_buf.len()).is_ok() {
+    let buf_cap = if vm.heap.budget.would_fit(stack_buf.len()) {
         stack_buf.len().min(vm.heap.string_limit)
     } else {
         0
@@ -287,9 +287,11 @@ fn concat_array(
         crate::libs::check_buffer(vm, pos)?;
         return vm.ret_str(stack_buf.get(..pos).unwrap_or(b""));
     };
-    let mut extra_total = 0usize;
+    let mut total = pos;
     let mut all_strings = true;
+    let mut over_limit = false;
     {
+        let string_limit = vm.heap.string_limit;
         let sep_len = sep_id.map_or(0, |id| vm.heap.str_bytes(id).len());
         let rem = vm
             .heap
@@ -298,19 +300,28 @@ fn concat_array(
             .get(start.saturating_add(idx)..end)
             .unwrap_or(&[]);
         for (rem_i, &v) in rem.iter().enumerate() {
+            let add_sep = if idx > 0 || rem_i > 0 { sep_len } else { 0 };
+            total = total.saturating_add(add_sep);
+            if total > string_limit || !vm.heap.budget.would_fit(total) {
+                over_limit = true;
+                break;
+            }
             if let Value::String(id) = v {
-                let add_sep = if idx > 0 || rem_i > 0 { sep_len } else { 0 };
-                extra_total = extra_total
-                    .saturating_add(add_sep)
-                    .saturating_add(vm.heap.str_bytes(id).len());
+                total = total.saturating_add(vm.heap.str_bytes(id).len());
+                if total > string_limit || !vm.heap.budget.would_fit(total) {
+                    over_limit = true;
+                    break;
+                }
             } else {
                 all_strings = false;
                 break;
             }
         }
     }
+    if over_limit {
+        crate::libs::check_buffer(vm, total)?;
+    }
     if all_strings {
-        let total = pos.saturating_add(extra_total);
         crate::libs::check_buffer(vm, total)?;
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(stack_buf.get(..pos).unwrap_or(b""));
