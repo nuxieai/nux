@@ -32,12 +32,37 @@
 //!   - translates_to -> rust_item ReturnVisitor
 
 use crate::records::compiler::Compiler;
+use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::records::ast_stat_return::AstStatReturn;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 
 #[derive(Debug)]
 pub struct ReturnVisitor<'b, 'a, 'enc> {
     pub(crate) self_: &'b mut Compiler<'a, 'enc>,
     pub(crate) returns_one: bool,
+}
+
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn return_visitor_return_visitor(&mut self) -> ReturnVisitor<'_, 'a, 'enc> {
+        ReturnVisitor {
+            self_: self,
+            returns_one: true,
+        }
+    }
+}
+
+impl ReturnVisitor<'_, '_, '_> {
+    pub fn visit_ast_expr(&mut self, _expr: *mut AstExpr) -> bool {
+        false
+    }
+
+    pub fn visit_ast_stat_return(&mut self, stat: *mut AstStatReturn) -> bool {
+        unsafe {
+            self.returns_one &=
+                (*stat).list.size == 1 && !self.self_.is_expr_mult_ret(*(*stat).list.data.add(0));
+        }
+        false
+    }
 }
 
 impl AstVisitor for ReturnVisitor<'_, '_, '_> {

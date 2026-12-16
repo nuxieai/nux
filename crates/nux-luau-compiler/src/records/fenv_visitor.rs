@@ -8,6 +8,16 @@ pub struct FenvVisitor<'a> {
     pub(crate) setfenv_used: &'a mut bool,
 }
 
+impl<'a> FenvVisitor<'a> {
+    #[allow(clippy::self_named_constructors)]
+    pub fn fenv_visitor(getfenv_used: &'a mut bool, setfenv_used: &'a mut bool) -> Self {
+        FenvVisitor {
+            getfenv_used,
+            setfenv_used,
+        }
+    }
+}
+
 impl<'a> AstVisitor for FenvVisitor<'a> {
     fn visit_expr_global(&mut self, node: *mut core::ffi::c_void) -> bool {
         let node =
