@@ -2,13 +2,11 @@
 
 use crate::records::lexer::Lexer;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     #[inline(always)]
     pub(crate) fn peekch(&self) -> char {
-        if (self.offset as usize) < self.buffer_size {
-            unsafe { *self.buffer.add(self.offset as usize) as u8 as char }
-        } else {
-            '\0'
-        }
+        self.buffer
+            .get(self.offset as usize)
+            .map_or('\0', |&b| b as char)
     }
 }

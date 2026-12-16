@@ -25,17 +25,18 @@ pub struct Lexeme {
 pub enum LexemeData {
     #[default]
     None,
-    Data(*const core::ffi::c_char),
+    /// Byte offset into the lexer's source buffer (`&[u8]`).
+    Data(u32),
     Name(*const core::ffi::c_char),
     Codepoint(u32),
 }
 
 impl LexemeData {
     #[inline]
-    pub fn as_data(self) -> *const core::ffi::c_char {
+    pub fn as_data_offset(self) -> Option<u32> {
         match self {
-            Self::Data(p) => p,
-            _ => core::ptr::null(),
+            Self::Data(offset) => Some(offset),
+            _ => None,
         }
     }
 
@@ -53,5 +54,17 @@ impl LexemeData {
             Self::Codepoint(cp) => cp,
             _ => 0,
         }
+    }
+}
+
+impl Lexeme {
+    /// Returns the raw payload byte slice for a data-bearing lexeme (string,
+    /// number, comment, etc.) from the lexer's source buffer, or `None` if
+    /// this lexeme does not carry a `Data` offset or falls outside `source`.
+    #[inline]
+    pub fn data_bytes<'a>(&self, source: &'a [u8]) -> Option<&'a [u8]> {
+        let start = self.data.as_data_offset()? as usize;
+        let end = start.checked_add(self.length as usize)?;
+        source.get(start..end)
     }
 }

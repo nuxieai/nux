@@ -3,7 +3,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchBinding, ScratchMark, ScratchPosition};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn extract_annotation_colon_positions(
         &mut self,
         bindings: ScratchMark<ScratchBinding>,

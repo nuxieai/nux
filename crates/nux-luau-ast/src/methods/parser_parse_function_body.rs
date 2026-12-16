@@ -17,7 +17,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchBinding, ScratchCstAttrList, ScratchMark, ScratchPosition};
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn parse_function_body(
         &mut self,

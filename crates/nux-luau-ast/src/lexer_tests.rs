@@ -4,41 +4,34 @@
 //! the lexer (no Analysis dependency) and run under `cargo test -p luau-ast`.
 //!
 //! API mapping vs C++:
-//! - `Lexer lexer(input, size, table)` -> `Lexer::new(ptr, size, &mut names, Position{0,0})`
+//! - `Lexer lexer(input, size, table)` -> `Lexer::new(input, &mut names, Position{0,0})`
 //! - `lexeme.type` -> `lexeme.r#type` (a `Type(i32)` newtype; char tokens are `Type(c)`)
 //! - `lexeme.location` -> `lexeme.location` (`Location{begin,end}`)
-//! - `lexeme.getBlockDepth()` -> `lexeme.getBlock_depth()` (translated name)
-//! - `lexeme.data`/`getLength()` -> `lexeme.data.data`/`get_length()`
-//! - `lexeme.name` -> `lexeme.data.name` (union arm, read as a C string)
+//! - `lexeme.getBlockDepth()` -> `lexeme.getBlock_depth(source)` (translated name)
+//! - `lexeme.data`/`getLength()` -> `lexeme.data_bytes(source)`/`get_length()`
+//! - `lexeme.name` -> `lexeme.data.as_name()` (read as a C string)
 
 #![cfg(test)]
 #![allow(non_snake_case)]
 
-use core::ffi::{c_char, CStr};
+use core::ffi::CStr;
 
 use crate::enums::type_lexer::Type;
+use crate::functions::find_confusable::find_confusable;
 use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::lexeme::{Lexeme, QuoteStyle};
 use crate::records::lexer::Lexer;
 use crate::records::location::Location;
+use crate::records::parse_options::ParseOptions;
+use crate::records::parser::Parser;
 use crate::records::position::Position;
 
-/// Set up a lexer over `input` (NUL-terminated like `std::string::c_str()`, with
-/// `size` excluding the terminator) and run `f`. The backing buffer and name
-/// table outlive the closure, so token data/name pointers stay valid inside it.
-fn with_lexer<R>(input: &[u8], f: impl FnOnce(&mut Lexer) -> R) -> R {
-    let mut buf = input.to_vec();
-    buf.push(0);
-    let size = input.len();
+/// Set up a lexer directly over `input` (no NUL terminator needed) and run `f`.
+fn with_lexer<R>(input: &[u8], f: impl FnOnce(&mut Lexer<'_, '_>) -> R) -> R {
     let mut allocator = Allocator::allocator();
     let mut names = AstNameTable::new(&mut allocator);
-    let mut lexer = Lexer::new(
-        buf.as_ptr() as *const c_char,
-        size,
-        &mut names,
-        Position { line: 0, column: 0 },
-    );
+    let mut lexer = Lexer::new(input, &mut names, Position { line: 0, column: 0 });
     f(&mut lexer)
 }
 
@@ -73,10 +66,10 @@ fn name_str(lx: &Lexeme) -> String {
 
 /// The raw payload bytes of a data-bearing lexeme (`std::string(lexeme.data,
 /// lexeme.getLength())` in C++).
-fn data_bytes(lx: &Lexeme) -> Vec<u8> {
-    let len = lx.get_length() as usize;
-    let ptr = lx.data.as_data() as *const u8;
-    unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec()
+fn data_bytes(lx: &Lexeme, source: &[u8]) -> Vec<u8> {
+    lx.data_bytes(source)
+        .expect("data-bearing lexeme must have in-bounds byte slice")
+        .to_vec()
 }
 
 #[test]
@@ -196,26 +189,27 @@ fn string_interpolation_basic() {
 #[test]
 fn string_interpolation_full() {
     with_lexer(br#"`foo {"bar"} {"baz"} end`"#, |lexer| {
+        let src = lexer.source();
         let interp_begin = *lexer.next();
         assert_eq!(interp_begin.r#type, Type::InterpStringBegin);
-        assert_eq!(interp_begin.to_string(), "`foo {");
+        assert_eq!(interp_begin.to_string(src), "`foo {");
 
         let quote1 = *lexer.next();
         assert_eq!(quote1.r#type, Type::QuotedString);
-        assert_eq!(quote1.to_string(), "\"bar\"");
+        assert_eq!(quote1.to_string(src), "\"bar\"");
 
         let interp_mid = *lexer.next();
         assert_eq!(interp_mid.r#type, Type::InterpStringMid);
-        assert_eq!(interp_mid.to_string(), "} {");
+        assert_eq!(interp_mid.to_string(src), "} {");
         assert_eq!(interp_mid.location.begin.column, 11);
 
         let quote2 = *lexer.next();
         assert_eq!(quote2.r#type, Type::QuotedString);
-        assert_eq!(quote2.to_string(), "\"baz\"");
+        assert_eq!(quote2.to_string(src), "\"baz\"");
 
         let interp_end = *lexer.next();
         assert_eq!(interp_end.r#type, Type::InterpStringEnd);
-        assert_eq!(interp_end.to_string(), "} end`");
+        assert_eq!(interp_end.to_string(src), "} end`");
         assert_eq!(interp_end.location.begin.column, 19);
     });
 }
@@ -223,15 +217,16 @@ fn string_interpolation_full() {
 #[test]
 fn string_interpolation_double_brace() {
     with_lexer(br#"`foo{{bad}}bar`"#, |lexer| {
+        let src = lexer.source();
         let broken_interp_begin = *lexer.next();
         assert_eq!(broken_interp_begin.r#type, Type::BrokenInterpDoubleBrace);
-        assert_eq!(data_bytes(&broken_interp_begin), b"foo");
+        assert_eq!(data_bytes(&broken_interp_begin, src), b"foo");
 
         assert_eq!(lexer.next().r#type, Type::Name);
 
         let interp_end = *lexer.next();
         assert_eq!(interp_end.r#type, Type::InterpStringEnd);
-        assert_eq!(data_bytes(&interp_end), b"}bar");
+        assert_eq!(data_bytes(&interp_end, src), b"}bar");
     });
 }
 
@@ -272,7 +267,7 @@ fn single_quoted_string() {
     with_lexer(b"'test'", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::QuotedString);
-        assert_eq!(lexeme.get_quote_style(), QuoteStyle::Single);
+        assert_eq!(lexeme.get_quote_style(lexer.source()), QuoteStyle::Single);
     });
 }
 
@@ -281,7 +276,7 @@ fn double_quoted_string() {
     with_lexer(b"\"test\"", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::QuotedString);
-        assert_eq!(lexeme.get_quote_style(), QuoteStyle::Double);
+        assert_eq!(lexeme.get_quote_style(lexer.source()), QuoteStyle::Double);
     });
 }
 
@@ -290,7 +285,7 @@ fn lexer_determines_string_block_depth_0() {
     with_lexer(b"[[ test ]]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::RawString);
-        assert_eq!(lexeme.getBlock_depth(), 0);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 0);
     });
 }
 
@@ -299,7 +294,7 @@ fn lexer_determines_string_block_depth_0_multiline_1() {
     with_lexer(b"[[ test\n    ]]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::RawString);
-        assert_eq!(lexeme.getBlock_depth(), 0);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 0);
     });
 }
 
@@ -308,7 +303,7 @@ fn lexer_determines_string_block_depth_0_multiline_2() {
     with_lexer(b"[[\n    test\n    ]]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::RawString);
-        assert_eq!(lexeme.getBlock_depth(), 0);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 0);
     });
 }
 
@@ -317,7 +312,7 @@ fn lexer_determines_string_block_depth_0_multiline_3() {
     with_lexer(b"[[\n    test ]]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::RawString);
-        assert_eq!(lexeme.getBlock_depth(), 0);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 0);
     });
 }
 
@@ -326,7 +321,7 @@ fn lexer_determines_string_block_depth_1() {
     with_lexer(b"[=[[%s]]=]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::RawString);
-        assert_eq!(lexeme.getBlock_depth(), 1);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 1);
     });
 }
 
@@ -335,7 +330,7 @@ fn lexer_determines_string_block_depth_2() {
     with_lexer(b"[==[ test ]==]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::RawString);
-        assert_eq!(lexeme.getBlock_depth(), 2);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 2);
     });
 }
 
@@ -344,7 +339,7 @@ fn lexer_determines_string_block_depth_2_multiline_1() {
     with_lexer(b"[==[ test\n    ]==]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::RawString);
-        assert_eq!(lexeme.getBlock_depth(), 2);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 2);
     });
 }
 
@@ -353,7 +348,7 @@ fn lexer_determines_string_block_depth_2_multiline_2() {
     with_lexer(b"[==[\n    test\n    ]==]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::RawString);
-        assert_eq!(lexeme.getBlock_depth(), 2);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 2);
     });
 }
 
@@ -362,7 +357,7 @@ fn lexer_determines_string_block_depth_2_multiline_3() {
     with_lexer(b"[==[\n\n    test ]==]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::RawString);
-        assert_eq!(lexeme.getBlock_depth(), 2);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 2);
     });
 }
 
@@ -371,7 +366,7 @@ fn lexer_determines_comment_block_depth_0() {
     with_lexer(b"--[[ test ]]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::BlockComment);
-        assert_eq!(lexeme.getBlock_depth(), 0);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 0);
     });
 }
 
@@ -383,7 +378,7 @@ fn lexer_determines_comment_block_depth_1() {
     with_lexer("--[=[ μέλλον ]=]".as_bytes(), |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::BlockComment);
-        assert_eq!(lexeme.getBlock_depth(), 1);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 1);
     });
 }
 
@@ -393,6 +388,130 @@ fn lexer_determines_comment_block_depth_2() {
     with_lexer(b"--[==[ test ]==]", |lexer| {
         let lexeme = *lexer.next();
         assert_eq!(lexeme.r#type, Type::BlockComment);
-        assert_eq!(lexeme.getBlock_depth(), 2);
+        assert_eq!(lexeme.getBlock_depth(lexer.source()), 2);
     });
+}
+
+#[test]
+fn fixup_quoted_bytes_handles_non_utf8_byte_escapes() {
+    let mut bytes = br"a\255\xfe\0b".to_vec();
+    assert!(Lexer::fixup_quoted_bytes(&mut bytes));
+    assert_eq!(bytes, vec![b'a', 0xff, 0xfe, 0x00, b'b']);
+
+    let mut invalid_dec = br"\256".to_vec();
+    assert!(!Lexer::fixup_quoted_bytes(&mut invalid_dec));
+
+    let mut multiline = b"\r\n\xff\xfe\r\nend".to_vec();
+    Lexer::fixup_multiline_bytes(&mut multiline);
+    assert_eq!(multiline, vec![0xff, 0xfe, b'\n', b'e', b'n', b'd']);
+}
+
+#[test]
+fn parse_bytes_preserves_non_utf8_string_and_interp_escapes() {
+    // Quoted string with non-UTF-8 escapes via Parser::parse_char_array (reuses scratch_data: Vec<u8>)
+    {
+        let src = br#""\255\xfe\128""#;
+        let mut allocator = Allocator::allocator();
+        let mut names = AstNameTable::new(&mut allocator);
+        let mut parser =
+            Parser::new_bytes(src, &mut names, &mut allocator, ParseOptions::default());
+        let arr = parser
+            .parse_char_array(None)
+            .expect("quoted string with \\255\\xfe\\128 should parse");
+        let bytes: Vec<u8> = arr.as_slice().iter().map(|&c| c as u8).collect();
+        assert_eq!(bytes, vec![0xff, 0xfe, 0x80]);
+    }
+
+    // Simple interpolated string with non-UTF-8 escapes
+    {
+        let src = br#"`pre\255\xfepost`"#;
+        let mut allocator = Allocator::allocator();
+        let mut names = AstNameTable::new(&mut allocator);
+        let mut parser =
+            Parser::new_bytes(src, &mut names, &mut allocator, ParseOptions::default());
+        let arr = parser
+            .parse_char_array(None)
+            .expect("simple interp string with \\255\\xfe should parse");
+        let bytes: Vec<u8> = arr.as_slice().iter().map(|&c| c as u8).collect();
+        assert_eq!(bytes, b"pre\xff\xfepost");
+    }
+
+    // Raw multiline string containing raw non-UTF-8 bytes + CRLF normalization
+    {
+        let src = b"[[\r\n\xff\xfe\r\nend]]";
+        let mut allocator = Allocator::allocator();
+        let mut names = AstNameTable::new(&mut allocator);
+        let mut parser =
+            Parser::new_bytes(src, &mut names, &mut allocator, ParseOptions::default());
+        let arr = parser
+            .parse_char_array(None)
+            .expect("raw multiline string with non-UTF-8 bytes should parse");
+        let bytes: Vec<u8> = arr.as_slice().iter().map(|&c| c as u8).collect();
+        assert_eq!(bytes, b"\xff\xfe\nend");
+    }
+
+    // Full Parser::parse_bytes with quoted, interpolated, raw non-UTF-8 strings, and underscored numbers
+    let src = b"return \"\\255\\xfe\\128\", `pre\\255{1_000}post\\xfe`, [[\r\n\xff\xfe]]";
+    let mut allocator = Allocator::allocator();
+    let mut names = AstNameTable::new(&mut allocator);
+    let result = Parser::parse_bytes(
+        src,
+        src.len(),
+        &mut names,
+        &mut allocator,
+        ParseOptions::default(),
+    );
+    assert!(
+        result.errors.is_empty(),
+        "unexpected errors: {:?}",
+        result.errors
+    );
+    assert!(!result.root.is_null());
+    // Verify recorded lexemes resolve safely against the source slice.
+    let quoted_lex = result
+        .lexemes
+        .iter()
+        .find(|lx| lx.r#type == Type::QuotedString)
+        .expect("expected QuotedString lexeme");
+    assert_eq!(
+        quoted_lex.data_bytes(src),
+        Some(br"\255\xfe\128".as_slice())
+    );
+}
+
+#[test]
+fn lexeme_offset_zero_and_confusable_lookup_are_safe() {
+    // Number starting at byte offset 0 must not be confused with LexemeData::None.
+    with_lexer(b"123", |lexer| {
+        let src = lexer.source();
+        let num = *lexer.next();
+        assert_eq!(num.r#type, Type::Number);
+        assert_eq!(num.data.as_data_offset(), Some(0));
+        assert_eq!(num.data_bytes(src), Some(b"123".as_slice()));
+        assert_eq!(num.to_string(src), "'123'");
+    });
+
+    // Synthetic lexeme (LexemeData::None) uses fallback labels.
+    let synthetic = Lexeme::new(Location::default(), Type::QuotedString);
+    assert_eq!(synthetic.data_bytes(b"anything"), None);
+    assert_eq!(synthetic.to_string(b""), "string");
+
+    // Confusable lookup returns safe Option<&'static str>.
+    assert_eq!(find_confusable(0x2024), Some("."));
+    assert_eq!(find_confusable(0x0001), None);
+
+    // Direct method callback to Parser::run_parse must compile and work without a wrapper closure.
+    let src = "return 1";
+    let mut allocator = Allocator::allocator();
+    let mut names = AstNameTable::new(&mut allocator);
+    let parsed = Parser::run_parse(
+        src,
+        src.len(),
+        &mut names,
+        &mut allocator,
+        ParseOptions::default(),
+        Parser::parse_chunk,
+    );
+    assert!(parsed.errors.is_empty());
+    assert!(!parsed.root.is_null());
 }

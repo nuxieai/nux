@@ -3,8 +3,8 @@
 //! `Lexeme::Type` is a newtype over `i32`, so its named values are associated
 //! consts used here as constant match patterns (`Type::Eof`), not glob-imported
 //! enum variants. `Lexeme::data` is a tagged `LexemeData` enum (replacing C++'s
-//! raw `union`), accessed via safe `as_data()` / `as_name()` / `as_codepoint()`
-//! helpers.
+//! raw `union`), accessed via safe `as_data_offset()` / `as_name()` /
+//! `as_codepoint()` helpers.
 
 use crate::functions::find_confusable::find_confusable;
 use crate::records::lexeme::{Lexeme, Type};
@@ -21,17 +21,14 @@ const kReserved: [&str; 21] = [
 impl Lexeme {
     #[allow(non_snake_case)]
     #[allow(clippy::inherent_to_string)]
-    pub fn to_string(&self) -> String {
+    pub fn to_string(&self, source: &[u8]) -> String {
         // Extract the payload matching `self.r#type` via `LexemeData`'s typed
-        // accessors; mismatched variants return null / 0.
+        // accessors; mismatched variants return None / null / 0.
         let data_str = |fallback: &str, wrap: &dyn Fn(&str) -> String| -> String {
-            let ptr = self.data.as_data();
-            if !ptr.is_null() {
+            if let Some(bytes) = self.data_bytes(source) {
                 // String and name lexemes may hold any byte (escapes such as
                 // "\255", and byte sources from `Parser::parse_bytes`), so
                 // the text is copied lossily rather than assumed UTF-8.
-                let bytes =
-                    unsafe { core::slice::from_raw_parts(ptr as *const u8, self.length as usize) };
                 wrap(&alloc::string::String::from_utf8_lossy(bytes))
             } else {
                 String::from(fallback)
@@ -95,10 +92,7 @@ impl Lexeme {
             Type::BrokenUnicode => {
                 let cp = self.data.as_codepoint();
                 if cp != 0 {
-                    let confusable_ptr = find_confusable(cp);
-                    if !confusable_ptr.is_null() {
-                        let confusable =
-                            unsafe { CStr::from_ptr(confusable_ptr).to_string_lossy() };
+                    if let Some(confusable) = find_confusable(cp) {
                         format!(
                             "Unicode character U+{:x} (did you mean '{}'?)",
                             cp, confusable

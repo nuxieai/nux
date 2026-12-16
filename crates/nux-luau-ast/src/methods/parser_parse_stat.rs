@@ -12,7 +12,7 @@ use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_stat_after_keywords(
         &mut self,

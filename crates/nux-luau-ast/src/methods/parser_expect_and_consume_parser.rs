@@ -1,7 +1,7 @@
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn expect_and_consume_char(
         &mut self,
         value: char,

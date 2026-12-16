@@ -4,13 +4,9 @@ use crate::records::lexeme::{Lexeme, LexemeData, Type};
 use crate::records::location::Location;
 
 impl Lexeme {
-    /// A token with a `data`/`length` payload (string, number, comment, ...).
-    pub fn with_data(
-        location: Location,
-        r#type: Type,
-        data: *const core::ffi::c_char,
-        size: usize,
-    ) -> Lexeme {
+    /// A token with a `data`/`length` payload (string, number, comment, ...),
+    /// storing a byte offset into the lexer's source buffer.
+    pub fn with_data(location: Location, r#type: Type, offset: u32, size: u32) -> Lexeme {
         nux_luau_common::LUAU_ASSERT!(
             r#type == Type::RawString
                 || r#type == Type::QuotedString
@@ -27,8 +23,8 @@ impl Lexeme {
         Lexeme {
             r#type,
             location,
-            length: size as u32,
-            data: LexemeData::Data(data),
+            length: size,
+            data: LexemeData::Data(offset),
         }
     }
 }

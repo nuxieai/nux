@@ -14,7 +14,7 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 // C++ `kParseNameError = "%error-id%"` (ParseResult.h). The port used "(error)".
 const K_PARSE_NAME_ERROR: &str = "%error-id%";
 
-impl Parser {
+impl Parser<'_, '_> {
     /// Allocate a value in this parser's arena.
     ///
     /// Sound because `Parser::new` / `Parser::new_bytes` are `pub(crate)` and only
@@ -63,10 +63,12 @@ impl Parser {
     pub(crate) fn current_loop_depth(&self) -> u32 {
         self.function_stack.last().map_or(0, |f| f.loop_depth)
     }
+}
 
+impl<'src, 'names> Parser<'src, 'names> {
     pub(crate) fn new(
-        buffer: &str,
-        names: &mut AstNameTable,
+        buffer: &'src str,
+        names: &'names mut AstNameTable,
         allocator: *mut Allocator,
         options: ParseOptions,
     ) -> Self {
@@ -75,11 +77,11 @@ impl Parser {
 
     /// [`Parser::new`] over raw source bytes. C++ `Parser` takes a
     /// `const char*` and a length, so a source need not be UTF-8 (string
-    /// literals may hold any byte); the lexer reads the same pointer and
-    /// length either way.
+    /// literals may hold any byte); the lexer reads the same byte slice
+    /// either way.
     pub(crate) fn new_bytes(
-        buffer: &[u8],
-        names: &mut AstNameTable,
+        buffer: &'src [u8],
+        names: &'names mut AstNameTable,
         allocator: *mut Allocator,
         options: ParseOptions,
     ) -> Self {
@@ -89,24 +91,24 @@ impl Parser {
             .map(|f| f.resume_position)
             .unwrap_or(Position { line: 0, column: 0 });
 
+        let name_self = names.get_or_add_c_str(c"self".as_ptr());
+        let name_number = names.get_or_add_c_str(c"number".as_ptr());
+        let name_error = names.get_or_add_c_str(c"%error-id%".as_ptr());
+        let name_nil = names.get_or_add_c_str(c"nil".as_ptr());
+
         let mut parser = Parser {
             options: options.clone(),
-            lexer: Lexer::new(
-                buffer.as_ptr() as *const core::ffi::c_char,
-                buffer.len(),
-                names,
-                resume_position,
-            ),
+            lexer: Lexer::new(buffer, names, resume_position),
             allocator,
             comment_locations: alloc::vec::Vec::new(),
             hotcomments: alloc::vec::Vec::new(),
             lexemes: alloc::vec::Vec::new(),
             hotcomment_header: true,
             recursion_counter: 0,
-            name_self: AstName::default(),
-            name_number: AstName::default(),
-            name_error: AstName::default(),
-            name_nil: AstName::default(),
+            name_self,
+            name_number,
+            name_error,
+            name_nil,
             end_mismatch_suspect: None,
             function_stack: alloc::vec::Vec::with_capacity(8),
             type_function_depth: 0,
@@ -145,7 +147,7 @@ impl Parser {
             scratch_position: alloc::vec::Vec::new(),
             scratch_position_2: alloc::vec::Vec::new(),
             scratch_cst_attr_list: alloc::vec::Vec::new(),
-            scratch_data: alloc::string::String::new(),
+            scratch_data: alloc::vec::Vec::new(),
             cst_node_map: DenseHashMap::new(core::ptr::null_mut()),
         };
 
@@ -154,11 +156,6 @@ impl Parser {
             loop_depth: 0,
         };
         parser.function_stack.push(top);
-
-        parser.name_self = names.get_or_add_c_str(c"self".as_ptr());
-        parser.name_number = names.get_or_add_c_str(c"number".as_ptr());
-        parser.name_error = names.get_or_add_c_str(c"%error-id%".as_ptr());
-        parser.name_nil = names.get_or_add_c_str(c"nil".as_ptr());
 
         if let Some(slot) = parser
             .match_recovery_stop_on_token

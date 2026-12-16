@@ -6,7 +6,7 @@ use crate::records::cst_stat_compound_assign::CstStatCompoundAssign;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_compound_assignment(
         &mut self,
         mut initial: *mut AstExpr,

@@ -7,7 +7,7 @@
 use crate::records::lexer::Lexer;
 use nux_luau_common::LUAU_ASSERT;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn skip_long_separator(&mut self) -> i32 {
         let start = self.peekch();
 

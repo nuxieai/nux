@@ -26,7 +26,7 @@ use crate::scratch::{
     ExprScratch, PositionScratch, ScratchBinding, ScratchExpr, ScratchLocal, ScratchPosition,
 };
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_for_numeric(
         &mut self,

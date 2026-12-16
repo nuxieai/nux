@@ -1,7 +1,7 @@
 use crate::records::lexer::Lexer;
 use crate::records::position::Position;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     #[inline(always)]
     pub(crate) fn position(&self) -> Position {
         Position {

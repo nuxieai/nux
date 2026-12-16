@@ -4,7 +4,7 @@ use crate::records::location::Location;
 use crate::records::parse_error::ParseError;
 use crate::records::parser::{ParseAbort, Parser};
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub(crate) fn report(
         &mut self,

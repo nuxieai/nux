@@ -5,7 +5,7 @@ use crate::records::ast_stat_error::AstStatError;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn report_stat_error(
         &mut self,
         location: Location,

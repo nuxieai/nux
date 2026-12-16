@@ -2,7 +2,7 @@ use crate::records::ast_type::AstType;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_optional_type(
         &mut self,
     ) -> Result<*mut AstType, crate::records::parser::ParseAbort> {

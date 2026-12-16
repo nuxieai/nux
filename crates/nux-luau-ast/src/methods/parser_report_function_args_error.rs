@@ -3,7 +3,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_noinline::LUAU_NOINLINE;
 
-impl Parser {
+impl Parser<'_, '_> {
     LUAU_NOINLINE! {
         pub fn report_function_args_error(&mut self, func: *mut AstExpr, self_flag: bool) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
             let current_lexeme = self.lexer.current();
@@ -20,7 +20,7 @@ impl Parser {
                 // Read everything off `current_lexeme` (which borrows self.lexer)
                 // BEFORE the `&mut self` calls below, or the borrow conflicts.
                 let loc = Location::new(func_loc.begin, current_lexeme.location.begin);
-                let lexeme_str = current_lexeme.to_string();
+                let lexeme_str = current_lexeme.to_string(self.lexer.source());
                 let expressions = self.copy_initializer_list_t(&[func]);
                 self.report_expr_error(
                     loc,

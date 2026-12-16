@@ -7,7 +7,7 @@ use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::{ParseAbort, Parser};
 use crate::records::position::Position;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn finish_prefix_group(
         &mut self,

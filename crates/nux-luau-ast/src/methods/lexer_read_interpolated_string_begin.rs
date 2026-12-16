@@ -4,7 +4,7 @@ use crate::records::lexeme::{Lexeme, Type};
 use crate::records::lexer::Lexer;
 use nux_luau_common::LUAU_ASSERT;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_interpolated_string_begin(&mut self) -> Lexeme {
         LUAU_ASSERT!(self.peekch() == '`');
 

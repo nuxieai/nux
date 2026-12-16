@@ -7,7 +7,7 @@ use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 use crate::records::position::Position;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_interpolated_string_section(
         &mut self,
         start: Position,
@@ -40,8 +40,8 @@ impl Lexer {
                         let broken_double_brace = Lexeme::with_data(
                             Location::new(start, self.position()),
                             Type::BrokenInterpDoubleBrace,
-                            unsafe { self.buffer.add(start_offset as usize) },
-                            self.offset.saturating_sub(start_offset) as usize,
+                            start_offset,
+                            self.offset.saturating_sub(start_offset),
                         );
                         self.consume();
                         self.consume();
@@ -52,8 +52,8 @@ impl Lexer {
                     return Lexeme::with_data(
                         Location::new(start, self.position()),
                         format_type,
-                        unsafe { self.buffer.add(start_offset as usize) },
-                        self.offset.saturating_sub(start_offset).saturating_sub(1) as usize,
+                        start_offset,
+                        self.offset.saturating_sub(start_offset).saturating_sub(1),
                     );
                 }
 
@@ -66,8 +66,8 @@ impl Lexer {
         Lexeme::with_data(
             Location::new(start, self.position()),
             end_type,
-            unsafe { self.buffer.add(start_offset as usize) },
-            self.offset.saturating_sub(start_offset).saturating_sub(1) as usize,
+            start_offset,
+            self.offset.saturating_sub(start_offset).saturating_sub(1),
         )
     }
 }

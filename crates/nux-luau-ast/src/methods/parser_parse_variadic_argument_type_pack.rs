@@ -6,7 +6,7 @@ use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_variadic_argument_type_pack(
         &mut self,
     ) -> Result<*mut AstTypePack, crate::records::parser::ParseAbort> {

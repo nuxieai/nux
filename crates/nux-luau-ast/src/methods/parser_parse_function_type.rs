@@ -5,7 +5,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchOptArgName, ScratchPosition, ScratchPosition2, ScratchType};
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_function_type_cst(
         &mut self,

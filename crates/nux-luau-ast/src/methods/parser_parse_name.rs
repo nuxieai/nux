@@ -2,7 +2,7 @@ use crate::records::location::Location;
 use crate::records::name::Name;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_name(
         &mut self,
         context: &str,

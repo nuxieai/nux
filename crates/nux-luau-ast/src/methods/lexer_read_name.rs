@@ -3,12 +3,11 @@
 use crate::functions::is_alpha::is_alpha;
 use crate::functions::is_digit_lexer::is_digit;
 use crate::records::ast_name::AstName;
-use crate::records::ast_name_table::AstNameTable;
 use crate::records::lexeme::Type;
 use crate::records::lexer::Lexer;
 use nux_luau_common::LUAU_ASSERT;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_name(&mut self) -> (AstName, Type) {
         LUAU_ASSERT!(is_alpha(self.peekch()) || self.peekch() == '_' || self.peekch() == '@');
 
@@ -21,15 +20,20 @@ impl Lexer {
             }
         }
 
-        let read_names = self.read_names;
-        let data = unsafe { self.buffer.add(start_offset as usize) };
-        let length = self.offset.saturating_sub(start_offset) as usize;
-        let names: &mut AstNameTable = unsafe { &mut *self.names };
+        let Some(slice) = self
+            .buffer
+            .get(start_offset as usize..self.offset as usize)
+            .filter(|s| !s.is_empty())
+        else {
+            return (AstName::new(), Type::Name);
+        };
 
-        if read_names {
-            names.get_or_add_with_type(data, length)
+        if self.read_names {
+            self.names
+                .get_or_add_with_type(slice.as_ptr() as *const core::ffi::c_char, slice.len())
         } else {
-            names.get_with_type(data, length)
+            self.names
+                .get_with_type(slice.as_ptr() as *const core::ffi::c_char, slice.len())
         }
     }
 }

@@ -2,7 +2,7 @@ use crate::records::ast_expr_binary::AstExprBinary_Op;
 use crate::records::lexeme::Lexeme;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub(crate) fn parse_compound_op(&self, l: &Lexeme) -> Option<AstExprBinary_Op> {
         if l.r#type == crate::records::lexeme::Type::AddAssign {

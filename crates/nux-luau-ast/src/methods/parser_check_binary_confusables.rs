@@ -4,7 +4,7 @@ use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn check_binary_confusables(
         &mut self,
         binary_priority: &[BinaryOpPriority],
@@ -82,7 +82,7 @@ impl Parser {
 }
 
 pub fn parser_check_binary_confusables(
-    this: &mut Parser,
+    this: &mut Parser<'_, '_>,
     binary_priority: &[BinaryOpPriority],
     limit: u32,
 ) -> Result<Option<AstExprBinaryOp>, crate::records::parser::ParseAbort> {

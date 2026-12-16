@@ -42,7 +42,7 @@ const BINARY_PRIORITY: [BinaryOpPriority; 16] = [
 ];
 const UNARY_PRIORITY: u32 = 8;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn finish_unary_expr(
         &mut self,

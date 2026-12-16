@@ -8,7 +8,7 @@ use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::rtti::AstNodeClass;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_name_expr(
         &mut self,
         context: &str,

@@ -3,7 +3,7 @@ use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_type_bool(
         &mut self,
         in_declaration_context: bool,

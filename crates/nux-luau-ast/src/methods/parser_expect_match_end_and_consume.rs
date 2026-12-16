@@ -3,7 +3,7 @@ use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_noinline::LUAU_NOINLINE;
 
-impl Parser {
+impl Parser<'_, '_> {
     LUAU_NOINLINE! {
         pub(crate) fn expect_match_end_and_consume(
             &mut self,

@@ -7,7 +7,7 @@ use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_index_expr(
         &mut self,
         start: Position,

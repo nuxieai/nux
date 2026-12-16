@@ -5,7 +5,7 @@ use crate::records::parse_node_result::ParseNodeResult;
 use crate::records::parse_options::ParseOptions;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'static, 'static> {
     pub fn parse_expr_c_char_usize_ast_name_table_allocator_parse_options(
         buffer: &str,
         buffer_size: usize,

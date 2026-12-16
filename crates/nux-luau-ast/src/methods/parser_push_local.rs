@@ -2,7 +2,7 @@ use crate::records::ast_local::AstLocal;
 use crate::records::binding::Binding;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub fn push_local(&mut self, binding: &Binding) -> *mut AstLocal {
         let name = binding.name;

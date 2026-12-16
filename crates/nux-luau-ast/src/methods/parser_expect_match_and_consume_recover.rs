@@ -3,7 +3,7 @@ use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_noinline::LUAU_NOINLINE;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub(crate) fn expect_match_and_consume_recover(
         &mut self,
@@ -12,7 +12,7 @@ impl Parser {
         search_for_missing: bool,
     ) -> bool {
         LUAU_NOINLINE! {
-            fn inner(parser: &mut Parser, value: char, search_for_missing: bool) -> bool {
+            fn inner(parser: &mut Parser<'_, '_>, value: char, search_for_missing: bool) -> bool {
                 let r#type = Type(value as i32);
 
                 if search_for_missing {

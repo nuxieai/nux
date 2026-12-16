@@ -7,7 +7,7 @@ use crate::records::location::Location;
 use crate::records::position::Position;
 use nux_luau_common::LUAU_ASSERT;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_long_string(
         &mut self,
         start: &Position,
@@ -33,8 +33,8 @@ impl Lexer {
                     return Lexeme::with_data(
                         Location::new(*start, self.position()),
                         ok,
-                        unsafe { self.buffer.add(start_offset as usize) },
-                        end_offset.saturating_sub(start_offset) as usize,
+                        start_offset,
+                        end_offset.saturating_sub(start_offset),
                     );
                 }
             } else {

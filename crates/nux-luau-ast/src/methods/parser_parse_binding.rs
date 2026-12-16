@@ -3,7 +3,7 @@ use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_binding(
         &mut self,
         is_const: bool,

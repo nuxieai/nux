@@ -7,7 +7,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchCstAttrList;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_attributed_function(
         &mut self,
         start: Location,
@@ -18,7 +18,7 @@ impl Parser {
         let attributes: AstArray<*mut AstAttr> = p.parse_attributes(true)?;
 
         if p.lexer.current().r#type != Type::ReservedFunction {
-            let current_str = p.lexer.current().to_string();
+            let current_str = p.lexer.current().to_string(p.lexer.source());
             return Ok(p.report_expr_error(
                 start,
                 AstArray::default(),

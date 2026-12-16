@@ -37,7 +37,7 @@ pub(crate) fn copy_slice_with_allocator<T: Clone>(
     result
 }
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn copy_slice<T: Clone>(&mut self, data: &[T]) -> AstArray<T> {
         copy_slice_with_allocator(self.allocator, data)
     }

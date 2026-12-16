@@ -1,7 +1,7 @@
 use crate::records::ast_local::AstLocal;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub fn restore_locals(&mut self, offset: u32) {
         let offset = offset as usize;

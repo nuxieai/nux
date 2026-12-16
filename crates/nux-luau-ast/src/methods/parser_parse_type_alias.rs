@@ -18,7 +18,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::ScratchPosition;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_type_alias(
         &mut self,
         start: &Location,

@@ -17,7 +17,7 @@ use crate::scratch::{
     PositionScratch, ScratchAttr, ScratchMark, ScratchPosition, ScratchPosition2,
 };
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_attr_list(
         &mut self,
         attributes: ScratchMark<ScratchAttr>,

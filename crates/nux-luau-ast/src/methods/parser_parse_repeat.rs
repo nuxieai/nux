@@ -10,7 +10,7 @@ use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_repeat(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
 

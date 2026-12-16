@@ -1,7 +1,7 @@
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_noinline::LUAU_NOINLINE;
 
-impl Parser {
+impl Parser<'_, '_> {
     LUAU_NOINLINE! {
         pub fn report_ambiguous_call_error(&mut self) -> Result<(), crate::records::parser::ParseAbort> {
             self.report(

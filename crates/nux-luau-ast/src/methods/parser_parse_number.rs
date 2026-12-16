@@ -10,46 +10,41 @@ use crate::records::cst_expr_constant_number::CstExprConstantNumber;
 use crate::records::parser::Parser;
 use nux_luau_common::FFlag;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_number(&mut self) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
         // scratchData.assign(lexer.current().data, lexer.current().getLength());
-        let (start, data_ptr, lexeme_len) = {
-            let current = self.lexer.current();
-            (
-                current.location,
-                current.data.as_data() as *const u8,
-                current.get_length() as usize,
-            )
-        };
+        let current = *self.lexer.current();
+        let start = current.location;
+        let bytes = current.data_bytes(self.lexer.source()).unwrap_or(&[]);
+
         self.scratch_data.clear();
-        let bytes = unsafe { core::slice::from_raw_parts(data_ptr, lexeme_len) };
-        self.scratch_data
-            .push_str(core::str::from_utf8(bytes).unwrap_or(""));
+        self.scratch_data.extend_from_slice(bytes);
 
         let mut source_data = AstArray::default();
         if self.options.store_cst_data {
-            let sd = self.scratch_data.clone();
-            source_data = self.copy_string(&sd);
+            source_data = self.copy_bytes(bytes);
         }
 
         // Remove all internal _
-        if self.scratch_data.contains('_') {
-            self.scratch_data.retain(|c| c != '_');
+        if self.scratch_data.contains(&b'_') {
+            self.scratch_data.retain(|&b| b != b'_');
         }
 
         Ok(
-            if FFlag::LuauIntegerType2.get() && self.scratch_data.ends_with('i') {
+            if FFlag::LuauIntegerType2.get() && self.scratch_data.ends_with(b"i") {
                 let mut value: i64 = 0;
-                let result: ConstantNumberParseResult;
-
-                if self.scratch_data.starts_with("0x") || self.scratch_data.starts_with("0X") {
-                    result = parse_integer_64(&mut value, &self.scratch_data, 16);
-                } else if self.scratch_data.starts_with("0b") || self.scratch_data.starts_with("0B")
-                {
-                    result = parse_integer_64(&mut value, &self.scratch_data[2..], 2);
-                } else {
-                    result = parse_integer_64(&mut value, &self.scratch_data, 10);
-                }
+                let num_str = core::str::from_utf8(&self.scratch_data).unwrap_or("");
+                let result: ConstantNumberParseResult =
+                    if num_str.starts_with("0x") || num_str.starts_with("0X") {
+                        parse_integer_64(&mut value, num_str, 16)
+                    } else if let Some(bin_str) = num_str
+                        .strip_prefix("0b")
+                        .or_else(|| num_str.strip_prefix("0B"))
+                    {
+                        parse_integer_64(&mut value, bin_str, 2)
+                    } else {
+                        parse_integer_64(&mut value, num_str, 10)
+                    };
 
                 self.next_lexeme();
 
@@ -98,7 +93,8 @@ impl Parser {
                 node as *mut AstExpr
             } else {
                 let mut value: f64 = 0.0;
-                let result = parse_double(&mut value, &self.scratch_data);
+                let num_str = core::str::from_utf8(&self.scratch_data).unwrap_or("");
+                let result = parse_double(&mut value, num_str);
 
                 self.next_lexeme();
 

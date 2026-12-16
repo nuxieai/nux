@@ -8,7 +8,7 @@ use crate::records::parser::Parser;
 use core::ffi::c_char;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_string(&mut self) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
         let location: Location = self.lexer.current().location;
 

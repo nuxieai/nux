@@ -6,7 +6,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use nux_luau_common::macros::luau_noinline::LUAU_NOINLINE;
 
-impl Parser {
+impl Parser<'_, '_> {
     LUAU_NOINLINE! {
         pub fn expect_match_and_consume_fail(
             &mut self,
@@ -14,9 +14,10 @@ impl Parser {
             begin: &MatchLexeme,
             extra: Option<&str>,
         ) -> Result<(), crate::records::parser::ParseAbort> {
-            let type_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), type_).to_string();
-            let match_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), begin.type_).to_string();
+            let type_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), type_).to_string(&[]);
+            let match_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), begin.type_).to_string(&[]);
 
+            let source = self.lexer.source();
             let current_lexeme = self.lexer.current();
             let extra_str = extra.unwrap_or("");
 
@@ -28,7 +29,7 @@ impl Parser {
                         type_string,
                         match_string,
                         begin.position.column.saturating_add(1),
-                        current_lexeme.to_string(),
+                        current_lexeme.to_string(source),
                         extra_str
                     ),
                 )?;
@@ -40,7 +41,7 @@ impl Parser {
                         type_string,
                         match_string,
                         begin.position.line.saturating_add(1),
-                        current_lexeme.to_string(),
+                        current_lexeme.to_string(source),
                         extra_str
                     ),
                 )?;

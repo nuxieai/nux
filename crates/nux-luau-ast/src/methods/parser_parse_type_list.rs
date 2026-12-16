@@ -18,7 +18,7 @@ use crate::scratch::{
 };
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_type_list(
         &mut self,
         result: ScratchMark<ScratchType>,

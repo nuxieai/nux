@@ -1,11 +1,10 @@
 use crate::records::ast_array::AstArray;
 use crate::records::lexeme::Type;
-use crate::records::lexer::Lexer;
 use crate::records::parser::Parser;
 use core::ffi::c_char;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_char_array(
         &mut self,
         original_string: Option<&mut AstArray<c_char>>,
@@ -18,26 +17,20 @@ impl Parser {
                 || current_type == Type::InterpStringSimple
         );
 
-        let data_ptr = current_lexeme.data.as_data();
-        let length = current_lexeme.get_length() as usize;
-        let bytes = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, length) };
+        let bytes = current_lexeme
+            .data_bytes(self.lexer.source())
+            .unwrap_or(&[]);
 
         if let Some(original) = original_string {
             *original = self.copy_bytes(bytes);
         }
 
-        let mut data = bytes.to_vec();
+        let quoted = current_type == Type::QuotedString || current_type == Type::InterpStringSimple;
+        let Some(value) = self.copy_fixed_string_bytes(bytes, quoted) else {
+            self.next_lexeme();
+            return None;
+        };
 
-        if current_type == Type::QuotedString || current_type == Type::InterpStringSimple {
-            if !Lexer::fixup_quoted_bytes(&mut data) {
-                self.next_lexeme();
-                return None;
-            }
-        } else {
-            Lexer::fixup_multiline_bytes(&mut data);
-        }
-
-        let value = self.copy_bytes(&data);
         self.next_lexeme();
         Some(value)
     }
@@ -45,7 +38,7 @@ impl Parser {
 
 #[allow(non_snake_case)]
 pub fn parser_parse_char_array(
-    this: &mut Parser,
+    this: &mut Parser<'_, '_>,
     original_string: Option<&mut AstArray<c_char>>,
 ) -> Option<AstArray<c_char>> {
     this.parse_char_array(original_string)

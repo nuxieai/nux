@@ -13,7 +13,7 @@ use crate::records::parser::Parser;
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     pub fn parse_function_type_tail(
         &mut self,

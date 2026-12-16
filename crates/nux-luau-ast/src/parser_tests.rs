@@ -1252,39 +1252,32 @@ fn lex_broken_unicode() {
 
     let mut alloc = Box::new(Allocator::allocator());
     let mut table = Box::new(AstNameTable::new(&mut alloc));
-    let mut lexer = Lexer::new(
-        test_input.as_ptr() as *const core::ffi::c_char,
-        test_input.len(),
-        &mut table,
-        pos(0, 0),
-    );
+    let mut lexer = Lexer::new(test_input, &mut table, pos(0, 0));
 
-    unsafe {
-        let _lexeme = *lexer.current();
+    let _lexeme = *lexer.current();
 
-        let lexeme = *lexer.next();
-        assert_eq!(lexeme.r#type, LexemeType::BrokenUnicode);
-        assert_eq!(lexeme.data.as_codepoint(), 0);
-        assert_eq!(lexeme.location, loc(0, 0, 0, 1));
+    let lexeme = *lexer.next();
+    assert_eq!(lexeme.r#type, LexemeType::BrokenUnicode);
+    assert_eq!(lexeme.data.as_codepoint(), 0);
+    assert_eq!(lexeme.location, loc(0, 0, 0, 1));
 
-        let lexeme = *lexer.next();
-        assert_eq!(lexeme.r#type, LexemeType::BrokenUnicode);
-        assert_eq!(lexeme.data.as_codepoint(), 0);
-        assert_eq!(lexeme.location, loc(0, 1, 0, 2));
+    let lexeme = *lexer.next();
+    assert_eq!(lexeme.r#type, LexemeType::BrokenUnicode);
+    assert_eq!(lexeme.data.as_codepoint(), 0);
+    assert_eq!(lexeme.location, loc(0, 1, 0, 2));
 
-        let lexeme = *lexer.next();
-        assert_eq!(lexeme.r#type, LexemeType::BrokenUnicode);
-        assert_eq!(lexeme.data.as_codepoint(), 0x2603);
-        assert_eq!(lexeme.location, loc(0, 2, 0, 5));
+    let lexeme = *lexer.next();
+    assert_eq!(lexeme.r#type, LexemeType::BrokenUnicode);
+    assert_eq!(lexeme.data.as_codepoint(), 0x2603);
+    assert_eq!(lexeme.location, loc(0, 2, 0, 5));
 
-        let lexeme = *lexer.next();
-        assert_eq!(lexeme.r#type, LexemeType::BrokenUnicode);
-        assert_eq!(lexeme.data.as_codepoint(), 0x2024);
-        assert_eq!(lexeme.location, loc(0, 5, 0, 8));
+    let lexeme = *lexer.next();
+    assert_eq!(lexeme.r#type, LexemeType::BrokenUnicode);
+    assert_eq!(lexeme.data.as_codepoint(), 0x2024);
+    assert_eq!(lexeme.location, loc(0, 5, 0, 8));
 
-        let lexeme = *lexer.next();
-        assert_eq!(lexeme.r#type, LexemeType::Eof);
-    }
+    let lexeme = *lexer.next();
+    assert_eq!(lexeme.r#type, LexemeType::Eof);
 }
 
 #[test]

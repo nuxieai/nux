@@ -31,7 +31,7 @@ use crate::records::position::Position;
 use crate::rtti::AstNodeClass;
 use crate::scratch::ScratchPosition;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_simple_type_typeof(
         &mut self,
@@ -376,11 +376,12 @@ impl Parser {
         let ast_error_location = Location::new(self.lexer.previous_location().end, start.begin);
         // The parse error includes the next lexeme to make it easier to display where the error is.
         let parse_error_location = Location::new(self.lexer.previous_location().end, start.end);
+        let current_str = self.lexer.current().to_string(self.lexer.source());
         Ok(AstTypeOrPack {
             r#type: self.report_missing_type_error(
                 parse_error_location,
                 ast_error_location,
-                format_args!("Expected type, got {}", self.lexer.current().to_string()),
+                format_args!("Expected type, got {}", current_str),
             )? as *mut AstType,
             type_pack: core::ptr::null_mut(),
         })

@@ -4,7 +4,7 @@ use crate::functions::is_space::is_space;
 use crate::records::lexer::Lexer;
 use nux_luau_common::LUAU_ASSERT;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_backslash_in_string(&mut self) {
         LUAU_ASSERT!(self.peekch() == '\\');
         self.consume();

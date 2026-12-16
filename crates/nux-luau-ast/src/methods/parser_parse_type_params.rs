@@ -15,7 +15,7 @@ use crate::scratch::{ScratchMark, ScratchPosition};
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::FFlag;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_type_param_open_paren(
         &mut self,

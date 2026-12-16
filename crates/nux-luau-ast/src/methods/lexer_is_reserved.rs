@@ -4,7 +4,7 @@ pub const kReserved: &[&str] = &[
     "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
-impl crate::records::lexer::Lexer {
+impl crate::records::lexer::Lexer<'static, 'static> {
     pub fn is_reserved(word: &str) -> bool {
         for i in (crate::records::lexeme::Type::Reserved_BEGIN.0 as usize)
             ..(crate::records::lexeme::Type::Reserved_END.0 as usize)

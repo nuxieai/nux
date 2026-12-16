@@ -6,7 +6,7 @@ use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 use nux_luau_common::LUAU_ASSERT;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_comment_body(&mut self) -> Lexeme {
         let start = self.position();
 
@@ -32,8 +32,8 @@ impl Lexer {
         Lexeme::with_data(
             Location::new(start, self.position()),
             Type::Comment,
-            unsafe { self.buffer.add(start_offset as usize) },
-            self.offset.saturating_sub(start_offset) as usize,
+            start_offset,
+            self.offset.saturating_sub(start_offset),
         )
     }
 }

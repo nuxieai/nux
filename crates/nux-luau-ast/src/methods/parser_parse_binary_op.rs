@@ -2,7 +2,7 @@ use crate::records::ast_expr_binary::AstExprBinary_Op as Op;
 use crate::records::lexeme::Lexeme;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub(crate) fn parse_binary_op(&self, l: &Lexeme) -> Option<Op> {
         if l.r#type == crate::records::lexeme::Type('+' as i32) {
@@ -44,6 +44,6 @@ impl Parser {
 }
 
 #[allow(non_snake_case)]
-pub fn parser_parse_binary_op(this: &Parser, l: &Lexeme) -> Option<Op> {
+pub fn parser_parse_binary_op(this: &Parser<'_, '_>, l: &Lexeme) -> Option<Op> {
     this.parse_binary_op(l)
 }

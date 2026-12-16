@@ -7,7 +7,7 @@ use crate::records::ast_node::AstNode;
 use crate::records::parser::Parser;
 use crate::rtti::{ast_node_as, ast_node_is};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn is_expr_l_value(&self, expr: *mut AstExpr) -> bool {
         if expr.is_null() {
             return false;

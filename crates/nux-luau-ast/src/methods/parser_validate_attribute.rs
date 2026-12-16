@@ -13,7 +13,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchAttr, ScratchMark};
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub(crate) fn validate_attribute(
         &mut self,
@@ -82,7 +82,7 @@ impl Parser {
 // Free-function node surface delegating to the method.
 #[allow(non_snake_case)]
 pub(crate) fn parser_validate_attribute(
-    parser: &mut Parser,
+    parser: &mut Parser<'_, '_>,
     loc: Location,
     attribute_name: &str,
     attributes: ScratchMark<ScratchAttr>,

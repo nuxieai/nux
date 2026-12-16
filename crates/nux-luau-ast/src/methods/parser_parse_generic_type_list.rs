@@ -5,7 +5,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchGenericTypePacks, ScratchGenericTypes, ScratchMark, ScratchPosition};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_generic_type_list(
         &mut self,
         with_default_values: bool,

@@ -24,8 +24,8 @@ use core::marker::PhantomData;
 pub(crate) trait ScratchSlot: Copy {
     type Item;
 
-    fn vec(parser: &Parser) -> &Vec<Self::Item>;
-    fn vec_mut(parser: &mut Parser) -> &mut Vec<Self::Item>;
+    fn vec<'a>(parser: &'a Parser<'_, '_>) -> &'a Vec<Self::Item>;
+    fn vec_mut<'a>(parser: &'a mut Parser<'_, '_>) -> &'a mut Vec<Self::Item>;
 }
 
 macro_rules! define_scratch_slot {
@@ -37,12 +37,12 @@ macro_rules! define_scratch_slot {
             type Item = $item;
 
             #[inline]
-            fn vec(parser: &Parser) -> &Vec<Self::Item> {
+            fn vec<'a>(parser: &'a Parser<'_, '_>) -> &'a Vec<Self::Item> {
                 &parser.$field
             }
 
             #[inline]
-            fn vec_mut(parser: &mut Parser) -> &mut Vec<Self::Item> {
+            fn vec_mut<'a>(parser: &'a mut Parser<'_, '_>) -> &'a mut Vec<Self::Item> {
                 &mut parser.$field
             }
         }
@@ -175,25 +175,25 @@ impl<S: ScratchSlot> Copy for ScratchRange<S> {}
 /// Call [`Self::parser`] once to bind `&mut Parser` directly rather than going
 /// through `DerefMut` on every statement — that avoids per-call MIR reborrow
 /// temporaries in unoptimized debug frames.
-pub(crate) struct ScratchGuard<'a, S: ScratchSlot> {
-    parser: &'a mut Parser,
+pub(crate) struct ScratchGuard<'a, 'src, 'names, S: ScratchSlot> {
+    parser: &'a mut Parser<'src, 'names>,
     start: usize,
     _marker: PhantomData<S>,
 }
 
-impl<S: ScratchSlot> ScratchGuard<'_, S> {
+impl<'src, 'names, S: ScratchSlot> ScratchGuard<'_, 'src, 'names, S> {
     #[inline]
     pub(crate) fn mark(&self) -> ScratchMark<S> {
         ScratchMark::new(self.start)
     }
 
     #[inline]
-    pub(crate) fn parser(&mut self) -> &mut Parser {
+    pub(crate) fn parser(&mut self) -> &mut Parser<'src, 'names> {
         self.parser
     }
 }
 
-impl<S: ScratchSlot> Drop for ScratchGuard<'_, S> {
+impl<S: ScratchSlot> Drop for ScratchGuard<'_, '_, '_, S> {
     #[inline]
     fn drop(&mut self) {
         let vec = S::vec_mut(self.parser);
@@ -203,26 +203,26 @@ impl<S: ScratchSlot> Drop for ScratchGuard<'_, S> {
 }
 
 /// Two-slot RAII guard (24 bytes total vs 48 bytes for two `TempVector`s).
-pub(crate) struct ScratchGuard2<'a, S1: ScratchSlot, S2: ScratchSlot> {
-    parser: &'a mut Parser,
+pub(crate) struct ScratchGuard2<'a, 'src, 'names, S1: ScratchSlot, S2: ScratchSlot> {
+    parser: &'a mut Parser<'src, 'names>,
     start1: usize,
     start2: usize,
     _marker: PhantomData<(S1, S2)>,
 }
 
-impl<S1: ScratchSlot, S2: ScratchSlot> ScratchGuard2<'_, S1, S2> {
+impl<'src, 'names, S1: ScratchSlot, S2: ScratchSlot> ScratchGuard2<'_, 'src, 'names, S1, S2> {
     #[inline]
     pub(crate) fn marks(&self) -> (ScratchMark<S1>, ScratchMark<S2>) {
         (ScratchMark::new(self.start1), ScratchMark::new(self.start2))
     }
 
     #[inline]
-    pub(crate) fn parser(&mut self) -> &mut Parser {
+    pub(crate) fn parser(&mut self) -> &mut Parser<'src, 'names> {
         self.parser
     }
 }
 
-impl<S1: ScratchSlot, S2: ScratchSlot> Drop for ScratchGuard2<'_, S1, S2> {
+impl<S1: ScratchSlot, S2: ScratchSlot> Drop for ScratchGuard2<'_, '_, '_, S1, S2> {
     #[inline]
     fn drop(&mut self) {
         let vec2 = S2::vec_mut(self.parser);
@@ -235,15 +235,18 @@ impl<S1: ScratchSlot, S2: ScratchSlot> Drop for ScratchGuard2<'_, S1, S2> {
 }
 
 /// Three-slot RAII guard (32 bytes total vs 72 bytes for three `TempVector`s).
-pub(crate) struct ScratchGuard3<'a, S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot> {
-    parser: &'a mut Parser,
+pub(crate) struct ScratchGuard3<'a, 'src, 'names, S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot>
+{
+    parser: &'a mut Parser<'src, 'names>,
     start1: usize,
     start2: usize,
     start3: usize,
     _marker: PhantomData<(S1, S2, S3)>,
 }
 
-impl<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot> ScratchGuard3<'_, S1, S2, S3> {
+impl<'src, 'names, S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot>
+    ScratchGuard3<'_, 'src, 'names, S1, S2, S3>
+{
     #[inline]
     pub(crate) fn marks(&self) -> (ScratchMark<S1>, ScratchMark<S2>, ScratchMark<S3>) {
         (
@@ -254,12 +257,14 @@ impl<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot> ScratchGuard3<'_, S1, S2
     }
 
     #[inline]
-    pub(crate) fn parser(&mut self) -> &mut Parser {
+    pub(crate) fn parser(&mut self) -> &mut Parser<'src, 'names> {
         self.parser
     }
 }
 
-impl<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot> Drop for ScratchGuard3<'_, S1, S2, S3> {
+impl<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot> Drop
+    for ScratchGuard3<'_, '_, '_, S1, S2, S3>
+{
     #[inline]
     fn drop(&mut self) {
         let vec3 = S3::vec_mut(self.parser);
@@ -277,12 +282,14 @@ impl<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot> Drop for ScratchGuard3<'
 /// Four-slot RAII guard (40 bytes total vs 96 bytes for four `TempVector`s).
 pub(crate) struct ScratchGuard4<
     'a,
+    'src,
+    'names,
     S1: ScratchSlot,
     S2: ScratchSlot,
     S3: ScratchSlot,
     S4: ScratchSlot,
 > {
-    parser: &'a mut Parser,
+    parser: &'a mut Parser<'src, 'names>,
     start1: usize,
     start2: usize,
     start3: usize,
@@ -290,8 +297,8 @@ pub(crate) struct ScratchGuard4<
     _marker: PhantomData<(S1, S2, S3, S4)>,
 }
 
-impl<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot, S4: ScratchSlot>
-    ScratchGuard4<'_, S1, S2, S3, S4>
+impl<'src, 'names, S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot, S4: ScratchSlot>
+    ScratchGuard4<'_, 'src, 'names, S1, S2, S3, S4>
 {
     #[inline]
     pub(crate) fn marks(
@@ -311,13 +318,13 @@ impl<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot, S4: ScratchSlot>
     }
 
     #[inline]
-    pub(crate) fn parser(&mut self) -> &mut Parser {
+    pub(crate) fn parser(&mut self) -> &mut Parser<'src, 'names> {
         self.parser
     }
 }
 
 impl<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot, S4: ScratchSlot> Drop
-    for ScratchGuard4<'_, S1, S2, S3, S4>
+    for ScratchGuard4<'_, '_, '_, S1, S2, S3, S4>
 {
     #[inline]
     fn drop(&mut self) {
@@ -336,9 +343,9 @@ impl<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot, S4: ScratchSlot> Drop
     }
 }
 
-impl Parser {
+impl<'src, 'names> Parser<'src, 'names> {
     #[inline]
-    pub(crate) fn scratch_guard<S: ScratchSlot>(&mut self) -> ScratchGuard<'_, S> {
+    pub(crate) fn scratch_guard<S: ScratchSlot>(&mut self) -> ScratchGuard<'_, 'src, 'names, S> {
         let start = S::vec(self).len();
         ScratchGuard {
             parser: self,
@@ -350,7 +357,7 @@ impl Parser {
     #[inline]
     pub(crate) fn scratch_guard2<S1: ScratchSlot, S2: ScratchSlot>(
         &mut self,
-    ) -> ScratchGuard2<'_, S1, S2> {
+    ) -> ScratchGuard2<'_, 'src, 'names, S1, S2> {
         let start1 = S1::vec(self).len();
         let start2 = S2::vec(self).len();
         ScratchGuard2 {
@@ -364,7 +371,7 @@ impl Parser {
     #[inline]
     pub(crate) fn scratch_guard3<S1: ScratchSlot, S2: ScratchSlot, S3: ScratchSlot>(
         &mut self,
-    ) -> ScratchGuard3<'_, S1, S2, S3> {
+    ) -> ScratchGuard3<'_, 'src, 'names, S1, S2, S3> {
         let start1 = S1::vec(self).len();
         let start2 = S2::vec(self).len();
         let start3 = S3::vec(self).len();
@@ -385,7 +392,7 @@ impl Parser {
         S4: ScratchSlot,
     >(
         &mut self,
-    ) -> ScratchGuard4<'_, S1, S2, S3, S4> {
+    ) -> ScratchGuard4<'_, 'src, 'names, S1, S2, S3, S4> {
         let start1 = S1::vec(self).len();
         let start2 = S2::vec(self).len();
         let start3 = S3::vec(self).len();
@@ -497,7 +504,7 @@ mod tests {
     use crate::records::parse_options::ParseOptions;
     use crate::records::parser::ParseAbort;
 
-    fn assert_all_scratch_empty(parser: &Parser) {
+    fn assert_all_scratch_empty(parser: &Parser<'_, '_>) {
         assert!(parser.scratch_attr.is_empty());
         assert!(parser.scratch_stat.is_empty());
         assert!(parser.scratch_string.is_empty());
@@ -535,7 +542,7 @@ mod tests {
             outer.scratch_push(outer_mark, Position::new(1, 0));
 
             // Nested frame returning early via Err(ParseAbort) must restore outer slice.
-            let aborted: Result<(), ParseAbort> = (|| {
+            let aborted: Result<(), ParseAbort> = {
                 let mut inner_guard = outer.scratch_guard::<ScratchPosition>();
                 let inner_mark = inner_guard.mark();
                 let inner = inner_guard.parser();
@@ -543,7 +550,7 @@ mod tests {
                 inner.scratch_push(inner_mark, Position::new(3, 0));
                 assert_eq!(inner.scratch_len(inner_mark), 2);
                 Err(inner.abort_parse(Location::default(), alloc::string::String::from("abort")))
-            })();
+            };
             assert!(aborted.is_err());
             assert_eq!(outer.scratch_slice(outer_mark), &[Position::new(1, 0)]);
 
@@ -600,9 +607,11 @@ declare function f(a, b: number)
         for store_cst_data in [false, true] {
             let mut allocator = Allocator::allocator();
             let mut names = AstNameTable::new(&mut allocator);
-            let mut options = ParseOptions::default();
-            options.store_cst_data = store_cst_data;
-            options.allow_declaration_syntax = true;
+            let options = ParseOptions {
+                store_cst_data,
+                allow_declaration_syntax: true,
+                ..Default::default()
+            };
             let mut parser = Parser::new(clean_source, &mut names, &mut allocator, options);
             let parsed = parser.parse_chunk();
             assert!(parsed.is_ok(), "clean fixture should not abort");
@@ -617,9 +626,11 @@ declare function f(a, b: number)
         for store_cst_data in [false, true] {
             let mut allocator = Allocator::allocator();
             let mut names = AstNameTable::new(&mut allocator);
-            let mut options = ParseOptions::default();
-            options.store_cst_data = store_cst_data;
-            options.allow_declaration_syntax = true;
+            let options = ParseOptions {
+                store_cst_data,
+                allow_declaration_syntax: true,
+                ..Default::default()
+            };
             let mut parser = Parser::new(recovery_source, &mut names, &mut allocator, options);
             let parsed = parser.parse_chunk();
             assert!(
@@ -637,8 +648,10 @@ declare function f(a, b: number)
         let deep = format!("local x = {}{}", "{".repeat(1200), "}".repeat(1200));
         let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new(&mut allocator);
-        let mut options = ParseOptions::default();
-        options.store_cst_data = true;
+        let options = ParseOptions {
+            store_cst_data: true,
+            ..Default::default()
+        };
         let mut parser = Parser::new(&deep, &mut names, &mut allocator, options);
         let res = parser.parse_chunk();
         assert!(res.is_err());
@@ -667,8 +680,10 @@ declare function f(a, b: number)
                 for store_cst_data in [false, true] {
                     let mut allocator = Allocator::allocator();
                     let mut names = AstNameTable::new(&mut allocator);
-                    let mut options = ParseOptions::default();
-                    options.store_cst_data = store_cst_data;
+                    let options = ParseOptions {
+                        store_cst_data,
+                        ..Default::default()
+                    };
                     let mut parser = Parser::new(&fn_type_src, &mut names, &mut allocator, options);
                     let res = parser.parse_chunk();
                     assert!(
@@ -691,8 +706,10 @@ declare function f(a, b: number)
                 for store_cst_data in [false, true] {
                     let mut allocator = Allocator::allocator();
                     let mut names = AstNameTable::new(&mut allocator);
-                    let mut options = ParseOptions::default();
-                    options.store_cst_data = store_cst_data;
+                    let options = ParseOptions {
+                        store_cst_data,
+                        ..Default::default()
+                    };
                     let mut parser = Parser::new(&for_src, &mut names, &mut allocator, options);
                     let res = parser.parse_chunk();
                     assert!(

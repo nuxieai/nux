@@ -23,7 +23,7 @@ use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchBinding, ScratchOptArgName, ScratchType};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_declared_extern_type_method(
         &mut self,
         attributes: &AstArray<*mut AstAttr>,

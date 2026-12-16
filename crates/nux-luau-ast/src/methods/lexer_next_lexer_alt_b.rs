@@ -5,7 +5,7 @@ use crate::functions::is_space::is_space;
 use crate::records::lexeme::{Lexeme, Type};
 use crate::records::lexer::Lexer;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub fn next_with(&mut self, skip_comments: bool, mut update_prev_location: bool) -> &Lexeme {
         // in skipComments mode we reject valid comments
         loop {
