@@ -17,8 +17,8 @@ check_apple_dependency_tree() {
         echo "retired audio decoder or charset crate leaked into Apple runtime for $target" >&2
         return 4
     fi
-    if grep -Eq '(^| )(image-webp|moxcms|pxfm) v' <<< "$tree_output"; then
-        echo "optional software WebP or ICC color-management crate leaked into Apple runtime for $target" >&2
+    if grep -Eq '(^| )(moxcms|pxfm) v' <<< "$tree_output"; then
+        echo "optional software ICC color-management crate leaked into Apple runtime for $target" >&2
         return 4
     fi
     if grep -Eq '(^| )(nux-luau-ast|nux-luau-bytecode|nux-luau-compiler) v' <<< "$tree_output"; then

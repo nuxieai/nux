@@ -17,7 +17,7 @@ import tempfile
 import tomllib
 import uuid
 
-from cargo_graph import collect_packages, resolve_features, resolve_native_features
+from cargo_graph import collect_packages, resolve_features
 from emit import render_package
 from runtime_features import requires_macos, uses_native_tools
 
@@ -117,8 +117,7 @@ def materialize(options, packages):
     target = options["target"]
     platform = target_configuration(target) if target else "native"
     testing = options["command"] == "test" or options["all_targets"] or options["selection"] in ("--test", "--example")
-    graph = (resolve_features(packages, roots, include_dev=testing, platform=platform)
-             if target else resolve_native_features(packages, roots, include_dev=testing))
+    graph = resolve_features(packages, roots, include_dev=testing, platform=platform)
     registry_prefix = "bazel/native-tools-cargo" if uses_native_tools(graph) else "bazel/cargo"
     registry_repo = "@runtime_native_tools_crates" if uses_native_tools(graph) else "@runtime_crates"
     signature = hashlib.sha256(json.dumps({"roots": roots, "platform": platform, "testing": testing}, sort_keys=True).encode()).hexdigest()[:16]

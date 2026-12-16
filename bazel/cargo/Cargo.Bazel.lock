@@ -1,5 +1,5 @@
 {
-  "checksum": "96f058d886251098ca3f8ac394102871463286d07d5563ea1f51a43b77cbd31e",
+  "checksum": "f544d575e1dc2e93db2ab08c3eb20efe84827b12f8a5e607bf699e942daf75b1",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4418,7 +4418,6 @@
     "nux-image-codec 0.11.0": {
       "common_attrs": {
         "crate_features": [
-          "admission",
           "default",
           "icc"
         ],

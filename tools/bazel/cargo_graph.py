@@ -65,15 +65,6 @@ class NativeDependencies:
     """Dependencies selected independently for each supported native platform."""
     platforms: dict[str, list[Dependency]]
 
-    def __iter__(self):
-        seen = set()
-        for deps in self.platforms.values():
-            for dep in deps:
-                key = (dep.package, dep.alias, dep.kind, dep.local, dep.condition)
-                if key not in seen:
-                    seen.add(key)
-                    yield dep
-
 
 @dataclass
 class NativeFeatureGraph:
