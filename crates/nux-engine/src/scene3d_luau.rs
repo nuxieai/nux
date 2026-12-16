@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use nux_luau_vm::{Function, HostError, MultiValue, Table, Value, Vm};
+use nux_luau_vm::{Function, HostCtx, HostError, LuaString, MultiValue, Table, Value, Vm};
 use nux_model3d::math::{self as model_math, Matrix};
 use nux_model3d::primitive::{self, MAX_PROCEDURAL_INDICES, MAX_PROCEDURAL_VERTICES};
 use nux_model3d::quat::{self, Quat};
@@ -29,9 +29,65 @@ use crate::script::{
     ScriptAssetRef, ScriptError, ScriptInputValue, ScriptPointerPhase, hardened_luau_limits,
 };
 
+/// Pre-interned Luau string keys shared across all Scene3D host callbacks in
+/// one VM so per-frame handle checks and table reads/writes avoid re-interning
+/// and temporary rooted `LuaString` allocations.
+struct Scene3dKeys {
+    kind: LuaString,
+    slot: LuaString,
+    gen_key: LuaString,
+    entity: LuaString,
+    mesh: LuaString,
+    batch: LuaString,
+    material: LuaString,
+    x: LuaString,
+    y: LuaString,
+    z: LuaString,
+    w: LuaString,
+    r: LuaString,
+    g: LuaString,
+    b: LuaString,
+    a: LuaString,
+    origin: LuaString,
+    dir: LuaString,
+    depth: LuaString,
+    visible: LuaString,
+    min_key: LuaString,
+    max_key: LuaString,
+}
+
+impl Scene3dKeys {
+    fn new(vm: &mut Vm) -> Result<Self, ScriptError> {
+        Ok(Self {
+            kind: vm.create_string(b"_kind").map_err(vm_init_err)?,
+            slot: vm.create_string(b"_slot").map_err(vm_init_err)?,
+            gen_key: vm.create_string(b"_gen").map_err(vm_init_err)?,
+            entity: vm.create_string(b"entity").map_err(vm_init_err)?,
+            mesh: vm.create_string(b"mesh").map_err(vm_init_err)?,
+            batch: vm.create_string(b"batch").map_err(vm_init_err)?,
+            material: vm.create_string(b"material").map_err(vm_init_err)?,
+            x: vm.create_string(b"x").map_err(vm_init_err)?,
+            y: vm.create_string(b"y").map_err(vm_init_err)?,
+            z: vm.create_string(b"z").map_err(vm_init_err)?,
+            w: vm.create_string(b"w").map_err(vm_init_err)?,
+            r: vm.create_string(b"r").map_err(vm_init_err)?,
+            g: vm.create_string(b"g").map_err(vm_init_err)?,
+            b: vm.create_string(b"b").map_err(vm_init_err)?,
+            a: vm.create_string(b"a").map_err(vm_init_err)?,
+            origin: vm.create_string(b"origin").map_err(vm_init_err)?,
+            dir: vm.create_string(b"dir").map_err(vm_init_err)?,
+            depth: vm.create_string(b"depth").map_err(vm_init_err)?,
+            visible: vm.create_string(b"visible").map_err(vm_init_err)?,
+            min_key: vm.create_string(b"min").map_err(vm_init_err)?,
+            max_key: vm.create_string(b"max").map_err(vm_init_err)?,
+        })
+    }
+}
+
 /// Retained handle metatables installed once per `<scene3d>` VM.
 #[derive(Clone)]
 struct Scene3dMetatables {
+    keys: Rc<Scene3dKeys>,
     quat_mt: Table,
     mat4_mt: Table,
     entity_mt: Table,
@@ -334,7 +390,7 @@ impl Scene3dVmState {
         };
         reset_callback_state(&self.step_counter, world);
         let _: Value = f
-            .call(&mut self.vm, self.self_table.clone())
+            .call_one(&mut self.vm, &[Value::Table(self.self_table.clone())])
             .map_err(|e| self.map_err(e))?;
         Ok(())
     }
@@ -349,7 +405,13 @@ impl Scene3dVmState {
         };
         reset_callback_state(&self.step_counter, world);
         let val: Value = f
-            .call(&mut self.vm, (self.self_table.clone(), f64::from(dt)))
+            .call_one(
+                &mut self.vm,
+                &[
+                    Value::Table(self.self_table.clone()),
+                    Value::Number(f64::from(dt)),
+                ],
+            )
             .map_err(|e| self.map_err(e))?;
         Ok(match val {
             Value::Boolean(b) => b,
@@ -369,9 +431,13 @@ impl Scene3dVmState {
         };
         reset_callback_state(&self.step_counter, world);
         let _: Value = f
-            .call(
+            .call_one(
                 &mut self.vm,
-                (self.self_table.clone(), f64::from(width), f64::from(height)),
+                &[
+                    Value::Table(self.self_table.clone()),
+                    Value::Number(f64::from(width)),
+                    Value::Number(f64::from(height)),
+                ],
             )
             .map_err(|e| self.map_err(e))?;
         Ok(())
@@ -403,7 +469,10 @@ impl Scene3dVmState {
         let ev = build_pointer_event_table(&mut self.vm, pointer_id, x, y, dx, dy, &consumed)
             .map_err(|e| self.map_err(e))?;
         let ret: Value = f
-            .call(&mut self.vm, (self.self_table.clone(), ev))
+            .call_one(
+                &mut self.vm,
+                &[Value::Table(self.self_table.clone()), Value::Table(ev)],
+            )
             .map_err(|e| self.map_err(e))?;
         Ok((true, consumed.get() || matches!(ret, Value::Boolean(true))))
     }
@@ -425,7 +494,10 @@ impl Scene3dVmState {
         let ev = build_pointer_event_table(&mut self.vm, 0, x, y, dx, dy, &consumed)
             .map_err(|e| self.map_err(e))?;
         let ret: Value = f
-            .call(&mut self.vm, (self.self_table.clone(), ev))
+            .call_one(
+                &mut self.vm,
+                &[Value::Table(self.self_table.clone()), Value::Table(ev)],
+            )
             .map_err(|e| self.map_err(e))?;
         Ok((true, consumed.get() || matches!(ret, Value::Boolean(true))))
     }
@@ -443,7 +515,7 @@ impl Scene3dVmState {
         };
         reset_callback_state(&self.step_counter, world);
         let _: Value = f
-            .call(&mut self.vm, self.self_table.clone())
+            .call_one(&mut self.vm, &[Value::Table(self.self_table.clone())])
             .map_err(|e| self.map_err(e))?;
         Ok(())
     }
@@ -465,7 +537,7 @@ fn vm_init_err(e: nux_luau_vm::Error) -> ScriptError {
 }
 
 fn get_optional_fn(vm: &mut Vm, tbl: &Table, key: &str) -> Option<Function> {
-    match tbl.get::<_, Value>(vm, key) {
+    match tbl.get_field::<Value>(vm, key) {
         Ok(Value::Function(f)) => Some(f),
         _ => None,
     }
@@ -802,23 +874,316 @@ fn extract_color_linear_rgb(vm: &mut Vm, v: &Value) -> Option<[f32; 3]> {
     }
 }
 
-fn make_quat_table(vm: &mut Vm, q: Quat, mt: &Table) -> Result<Table, nux_luau_vm::Error> {
-    let t = vm.create_table()?;
-    t.set(vm, "x", f64::from(q[0]))?;
-    t.set(vm, "y", f64::from(q[1]))?;
-    t.set(vm, "z", f64::from(q[2]))?;
-    t.set(vm, "w", f64::from(q[3]))?;
-    t.set_metatable(vm, Some(mt))?;
-    Ok(t)
+fn arg_f32(ctx: &HostCtx<'_>, i: isize) -> Option<f32> {
+    ctx.arg_f64(i).and_then(finite_f32)
 }
 
-fn make_mat4_table(vm: &mut Vm, m: Matrix, mt: &Table) -> Result<Table, nux_luau_vm::Error> {
-    let t = vm.create_table()?;
-    for (i, &val) in m.iter().enumerate() {
-        t.set(vm, (i + 1) as i64, f64::from(val))?;
+fn arg_f64_finite(ctx: &HostCtx<'_>, i: isize) -> Option<f64> {
+    ctx.arg_f64(i).filter(|n| n.is_finite())
+}
+
+fn read_handle_arg(
+    ctx: &mut HostCtx<'_>,
+    i: isize,
+    keys: &Scene3dKeys,
+    expected: &LuaString,
+    expected_str: &str,
+) -> Option<(u32, u32)> {
+    if ctx.table_raw_field_equals(i, &keys.kind, expected)
+        && let (Some(slot), Some(gen_val)) = (
+            ctx.table_raw_field_number(i, &keys.slot),
+            ctx.table_raw_field_number(i, &keys.gen_key),
+        )
+    {
+        return Some((slot as u32, gen_val as u32));
     }
-    t.set_metatable(vm, Some(mt))?;
-    Ok(t)
+    if !ctx.arg_is_table(i) {
+        return None;
+    }
+    let v = ctx.value(i).ok()?;
+    let Value::Table(t) = v else { return None };
+    if t.get::<_, Option<String>>(ctx, "_kind")
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some(expected_str)
+    {
+        return None;
+    }
+    let slot = t.get::<_, f64>(ctx, "_slot").ok()? as u32;
+    let generation = t.get::<_, f64>(ctx, "_gen").ok()? as u32;
+    Some((slot, generation))
+}
+
+fn read_entity_handle_arg(
+    ctx: &mut HostCtx<'_>,
+    i: isize,
+    keys: &Scene3dKeys,
+) -> Option<Entity3dHandle> {
+    let (slot, generation) = read_handle_arg(ctx, i, keys, &keys.entity, "entity")?;
+    Some(Entity3dHandle { slot, generation })
+}
+
+fn read_mesh_handle_arg(
+    ctx: &mut HostCtx<'_>,
+    i: isize,
+    keys: &Scene3dKeys,
+) -> Option<Mesh3dHandle> {
+    let (slot, generation) = read_handle_arg(ctx, i, keys, &keys.mesh, "mesh")?;
+    Some(Mesh3dHandle { slot, generation })
+}
+
+fn read_batch_handle_arg(
+    ctx: &mut HostCtx<'_>,
+    i: isize,
+    keys: &Scene3dKeys,
+) -> Option<Batch3dHandle> {
+    let (slot, generation) = read_handle_arg(ctx, i, keys, &keys.batch, "batch")?;
+    Some(Batch3dHandle { slot, generation })
+}
+
+fn read_material_handle_arg(
+    ctx: &mut HostCtx<'_>,
+    i: isize,
+    keys: &Scene3dKeys,
+) -> Option<Material3dHandle> {
+    let (slot, generation) = read_handle_arg(ctx, i, keys, &keys.material, "material")?;
+    Some(Material3dHandle { slot, generation })
+}
+
+fn extract_vec3_arg_raw(ctx: &HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Option<[f32; 3]> {
+    if let Some(arr) = ctx.arg_vector(i) {
+        return arr.iter().all(|c| c.is_finite()).then_some(arr);
+    }
+    if ctx.arg_is_table(i) && !ctx.arg_table_has_metatable(i) {
+        let read_comp = |key: &LuaString, idx: i64, default: Option<f32>| -> Option<f32> {
+            match ctx.table_raw_field_number_or_nil(i, key) {
+                Some(Some(n)) => finite_f32(n),
+                None => None,
+                Some(None) => match ctx.table_raw_index_number_or_nil(i, idx) {
+                    Some(Some(n)) => finite_f32(n),
+                    None => None,
+                    Some(None) => default,
+                },
+            }
+        };
+        let x = read_comp(&keys.x, 1, None)?;
+        let y = read_comp(&keys.y, 2, None)?;
+        let z = read_comp(&keys.z, 3, Some(0.0))?;
+        return Some([x, y, z]);
+    }
+    None
+}
+
+fn extract_vec3_arg(ctx: &mut HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Option<[f32; 3]> {
+    if let Some(v) = extract_vec3_arg_raw(ctx, i, keys) {
+        return Some(v);
+    }
+    if !ctx.arg_table_has_metatable(i) {
+        return None;
+    }
+    let val = ctx.value(i).ok()?;
+    extract_vec3(ctx, &val)
+}
+
+fn extract_scale_arg(ctx: &mut HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Option<[f32; 3]> {
+    if let Some(s) = arg_f32(ctx, i) {
+        return Some([s, s, s]);
+    }
+    extract_vec3_arg(ctx, i, keys)
+}
+
+fn extract_quat_arg(ctx: &mut HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Option<Quat> {
+    if let (Some(x), Some(y), Some(z), Some(w)) = (
+        ctx.table_raw_field_number(i, &keys.x).and_then(finite_f32),
+        ctx.table_raw_field_number(i, &keys.y).and_then(finite_f32),
+        ctx.table_raw_field_number(i, &keys.z).and_then(finite_f32),
+        ctx.table_raw_field_number(i, &keys.w).and_then(finite_f32),
+    ) {
+        return Some(quat::normalize([x, y, z, w]));
+    }
+    if !ctx.arg_is_table(i) {
+        return None;
+    }
+    let val = ctx.value(i).ok()?;
+    extract_quat(ctx, &val)
+}
+
+fn extract_mat4_arg(ctx: &mut HostCtx<'_>, i: isize) -> Option<Matrix> {
+    if ctx.arg_is_table(i) {
+        let mut m = [0.0f32; 16];
+        let mut ok = true;
+        for (idx, slot) in m.iter_mut().enumerate() {
+            if let Some(f) = ctx
+                .table_raw_index_number(i, idx.saturating_add(1) as i64)
+                .and_then(finite_f32)
+            {
+                *slot = f;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(m);
+        }
+    }
+    if !ctx.arg_is_table(i) {
+        return None;
+    }
+    let val = ctx.value(i).ok()?;
+    extract_mat4(ctx, &val)
+}
+
+fn extract_color_rgba_arg_raw(ctx: &HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Option<[f32; 4]> {
+    if let Some(int_v) = ctx.arg_i64(i) {
+        return Some(color_int_to_rgba_f32(int_v as u32));
+    }
+    if let Some(n) = ctx.arg_f64(i) {
+        if n.is_finite() {
+            return Some(color_int_to_rgba_f32((n as i64) as u32));
+        }
+        return None;
+    }
+    if let Some(arr) = ctx.arg_vector(i) {
+        return arr
+            .iter()
+            .all(|c| c.is_finite())
+            .then_some([arr[0], arr[1], arr[2], 1.0]);
+    }
+    if ctx.arg_is_table(i) && !ctx.arg_table_has_metatable(i) {
+        // Validate each alias for finiteness before falling through, and bail
+        // out to `extract_color_rgba` on any present non-number (e.g. a numeric
+        // string like `"0.5"`).
+        let read_chan =
+            |k1: &LuaString, k2: &LuaString, idx: i64, default: Option<f32>| -> Option<f32> {
+                match ctx.table_raw_field_number_or_nil(i, k1) {
+                    Some(Some(n)) => {
+                        if let Some(f) = finite_f32(n) {
+                            return Some(f);
+                        }
+                    }
+                    Some(None) => {}
+                    None => return None,
+                }
+                match ctx.table_raw_field_number_or_nil(i, k2) {
+                    Some(Some(n)) => {
+                        if let Some(f) = finite_f32(n) {
+                            return Some(f);
+                        }
+                    }
+                    Some(None) => {}
+                    None => return None,
+                }
+                match ctx.table_raw_index_number_or_nil(i, idx) {
+                    Some(Some(n)) => {
+                        if let Some(f) = finite_f32(n) {
+                            return Some(f);
+                        }
+                    }
+                    Some(None) => {}
+                    None => return None,
+                }
+                default
+            };
+        let r = read_chan(&keys.r, &keys.x, 1, None)?;
+        let g = read_chan(&keys.g, &keys.y, 2, None)?;
+        let b = read_chan(&keys.b, &keys.z, 3, None)?;
+        let a = read_chan(&keys.a, &keys.w, 4, Some(1.0))?;
+        return Some([r, g, b, a]);
+    }
+    None
+}
+
+fn extract_color_rgba_arg(ctx: &mut HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Option<[f32; 4]> {
+    if let Some(c) = extract_color_rgba_arg_raw(ctx, i, keys) {
+        return Some(c);
+    }
+    if !ctx.arg_is_table(i) {
+        return None;
+    }
+    let val = ctx.value(i).ok()?;
+    extract_color_rgba(ctx, &val)
+}
+
+fn extract_color_linear_rgba_arg(
+    ctx: &mut HostCtx<'_>,
+    i: isize,
+    keys: &Scene3dKeys,
+) -> Option<[f32; 4]> {
+    if let Some(int_v) = ctx.arg_i64(i) {
+        return Some(color_int_to_linear_rgba(int_v as u32));
+    }
+    if let Some(n) = ctx.arg_f64(i) {
+        if n.is_finite() {
+            return Some(color_int_to_linear_rgba((n as i64) as u32));
+        }
+        return None;
+    }
+    extract_color_rgba_arg(ctx, i, keys)
+}
+
+fn push_quat(
+    ctx: &mut HostCtx<'_>,
+    q: Quat,
+    keys: &Scene3dKeys,
+    mt: &Table,
+) -> Result<(), HostError> {
+    ctx.push_table_fields(
+        &[
+            (&keys.x, Value::Number(f64::from(q[0]))),
+            (&keys.y, Value::Number(f64::from(q[1]))),
+            (&keys.z, Value::Number(f64::from(q[2]))),
+            (&keys.w, Value::Number(f64::from(q[3]))),
+        ],
+        Some(mt),
+    )
+}
+
+fn push_mat4(ctx: &mut HostCtx<'_>, m: Matrix, mt: &Table) -> Result<(), HostError> {
+    let vals = m.map(f64::from);
+    ctx.push_table_array_f64(&vals, Some(mt))
+}
+
+fn push_bounds(
+    ctx: &mut HostCtx<'_>,
+    min_v: [f32; 3],
+    max_v: [f32; 3],
+    keys: &Scene3dKeys,
+) -> Result<(), HostError> {
+    ctx.push_table_fields(
+        &[
+            (&keys.min_key, Value::Vector(min_v)),
+            (&keys.max_key, Value::Vector(max_v)),
+        ],
+        None,
+    )
+}
+
+fn extract_vec3_list_bytes(bytes: &[u8], max_elements: usize) -> Result<Vec<[f32; 3]>, HostError> {
+    let byte_len = bytes.len();
+    if byte_len % 12 != 0 {
+        return Err(host_err(
+            "position/normal buffer byte length must be a multiple of 12 (f32x3)",
+        ));
+    }
+    let count = byte_len / 12;
+    if count > max_elements {
+        return Err(host_err(format!(
+            "vertex count {count} exceeds limit ({max_elements})"
+        )));
+    }
+    let mut out = Vec::with_capacity(count);
+    for chunk in bytes.chunks_exact(12) {
+        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let z = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(host_err("buffer contains non-finite vec3 component"));
+        }
+        out.push([x, y, z]);
+    }
+    Ok(out)
 }
 
 fn make_entity_handle_table(
@@ -1063,32 +1428,9 @@ fn extract_vec3_list(
     max_elements: usize,
 ) -> Result<Vec<[f32; 3]>, HostError> {
     match val {
-        Value::Buffer(buf) => {
-            let byte_len = buf.len(vm).map_err(HostError::from)?;
-            if byte_len % 12 != 0 {
-                return Err(host_err(
-                    "position/normal buffer byte length must be a multiple of 12 (f32x3)",
-                ));
-            }
-            let count = byte_len / 12;
-            if count > max_elements {
-                return Err(host_err(format!(
-                    "vertex count {count} exceeds limit ({max_elements})"
-                )));
-            }
-            let bytes = buf.read_bytes(vm, 0, byte_len).map_err(HostError::from)?;
-            let mut out = Vec::with_capacity(count);
-            for chunk in bytes.chunks_exact(12) {
-                let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                let z = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                    return Err(host_err("buffer contains non-finite vec3 component"));
-                }
-                out.push([x, y, z]);
-            }
-            Ok(out)
-        }
+        Value::Buffer(buf) => buf
+            .with_bytes(vm, |bytes| extract_vec3_list_bytes(bytes, max_elements))
+            .map_err(HostError::from)?,
         Value::Table(t) => {
             let len = t.len(vm).map_err(HostError::from)?.max(0.0) as usize;
             if len == 0 {
@@ -1154,31 +1496,32 @@ fn extract_vec2_list(
     max_elements: usize,
 ) -> Result<Vec<[f32; 2]>, HostError> {
     match val {
-        Value::Buffer(buf) => {
-            let byte_len = buf.len(vm).map_err(HostError::from)?;
-            if byte_len % 8 != 0 {
-                return Err(host_err(
-                    "uv buffer byte length must be a multiple of 8 (f32x2)",
-                ));
-            }
-            let count = byte_len / 8;
-            if count > max_elements {
-                return Err(host_err(format!(
-                    "uv count {count} exceeds limit ({max_elements})"
-                )));
-            }
-            let bytes = buf.read_bytes(vm, 0, byte_len).map_err(HostError::from)?;
-            let mut out = Vec::with_capacity(count);
-            for chunk in bytes.chunks_exact(8) {
-                let u = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let v = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                if !u.is_finite() || !v.is_finite() {
-                    return Err(host_err("uv buffer contains non-finite value"));
+        Value::Buffer(buf) => buf
+            .with_bytes(vm, |bytes| {
+                let byte_len = bytes.len();
+                if byte_len % 8 != 0 {
+                    return Err(host_err(
+                        "uv buffer byte length must be a multiple of 8 (f32x2)",
+                    ));
                 }
-                out.push([u, v]);
-            }
-            Ok(out)
-        }
+                let count = byte_len / 8;
+                if count > max_elements {
+                    return Err(host_err(format!(
+                        "uv count {count} exceeds limit ({max_elements})"
+                    )));
+                }
+                let mut out = Vec::with_capacity(count);
+                for chunk in bytes.chunks_exact(8) {
+                    let u = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let v = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    if !u.is_finite() || !v.is_finite() {
+                        return Err(host_err("uv buffer contains non-finite value"));
+                    }
+                    out.push([u, v]);
+                }
+                Ok(out)
+            })
+            .map_err(HostError::from)?,
         Value::Table(t) => {
             let len = t.len(vm).map_err(HostError::from)?.max(0.0) as usize;
             if len == 0 {
@@ -1233,33 +1576,34 @@ fn extract_color_list(
     max_elements: usize,
 ) -> Result<Vec<[f32; 4]>, HostError> {
     match val {
-        Value::Buffer(buf) => {
-            let byte_len = buf.len(vm).map_err(HostError::from)?;
-            if byte_len % 16 != 0 {
-                return Err(host_err(
-                    "color buffer byte length must be a multiple of 16 (f32x4)",
-                ));
-            }
-            let count = byte_len / 16;
-            if count > max_elements {
-                return Err(host_err(format!(
-                    "color count {count} exceeds limit ({max_elements})"
-                )));
-            }
-            let bytes = buf.read_bytes(vm, 0, byte_len).map_err(HostError::from)?;
-            let mut out = Vec::with_capacity(count);
-            for chunk in bytes.chunks_exact(16) {
-                let r = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let g = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                let b = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-                let a = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-                if !r.is_finite() || !g.is_finite() || !b.is_finite() || !a.is_finite() {
-                    return Err(host_err("color buffer contains non-finite value"));
+        Value::Buffer(buf) => buf
+            .with_bytes(vm, |bytes| {
+                let byte_len = bytes.len();
+                if byte_len % 16 != 0 {
+                    return Err(host_err(
+                        "color buffer byte length must be a multiple of 16 (f32x4)",
+                    ));
                 }
-                out.push([r, g, b, a]);
-            }
-            Ok(out)
-        }
+                let count = byte_len / 16;
+                if count > max_elements {
+                    return Err(host_err(format!(
+                        "color count {count} exceeds limit ({max_elements})"
+                    )));
+                }
+                let mut out = Vec::with_capacity(count);
+                for chunk in bytes.chunks_exact(16) {
+                    let r = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let g = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    let b = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                    let a = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+                    if !r.is_finite() || !g.is_finite() || !b.is_finite() || !a.is_finite() {
+                        return Err(host_err("color buffer contains non-finite value"));
+                    }
+                    out.push([r, g, b, a]);
+                }
+                Ok(out)
+            })
+            .map_err(HostError::from)?,
         Value::Table(t) => {
             let len = t.len(vm).map_err(HostError::from)?.max(0.0) as usize;
             if len > max_elements {
@@ -1288,104 +1632,101 @@ fn extract_index_list(
     max_elements: usize,
 ) -> Result<Vec<u32>, HostError> {
     match val {
-        Value::Buffer(buf) => {
-            let byte_len = buf.len(vm).map_err(HostError::from)?;
-            match format {
-                IndexBufferFormat::U16 => {
-                    if byte_len % 2 != 0 {
-                        return Err(host_err(
-                            "u16 indices buffer byte length must be a multiple of 2",
-                        ));
-                    }
-                    let count = byte_len / 2;
-                    if count > max_elements {
-                        return Err(host_err(format!(
-                            "index count {count} exceeds limit ({max_elements})"
-                        )));
-                    }
-                    let bytes = buf.read_bytes(vm, 0, byte_len).map_err(HostError::from)?;
-                    let mut out = Vec::with_capacity(count);
-                    for chunk in bytes.chunks_exact(2) {
-                        out.push(u32::from(u16::from_le_bytes([chunk[0], chunk[1]])));
-                    }
-                    Ok(out)
-                }
-                IndexBufferFormat::U32 => {
-                    if byte_len % 4 != 0 {
-                        return Err(host_err(
-                            "u32 indices buffer byte length must be a multiple of 4",
-                        ));
-                    }
-                    let count = byte_len / 4;
-                    if count > max_elements {
-                        return Err(host_err(format!(
-                            "index count {count} exceeds limit ({max_elements})"
-                        )));
-                    }
-                    let bytes = buf.read_bytes(vm, 0, byte_len).map_err(HostError::from)?;
-                    let mut out = Vec::with_capacity(count);
-                    for chunk in bytes.chunks_exact(4) {
-                        out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                    }
-                    Ok(out)
-                }
-                IndexBufferFormat::Auto => {
-                    if byte_len % 2 != 0 {
-                        return Err(host_err(
-                            "indices buffer byte length must be a multiple of 2 (u16) or 4 (u32)",
-                        ));
-                    }
-                    if byte_len % 4 != 0 {
-                        // Odd 2-byte multiple (e.g. 6-byte triangle = 3 x u16).
+        Value::Buffer(buf) => buf
+            .with_bytes(vm, |bytes| {
+                let byte_len = bytes.len();
+                match format {
+                    IndexBufferFormat::U16 => {
+                        if byte_len % 2 != 0 {
+                            return Err(host_err(
+                                "u16 indices buffer byte length must be a multiple of 2",
+                            ));
+                        }
                         let count = byte_len / 2;
                         if count > max_elements {
                             return Err(host_err(format!(
                                 "index count {count} exceeds limit ({max_elements})"
                             )));
                         }
-                        let bytes = buf.read_bytes(vm, 0, byte_len).map_err(HostError::from)?;
                         let mut out = Vec::with_capacity(count);
                         for chunk in bytes.chunks_exact(2) {
                             out.push(u32::from(u16::from_le_bytes([chunk[0], chunk[1]])));
                         }
-                        return Ok(out);
+                        Ok(out)
                     }
-                    let u32_count = byte_len / 4;
-                    if u32_count > max_elements {
-                        return Err(host_err(format!(
-                            "index count {u32_count} exceeds limit ({max_elements})"
-                        )));
-                    }
-                    let bytes = buf.read_bytes(vm, 0, byte_len).map_err(HostError::from)?;
-                    let mut u32_out = Vec::with_capacity(u32_count);
-                    let mut u32_all_valid = true;
-                    for chunk in bytes.chunks_exact(4) {
-                        let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        if (idx as usize) >= vertex_count {
-                            u32_all_valid = false;
+                    IndexBufferFormat::U32 => {
+                        if byte_len % 4 != 0 {
+                            return Err(host_err(
+                                "u32 indices buffer byte length must be a multiple of 4",
+                            ));
                         }
-                        u32_out.push(idx);
+                        let count = byte_len / 4;
+                        if count > max_elements {
+                            return Err(host_err(format!(
+                                "index count {count} exceeds limit ({max_elements})"
+                            )));
+                        }
+                        let mut out = Vec::with_capacity(count);
+                        for chunk in bytes.chunks_exact(4) {
+                            out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                        }
+                        Ok(out)
                     }
-                    let u16_count = byte_len / 2;
-                    if !u32_all_valid && u16_count <= max_elements {
-                        let mut u16_out = Vec::with_capacity(u16_count);
-                        let mut u16_all_valid = true;
-                        for chunk in bytes.chunks_exact(2) {
-                            let idx = u32::from(u16::from_le_bytes([chunk[0], chunk[1]]));
-                            if (idx as usize) >= vertex_count {
-                                u16_all_valid = false;
-                                break;
+                    IndexBufferFormat::Auto => {
+                        if byte_len % 2 != 0 {
+                            return Err(host_err(
+                                "indices buffer byte length must be a multiple of 2 (u16) or 4 (u32)",
+                            ));
+                        }
+                        if byte_len % 4 != 0 {
+                            let count = byte_len / 2;
+                            if count > max_elements {
+                                return Err(host_err(format!(
+                                    "index count {count} exceeds limit ({max_elements})"
+                                )));
                             }
-                            u16_out.push(idx);
+                            let mut out = Vec::with_capacity(count);
+                            for chunk in bytes.chunks_exact(2) {
+                                out.push(u32::from(u16::from_le_bytes([chunk[0], chunk[1]])));
+                            }
+                            return Ok(out);
                         }
-                        if u16_all_valid {
-                            return Ok(u16_out);
+                        let u32_count = byte_len / 4;
+                        if u32_count > max_elements {
+                            return Err(host_err(format!(
+                                "index count {u32_count} exceeds limit ({max_elements})"
+                            )));
                         }
+                        let mut u32_out = Vec::with_capacity(u32_count);
+                        let mut u32_all_valid = true;
+                        for chunk in bytes.chunks_exact(4) {
+                            let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            if (idx as usize) >= vertex_count {
+                                u32_all_valid = false;
+                            }
+                            u32_out.push(idx);
+                        }
+                        let u16_count = byte_len / 2;
+                        if !u32_all_valid && u16_count <= max_elements {
+                            let mut u16_out = Vec::with_capacity(u16_count);
+                            let mut u16_all_valid = true;
+                            for chunk in bytes.chunks_exact(2) {
+                                let idx = u32::from(u16::from_le_bytes([chunk[0], chunk[1]]));
+                                if (idx as usize) >= vertex_count {
+                                    u16_all_valid = false;
+                                    break;
+                                }
+                                u16_out.push(idx);
+                            }
+                            if u16_all_valid {
+                                return Ok(u16_out);
+                            }
+                        }
+                        Ok(u32_out)
                     }
-                    Ok(u32_out)
                 }
-            }
-        }
+            })
+            .map_err(HostError::from)?,
         Value::Table(t) => {
             let len = t.len(vm).map_err(HostError::from)?.max(0.0) as usize;
             if len > max_elements {
@@ -1419,18 +1760,20 @@ fn build_metatables(
     vm: &mut Vm,
     world: &Rc<RefCell<Scene3dWorld>>,
 ) -> Result<Scene3dMetatables, ScriptError> {
-    let mat4_mt = build_mat4_metatable(vm)?;
-    let quat_mt = build_quat_metatable(vm, &mat4_mt)?;
-    let material_mt = build_material_metatable(vm, world)?;
-    let mesh_mt = build_mesh_metatable(vm, world)?;
-    let entity_mt = build_entity_metatable(vm, world, &quat_mt, &mat4_mt)?;
-    let batch_mt = build_batch_metatable(vm, world)?;
+    let keys = Rc::new(Scene3dKeys::new(vm)?);
+    let mat4_mt = build_mat4_metatable(vm, &keys)?;
+    let quat_mt = build_quat_metatable(vm, &mat4_mt, &keys)?;
+    let material_mt = build_material_metatable(vm, world, &keys)?;
+    let mesh_mt = build_mesh_metatable(vm, world, &keys)?;
+    let entity_mt = build_entity_metatable(vm, world, &quat_mt, &mat4_mt, &keys)?;
+    let batch_mt = build_batch_metatable(vm, world, &keys)?;
     let light_mt = build_light_metatable(vm, world)?;
     let model_asset_mt = build_model_asset_metatable(vm, world)?;
     let image_asset_mt = vm.create_table().map_err(vm_init_err)?;
     let audio_mt = build_audio_metatable(vm, world)?;
 
     Ok(Scene3dMetatables {
+        keys,
         quat_mt,
         mat4_mt,
         entity_mt,
@@ -1444,72 +1787,79 @@ fn build_metatables(
     })
 }
 
-fn build_mat4_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
+fn build_mat4_metatable(vm: &mut Vm, keys: &Rc<Scene3dKeys>) -> Result<Table, ScriptError> {
     let mt = vm.create_table().map_err(vm_init_err)?;
     let methods = vm.create_table().map_err(vm_init_err)?;
 
     let mt_mul = mt.clone();
+    let k_mul = Rc::clone(keys);
     let mul_fn = vm
-        .create_function("Mat4.mul", move |ctx, args: MultiValue| {
-            let Some(a) = args.0.first().and_then(|v| extract_mat4(ctx, v)) else {
+        .create_host_function("Mat4.mul", move |ctx| {
+            let Some(a) = extract_mat4_arg(ctx, 1) else {
                 return Err(host_err("Mat4:mul expected Mat4"));
             };
-            match args.0.get(1) {
-                Some(v) if extract_mat4(ctx, v).is_some() => {
-                    let b = extract_mat4(ctx, v).unwrap_or(model_math::IDENTITY);
-                    let res = model_math::multiply(&a, &b);
-                    let t = make_mat4_table(ctx, res, &mt_mul).map_err(HostError::from)?;
-                    Ok(Value::Table(t))
-                }
-                Some(v) if extract_vec3(ctx, v).is_some() => {
-                    let p = extract_vec3(ctx, v).unwrap_or([0.0; 3]);
-                    Ok(Value::Vector(model_math::transform_point(&a, p)))
-                }
-                _ => Err(host_err("Mat4 multiply expected Mat4 or vector")),
+            if let Some(b) = extract_mat4_arg(ctx, 2) {
+                let res = model_math::multiply(&a, &b);
+                push_mat4(ctx, res, &mt_mul)?;
+                return Ok(1);
             }
+            if let Some(p) = extract_vec3_arg(ctx, 2, &k_mul) {
+                ctx.push(Value::Vector(model_math::transform_point(&a, p)))?;
+                return Ok(1);
+            }
+            Err(host_err("Mat4 multiply expected Mat4 or vector"))
         })
         .map_err(vm_init_err)?;
 
     let mt_inv = mt.clone();
     let inv_fn = vm
-        .create_function("Mat4.invert", move |ctx, args: MultiValue| {
-            let Some(a) = args.0.first().and_then(|v| extract_mat4(ctx, v)) else {
-                return Ok(Value::Nil);
+        .create_host_function("Mat4.invert", move |ctx| {
+            let Some(a) = extract_mat4_arg(ctx, 1) else {
+                ctx.push(Value::Nil)?;
+                return Ok(1);
             };
             if let Some(inv) = spatial::invert_mat4(&a) {
-                let t = make_mat4_table(ctx, inv, &mt_inv).map_err(HostError::from)?;
-                Ok(Value::Table(t))
+                push_mat4(ctx, inv, &mt_inv)?;
             } else {
-                Ok(Value::Nil)
+                ctx.push(Value::Nil)?;
             }
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
+    let k_pt = Rc::clone(keys);
     let xform_pt = vm
-        .create_function("Mat4.transformPoint", |ctx, args: MultiValue| {
-            let Some(a) = args.0.first().and_then(|v| extract_mat4(ctx, v)) else {
-                return Ok(Value::Vector([0.0; 3]));
+        .create_host_function("Mat4.transformPoint", move |ctx| {
+            let Some(a) = extract_mat4_arg(ctx, 1) else {
+                ctx.push(Value::Vector([0.0; 3]))?;
+                return Ok(1);
             };
-            let Some(p) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(Value::Vector([0.0; 3]));
+            let Some(p) = extract_vec3_arg(ctx, 2, &k_pt) else {
+                ctx.push(Value::Vector([0.0; 3]))?;
+                return Ok(1);
             };
-            Ok(Value::Vector(model_math::transform_point(&a, p)))
+            ctx.push(Value::Vector(model_math::transform_point(&a, p)))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
+    let k_dir = Rc::clone(keys);
     let xform_dir = vm
-        .create_function("Mat4.transformDir", |ctx, args: MultiValue| {
-            let Some(a) = args.0.first().and_then(|v| extract_mat4(ctx, v)) else {
-                return Ok(Value::Vector([0.0; 3]));
+        .create_host_function("Mat4.transformDir", move |ctx| {
+            let Some(a) = extract_mat4_arg(ctx, 1) else {
+                ctx.push(Value::Vector([0.0; 3]))?;
+                return Ok(1);
             };
-            let Some(v) = args.0.get(1).and_then(|val| extract_vec3(ctx, val)) else {
-                return Ok(Value::Vector([0.0; 3]));
+            let Some(v) = extract_vec3_arg(ctx, 2, &k_dir) else {
+                ctx.push(Value::Vector([0.0; 3]))?;
+                return Ok(1);
             };
-            Ok(Value::Vector([
+            ctx.push(Value::Vector([
                 a[0] * v[0] + a[4] * v[1] + a[8] * v[2],
                 a[1] * v[0] + a[5] * v[1] + a[9] * v[2],
                 a[2] * v[0] + a[6] * v[1] + a[10] * v[2],
-            ]))
+            ]))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
@@ -1534,97 +1884,79 @@ fn build_mat4_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
     Ok(mt)
 }
 
-fn build_quat_metatable(vm: &mut Vm, mat4_mt: &Table) -> Result<Table, ScriptError> {
+fn build_quat_metatable(
+    vm: &mut Vm,
+    mat4_mt: &Table,
+    keys: &Rc<Scene3dKeys>,
+) -> Result<Table, ScriptError> {
     let mt = vm.create_table().map_err(vm_init_err)?;
     let methods = vm.create_table().map_err(vm_init_err)?;
 
     let mt_mul = mt.clone();
+    let k_mul = Rc::clone(keys);
     let mul_fn = vm
-        .create_function("Quat.mul", move |ctx, args: MultiValue| {
-            let Some(a) = args.0.first().and_then(|v| extract_quat(ctx, v)) else {
+        .create_host_function("Quat.mul", move |ctx| {
+            let Some(a) = extract_quat_arg(ctx, 1, &k_mul) else {
                 return Err(host_err("Quat:mul expected Quat"));
             };
-            match args.0.get(1) {
-                Some(v) if extract_quat(ctx, v).is_some() => {
-                    let b = extract_quat(ctx, v).unwrap_or(quat::IDENTITY);
-                    let t =
-                        make_quat_table(ctx, quat::mul(a, b), &mt_mul).map_err(HostError::from)?;
-                    Ok(Value::Table(t))
-                }
-                Some(v) if extract_vec3(ctx, v).is_some() => {
-                    let p = extract_vec3(ctx, v).unwrap_or([0.0; 3]);
-                    Ok(Value::Vector(quat::rotate_vec(a, p)))
-                }
-                _ => Err(host_err("Quat multiply expected Quat or vector")),
+            if let Some(b) = extract_quat_arg(ctx, 2, &k_mul) {
+                push_quat(ctx, quat::mul(a, b), &k_mul, &mt_mul)?;
+                return Ok(1);
             }
+            if let Some(p) = extract_vec3_arg(ctx, 2, &k_mul) {
+                ctx.push(Value::Vector(quat::rotate_vec(a, p)))?;
+                return Ok(1);
+            }
+            Err(host_err("Quat multiply expected Quat or vector"))
         })
         .map_err(vm_init_err)?;
 
     let mt_norm = mt.clone();
+    let k_norm = Rc::clone(keys);
     let norm_fn = vm
-        .create_function("Quat.normalize", move |ctx, args: MultiValue| {
-            let q = args
-                .0
-                .first()
-                .and_then(|v| extract_quat(ctx, v))
-                .unwrap_or(quat::IDENTITY);
-            let t = make_quat_table(ctx, quat::normalize(q), &mt_norm).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Quat.normalize", move |ctx| {
+            let q = extract_quat_arg(ctx, 1, &k_norm).unwrap_or(quat::IDENTITY);
+            push_quat(ctx, quat::normalize(q), &k_norm, &mt_norm)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let mt_inv = mt.clone();
+    let k_inv = Rc::clone(keys);
     let inv_fn = vm
-        .create_function("Quat.inverse", move |ctx, args: MultiValue| {
-            let q = args
-                .0
-                .first()
-                .and_then(|v| extract_quat(ctx, v))
-                .unwrap_or(quat::IDENTITY);
-            let t = make_quat_table(ctx, quat::inverse(q), &mt_inv).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Quat.inverse", move |ctx| {
+            let q = extract_quat_arg(ctx, 1, &k_inv).unwrap_or(quat::IDENTITY);
+            push_quat(ctx, quat::inverse(q), &k_inv, &mt_inv)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
+    let k_rot = Rc::clone(keys);
     let rot_fn = vm
-        .create_function("Quat.rotate", |ctx, args: MultiValue| {
-            let q = args
-                .0
-                .first()
-                .and_then(|v| extract_quat(ctx, v))
-                .unwrap_or(quat::IDENTITY);
-            let v = args
-                .0
-                .get(1)
-                .and_then(|val| extract_vec3(ctx, val))
-                .unwrap_or([0.0; 3]);
-            Ok(Value::Vector(quat::rotate_vec(q, v)))
+        .create_host_function("Quat.rotate", move |ctx| {
+            let q = extract_quat_arg(ctx, 1, &k_rot).unwrap_or(quat::IDENTITY);
+            let v = extract_vec3_arg(ctx, 2, &k_rot).unwrap_or([0.0; 3]);
+            ctx.push(Value::Vector(quat::rotate_vec(q, v)))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
+    let k_euler = Rc::clone(keys);
     let to_euler_fn = vm
-        .create_function("Quat.toEuler", |ctx, args: MultiValue| {
-            let q = args
-                .0
-                .first()
-                .and_then(|v| extract_quat(ctx, v))
-                .unwrap_or(quat::IDENTITY);
-            let e = quat::to_euler_yxz(q);
-            Ok(Value::Vector(e))
+        .create_host_function("Quat.toEuler", move |ctx| {
+            let q = extract_quat_arg(ctx, 1, &k_euler).unwrap_or(quat::IDENTITY);
+            ctx.push(Value::Vector(quat::to_euler_yxz(q)))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let mat4_mt_c = mat4_mt.clone();
+    let k_mat = Rc::clone(keys);
     let to_matrix_fn = vm
-        .create_function("Quat.toMatrix", move |ctx, args: MultiValue| {
-            let q = args
-                .0
-                .first()
-                .and_then(|v| extract_quat(ctx, v))
-                .unwrap_or(quat::IDENTITY);
-            let t =
-                make_mat4_table(ctx, quat::to_matrix(q), &mat4_mt_c).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Quat.toMatrix", move |ctx| {
+            let q = extract_quat_arg(ctx, 1, &k_mat).unwrap_or(quat::IDENTITY);
+            push_mat4(ctx, quat::to_matrix(q), &mat4_mt_c)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
@@ -1648,6 +1980,7 @@ fn build_quat_metatable(vm: &mut Vm, mat4_mt: &Table) -> Result<Table, ScriptErr
 fn build_material_metatable(
     vm: &mut Vm,
     world: &Rc<RefCell<Scene3dWorld>>,
+    keys: &Rc<Scene3dKeys>,
 ) -> Result<Table, ScriptError> {
     let mt = vm.create_table().map_err(vm_init_err)?;
     let methods = vm.create_table().map_err(vm_init_err)?;
@@ -1666,90 +1999,171 @@ fn build_material_metatable(
         .map_err(vm_init_err)?;
 
     let w_set = Rc::clone(world);
+    let k_set = Rc::clone(keys);
     let set_fn = vm
-        .create_function("Material3D.set", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Material3D.set", move |ctx| {
+            let Some(h) = read_material_handle_arg(ctx, 1, &k_set) else {
+                return Ok(0);
             };
-            let Some(field) = val_string(ctx, args.0.get(1)) else {
-                return Err(host_err("Material3D:set expected string field name"));
+            enum SetOutcome {
+                Done,
+                NeedFallback {
+                    field: String,
+                    kind: nux_render_api::UniformFieldKind,
+                },
+            }
+            let outcome: Result<SetOutcome, HostError> = match ctx.with_string_arg(2, |bytes| {
+                let Ok(field) = std::str::from_utf8(bytes) else {
+                    return Err(host_err("Material3D:set expected string field name"));
+                };
+                if ctx.top() < 3 {
+                    return Err(host_err("Material3D:set missing value"));
+                }
+                let kind = {
+                    let w = w_set.borrow();
+                    if !w.material_alive(h) {
+                        return Ok(SetOutcome::Done);
+                    }
+                    let aid = w.materials[h.slot as usize].shader_asset_id;
+                    let reg = w.registry.borrow();
+                    reg.shaders_by_id
+                        .get(&aid)
+                        .and_then(|a| a.interface.fields.iter().find(|u| u.name == field))
+                        .map(|f| f.kind)
+                };
+                let Some(kind) = kind else {
+                    return Err(host_err(format!(
+                        "Material3D:set unknown uniform '{field}'"
+                    )));
+                };
+                let uniform_val = match kind {
+                    nux_render_api::UniformFieldKind::F32 => {
+                        let f = arg_f32(ctx, 3)
+                            .ok_or_else(|| host_err("Material3D:set expected finite number"))?;
+                        ShaderUniformValue::Float(f)
+                    }
+                    nux_render_api::UniformFieldKind::I32 => {
+                        let f = arg_f64_finite(ctx, 3)
+                            .ok_or_else(|| host_err("Material3D:set expected integer"))?;
+                        ShaderUniformValue::Int(f as i32)
+                    }
+                    nux_render_api::UniformFieldKind::U32 => {
+                        let f = arg_f64_finite(ctx, 3)
+                            .ok_or_else(|| host_err("Material3D:set expected unsigned integer"))?;
+                        ShaderUniformValue::Uint(f.max(0.0) as u32)
+                    }
+                    nux_render_api::UniformFieldKind::Bool => {
+                        let b = if let Some(b) = ctx.arg_bool(3) {
+                            b
+                        } else if let Some(n) = ctx.arg_f64(3) {
+                            n != 0.0
+                        } else {
+                            false
+                        };
+                        ShaderUniformValue::Bool(b)
+                    }
+                    nux_render_api::UniformFieldKind::Vec2 => {
+                        if let Some(v) = extract_vec3_arg_raw(ctx, 3, &k_set) {
+                            ShaderUniformValue::Vec2([v[0], v[1]])
+                        } else if ctx.arg_table_has_metatable(3) {
+                            return Ok(SetOutcome::NeedFallback {
+                                field: field.to_owned(),
+                                kind,
+                            });
+                        } else {
+                            return Err(host_err("Material3D:set expected vec2"));
+                        }
+                    }
+                    nux_render_api::UniformFieldKind::Vec3 => {
+                        if let Some(v) = extract_vec3_arg_raw(ctx, 3, &k_set).or_else(|| {
+                            extract_color_rgba_arg_raw(ctx, 3, &k_set).map(|c| [c[0], c[1], c[2]])
+                        }) {
+                            ShaderUniformValue::Vec3(v)
+                        } else if ctx.arg_is_table(3) {
+                            return Ok(SetOutcome::NeedFallback {
+                                field: field.to_owned(),
+                                kind,
+                            });
+                        } else {
+                            return Err(host_err("Material3D:set expected vector/vec3"));
+                        }
+                    }
+                    nux_render_api::UniformFieldKind::Vec4 => {
+                        if let Some(c) = extract_color_rgba_arg_raw(ctx, 3, &k_set) {
+                            ShaderUniformValue::Vec4(c)
+                        } else if ctx.arg_is_table(3) {
+                            return Ok(SetOutcome::NeedFallback {
+                                field: field.to_owned(),
+                                kind,
+                            });
+                        } else {
+                            return Err(host_err("Material3D:set expected color or vec4"));
+                        }
+                    }
+                    nux_render_api::UniformFieldKind::Color => {
+                        if let Some(c) = extract_color_rgba_arg_raw(ctx, 3, &k_set) {
+                            let packed = (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
+                                | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
+                                | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
+                                | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32);
+                            ShaderUniformValue::Color(packed)
+                        } else if ctx.arg_is_table(3) {
+                            return Ok(SetOutcome::NeedFallback {
+                                field: field.to_owned(),
+                                kind,
+                            });
+                        } else {
+                            return Err(host_err("Material3D:set expected Color"));
+                        }
+                    }
+                };
+                w_set
+                    .borrow_mut()
+                    .set_material_uniform(h, field, uniform_val)
+                    .map_err(host_err)?;
+                Ok(SetOutcome::Done)
+            }) {
+                Some(res) => res,
+                None => Err(host_err("Material3D:set expected string field name")),
             };
-            let Some(raw_val) = args.0.get(2) else {
-                return Err(host_err("Material3D:set missing value"));
-            };
-            let kind = {
-                let w = w_set.borrow();
-                if !w.material_alive(h) {
-                    return Ok(());
-                }
-                let aid = w.materials[h.slot as usize].shader_asset_id;
-                let reg = w.registry.borrow();
-                reg.shaders_by_id
-                    .get(&aid)
-                    .and_then(|a| a.interface.fields.iter().find(|u| u.name == field))
-                    .map(|f| f.kind)
-            };
-            let Some(kind) = kind else {
-                return Err(host_err(format!(
-                    "Material3D:set unknown uniform '{field}'"
-                )));
-            };
-            let uniform_val = match kind {
-                nux_render_api::UniformFieldKind::F32 => {
-                    let f = val_f32(Some(raw_val))
-                        .ok_or_else(|| host_err("Material3D:set expected finite number"))?;
-                    ShaderUniformValue::Float(f)
-                }
-                nux_render_api::UniformFieldKind::I32 => {
-                    let f = val_f64(Some(raw_val))
-                        .ok_or_else(|| host_err("Material3D:set expected integer"))?;
-                    ShaderUniformValue::Int(f as i32)
-                }
-                nux_render_api::UniformFieldKind::U32 => {
-                    let f = val_f64(Some(raw_val))
-                        .ok_or_else(|| host_err("Material3D:set expected unsigned integer"))?;
-                    ShaderUniformValue::Uint(f.max(0.0) as u32)
-                }
-                nux_render_api::UniformFieldKind::Bool => {
-                    let b = match raw_val {
-                        Value::Boolean(b) => *b,
-                        Value::Number(n) => *n != 0.0,
-                        Value::Integer(i) => *i != 0,
-                        _ => false,
-                    };
-                    ShaderUniformValue::Bool(b)
-                }
-                nux_render_api::UniformFieldKind::Vec2 => {
-                    let v = extract_vec3(ctx, raw_val)
-                        .ok_or_else(|| host_err("Material3D:set expected vec2"))?;
-                    ShaderUniformValue::Vec2([v[0], v[1]])
-                }
-                nux_render_api::UniformFieldKind::Vec3 => {
-                    let v = extract_vec3(ctx, raw_val)
-                        .or_else(|| extract_color_rgba(ctx, raw_val).map(|c| [c[0], c[1], c[2]]))
-                        .ok_or_else(|| host_err("Material3D:set expected vector/vec3"))?;
-                    ShaderUniformValue::Vec3(v)
-                }
-                nux_render_api::UniformFieldKind::Vec4 => {
-                    let c = extract_color_rgba(ctx, raw_val)
-                        .ok_or_else(|| host_err("Material3D:set expected color or vec4"))?;
-                    ShaderUniformValue::Vec4(c)
-                }
-                nux_render_api::UniformFieldKind::Color => {
-                    let c = extract_color_rgba(ctx, raw_val)
-                        .ok_or_else(|| host_err("Material3D:set expected Color"))?;
-                    let packed = (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
-                        | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
-                        | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
-                        | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32);
-                    ShaderUniformValue::Color(packed)
-                }
-            };
-            w_set
-                .borrow_mut()
-                .set_material_uniform(h, &field, uniform_val)
-                .map_err(host_err)?;
-            Ok(())
+            if let SetOutcome::NeedFallback { field, kind } = outcome? {
+                let raw_val = ctx.value(3)?;
+                let uniform_val = match kind {
+                    nux_render_api::UniformFieldKind::Vec2 => {
+                        let v = extract_vec3(ctx, &raw_val)
+                            .ok_or_else(|| host_err("Material3D:set expected vec2"))?;
+                        ShaderUniformValue::Vec2([v[0], v[1]])
+                    }
+                    nux_render_api::UniformFieldKind::Vec3 => {
+                        let v = extract_vec3(ctx, &raw_val)
+                            .or_else(|| {
+                                extract_color_rgba(ctx, &raw_val).map(|c| [c[0], c[1], c[2]])
+                            })
+                            .ok_or_else(|| host_err("Material3D:set expected vector/vec3"))?;
+                        ShaderUniformValue::Vec3(v)
+                    }
+                    nux_render_api::UniformFieldKind::Vec4 => {
+                        let c = extract_color_rgba(ctx, &raw_val)
+                            .ok_or_else(|| host_err("Material3D:set expected color or vec4"))?;
+                        ShaderUniformValue::Vec4(c)
+                    }
+                    nux_render_api::UniformFieldKind::Color => {
+                        let c = extract_color_rgba(ctx, &raw_val)
+                            .ok_or_else(|| host_err("Material3D:set expected Color"))?;
+                        let packed = (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
+                            | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
+                            | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
+                            | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32);
+                        ShaderUniformValue::Color(packed)
+                    }
+                    _ => return Ok(0),
+                };
+                w_set
+                    .borrow_mut()
+                    .set_material_uniform(h, &field, uniform_val)
+                    .map_err(host_err)?;
+            }
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
@@ -1888,37 +2302,43 @@ fn build_material_metatable(
         .map_err(vm_init_err)?;
 
     let w_ds = Rc::clone(world);
+    let k_ds = Rc::clone(keys);
     let set_ds_fn = vm
-        .create_function("Material3D.setDoubleSided", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Material3D.setDoubleSided", move |ctx| {
+            let Some(h) = read_material_handle_arg(ctx, 1, &k_ds) else {
+                return Ok(0);
             };
-            let ds = val_bool(args.0.get(1));
+            let ds = ctx.arg_bool(2);
             let mut w = w_ds.borrow_mut();
             if !w.material_alive(h) {
-                return Ok(());
+                return Ok(0);
             }
             w.materials[h.slot as usize].double_sided_override = ds;
             w.dirty_render = true;
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
+    let k_eq = Rc::clone(keys);
     let eq_fn = vm
-        .create_function("Material3D.__eq", |ctx, args: MultiValue| {
-            let a = args.0.first().and_then(|v| read_material_handle(ctx, v));
-            let b = args.0.get(1).and_then(|v| read_material_handle(ctx, v));
-            Ok(a.is_some() && a == b)
+        .create_host_function("Material3D.__eq", move |ctx| {
+            let a = read_material_handle_arg(ctx, 1, &k_eq);
+            let b = read_material_handle_arg(ctx, 2, &k_eq);
+            ctx.push(a.is_some() && a == b)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_alive = Rc::clone(world);
+    let k_alive = Rc::clone(keys);
     let alive_fn = vm
-        .create_function("Material3D.alive", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) else {
-                return Ok(false);
+        .create_host_function("Material3D.alive", move |ctx| {
+            let Some(h) = read_material_handle_arg(ctx, 1, &k_alive) else {
+                ctx.push(false)?;
+                return Ok(1);
             };
-            Ok(w_alive.borrow().material_alive(h))
+            ctx.push(w_alive.borrow().material_alive(h))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
@@ -1957,23 +2377,25 @@ fn build_material_metatable(
 fn build_mesh_metatable(
     vm: &mut Vm,
     world: &Rc<RefCell<Scene3dWorld>>,
+    keys: &Rc<Scene3dKeys>,
 ) -> Result<Table, ScriptError> {
     let mt = vm.create_table().map_err(vm_init_err)?;
     let methods = vm.create_table().map_err(vm_init_err)?;
 
     let w_upd = Rc::clone(world);
+    let k_upd = Rc::clone(keys);
     let upd_pos = vm
-        .create_function("Mesh3D.updatePositions", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_mesh_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Mesh3D.updatePositions", move |ctx| {
+            let Some(h) = read_mesh_handle_arg(ctx, 1, &k_upd) else {
+                return Ok(0);
             };
-            let Some(pos_val) = args.0.get(1) else {
+            if ctx.top() < 2 {
                 return Err(host_err("Mesh3D:updatePositions missing positions"));
-            };
+            }
             let max_verts = {
                 let w = w_upd.borrow();
                 if !w.mesh_alive(h) {
-                    return Ok(());
+                    return Ok(0);
                 }
                 w.meshes[h.slot as usize]
                     .mesh
@@ -1981,82 +2403,95 @@ fn build_mesh_metatable(
                     .len()
                     .min(MAX_PROCEDURAL_VERTICES)
             };
-            let positions = extract_vec3_list(ctx, pos_val, max_verts)?;
-            let recompute = val_bool(args.0.get(2)).unwrap_or(true);
+            let positions = if let Some(res) =
+                ctx.with_buffer_arg(2, |bytes| extract_vec3_list_bytes(bytes, max_verts))
+            {
+                res?
+            } else {
+                let pos_val = ctx.value(2)?;
+                extract_vec3_list(ctx, &pos_val, max_verts)?
+            };
+            let recompute = ctx.arg_bool(3).unwrap_or(true);
             w_upd
                 .borrow_mut()
                 .update_mesh_positions(h, &positions, recompute)
                 .map_err(host_err)?;
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_bounds = Rc::clone(world);
+    let k_bounds = Rc::clone(keys);
     let bounds_fn = vm
-        .create_function("Mesh3D.bounds", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_mesh_handle(ctx, v)) else {
-                let t = make_bounds_table(ctx, [0.0; 3], [0.0; 3]).map_err(HostError::from)?;
-                return Ok(Value::Table(t));
-            };
-            let (min_v, max_v) = {
-                let w = w_bounds.borrow();
-                if w.mesh_alive(h) {
-                    let b = w.meshes[h.slot as usize].bounds;
-                    (b.min, b.max)
-                } else {
-                    ([0.0; 3], [0.0; 3])
-                }
-            };
-            let t = make_bounds_table(ctx, min_v, max_v).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Mesh3D.bounds", move |ctx| {
+            let (min_v, max_v) = read_mesh_handle_arg(ctx, 1, &k_bounds)
+                .map(|h| {
+                    let w = w_bounds.borrow();
+                    if w.mesh_alive(h) {
+                        let b = w.meshes[h.slot as usize].bounds;
+                        (b.min, b.max)
+                    } else {
+                        ([0.0; 3], [0.0; 3])
+                    }
+                })
+                .unwrap_or(([0.0; 3], [0.0; 3]));
+            push_bounds(ctx, min_v, max_v, &k_bounds)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_vc = Rc::clone(world);
+    let k_vc = Rc::clone(keys);
     let vc_fn = vm
-        .create_function("Mesh3D.vertexCount", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_mesh_handle(ctx, v)) else {
-                return Ok(0.0f64);
-            };
-            let w = w_vc.borrow();
-            if w.mesh_alive(h) {
-                Ok(w.meshes[h.slot as usize].mesh.vertices.len() as f64)
-            } else {
-                Ok(0.0)
-            }
+        .create_host_function("Mesh3D.vertexCount", move |ctx| {
+            let count = read_mesh_handle_arg(ctx, 1, &k_vc).map_or(0.0, |h| {
+                let w = w_vc.borrow();
+                if w.mesh_alive(h) {
+                    w.meshes[h.slot as usize].mesh.vertices.len() as f64
+                } else {
+                    0.0
+                }
+            });
+            ctx.push(count)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_tc = Rc::clone(world);
+    let k_tc = Rc::clone(keys);
     let tc_fn = vm
-        .create_function("Mesh3D.triangleCount", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_mesh_handle(ctx, v)) else {
-                return Ok(0.0f64);
-            };
-            let w = w_tc.borrow();
-            if w.mesh_alive(h) {
-                Ok((w.meshes[h.slot as usize].mesh.indices.len() / 3) as f64)
-            } else {
-                Ok(0.0)
-            }
+        .create_host_function("Mesh3D.triangleCount", move |ctx| {
+            let count = read_mesh_handle_arg(ctx, 1, &k_tc).map_or(0.0, |h| {
+                let w = w_tc.borrow();
+                if w.mesh_alive(h) {
+                    (w.meshes[h.slot as usize].mesh.indices.len() / 3) as f64
+                } else {
+                    0.0
+                }
+            });
+            ctx.push(count)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
+    let k_eq = Rc::clone(keys);
     let eq_fn = vm
-        .create_function("Mesh3D.__eq", |ctx, args: MultiValue| {
-            let a = args.0.first().and_then(|v| read_mesh_handle(ctx, v));
-            let b = args.0.get(1).and_then(|v| read_mesh_handle(ctx, v));
-            Ok(a.is_some() && a == b)
+        .create_host_function("Mesh3D.__eq", move |ctx| {
+            let a = read_mesh_handle_arg(ctx, 1, &k_eq);
+            let b = read_mesh_handle_arg(ctx, 2, &k_eq);
+            ctx.push(a.is_some() && a == b)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_alive = Rc::clone(world);
+    let k_alive = Rc::clone(keys);
     let alive_fn = vm
-        .create_function("Mesh3D.alive", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_mesh_handle(ctx, v)) else {
-                return Ok(false);
-            };
-            Ok(w_alive.borrow().mesh_alive(h))
+        .create_host_function("Mesh3D.alive", move |ctx| {
+            let alive = read_mesh_handle_arg(ctx, 1, &k_alive)
+                .is_some_and(|h| w_alive.borrow().mesh_alive(h));
+            ctx.push(alive)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
@@ -2092,80 +2527,84 @@ fn build_entity_metatable(
     world: &Rc<RefCell<Scene3dWorld>>,
     quat_mt: &Table,
     mat4_mt: &Table,
+    keys: &Rc<Scene3dKeys>,
 ) -> Result<Table, ScriptError> {
     let mt = vm.create_table().map_err(vm_init_err)?;
     let methods = vm.create_table().map_err(vm_init_err)?;
 
     // Value equality by (slot, generation)
+    let k_eq = Rc::clone(keys);
     let eq_fn = vm
-        .create_function("Entity3D.__eq", |ctx, args: MultiValue| {
-            let a = args.0.first().and_then(|v| read_entity_handle(ctx, v));
-            let b = args.0.get(1).and_then(|v| read_entity_handle(ctx, v));
-            Ok(a.is_some() && a == b)
+        .create_host_function("Entity3D.__eq", move |ctx| {
+            let a = read_entity_handle_arg(ctx, 1, &k_eq);
+            let b = read_entity_handle_arg(ctx, 2, &k_eq);
+            ctx.push(a.is_some() && a == b)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_alive = Rc::clone(world);
+    let k_alive = Rc::clone(keys);
     let alive_fn = vm
-        .create_function("Entity3D.alive", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(false);
-            };
-            Ok(w_alive.borrow().entity_alive(h))
+        .create_host_function("Entity3D.alive", move |ctx| {
+            let alive = read_entity_handle_arg(ctx, 1, &k_alive)
+                .is_some_and(|h| w_alive.borrow().entity_alive(h));
+            ctx.push(alive)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_destroy = Rc::clone(world);
+    let k_destroy = Rc::clone(keys);
     let destroy_fn = vm
-        .create_function("Entity3D.destroy", move |ctx, args: MultiValue| {
-            if let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) {
+        .create_host_function("Entity3D.destroy", move |ctx| {
+            if let Some(h) = read_entity_handle_arg(ctx, 1, &k_destroy) {
                 w_destroy.borrow_mut().destroy_entity(h);
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_parent = Rc::clone(world);
+    let k_parent = Rc::clone(keys);
     let set_parent_fn = vm
-        .create_function("Entity3D.setParent", move |ctx, args: MultiValue| {
-            let Some(child) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setParent", move |ctx| {
+            let Some(child) = read_entity_handle_arg(ctx, 1, &k_parent) else {
+                return Ok(0);
             };
-            let parent = match args.0.get(1) {
-                None | Some(Value::Nil) => None,
-                Some(v) => Some(
-                    read_entity_handle(ctx, v)
+            let parent = if ctx.top() < 2 || ctx.arg_is_nil(2) {
+                None
+            } else {
+                Some(
+                    read_entity_handle_arg(ctx, 2, &k_parent)
                         .ok_or_else(|| host_err("Entity3D:setParent expected Entity3D or nil"))?,
-                ),
+                )
             };
             w_parent
                 .borrow_mut()
                 .set_entity_parent(child, parent)
                 .map_err(host_err)?;
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_set_pos = Rc::clone(world);
+    let k_set_pos = Rc::clone(keys);
     let set_pos_fn = vm
-        .create_function("Entity3D.setPosition", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setPosition", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_set_pos) else {
+                return Ok(0);
             };
-            let pos = if args.0.len() >= 4 {
-                match (
-                    val_f32(args.0.get(1)),
-                    val_f32(args.0.get(2)),
-                    val_f32(args.0.get(3)),
-                ) {
+            let pos = if ctx.top() >= 4 {
+                match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
                     (Some(x), Some(y), Some(z)) => Some([x, y, z]),
                     _ => None,
                 }
             } else {
-                args.0.get(1).and_then(|v| extract_vec3(ctx, v))
+                extract_vec3_arg(ctx, 2, &k_set_pos)
             };
             let Some(pos) = pos else {
-                return Ok(());
+                return Ok(0);
             };
             let mut w = w_set_pos.borrow_mut();
             if w.entity_alive(h) {
@@ -2175,33 +2614,36 @@ fn build_entity_metatable(
                 w.dirty_transforms = true;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_get_pos = Rc::clone(world);
+    let k_get_pos = Rc::clone(keys);
     let get_pos_fn = vm
-        .create_function("Entity3D.position", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(Value::Vector([0.0; 3]));
-            };
-            let w = w_get_pos.borrow();
-            if w.entity_alive(h) {
-                Ok(Value::Vector(w.local_pos[h.slot as usize]))
-            } else {
-                Ok(Value::Vector([0.0; 3]))
-            }
+        .create_host_function("Entity3D.position", move |ctx| {
+            let pos = read_entity_handle_arg(ctx, 1, &k_get_pos).map_or([0.0; 3], |h| {
+                let w = w_get_pos.borrow();
+                if w.entity_alive(h) {
+                    w.local_pos[h.slot as usize]
+                } else {
+                    [0.0; 3]
+                }
+            });
+            ctx.push(Value::Vector(pos))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_set_rot = Rc::clone(world);
+    let k_set_rot = Rc::clone(keys);
     let set_rot_fn = vm
-        .create_function("Entity3D.setRotation", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setRotation", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_set_rot) else {
+                return Ok(0);
             };
-            let Some(q) = args.0.get(1).and_then(|v| extract_quat(ctx, v)) else {
-                return Ok(());
+            let Some(q) = extract_quat_arg(ctx, 2, &k_set_rot) else {
+                return Ok(0);
             };
             let mut w = w_set_rot.borrow_mut();
             if w.entity_alive(h) {
@@ -2211,48 +2653,43 @@ fn build_entity_metatable(
                 w.dirty_transforms = true;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_get_rot = Rc::clone(world);
     let qmt_get = quat_mt.clone();
+    let k_get_rot = Rc::clone(keys);
     let get_rot_fn = vm
-        .create_function("Entity3D.rotation", move |ctx, args: MultiValue| {
-            let q = args
-                .0
-                .first()
-                .and_then(|v| read_entity_handle(ctx, v))
+        .create_host_function("Entity3D.rotation", move |ctx| {
+            let q = read_entity_handle_arg(ctx, 1, &k_get_rot)
                 .and_then(|h| {
                     let w = w_get_rot.borrow();
                     w.entity_alive(h).then(|| w.local_rot[h.slot as usize])
                 })
                 .unwrap_or(quat::IDENTITY);
-            let t = make_quat_table(ctx, q, &qmt_get).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            push_quat(ctx, q, &k_get_rot, &qmt_get)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_set_euler = Rc::clone(world);
+    let k_set_euler = Rc::clone(keys);
     let set_euler_fn = vm
-        .create_function("Entity3D.setEuler", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setEuler", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_set_euler) else {
+                return Ok(0);
             };
-            let euler = if args.0.len() >= 4 {
-                match (
-                    val_f32(args.0.get(1)),
-                    val_f32(args.0.get(2)),
-                    val_f32(args.0.get(3)),
-                ) {
+            let euler = if ctx.top() >= 4 {
+                match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
                     (Some(rx), Some(ry), Some(rz)) => Some([rx, ry, rz]),
                     _ => None,
                 }
             } else {
-                args.0.get(1).and_then(|v| extract_vec3(ctx, v))
+                extract_vec3_arg(ctx, 2, &k_set_euler)
             };
             let Some([rx, ry, rz]) = euler else {
-                return Ok(());
+                return Ok(0);
             };
             let mut w = w_set_euler.borrow_mut();
             if w.entity_alive(h) {
@@ -2262,30 +2699,27 @@ fn build_entity_metatable(
                 w.dirty_transforms = true;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_set_scale = Rc::clone(world);
+    let k_set_scale = Rc::clone(keys);
     let set_scale_fn = vm
-        .create_function("Entity3D.setScale", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setScale", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_set_scale) else {
+                return Ok(0);
             };
-            let scale = if args.0.len() >= 4 {
-                match (
-                    val_f32(args.0.get(1)),
-                    val_f32(args.0.get(2)),
-                    val_f32(args.0.get(3)),
-                ) {
+            let scale = if ctx.top() >= 4 {
+                match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
                     (Some(x), Some(y), Some(z)) => Some([x, y, z]),
                     _ => None,
                 }
             } else {
-                args.0.get(1).and_then(|v| extract_scale(ctx, v))
+                extract_scale_arg(ctx, 2, &k_set_scale)
             };
             let Some(scale) = scale else {
-                return Ok(());
+                return Ok(0);
             };
             let mut w = w_set_scale.borrow_mut();
             if w.entity_alive(h) {
@@ -2295,39 +2729,38 @@ fn build_entity_metatable(
                 w.dirty_transforms = true;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_get_scale = Rc::clone(world);
+    let k_get_scale = Rc::clone(keys);
     let get_scale_fn = vm
-        .create_function("Entity3D.scale", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(Value::Vector([1.0; 3]));
-            };
-            let w = w_get_scale.borrow();
-            if w.entity_alive(h) {
-                Ok(Value::Vector(w.local_scale[h.slot as usize]))
-            } else {
-                Ok(Value::Vector([1.0; 3]))
-            }
+        .create_host_function("Entity3D.scale", move |ctx| {
+            let scale = read_entity_handle_arg(ctx, 1, &k_get_scale).map_or([1.0; 3], |h| {
+                let w = w_get_scale.borrow();
+                if w.entity_alive(h) {
+                    w.local_scale[h.slot as usize]
+                } else {
+                    [1.0; 3]
+                }
+            });
+            ctx.push(Value::Vector(scale))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_look = Rc::clone(world);
+    let k_look = Rc::clone(keys);
     let look_fn = vm
-        .create_function("Entity3D.lookAt", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.lookAt", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_look) else {
+                return Ok(0);
             };
-            let Some(target) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(());
+            let Some(target) = extract_vec3_arg(ctx, 2, &k_look) else {
+                return Ok(0);
             };
-            let up = args
-                .0
-                .get(2)
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0, 1.0, 0.0]);
+            let up = extract_vec3_arg(ctx, 3, &k_look).unwrap_or([0.0, 1.0, 0.0]);
             let mut w = w_look.borrow_mut();
             if w.entity_alive(h) {
                 let i = h.slot as usize;
@@ -2338,34 +2771,35 @@ fn build_entity_metatable(
                 w.dirty_transforms = true;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_wpos = Rc::clone(world);
+    let k_wpos = Rc::clone(keys);
     let wpos_fn = vm
-        .create_function("Entity3D.worldPosition", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(Value::Vector([0.0; 3]));
-            };
-            let mut w = w_wpos.borrow_mut();
-            if !w.entity_alive(h) {
-                return Ok(Value::Vector([0.0; 3]));
-            }
-            w.update_world_transforms();
-            let m = w.world_matrix[h.slot as usize];
-            Ok(Value::Vector([m[12], m[13], m[14]]))
+        .create_host_function("Entity3D.worldPosition", move |ctx| {
+            let pos = read_entity_handle_arg(ctx, 1, &k_wpos).map_or([0.0; 3], |h| {
+                let mut w = w_wpos.borrow_mut();
+                if w.entity_alive(h) {
+                    w.update_world_transforms();
+                    let m = w.world_matrix[h.slot as usize];
+                    [m[12], m[13], m[14]]
+                } else {
+                    [0.0; 3]
+                }
+            });
+            ctx.push(Value::Vector(pos))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_wmat = Rc::clone(world);
     let mmt_wmat = mat4_mt.clone();
+    let k_wmat = Rc::clone(keys);
     let wmat_fn = vm
-        .create_function("Entity3D.worldMatrix", move |ctx, args: MultiValue| {
-            let m = args
-                .0
-                .first()
-                .and_then(|v| read_entity_handle(ctx, v))
+        .create_host_function("Entity3D.worldMatrix", move |ctx| {
+            let m = read_entity_handle_arg(ctx, 1, &k_wmat)
                 .map(|h| {
                     let mut w = w_wmat.borrow_mut();
                     if w.entity_alive(h) {
@@ -2376,18 +2810,16 @@ fn build_entity_metatable(
                     }
                 })
                 .unwrap_or(model_math::IDENTITY);
-            let t = make_mat4_table(ctx, m, &mmt_wmat).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            push_mat4(ctx, m, &mmt_wmat)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_wb = Rc::clone(world);
+    let k_wb = Rc::clone(keys);
     let wb_fn = vm
-        .create_function("Entity3D.worldBounds", move |ctx, args: MultiValue| {
-            let (bmin, bmax) = args
-                .0
-                .first()
-                .and_then(|v| read_entity_handle(ctx, v))
+        .create_host_function("Entity3D.worldBounds", move |ctx| {
+            let (bmin, bmax) = read_entity_handle_arg(ctx, 1, &k_wb)
                 .map(|h| {
                     let mut w = w_wb.borrow_mut();
                     if w.entity_alive(h) {
@@ -2397,67 +2829,72 @@ fn build_entity_metatable(
                     }
                 })
                 .unwrap_or(([0.0; 3], [0.0; 3]));
-            let t = make_bounds_table(ctx, bmin, bmax).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            push_bounds(ctx, bmin, bmax, &k_wb)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_vis = Rc::clone(world);
+    let k_vis = Rc::clone(keys);
     let set_vis_fn = vm
-        .create_function("Entity3D.setVisible", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setVisible", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_vis) else {
+                return Ok(0);
             };
-            let vis = val_bool(args.0.get(1)).unwrap_or(true);
+            let vis = ctx.arg_bool(2).unwrap_or(true);
             let mut w = w_vis.borrow_mut();
             if w.entity_alive(h) {
                 w.visible[h.slot as usize] = vis;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_get_vis = Rc::clone(world);
+    let k_get_vis = Rc::clone(keys);
     let get_vis_fn = vm
-        .create_function("Entity3D.visible", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(false);
-            };
-            let w = w_get_vis.borrow();
-            Ok(w.entity_alive(h) && w.visible[h.slot as usize])
+        .create_host_function("Entity3D.visible", move |ctx| {
+            let vis = read_entity_handle_arg(ctx, 1, &k_get_vis).is_some_and(|h| {
+                let w = w_get_vis.borrow();
+                w.entity_alive(h) && w.visible[h.slot as usize]
+            });
+            ctx.push(vis)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_cs = Rc::clone(world);
+    let k_cs = Rc::clone(keys);
     let set_cs_fn = vm
-        .create_function("Entity3D.setCastShadow", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setCastShadow", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_cs) else {
+                return Ok(0);
             };
-            let v = val_bool(args.0.get(1)).unwrap_or(true);
+            let v = ctx.arg_bool(2).unwrap_or(true);
             let mut w = w_cs.borrow_mut();
             if w.entity_alive(h) {
                 w.cast_shadow[h.slot as usize] = v;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_rs = Rc::clone(world);
+    let k_rs = Rc::clone(keys);
     let set_rs_fn = vm
-        .create_function("Entity3D.setReceiveShadow", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setReceiveShadow", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_rs) else {
+                return Ok(0);
             };
-            let v = val_bool(args.0.get(1)).unwrap_or(true);
+            let v = ctx.arg_bool(2).unwrap_or(true);
             let mut w = w_rs.borrow_mut();
             if w.entity_alive(h) {
                 w.receive_shadow[h.slot as usize] = v;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
@@ -2490,32 +2927,35 @@ fn build_entity_metatable(
         .map_err(vm_init_err)?;
 
     let w_slayer = Rc::clone(world);
+    let k_slayer = Rc::clone(keys);
     let set_layer_fn = vm
-        .create_function("Entity3D.setLayerMask", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setLayerMask", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_slayer) else {
+                return Ok(0);
             };
-            let mask = val_f64(args.0.get(1)).unwrap_or(1.0) as u32;
+            let mask = arg_f64_finite(ctx, 2).unwrap_or(1.0) as u32;
             let mut w = w_slayer.borrow_mut();
             if w.entity_alive(h) {
                 w.layer_mask[h.slot as usize] = mask;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_glayer = Rc::clone(world);
+    let k_glayer = Rc::clone(keys);
     let get_layer_fn = vm
-        .create_function("Entity3D.layerMask", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(0.0f64);
-            };
-            let w = w_glayer.borrow();
-            if w.entity_alive(h) {
-                Ok(f64::from(w.layer_mask[h.slot as usize]))
-            } else {
-                Ok(0.0)
-            }
+        .create_host_function("Entity3D.layerMask", move |ctx| {
+            let mask = read_entity_handle_arg(ctx, 1, &k_glayer).map_or(0.0, |h| {
+                let w = w_glayer.borrow();
+                if w.entity_alive(h) {
+                    f64::from(w.layer_mask[h.slot as usize])
+                } else {
+                    0.0
+                }
+            });
+            ctx.push(mask)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
@@ -2661,24 +3101,21 @@ fn build_entity_metatable(
         .map_err(vm_init_err)?;
 
     let w_tint = Rc::clone(world);
+    let k_tint = Rc::clone(keys);
     let set_tint_fn = vm
-        .create_function("Entity3D.setTint", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Entity3D.setTint", move |ctx| {
+            let Some(h) = read_entity_handle_arg(ctx, 1, &k_tint) else {
+                return Ok(0);
             };
-            let Some(rgba) = args
-                .0
-                .get(1)
-                .and_then(|v| extract_color_linear_rgba(ctx, v))
-            else {
-                return Ok(());
+            let Some(rgba) = extract_color_linear_rgba_arg(ctx, 2, &k_tint) else {
+                return Ok(0);
             };
             let mut w = w_tint.borrow_mut();
             if w.entity_alive(h) {
                 w.tint[h.slot as usize] = rgba;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
@@ -3122,17 +3559,19 @@ fn set_entity_bone_override(w: &mut Scene3dWorld, h: Entity3dHandle, bone_name: 
 fn build_batch_metatable(
     vm: &mut Vm,
     world: &Rc<RefCell<Scene3dWorld>>,
+    keys: &Rc<Scene3dKeys>,
 ) -> Result<Table, ScriptError> {
     let mt = vm.create_table().map_err(vm_init_err)?;
     let methods = vm.create_table().map_err(vm_init_err)?;
 
     let w_sc = Rc::clone(world);
+    let k_sc = Rc::clone(keys);
     let set_count_fn = vm
-        .create_function("InstanceBatch3D.setCount", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("InstanceBatch3D.setCount", move |ctx| {
+            let Some(h) = read_batch_handle_arg(ctx, 1, &k_sc) else {
+                return Ok(0);
             };
-            let count = val_f64(args.0.get(1)).unwrap_or(0.0).max(0.0) as usize;
+            let count = arg_f64_finite(ctx, 2).unwrap_or(0.0).max(0.0) as usize;
             let mut w = w_sc.borrow_mut();
             if w.batch_alive(h) {
                 let b = &mut w.batches[h.slot as usize];
@@ -3143,102 +3582,101 @@ fn build_batch_metatable(
                     w.dirty_render = true;
                 }
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_gc = Rc::clone(world);
+    let k_gc = Rc::clone(keys);
     let get_count_fn = vm
-        .create_function("InstanceBatch3D.count", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                return Ok(0.0f64);
-            };
-            let w = w_gc.borrow();
-            Ok(if w.batch_alive(h) {
-                w.batches[h.slot as usize].active_count as f64
-            } else {
-                0.0
-            })
+        .create_host_function("InstanceBatch3D.count", move |ctx| {
+            let count = read_batch_handle_arg(ctx, 1, &k_gc).map_or(0.0, |h| {
+                let w = w_gc.borrow();
+                if w.batch_alive(h) {
+                    w.batches[h.slot as usize].active_count as f64
+                } else {
+                    0.0
+                }
+            });
+            ctx.push(count)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_mc = Rc::clone(world);
+    let k_mc = Rc::clone(keys);
     let max_count_fn = vm
-        .create_function("InstanceBatch3D.maxCount", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                return Ok(0.0f64);
-            };
-            let w = w_mc.borrow();
-            Ok(if w.batch_alive(h) {
-                w.batches[h.slot as usize].max_count as f64
-            } else {
-                0.0
-            })
+        .create_host_function("InstanceBatch3D.maxCount", move |ctx| {
+            let max_c = read_batch_handle_arg(ctx, 1, &k_mc).map_or(0.0, |h| {
+                let w = w_mc.borrow();
+                if w.batch_alive(h) {
+                    w.batches[h.slot as usize].max_count as f64
+                } else {
+                    0.0
+                }
+            });
+            ctx.push(max_c)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_st = Rc::clone(world);
+    let k_st = Rc::clone(keys);
     let set_xform_fn = vm
-        .create_function(
-            "InstanceBatch3D.setTransform",
-            move |ctx, args: MultiValue| {
-                let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                    return Ok(());
-                };
-                let Some(idx_f) = val_f64(args.0.get(1)) else {
-                    return Err(host_err("InstanceBatch3D:setTransform invalid index"));
-                };
-                if idx_f < 0.0 {
-                    return Err(host_err("InstanceBatch3D:setTransform index out of bounds"));
-                }
-                let idx = idx_f as usize;
-                let pos = args
-                    .0
-                    .get(2)
-                    .and_then(|v| extract_vec3(ctx, v))
-                    .ok_or_else(|| host_err("InstanceBatch3D:setTransform expected finite pos"))?;
-                let rot = match args.0.get(3) {
-                    None | Some(Value::Nil) => quat::IDENTITY,
-                    Some(v) => extract_quat(ctx, v)
-                        .or_else(|| {
-                            extract_vec3(ctx, v)
-                                .map(|[rx, ry, rz]| quat::from_euler_yxz(rx, ry, rz))
-                        })
-                        .unwrap_or(quat::IDENTITY),
-                };
-                let scale = match args.0.get(4) {
-                    None | Some(Value::Nil) => [1.0; 3],
-                    Some(v) => extract_scale(ctx, v).unwrap_or([1.0; 3]),
-                };
-                let m = model_math::trs(pos, rot, scale);
-                let mut w = w_st.borrow_mut();
-                if w.batch_alive(h) {
-                    w.batches[h.slot as usize]
-                        .write_matrix(idx, &m)
-                        .map_err(host_err)?;
-                    w.dirty_render = true;
-                }
-                Ok(())
-            },
-        )
+        .create_host_function("InstanceBatch3D.setTransform", move |ctx| {
+            let Some(h) = read_batch_handle_arg(ctx, 1, &k_st) else {
+                return Ok(0);
+            };
+            let Some(idx_f) = arg_f64_finite(ctx, 2) else {
+                return Err(host_err("InstanceBatch3D:setTransform invalid index"));
+            };
+            if idx_f < 0.0 {
+                return Err(host_err("InstanceBatch3D:setTransform index out of bounds"));
+            }
+            let idx = idx_f as usize;
+            let pos = extract_vec3_arg(ctx, 3, &k_st)
+                .ok_or_else(|| host_err("InstanceBatch3D:setTransform expected finite pos"))?;
+            let rot = if ctx.top() < 4 || ctx.arg_is_nil(4) {
+                quat::IDENTITY
+            } else {
+                extract_quat_arg(ctx, 4, &k_st)
+                    .or_else(|| {
+                        extract_vec3_arg(ctx, 4, &k_st)
+                            .map(|[rx, ry, rz]| quat::from_euler_yxz(rx, ry, rz))
+                    })
+                    .unwrap_or(quat::IDENTITY)
+            };
+            let scale = if ctx.top() < 5 || ctx.arg_is_nil(5) {
+                [1.0; 3]
+            } else {
+                extract_scale_arg(ctx, 5, &k_st).unwrap_or([1.0; 3])
+            };
+            let m = model_math::trs(pos, rot, scale);
+            let mut w = w_st.borrow_mut();
+            if w.batch_alive(h) {
+                w.batches[h.slot as usize]
+                    .write_matrix(idx, &m)
+                    .map_err(host_err)?;
+                w.dirty_render = true;
+            }
+            Ok(0)
+        })
         .map_err(vm_init_err)?;
 
     let w_sm = Rc::clone(world);
+    let k_sm = Rc::clone(keys);
     let set_mat_fn = vm
-        .create_function("InstanceBatch3D.setMatrix", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("InstanceBatch3D.setMatrix", move |ctx| {
+            let Some(h) = read_batch_handle_arg(ctx, 1, &k_sm) else {
+                return Ok(0);
             };
-            let Some(idx_f) = val_f64(args.0.get(1)) else {
+            let Some(idx_f) = arg_f64_finite(ctx, 2) else {
                 return Err(host_err("InstanceBatch3D:setMatrix invalid index"));
             };
             if idx_f < 0.0 {
                 return Err(host_err("InstanceBatch3D:setMatrix index out of bounds"));
             }
-            let m = args
-                .0
-                .get(2)
-                .and_then(|v| extract_mat4(ctx, v))
+            let m = extract_mat4_arg(ctx, 3)
                 .ok_or_else(|| host_err("InstanceBatch3D:setMatrix expected finite Mat4"))?;
             let mut w = w_sm.borrow_mut();
             if w.batch_alive(h) {
@@ -3247,26 +3685,24 @@ fn build_batch_metatable(
                     .map_err(host_err)?;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_scol = Rc::clone(world);
+    let k_scol = Rc::clone(keys);
     let set_color_fn = vm
-        .create_function("InstanceBatch3D.setColor", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("InstanceBatch3D.setColor", move |ctx| {
+            let Some(h) = read_batch_handle_arg(ctx, 1, &k_scol) else {
+                return Ok(0);
             };
-            let Some(idx_f) = val_f64(args.0.get(1)) else {
+            let Some(idx_f) = arg_f64_finite(ctx, 2) else {
                 return Err(host_err("InstanceBatch3D:setColor invalid index"));
             };
             if idx_f < 0.0 {
                 return Err(host_err("InstanceBatch3D:setColor index out of bounds"));
             }
-            let rgba = args
-                .0
-                .get(2)
-                .and_then(|v| extract_color_linear_rgba(ctx, v))
+            let rgba = extract_color_linear_rgba_arg(ctx, 3, &k_scol)
                 .ok_or_else(|| host_err("InstanceBatch3D:setColor expected Color"))?;
             let mut w = w_scol.borrow_mut();
             if w.batch_alive(h) {
@@ -3275,26 +3711,27 @@ fn build_batch_metatable(
                     .map_err(host_err)?;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_scust = Rc::clone(world);
+    let k_scust = Rc::clone(keys);
     let set_custom_fn = vm
-        .create_function("InstanceBatch3D.setCustom", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                return Ok(());
+        .create_host_function("InstanceBatch3D.setCustom", move |ctx| {
+            let Some(h) = read_batch_handle_arg(ctx, 1, &k_scust) else {
+                return Ok(0);
             };
-            let Some(idx_f) = val_f64(args.0.get(1)) else {
+            let Some(idx_f) = arg_f64_finite(ctx, 2) else {
                 return Err(host_err("InstanceBatch3D:setCustom invalid index"));
             };
             if idx_f < 0.0 {
                 return Err(host_err("InstanceBatch3D:setCustom index out of bounds"));
             }
-            let x = val_f32(args.0.get(2)).unwrap_or(0.0);
-            let y = val_f32(args.0.get(3)).unwrap_or(0.0);
-            let z = val_f32(args.0.get(4)).unwrap_or(0.0);
-            let w_val = val_f32(args.0.get(5)).unwrap_or(0.0);
+            let x = arg_f32(ctx, 3).unwrap_or(0.0);
+            let y = arg_f32(ctx, 4).unwrap_or(0.0);
+            let z = arg_f32(ctx, 5).unwrap_or(0.0);
+            let w_val = arg_f32(ctx, 6).unwrap_or(0.0);
             let mut w = w_scust.borrow_mut();
             if w.batch_alive(h) {
                 w.batches[h.slot as usize]
@@ -3302,29 +3739,30 @@ fn build_batch_metatable(
                     .map_err(host_err)?;
                 w.dirty_render = true;
             }
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_wb = Rc::clone(world);
+    let k_wb = Rc::clone(keys);
     let write_buf_fn = vm
-        .create_function(
-            "InstanceBatch3D.writeBuffer",
-            move |ctx, args: MultiValue| {
-                let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                    return Ok(());
-                };
-                let Some(Value::Buffer(buf)) = args.0.get(1) else {
-                    return Err(host_err("InstanceBatch3D:writeBuffer expected Luau buffer"));
-                };
-                let count = val_f64(args.0.get(2))
-                    .ok_or_else(|| host_err("InstanceBatch3D:writeBuffer expected count"))?;
-                if count < 0.0 {
-                    return Err(host_err(
-                        "InstanceBatch3D:writeBuffer count cannot be negative",
-                    ));
-                }
-                let count = count as usize;
+        .create_host_function("InstanceBatch3D.writeBuffer", move |ctx| {
+            let Some(h) = read_batch_handle_arg(ctx, 1, &k_wb) else {
+                return Ok(0);
+            };
+            let count = arg_f64_finite(ctx, 3)
+                .ok_or_else(|| host_err("InstanceBatch3D:writeBuffer expected count"))?;
+            if count < 0.0 {
+                return Err(host_err(
+                    "InstanceBatch3D:writeBuffer count cannot be negative",
+                ));
+            }
+            let count = count as usize;
+            let stride = SCENE3D_INSTANCE_STRIDE as usize;
+            let required = count
+                .checked_mul(stride)
+                .ok_or_else(|| host_err("InstanceBatch3D:writeBuffer byte count overflow"))?;
+            match ctx.with_buffer_arg(2, |bytes| {
                 let max_count = {
                     let w = w_wb.borrow();
                     if !w.batch_alive(h) {
@@ -3337,19 +3775,15 @@ fn build_batch_metatable(
                         "InstanceBatch3D:writeBuffer count {count} exceeds maxCount {max_count}"
                     )));
                 }
-                let stride = SCENE3D_INSTANCE_STRIDE as usize;
-                let required = count
-                    .checked_mul(stride)
-                    .ok_or_else(|| host_err("InstanceBatch3D:writeBuffer byte count overflow"))?;
-                let buf_len = buf.len(ctx).map_err(HostError::from)?;
+                let buf_len = bytes.len();
                 if buf_len < required {
                     return Err(host_err(format!(
                         "InstanceBatch3D:writeBuffer buffer too small ({buf_len} < {required})"
                     )));
                 }
-                let bytes = buf.read_bytes(ctx, 0, required).map_err(HostError::from)?;
+                let slice = &bytes[..required];
                 // Validate every float in the copied prefix is finite!
-                for chunk in bytes.chunks_exact(4) {
+                for chunk in slice.chunks_exact(4) {
                     let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     if !f.is_finite() {
                         return Err(host_err(
@@ -3366,74 +3800,73 @@ fn build_batch_metatable(
                             b.max_count
                         )));
                     }
-                    b.data[..required].copy_from_slice(&bytes);
+                    b.data[..required].copy_from_slice(slice);
                     b.active_count = count;
                     b.mark_mutated();
                     w.dirty_render = true;
                 }
                 Ok(())
-            },
-        )
+            }) {
+                Some(res) => res?,
+                None => return Err(host_err("InstanceBatch3D:writeBuffer expected Luau buffer")),
+            }
+            Ok(0)
+        })
         .map_err(vm_init_err)?;
 
     let w_smat = Rc::clone(world);
+    let k_smat = Rc::clone(keys);
     let set_material_fn = vm
-        .create_function(
-            "InstanceBatch3D.setMaterial",
-            move |ctx, args: MultiValue| {
-                let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                    return Ok(());
-                };
-                let mh = match args.0.get(1) {
-                    None | Some(Value::Nil) => None,
-                    Some(v) => read_material_handle(ctx, v),
-                };
-                let mut w = w_smat.borrow_mut();
-                if w.batch_alive(h) {
-                    w.batches[h.slot as usize].material = mh;
-                    w.dirty_render = true;
-                }
-                Ok(())
-            },
-        )
+        .create_host_function("InstanceBatch3D.setMaterial", move |ctx| {
+            let Some(h) = read_batch_handle_arg(ctx, 1, &k_smat) else {
+                return Ok(0);
+            };
+            let mh = if ctx.top() < 2 || ctx.arg_is_nil(2) {
+                None
+            } else {
+                read_material_handle_arg(ctx, 2, &k_smat)
+            };
+            let mut w = w_smat.borrow_mut();
+            if w.batch_alive(h) {
+                w.batches[h.slot as usize].material = mh;
+                w.dirty_render = true;
+            }
+            Ok(0)
+        })
         .map_err(vm_init_err)?;
 
     let w_svis = Rc::clone(world);
+    let k_svis = Rc::clone(keys);
     let set_vis_fn = vm
-        .create_function(
-            "InstanceBatch3D.setVisible",
-            move |ctx, args: MultiValue| {
-                let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                    return Ok(());
-                };
-                let vis = val_bool(args.0.get(1)).unwrap_or(true);
-                let mut w = w_svis.borrow_mut();
-                if w.batch_alive(h) {
-                    w.batches[h.slot as usize].visible = vis;
-                    w.dirty_render = true;
-                }
-                Ok(())
-            },
-        )
+        .create_host_function("InstanceBatch3D.setVisible", move |ctx| {
+            let Some(h) = read_batch_handle_arg(ctx, 1, &k_svis) else {
+                return Ok(0);
+            };
+            let vis = ctx.arg_bool(2).unwrap_or(true);
+            let mut w = w_svis.borrow_mut();
+            if w.batch_alive(h) {
+                w.batches[h.slot as usize].visible = vis;
+                w.dirty_render = true;
+            }
+            Ok(0)
+        })
         .map_err(vm_init_err)?;
 
     let w_scs = Rc::clone(world);
+    let k_scs = Rc::clone(keys);
     let set_cs_fn = vm
-        .create_function(
-            "InstanceBatch3D.setCastShadow",
-            move |ctx, args: MultiValue| {
-                let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) else {
-                    return Ok(());
-                };
-                let cs = val_bool(args.0.get(1)).unwrap_or(true);
-                let mut w = w_scs.borrow_mut();
-                if w.batch_alive(h) {
-                    w.batches[h.slot as usize].cast_shadow = cs;
-                    w.dirty_render = true;
-                }
-                Ok(())
-            },
-        )
+        .create_host_function("InstanceBatch3D.setCastShadow", move |ctx| {
+            let Some(h) = read_batch_handle_arg(ctx, 1, &k_scs) else {
+                return Ok(0);
+            };
+            let cs = ctx.arg_bool(2).unwrap_or(true);
+            let mut w = w_scs.borrow_mut();
+            if w.batch_alive(h) {
+                w.batches[h.slot as usize].cast_shadow = cs;
+                w.dirty_render = true;
+            }
+            Ok(0)
+        })
         .map_err(vm_init_err)?;
 
     let w_dest = Rc::clone(world);
@@ -3888,10 +4321,10 @@ fn build_camera_table(
 
     let w_persp = Rc::clone(world);
     let persp_fn = vm
-        .create_function("Camera3D.perspective", move |_ctx, args: MultiValue| {
-            let fov = val_f32(args.0.get(1)).unwrap_or(40.0).clamp(1.0, 175.0);
-            let near = val_f32(args.0.get(2)).unwrap_or(0.05).max(1e-4);
-            let far = val_f32(args.0.get(3)).unwrap_or(200.0).max(near + 0.01);
+        .create_host_function("Camera3D.perspective", move |ctx| {
+            let fov = arg_f32(ctx, 2).unwrap_or(40.0).clamp(1.0, 175.0);
+            let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
+            let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
             let mut w = w_persp.borrow_mut();
             w.camera.projection = CameraProjection::Perspective {
                 fov_deg: fov,
@@ -3899,103 +4332,101 @@ fn build_camera_table(
                 far,
             };
             w.dirty_render = true;
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_ortho = Rc::clone(world);
     let ortho_fn = vm
-        .create_function("Camera3D.ortho", move |_ctx, args: MultiValue| {
-            let height = val_f32(args.0.get(1)).unwrap_or(10.0).max(1e-3);
-            let near = val_f32(args.0.get(2)).unwrap_or(0.05).max(1e-4);
-            let far = val_f32(args.0.get(3)).unwrap_or(200.0).max(near + 0.01);
+        .create_host_function("Camera3D.ortho", move |ctx| {
+            let height = arg_f32(ctx, 2).unwrap_or(10.0).max(1e-3);
+            let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
+            let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
             let mut w = w_ortho.borrow_mut();
             w.camera.projection = CameraProjection::Ortho { height, near, far };
             w.dirty_render = true;
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_spos = Rc::clone(world);
+    let k_spos = Rc::clone(&mts.keys);
     let set_pos_fn = vm
-        .create_function("Camera3D.setPosition", move |ctx, args: MultiValue| {
-            let pos = if args.0.len() >= 4 {
-                match (
-                    val_f32(args.0.get(1)),
-                    val_f32(args.0.get(2)),
-                    val_f32(args.0.get(3)),
-                ) {
+        .create_host_function("Camera3D.setPosition", move |ctx| {
+            let pos = if ctx.top() >= 4 {
+                match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
                     (Some(x), Some(y), Some(z)) => Some([x, y, z]),
                     _ => None,
                 }
             } else {
-                args.0.get(1).and_then(|v| extract_vec3(ctx, v))
+                extract_vec3_arg(ctx, 2, &k_spos)
             };
             let Some(pos) = pos else {
-                return Ok(());
+                return Ok(0);
             };
             let mut w = w_spos.borrow_mut();
             w.camera.position = pos;
             w.dirty_render = true;
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_gpos = Rc::clone(world);
     let get_pos_fn = vm
-        .create_function("Camera3D.position", move |_ctx, _: MultiValue| {
-            Ok(Value::Vector(w_gpos.borrow().camera.position))
+        .create_host_function("Camera3D.position", move |ctx| {
+            ctx.push(Value::Vector(w_gpos.borrow().camera.position))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_srot = Rc::clone(world);
+    let k_srot = Rc::clone(&mts.keys);
     let set_rot_fn = vm
-        .create_function("Camera3D.setRotation", move |ctx, args: MultiValue| {
-            let Some(q) = args.0.get(1).and_then(|v| extract_quat(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Camera3D.setRotation", move |ctx| {
+            let Some(q) = extract_quat_arg(ctx, 2, &k_srot) else {
+                return Ok(0);
             };
             let mut w = w_srot.borrow_mut();
             w.camera.rotation = q;
             w.dirty_render = true;
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_grot = Rc::clone(world);
     let qmt_c = mts.quat_mt.clone();
+    let k_grot = Rc::clone(&mts.keys);
     let get_rot_fn = vm
-        .create_function("Camera3D.rotation", move |ctx, _: MultiValue| {
+        .create_host_function("Camera3D.rotation", move |ctx| {
             let q = w_grot.borrow().camera.rotation;
-            let t = make_quat_table(ctx, q, &qmt_c).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            push_quat(ctx, q, &k_grot, &qmt_c)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_look = Rc::clone(world);
+    let k_look = Rc::clone(&mts.keys);
     let look_at_fn = vm
-        .create_function("Camera3D.lookAt", move |ctx, args: MultiValue| {
-            let Some(target) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(());
+        .create_host_function("Camera3D.lookAt", move |ctx| {
+            let Some(target) = extract_vec3_arg(ctx, 2, &k_look) else {
+                return Ok(0);
             };
-            let up = args
-                .0
-                .get(2)
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0, 1.0, 0.0]);
+            let up = extract_vec3_arg(ctx, 3, &k_look).unwrap_or([0.0, 1.0, 0.0]);
             let mut w = w_look.borrow_mut();
             let pos = w.camera.position;
             let fwd = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
             w.camera.rotation = quat::look_rotation(fwd, up);
             w.dirty_render = true;
-            Ok(())
+            Ok(0)
         })
         .map_err(vm_init_err)?;
 
     let w_ray = Rc::clone(world);
+    let k_ray = Rc::clone(&mts.keys);
     let screen_to_ray_fn = vm
-        .create_function("Camera3D.screenToRay", move |ctx, args: MultiValue| {
-            let x = val_f32(args.0.get(1)).unwrap_or(0.0);
-            let y = val_f32(args.0.get(2)).unwrap_or(0.0);
+        .create_host_function("Camera3D.screenToRay", move |ctx| {
+            let x = arg_f32(ctx, 2).unwrap_or(0.0);
+            let y = arg_f32(ctx, 3).unwrap_or(0.0);
             let (origin, dir) = {
                 let w = w_ray.borrow();
                 let vw = w.width.max(1.0);
@@ -4005,23 +4436,22 @@ fn build_camera_table(
                     .and_then(|inv_vp| spatial::screen_to_ray(x, y, vw, vh, &inv_vp))
                     .unwrap_or((w.camera.position, [0.0, 0.0, -1.0]))
             };
-            let t = ctx.create_table().map_err(HostError::from)?;
-            t.set(ctx, "origin", Value::Vector(origin))
-                .map_err(HostError::from)?;
-            t.set(ctx, "dir", Value::Vector(dir))
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            ctx.push_table_fields(
+                &[
+                    (&k_ray.origin, Value::Vector(origin)),
+                    (&k_ray.dir, Value::Vector(dir)),
+                ],
+                None,
+            )?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
     let w_proj = Rc::clone(world);
+    let k_proj = Rc::clone(&mts.keys);
     let world_to_screen_fn = vm
-        .create_function("Camera3D.worldToScreen", move |ctx, args: MultiValue| {
-            let pos = args
-                .0
-                .get(1)
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0; 3]);
+        .create_host_function("Camera3D.worldToScreen", move |ctx| {
+            let pos = extract_vec3_arg(ctx, 2, &k_proj).unwrap_or([0.0; 3]);
             let (sx, sy, depth, visible) = {
                 let w = w_proj.borrow();
                 let vw = w.width.max(1.0);
@@ -4030,13 +4460,16 @@ fn build_camera_table(
                 let ([px, py], d, vis) = spatial::world_to_screen(pos, vw, vh, &vp);
                 (px, py, d, vis)
             };
-            let t = ctx.create_table().map_err(HostError::from)?;
-            t.set(ctx, "x", f64::from(sx)).map_err(HostError::from)?;
-            t.set(ctx, "y", f64::from(sy)).map_err(HostError::from)?;
-            t.set(ctx, "depth", f64::from(depth))
-                .map_err(HostError::from)?;
-            t.set(ctx, "visible", visible).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            ctx.push_table_fields(
+                &[
+                    (&k_proj.x, Value::Number(f64::from(sx))),
+                    (&k_proj.y, Value::Number(f64::from(sy))),
+                    (&k_proj.depth, Value::Number(f64::from(depth))),
+                    (&k_proj.visible, Value::Boolean(visible)),
+                ],
+                None,
+            )?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
@@ -4715,22 +5148,45 @@ fn build_scene_table(
     let cam_idx = camera_table.clone();
     let methods_idx = methods.clone();
     let index_fn = vm
-        .create_function("Scene3D.__index", move |ctx, args: MultiValue| {
-            let Some(key) = val_string(ctx, args.0.get(1)) else {
-                return Ok(Value::Nil);
-            };
-            match key.as_str() {
-                "width" => Ok(Value::Number(f64::from(w_idx.borrow().width))),
-                "height" => Ok(Value::Number(f64::from(w_idx.borrow().height))),
-                "pixelRatio" => Ok(Value::Number(f64::from(w_idx.borrow().pixel_ratio))),
-                "reducedMotion" => Ok(Value::Boolean(w_idx.borrow().reduced_motion)),
-                "time" => Ok(Value::Number(f64::from(w_idx.borrow().elapsed_time))),
-                "dt" => Ok(Value::Number(f64::from(w_idx.borrow().last_dt))),
-                "camera" => Ok(Value::Table(cam_idx.clone())),
-                _ => methods_idx
-                    .get::<_, Value>(ctx, key.as_str())
-                    .map_err(HostError::from),
+        .create_host_function("Scene3D.__index", move |ctx| {
+            enum SceneField {
+                Width,
+                Height,
+                PixelRatio,
+                ReducedMotion,
+                Time,
+                Dt,
+                Camera,
+                Other,
             }
+            let Some(field) = ctx.with_string_arg(2, |bytes| match bytes {
+                b"width" => SceneField::Width,
+                b"height" => SceneField::Height,
+                b"pixelRatio" => SceneField::PixelRatio,
+                b"reducedMotion" => SceneField::ReducedMotion,
+                b"time" => SceneField::Time,
+                b"dt" => SceneField::Dt,
+                b"camera" => SceneField::Camera,
+                _ => SceneField::Other,
+            }) else {
+                ctx.push(Value::Nil)?;
+                return Ok(1);
+            };
+            match field {
+                SceneField::Width => ctx.push(f64::from(w_idx.borrow().width))?,
+                SceneField::Height => ctx.push(f64::from(w_idx.borrow().height))?,
+                SceneField::PixelRatio => ctx.push(f64::from(w_idx.borrow().pixel_ratio))?,
+                SceneField::ReducedMotion => ctx.push(w_idx.borrow().reduced_motion)?,
+                SceneField::Time => ctx.push(f64::from(w_idx.borrow().elapsed_time))?,
+                SceneField::Dt => ctx.push(f64::from(w_idx.borrow().last_dt))?,
+                SceneField::Camera => ctx.push(cam_idx.clone())?,
+                SceneField::Other => {
+                    let key = ctx.value(2)?;
+                    let val: Value = methods_idx.raw_get(ctx, key).map_err(HostError::from)?;
+                    ctx.push(val)?;
+                }
+            }
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
@@ -4772,43 +5228,83 @@ fn install_globals(
     // Color.rgb / Color.rgba / Color.hex
     let color_tbl = vm.create_table().map_err(vm_init_err)?;
     let color_rgb = vm
-        .create_function("Color.rgb", |_ctx, (r, g, b): (f64, f64, f64)| {
+        .create_host_function("Color.rgb", |ctx| {
+            let r = match ctx.arg_f64(1) {
+                Some(v) => v,
+                None => ctx.get::<f64>(1)?,
+            };
+            let g = match ctx.arg_f64(2) {
+                Some(v) => v,
+                None => ctx.get::<f64>(2)?,
+            };
+            let b = match ctx.arg_f64(3) {
+                Some(v) => v,
+                None => ctx.get::<f64>(3)?,
+            };
             let c: ColorInt = 0xff00_0000u32
                 | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
                 | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
                 | ((b.clamp(0.0, 255.0) as u32) & 0xff);
-            Ok(f64::from(c))
+            ctx.push(f64::from(c))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let color_rgba = vm
-        .create_function("Color.rgba", |_ctx, (r, g, b, a): (f64, f64, f64, f64)| {
+        .create_host_function("Color.rgba", |ctx| {
+            let r = match ctx.arg_f64(1) {
+                Some(v) => v,
+                None => ctx.get::<f64>(1)?,
+            };
+            let g = match ctx.arg_f64(2) {
+                Some(v) => v,
+                None => ctx.get::<f64>(2)?,
+            };
+            let b = match ctx.arg_f64(3) {
+                Some(v) => v,
+                None => ctx.get::<f64>(3)?,
+            };
+            let a = match ctx.arg_f64(4) {
+                Some(v) => v,
+                None => ctx.get::<f64>(4)?,
+            };
             let c: ColorInt = (((a.clamp(0.0, 255.0) as u32) & 0xff) << 24)
                 | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
                 | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
                 | ((b.clamp(0.0, 255.0) as u32) & 0xff);
-            Ok(f64::from(c))
+            ctx.push(f64::from(c))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let color_hex = vm
-        .create_function("Color.hex", |ctx, args: MultiValue| {
-            let s = val_string(ctx, args.0.first()).unwrap_or_default();
-            let hex = s.trim().trim_start_matches('#');
-            let c = match hex.len() {
-                6 => u32::from_str_radix(hex, 16)
-                    .map(|rgb| 0xff00_0000 | rgb)
-                    .unwrap_or(0xffff_ffff),
-                8 => u32::from_str_radix(hex, 16)
-                    .map(|rgba| {
-                        let r = (rgba >> 24) & 0xff;
-                        let g = (rgba >> 16) & 0xff;
-                        let b = (rgba >> 8) & 0xff;
-                        let a = rgba & 0xff;
-                        (a << 24) | (r << 16) | (g << 8) | b
-                    })
-                    .unwrap_or(0xffff_ffff),
-                _ => 0xffff_ffff,
+        .create_host_function("Color.hex", |ctx| {
+            let parse_hex = |s: &str| -> ColorInt {
+                let hex = s.trim().trim_start_matches('#');
+                match hex.len() {
+                    6 => u32::from_str_radix(hex, 16)
+                        .map(|rgb| 0xff00_0000 | rgb)
+                        .unwrap_or(0xffff_ffff),
+                    8 => u32::from_str_radix(hex, 16)
+                        .map(|rgba| {
+                            let r = (rgba >> 24) & 0xff;
+                            let g = (rgba >> 16) & 0xff;
+                            let b = (rgba >> 8) & 0xff;
+                            let a = rgba & 0xff;
+                            (a << 24) | (r << 16) | (g << 8) | b
+                        })
+                        .unwrap_or(0xffff_ffff),
+                    _ => 0xffff_ffff,
+                }
             };
-            Ok(f64::from(c))
+            let c = ctx
+                .with_string_arg(1, |bytes| {
+                    std::str::from_utf8(bytes)
+                        .ok()
+                        .map(parse_hex)
+                        .unwrap_or(0xffff_ffff)
+                })
+                .unwrap_or(0xffff_ffff);
+            ctx.push(f64::from(c))?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     color_tbl.set(vm, "rgb", color_rgb).map_err(vm_init_err)?;
@@ -4819,81 +5315,59 @@ fn install_globals(
     // Quat global constructors
     let quat_tbl = vm.create_table().map_err(vm_init_err)?;
     let qmt_id = mts.quat_mt.clone();
+    let k_qid = Rc::clone(&mts.keys);
     let q_id = vm
-        .create_function("Quat.identity", move |ctx, ()| {
-            let t = make_quat_table(ctx, quat::IDENTITY, &qmt_id).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Quat.identity", move |ctx| {
+            push_quat(ctx, quat::IDENTITY, &k_qid, &qmt_id)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let qmt_eul = mts.quat_mt.clone();
+    let k_qeul = Rc::clone(&mts.keys);
     let q_eul = vm
-        .create_function("Quat.fromEuler", move |ctx, args: MultiValue| {
-            let [rx, ry, rz] = if args.0.len() >= 3 {
+        .create_host_function("Quat.fromEuler", move |ctx| {
+            let [rx, ry, rz] = if ctx.top() >= 3 {
                 [
-                    val_f32(args.0.first()).unwrap_or(0.0),
-                    val_f32(args.0.get(1)).unwrap_or(0.0),
-                    val_f32(args.0.get(2)).unwrap_or(0.0),
+                    arg_f32(ctx, 1).unwrap_or(0.0),
+                    arg_f32(ctx, 2).unwrap_or(0.0),
+                    arg_f32(ctx, 3).unwrap_or(0.0),
                 ]
             } else {
-                args.0
-                    .first()
-                    .and_then(|v| extract_vec3(ctx, v))
-                    .unwrap_or([0.0; 3])
+                extract_vec3_arg(ctx, 1, &k_qeul).unwrap_or([0.0; 3])
             };
-            let t = make_quat_table(ctx, quat::from_euler_yxz(rx, ry, rz), &qmt_eul)
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            push_quat(ctx, quat::from_euler_yxz(rx, ry, rz), &k_qeul, &qmt_eul)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let qmt_aa = mts.quat_mt.clone();
+    let k_qaa = Rc::clone(&mts.keys);
     let q_aa = vm
-        .create_function("Quat.fromAxisAngle", move |ctx, args: MultiValue| {
-            let axis = args
-                .0
-                .first()
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0, 1.0, 0.0]);
-            let angle = val_f32(args.0.get(1)).unwrap_or(0.0);
-            let t = make_quat_table(ctx, quat::from_axis_angle(axis, angle), &qmt_aa)
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Quat.fromAxisAngle", move |ctx| {
+            let axis = extract_vec3_arg(ctx, 1, &k_qaa).unwrap_or([0.0, 1.0, 0.0]);
+            let angle = arg_f32(ctx, 2).unwrap_or(0.0);
+            push_quat(ctx, quat::from_axis_angle(axis, angle), &k_qaa, &qmt_aa)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let qmt_look = mts.quat_mt.clone();
+    let k_qlook = Rc::clone(&mts.keys);
     let q_look = vm
-        .create_function("Quat.lookRotation", move |ctx, args: MultiValue| {
-            let fwd = args
-                .0
-                .first()
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0, 0.0, -1.0]);
-            let up = args
-                .0
-                .get(1)
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0, 1.0, 0.0]);
-            let t = make_quat_table(ctx, quat::look_rotation(fwd, up), &qmt_look)
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Quat.lookRotation", move |ctx| {
+            let fwd = extract_vec3_arg(ctx, 1, &k_qlook).unwrap_or([0.0, 0.0, -1.0]);
+            let up = extract_vec3_arg(ctx, 2, &k_qlook).unwrap_or([0.0, 1.0, 0.0]);
+            push_quat(ctx, quat::look_rotation(fwd, up), &k_qlook, &qmt_look)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let qmt_slerp = mts.quat_mt.clone();
+    let k_qslerp = Rc::clone(&mts.keys);
     let q_slerp = vm
-        .create_function("Quat.slerp", move |ctx, args: MultiValue| {
-            let a = args
-                .0
-                .first()
-                .and_then(|v| extract_quat(ctx, v))
-                .unwrap_or(quat::IDENTITY);
-            let b = args
-                .0
-                .get(1)
-                .and_then(|v| extract_quat(ctx, v))
-                .unwrap_or(quat::IDENTITY);
-            let t_val = val_f32(args.0.get(2)).unwrap_or(0.0);
-            let t = make_quat_table(ctx, quat::slerp(a, b, t_val), &qmt_slerp)
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Quat.slerp", move |ctx| {
+            let a = extract_quat_arg(ctx, 1, &k_qslerp).unwrap_or(quat::IDENTITY);
+            let b = extract_quat_arg(ctx, 2, &k_qslerp).unwrap_or(quat::IDENTITY);
+            let t_val = arg_f32(ctx, 3).unwrap_or(0.0);
+            push_quat(ctx, quat::slerp(a, b, t_val), &k_qslerp, &qmt_slerp)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     quat_tbl.set(vm, "identity", q_id).map_err(vm_init_err)?;
@@ -4911,144 +5385,110 @@ fn install_globals(
     let mat4_tbl = vm.create_table().map_err(vm_init_err)?;
     let mmt_id = mts.mat4_mt.clone();
     let m_id = vm
-        .create_function("Mat4.identity", move |ctx, ()| {
-            let t = make_mat4_table(ctx, model_math::IDENTITY, &mmt_id).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Mat4.identity", move |ctx| {
+            push_mat4(ctx, model_math::IDENTITY, &mmt_id)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let mmt_trs = mts.mat4_mt.clone();
+    let k_mtrs = Rc::clone(&mts.keys);
     let m_trs = vm
-        .create_function("Mat4.trs", move |ctx, args: MultiValue| {
-            let pos = args
-                .0
-                .first()
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0; 3]);
-            let rot = args
-                .0
-                .get(1)
-                .and_then(|v| extract_quat(ctx, v))
-                .unwrap_or(quat::IDENTITY);
-            let scale = args
-                .0
-                .get(2)
-                .and_then(|v| extract_scale(ctx, v))
-                .unwrap_or([1.0; 3]);
-            let t = make_mat4_table(ctx, model_math::trs(pos, rot, scale), &mmt_trs)
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Mat4.trs", move |ctx| {
+            let pos = extract_vec3_arg(ctx, 1, &k_mtrs).unwrap_or([0.0; 3]);
+            let rot = extract_quat_arg(ctx, 2, &k_mtrs).unwrap_or(quat::IDENTITY);
+            let scale = extract_scale_arg(ctx, 3, &k_mtrs).unwrap_or([1.0; 3]);
+            push_mat4(ctx, model_math::trs(pos, rot, scale), &mmt_trs)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let mmt_trans = mts.mat4_mt.clone();
+    let k_mtrans = Rc::clone(&mts.keys);
     let m_trans = vm
-        .create_function("Mat4.fromTranslation", move |ctx, args: MultiValue| {
-            let p = args
-                .0
-                .first()
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0; 3]);
-            let t = make_mat4_table(
+        .create_host_function("Mat4.fromTranslation", move |ctx| {
+            let p = extract_vec3_arg(ctx, 1, &k_mtrans).unwrap_or([0.0; 3]);
+            push_mat4(
                 ctx,
                 model_math::trs(p, quat::IDENTITY, [1.0; 3]),
                 &mmt_trans,
-            )
-            .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            )?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let mmt_scale = mts.mat4_mt.clone();
+    let k_mscale = Rc::clone(&mts.keys);
     let m_scale = vm
-        .create_function("Mat4.fromScale", move |ctx, args: MultiValue| {
-            let s = args
-                .0
-                .first()
-                .and_then(|v| extract_scale(ctx, v))
-                .unwrap_or([1.0; 3]);
-            let t = make_mat4_table(
+        .create_host_function("Mat4.fromScale", move |ctx| {
+            let s = extract_scale_arg(ctx, 1, &k_mscale).unwrap_or([1.0; 3]);
+            push_mat4(
                 ctx,
                 model_math::trs([0.0; 3], quat::IDENTITY, s),
                 &mmt_scale,
-            )
-            .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            )?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let mmt_rx = mts.mat4_mt.clone();
     let m_rx = vm
-        .create_function("Mat4.fromRotationX", move |ctx, args: MultiValue| {
-            let a = val_f32(args.0.first()).unwrap_or(0.0);
+        .create_host_function("Mat4.fromRotationX", move |ctx| {
+            let a = arg_f32(ctx, 1).unwrap_or(0.0);
             let q = quat::from_axis_angle([1.0, 0.0, 0.0], a);
-            let t = make_mat4_table(ctx, quat::to_matrix(q), &mmt_rx).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            push_mat4(ctx, quat::to_matrix(q), &mmt_rx)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let mmt_ry = mts.mat4_mt.clone();
     let m_ry = vm
-        .create_function("Mat4.fromRotationY", move |ctx, args: MultiValue| {
-            let a = val_f32(args.0.first()).unwrap_or(0.0);
+        .create_host_function("Mat4.fromRotationY", move |ctx| {
+            let a = arg_f32(ctx, 1).unwrap_or(0.0);
             let q = quat::from_axis_angle([0.0, 1.0, 0.0], a);
-            let t = make_mat4_table(ctx, quat::to_matrix(q), &mmt_ry).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            push_mat4(ctx, quat::to_matrix(q), &mmt_ry)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let mmt_rz = mts.mat4_mt.clone();
     let m_rz = vm
-        .create_function("Mat4.fromRotationZ", move |ctx, args: MultiValue| {
-            let a = val_f32(args.0.first()).unwrap_or(0.0);
+        .create_host_function("Mat4.fromRotationZ", move |ctx| {
+            let a = arg_f32(ctx, 1).unwrap_or(0.0);
             let q = quat::from_axis_angle([0.0, 0.0, 1.0], a);
-            let t = make_mat4_table(ctx, quat::to_matrix(q), &mmt_rz).map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            push_mat4(ctx, quat::to_matrix(q), &mmt_rz)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let mmt_la = mts.mat4_mt.clone();
+    let k_mla = Rc::clone(&mts.keys);
     let m_la = vm
-        .create_function("Mat4.lookAt", move |ctx, args: MultiValue| {
-            let eye = args
-                .0
-                .first()
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0, 0.0, 4.0]);
-            let target = args
-                .0
-                .get(1)
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0; 3]);
-            let up = args
-                .0
-                .get(2)
-                .and_then(|v| extract_vec3(ctx, v))
-                .unwrap_or([0.0, 1.0, 0.0]);
-            let t = make_mat4_table(ctx, spatial::look_at_matrix(eye, target, up), &mmt_la)
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Mat4.lookAt", move |ctx| {
+            let eye = extract_vec3_arg(ctx, 1, &k_mla).unwrap_or([0.0, 0.0, 4.0]);
+            let target = extract_vec3_arg(ctx, 2, &k_mla).unwrap_or([0.0; 3]);
+            let up = extract_vec3_arg(ctx, 3, &k_mla).unwrap_or([0.0, 1.0, 0.0]);
+            push_mat4(ctx, spatial::look_at_matrix(eye, target, up), &mmt_la)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let mmt_persp = mts.mat4_mt.clone();
     let m_persp = vm
-        .create_function("Mat4.perspective", move |ctx, args: MultiValue| {
-            let fov = val_f32(args.0.first()).unwrap_or(40.0).clamp(1.0, 175.0);
-            let aspect = val_f32(args.0.get(1)).unwrap_or(1.0).max(1e-4);
-            let near = val_f32(args.0.get(2)).unwrap_or(0.05).max(1e-4);
-            let far = val_f32(args.0.get(3)).unwrap_or(200.0).max(near + 0.01);
-            let t = make_mat4_table(
+        .create_host_function("Mat4.perspective", move |ctx| {
+            let fov = arg_f32(ctx, 1).unwrap_or(40.0).clamp(1.0, 175.0);
+            let aspect = arg_f32(ctx, 2).unwrap_or(1.0).max(1e-4);
+            let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
+            let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
+            push_mat4(
                 ctx,
                 spatial::perspective_matrix(fov.to_radians(), aspect, near, far),
                 &mmt_persp,
-            )
-            .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+            )?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
     let mmt_ortho = mts.mat4_mt.clone();
     let m_ortho = vm
-        .create_function("Mat4.ortho", move |ctx, args: MultiValue| {
-            let hw = val_f32(args.0.first()).unwrap_or(5.0).max(1e-3);
-            let hh = val_f32(args.0.get(1)).unwrap_or(5.0).max(1e-3);
-            let near = val_f32(args.0.get(2)).unwrap_or(0.05).max(1e-4);
-            let far = val_f32(args.0.get(3)).unwrap_or(200.0).max(near + 0.01);
-            let t = make_mat4_table(ctx, spatial::ortho_matrix(hw, hh, near, far), &mmt_ortho)
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
+        .create_host_function("Mat4.ortho", move |ctx| {
+            let hw = arg_f32(ctx, 1).unwrap_or(5.0).max(1e-3);
+            let hh = arg_f32(ctx, 2).unwrap_or(5.0).max(1e-3);
+            let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
+            let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
+            push_mat4(ctx, spatial::ortho_matrix(hw, hh, near, far), &mmt_ortho)?;
+            Ok(1)
         })
         .map_err(vm_init_err)?;
 
@@ -5244,4 +5684,189 @@ fn install_globals(
     globals.set(vm, "Mesh3D", mesh_tbl).map_err(vm_init_err)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod host_binding_tests {
+    use super::*;
+    use nux_luau_compiler::functions::compile::{SafeCompileOptions, compile_source};
+
+    fn compile(source: &str) -> Vec<u8> {
+        compile_source(source, &SafeCompileOptions::default()).expect("compile test luau")
+    }
+
+    #[test]
+    fn host_bindings_preserve_proxy_tables_validation_and_zero_copy_buffers() {
+        let registry = Rc::new(RefCell::new(super::super::Scene3dAssetRegistry::default()));
+        {
+            let mut reg = registry.borrow_mut();
+            let shader = super::super::RegisteredShaderAsset {
+                asset_id: 7,
+                name: "test_shader".to_owned(),
+                artifact_bytes: std::sync::Arc::from([] as [u8; 0]),
+                provenance: None,
+                interface: nux_render_api::ShaderInterface {
+                    hook_kind: nux_render_api::ShaderHookKind::Material3d,
+                    geometry: nux_render_api::ShaderGeometryKind::Quad,
+                    reads: nux_render_api::ShaderReadFlags::default(),
+                    ubo_size: 32,
+                    fields: vec![
+                        nux_render_api::UniformField {
+                            name: "u_f32".to_owned(),
+                            kind: nux_render_api::UniformFieldKind::F32,
+                            byte_offset: 0,
+                            byte_size: 4,
+                            default: None,
+                            range: None,
+                        },
+                        nux_render_api::UniformField {
+                            name: "u_vec2".to_owned(),
+                            kind: nux_render_api::UniformFieldKind::Vec2,
+                            byte_offset: 8,
+                            byte_size: 8,
+                            default: None,
+                            range: None,
+                        },
+                        nux_render_api::UniformField {
+                            name: "u_vec4".to_owned(),
+                            kind: nux_render_api::UniformFieldKind::Vec4,
+                            byte_offset: 16,
+                            byte_size: 16,
+                            default: None,
+                            range: None,
+                        },
+                    ],
+                    textures: Vec::new(),
+                    passes: Vec::new(),
+                    material_flags: nux_render_api::Material3dFlags::default(),
+                },
+            };
+            reg.shaders_by_id.insert(7, shader);
+            reg.shader_names.insert("test_shader".to_owned(), 7);
+        }
+
+        let world = Rc::new(RefCell::new(Scene3dWorld::new(
+            NodeIdx::NONE,
+            Rc::clone(&registry),
+            Rc::new(Cell::new(1)),
+        )));
+        let bc = compile(
+            r##"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                -- Proxy table with raw x/y and metatable-provided z must invoke __index.
+                local proxy_vec = setmetatable({ x = 1, y = 2 }, { __index = { z = 5 } })
+                e:setPosition(proxy_vec)
+                local p = e:position()
+                assert(p.x == 1 and p.y == 2 and p.z == 5, "proxy vec3 z via __index failed")
+
+                -- Invalid non-numeric z must be rejected, not defaulted to 0.
+                e:setPosition({ x = 9, y = 9, z = "bad" })
+                local p2 = e:position()
+                assert(p2.x == 1 and p2.y == 2 and p2.z == 5, "invalid z must not overwrite pos")
+
+                -- Proxy table with raw _kind and metatable-provided _slot/_gen.
+                local proxy_e = setmetatable(
+                    { _kind = "entity" },
+                    { __index = { _slot = e._slot, _gen = e._gen } }
+                )
+                assert(e:alive() and getmetatable(e).__index.alive(proxy_e), "proxy handle failed")
+
+                -- Proxy color with metatable alpha + Material3D:set validation.
+                local mat = scene:material("test_shader")
+                local proxy_col = setmetatable({ r = 0.25, g = 0.5, b = 0.75 }, { __index = { a = 0.2 } })
+                mat:set("u_f32", 2.5)
+                mat:set("u_vec2", proxy_vec)
+                mat:set("u_vec4", proxy_col)
+                local ok_missing = pcall(function() mat:set("u_f32") end)
+                assert(not ok_missing, "missing uniform value must error")
+                local ok_unknown = pcall(function() mat:set("u_nope", 1.0) end)
+                assert(not ok_unknown, "unknown uniform must error")
+
+                -- Color.rgb / Color.rgba / Color.hex (non-strings default to white, no number coercion).
+                assert(Color.rgb(255, 0, 128) == 0xffff0080)
+                assert(Color.rgba(1, 2, 3, 4) == 0x04010203)
+                assert(Color.hex("#112233") == 0xff112233)
+                assert(Color.hex(nil) == 0xffffffff, "Color.hex(nil) must return white")
+                assert(Color.hex(123456) == 0xffffffff, "Color.hex(number) must not coerce to hex")
+
+                -- Numeric-string coercion in plain Quat, Mat4, handle, and Color tables.
+                e:setRotation({ x = "1", y = 0, z = 0, w = 0 })
+                local q = e:rotation()
+                assert(math.abs(q.x - 1.0) < 1e-5 and math.abs(q.w) < 1e-5, "plain quat string coercion failed")
+
+                local str_handle = { _kind = "entity", _slot = tostring(e._slot), _gen = tostring(e._gen) }
+                assert(getmetatable(e).__index.alive(str_handle), "plain handle string coercion failed")
+
+                local str_mat = {
+                    "1", 0, 0, 0,
+                    0, 1, 0, 0,
+                    0, 0, 1, 0,
+                    3, 4, 5, 1,
+                }
+                local tp = getmetatable(Mat4.identity()).__index.transformPoint(str_mat, vector.create(0, 0, 0))
+                assert(tp.x == 3 and tp.y == 4 and tp.z == 5, "plain mat4 string coercion failed")
+
+                -- Color channel alias finiteness validation & string coercion.
+                mat:set("u_vec4", { r = math.huge, x = 0.2, g = 0.4, b = 0.6, a = math.huge, w = 0.25 })
+                e:setTint({ r = "0.5", g = 0.25, b = 0.75, a = "0.5" })
+
+                -- InstanceBatch3D:writeBuffer zero-copy path: valid + non-finite rejection.
+                local batch = scene:spawnBatch(Mesh3D.box(1, 1, 1), 2)
+                local buf = buffer.create(96)
+                buffer.writef32(buf, 0, 1.0)
+                batch:writeBuffer(buf, 1)
+                assert(batch:count() == 1)
+                buffer.writef32(buf, 0, 0 / 0)
+                local ok_nan = pcall(function() batch:writeBuffer(buf, 1) end)
+                assert(not ok_nan, "writeBuffer must reject NaN float")
+
+                -- Mesh3D:updatePositions zero-copy buffer path: valid + non-finite rejection.
+                local tri = Mesh3D.fromData({
+                    positions = { vector.create(0, 0, 0), vector.create(1, 0, 0), vector.create(0, 1, 0) },
+                    indices = { 0, 1, 2 },
+                    dynamic = true,
+                })
+                local pbuf = buffer.create(36)
+                buffer.writef32(pbuf, 12, 2.0)
+                buffer.writef32(pbuf, 28, 3.0)
+                tri:updatePositions(pbuf, true)
+                local b = tri:bounds()
+                assert(b.max.x == 2.0 and b.max.y == 3.0)
+                buffer.writef32(pbuf, 0, 1 / 0)
+                local ok_inf = pcall(function() tri:updatePositions(pbuf, true) end)
+                assert(not ok_inf, "updatePositions must reject Inf float")
+
+                return {
+                    update = function() end,
+                }
+            end
+            "##,
+        );
+
+        let inputs = HashMap::new();
+        let slot_videos = HashMap::new();
+        let mut state = Scene3dVmState::instantiate(
+            "host_binding_tests.luau",
+            &bc,
+            &inputs,
+            &slot_videos,
+            Rc::clone(&world),
+            Rc::new(Cell::new(1_000_000)),
+            None,
+        )
+        .expect("scene3d host binding test script must succeed");
+        state.call_update(&world).expect("update must succeed");
+        let w = world.borrow();
+        assert_eq!(
+            w.materials[0].uniform_values.get("u_vec4"),
+            Some(&ShaderUniformValue::Vec4([0.2, 0.4, 0.6, 0.25])),
+            "non-finite color channel aliases must fall through to finite aliases"
+        );
+        assert_eq!(
+            w.tint[0],
+            [0.5, 0.25, 0.75, 0.5],
+            "plain color table numeric-string channels must coerce cleanly"
+        );
+    }
 }

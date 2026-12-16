@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{AnyUserData, Error, Lua, Result, Value};
+#[cfg(test)]
+use crate::luau::{AnyUserData, Value};
+use crate::luau::{Error, Lua, Result};
 use nux_runtime::{ScriptCoreString, ScriptValue};
 
 use super::host_memory_budget::HostMemoryCharge;
@@ -95,8 +97,28 @@ fn host_bytes(value: &ScriptValue) -> usize {
     }
 }
 
+/// Direct safe-VM counterpart of [`lua_todatavalue`].
+pub(super) fn lua_todatavalue_vm(vm: &vm::Vm, value: &vm::Value) -> Result<Option<ScriptValue>> {
+    let vm::Value::UserData(ud) = value else {
+        return Ok(None);
+    };
+    let Ok(cell) = ud.cell::<ScriptedDataValue>(vm) else {
+        return Ok(None);
+    };
+    let value = crate::SafeRefCell::safe_borrow(&cell)?;
+    Ok(match value.value() {
+        ScriptValue::Number(_)
+        | ScriptValue::String(_)
+        | ScriptValue::CoreString(_)
+        | ScriptValue::Bool(_)
+        | ScriptValue::Color(_) => Some(value.value().clone()),
+        _ => None,
+    })
+}
+
 /// Checked counterpart of lua_todatavalue. The approved Rust wrapper unifies
 /// the four concrete C++ userdata classes, so check both its type and value kind.
+#[cfg(test)]
 pub(super) fn lua_todatavalue(value: &Value) -> Result<Option<ScriptValue>> {
     let Value::UserData(value) = value else {
         return Ok(None);
@@ -117,6 +139,7 @@ pub(super) fn lua_todatavalue(value: &Value) -> Result<Option<ScriptValue>> {
 
 impl ScriptedDataValue {
     /// A value charged to the VM's budget for the string it holds.
+    #[cfg(test)]
     pub(super) fn new(lua: &Lua, value: ScriptValue) -> Result<Self> {
         let charge = HostMemoryCharge::for_lua(lua, host_bytes(&value))?;
         Ok(Self { value, charge })
@@ -367,19 +390,23 @@ fn set_color_channel_field(
 }
 
 fn data_value_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"isNumber" => data_value_is_number(ctx),
-        b"isString" => data_value_is_string(ctx),
-        b"isBoolean" => data_value_is_boolean(ctx),
-        b"isColor" => data_value_is_color(ctx),
-        _ => Err(HostError::new(format!(
-            "'{}' is not a valid index of DataValue",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    let handler: std::result::Result<HostFn, HostError> = ctx.with_namecall_method(|method| {
+        let f: HostFn = match method {
+            Some(b"isNumber") => data_value_is_number,
+            Some(b"isString") => data_value_is_string,
+            Some(b"isBoolean") => data_value_is_boolean,
+            Some(b"isColor") => data_value_is_color,
+            Some(other) => {
+                return Err(HostError::new(format!(
+                    "'{}' is not a valid index of DataValue",
+                    String::from_utf8_lossy(other)
+                )));
+            }
+            None => return Err(HostError::new("missing method name")),
+        };
+        Ok(f)
+    });
+    handler?(ctx)
 }
 
 fn data_value_is_number(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -422,6 +449,15 @@ fn data_value_is_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
     Ok(1)
 }
 
+pub(super) fn create_data_value_vm(vm: &mut vm::Vm, value: ScriptValue) -> Result<vm::AnyUserData> {
+    ensure_data_value_tag(vm).map_err(Error::from)?;
+    let charge = HostMemoryCharge::for_vm(vm, host_bytes(&value))?;
+    let scripted = ScriptedDataValue { value, charge };
+    vm.create_userdata_tagged(scripted, userdata_tags::DATA_VALUE)
+        .map_err(Error::from)
+}
+
+#[cfg(test)]
 pub(super) fn create_data_value(lua: &Lua, value: ScriptValue) -> Result<AnyUserData> {
     lua.with_vm(|vm| ensure_data_value_tag(vm).map_err(Error::from))?;
     let scripted = ScriptedDataValue::new(lua, value)?;

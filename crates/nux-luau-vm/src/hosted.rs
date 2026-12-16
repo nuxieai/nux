@@ -271,9 +271,13 @@ pub enum HostEntry<H: Host> {
 }
 
 /// The VM core with a host.
+///
+/// `core` and `host` are boxed so moving or swapping a `HostedVm` (for
+/// example across facade lending boundaries) moves only pointers rather than
+/// copying the multi-kilobyte `Core` and `Compat` state by value.
 pub struct HostedVm<H: Host> {
-    pub(crate) core: Core,
-    pub(crate) host: H,
+    pub(crate) core: Box<Core>,
+    pub(crate) host: Box<H>,
     fns: Vec<HostEntry<H>>,
 }
 
@@ -295,8 +299,8 @@ impl<H: Host> std::ops::DerefMut for HostedVm<H> {
 impl<H: Host> HostedVm<H> {
     pub(crate) fn from_core(core: Core, host: H) -> HostedVm<H> {
         HostedVm {
-            core,
-            host,
+            core: Box::new(core),
+            host: Box::new(host),
             fns: Vec::new(),
         }
     }
@@ -492,7 +496,7 @@ impl<H: Host> HostedVm<H> {
             let next = match host_call.take() {
                 Some(call) => Ok(Exit::Host(call)),
                 None => self.core.run_frames(&mut Hosted {
-                    host: &mut self.host,
+                    host: &mut *self.host,
                     fns: &self.fns,
                     loan: reborrow::<H>(&mut loan),
                 }),

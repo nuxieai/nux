@@ -2,7 +2,7 @@
 //! services (registry, app data, interrupt, memory limit, loading).
 
 use std::any::TypeId;
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
@@ -45,12 +45,15 @@ const _: () = {
 pub(crate) struct Shared {
     /// The VM, when no handle operation has it out. During a host callback
     /// it is here (lent from the callback's frame), see [`lend`].
-    slot: RefCell<Option<Box<vm::Vm>>>,
-    /// Spare VMs the callback trampoline swaps in while it lends the real
-    /// one out. One per nesting level, reused. Boxed: a VM moves between
-    /// the slot, a callback frame and this pool by pointer.
-    #[allow(clippy::vec_box)]
-    spares: RefCell<Vec<Box<vm::Vm>>>,
+    /// `vm::Vm` is a thin handle over boxed `Core` and host state, so it moves
+    /// between this slot, callback frames, and `spare_one` without an outer
+    /// `Box` or `RefCell` borrow.
+    slot: Cell<Option<vm::Vm>>,
+    /// Fast single-slot cache for the depth-1 spare VM swapped into callback
+    /// frames by [`lend`]; deeper nesting overflows into `spares`.
+    spare_one: Cell<Option<vm::Vm>>,
+    /// Overflow spare VMs for nested callback lending (depth >= 2).
+    spares: RefCell<Vec<vm::Vm>>,
     /// The message `Thread::resume_module` puts on a module thread's top before
     /// its error hook runs, keyed by the thread's identity (the old binding
     /// crate pushes it onto the thread; the safe VM's thread stack is not the
@@ -62,20 +65,16 @@ pub(crate) struct Shared {
     app_data: RefCell<HashMap<TypeId, Box<dyn std::any::Any>>>,
     /// Next host-extension userdata tag considered by [`Lua::reserve_userdata_tag`],
     /// scanning upward across `FIRST_RESERVED_HOST_USERDATA_TAG..FIRST_BUILTIN_USERDATA_TAG`.
-    next_host_userdata_tag: std::cell::Cell<u8>,
+    next_host_userdata_tag: Cell<u8>,
     /// Set when the last owning [`Lua`] is dropped and the VM with it.
-    closed: std::cell::Cell<bool>,
+    closed: Cell<bool>,
 }
 
 impl Shared {
     /// Runs `f` on the VM. The VM is out of the slot while `f` runs, so a
     /// host callback `f` reaches can lend it back (see [`lend`]).
     pub(crate) fn with_vm<R>(&self, f: impl FnOnce(&mut vm::Vm) -> Result<R>) -> Result<R> {
-        let taken = match self.slot.try_borrow_mut() {
-            Ok(mut slot) => slot.take(),
-            Err(_) => None,
-        };
-        let Some(boxed) = taken else {
+        let Some(vm) = self.slot.take() else {
             return Err(Error::RuntimeError(if self.closed.get() {
                 "the Lua VM was dropped".to_owned()
             } else {
@@ -85,9 +84,9 @@ impl Shared {
         // The guard puts the VM back when `f` returns or unwinds.
         let mut taken = Taken {
             shared: self,
-            vm: Some(boxed),
+            vm: Some(vm),
         };
-        let Some(vm) = taken.vm.as_deref_mut() else {
+        let Some(vm) = taken.vm.as_mut() else {
             return Err(Error::RuntimeError("the Lua VM was not taken".to_owned()));
         };
         f(vm).map_err(|error| error.recover_error_object(vm))
@@ -97,11 +96,8 @@ impl Shared {
     /// [`Lua`] is gone). Handles that outlive it report the VM dropped.
     fn close(&self) {
         self.closed.set(true);
-        let vm = self
-            .slot
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut slot| slot.take());
+        let vm = self.slot.take();
+        let spare_one = self.spare_one.take();
         let spares = self
             .spares
             .try_borrow_mut()
@@ -117,16 +113,26 @@ impl Shared {
         // Drop everything outside the borrows in case a payload's `Drop`
         // reaches the facade again, keeping `vm` dropped before `app_data` to
         // match the original teardown ordering.
-        drop((vm, spares, tops, app_data));
+        drop((vm, spare_one, spares, tops, app_data));
     }
 
-    fn spare(&self) -> Result<Box<vm::Vm>> {
+    fn spare(&self) -> Result<vm::Vm> {
+        if let Some(spare) = self.spare_one.take() {
+            return Ok(spare);
+        }
         let reused = self.spares.try_borrow_mut().ok().and_then(|mut s| s.pop());
         match reused {
             Some(spare) => Ok(spare),
-            None => vm::Vm::lending(vm::Limits::default())
-                .map(Box::new)
-                .map_err(Error::from_vm),
+            None => vm::Vm::lending(vm::Limits::default()).map_err(Error::from_vm),
+        }
+    }
+
+    fn return_spare(&self, spare: vm::Vm) {
+        if self.closed.get() {
+            return;
+        }
+        if let Some(existing) = self.spare_one.replace(Some(spare)) {
+            let _ = self.spares.try_borrow_mut().map(|mut s| s.push(existing));
         }
     }
 }
@@ -135,7 +141,7 @@ impl Shared {
 /// VM back, on unwinding too, or drops it if the owner went meanwhile.
 struct Taken<'a> {
     shared: &'a Shared,
-    vm: Option<Box<vm::Vm>>,
+    vm: Option<vm::Vm>,
 }
 
 impl Drop for Taken<'_> {
@@ -146,9 +152,7 @@ impl Drop for Taken<'_> {
         if self.shared.closed.get() {
             return;
         }
-        if let Ok(mut slot) = self.shared.slot.try_borrow_mut() {
-            *slot = Some(vm);
-        }
+        self.shared.slot.set(Some(vm));
     }
 }
 
@@ -163,18 +167,10 @@ struct LendGuard<'a> {
 impl LendGuard<'_> {
     fn finish(mut self) -> Result<()> {
         self.restored = true;
-        let returned = match self.shared.slot.try_borrow_mut() {
-            Ok(mut slot) => slot.take(),
-            Err(_) => None,
-        };
-        match returned {
+        match self.shared.slot.take() {
             Some(mut real) => {
                 std::mem::swap(self.vm, &mut real);
-                let _ = self
-                    .shared
-                    .spares
-                    .try_borrow_mut()
-                    .map(|mut s| s.push(real));
+                self.shared.return_spare(real);
                 Ok(())
             }
             None => Err(Error::RuntimeError(
@@ -189,17 +185,9 @@ impl Drop for LendGuard<'_> {
         if self.restored {
             return;
         }
-        let returned = match self.shared.slot.try_borrow_mut() {
-            Ok(mut slot) => slot.take(),
-            Err(_) => None,
-        };
-        if let Some(mut real) = returned {
+        if let Some(mut real) = self.shared.slot.take() {
             std::mem::swap(self.vm, &mut real);
-            let _ = self
-                .shared
-                .spares
-                .try_borrow_mut()
-                .map(|mut s| s.push(real));
+            self.shared.return_spare(real);
         }
     }
 }
@@ -209,20 +197,15 @@ impl Drop for LendGuard<'_> {
 /// The callback frame keeps a spare VM in its place until `f` returns or
 /// unwinds.
 pub(crate) fn lend<R>(shared: &Shared, vm: &mut vm::Vm, f: impl FnOnce() -> R) -> Result<R> {
-    let mut parked = shared.spare()?;
-    std::mem::swap(vm, &mut parked);
-    let occupied = match shared.slot.try_borrow_mut() {
-        Ok(mut slot) => slot.replace(parked),
-        Err(_) => Some(parked),
-    };
-    if let Some(mut back) = occupied {
-        // The slot was not free: undo, and refuse.
-        std::mem::swap(vm, &mut back);
-        let _ = shared.spares.try_borrow_mut().map(|mut s| s.push(back));
+    if let Some(existing) = shared.slot.take() {
+        shared.slot.set(Some(existing));
         return Err(Error::RuntimeError(
             "the Lua VM is in use by another operation".to_owned(),
         ));
     }
+    let mut parked = shared.spare()?;
+    std::mem::swap(vm, &mut parked);
+    shared.slot.set(Some(parked));
     let guard = LendGuard {
         shared,
         vm,
@@ -520,14 +503,15 @@ impl Lua {
             hash_seed: nux_runtime::host_entropy_seed(),
             ..vm::Limits::default()
         };
-        let vm = vm::Vm::lending(limits).ok().map(Box::new);
+        let vm = vm::Vm::lending(limits).ok();
         let shared = Rc::new(Shared {
-            slot: RefCell::new(vm),
+            slot: Cell::new(vm),
+            spare_one: Cell::new(None),
             spares: RefCell::new(Vec::new()),
             module_error_tops: RefCell::new(HashMap::new()),
             app_data: RefCell::new(HashMap::new()),
-            next_host_userdata_tag: std::cell::Cell::new(FIRST_RESERVED_HOST_USERDATA_TAG),
-            closed: std::cell::Cell::new(false),
+            next_host_userdata_tag: Cell::new(FIRST_RESERVED_HOST_USERDATA_TAG),
+            closed: Cell::new(false),
         });
         let _ = shared.with_vm(|vm| {
             vm.set_app_data(FacadeHandle(Rc::downgrade(&shared)));
@@ -1414,4 +1398,37 @@ pub fn compile(source: &[u8]) -> Result<Vec<u8>> {
             Error::runtime(":0: compilation failed")
         }
     })
+}
+
+#[cfg(test)]
+mod lend_tests {
+    use super::*;
+
+    #[test]
+    fn nested_lend_reuses_spare_one_and_overflow_spares_cleanly() {
+        let lua = Lua::new();
+        let inner = lua
+            .create_function(|lua, x: i64| {
+                // Depth 2: exercises `spares` overflow beyond `spare_one`.
+                let t = lua.create_table();
+                t.set("v", x.saturating_add(1))?;
+                t.get::<i64>("v")
+            })
+            .unwrap();
+        let inner_ref = inner.clone();
+        let outer = lua
+            .create_function(move |_lua, x: i64| {
+                // Depth 1: exercises `spare_one`, then calls depth 2.
+                inner_ref.call::<i64>(x.saturating_mul(2))
+            })
+            .unwrap();
+
+        for i in 0..8 {
+            let out: i64 = outer.call(i).unwrap();
+            assert_eq!(out, i * 2 + 1);
+        }
+        // `spare_one` should be populated and reusable; `spares` should hold the depth-2 spare.
+        assert!(lua.0.spare_one.take().is_some());
+        drop((outer, inner, lua));
+    }
 }

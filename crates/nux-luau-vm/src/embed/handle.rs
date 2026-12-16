@@ -31,40 +31,60 @@ use crate::roots::Root;
 
 /// Roots whose handles were dropped, waiting for `Compat` to release them.
 #[derive(Default)]
-pub(crate) struct ReleaseQueue(Cell<Vec<Root>>);
+pub(crate) struct ReleaseQueue {
+    queued: Cell<Vec<Root>>,
+    len: Cell<usize>,
+    cap: Cell<usize>,
+}
 
 impl ReleaseQueue {
     fn push(&self, root: Root) {
-        let mut queued = self.0.take();
+        let mut queued = self.queued.take();
         queued.push(root);
-        self.0.set(queued);
+        self.len.set(queued.len());
+        self.cap.set(queued.capacity());
+        self.queued.set(queued);
     }
 
     /// Makes room for `n` more roots, so `n` drops push without allocating.
+    #[inline]
     pub(crate) fn reserve(&self, n: usize) {
-        let mut queued = self.0.take();
+        if self.len.get().saturating_add(n) <= self.cap.get() {
+            return;
+        }
+        let mut queued = self.queued.take();
         queued.reserve(n);
-        self.0.set(queued);
+        self.cap.set(queued.capacity());
+        self.queued.set(queued);
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len.get() == 0
     }
 
     /// The queued roots, in a vector to hand back with [`Self::restore`].
     pub(crate) fn take(&self) -> Vec<Root> {
-        self.0.take()
+        self.len.set(0);
+        self.cap.set(0);
+        self.queued.take()
     }
 
     /// Puts an emptied vector back, keeping its capacity.
     pub(crate) fn restore(&self, mut emptied: Vec<Root>) {
         emptied.clear();
-        let queued = self.0.take();
-        emptied.extend(queued);
-        self.0.set(emptied);
+        if self.len.get() != 0 {
+            let queued = self.queued.take();
+            emptied.extend(queued);
+        }
+        self.len.set(emptied.len());
+        self.cap.set(emptied.capacity());
+        self.queued.set(emptied);
     }
 
+    #[inline]
     pub(crate) fn len(&self) -> usize {
-        let queued = self.0.take();
-        let n = queued.len();
-        self.0.set(queued);
-        n
+        self.len.get()
     }
 }
 

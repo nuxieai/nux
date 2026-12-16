@@ -982,12 +982,28 @@ impl<L: LoanFamily> Vm<L> {
     /// meaningful inside that metamethod; outside a host function it is
     /// `None`.
     pub fn namecall_method(&mut self) -> Option<Vec<u8>> {
+        self.with_namecall_method(|bytes| bytes.map(<[u8]>::to_vec))
+    }
+
+    /// Borrows the current `__namecall` method bytes in place without
+    /// allocating a `Vec<u8>`.
+    #[inline]
+    pub fn with_namecall_method<R>(&mut self, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
         let frames = self.frames_observed();
-        let frame = frames.last()?;
-        let HeapFunction::Native(_) = frames.heap.function(frame.closure) else {
-            return None;
-        };
-        frames.namecall.map(|id| frames.heap.str_bytes(id).to_vec())
+        let bytes = frames.last().and_then(|frame| {
+            let HeapFunction::Native(_) = frames.heap.function(frame.closure) else {
+                return None;
+            };
+            frames.namecall.map(|id| frames.heap.str_bytes(id))
+        });
+        f(bytes)
+    }
+
+    /// Whether the running thread currently has at least one active call frame
+    /// (equivalent to `self.inspect_stack(0).is_some()`, without allocating).
+    #[inline]
+    pub fn has_active_frames(&self) -> bool {
+        self.has_frames()
     }
 
     /// C++ `lua_getinfo(level, "sl")`: level 0 is the running function
@@ -1199,6 +1215,225 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         self.vm.wrap(v).map_err(HostError::from)
     }
 
+    fn raw_at(&self, i: isize) -> RawValue {
+        self.slot(i).map_or(RawValue::Nil, |s| self.vm.get(s))
+    }
+
+    /// Reads argument `i` as an exact `i64` integer directly from the stack
+    /// without rounding through `f64`.
+    #[inline]
+    pub fn arg_i64(&self, i: isize) -> Option<i64> {
+        match self.raw_at(i) {
+            RawValue::Integer(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Reads argument `i` as an `f64` directly from the stack without wrapping.
+    #[inline]
+    pub fn arg_f64(&self, i: isize) -> Option<f64> {
+        match self.raw_at(i) {
+            RawValue::Number(n) => Some(n),
+            RawValue::Integer(n) => Some(n as f64),
+            _ => None,
+        }
+    }
+
+    /// Reads argument `i` as a 3-component vector directly from the stack.
+    #[inline]
+    pub fn arg_vector(&self, i: isize) -> Option<[f32; 3]> {
+        match self.raw_at(i) {
+            RawValue::Vector(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Reads argument `i` as a boolean directly from the stack.
+    #[inline]
+    pub fn arg_bool(&self, i: isize) -> Option<bool> {
+        match self.raw_at(i) {
+            RawValue::Boolean(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Whether argument `i` is nil (or absent).
+    #[inline]
+    pub fn arg_is_nil(&self, i: isize) -> bool {
+        matches!(self.raw_at(i), RawValue::Nil)
+    }
+
+    /// Whether argument `i` is a table.
+    #[inline]
+    pub fn arg_is_table(&self, i: isize) -> bool {
+        matches!(self.raw_at(i), RawValue::Table(_))
+    }
+
+    /// Whether argument `i` is a table that has a metatable installed.
+    #[inline]
+    pub fn arg_table_has_metatable(&self, i: isize) -> bool {
+        match self.raw_at(i) {
+            RawValue::Table(tid) => self.vm.heap.table(tid).meta.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Borrows string argument `i`'s bytes in place without creating a handle
+    /// or copying.
+    #[inline]
+    pub fn with_string_arg<R>(&self, i: isize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        match self.raw_at(i) {
+            RawValue::String(id) => Some(f(self.vm.heap.str_bytes(id))),
+            _ => None,
+        }
+    }
+
+    /// Borrows buffer argument `i`'s bytes in place without creating a handle
+    /// or copying.
+    #[inline]
+    pub fn with_buffer_arg<R>(&self, i: isize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        match self.raw_at(i) {
+            RawValue::Buffer(id) => Some(f(self.vm.heap.buffer(id))),
+            _ => None,
+        }
+    }
+
+    /// Checks whether table argument `i`'s raw field `key` equals the interned
+    /// string `expected`, with zero handle allocation or string comparison.
+    #[inline]
+    pub fn table_raw_field_equals(&self, i: isize, key: &LuaString, expected: &LuaString) -> bool {
+        let RawValue::Table(tid) = self.raw_at(i) else {
+            return false;
+        };
+        let Ok(k @ RawValue::String(_)) = self.vm.handle_value(&key.0) else {
+            return false;
+        };
+        let Ok(RawValue::String(exp_id)) = self.vm.handle_value(&expected.0) else {
+            return false;
+        };
+        matches!(self.vm.heap.table(tid).get(k), RawValue::String(got_id) if got_id == exp_id)
+    }
+
+    /// Reads a raw numeric field `key` from table argument `i`: `Some(Some(n))`
+    /// for a number, `Some(None)` when absent (`nil`), and `None` when present
+    /// with a non-numeric value or when argument `i` is not a table.
+    #[inline]
+    pub fn table_raw_field_number_or_nil(&self, i: isize, key: &LuaString) -> Option<Option<f64>> {
+        let RawValue::Table(tid) = self.raw_at(i) else {
+            return None;
+        };
+        let Ok(k @ RawValue::String(_)) = self.vm.handle_value(&key.0) else {
+            return None;
+        };
+        match self.vm.heap.table(tid).get(k) {
+            RawValue::Nil => Some(None),
+            RawValue::Number(n) => Some(Some(n)),
+            RawValue::Integer(n) => Some(Some(n as f64)),
+            _ => None,
+        }
+    }
+
+    /// Reads a raw numeric array element `index` (1-based) from table argument
+    /// `i`: `Some(Some(n))` for a number, `Some(None)` when absent (`nil`), and
+    /// `None` when present with a non-numeric value or not a table.
+    #[inline]
+    pub fn table_raw_index_number_or_nil(&self, i: isize, index: i64) -> Option<Option<f64>> {
+        let RawValue::Table(tid) = self.raw_at(i) else {
+            return None;
+        };
+        match self.vm.heap.table(tid).get_int(index) {
+            RawValue::Nil => Some(None),
+            RawValue::Number(n) => Some(Some(n)),
+            RawValue::Integer(n) => Some(Some(n as f64)),
+            _ => None,
+        }
+    }
+
+    /// Reads a raw numeric field `key` from table argument `i` without wrapping.
+    #[inline]
+    pub fn table_raw_field_number(&self, i: isize, key: &LuaString) -> Option<f64> {
+        self.table_raw_field_number_or_nil(i, key).flatten()
+    }
+
+    /// Reads a raw numeric array element `index` (1-based) from table argument
+    /// `i` without wrapping.
+    #[inline]
+    pub fn table_raw_index_number(&self, i: isize, index: i64) -> Option<f64> {
+        self.table_raw_index_number_or_nil(i, index).flatten()
+    }
+
+    /// Allocates a pre-sized table populated with `(key, value)` hash fields
+    /// and optional `metatable`, and pushes it directly onto the stack without
+    /// creating a temporary rooted [`Table`] handle.
+    pub fn push_table_fields(
+        &mut self,
+        fields: &[(&LuaString, Value)],
+        metatable: Option<&Table>,
+    ) -> Result<(), HostError> {
+        let mt = match metatable {
+            Some(m) => Some(m.id(self.vm).map_err(HostError::from)?),
+            None => None,
+        };
+        for &(key, ref val) in fields {
+            let _ = self.vm.handle_value(&key.0).map_err(HostError::from)?;
+            let _ = self.vm.lower(val).map_err(HostError::from)?;
+        }
+        let tid = self
+            .vm
+            .protect(|vm| {
+                let tid = vm.new_table(0, fields.len())?;
+                for &(key, ref val) in fields {
+                    let k = vm
+                        .handle_value(&key.0)
+                        .map_err(|e| vm.runtime_error(e.to_string()))?;
+                    let v = vm.lower(val).map_err(|e| vm.runtime_error(e.to_string()))?;
+                    vm.raw_set(tid, k, v)?;
+                }
+                if let Some(mt) = mt {
+                    vm.heap.table_mut(tid).meta = Some(mt);
+                }
+                Ok(tid)
+            })
+            .map_err(HostError::from)?;
+        self.vm
+            .push(RawValue::Table(tid))
+            .map_err(|t| self.throw(t))
+    }
+
+    /// Allocates a pre-sized 1-based array table of `f64` values with optional
+    /// `metatable`, and pushes it directly onto the stack without creating a
+    /// temporary rooted [`Table`] handle.
+    pub fn push_table_array_f64(
+        &mut self,
+        values: &[f64],
+        metatable: Option<&Table>,
+    ) -> Result<(), HostError> {
+        let mt = match metatable {
+            Some(m) => Some(m.id(self.vm).map_err(HostError::from)?),
+            None => None,
+        };
+        let tid = self
+            .vm
+            .protect(|vm| {
+                let tid = vm.new_table(values.len(), 0)?;
+                for (idx, &val) in values.iter().enumerate() {
+                    vm.raw_set(
+                        tid,
+                        RawValue::Number(idx.saturating_add(1) as f64),
+                        RawValue::Number(val),
+                    )?;
+                }
+                if let Some(mt) = mt {
+                    vm.heap.table_mut(tid).meta = Some(mt);
+                }
+                Ok(tid)
+            })
+            .map_err(HostError::from)?;
+        self.vm
+            .push(RawValue::Table(tid))
+            .map_err(|t| self.throw(t))
+    }
+
     /// The value at index `i` converted to `T`; a failed conversion is
     /// `luaL_typeerror` for argument `i`.
     pub fn get<T: FromLua>(&mut self, i: isize) -> Result<T, HostError> {
@@ -1256,6 +1491,38 @@ impl<L: LoanFamily> HostCtx<'_, L> {
     pub fn push(&mut self, value: impl IntoLua) -> Result<(), HostError> {
         let v = value.into_lua(self.vm).map_err(HostError::from)?;
         let raw = self.vm.lower(&v).map_err(HostError::from)?;
+        self.vm.push(raw).map_err(|t| self.throw(t))
+    }
+
+    /// Allocates a tagged userdata and pushes it directly onto the VM stack
+    /// without creating a temporary rooted [`AnyUserData`] handle.
+    pub fn push_userdata_tagged<T: 'static>(&mut self, value: T, tag: u8) -> Result<(), HostError> {
+        if tag >= UTAG_LIMIT {
+            return Err(HostError::from(Error::Host(format!(
+                "userdata tag {tag} is not below {UTAG_LIMIT}"
+            ))));
+        }
+        let meta = self
+            .vm
+            .tag_metas
+            .get(usize::from(tag))
+            .copied()
+            .flatten()
+            .or_else(|| {
+                self.vm
+                    .host
+                    .type_metas
+                    .get(&TypeId::of::<T>())
+                    .map(|&(meta, _)| meta)
+            });
+        let raw = self
+            .vm
+            .protect(|vm| {
+                vm.new_userdata(Payload::new(value), std::mem::size_of::<T>(), tag, meta)
+                    .map(RawValue::Userdata)
+            })
+            .map_err(HostError::from)?;
+        self.vm.mark_tag_used(tag);
         self.vm.push(raw).map_err(|t| self.throw(t))
     }
 
@@ -1578,13 +1845,129 @@ impl Table {
         V::from_lua(v, vm)
     }
 
-    /// `t.name` (the old binding crate's patch `get_field`).
+    /// `t.name` (the old binding crate's patch `get_field`), avoiding a
+    /// temporary rooted string handle for the field name.
     pub fn get_field<V: FromLua>(
         &self,
         vm: &mut Vm<impl LoanFamily>,
         name: &str,
     ) -> Result<V, Error> {
-        self.get(vm, name)
+        self.get_field_with(vm, None, name)
+    }
+
+    /// [`Table::get_field`] with `loan` lent to an `__index` it runs.
+    pub fn get_field_lent<V: FromLua, L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        loan: &mut <L as LoanFamily>::Loan<'_>,
+        name: &str,
+    ) -> Result<V, Error> {
+        self.get_field_with(vm, Some(L::shorten(loan)), name)
+    }
+
+    fn get_field_with<L: LoanFamily, V: FromLua>(
+        &self,
+        vm: &mut Vm<L>,
+        loan: Lent<'_, Compat<L>>,
+        name: &str,
+    ) -> Result<V, Error> {
+        let t = self.id(vm)?;
+        let v = vm.protect_value(|vm| {
+            let k = RawValue::String(vm.heap.intern(name.as_bytes())?);
+            let step = vm.get_table_step(RawValue::Table(t), k)?;
+            vm.meta_now(step, loan)
+        })?;
+        V::from_lua(v, vm)
+    }
+
+    /// `t.name = value` with metamethods, avoiding a temporary rooted string
+    /// handle for the field name.
+    pub fn set_field<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        name: &str,
+        value: impl IntoLua,
+    ) -> Result<(), Error> {
+        let t = self.id(vm)?;
+        let (v, _value_root) = vm.lower_into(value)?;
+        let out = vm.protect(|vm| {
+            let k = RawValue::String(vm.heap.intern(name.as_bytes())?);
+            let step = vm.set_table_step(RawValue::Table(t), k, v)?;
+            vm.meta_now(step, None).map(drop)
+        });
+        vm.settle();
+        out
+    }
+
+    /// Looks up `self[name]` (honoring `__index`); if it is a function, calls
+    /// `f(self, ...extra_args)` for its first return value (`Nil` when none),
+    /// returning `Ok(None)` if `self[name]` is not a function.
+    ///
+    /// Executes lookup, call, and first-result extraction in one protected VM
+    /// entry without temporary `Vec` allocations or a rooted function handle.
+    pub fn call_method_one<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        name: &str,
+        extra_args: &[Value],
+    ) -> Result<Option<Value>, Error> {
+        self.call_method_one_inner(vm, None, name, extra_args)
+    }
+
+    /// [`Table::call_method_one`] with `loan` lent to the function call.
+    pub fn call_method_one_lent<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        loan: &mut <L as LoanFamily>::Loan<'_>,
+        name: &str,
+        extra_args: &[Value],
+    ) -> Result<Option<Value>, Error> {
+        self.call_method_one_inner(vm, Some(L::shorten(loan)), name, extra_args)
+    }
+
+    fn call_method_one_inner<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        mut loan: Lent<'_, Compat<L>>,
+        name: &str,
+        extra_args: &[Value],
+    ) -> Result<Option<Value>, Error> {
+        let t = self.id(vm)?;
+        for arg in extra_args {
+            let _ = vm.lower(arg)?;
+        }
+        let top = vm.exec.top;
+        let outcome = vm.protect(|vm| {
+            let k = RawValue::String(vm.heap.intern(name.as_bytes())?);
+            let step = vm.get_table_step(RawValue::Table(t), k)?;
+            let f = vm.meta_now(step, crate::hosted::reborrow::<Compat<L>>(&mut loan))?;
+            if !matches!(f, RawValue::Function(_)) {
+                return Ok(None);
+            }
+            let at = vm.scratch();
+            let nargs = 1usize.saturating_add(extra_args.len());
+            vm.ensure_stack(
+                at.saturating_add(1)
+                    .saturating_add(nargs)
+                    .saturating_add(MIN_STACK),
+            )?;
+            vm.set(at, f);
+            vm.set(at.saturating_add(1), RawValue::Table(t));
+            for (i, arg) in extra_args.iter().enumerate() {
+                let raw = vm.lower(arg).map_err(|e| vm.runtime_error(e.to_string()))?;
+                vm.set(at.saturating_add(2).saturating_add(i), raw);
+            }
+            vm.exec.top = at.saturating_add(1).saturating_add(nargs);
+            vm.call_value(at, nargs, 1, loan)?;
+            Ok(Some(vm.get(at)))
+        });
+        let out = outcome.and_then(|res| match res {
+            Some(raw) => vm.wrap(raw).map(Some),
+            None => Ok(None),
+        });
+        vm.exec.top = top;
+        vm.settle();
+        out
     }
 
     /// `t[key] = value` with metamethods (C++ `lua_settable`).
@@ -1813,6 +2196,55 @@ impl Function {
         R::from_lua_multi(results, vm)
     }
 
+    /// Calls the function with `args` and returns only its first return value
+    /// (`Nil` when none), without allocating temporary `Vec`s.
+    pub fn call_one<L: LoanFamily>(&self, vm: &mut Vm<L>, args: &[Value]) -> Result<Value, Error> {
+        self.call_one_inner(vm, None, args)
+    }
+
+    /// [`Function::call_one`] with `loan` lent to the call.
+    pub fn call_one_lent<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        loan: &mut <L as LoanFamily>::Loan<'_>,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        self.call_one_inner(vm, Some(L::shorten(loan)), args)
+    }
+
+    fn call_one_inner<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        loan: Lent<'_, Compat<L>>,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        let f = vm.handle_value(&self.0)?;
+        for arg in args {
+            let _ = vm.lower(arg)?;
+        }
+        let top = vm.exec.top;
+        let at = vm.scratch();
+        let raw = vm.protect(|vm| {
+            vm.ensure_stack(
+                at.saturating_add(1)
+                    .saturating_add(args.len())
+                    .saturating_add(MIN_STACK),
+            )?;
+            vm.set(at, f);
+            for (i, arg) in args.iter().enumerate() {
+                let raw = vm.lower(arg).map_err(|e| vm.runtime_error(e.to_string()))?;
+                vm.set(at.saturating_add(1).saturating_add(i), raw);
+            }
+            vm.exec.top = at.saturating_add(1).saturating_add(args.len());
+            vm.call_value(at, args.len(), 1, loan)?;
+            Ok(vm.get(at))
+        });
+        let out = raw.and_then(|raw| vm.wrap(raw));
+        vm.exec.top = top;
+        vm.settle();
+        out
+    }
+
     /// A Lua function's environment (`getfenv`); `None` for a native.
     pub fn environment<L: LoanFamily>(&self, vm: &mut Vm<L>) -> Result<Option<Table>, Error> {
         let RawValue::Function(id) = vm.handle_value(&self.0)? else {
@@ -1853,14 +2285,24 @@ impl Function {
 }
 
 impl LuaString {
-    pub fn as_bytes<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<Vec<u8>, Error> {
+    /// Borrows the string bytes in place without copying: `f` cannot reach the VM.
+    #[inline]
+    pub fn with_bytes<L: LoanFamily, R>(
+        &self,
+        vm: &Vm<L>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, Error> {
         match vm.handle_value(&self.0)? {
-            RawValue::String(id) => Ok(vm.heap.str_bytes(id).to_vec()),
+            RawValue::String(id) => Ok(f(vm.heap.str_bytes(id))),
             other => Err(Error::Host(format!(
                 "expected a string, got {}",
                 other.type_name()
             ))),
         }
+    }
+
+    pub fn as_bytes<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<Vec<u8>, Error> {
+        self.with_bytes(vm, <[u8]>::to_vec)
     }
 
     /// The bytes as UTF-8, or a conversion error.
@@ -2421,5 +2863,251 @@ impl<T: 'static, L: LoanFamily> UserDataType<T, L> {
         f: impl Fn(&mut HostCtx<'_, L>) -> Result<usize, HostError> + 'static,
     ) {
         self.meta.push((name.to_owned(), Rc::new(f)));
+    }
+}
+
+#[cfg(test)]
+mod frame_perf_tests {
+    use super::*;
+    use crate::Limits;
+
+    type TestResult = Result<(), Error>;
+
+    fn fail(message: &str) -> Error {
+        Error::Host(message.to_owned())
+    }
+
+    fn check(condition: bool, message: &str) -> TestResult {
+        if condition {
+            Ok(())
+        } else {
+            Err(fail(message))
+        }
+    }
+
+    struct CounterLoan;
+    impl LoanFamily for CounterLoan {
+        type Loan<'l> = u32;
+        fn shorten<'a, 'l: 'a>(loan: &'a mut u32) -> &'a mut u32 {
+            loan
+        }
+    }
+
+    #[test]
+    fn table_field_and_method_one_helpers_honor_metamethods_and_loans() -> TestResult {
+        let mut vm = Vm::<CounterLoan>::lending(Limits::default())?;
+        let obj = vm.create_table()?;
+        let mt = vm.create_table()?;
+        let backing = vm.create_table()?;
+        let backing_get = backing.clone();
+        let backing_set = backing.clone();
+
+        let method = vm.create_host_function("m", |ctx| {
+            let delta = ctx.arg_f64(2).unwrap_or(0.0);
+            if let Some(loan) = ctx.loan() {
+                *loan = loan.saturating_add(10);
+            }
+            ctx.push(delta + 1.0)?;
+            ctx.push(999.0)?;
+            Ok(2)
+        })?;
+        let method_for_idx = method.clone();
+
+        let index_fn = vm.create_host_function("__index", move |ctx| {
+            if let Some(loan) = ctx.loan() {
+                *loan = loan.saturating_add(1);
+            }
+            if ctx
+                .with_string_arg(2, |b| b == b"dyn_method")
+                .unwrap_or(false)
+            {
+                ctx.push(method_for_idx.clone())?;
+                return Ok(1);
+            }
+            let key = ctx.value(2)?;
+            let val: Value = backing_get.raw_get(ctx, key).map_err(HostError::from)?;
+            ctx.push(val)?;
+            Ok(1)
+        })?;
+        let newindex_fn = vm.create_host_function("__newindex", move |ctx| {
+            let key = ctx.value(2)?;
+            let val = ctx.value(3)?;
+            backing_set
+                .raw_set(ctx, key, val)
+                .map_err(HostError::from)?;
+            Ok(0)
+        })?;
+        mt.raw_set(&mut vm, "__index", index_fn)?;
+        mt.raw_set(&mut vm, "__newindex", newindex_fn)?;
+        obj.set_metatable(&mut vm, Some(&mt))?;
+
+        // set_field / get_field honor __newindex and __index.
+        obj.set_field(&mut vm, "alpha", Value::Number(7.5))?;
+        let got: Value = obj.get_field(&mut vm, "alpha")?;
+        check(
+            matches!(got, Value::Number(n) if n == 7.5),
+            "get_field via __index",
+        )?;
+
+        // get_field_lent forwards loan to __index.
+        let mut loan = 0u32;
+        let got_lent: Value = obj.get_field_lent(&mut vm, &mut loan, "alpha")?;
+        check(
+            matches!(got_lent, Value::Number(n) if n == 7.5),
+            "get_field_lent value",
+        )?;
+        check(loan == 1, "get_field_lent forwarded loan to __index")?;
+
+        // call_method_one_lent forwards loan to BOTH __index and the resolved method,
+        // and returns only the first return value.
+        let mut loan2 = 0u32;
+        let res =
+            obj.call_method_one_lent(&mut vm, &mut loan2, "dyn_method", &[Value::Number(4.0)])?;
+        check(
+            matches!(res, Some(Value::Number(n)) if n == 5.0),
+            "call_method_one_lent first result",
+        )?;
+        check(
+            loan2 == 11,
+            "call_method_one_lent forwarded loan to __index and method",
+        )?;
+
+        // Non-function field returns Ok(None).
+        let missing = obj.call_method_one(&mut vm, "alpha", &[])?;
+        check(missing.is_none(), "non-function field returns Ok(None)")?;
+
+        // Function::call_one and call_one_lent (including 0-return -> Nil and error unwind).
+        let void_fn = vm.create_host_function("void_fn", |ctx| {
+            if let Some(loan) = ctx.loan() {
+                *loan = loan.saturating_add(3);
+            }
+            Ok(0)
+        })?;
+        let mut loan3 = 0u32;
+        let nil_res = void_fn.call_one_lent(&mut vm, &mut loan3, &[])?;
+        check(nil_res.is_nil(), "0-return call_one yields Nil")?;
+        check(loan3 == 3, "call_one_lent forwarded loan")?;
+
+        let fail_fn = vm.create_host_function("fail_fn", |_| Err(HostError::raw("boom")))?;
+        check(
+            fail_fn.call_one(&mut vm, &[]).is_err(),
+            "call_one propagates error",
+        )?;
+        check(!vm.has_active_frames(), "no active frames after calls")?;
+        check(vm.accounting_drift() == 0, "zero accounting drift")
+    }
+
+    #[test]
+    fn host_ctx_zero_handle_stack_and_table_helpers() -> TestResult {
+        let mut vm = Vm::new()?;
+        check(!vm.has_active_frames(), "top level has no active frames")?;
+
+        let s = vm.create_string(b"hello")?;
+        let matched = s.with_bytes(&vm, |b| b == b"hello")?;
+        check(matched, "LuaString::with_bytes matches")?;
+
+        let tag: u8 = 77;
+        let tag_mt = vm.create_table()?;
+        tag_mt.raw_set(&mut vm, "marker", 123.0)?;
+        vm.set_tag_metatable(tag, Some(&tag_mt))?;
+
+        let k_kind = vm.create_string(b"_kind")?;
+        let k_entity = vm.create_string(b"entity")?;
+        let k_x = vm.create_string(b"x")?;
+        let k_y = vm.create_string(b"y")?;
+        let k_bad = vm.create_string(b"bad")?;
+        let k_missing = vm.create_string(b"missing")?;
+        let out_mt = vm.create_table()?;
+
+        let k_kind_c = k_kind.clone();
+        let k_entity_c = k_entity.clone();
+        let k_x_c = k_x.clone();
+        let k_y_c = k_y.clone();
+        let k_bad_c = k_bad.clone();
+        let k_missing_c = k_missing.clone();
+        let out_mt_c = out_mt.clone();
+
+        let inspector = vm.create_host_function("inspect", move |ctx| {
+            if !ctx.has_active_frames() {
+                return Err(HostError::raw("expected active frames inside host fn"));
+            }
+            if ctx.arg_f64(1) != Some(3.5)
+                || ctx.arg_i64(1).is_some()
+                || ctx.arg_vector(2) != Some([1.0, 2.0, 3.0])
+                || ctx.arg_bool(3) != Some(true)
+                || !ctx.arg_is_nil(4)
+                || ctx.with_string_arg(5, |b| b == b"abc") != Some(true)
+                || ctx.with_buffer_arg(6, |b| b == b"\x01\x02\x03") != Some(true)
+                || ctx.arg_i64(8) != Some(9_007_199_254_740_993i64)
+            {
+                return Err(HostError::raw("scalar/string/buffer stack readers failed"));
+            }
+            if !ctx.arg_is_table(7)
+                || ctx.arg_table_has_metatable(7)
+                || !ctx.table_raw_field_equals(7, &k_kind_c, &k_entity_c)
+                || ctx.table_raw_field_number_or_nil(7, &k_x_c) != Some(Some(10.0))
+                || ctx.table_raw_field_number_or_nil(7, &k_missing_c) != Some(None)
+                || ctx.table_raw_field_number_or_nil(7, &k_bad_c).is_some()
+                || ctx.table_raw_index_number_or_nil(7, 1) != Some(Some(20.0))
+                || ctx.table_raw_index_number_or_nil(7, 2).is_some()
+                || ctx.table_raw_index_number_or_nil(7, 3) != Some(None)
+            {
+                return Err(HostError::raw("raw table lookup helpers failed"));
+            }
+            ctx.push_table_fields(
+                &[(&k_x_c, Value::Number(1.0)), (&k_y_c, Value::Number(2.0))],
+                Some(&out_mt_c),
+            )?;
+            ctx.push_table_array_f64(&[4.0, 5.0, 6.0], Some(&out_mt_c))?;
+            ctx.push_userdata_tagged(42u64, tag)?;
+            Ok(3)
+        })?;
+
+        let tbl = vm.create_table()?;
+        tbl.raw_set(&mut vm, "_kind", "entity")?;
+        tbl.raw_set(&mut vm, "x", 10.0)?;
+        tbl.raw_set(&mut vm, "bad", "not_a_number")?;
+        tbl.raw_set(&mut vm, 1i64, 20.0)?;
+        tbl.raw_set(&mut vm, 2i64, "nope")?;
+        let buf = vm.create_buffer_from(&[1, 2, 3])?;
+        let str_arg = vm.create_string(b"abc")?;
+
+        let (fields_tbl, arr_tbl, ud): (Table, Table, AnyUserData) = inspector.call(
+            &mut vm,
+            (
+                3.5f64,
+                Value::Vector([1.0, 2.0, 3.0]),
+                true,
+                Value::Nil,
+                str_arg,
+                buf,
+                tbl,
+                Value::Integer(9_007_199_254_740_993i64),
+            ),
+        )?;
+        let fx: f64 = fields_tbl.raw_get(&mut vm, "x")?;
+        let fy: f64 = fields_tbl.raw_get(&mut vm, "y")?;
+        check(fx == 1.0 && fy == 2.0, "push_table_fields values")?;
+        check(
+            fields_tbl.metatable(&mut vm)?.is_some(),
+            "push_table_fields metatable",
+        )?;
+        let a1: f64 = arr_tbl.raw_get(&mut vm, 1i64)?;
+        let a3: f64 = arr_tbl.raw_get(&mut vm, 3i64)?;
+        check(a1 == 4.0 && a3 == 6.0, "push_table_array_f64 values")?;
+        check(
+            arr_tbl.metatable(&mut vm)?.is_some(),
+            "push_table_array_f64 metatable",
+        )?;
+        check(
+            ud.get_copy::<u64>(&vm)? == 42u64,
+            "push_userdata_tagged payload",
+        )?;
+        drop((fields_tbl, arr_tbl, ud, inspector, tag_mt, out_mt, s));
+        vm.collect();
+        check(
+            vm.accounting_drift() == 0,
+            "zero accounting drift after drop",
+        )
     }
 }

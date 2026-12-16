@@ -1237,6 +1237,11 @@ impl Heap {
 
     /// The freed natives the host has not taken yet; taking empties the
     /// list, so each one is handed out exactly once.
+    #[inline]
+    pub(crate) fn has_freed_natives(&self) -> bool {
+        !self.freed_natives.is_empty()
+    }
+
     pub(crate) fn take_freed_natives(&mut self) -> Vec<(HostFnId, u32)> {
         std::mem::take(&mut self.freed_natives)
     }
@@ -1244,6 +1249,11 @@ impl Heap {
     /// As `take_freed_natives`, keeping the list's storage.
     pub(crate) fn drain_freed_natives(&mut self) -> std::vec::Drain<'_, (HostFnId, u32)> {
         self.freed_natives.drain(..)
+    }
+
+    #[inline]
+    pub(crate) fn has_freed_userdata(&self) -> bool {
+        !self.freed_userdata.is_empty()
     }
 
     /// The payload keys of the userdata freed since the last call; each

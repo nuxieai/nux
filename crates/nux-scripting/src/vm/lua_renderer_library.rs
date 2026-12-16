@@ -3,7 +3,10 @@
 use crate::luau::{Lua, Result};
 use nux_render_api::Factory as RenderFactory;
 use nux_render_api::{DeferredCanvasHostHandle, OreContextHandle, PersistentFactoryContext};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use super::command_server::PersistentRenderContext;
 use super::lua_canvas::ScriptedCanvas;
@@ -14,6 +17,25 @@ pub(crate) struct RendererBindings {
     render_context: PersistentRenderContext,
     routing: Rc<RefCell<ScriptingRouting>>,
     open_canvas_frames: Rc<RefCell<OpenCanvasFrames>>,
+    fast: Rc<BindingsFastState>,
+}
+
+struct BindingsFastState {
+    has_persistent_context: Cell<bool>,
+    has_routing_context: Cell<bool>,
+    open_canvas_frame_count: Cell<usize>,
+    next_open_canvas_frame_token: Cell<u64>,
+}
+
+impl Default for BindingsFastState {
+    fn default() -> Self {
+        Self {
+            has_persistent_context: Cell::new(false),
+            has_routing_context: Cell::new(false),
+            open_canvas_frame_count: Cell::new(0),
+            next_open_canvas_frame_token: Cell::new(1),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -46,11 +68,16 @@ impl RendererBindings {
             render_context: PersistentRenderContext::default(),
             routing: Rc::default(),
             open_canvas_frames: Rc::default(),
+            fast: Rc::default(),
         }
     }
 
     pub(crate) fn bootstrap_render_context(&self, factory: &mut dyn RenderFactory) -> Result<()> {
-        self.render_context.install(factory)
+        let result = self.render_context.install(factory);
+        if result.is_ok() {
+            self.fast.has_persistent_context.set(true);
+        }
+        result
     }
 
     pub(crate) fn register_open_canvas_frame(&self, canvas: Rc<RefCell<ScriptedCanvas>>) {
@@ -58,10 +85,15 @@ impl RendererBindings {
             let token = open.next_token;
             open.next_token = token.wrapping_add(1);
             open.frames.push(OpenCanvasFrame { token, canvas });
+            self.fast.next_open_canvas_frame_token.set(open.next_token);
+            self.fast.open_canvas_frame_count.set(open.frames.len());
         }
     }
 
     pub(crate) fn unregister_open_canvas_frame(&self, canvas: &Rc<RefCell<ScriptedCanvas>>) {
+        if self.fast.open_canvas_frame_count.get() == 0 {
+            return;
+        }
         if let Ok(mut open) = self.open_canvas_frames.try_borrow_mut()
             && let Some(index) = open
                 .frames
@@ -69,26 +101,26 @@ impl RendererBindings {
                 .position(|frame| Rc::ptr_eq(&frame.canvas, canvas))
         {
             open.frames.remove(index);
+            self.fast.open_canvas_frame_count.set(open.frames.len());
         }
     }
 
     #[cfg(test)]
     pub(crate) fn open_canvas_frame_count(&self) -> usize {
-        self.open_canvas_frames
-            .try_borrow()
-            .map_or(0, |open| open.frames.len())
+        self.fast.open_canvas_frame_count.get()
     }
 
     pub(crate) fn next_open_canvas_frame_token(&self) -> u64 {
-        self.open_canvas_frames
-            .try_borrow()
-            .map_or(0, |open| open.next_token)
+        self.fast.next_open_canvas_frame_token.get()
     }
 
     pub(crate) fn take_open_canvas_frames_from(
         &self,
         token: u64,
     ) -> Vec<Rc<RefCell<ScriptedCanvas>>> {
+        if self.fast.open_canvas_frame_count.get() == 0 {
+            return Vec::new();
+        }
         let mut taken = Vec::new();
         if let Ok(mut open) = self.open_canvas_frames.try_borrow_mut() {
             open.frames.retain(|frame| {
@@ -99,6 +131,7 @@ impl RendererBindings {
                     true
                 }
             });
+            self.fast.open_canvas_frame_count.set(open.frames.len());
         }
         taken
     }
@@ -150,6 +183,7 @@ impl RendererBindings {
 
     pub(crate) fn set_render_context(&self, context: Option<PersistentFactoryContext>) {
         if let Ok(mut routing) = self.routing.try_borrow_mut() {
+            self.fast.has_routing_context.set(context.is_some());
             routing.render_context = context;
         }
     }
@@ -170,12 +204,16 @@ impl RendererBindings {
         self.render_context.try_render_context()
     }
     pub(crate) fn ore_context(&self) -> Option<OreContextHandle> {
-        if let Some(context) = self
-            .render_context
-            .try_with_factory(|factory| factory.ore())
-            .flatten()
+        if self.fast.has_persistent_context.get()
+            && let Some(context) = self
+                .render_context
+                .try_with_factory(|factory| factory.ore())
+                .flatten()
         {
             return Some(context);
+        }
+        if !self.fast.has_routing_context.get() {
+            return None;
         }
         // Upstream's final fallback uses only the explicitly supplied device.
         self.routing
@@ -195,7 +233,9 @@ impl RendererBindings {
             .flatten()
     }
     pub(crate) fn route_to_import_factory(&self, factory: &mut dyn RenderFactory) {
+        let installed = factory.persistent_context().is_some();
         self.render_context.adopt(factory);
+        self.fast.has_persistent_context.set(installed);
         if self.render_context_is_late_bound()
             && let Some(context) = factory.render_context()
         {
@@ -274,5 +314,164 @@ impl RendererBindings {
         }
         table.set_readonly(true);
         Ok(table)
+    }
+}
+
+#[cfg(test)]
+mod route_ore_tests {
+    use super::*;
+    use nux_render_api::{
+        ColorInt, FillRule, ImageDecodeError, PersistentFactory, RawPath, RecordingFactory,
+        RenderBuffer, RenderBufferFlags, RenderBufferType, RenderImage, RenderPaint, RenderPath,
+        RenderShader,
+    };
+    use nux_renderer::deferred::ore::ore_deferred_context::DeferredOreContext;
+
+    struct DeviceLessOreFactory {
+        inner: RecordingFactory,
+        ore: OreContextHandle,
+    }
+
+    impl RenderFactory for DeviceLessOreFactory {
+        fn ore(&mut self) -> Option<OreContextHandle> {
+            Some(self.ore.clone())
+        }
+        fn make_render_buffer(
+            &mut self,
+            kind: RenderBufferType,
+            flags: RenderBufferFlags,
+            size: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner.make_render_buffer(kind, flags, size)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(&mut self, path: RawPath, rule: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(path, rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(
+            &mut self,
+            bytes: &[u8],
+        ) -> std::result::Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.inner.decode_image(bytes)
+        }
+    }
+
+    #[test]
+    fn route_to_import_factory_preserves_ore_without_render_device() {
+        let bindings = RendererBindings::new(ScriptViewModelFrameContext::default());
+        assert!(bindings.ore_context().is_none());
+
+        let ore: OreContextHandle = Rc::new(RefCell::new(DeferredOreContext::fromReal(None)));
+        let mut factory = PersistentFactory::new(DeviceLessOreFactory {
+            inner: RecordingFactory::new(),
+            ore,
+        });
+        assert!(factory.render_context().is_none());
+
+        bindings.route_to_import_factory(&mut factory);
+        assert!(
+            bindings.ore_context().is_some(),
+            "adopted persistent factory exposing ore() without a render device must remain reachable"
+        );
+
+        // Adopting while another proxy temporarily borrows the concrete factory
+        // must still record that the persistent factory is installed.
+        struct ContextProxyFactory {
+            inner: RecordingFactory,
+            context: PersistentFactoryContext,
+        }
+        impl RenderFactory for ContextProxyFactory {
+            fn persistent_context(&self) -> Option<PersistentFactoryContext> {
+                Some(self.context.clone())
+            }
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, rule: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> std::result::Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+        let bindings2 = RendererBindings::new(ScriptViewModelFrameContext::default());
+        let ctx = factory.persistent_context().expect("persistent context");
+        let mut proxy = ContextProxyFactory {
+            inner: RecordingFactory::new(),
+            context: ctx.clone(),
+        };
+        let adopted_while_borrowed = ctx.try_with_factory(|_| {
+            bindings2.route_to_import_factory(&mut proxy);
+        });
+        assert!(adopted_while_borrowed.is_some());
+        assert!(
+            bindings2.ore_context().is_some(),
+            "adopted persistent factory must expose ore() once temporary borrow ends"
+        );
     }
 }

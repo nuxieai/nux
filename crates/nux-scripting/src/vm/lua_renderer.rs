@@ -4,10 +4,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
+use crate::luau::AnyUserData;
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{
-    AnyUserData, Error, Loan, Result, ScriptLoan, Table, Value, reborrow_loan, with_lent_vm_result,
-};
+use crate::luau::{Error, Loan, Result, ScriptLoan, Table, reborrow_loan, with_lent_vm_result};
 use nux_render_api::{Factory as RenderFactory, FillRule, RawPath, RenderCanvasFrame, Renderer};
 
 use super::lua_image::{ScriptedImage, ScriptedImageSampler};
@@ -115,29 +115,49 @@ impl RendererBindings {
         // An e949 artboard instance may use a different factory facade. Its
         // borrowed renderer is independent of the VM's retained allocation
         // factory, which remains installed for script-created resources.
-        let (scripted_renderer, mut scope) =
-            ScriptedRenderer::create_call_scoped_userdata(&lua, renderer, self.clone())?;
-        let field: Value = table.get_field("draw")?;
-        let result = match field {
-            Value::Function(function) => {
-                let _property_owner = owner.map(|owner| {
-                    super::view_model::ScriptViewModelFrameContext::for_lua(&lua).enter_owner(owner)
-                });
-                super::ProtectedScriptCall::protected_call_with::<()>(
-                    &function,
-                    Some(&mut scope),
-                    (table.clone(), scripted_renderer.clone()),
+        let raw_table = table.raw()?.clone();
+        let mut scope = RendererScope::new(renderer);
+        let token = scope.token;
+        let _property_owner = owner.map(|owner| {
+            super::view_model::ScriptViewModelFrameContext::for_lua(&lua).enter_owner(owner)
+        });
+        let gpu_scope = super::enter_fast_gpu_scope(&lua);
+        let mut renderer_cell: Option<Rc<RefCell<ScriptedRenderer>>> = None;
+        let result = lua.with_vm(|vm| {
+            ensure_renderer_tag(vm).map_err(Error::from)?;
+            let ud = vm
+                .create_userdata_tagged(
+                    ScriptedRenderer {
+                        target: RefCell::new(Some(RendererTarget::CallScoped(token))),
+                        bindings: self.clone(),
+                        save_count: Cell::new(0),
+                        in_use: Cell::new(false),
+                    },
+                    userdata_tags::RENDERER,
                 )
-            }
+                .map_err(Error::from)?;
+            renderer_cell = Some(ud.cell::<ScriptedRenderer>(vm).map_err(Error::from)?);
             // Legacy files advertise every optional method. C++ treats a
             // currently missing or non-function draw field as a balanced
             // no-op after installing the renderer userdata.
-            _ => Ok(()),
-        };
+            let _ = raw_table
+                .call_method_one_lent(
+                    vm,
+                    &mut scope as &mut dyn ScriptLoan,
+                    "draw",
+                    &[vm::Value::UserData(ud)],
+                )
+                .map_err(Error::from)?;
+            Ok(())
+        });
+        super::exit_fast_gpu_scope(&lua, &gpu_scope);
 
-        let balanced = {
-            let scripted_renderer = scripted_renderer.borrow::<ScriptedRenderer>()?;
-            scripted_renderer.end(Some(&mut scope))
+        let balanced = match renderer_cell {
+            Some(cell) => {
+                let scripted_renderer = crate::SafeRefCell::safe_borrow(&cell)?;
+                scripted_renderer.end(Some(&mut scope))
+            }
+            None => true,
         };
         result.map(|_| balanced)
     }
@@ -219,6 +239,7 @@ fn no_longer_valid() -> Error {
 impl ScriptedRenderer {
     /// A `Renderer` userdata for a new scope over `renderer`, and that
     /// scope, to be lent to the call the userdata is passed to.
+    #[cfg(test)]
     pub(super) fn create_call_scoped_userdata<'a>(
         lua: &crate::luau::Lua,
         renderer: &'a mut dyn Renderer,
@@ -387,26 +408,30 @@ fn check_renderer(
 }
 
 fn renderer_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"drawImageMeshInstanced" => renderer_draw_image_mesh_instanced(ctx),
-        b"save" => renderer_save(ctx),
-        b"modulateOpacity" => renderer_modulate_opacity(ctx),
-        b"modulateColor" => renderer_modulate_color(ctx),
-        b"setColorModulation" => renderer_set_color_modulation(ctx),
-        b"restore" => renderer_restore(ctx),
-        b"transform" => renderer_transform(ctx),
-        b"clipPath" => renderer_clip_path(ctx),
-        b"drawPath" => renderer_draw_path(ctx),
-        b"drawImage" => renderer_draw_image(ctx),
-        b"drawImageMesh" => renderer_draw_image_mesh(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of Renderer",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    let handler: std::result::Result<HostFn, HostError> = ctx.with_namecall_method(|method| {
+        let f: HostFn = match method {
+            Some(b"drawImageMeshInstanced") => renderer_draw_image_mesh_instanced,
+            Some(b"save") => renderer_save,
+            Some(b"modulateOpacity") => renderer_modulate_opacity,
+            Some(b"modulateColor") => renderer_modulate_color,
+            Some(b"setColorModulation") => renderer_set_color_modulation,
+            Some(b"restore") => renderer_restore,
+            Some(b"transform") => renderer_transform,
+            Some(b"clipPath") => renderer_clip_path,
+            Some(b"drawPath") => renderer_draw_path,
+            Some(b"drawImage") => renderer_draw_image,
+            Some(b"drawImageMesh") => renderer_draw_image_mesh,
+            Some(other) => {
+                return Err(HostError::new(format!(
+                    "attempt to call missing method '{}' of Renderer",
+                    String::from_utf8_lossy(other)
+                )));
+            }
+            None => return Err(HostError::new("missing method name")),
+        };
+        Ok(f)
+    });
+    handler?(ctx)
 }
 
 fn renderer_save(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
