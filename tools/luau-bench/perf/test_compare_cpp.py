@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Unit tests for `compare_cpp.py` using temporary stub executables (no C++ binary required)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compare_cpp
+
+
+def _write_executable(path: Path, content: str) -> Path:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+class CompareCppTests(unittest.TestCase):
+    def test_parse_report_and_script_benches(self) -> None:
+        self.assertEqual(
+            compare_cpp.parse_report("|><|sieve|><|12.5|><|10.0|><|15.0||_||"),
+            ("sieve", [12.5, 10.0, 15.0]),
+        )
+        self.assertIsNone(compare_cpp.parse_report("plain log line"))
+        self.assertIsNone(compare_cpp.parse_report("|><|only_desc||_||"))
+        self.assertIsNone(compare_cpp.parse_report("|><|nan|><|nan||_||"))
+
+        single = compare_cpp.script_benches(
+            "tests__sieve", ["noise", "|><|sieve|><|10.0|><|20.0||_||"]
+        )
+        self.assertEqual(single, [("tests__sieve", [10.0, 20.0])])
+
+        multi = compare_cpp.script_benches(
+            "micro_tests__test_TableSort",
+            [
+                "|><|100 numbers|><|4.0|><|6.0||_||",
+                "|><|12 strings|><|8.0|><|10.0||_||",
+            ],
+        )
+        self.assertEqual(
+            multi,
+            [
+                ("micro_tests__test_TableSort/100 numbers", [4.0, 6.0]),
+                ("micro_tests__test_TableSort/12 strings", [8.0, 10.0]),
+            ],
+        )
+
+    def test_stub_cpp_runner_json_and_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "tests__sieve.lua").write_text("-- sieve\n", encoding="utf-8")
+            (scripts_dir / "micro_tests__multi.lua").write_text(
+                "-- multi\n", encoding="utf-8"
+            )
+            (scripts_dir / "nuxie__audio.lua").write_text(
+                "-- host only\n", encoding="utf-8"
+            )
+
+            # Stub external C++ `luau` CLI: prints deterministic bench.runCode lines
+            # and checks that extra flags are forwarded and LUAU_BENCH_CLOCK is unset.
+            stub_cpp = _write_executable(
+                root / "fake_luau.py",
+                f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+assert "LUAU_BENCH_CLOCK" not in os.environ, "wall clock must unset LUAU_BENCH_CLOCK"
+args = sys.argv[1:]
+script = Path(args[-1]).stem
+scale = 2.0 if "--slow" in args else 1.0
+if script == "tests__sieve":
+    print(f"|><|sieve|><|{{10.0 * scale}}|><|{{12.0 * scale}}|><|{{14.0 * scale}}||_||")
+elif script == "micro_tests__multi":
+    print(f"|><|case a|><|{{4.0 * scale}}|><|{{6.0 * scale}}||_||")
+    print(f"|><|case b|><|{{8.0 * scale}}|><|{{10.0 * scale}}||_||")
+else:
+    sys.stderr.write(f"unexpected script: {{script}}\\n")
+    sys.exit(1)
+""",
+            )
+
+            # Existing nuxie wall-clock schema-1 JSON to compare against.
+            nuxie_json = root / "nuxie.json"
+            nuxie_doc = {
+                "schema": 1,
+                "vm": "nuxie",
+                "runs": 2,
+                "meta": {"clock": "wall"},
+                "passes": [],
+                "summary": {"benches": 3, "ok": 3, "geomean_ms": 15.0},
+                "benches": {
+                    "tests__sieve": {
+                        "status": "ok",
+                        "median_ms": 24.0,
+                        "pass_medians_ms": [24.0, 26.0],
+                    },
+                    "micro_tests__multi/case a": {
+                        "status": "ok",
+                        "median_ms": 10.0,
+                        "pass_medians_ms": [10.0, 11.0],
+                    },
+                    "micro_tests__multi/case b": {
+                        "status": "ok",
+                        "median_ms": 9.0,
+                        "pass_medians_ms": [9.0, 9.5],
+                    },
+                },
+            }
+            nuxie_json.write_text(json.dumps(nuxie_doc), encoding="utf-8")
+            cpp_json = root / "cpp.json"
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--runs",
+                        "2",
+                        "--nuxie-json-in",
+                        str(nuxie_json),
+                        "--cpp-json",
+                        str(cpp_json),
+                        "--markdown",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            out = stdout.getvalue()
+            # sieve: 24/12 = 2.00x, case a: 10/5 = 2.00x, case b: 9/9 = 1.00x
+            self.assertIn("| `tests__sieve` | 12.000 | 24.000 | 2.00x |", out)
+            self.assertIn(
+                "| `micro_tests__multi/case a` | 5.000 | 10.000 | 2.00x |", out
+            )
+            self.assertIn(
+                "| `micro_tests__multi/case b` | 9.000 | 9.000 | 1.00x |", out
+            )
+            self.assertIn("benches compared: 3; only in one file: none", out)
+            self.assertIn("nuxie/cpp geomean 1.587x", out)
+
+            saved = json.loads(cpp_json.read_text(encoding="utf-8"))
+            self.assertEqual(saved["schema"], 1)
+            self.assertEqual(saved["vm"], "cpp")
+            self.assertEqual(saved["runs"], 2)
+            self.assertEqual(saved["meta"]["clock"], "wall")
+            self.assertEqual(saved["summary"]["ok"], 3)
+            self.assertNotIn("nuxie__audio", saved["benches"])
+
+            # Verify --external-arg forwarding and --cpp-only + --filter.
+            cpp_filtered = root / "cpp_filtered.json"
+            stdout2 = io.StringIO()
+            with contextlib.redirect_stdout(stdout2):
+                rc2 = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--external-arg=--slow",
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "sieve",
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(cpp_filtered),
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            saved2 = json.loads(cpp_filtered.read_text(encoding="utf-8"))
+            self.assertEqual(list(saved2["benches"].keys()), ["tests__sieve"])
+            self.assertEqual(saved2["benches"]["tests__sieve"]["median_ms"], 24.0)
+
+    def test_live_nuxie_runner_invocation_and_error_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "tests__sieve.lua").write_text("-- sieve\n", encoding="utf-8")
+
+            stub_cpp = _write_executable(
+                root / "fake_cpp.py",
+                f"""#!{sys.executable}
+print("|><|sieve|><|10.0||_||")
+""",
+            )
+            stub_nuxie = _write_executable(
+                root / "fake_nuxie.py",
+                f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+assert "LUAU_BENCH_CLOCK" not in os.environ
+args = sys.argv[1:]
+json_path = Path(args[args.index("--json") + 1])
+doc = {{
+    "schema": 1,
+    "vm": "nuxie",
+    "runs": 1,
+    "meta": {{"clock": "wall"}},
+    "passes": [],
+    "summary": {{"benches": 1, "ok": 1, "geomean_ms": 15.0}},
+    "benches": {{
+        "tests__sieve": {{"status": "ok", "median_ms": 15.0, "pass_medians_ms": [15.0]}}
+    }},
+}}
+json_path.write_text(json.dumps(doc), encoding="utf-8")
+""",
+            )
+            nuxie_out = root / "out_nuxie.json"
+            stdout = io.StringIO()
+            old_clock = os.environ.get("LUAU_BENCH_CLOCK")
+            os.environ["LUAU_BENCH_CLOCK"] = "instructions"
+            try:
+                with contextlib.redirect_stdout(stdout):
+                    rc = compare_cpp.main(
+                        [
+                            "--external-bin",
+                            str(stub_cpp),
+                            "--nuxie-bin",
+                            str(stub_nuxie),
+                            "--scripts",
+                            str(scripts_dir),
+                            "--nuxie-json",
+                            str(nuxie_out),
+                        ]
+                    )
+            finally:
+                if old_clock is None:
+                    os.environ.pop("LUAU_BENCH_CLOCK", None)
+                else:
+                    os.environ["LUAU_BENCH_CLOCK"] = old_clock
+            self.assertEqual(rc, 0)
+            self.assertTrue(nuxie_out.exists())
+            self.assertIn("1.50x", stdout.getvalue())
+
+            # Missing external binary fails cleanly with exit code 2.
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_missing = compare_cpp.main(
+                    ["--external-bin", str(root / "does_not_exist")]
+                )
+            self.assertEqual(rc_missing, 2)
+            self.assertIn("does not exist", stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
