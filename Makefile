@@ -388,8 +388,16 @@ lint-gate:
 	done; \
 	echo "== lint-gate (deny, features): nux-runtime --features threading =="; \
 	$(RUST_BUILD) clippy -p nux-runtime --features threading --lib --quiet; \
+	echo "== lint-gate (deny, wasm): nux-runtime import-free wasm =="; \
+	$(RUST_BUILD) clippy -p nux-runtime --no-default-features --lib --target wasm32-unknown-unknown --quiet; \
+	echo "== lint-gate (deny, wasm): nux-video-host wasm =="; \
+	$(RUST_BUILD) clippy -p nux-video-host --lib --target wasm32-unknown-unknown --quiet; \
 	echo "== lint-gate (deny, features): nux-capi Android Vulkan =="; \
 	$(RUST_BUILD) clippy -p nux-capi --no-default-features --features android-vulkan,scripting,android-authored-wgsl --lib --quiet; \
+	echo "== lint-gate (deny, android): nux-capi Android Vulkan target =="; \
+	$(RUST_BUILD) clippy -p nux-capi --no-default-features --features android-vulkan,scripting,android-authored-wgsl --lib --target aarch64-linux-android --quiet; \
+	echo "== lint-gate (deny, android): nux-video-host Android target =="; \
+	$(RUST_BUILD) clippy -p nux-video-host --lib --target aarch64-linux-android --quiet; \
 	for crate in $(LINT_GATE_WARN_CRATES); do \
 		if ! $(RUST_BUILD) clippy -p $$crate --lib --quiet >"$$tmp" 2>&1; then \
 			cat "$$tmp" >&2; \
@@ -441,7 +449,8 @@ feature-compile-gate-apple:
 		"nux --features renderer-metal" "$(RUST_BUILD) check --locked -p nux --no-default-features --features renderer-metal --lib" \
 		"nux-renderer --features renderer-metal" "$(RUST_BUILD) check --locked -p nux-renderer --no-default-features --features renderer-metal --lib" \
 		"nux-capi --features apple-metal" "$(RUST_BUILD) check --locked -p nux-capi --no-default-features --features apple-metal" \
-		"nux-capi --features apple-metal clippy" "$(RUST_BUILD) clippy --locked -p nux-capi --no-default-features --features apple-metal --lib --quiet" \
+		"nux --features renderer-metal,ore-metal-authored-msl clippy" "$(RUST_BUILD) clippy --locked -p nux --no-default-features --features renderer-metal,ore-metal-authored-msl --lib --quiet" \
+		"nux-capi --features apple-metal,apple-authored-msl,scripting clippy" "$(RUST_BUILD) clippy --locked -p nux-capi --no-default-features --features apple-metal,apple-authored-msl,scripting --lib --quiet" \
 		"nux-apple-product-extension --features apple-runtime clippy" "$(RUST_BUILD) clippy --locked -p nux-apple-product-extension --no-default-features --features apple-runtime --lib --quiet" \
 		"nux-video-host (apple) clippy" "$(RUST_BUILD) clippy --locked -p nux-video-host --lib --target $$(uname -m | sed 's/arm64/aarch64/')-apple-darwin --quiet" \
 		"Darwin renderer measurement seam" "$(MAKE) --no-print-directory crate-seams-apple-check"

@@ -50,13 +50,16 @@ impl OreMetalGpuCanvas {
     pub fn from_device_queue(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    ) -> Self {
-        Self {
-            context: *ContextMetal::MakeChecked(Some(device.clone()), Some(queue))
-                .expect("retained Metal device and queue construct ORE"),
+    ) -> Result<Self, GpuCanvasError> {
+        let context =
+            *ContextMetal::MakeChecked(Some(device.clone()), Some(queue)).ok_or_else(|| {
+                unsupported("retained Metal device and queue failed to construct ORE")
+            })?;
+        Ok(Self {
+            context,
             device,
             domain: Rc::new(()),
-        }
+        })
     }
 
     pub fn shader_profile(&self) -> GpuCanvasShaderProfile {

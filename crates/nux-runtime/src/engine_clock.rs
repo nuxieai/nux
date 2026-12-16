@@ -164,8 +164,12 @@ pub fn set_clock(clock: fn() -> i64) {
     not(feature = "js-host-seed")
 ))]
 fn platform_now_micros() -> i64 {
-    let clock = HOST_CLOCK.with(std::cell::Cell::get).expect(
-        "import-free Wasm runtime requires source::set_engine_clock before clock-driven operations",
-    );
-    clock()
+    if let Some(clock) = HOST_CLOCK.with(std::cell::Cell::get) {
+        return clock();
+    }
+    // Import-free Wasm embedders must install `source::set_engine_clock` before
+    // clock-driven operations; silently returning 0 would disable playback and
+    // Luau execution budgets. Trap directly via Wasm `unreachable` so the host
+    // contract fails closed without panic formatting.
+    core::arch::wasm32::unreachable()
 }
