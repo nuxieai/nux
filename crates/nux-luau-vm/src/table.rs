@@ -625,7 +625,7 @@ impl Table {
         loop {
             let node = self.nodes.get(i)?;
             if let Value::String(s) = node.key
-                && s.index == key.index
+                && s == key
                 && !node.dead
             {
                 return Some(i);
@@ -658,7 +658,7 @@ impl Table {
             let idx = usize::from(slot.load(Ordering::Relaxed));
             if let Some(node) = self.nodes.get(idx) {
                 if let Value::String(s) = node.key
-                    && s.index == key.index
+                    && s == key
                     && !node.val.is_nil()
                 {
                     return Some(&node.val);
@@ -674,7 +674,7 @@ impl Table {
         if let Some(node) = self.nodes.get(mp) {
             if mp != tried
                 && let Value::String(s) = node.key
-                && s.index == key.index
+                && s == key
                 && !node.val.is_nil()
             {
                 if let (Some(slot), Ok(idx)) = (cache, u16::try_from(mp)) {
@@ -699,7 +699,7 @@ impl Table {
         let idx = usize::from(self.tm_index_slot.get());
         if let Some(node) = self.nodes.get(idx)
             && let Value::String(s) = node.key
-            && s.index == key.index
+            && s == key
         {
             if !node.val.is_nil() {
                 return Some(&node.val);
@@ -976,7 +976,7 @@ impl Table {
             let idx = usize::from(slot.load(Ordering::Relaxed));
             if let Some(node) = self.nodes.get_mut(idx)
                 && let Value::String(s) = node.key
-                && s.index == key.index
+                && s == key
             {
                 if !node.val.is_nil() {
                     node.val = *val;
@@ -1357,7 +1357,11 @@ impl Table {
             self.aboundary = ABOUNDARY_INVALID;
         }
         for node in &mut self.nodes {
-            if !node.val.is_nil() && (cleared(node.key) || cleared(node.val)) {
+            if node.val.is_nil() {
+                if node.key.is_collectable() {
+                    node.dead = true;
+                }
+            } else if cleared(node.key) || cleared(node.val) {
                 node.val = Value::Nil;
                 node.dead = node.key.is_collectable();
             }
