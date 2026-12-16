@@ -3,15 +3,15 @@ use crate::records::ast_local::AstLocal;
 use crate::records::binding::Binding;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ScratchBinding, ScratchLocal, ScratchMark};
 
 impl Parser {
     #[allow(non_snake_case)]
-    pub fn prepare_function_arguments(
+    pub(crate) fn prepare_function_arguments(
         &mut self,
         start: &Location,
         hasself: bool,
-        args: &TempVector<'_, Binding>,
+        args: ScratchMark<ScratchBinding>,
     ) -> (*mut AstLocal, AstArray<*mut AstLocal>) {
         let mut self_local: *mut AstLocal = core::ptr::null_mut();
 
@@ -30,17 +30,18 @@ impl Parser {
             self_local = self.push_local(&binding);
         }
 
-        // C++ uses a `TempVector<AstLocal*> vars(scratch_local)` here; a local Vec
-        // produces an identical `copy` result and avoids holding a borrow of
-        // `self.scratch_local` across the `self.push_local` calls (the scratch
-        // buffer is only an allocation-reuse optimization, not observable).
-        let mut vars: alloc::vec::Vec<*mut AstLocal> = alloc::vec::Vec::new();
-        for i in 0..args.size() {
-            let local = self.push_local(&args[i]);
-            vars.push(local);
+        let mut guard = self.scratch_guard::<ScratchLocal>();
+        let vars = guard.mark();
+        let p = guard.parser();
+        let args_len = p.scratch_len(args);
+        for i in 0..args_len {
+            if let Some(binding) = p.scratch_get(args, i).cloned() {
+                let local = p.push_local(&binding);
+                p.scratch_push(vars, local);
+            }
         }
 
-        let copied = self.copy_initializer_list_t(&vars);
+        let copied = p.copy_scratch(vars);
         (self_local, copied)
     }
 }

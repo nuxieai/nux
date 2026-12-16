@@ -1,15 +1,14 @@
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
-use crate::records::cst_attr_list::CstAttrList;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::ScratchAttr;
 
 impl Parser {
     // attributes ::= {attribute}
-    pub fn parse_attributes(
+    pub(crate) fn parse_attributes(
         &mut self,
-        cst_attr_lists: *mut TempVector<'_, *mut CstAttrList>,
+        collect_cst_attr_lists: bool,
     ) -> Result<AstArray<*mut AstAttr>, crate::records::parser::ParseAbort> {
         let r#type = self.lexer.current().r#type;
 
@@ -17,18 +16,20 @@ impl Parser {
             r#type == Type::Attribute || r#type == Type::AttributeOpen
         );
 
-        let mut attributes = TempVector::new(&mut self.scratch_attr);
+        let mut guard = self.scratch_guard::<ScratchAttr>();
+        let attributes = guard.mark();
+        let p = guard.parser();
 
-        while self.lexer.current().r#type == Type::Attribute
-            || self.lexer.current().r#type == Type::AttributeOpen
+        while p.lexer.current().r#type == Type::Attribute
+            || p.lexer.current().r#type == Type::AttributeOpen
         {
-            if self.lexer.current().r#type == Type::Attribute {
-                self.parse_attribute(&mut attributes)?;
+            if p.lexer.current().r#type == Type::Attribute {
+                p.parse_attribute(attributes)?;
             } else {
-                self.parse_attr_list(&mut attributes, cst_attr_lists)?;
+                p.parse_attr_list(attributes, collect_cst_attr_lists)?;
             }
         }
 
-        Ok(self.copy_temp_vector_t(&attributes))
+        Ok(p.copy_scratch(attributes))
     }
 }

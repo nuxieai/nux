@@ -10,7 +10,7 @@ use crate::records::location::Location;
 use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ScratchCstAttrList, ScratchMark};
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl Parser {
@@ -69,12 +69,12 @@ impl Parser {
         Ok(stat)
     }
 
-    pub fn parse_export_value(
+    pub(crate) fn parse_export_value(
         &mut self,
         start: &Location,
         keyword_position: Position,
         attributes: &AstArray<*mut AstAttr>,
-        cst_attr_lists: *mut TempVector<'_, *mut CstAttrList>,
+        cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
     ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         if self.function_stack.len() != 1 || self.recursion_counter != 1 {
             self.report_location_c_char_item(
@@ -116,7 +116,7 @@ impl Parser {
                         size: 0,
                     },
                     true,
-                    core::ptr::null_mut(),
+                    None,
                 );
             }
 
@@ -128,7 +128,7 @@ impl Parser {
                     size: 0,
                 },
                 false,
-                core::ptr::null_mut(),
+                None,
             )?;
             return self.export_local_stat_value(stat, local_keyword_location);
         } else if self.lexer.current().r#type == Type::ReservedFunction {
@@ -181,7 +181,7 @@ impl Parser {
                         size: 0,
                     },
                     true,
-                    core::ptr::null_mut(),
+                    None,
                 );
             }
 
@@ -193,7 +193,7 @@ impl Parser {
                     size: 0,
                 },
                 true,
-                core::ptr::null_mut(),
+                None,
             )?;
             return self.export_local_stat_value(stat, const_keyword_location);
         } else if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()

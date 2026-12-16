@@ -16,7 +16,7 @@ use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ExprScratch, PositionScratch, ScratchExpr, ScratchPosition};
 
 impl Parser {
     pub fn parse_function_args(
@@ -35,33 +35,32 @@ impl Parser {
             let match_paren = crate::records::match_lexeme::MatchLexeme::new(self.lexer.current());
             self.next_lexeme();
 
-            let mut args = TempVector::new(&mut self.scratch_expr);
-            let mut comma_positions = TempVector::new(&mut self.scratch_position);
+            let mut guard = self.scratch_guard2::<ScratchExpr, ScratchPosition>();
+            let (args, comma_positions) = guard.marks();
+            let p = guard.parser();
 
-            if self.lexer.current().r#type != Type(')' as i32) {
-                self.parse_expr_list(
-                    &mut args,
-                    if self.options.store_cst_data {
-                        Some(&mut comma_positions)
-                    } else {
-                        None
-                    },
-                )?;
+            if p.lexer.current().r#type != Type(')' as i32) {
+                let comma_slot = if p.options.store_cst_data {
+                    Some(PositionScratch::Primary)
+                } else {
+                    None
+                };
+                p.parse_expr_list(ExprScratch::Primary, comma_slot)?;
             }
 
-            let end = self.lexer.current().location;
+            let end = p.lexer.current().location;
             let arg_end = end.end;
 
-            let closing_paren_found = self.expect_match_and_consume(')', &match_paren, true)?;
+            let closing_paren_found = p.expect_match_and_consume(')', &match_paren, true)?;
 
-            let args_array = self.copy_temp_vector_t(&args);
+            let args_array = p.copy_scratch(args);
             let explicit_types: AstArray<AstTypeOrPack> = AstArray {
                 data: core::ptr::null_mut(),
                 size: 0,
             };
 
             let func_begin = unsafe { (*func).base.location.begin };
-            let node = self.alloc(AstExprCall::new(
+            let node = p.alloc(AstExprCall::new(
                 Location::new(func_begin, end.end),
                 func,
                 args_array,
@@ -70,21 +69,19 @@ impl Parser {
                 Location::new(arg_start, arg_end),
             ));
 
-            if self.options.store_cst_data {
-                let comma_positions_array = self.copy_temp_vector_t(&comma_positions);
-                let cst_node = {
-                    let __alloc_val = CstExprCall::new(
-                        match_paren.position,
-                        if closing_paren_found {
-                            self.lexer.previous_location().begin
-                        } else {
-                            Position::missing()
-                        },
-                        comma_positions_array,
-                    );
-                    self.alloc(__alloc_val)
+            if p.options.store_cst_data {
+                let comma_positions_array = p.copy_scratch(comma_positions);
+                let close_paren_pos = if closing_paren_found {
+                    p.lexer.previous_location().begin
+                } else {
+                    Position::missing()
                 };
-                self.cst_node_map
+                let cst_node = p.alloc(CstExprCall::new(
+                    match_paren.position,
+                    close_paren_pos,
+                    comma_positions_array,
+                ));
+                p.cst_node_map
                     .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
             }
 
@@ -94,7 +91,7 @@ impl Parser {
             let expr = self.parse_table_constructor()?;
             let arg_end = self.lexer.previous_location().end;
 
-            let exprs = self.copy_t_usize(&expr as *const *mut AstExpr, 1);
+            let exprs = self.copy_slice(&[expr]);
             let explicit_types: AstArray<AstTypeOrPack> = AstArray {
                 data: core::ptr::null_mut(),
                 size: 0,
@@ -131,7 +128,7 @@ impl Parser {
             let arg_location = self.lexer.current().location;
             let expr = self.parse_string()?;
 
-            let exprs = self.copy_t_usize(&expr as *const *mut AstExpr, 1);
+            let exprs = self.copy_slice(&[expr]);
             let explicit_types: AstArray<AstTypeOrPack> = AstArray {
                 data: core::ptr::null_mut(),
                 size: 0,

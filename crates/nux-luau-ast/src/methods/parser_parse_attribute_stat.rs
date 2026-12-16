@@ -8,37 +8,41 @@ use crate::records::ast_stat_function::AstStatFunction;
 use crate::records::cst_attr_list::CstAttrList;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::ScratchCstAttrList;
 
 impl Parser {
     pub fn parse_attribute_stat(
         &mut self,
     ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let start_location = self.lexer.current().location;
-        let mut cst_attr_lists =
-            TempVector::<*mut CstAttrList>::new(&mut self.scratch_cst_attr_list);
-        let cst_attr_lists_ptr = &mut cst_attr_lists as *mut _;
-        let attributes = self.parse_attributes(cst_attr_lists_ptr)?;
-        let current_type = self.lexer.current().r#type;
+        let mut guard = self.scratch_guard::<ScratchCstAttrList>();
+        let cst_attr_lists = guard.mark();
+        let p = guard.parser();
+        let attributes = p.parse_attributes(true)?;
+        let current_type = p.lexer.current().r#type;
 
         Ok(match current_type {
             Type::ReservedFunction => {
-                self.parse_function_stat(&attributes, cst_attr_lists_ptr)? as *mut AstStat
+                p.parse_function_stat(&attributes, Some(cst_attr_lists))? as *mut AstStat
             }
             Type::ReservedLocal => {
-                let attr_loc =
-                    self.get_attribute_start_location(&attributes, &cst_attr_lists, start_location);
+                let attr_loc = p.get_attribute_start_location(
+                    &attributes,
+                    Some(cst_attr_lists),
+                    start_location,
+                );
+                let keyword_begin = p.lexer.current().location.begin;
 
-                self.parse_local(
+                p.parse_local(
                     attr_loc,
-                    self.lexer.current().location.begin,
+                    keyword_begin,
                     &attributes,
                     false,
-                    cst_attr_lists_ptr,
+                    Some(cst_attr_lists),
                 )?
             }
             Type::Name => {
-                let current = self.lexer.current();
+                let current = *p.lexer.current();
                 let current_name = current.data.as_name();
 
                 if nux_luau_common::FFlag::LuauExportValueSyntax.get()
@@ -52,19 +56,19 @@ impl Parser {
                     }
                 {
                     let keyword_loc = current.location;
-                    self.next_lexeme();
+                    p.next_lexeme();
 
-                    let attr_loc = self.get_attribute_start_location(
+                    let attr_loc = p.get_attribute_start_location(
                         &attributes,
-                        &cst_attr_lists,
+                        Some(cst_attr_lists),
                         start_location,
                     );
 
-                    self.parse_export_value(
+                    p.parse_export_value(
                         &attr_loc,
                         keyword_loc.begin,
                         &attributes,
-                        cst_attr_lists_ptr,
+                        Some(cst_attr_lists),
                     )?
                 } else if unsafe {
                     AstName::operator_eq_c_char(
@@ -75,22 +79,22 @@ impl Parser {
                     )
                 } {
                     let keyword_loc = current.location;
-                    self.next_lexeme();
+                    p.next_lexeme();
 
-                    let attr_loc = self.get_attribute_start_location(
+                    let attr_loc = p.get_attribute_start_location(
                         &attributes,
-                        &cst_attr_lists,
+                        Some(cst_attr_lists),
                         start_location,
                     );
 
-                    self.parse_local(
+                    p.parse_local(
                         attr_loc,
                         keyword_loc.begin,
                         &attributes,
                         true,
-                        cst_attr_lists_ptr,
+                        Some(cst_attr_lists),
                     )?
-                } else if self.options.allow_declaration_syntax
+                } else if p.options.allow_declaration_syntax
                     && unsafe {
                         AstName::operator_eq_c_char(
                             &AstName {
@@ -100,13 +104,13 @@ impl Parser {
                         )
                     }
                 {
-                    let expr = self.parse_primary_expr(true)?;
-                    self.parse_declaration(&unsafe { (*expr).base.location }, &attributes)?
+                    let expr = p.parse_primary_expr(true)?;
+                    p.parse_declaration(&unsafe { (*expr).base.location }, &attributes)?
                 } else {
-                    self.parse_attribute_stat_fallthrough_to_error(&attributes)? as *mut AstStat
+                    p.parse_attribute_stat_fallthrough_to_error(&attributes)? as *mut AstStat
                 }
             }
-            _ => self.parse_attribute_stat_fallthrough_to_error(&attributes)? as *mut AstStat,
+            _ => p.parse_attribute_stat_fallthrough_to_error(&attributes)? as *mut AstStat,
         })
     }
 

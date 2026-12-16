@@ -11,7 +11,7 @@ use crate::records::lexeme::{Lexeme, Type};
 use crate::records::location::Location;
 use crate::records::name::Name;
 use crate::records::parser::Parser;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::ScratchClassDeclarations;
 use crate::type_aliases::ast_class_member::AstClassMember;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 use nux_luau_common::records::variant::Variant2;
@@ -79,36 +79,36 @@ impl Parser {
             super_ = self.parse_class_ref_expr()?;
         }
 
-        let mut declarations = TempVector::new(&mut self.scratch_class_declarations);
+        let mut guard = self.scratch_guard::<ScratchClassDeclarations>();
+        let declarations = guard.mark();
+        let p = guard.parser();
 
         let mut class_member_namespace: DenseHashSet<AstName> =
             DenseHashSet::new(AstName::default());
 
-        while self.lexer.current().r#type != Type::ReservedEnd
-            && self.lexer.current().r#type != Type::Eof
+        while p.lexer.current().r#type != Type::ReservedEnd && p.lexer.current().r#type != Type::Eof
         {
             let mut qualifier_location: Option<Location> = None;
-            if self.lexer.current().r#type == Type::Name
-                && AstName::ast_name_c_char(self.lexer.current().data.as_name())
+            if p.lexer.current().r#type == Type::Name
+                && AstName::ast_name_c_char(p.lexer.current().data.as_name())
                     .operator_eq_c_char(c"public".as_ptr())
             {
-                qualifier_location = Some(self.lexer.current().location);
-                self.next_lexeme();
+                qualifier_location = Some(p.lexer.current().location);
+                p.next_lexeme();
             }
 
-            if qualifier_location.is_some() && self.lexer.current().r#type != Type::ReservedFunction
-            {
-                let Some(prop_name) = self.parse_name_opt("class property name")? else {
+            if qualifier_location.is_some() && p.lexer.current().r#type != Type::ReservedFunction {
+                let Some(prop_name) = p.parse_name_opt("class property name")? else {
                     continue;
                 };
 
                 let mut prop_type: *mut AstType = core::ptr::null_mut();
                 let mut type_colon_location: Option<Location> = None;
 
-                if self.lexer.current().r#type == Type(':' as i32) {
-                    type_colon_location = Some(self.lexer.current().location);
-                    self.next_lexeme();
-                    prop_type = self.parse_type_bool(false)?;
+                if p.lexer.current().r#type == Type(':' as i32) {
+                    type_colon_location = Some(p.lexer.current().location);
+                    p.next_lexeme();
+                    prop_type = p.parse_type_bool(false)?;
                 }
 
                 unsafe {
@@ -116,7 +116,7 @@ impl Parser {
                         && *prop_name.name.value == b'_' as core::ffi::c_char
                         && *prop_name.name.value.add(1) == b'_' as core::ffi::c_char
                     {
-                        self.report_location_c_char_item(
+                        p.report_location_c_char_item(
                             prop_name.location,
                             format_args!("Class properties cannot start with '__'"),
                         )?;
@@ -125,7 +125,7 @@ impl Parser {
 
                 if class_member_namespace.contains(&prop_name.name) {
                     unsafe {
-                        self.report_location_c_char_item(
+                        p.report_location_c_char_item(
                             prop_name.location,
                             format_args!(
                                 "Duplicate class member '{}'",
@@ -139,33 +139,36 @@ impl Parser {
                     nux_luau_common::LUAU_ASSERT!(
                         prop_type.is_null() == type_colon_location.is_none()
                     );
-                    declarations.push_back(Variant2::V0(AstClassProperty {
-                        qualifier_location: qualifier_location.unwrap_or_default(),
-                        name: prop_name.name,
-                        name_location: prop_name.location,
-                        type_colon_location,
-                        ty: prop_type,
-                    }));
+                    p.scratch_push(
+                        declarations,
+                        Variant2::V0(AstClassProperty {
+                            qualifier_location: qualifier_location.unwrap_or_default(),
+                            name: prop_name.name,
+                            name_location: prop_name.location,
+                            type_colon_location,
+                            ty: prop_type,
+                        }),
+                    );
                 }
-            } else if self.lexer.current().r#type == Type::ReservedFunction {
-                let match_function = *self.lexer.current();
-                self.next_lexeme();
+            } else if p.lexer.current().r#type == Type::ReservedFunction {
+                let match_function = *p.lexer.current();
+                p.next_lexeme();
 
-                let name = self.parse_name("method name")?;
+                let name = p.parse_name("method name")?;
 
-                self.push_match_recovery_stop(Type::ReservedEnd.0 as usize);
+                p.push_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
-                let (body, _) = self.parse_function_body(
+                let (body, _) = p.parse_function_body(
                     false,
                     &match_function,
                     &name.name,
                     None,
                     &AstArray::default(),
                     false,
-                    core::ptr::null_mut(),
+                    None,
                 )?;
 
-                self.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
+                p.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
                 unsafe {
                     if (*body).args.size > 0 {
@@ -173,7 +176,7 @@ impl Parser {
                         if (*first_arg).name.operator_eq_c_char(c"self".as_ptr())
                             && !(*first_arg).annotation.is_null()
                         {
-                            self.report_location_c_char_item(
+                            p.report_location_c_char_item(
                                 (*(*first_arg).annotation).base.location,
                                 format_args!("The 'self' parameter cannot have a type annotation"),
                             )?;
@@ -188,12 +191,12 @@ impl Parser {
                 };
                 if name_str.starts_with("__") {
                     if EXPLICITLY_DISALLOWED_METAMETHODS.contains(&name_str) {
-                        self.report_location_c_char_item(
+                        p.report_location_c_char_item(
                             name.location,
                             format_args!("Classes cannot define '{}' as a metamethod", name_str),
                         )?;
                     } else if !ALLOWED_METAMETHODS.contains(&name_str) {
-                        self.report_location_c_char_item(
+                        p.report_location_c_char_item(
                             name.location,
                             format_args!("Cannot use '{}' as a method name: names starting with '__' are reserved", name_str),
                         )?;
@@ -202,7 +205,7 @@ impl Parser {
 
                 if class_member_namespace.contains(&name.name) {
                     unsafe {
-                        self.report_location_c_char_item(
+                        p.report_location_c_char_item(
                             name.location,
                             format_args!(
                                 "Duplicate class member '{}'",
@@ -213,32 +216,36 @@ impl Parser {
                 } else {
                     class_member_namespace.insert(name.name);
 
-                    declarations.push_back(Variant2::V1(AstClassMethod {
-                        qualifier_location,
-                        keyword_location: match_function.location,
-                        function_name: name.name,
-                        name_location: name.location,
-                        function: body,
-                    }));
+                    p.scratch_push(
+                        declarations,
+                        Variant2::V1(AstClassMethod {
+                            qualifier_location,
+                            keyword_location: match_function.location,
+                            function_name: name.name,
+                            name_location: name.location,
+                            function: body,
+                        }),
+                    );
                 }
             } else {
-                self.report_location_c_char_item(
-                    self.lexer.current().location,
+                let loc = p.lexer.current().location;
+                p.report_location_c_char_item(
+                    loc,
                     format_args!(
                         "Only class properties and functions can be declared within a class"
                     ),
                 )?;
-                self.next_lexeme();
+                p.next_lexeme();
             }
         }
 
-        let end = self.lexer.current().location;
-        self.expect_and_consume_type(Type::ReservedEnd, "class")?;
+        let end = p.lexer.current().location;
+        p.expect_and_consume_type(Type::ReservedEnd, "class")?;
         let location = Location::new(start.begin, end.end);
 
-        if self.recursion_counter > 1 {
+        if p.recursion_counter > 1 {
             unsafe {
-                self.report_location_c_char_item(
+                p.report_location_c_char_item(
                     (*name_local).location,
                     format_args!(
                         "Cannot declare class '{}' inside another statement or expression",
@@ -248,8 +255,8 @@ impl Parser {
             }
         }
 
-        let copied_declarations = self.copy_temp_vector_t(&declarations);
-        let cls: *mut AstStatClass = self.alloc(AstStatClass::new(
+        let copied_declarations = p.copy_scratch(declarations);
+        let cls: *mut AstStatClass = p.alloc(AstStatClass::new(
             location,
             name_local,
             super_,
@@ -258,11 +265,11 @@ impl Parser {
         ));
 
         let name_local_name = unsafe { (*name_local).name };
-        if self.classes_within_module.contains(&name_local_name) {
-            let expressions = self.copy_initializer_list_t(&[]);
-            let statements = self.copy_initializer_list_t(&[cls as *mut AstStat]);
+        if p.classes_within_module.contains(&name_local_name) {
+            let expressions = p.copy_initializer_list_t(&[]);
+            let statements = p.copy_initializer_list_t(&[cls as *mut AstStat]);
             unsafe {
-                return Ok(self.report_stat_error(
+                return Ok(p.report_stat_error(
                     (*name_local).location,
                     expressions,
                     statements,
@@ -273,7 +280,7 @@ impl Parser {
                 )? as *mut AstStat);
             }
         }
-        self.classes_within_module.set(name_local_name, cls);
+        p.classes_within_module.set(name_local_name, cls);
         Ok(cls as *mut AstStat)
     }
 }

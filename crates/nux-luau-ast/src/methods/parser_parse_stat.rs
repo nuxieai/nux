@@ -69,7 +69,7 @@ impl Parser {
                             data: core::ptr::null_mut(),
                             size: 0,
                         },
-                        core::ptr::null_mut(),
+                        None,
                     );
                 } else if current.r#type == Type::Name
                     && AstName::ast_name_c_char(current.data.as_name())
@@ -116,7 +116,7 @@ impl Parser {
                     size: 0,
                 },
                 true,
-                core::ptr::null_mut(),
+                None,
             );
         }
 
@@ -163,7 +163,7 @@ impl Parser {
                     data: core::ptr::null_mut(),
                     size: 0,
                 },
-                core::ptr::null_mut(),
+                None,
             )? as *mut AstStat),
             Type::ReservedLocal => {
                 let start = self.lexer.current().location;
@@ -175,7 +175,7 @@ impl Parser {
                         size: 0,
                     },
                     false,
-                    core::ptr::null_mut(),
+                    None,
                 )
             }
             Type::ReservedReturn => self.parse_return(),

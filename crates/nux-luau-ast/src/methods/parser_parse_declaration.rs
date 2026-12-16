@@ -14,7 +14,7 @@ use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::name::Name;
 use crate::records::parser::Parser;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ScratchArgName, ScratchBinding, ScratchDeclaredClassProps, ScratchType};
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 use nux_luau_common::FFlag;
 
@@ -49,46 +49,45 @@ impl Parser {
 
             self.expect_and_consume_type(Type('(' as i32), "global function declaration")?;
 
-            let mut args = TempVector::new(&mut self.scratch_binding);
+            let mut args_guard = self.scratch_guard::<ScratchBinding>();
+            let args = args_guard.mark();
+            let p = args_guard.parser();
 
             let mut vararg = false;
             let mut vararg_location = Location::default();
             let mut vararg_annotation = core::ptr::null_mut();
 
-            if self.lexer.current().r#type != Type(')' as i32) {
-                let res = self.parse_binding_list(
-                    &mut args,
-                    true,
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    false,
-                )?;
+            if p.lexer.current().r#type != Type(')' as i32) {
+                let res = p.parse_binding_list(args, true, None, None, None, false)?;
                 vararg = res.0;
                 vararg_location = res.1;
                 vararg_annotation = res.2;
             }
 
-            self.expect_match_and_consume(')', &match_paren, false)?;
+            p.expect_match_and_consume(')', &match_paren, false)?;
 
-            let mut ret_types = self.parse_optional_return_type(None)?;
+            let mut ret_types = p.parse_optional_return_type(None)?;
             if ret_types.is_null() {
-                ret_types = {
-                    let __alloc_val = AstTypePackExplicit::new(
-                        self.lexer.current().location,
-                        AstTypeList::default(),
-                    );
-                    self.alloc(__alloc_val)
-                } as *mut crate::records::ast_type_pack::AstTypePack;
+                let loc = p.lexer.current().location;
+                ret_types = p.alloc(AstTypePackExplicit::new(loc, AstTypeList::default()))
+                    as *mut crate::records::ast_type_pack::AstTypePack;
             }
-            let end = self.lexer.current().location;
+            let end = p.lexer.current().location;
 
-            let mut vars = TempVector::new(&mut self.scratch_type);
-            let mut var_names = TempVector::new(&mut self.scratch_arg_name);
+            let mut vars_guard = p.scratch_guard2::<ScratchType, ScratchArgName>();
+            let (vars, var_names) = vars_guard.marks();
+            let p = vars_guard.parser();
 
-            for i in 0..args.size() {
-                if args[i].annotation.is_null() {
-                    return Ok(self.report_stat_error(
+            let args_len = p.scratch_len(args);
+            for i in 0..args_len {
+                let Some((annotation, name_val, name_loc)) = p
+                    .scratch_get(args, i)
+                    .map(|b| (b.annotation, b.name.name, b.name.location))
+                else {
+                    continue;
+                };
+                if annotation.is_null() {
+                    return Ok(p.report_stat_error(
                         Location::new(start.begin, end.end),
                         AstArray::default(),
                         AstArray::default(),
@@ -96,12 +95,12 @@ impl Parser {
                     )? as *mut AstStat);
                 }
 
-                vars.push_back(args[i].annotation);
-                var_names.push_back((args[i].name.name, args[i].name.location));
+                p.scratch_push(vars, annotation);
+                p.scratch_push(var_names, (name_val, name_loc));
             }
 
             if vararg && vararg_annotation.is_null() {
-                return Ok(self.report_stat_error(
+                return Ok(p.report_stat_error(
                     Location::new(start.begin, end.end),
                     AstArray::default(),
                     AstArray::default(),
@@ -109,28 +108,27 @@ impl Parser {
                 )? as *mut AstStat);
             }
 
-            {
-                let __alloc_val = AstStatDeclareFunction {
-                    base: crate::records::ast_stat::AstStat::new(
-                        <AstStatDeclareFunction as crate::rtti::AstNodeClass>::CLASS_INDEX,
-                        Location::new(start.begin, end.end),
-                    ),
-                    attributes: *attributes,
-                    name: global_name.name,
-                    name_location: global_name.location,
-                    generics,
-                    generic_packs,
-                    params: AstTypeList {
-                        types: self.copy_temp_vector_t(&vars),
-                        tail_type: vararg_annotation,
-                    },
-                    param_names: self.copy_temp_vector_t(&var_names),
-                    vararg,
-                    vararg_location,
-                    ret_types,
-                };
-                self.alloc(__alloc_val) as *mut AstStat
-            }
+            let param_types = p.copy_scratch(vars);
+            let param_names = p.copy_scratch(var_names);
+            p.alloc(AstStatDeclareFunction {
+                base: crate::records::ast_stat::AstStat::new(
+                    <AstStatDeclareFunction as crate::rtti::AstNodeClass>::CLASS_INDEX,
+                    Location::new(start.begin, end.end),
+                ),
+                attributes: *attributes,
+                name: global_name.name,
+                name_location: global_name.location,
+                generics,
+                generic_packs,
+                params: AstTypeList {
+                    types: param_types,
+                    tail_type: vararg_annotation,
+                },
+                param_names,
+                vararg,
+                vararg_location,
+                ret_types,
+            }) as *mut AstStat
         } else if if FFlag::LuauDisallowExternClassInTypeDefinitions.get() {
             AstName::ast_name_c_char(self.lexer.current().data.as_name())
                 .operator_eq_c_char(c"extern".as_ptr())
@@ -209,50 +207,55 @@ impl Parser {
                 }
             }
 
-            let mut props = TempVector::new(&mut self.scratch_declared_class_props);
+            let mut props_guard = self.scratch_guard::<ScratchDeclaredClassProps>();
+            let props = props_guard.mark();
+            let p = props_guard.parser();
             let mut indexer: *mut crate::records::ast_table_indexer::AstTableIndexer =
                 core::ptr::null_mut();
 
-            while self.lexer.current().r#type != Type::ReservedEnd {
+            while p.lexer.current().r#type != Type::ReservedEnd {
                 let mut attributes = AstArray::<*mut AstAttr>::default();
 
-                if self.lexer.current().r#type == Type::Attribute
-                    || self.lexer.current().r#type == Type::AttributeOpen
+                if p.lexer.current().r#type == Type::Attribute
+                    || p.lexer.current().r#type == Type::AttributeOpen
                 {
-                    attributes = self.parse_attributes(core::ptr::null_mut())?;
+                    attributes = p.parse_attributes(false)?;
 
-                    if self.lexer.current().r#type != Type::ReservedFunction {
-                        return Ok(self.report_stat_error(
-                            self.lexer.current().location,
+                    if p.lexer.current().r#type != Type::ReservedFunction {
+                        let loc = p.lexer.current().location;
+                        let current_str = p.lexer.current().to_string();
+                        return Ok(p.report_stat_error(
+                            loc,
                             AstArray::default(),
                             AstArray::default(),
                             format_args!(
                                 "Expected a method type declaration after attribute, but got {} instead",
-                                self.lexer.current().to_string()
+                                current_str
                             ),
                         )? as *mut AstStat);
                     }
                 }
 
                 // There are two possibilities: Either it's a property or a function.
-                if self.lexer.current().r#type == Type::ReservedFunction {
-                    props.push_back(self.parse_declared_extern_type_method(&attributes)?);
-                } else if self.lexer.current().r#type == Type('[' as i32) {
-                    let begin = *self.lexer.current();
-                    self.next_lexeme(); // [
+                if p.lexer.current().r#type == Type::ReservedFunction {
+                    let method = p.parse_declared_extern_type_method(&attributes)?;
+                    p.scratch_push(props, method);
+                } else if p.lexer.current().r#type == Type('[' as i32) {
+                    let begin = *p.lexer.current();
+                    p.next_lexeme(); // [
 
-                    if (self.lexer.current().r#type == Type::RawString
-                        || self.lexer.current().r#type == Type::QuotedString)
-                        && self.lexer.lookahead().r#type == Type(']' as i32)
+                    if (p.lexer.current().r#type == Type::RawString
+                        || p.lexer.current().r#type == Type::QuotedString)
+                        && p.lexer.lookahead().r#type == Type(']' as i32)
                     {
-                        let name_begin = self.lexer.current().location;
-                        let chars = self.parse_char_array(None);
+                        let name_begin = p.lexer.current().location;
+                        let chars = p.parse_char_array(None);
 
-                        let name_end = *self.lexer.previous_location();
+                        let name_end = *p.lexer.previous_location();
 
-                        self.expect_match_and_consume(']', &MatchLexeme::new(&begin), false)?;
-                        self.expect_and_consume_char(':', "property type annotation")?;
-                        let ty = self.parse_type_bool(false)?;
+                        p.expect_match_and_consume(']', &MatchLexeme::new(&begin), false)?;
+                        p.expect_and_consume_char(':', "property type annotation")?;
+                        let ty = p.parse_type_bool(false)?;
 
                         // since AstName contains a char*, it can't contain null
                         let mut contains_null = false;
@@ -266,19 +269,20 @@ impl Parser {
                         }
 
                         if let Some(chars) = chars.filter(|_| !contains_null) {
-                            props.push_back(AstDeclaredExternTypeProperty {
-                                name: AstName { value: chars.data },
-                                name_location: Location::new(name_begin.begin, name_end.end),
-                                ty,
-                                is_method: false,
-                                location: Location::new(
-                                    begin.location.begin,
-                                    self.lexer.previous_location().end,
-                                ),
-                                access: AstTableAccess::ReadWrite,
-                            });
+                            let prev_end = p.lexer.previous_location().end;
+                            p.scratch_push(
+                                props,
+                                AstDeclaredExternTypeProperty {
+                                    name: AstName { value: chars.data },
+                                    name_location: Location::new(name_begin.begin, name_end.end),
+                                    ty,
+                                    is_method: false,
+                                    location: Location::new(begin.location.begin, prev_end),
+                                    access: AstTableAccess::ReadWrite,
+                                },
+                            );
                         } else {
-                            self.report(
+                            p.report(
                                 begin.location,
                                 format_args!(
                                     "String literal contains malformed escape sequence or \\0"
@@ -287,86 +291,86 @@ impl Parser {
                         }
                     } else if !indexer.is_null() {
                         let bad_indexer_res =
-                            self.parse_table_indexer(AstTableAccess::ReadWrite, None, begin)?;
+                            p.parse_table_indexer(AstTableAccess::ReadWrite, None, begin)?;
                         let bad_indexer = bad_indexer_res.node;
-                        self.report(
+                        p.report(
                             unsafe { (*bad_indexer).location },
                             format_args!("Cannot have more than one indexer on an extern type"),
                         )?;
                     } else {
-                        indexer = self
+                        indexer = p
                             .parse_table_indexer(AstTableAccess::ReadWrite, None, begin)?
                             .node;
                     }
                 } else {
                     let mut access = AstTableAccess::ReadWrite;
 
-                    if self.lexer.current().r#type == Type::Name
-                        && self.lexer.lookahead().r#type != Type(':' as i32)
+                    if p.lexer.current().r#type == Type::Name
+                        && p.lexer.lookahead().r#type != Type(':' as i32)
                     {
-                        let current_name = self.lexer.current().data.as_name();
+                        let current_name = p.lexer.current().data.as_name();
                         if AstName::ast_name_c_char(current_name)
                             .operator_eq_c_char(c"read".as_ptr())
                         {
                             access = AstTableAccess::Read;
-                            self.lexer.next();
+                            p.lexer.next();
                         } else if AstName::ast_name_c_char(current_name)
                             .operator_eq_c_char(c"write".as_ptr())
                         {
                             access = AstTableAccess::Write;
-                            self.lexer.next();
+                            p.lexer.next();
                         } else {
-                            let got = self.lexer.current().data.as_name();
+                            let got = p.lexer.current().data.as_name();
                             let got_str = if got.is_null() {
                                 alloc::borrow::Cow::Borrowed("")
                             } else {
                                 unsafe { core::ffi::CStr::from_ptr(got).to_string_lossy() }
                             };
-                            self.report(
-                                self.lexer.current().location,
+                            let loc = p.lexer.current().location;
+                            p.report(
+                                loc,
                                 format_args!(
                                     "Expected blank or 'read' or 'write' attribute, got '{}'",
                                     got_str
                                 ),
                             )?;
-                            self.lexer.next();
+                            p.lexer.next();
                         }
                     }
 
-                    let prop_start = self.lexer.current().location;
-                    let Some(prop_name) = self.parse_name_opt("property name")? else {
+                    let prop_start = p.lexer.current().location;
+                    let Some(prop_name) = p.parse_name_opt("property name")? else {
                         break;
                     };
 
-                    self.expect_and_consume_char(':', "property type annotation")?;
-                    let prop_type = self.parse_type_bool(false)?;
-                    props.push_back(AstDeclaredExternTypeProperty {
-                        name: prop_name.name,
-                        name_location: prop_name.location,
-                        ty: prop_type,
-                        is_method: false,
-                        location: Location::new(
-                            prop_start.begin,
-                            self.lexer.previous_location().end,
-                        ),
-                        access,
-                    });
+                    p.expect_and_consume_char(':', "property type annotation")?;
+                    let prop_type = p.parse_type_bool(false)?;
+                    let prev_end = p.lexer.previous_location().end;
+                    p.scratch_push(
+                        props,
+                        AstDeclaredExternTypeProperty {
+                            name: prop_name.name,
+                            name_location: prop_name.location,
+                            ty: prop_type,
+                            is_method: false,
+                            location: Location::new(prop_start.begin, prev_end),
+                            access,
+                        },
+                    );
                 }
             }
 
-            let class_end = self.lexer.current().location;
-            self.next_lexeme(); // skip past `end`
+            let class_end = p.lexer.current().location;
+            p.next_lexeme(); // skip past `end`
 
-            {
-                let __alloc_val = AstStatDeclareExternType::new(
-                    Location::new(class_start.begin, class_end.end),
-                    class_name.name,
-                    super_name,
-                    self.copy_temp_vector_t(&props),
-                    indexer,
-                );
-                self.alloc(__alloc_val) as *mut AstStat
-            }
+            let copied_props = p.copy_scratch(props);
+            p.alloc(AstStatDeclareExternType::new(
+                Location::new(class_start.begin, class_end.end),
+                class_name.name,
+                super_name,
+                copied_props,
+                indexer,
+            )) as *mut AstStat
         } else if let Some(global_name) = self.parse_name_opt("global variable name")? {
             self.expect_and_consume_char(':', "global variable declaration")?;
 

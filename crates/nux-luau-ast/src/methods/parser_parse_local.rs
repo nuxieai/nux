@@ -2,29 +2,27 @@ use crate::enums::type_lexer::Type;
 use crate::functions::is_enough_values::is_enough_values;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_local::AstStatLocal;
 use crate::records::ast_stat_local_function::AstStatLocalFunction;
-use crate::records::binding::Binding;
-use crate::records::cst_attr_list::CstAttrList;
 use crate::records::cst_stat_local::CstStatLocal;
 use crate::records::cst_stat_local_function::CstStatLocalFunction;
-use crate::records::lexeme::Lexeme;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{
+    ExprScratch, PositionScratch, ScratchBinding, ScratchCstAttrList, ScratchExpr, ScratchLocal,
+    ScratchMark, ScratchPosition,
+};
 
 impl Parser {
-    pub fn parse_local(
+    pub(crate) fn parse_local(
         &mut self,
         start: Location,
         keyword_position: Position,
         attributes: &AstArray<*mut AstAttr>,
         is_const: bool,
-        cst_attr_lists: *mut TempVector<'_, *mut CstAttrList>,
+        cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
     ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         if !is_const {
             self.next_lexeme();
@@ -56,7 +54,7 @@ impl Parser {
                 Some(&name),
                 attributes,
                 is_const,
-                core::ptr::null_mut(),
+                None,
             )?;
 
             self.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
@@ -76,19 +74,18 @@ impl Parser {
             ));
 
             if self.options.store_cst_data {
-                let cst_node = unsafe {
-                    if !cst_attr_lists.is_null() {
-                        (*self.allocator).alloc(CstStatLocalFunction::new_with_attr_lists(
-                            self.copy_temp_vector_t(&*cst_attr_lists),
-                            keyword_position,
-                            function_keyword_position,
-                        ))
-                    } else {
-                        (*self.allocator).alloc(CstStatLocalFunction::new(
-                            keyword_position,
-                            function_keyword_position,
-                        ))
-                    }
+                let cst_node = if let Some(attr_lists) = cst_attr_lists {
+                    let copied = self.copy_scratch(attr_lists);
+                    self.alloc(CstStatLocalFunction::new_with_attr_lists(
+                        copied,
+                        keyword_position,
+                        function_keyword_position,
+                    ))
+                } else {
+                    self.alloc(CstStatLocalFunction::new(
+                        keyword_position,
+                        function_keyword_position,
+                    ))
                 };
                 self.cst_node_map.try_insert(
                     node as *mut crate::records::ast_node::AstNode,
@@ -118,89 +115,83 @@ impl Parser {
 
             self.push_match_recovery_stop(Type::Operator.0 as usize);
 
-            let mut names = TempVector::new(&mut self.scratch_binding);
+            let mut guard =
+                self.scratch_guard4::<ScratchBinding, ScratchLocal, ScratchExpr, ScratchPosition>();
+            let (names, vars, values, values_comma_positions) = guard.marks();
+            let p = guard.parser();
             let mut vars_comma_positions = AstArray {
                 data: core::ptr::null_mut(),
                 size: 0,
             };
 
-            if self.options.store_cst_data {
-                self.parse_binding_list(
-                    &mut names,
+            if p.options.store_cst_data {
+                p.parse_binding_list(
+                    names,
                     false,
-                    &mut vars_comma_positions,
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
+                    Some(&mut vars_comma_positions),
+                    None,
+                    None,
                     is_const,
                 )?;
             } else {
-                self.parse_binding_list(
-                    &mut names,
-                    false,
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    is_const,
-                )?;
+                p.parse_binding_list(names, false, None, None, None, is_const)?;
             }
 
-            self.pop_match_recovery_stop(Type::Operator.0 as usize);
-
-            let mut vars = TempVector::new(&mut self.scratch_local);
-            let mut values = TempVector::new(&mut self.scratch_expr);
-            let mut values_comma_positions = TempVector::new(&mut self.scratch_position);
+            p.pop_match_recovery_stop(Type::Operator.0 as usize);
 
             let mut equals_sign_location = None;
 
-            if self.lexer.current().r#type == Type::Operator {
-                equals_sign_location = Some(self.lexer.current().location);
-                self.next_lexeme();
+            if p.lexer.current().r#type == Type::Operator {
+                equals_sign_location = Some(p.lexer.current().location);
+                p.next_lexeme();
 
-                if self.options.store_cst_data {
-                    self.parse_expr_list(&mut values, Some(&mut values_comma_positions))?;
+                let comma_slot = if p.options.store_cst_data {
+                    Some(PositionScratch::Primary)
                 } else {
-                    self.parse_expr_list(&mut values, None)?;
+                    None
+                };
+                p.parse_expr_list(ExprScratch::Primary, comma_slot)?;
+            }
+
+            let names_len = p.scratch_len(names);
+            for i in 0..names_len {
+                if let Some(binding) = p.scratch_get(names, i).cloned() {
+                    let local = p.push_local(&binding);
+                    p.scratch_push(vars, local);
                 }
             }
 
-            for i in 0..names.size() {
-                vars.push_back(self.push_local(names.operator_index(i)));
-            }
-
-            let end = if values.empty() {
-                *self.lexer.previous_location()
-            } else {
-                unsafe { (**values.back()).base.location }
+            let end = match p.scratch_last(values).copied() {
+                None => *p.lexer.previous_location(),
+                Some(last) => unsafe { (*last).base.location },
             };
 
-            let node = {
-                let __alloc_val = AstStatLocal::new(
-                    Location::new(start.begin, end.end),
-                    self.copy_temp_vector_t(&vars),
-                    self.copy_temp_vector_t(&values),
-                    equals_sign_location,
-                    is_const,
-                );
-                self.alloc(__alloc_val)
-            };
+            let vars_array = p.copy_scratch(vars);
+            let values_array = p.copy_scratch(values);
+            let node = p.alloc(AstStatLocal::new(
+                Location::new(start.begin, end.end),
+                vars_array,
+                values_array,
+                equals_sign_location,
+                is_const,
+            ));
 
-            if self.options.store_cst_data {
-                let cst_node = {
-                    let __alloc_val = CstStatLocal::new(
-                        self.extract_annotation_colon_positions(&names),
-                        vars_comma_positions,
-                        self.copy_temp_vector_t(&values_comma_positions),
-                    );
-                    self.alloc(__alloc_val)
-                };
-                self.cst_node_map.try_insert(
+            if p.options.store_cst_data {
+                let annotation_colons = p.extract_annotation_colon_positions(names);
+                let values_commas = p.copy_scratch(values_comma_positions);
+                let cst_node = p.alloc(CstStatLocal::new(
+                    annotation_colons,
+                    vars_comma_positions,
+                    values_commas,
+                ));
+                p.cst_node_map.try_insert(
                     node as *mut crate::records::ast_node::AstNode,
                     cst_node as *mut crate::records::cst_node::CstNode,
                 );
             }
 
-            if is_const && !is_enough_values(&mut values, vars.size()) {
-                self.report(
+            if is_const && !is_enough_values(p.scratch_slice(values), p.scratch_len(vars)) {
+                p.report(
                     unsafe { (*node).base.base.location },
                     format_args!("Missing initializer in const declaration"),
                 )?;

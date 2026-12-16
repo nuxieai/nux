@@ -6,12 +6,12 @@ use crate::records::cst_attr::CstAttr;
 use crate::records::cst_node::CstNode;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ScratchAttr, ScratchMark};
 
 impl Parser {
-    pub fn parse_attribute(
+    pub(crate) fn parse_attribute(
         &mut self,
-        attributes: &mut TempVector<'_, *mut AstAttr>,
+        attributes: ScratchMark<ScratchAttr>,
     ) -> Result<(), crate::records::parser::ParseAbort> {
         nux_luau_common::LUAU_ASSERT!(self.lexer.current().r#type == Type::Attribute);
 
@@ -31,7 +31,7 @@ impl Parser {
                 AstName { value: name },
             ),
         );
-        attributes.push_back(node);
+        self.scratch_push(attributes, node);
 
         if self.options.store_cst_data {
             let cst_node = self.alloc(CstAttr::new(true));

@@ -15,7 +15,7 @@ use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ScratchCstTableTypeProps, ScratchTableTypeProps};
 
 impl Parser {
     #[inline(never)]
@@ -120,8 +120,6 @@ impl Parser {
         begin: Lexeme,
         access: AstTableAccess,
         access_location: Option<Location>,
-        props: &mut TempVector<'_, AstTableProp>,
-        cst_items: &mut TempVector<'_, CstTypeTable_Item>,
     ) -> Result<(), crate::records::parser::ParseAbort> {
         let mut style = crate::enums::quote_style_cst::QuoteStyle::QuotedDouble;
         let mut block_depth = 0;
@@ -169,7 +167,7 @@ impl Parser {
         }
 
         if let Some(chars_unwrapped) = chars.filter(|_| !contains_null) {
-            props.push_back(AstTableProp {
+            self.scratch_table_type_props.push(AstTableProp {
                 name: AstName {
                     value: chars_unwrapped.data,
                 },
@@ -189,7 +187,7 @@ impl Parser {
                     quote_style: style,
                     block_depth,
                 });
-                cst_items.push_back(CstTypeTable_Item {
+                self.scratch_cst_table_type_props.push(CstTypeTable_Item {
                     kind: CstTypeTable_Item_Kind::StringProperty,
                     indexer_open_position: begin.location.begin,
                     indexer_close_position,
@@ -216,7 +214,6 @@ impl Parser {
         access: AstTableAccess,
         access_location: Option<Location>,
         indexer: &mut *mut AstTableIndexer,
-        cst_items: &mut TempVector<'_, CstTypeTable_Item>,
     ) -> Result<(), crate::records::parser::ParseAbort> {
         if !(*indexer).is_null() {
             let table_indexer_result = self.parse_table_indexer(access, access_location, begin)?;
@@ -230,7 +227,7 @@ impl Parser {
             *indexer = table_indexer_result.node;
             if self.options.store_cst_data {
                 let (separator, separator_position) = self.table_type_cst_separator();
-                cst_items.push_back(CstTypeTable_Item {
+                self.scratch_cst_table_type_props.push(CstTypeTable_Item {
                     kind: CstTypeTable_Item_Kind::Indexer,
                     indexer_open_position: table_indexer_result.indexer_open_position,
                     indexer_close_position: table_indexer_result.indexer_close_position,
@@ -251,8 +248,6 @@ impl Parser {
         in_declaration_context: bool,
         access: AstTableAccess,
         access_location: Option<Location>,
-        props: &mut TempVector<'_, AstTableProp>,
-        cst_items: &mut TempVector<'_, CstTypeTable_Item>,
     ) -> Result<bool, crate::records::parser::ParseAbort> {
         let name = self.parse_name_opt("table field")?;
         let Some(name_unwrapped) = name else {
@@ -268,7 +263,7 @@ impl Parser {
 
         let r#type = self.parse_type_bool(in_declaration_context)?;
 
-        props.push_back(AstTableProp {
+        self.scratch_table_type_props.push(AstTableProp {
             name: name_unwrapped.name,
             location: name_unwrapped.location,
             r#type,
@@ -278,7 +273,7 @@ impl Parser {
 
         if self.options.store_cst_data {
             let (separator, separator_position) = self.table_type_cst_separator();
-            cst_items.push_back(CstTypeTable_Item {
+            self.scratch_cst_table_type_props.push(CstTypeTable_Item {
                 kind: CstTypeTable_Item_Kind::Property,
                 indexer_open_position: Position::missing(),
                 indexer_close_position: Position::missing(),
@@ -300,88 +295,80 @@ impl Parser {
         match_brace: MatchLexeme,
         mut first_access: Option<(AstTableAccess, Option<Location>)>,
     ) -> Result<*mut AstType, crate::records::parser::ParseAbort> {
-        let mut props = TempVector::new(&mut self.scratch_table_type_props);
-        let mut cst_items = TempVector::new(&mut self.scratch_cst_table_type_props);
+        let mut guard = self.scratch_guard2::<ScratchTableTypeProps, ScratchCstTableTypeProps>();
+        let (props, cst_items) = guard.marks();
+        let p = guard.parser();
         let mut indexer: *mut AstTableIndexer = core::ptr::null_mut();
 
-        while first_access.is_some() || self.lexer.current().r#type != Type('}' as i32) {
+        while first_access.is_some() || p.lexer.current().r#type != Type('}' as i32) {
             let (access, access_location) = match first_access.take() {
                 Some(parsed) => parsed,
-                None => self.parse_table_type_access(),
+                None => p.parse_table_type_access(),
             };
 
-            if self.lexer.current().r#type == Type('[' as i32) {
-                let begin = *self.lexer.current();
-                self.next_lexeme(); // [
+            if p.lexer.current().r#type == Type('[' as i32) {
+                let begin = *p.lexer.current();
+                p.next_lexeme(); // [
 
-                if (self.lexer.current().r#type == Type::RawString
-                    || self.lexer.current().r#type == Type::QuotedString)
-                    && self.lexer.lookahead().r#type == Type(']' as i32)
+                if (p.lexer.current().r#type == Type::RawString
+                    || p.lexer.current().r#type == Type::QuotedString)
+                    && p.lexer.lookahead().r#type == Type(']' as i32)
                 {
-                    self.parse_table_type_string_prop(
-                        begin,
-                        access,
-                        access_location,
-                        &mut props,
-                        &mut cst_items,
-                    )?;
+                    p.parse_table_type_string_prop(begin, access, access_location)?;
                 } else {
-                    self.parse_table_type_bracket_indexer(
+                    p.parse_table_type_bracket_indexer(
                         begin,
                         access,
                         access_location,
                         &mut indexer,
-                        &mut cst_items,
                     )?;
                 }
-            } else if props.empty()
+            } else if p.scratch_is_empty(props)
                 && indexer.is_null()
-                && !(self.lexer.current().r#type == Type::Name
-                    && self.lexer.lookahead().r#type == Type(':' as i32))
+                && !(p.lexer.current().r#type == Type::Name
+                    && p.lexer.lookahead().r#type == Type(':' as i32))
             {
-                let elem_type = self.parse_type_bool(false)?;
-                return self.finish_array_table_type(
+                let elem_type = p.parse_type_bool(false)?;
+                return p.finish_array_table_type(
                     start,
                     match_brace,
                     access,
                     access_location,
                     elem_type,
                 );
-            } else if !self.parse_table_type_named_prop(
+            } else if !p.parse_table_type_named_prop(
                 in_declaration_context,
                 access,
                 access_location,
-                &mut props,
-                &mut cst_items,
             )? {
                 break;
             }
 
-            if self.lexer.current().r#type == Type(',' as i32)
-                || self.lexer.current().r#type == Type(';' as i32)
+            if p.lexer.current().r#type == Type(',' as i32)
+                || p.lexer.current().r#type == Type(';' as i32)
             {
-                self.next_lexeme();
-            } else if self.lexer.current().r#type != Type('}' as i32) {
+                p.next_lexeme();
+            } else if p.lexer.current().r#type != Type('}' as i32) {
                 break;
             }
         }
 
-        let mut end = self.lexer.current().location;
-        if !self.expect_match_and_consume('}', &match_brace, true)? {
-            end = *self.lexer.previous_location();
+        let mut end = p.lexer.current().location;
+        if !p.expect_match_and_consume('}', &match_brace, true)? {
+            end = *p.lexer.previous_location();
         }
 
-        let props_array = self.copy_temp_vector_t(&props);
-        let node = self.alloc(AstTypeTable::new(
+        let props_array = p.copy_scratch(props);
+        let node = p.alloc(AstTypeTable::new(
             Location::new(start.begin, end.end),
             props_array,
             indexer,
         ));
 
-        if self.options.store_cst_data {
-            let cst_items_array = self.copy_temp_vector_t(&cst_items);
-            let cst_node = self.alloc(CstTypeTable::new(cst_items_array, false));
-            self.cst_node_map.try_insert(
+        if p.options.store_cst_data {
+            let cst_items_array = p.copy_scratch(cst_items);
+            let cst_node = p.alloc(CstTypeTable::new(cst_items_array, false));
+            p.cst_node_map.try_insert(
                 node as *mut crate::records::ast_node::AstNode,
                 cst_node as *mut crate::records::cst_node::CstNode,
             );
