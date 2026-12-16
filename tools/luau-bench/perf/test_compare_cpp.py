@@ -995,6 +995,67 @@ print("|><|b|><|1.0||_||")
             self.assertIn("2.00x", out_inc)
             self.assertIn("failed/invalid benches: ['tests__fast/b']", out_inc)
 
+            # 4. Large finite samples (two 1e308 values across 2 passes) do not
+            #    overflow median to Infinity and emit strictly valid JSON.
+            huge_cpp = _write_executable(
+                root / "huge_cpp",
+                f"""#!{sys.executable}
+print("|><|huge|><|1e308|><|1e308||_||")
+""",
+            )
+            huge_json = root / "huge.json"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_huge = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(huge_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "fast",
+                        "--runs",
+                        "2",
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(huge_json),
+                    ]
+                )
+            self.assertEqual(rc_huge, 0)
+            raw_huge_text = huge_json.read_text(encoding="utf-8")
+            self.assertNotIn("Infinity", raw_huge_text)
+            huge_doc = json.loads(raw_huge_text)
+            self.assertEqual(huge_doc["benches"]["tests__fast"]["median_ms"], 1e308)
+
+            # 5. Huge JSON integer (10**400) in `--nuxie-json-in` does not crash
+            #    with OverflowError; it marks that bench invalid and renders valid ones.
+            overflow_int_json = root / "overflow_int.json"
+            overflow_int_json.write_text(
+                '{"schema":1,"vm":"nuxie","runs":1,"meta":{"clock":"wall"},"benches":{'
+                '"tests__fast/a":{"status":"ok","median_ms":1.0,"pass_medians_ms":[1.0]},'
+                f'"tests__fast/b":{{"status":"ok","median_ms":{10**400},"pass_medians_ms":[{10**400}]}}'
+                "}}",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_ovf = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(two_case_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "fast",
+                        "--nuxie-json-in",
+                        str(overflow_int_json),
+                    ]
+                )
+            self.assertEqual(rc_ovf, 1)
+            out_ovf = stdout.getvalue()
+            self.assertIn("2.00x", out_ovf)
+            self.assertIn("failed/invalid benches: ['tests__fast/b']", out_ovf)
+
 
 if __name__ == "__main__":
     unittest.main()
