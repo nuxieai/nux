@@ -595,8 +595,20 @@ impl Core {
     }
 
     /// Copies `n` slots from `from` to `to` (ranges may overlap).
+    #[inline]
     pub(crate) fn copy_slots(&mut self, from: usize, to: usize, n: usize) {
-        if to <= from {
+        if n == 0 || from == to {
+            return;
+        }
+        let stack_len = self.exec.stack.len();
+        if let (Some(src_end), Some(dst_end)) = (from.checked_add(n), to.checked_add(n))
+            && src_end <= stack_len
+            && dst_end <= stack_len
+        {
+            self.exec.stack.copy_within(from..src_end, to);
+            return;
+        }
+        if to < from {
             for i in 0..n {
                 let v = self.get(from.saturating_add(i));
                 self.set(to.saturating_add(i), v);

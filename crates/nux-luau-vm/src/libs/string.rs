@@ -74,18 +74,33 @@ fn check_bytes(vm: &mut Core, args: Args, n: usize) -> VmResult<StrBytes> {
 }
 
 fn len(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let s = check_bytes(vm, args, 1)?;
-    vm.ret(&[Value::Number(s.len() as f64)])
+    let id = vm.check_string(args, 1)?;
+    vm.ret1(Value::Number(vm.heap.str_bytes(id).len() as f64))
 }
 
 fn sub(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let s = check_bytes(vm, args, 1)?;
-    let l = s.len();
+    let id = vm.check_string(args, 1)?;
+    let l = vm.heap.str_bytes(id).len();
     let start = posrelat(vm.check_integer(args, 2)?, l).max(1);
     let end = posrelat(vm.opt_integer(args, 3, -1)?, l).min(i64::try_from(l).unwrap_or(i64::MAX));
     if start <= end {
         let from = usize::try_from(start.saturating_sub(1)).unwrap_or(0);
         let to = usize::try_from(end).unwrap_or(0);
+        let slice_len = to.saturating_sub(from);
+        if slice_len == l {
+            return vm.ret1(Value::String(id));
+        }
+        if slice_len <= 256 {
+            let mut buf = [0u8; 256];
+            if let (Some(src), Some(dst)) = (
+                vm.heap.str_bytes(id).get(from..to),
+                buf.get_mut(..slice_len),
+            ) {
+                dst.copy_from_slice(src);
+                return vm.ret_str(buf.get(..slice_len).unwrap_or(b""));
+            }
+        }
+        let s = vm.heap.str_rc(id);
         vm.ret_str(s.get(from..to).unwrap_or_default())
     } else {
         vm.ret_str(b"")
@@ -93,22 +108,55 @@ fn sub(vm: &mut Core, args: Args) -> VmResult<usize> {
 }
 
 fn upper(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let s = check_bytes(vm, args, 1)?;
-    check_buffer(vm, s.len())?;
+    let id = vm.check_string(args, 1)?;
+    let len = vm.heap.str_bytes(id).len();
+    check_buffer(vm, len)?;
+    if len <= 256 {
+        let mut buf = [0u8; 256];
+        if let Some(dst) = buf.get_mut(..len) {
+            for (d, &b) in dst.iter_mut().zip(vm.heap.str_bytes(id).iter()) {
+                *d = b.to_ascii_uppercase();
+            }
+        }
+        return vm.ret_str(buf.get(..len).unwrap_or(b""));
+    }
+    let s = vm.heap.str_rc(id);
     let out: Vec<u8> = s.iter().map(u8::to_ascii_uppercase).collect();
     vm.ret_str(&out)
 }
 
 fn lower(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let s = check_bytes(vm, args, 1)?;
-    check_buffer(vm, s.len())?;
+    let id = vm.check_string(args, 1)?;
+    let len = vm.heap.str_bytes(id).len();
+    check_buffer(vm, len)?;
+    if len <= 256 {
+        let mut buf = [0u8; 256];
+        if let Some(dst) = buf.get_mut(..len) {
+            for (d, &b) in dst.iter_mut().zip(vm.heap.str_bytes(id).iter()) {
+                *d = b.to_ascii_lowercase();
+            }
+        }
+        return vm.ret_str(buf.get(..len).unwrap_or(b""));
+    }
+    let s = vm.heap.str_rc(id);
     let out: Vec<u8> = s.iter().map(u8::to_ascii_lowercase).collect();
     vm.ret_str(&out)
 }
 
 fn reverse(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let s = check_bytes(vm, args, 1)?;
-    check_buffer(vm, s.len())?;
+    let id = vm.check_string(args, 1)?;
+    let len = vm.heap.str_bytes(id).len();
+    check_buffer(vm, len)?;
+    if len <= 256 {
+        let mut buf = [0u8; 256];
+        if let Some(dst) = buf.get_mut(..len) {
+            for (d, &b) in dst.iter_mut().zip(vm.heap.str_bytes(id).iter().rev()) {
+                *d = b;
+            }
+        }
+        return vm.ret_str(buf.get(..len).unwrap_or(b""));
+    }
+    let s = vm.heap.str_rc(id);
     let out: Vec<u8> = s.iter().rev().copied().collect();
     vm.ret_str(&out)
 }
@@ -1982,6 +2030,31 @@ pub(crate) fn format_fast(vm: &mut Core, callee: usize, nargs: usize) -> Option<
                 }
                 _ => return None,
             }
+            continue;
+        }
+        if next == b's' {
+            i = i.saturating_add(1);
+            let s: &[u8] = match val {
+                Value::String(sid) => vm.heap.str_bytes(sid),
+                Value::Number(n) => crate::num::format_num_bytes(n, &mut num_buf),
+                _ => return None,
+            };
+            out.extend(s)?;
+            continue;
+        }
+        if matches!(next, b'd' | b'i') {
+            i = i.saturating_add(1);
+            let Value::Number(n) = val else {
+                return None;
+            };
+            let iv = n as i64;
+            if iv < 0 {
+                out.push(b'-')?;
+            }
+            out.extend(crate::num::format_u64_bytes(
+                iv.unsigned_abs(),
+                &mut num_buf,
+            ))?;
             continue;
         }
         let start = i;
