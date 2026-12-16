@@ -4,7 +4,7 @@
 crates/nux-luau-ast 331
 crates/nux-luau-bytecode 0
 crates/nux-luau-common 4
-crates/nux-luau-compiler 304
+crates/nux-luau-compiler 292
 crates/nux-luau-vm 0
 crates/nux-project-data-scripting 0
 crates/nux-script-signature 4

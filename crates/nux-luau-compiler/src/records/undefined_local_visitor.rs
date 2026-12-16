@@ -35,8 +35,11 @@
 //!   - translates_to -> rust_item UndefinedLocalVisitor
 
 use crate::records::compiler::Compiler;
+use nux_luau_ast::records::ast_expr_function::AstExprFunction;
+use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
+use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 #[derive(Debug, Clone)]
@@ -44,6 +47,53 @@ pub struct UndefinedLocalVisitor<'b, 'a, 'enc> {
     pub(crate) self_: &'b Compiler<'a, 'enc>,
     pub(crate) undef: *mut AstLocal,
     pub(crate) locals: DenseHashSet<*mut AstLocal>,
+}
+
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn undefined_local_visitor_undefined_local_visitor(
+        &self,
+    ) -> UndefinedLocalVisitor<'_, 'a, 'enc> {
+        UndefinedLocalVisitor {
+            self_: self,
+            undef: core::ptr::null_mut(),
+            locals: DenseHashSet::new(core::ptr::null_mut()),
+        }
+    }
+}
+
+impl UndefinedLocalVisitor<'_, '_, '_> {
+    pub fn check(&mut self, local: *mut AstLocal) {
+        if self.undef.is_null() && self.locals.contains(&local) {
+            self.undef = local;
+        }
+    }
+
+    pub fn visit_ast_expr_local(&mut self, node: *mut AstExprLocal) -> bool {
+        unsafe {
+            if !(*node).upvalue {
+                self.check((*node).local);
+            }
+        }
+        false
+    }
+
+    pub fn visit_ast_expr_function(&mut self, node: *mut AstExprFunction) -> bool {
+        unsafe {
+            let Some(f) = self.self_.functions.find(&node) else {
+                LUAU_ASSERT!(false);
+                return false;
+            };
+
+            for uv in &f.upvals {
+                LUAU_ASSERT!((*(*uv)).function_depth < (*node).function_depth);
+
+                if (*(*uv)).function_depth == (*node).function_depth.saturating_sub(1) {
+                    self.check(*uv);
+                }
+            }
+        }
+        false
+    }
 }
 
 impl AstVisitor for UndefinedLocalVisitor<'_, '_, '_> {
