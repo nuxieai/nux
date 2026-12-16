@@ -649,6 +649,35 @@ pub fn validate_encoded_image(data: &[u8]) -> Option<DecodedImageDimensions> {
     validate_encoded_image_with_policy(data, ImageAdmissionPolicy::BASELINE)
 }
 
+#[cfg(target_vendor = "apple")]
+fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
+    // Prove full PNG scanline + SIMD CRC + IEND completeness via `png`
+    // (streaming one scanline at a time) before delegating color-managed
+    // rendering (`gAMA`, `cHRM`, `sRGB`, ICC) to Apple ImageIO (zero `moxcms`).
+    let mut decoder = png_decoder_with_limit(data, max_decoded_bytes);
+    let info = decoder.read_header_info().ok()?;
+    decoded_rgba_len_with_limit(info.width, info.height, max_decoded_bytes)?;
+    let mut reader = decoder.read_info().ok()?;
+    let output_buffer_size = reader.output_buffer_size()?;
+    if max_decoded_bytes.is_some_and(|limit| output_buffer_size > limit) {
+        return None;
+    }
+    let (height, interlaced) = {
+        let info = reader.info();
+        (info.height, info.interlaced)
+    };
+    let mut rows = 0u32;
+    while reader.next_interlaced_row().ok()?.is_some() {
+        rows = rows.checked_add(1)?;
+    }
+    if !interlaced && rows != height {
+        return None;
+    }
+    reader.finish().ok()?;
+    decode_apple_image_rgba(data, max_decoded_bytes)
+}
+
+#[cfg(not(target_vendor = "apple"))]
 fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png_decoder_with_limit(data, max_decoded_bytes);
     let info = decoder.read_header_info().ok()?;
@@ -658,25 +687,7 @@ fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32
     if max_decoded_bytes.is_some_and(|limit| output_buffer_size > limit) {
         return None;
     }
-    #[cfg(target_vendor = "apple")]
-    if reader.info().icc_profile.is_some() {
-        // Prove full PNG scanline + chunk CRC completeness via `png` before
-        // delegating ICC-profiled rendering to Apple ImageIO/ColorSync (zero `moxcms`).
-        let (height, interlaced) = {
-            let info = reader.info();
-            (info.height, info.interlaced)
-        };
-        let mut rows = 0u32;
-        while reader.next_interlaced_row().ok()?.is_some() {
-            rows = rows.checked_add(1)?;
-        }
-        if !interlaced && rows != height {
-            return None;
-        }
-        reader.finish().ok()?;
-        return decode_apple_image_rgba(data, max_decoded_bytes);
-    }
-    #[cfg(all(not(target_vendor = "apple"), feature = "icc"))]
+    #[cfg(feature = "icc")]
     let icc_profile = reader
         .info()
         .icc_profile
@@ -699,7 +710,7 @@ fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32
         }
         _ => return None,
     };
-    #[cfg(all(not(target_vendor = "apple"), feature = "icc"))]
+    #[cfg(feature = "icc")]
     if let Some(profile) = icc_profile {
         convert_icc_rgba_to_srgb(&mut pixels, info.width, &profile);
     }
@@ -1034,6 +1045,7 @@ fn scale_u8_div_255(channel: u8, factor: u8) -> u8 {
     numerator.checked_div(255).unwrap_or(0) as u8
 }
 
+#[cfg(any(not(target_vendor = "apple"), test))]
 fn premultiply_rgba(pixels: &mut [u8]) {
     for pixel in pixels.chunks_exact_mut(4) {
         if let [r, g, b, a] = pixel {
@@ -1105,8 +1117,14 @@ fn parse_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         }
         [b'V', b'P', b'8', b' '] => {
             let vp8: &[u8; 10] = payload.get(..10)?.try_into().ok()?;
-            let [ft0, _, _, sc0, sc1, sc2, w0, w1, h0, h1] = *vp8;
+            let [ft0, ft1, ft2, sc0, sc1, sc2, w0, w1, h0, h1] = *vp8;
             if (ft0 & 1) != 0 || [sc0, sc1, sc2] != [0x9d, 0x01, 0x2a] {
+                return None;
+            }
+            let first_part_size =
+                usize::try_from(u32::from_le_bytes([ft0, ft1, ft2, 0]) >> 5).ok()?;
+            let min_payload = 10usize.checked_add(first_part_size)?;
+            if payload.len() < min_payload {
                 return None;
             }
             let width = u32::from(u16::from_le_bytes([w0, w1]) & 0x3fff);
@@ -1195,6 +1213,7 @@ fn preflight_webp(data: &[u8]) -> Option<(u32, u32)> {
     Some(dimensions)
 }
 
+#[cfg(any(not(target_vendor = "apple"), test))]
 fn expand_pixels_to_rgba<const N: usize>(
     src: &[u8],
     convert: impl Fn([u8; N]) -> [u8; 4],
@@ -1629,6 +1648,20 @@ mod tests {
         bad_vp8.extend_from_slice(&[0, 0, 0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00]);
         assert_eq!(super::parse_webp_dimensions(&bad_vp8), None);
 
+        // Truncated VP8 first-partition payload (tag declares 14-byte partition 0,
+        // but payload only has 8 bytes after the 10-byte frame header) must fail closed.
+        let mut short_vp8_partition = Vec::new();
+        short_vp8_partition.extend_from_slice(b"RIFF");
+        short_vp8_partition.extend_from_slice(&30u32.to_le_bytes());
+        short_vp8_partition.extend_from_slice(b"WEBPVP8 ");
+        short_vp8_partition.extend_from_slice(&18u32.to_le_bytes());
+        short_vp8_partition.extend_from_slice(&[
+            0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x34, 0x25,
+            0xa0, 0x02, 0x74, 0xba,
+        ]);
+        assert_eq!(super::parse_webp_dimensions(&short_vp8_partition), None);
+        assert_eq!(decode_image_rgba(&short_vp8_partition), None);
+
         // Invalid VP8L signature byte must fail closed.
         let mut bad_vp8l = Vec::new();
         bad_vp8l.extend_from_slice(b"RIFF");
@@ -1824,6 +1857,30 @@ mod tests {
         ];
         let decoded = super::decode_apple_bitmap(GIF_1X1).expect("GIF decodes via ImageIO");
         assert_eq!((decoded.width, decoded.height), (1, 1));
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_png_decode_preserves_gama_color_management_matching_imageio() {
+        let mut encoded = Vec::new();
+        let mut encoder = png::Encoder::new(&mut encoded, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_gamma(png::ScaledFloat::new(1.0)); // gAMA = 100000 (linear)
+        encoder
+            .write_header()
+            .expect("PNG header")
+            .write_image_data(&[128, 128, 128])
+            .expect("PNG pixels");
+
+        let canonical = decode_image_rgba(&encoded).expect("canonical Apple PNG decode");
+        let direct = super::decode_apple_bitmap(&encoded).expect("direct Apple PNG decode");
+        assert_eq!(canonical.pixels, direct.pixels);
+        assert!(
+            canonical.pixels[0] > 170,
+            "expected gAMA=1.0 linear mid-gray to gamma-encode toward sRGB, got {:?}",
+            canonical.pixels
+        );
     }
 
     #[test]
