@@ -1204,6 +1204,149 @@ print(f"|><|{{stem}}|><|1.0||_||")
             self.assertEqual(rc_allow_partial, 0)
             self.assertIn("only in one file: ['tests__b']", stdout2.getvalue())
 
+    def test_live_nuxie_nonzero_exit_invalid_metadata_and_trailing_whitespace(self) -> None:
+        # 1. Trailing spaces/tabs after `||_||` are normalized just like Rust `trim_end()`.
+        self.assertEqual(
+            compare_cpp.parse_report("|><|case|><|1.0||_||   \t "),
+            ("case", [1.0]),
+        )
+        self.assertEqual(
+            compare_cpp.parse_script_reports("case", ["|><|case|><|1.0||_||   \t"]),
+            ([("case", [1.0])], None),
+        )
+
+        # 2. Explicit invalid `runs`, `pass_medians_ms: None`, or `median_ms: None`
+        #    are rejected rather than silently falling back.
+        self.assertEqual(
+            compare_cpp.classify_benches(
+                {
+                    "runs": 0,
+                    "benches": {"case": {"status": "ok", "pass_medians_ms": [1.0]}},
+                }
+            ),
+            ({}, ["case"]),
+        )
+        self.assertEqual(
+            compare_cpp.classify_benches(
+                {
+                    "runs": 3,
+                    "benches": {
+                        "case": {
+                            "status": "ok",
+                            "pass_medians_ms": None,
+                            "median_ms": 1.0,
+                        }
+                    },
+                }
+            ),
+            ({}, ["case"]),
+        )
+        self.assertEqual(
+            compare_cpp.classify_benches(
+                {
+                    "runs": 3,
+                    "benches": {
+                        "case": {
+                            "status": "ok",
+                            "pass_medians_ms": [1.0, 2.0, 3.0],
+                            "median_ms": None,
+                        }
+                    },
+                }
+            ),
+            ({}, ["case"]),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "case.lua").write_text("-- case\n", encoding="utf-8")
+
+            stub_cpp = _write_executable(
+                root / "stub_cpp",
+                f"""#!{sys.executable}
+print("|><|case|><|1.0||_||   ")
+""",
+            )
+
+            # 3. Live Nuxie runner exiting nonzero (e.g. wrapper adding --max-load)
+            #    still prints comparison diagnostics but exits 1.
+            loaded_nuxie = _write_executable(
+                root / "loaded_nuxie",
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+json_path = Path(args[args.index("--json") + 1])
+doc = {{
+    "schema": 1,
+    "vm": "nuxie",
+    "runs": 1,
+    "meta": {{"clock": "wall"}},
+    "passes": [{{"pass": 1, "over_max_load": True}}],
+    "benches": {{
+        "case": {{"status": "ok", "median_ms": 1.0, "pass_medians_ms": [1.0]}}
+    }},
+}}
+json_path.write_text(json.dumps(doc), encoding="utf-8")
+sys.exit(1)
+""",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc_live_fail = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--nuxie-bin",
+                        str(loaded_nuxie),
+                        "--scripts",
+                        str(scripts_dir),
+                    ]
+                )
+            self.assertEqual(rc_live_fail, 1)
+            self.assertIn("1.00x", stdout.getvalue())
+            self.assertIn("exited with status 1", stderr.getvalue())
+            self.assertIn("over_max_load", stderr.getvalue())
+
+            # 4. Imported `--nuxie-json-in` with invalid `runs: 0` fails with exit 2
+            #    before invoking the external binary.
+            bad_runs_json = root / "bad_runs.json"
+            bad_runs_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "runs": 0,
+                        "meta": {"clock": "wall"},
+                        "benches": {
+                            "case": {
+                                "status": "ok",
+                                "median_ms": 1.0,
+                                "pass_medians_ms": [1.0],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr2 = io.StringIO()
+            with contextlib.redirect_stderr(stderr2):
+                rc_bad_runs = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(bad_runs_json),
+                    ]
+                )
+            self.assertEqual(rc_bad_runs, 2)
+            self.assertIn("invalid 'runs'", stderr2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

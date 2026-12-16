@@ -49,7 +49,7 @@ def _is_report_candidate(line: str) -> bool:
 
 def parse_report(line: str) -> tuple[str, list[float]] | None:
     """Parse one `bench.runCode` report line: `|><|desc|><|t1|><|t2||_||`."""
-    line = line.rstrip("\r\n")
+    line = line.rstrip()
     start = line.find("|><|")
     if start < 0 or not line.endswith("||_||"):
         return None
@@ -373,19 +373,20 @@ def classify_benches(doc: dict[str, Any]) -> tuple[dict[str, float], list[str]]:
     raw_benches = doc.get("benches")
     if not isinstance(raw_benches, dict):
         return ok, failed
-    raw_runs = doc.get("runs")
-    expected_runs = (
-        raw_runs
-        if isinstance(raw_runs, int)
-        and not isinstance(raw_runs, bool)
-        and raw_runs >= 1
-        else None
-    )
+    expected_runs: int | None = None
+    if "runs" in doc:
+        raw_runs = doc["runs"]
+        if isinstance(raw_runs, bool) or not isinstance(raw_runs, int) or raw_runs < 1:
+            return ok, sorted(raw_benches.keys())
+        expected_runs = raw_runs
     for bench_id, entry in sorted(raw_benches.items()):
         if not isinstance(entry, dict) or entry.get("status") != "ok":
             failed.append(bench_id)
             continue
-        if "pass_medians_ms" in entry and entry["pass_medians_ms"] is not None:
+        if "median_ms" in entry and _valid_positive_float(entry["median_ms"]) is None:
+            failed.append(bench_id)
+            continue
+        if "pass_medians_ms" in entry:
             passes = entry["pass_medians_ms"]
             if not isinstance(passes, list) or not passes:
                 failed.append(bench_id)
@@ -464,6 +465,23 @@ def format_comparison(
     return "\n".join(lines)
 
 
+def _validate_passes_field(doc: dict[str, Any], label: str) -> str | None:
+    passes = doc.get("passes")
+    if passes is None:
+        return None
+    if not isinstance(passes, list):
+        return f"{label} has invalid 'passes' field"
+    for p in passes:
+        if not isinstance(p, dict):
+            return f"{label} has invalid entry in 'passes'"
+        if p.get("over_max_load") not in (None, False):
+            return (
+                f"{label} contains a pass flagged over_max_load "
+                "(ran on a loaded host; unsuitable as a baseline)"
+            )
+    return None
+
+
 def run_nuxie_live(
     nuxie_bin: Path,
     scripts_dir: Path,
@@ -472,7 +490,7 @@ def run_nuxie_live(
     filter_substring: str | None,
     stage_out: Path,
     json_out: Path | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     resolved_bin = nuxie_bin.resolve()
     cmd = [
         str(resolved_bin),
@@ -504,10 +522,19 @@ def run_nuxie_live(
         raise RuntimeError(
             f"nuxie runner exited with status {proc.returncode} and wrote invalid JSON: {exc}"
         ) from exc
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != SCHEMA
+        or doc.get("vm") != "nuxie"
+        or not isinstance(doc.get("benches"), dict)
+    ):
+        raise RuntimeError(
+            f"nuxie runner exited with status {proc.returncode} and wrote unexpected JSON shape"
+        )
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(text, encoding="utf-8")
-    return doc
+    return doc, proc.returncode
 
 
 def _validate_executable(path: Path, label: str) -> str | None:
@@ -695,28 +722,21 @@ def main(argv: list[str] | None = None) -> int:
                         file=sys.stderr,
                     )
                 return 2
-            passes = loaded.get("passes")
-            if passes is not None:
-                if not isinstance(passes, list):
+            if "runs" in loaded:
+                raw_runs = loaded["runs"]
+                if (
+                    isinstance(raw_runs, bool)
+                    or not isinstance(raw_runs, int)
+                    or raw_runs < 1
+                ):
                     print(
-                        f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} has invalid 'passes' field",
+                        f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} has invalid 'runs'={raw_runs!r}",
                         file=sys.stderr,
                     )
                     return 2
-                for p in passes:
-                    if not isinstance(p, dict):
-                        print(
-                            f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} has invalid entry in 'passes'",
-                            file=sys.stderr,
-                        )
-                        return 2
-                    if p.get("over_max_load") not in (None, False):
-                        print(
-                            f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} contains a pass flagged "
-                            "over_max_load (ran on a loaded host; unsuitable as a baseline)",
-                            file=sys.stderr,
-                        )
-                        return 2
+            if err := _validate_passes_field(loaded, f"--nuxie-json-in {args.nuxie_json_in}"):
+                print(f"compare_cpp: {err}", file=sys.stderr)
+                return 2
             preloaded_nuxie_doc = loaded
         elif err := _validate_executable(nuxie_bin, "--nuxie-bin"):
             print(
@@ -783,13 +803,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if summary["ok"] == summary["benches"] else 1
 
         selected_stems = {stem for stem, _ in scripts}
+        nuxie_rc = 0
+        nuxie_pass_err: str | None = None
         if preloaded_nuxie_doc is not None:
             nuxie_doc = filter_doc_to_scripts(preloaded_nuxie_doc, selected_stems)
         else:
             stage_out = tmp_dir / "nuxie_live.json"
             nuxie_scripts_dir = stage_scripts_dir(scripts, tmp_dir / "nuxie_scripts")
             try:
-                nuxie_doc = run_nuxie_live(
+                nuxie_doc, nuxie_rc = run_nuxie_live(
                     nuxie_bin,
                     nuxie_scripts_dir,
                     runs=args.runs,
@@ -800,10 +822,28 @@ def main(argv: list[str] | None = None) -> int:
             except RuntimeError as exc:
                 print(f"compare_cpp: {exc}", file=sys.stderr)
                 return 2
+            nuxie_pass_err = _validate_passes_field(nuxie_doc, "live nuxie output")
 
         rows, only, failed = compare_docs(nuxie_doc, cpp_doc)
         print(format_comparison(rows, only, failed=failed, markdown=args.markdown))
-        return 0 if (rows and not failed and (args.allow_partial or not only)) else 1
+        if nuxie_pass_err is not None:
+            print(f"compare_cpp: {nuxie_pass_err}", file=sys.stderr)
+        if nuxie_rc != 0:
+            print(
+                f"compare_cpp: nuxie runner exited with status {nuxie_rc}",
+                file=sys.stderr,
+            )
+        return (
+            0
+            if (
+                rows
+                and not failed
+                and (args.allow_partial or not only)
+                and nuxie_rc == 0
+                and nuxie_pass_err is None
+            )
+            else 1
+        )
 
 
 if __name__ == "__main__":
