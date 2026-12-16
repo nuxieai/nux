@@ -6,6 +6,20 @@
 //! a small [`ProjectDataConverterState`] for stateful interpolation and list
 //! materialization.
 
+#![deny(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -419,11 +433,11 @@ impl ProjectDataConverterState {
 }
 
 impl ProjectDataConverterStateNode {
-    fn group_item(&mut self, position: usize) -> &mut Self {
-        if self.group_items.len() <= position {
-            self.group_items.resize_with(position + 1, Self::default);
+    fn ensure_group_items(&mut self, len: usize) -> &mut [Self] {
+        if self.group_items.len() < len {
+            self.group_items.resize_with(len, Self::default);
         }
-        &mut self.group_items[position]
+        &mut self.group_items
     }
 
     fn is_interpolating(&self) -> bool {
@@ -1150,14 +1164,9 @@ impl ProjectDataConverterCatalog {
             }
             ProjectDataConverterKind::Group { items } => {
                 let mut current = value;
-                for (position, item) in items.iter().enumerate() {
-                    current = self.convert_inner(
-                        item,
-                        state.group_item(position),
-                        current,
-                        context,
-                        visiting,
-                    )?;
+                let group_states = state.ensure_group_items(items.len());
+                for (item, item_state) in items.iter().zip(group_states.iter_mut()) {
+                    current = self.convert_inner(item, item_state, current, context, visiting)?;
                 }
                 current
             }
@@ -1260,14 +1269,10 @@ impl ProjectDataConverterCatalog {
             }
             ProjectDataConverterKind::Group { items } => {
                 let mut current = value;
-                for (position, item) in items.iter().enumerate().rev() {
-                    let result = self.reverse_inner(
-                        item,
-                        state.group_item(position),
-                        current,
-                        context,
-                        visiting,
-                    )?;
+                let group_states = state.ensure_group_items(items.len());
+                for (item, item_state) in items.iter().zip(group_states.iter_mut()).rev() {
+                    let result =
+                        self.reverse_inner(item, item_state, current, context, visiting)?;
                     if !result.ok {
                         return Ok(reverse_unsupported(original));
                     }
@@ -1790,7 +1795,12 @@ fn append_bounded_javascript_string(
                     push_bounded_template_part(converter, rendered, ",")?;
                 }
                 if !matches!(value, ProjectDataValue::Null) {
-                    append_bounded_javascript_string(converter, value, rendered, nesting + 1)?;
+                    append_bounded_javascript_string(
+                        converter,
+                        value,
+                        rendered,
+                        nesting.saturating_add(1),
+                    )?;
                 }
             }
             Ok(())
@@ -2197,10 +2207,17 @@ fn apply_string_pad(
         .cycle()
         .take(needed)
         .collect::<Vec<_>>();
-    let filler = String::from_utf16_lossy(&filler);
+    let mut filler = String::from_utf16_lossy(&filler);
     match side {
-        ProjectDataConverterStringPadSide::Start => filler + &input,
-        ProjectDataConverterStringPadSide::End => input + &filler,
+        ProjectDataConverterStringPadSide::Start => {
+            filler.push_str(&input);
+            filler
+        }
+        ProjectDataConverterStringPadSide::End => {
+            let mut output = input;
+            output.push_str(&filler);
+            output
+        }
     }
 }
 
@@ -2493,7 +2510,7 @@ impl<'a> FormulaParser<'a> {
         if self.nesting >= PROJECT_DATA_CONVERTER_MAX_FORMULA_NESTING {
             return Err(self.error("formula nesting limit exceeded"));
         }
-        self.nesting += 1;
+        self.nesting = self.nesting.saturating_add(1);
         Ok(())
     }
 
@@ -2508,14 +2525,14 @@ impl<'a> FormulaParser<'a> {
     fn parse_nested_expression(&mut self) -> Result<ProjectFormula, FormulaParseError> {
         self.enter_nesting()?;
         let result = self.parse_expression();
-        self.nesting -= 1;
+        self.nesting = self.nesting.saturating_sub(1);
         result
     }
 
     fn parse_nested_factor(&mut self) -> Result<ProjectFormula, FormulaParseError> {
         self.enter_nesting()?;
         let result = self.parse_factor();
-        self.nesting -= 1;
+        self.nesting = self.nesting.saturating_sub(1);
         result
     }
 

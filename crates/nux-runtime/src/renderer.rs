@@ -23,31 +23,30 @@ pub type RenderImageRef = Rc<RenderImage>;
 
 pub fn to_render_raw_path(path: &RawPath) -> nux_render_api::RawPath {
     let mut result = nux_render_api::RawPath::new();
-    let mut point_index = 0;
+    let mut points = path.points().iter().copied();
     for verb in path.verbs() {
         match verb {
             PathVerb::Move => {
-                let point = path.points()[point_index];
-                point_index += 1;
-                result.move_to(point.x, point.y);
+                if let Some(point) = points.next() {
+                    result.move_to(point.x, point.y);
+                }
             }
             PathVerb::Line => {
-                let point = path.points()[point_index];
-                point_index += 1;
-                result.line_to(point.x, point.y);
+                if let Some(point) = points.next() {
+                    result.line_to(point.x, point.y);
+                }
             }
             PathVerb::Quad => {
-                let control = path.points()[point_index];
-                let point = path.points()[point_index + 1];
-                point_index += 2;
-                result.quad_to(control.x, control.y, point.x, point.y);
+                if let (Some(control), Some(point)) = (points.next(), points.next()) {
+                    result.quad_to(control.x, control.y, point.x, point.y);
+                }
             }
             PathVerb::Cubic => {
-                let out = path.points()[point_index];
-                let incoming = path.points()[point_index + 1];
-                let point = path.points()[point_index + 2];
-                point_index += 3;
-                result.cubic_to(out.x, out.y, incoming.x, incoming.y, point.x, point.y);
+                if let (Some(out), Some(incoming), Some(point)) =
+                    (points.next(), points.next(), points.next())
+                {
+                    result.cubic_to(out.x, out.y, incoming.x, incoming.y, point.x, point.y);
+                }
             }
             PathVerb::Close => result.close(),
         }
@@ -62,23 +61,24 @@ pub fn from_render_raw_path(path: &nux_render_api::RawPath) -> RawPath {
     for verb in path.verbs() {
         match verb {
             nux_render_api::PathVerb::Move => {
-                let p = points.next().unwrap();
-                result.move_to(p.x, p.y);
+                if let Some(p) = points.next() {
+                    result.move_to(p.x, p.y);
+                }
             }
             nux_render_api::PathVerb::Line => {
-                let p = points.next().unwrap();
-                result.line_to(p.x, p.y);
+                if let Some(p) = points.next() {
+                    result.line_to(p.x, p.y);
+                }
             }
             nux_render_api::PathVerb::Quad => {
-                let c = points.next().unwrap();
-                let p = points.next().unwrap();
-                result.quad_to(c.x, c.y, p.x, p.y);
+                if let (Some(c), Some(p)) = (points.next(), points.next()) {
+                    result.quad_to(c.x, c.y, p.x, p.y);
+                }
             }
             nux_render_api::PathVerb::Cubic => {
-                let a = points.next().unwrap();
-                let b = points.next().unwrap();
-                let p = points.next().unwrap();
-                result.cubic_to(a.x, a.y, b.x, b.y, p.x, p.y);
+                if let (Some(a), Some(b), Some(p)) = (points.next(), points.next(), points.next()) {
+                    result.cubic_to(a.x, a.y, b.x, b.y, p.x, p.y);
+                }
             }
             nux_render_api::PathVerb::Close => result.close(),
         }
@@ -136,7 +136,10 @@ pub fn compute_alignment(
         frame.left() + frame.width() * 0.5 + alignment.x() * frame.width() * 0.5,
         frame.top() + frame.height() * 0.5 + alignment.y() * frame.height() * 0.5,
     );
-    translation * Mat2D::from_scale(scale_x, scale_y) * Mat2D::from_translate(x, y)
+    Mat2D::multiply(
+        Mat2D::multiply(translation, Mat2D::from_scale(scale_x, scale_y)),
+        Mat2D::from_translate(x, y),
+    )
 }
 
 pub use nux_kernels::text::text_engine::is_white_space;

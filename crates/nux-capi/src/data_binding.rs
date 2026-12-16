@@ -362,7 +362,7 @@ pub(super) fn build_catalog_from_bytes(bytes: &[u8]) -> Result<NuxViewModelCatal
             if kind == NUX_VIEW_MODEL_VALUE_KIND_ENUM {
                 while let Some(label) = file.view_model_property_enum_value_for_index_object(
                     descriptor,
-                    enum_labels.len() - first_enum_label,
+                    enum_labels.len().saturating_sub(first_enum_label),
                 ) {
                     if enum_labels.len() >= MAX_CATALOG_ITEMS {
                         return Err(NuxStatus::LimitExceeded);
@@ -380,7 +380,7 @@ pub(super) fn build_catalog_from_bytes(bytes: &[u8]) -> Result<NuxViewModelCatal
                 kind,
                 referenced_schema_index,
                 first_enum_label,
-                enum_label_count: enum_labels.len() - first_enum_label,
+                enum_label_count: enum_labels.len().saturating_sub(first_enum_label),
             });
         }
         let first_instance = instances.len();
@@ -404,9 +404,9 @@ pub(super) fn build_catalog_from_bytes(bytes: &[u8]) -> Result<NuxViewModelCatal
         schemas.push(OwnedCatalogSchema {
             name,
             first_property,
-            property_count: properties.len() - first_property,
+            property_count: properties.len().saturating_sub(first_property),
             first_instance,
-            instance_count: instances.len() - first_instance,
+            instance_count: instances.len().saturating_sub(first_instance),
             default_authored_instance: if instances.len() == first_instance {
                 usize::MAX
             } else {

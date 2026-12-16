@@ -873,6 +873,12 @@ pub unsafe extern "C" fn nux_semantic_snapshot_node(
             data: value.as_ptr().cast(),
             len: value.len(),
         };
+        let (Some(&actions), Some(&scroll_region)) = (
+            snapshot.actions.get(index),
+            snapshot.node_regions.get(index),
+        ) else {
+            return NuxStatus::NotFound;
+        };
         let value = NuxSemanticNodeView {
             struct_size: std::mem::size_of::<NuxSemanticNodeView>() as u32,
             id: node.id,
@@ -889,8 +895,8 @@ pub unsafe extern "C" fn nux_semantic_snapshot_node(
             label: string(&node.label),
             value: string(&node.value),
             hint: string(&node.hint),
-            actions: snapshot.actions[index],
-            scroll_region: snapshot.node_regions[index],
+            actions,
+            scroll_region,
         };
         unsafe { write_caller_struct(out_node, &value, NUX_SEMANTIC_NODE_VIEW_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)

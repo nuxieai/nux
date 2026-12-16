@@ -82,8 +82,12 @@ vk-mem = { path = "vendor/vk-mem-0.5.0" }
 # are cleared.
 [workspace.lints.clippy]
 unwrap_used = "warn"
+expect_used = "warn"
 indexing_slicing = "warn"
+panic = "warn"
+unreachable = "warn"
 arithmetic_side_effects = "warn"
+unwrap_in_result = "warn"
 
 [profile.dev]
 debug = "line-tables-only"

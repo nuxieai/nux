@@ -184,7 +184,7 @@ impl ScriptCoreString {
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(self.0.len());
-        &self.0[..end]
+        self.0.get(..end).unwrap_or(&self.0)
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
@@ -1096,7 +1096,9 @@ pub trait ScriptingVm {
             let before = pending.len();
             let mut failures = Vec::new();
             for index in pending {
-                let module = modules[index];
+                let Some(&module) = modules.get(index) else {
+                    continue;
+                };
                 match self.register_module(module.name, module.payload) {
                     Ok(()) => {}
                     Err(error) => failures.push((index, error)),
@@ -1109,7 +1111,10 @@ pub trait ScriptingVm {
                 return failures
                     .into_iter()
                     .map(|(index, error)| ScriptModuleFailure {
-                        name: modules[index].name.to_owned(),
+                        name: modules
+                            .get(index)
+                            .map(|module| module.name.to_owned())
+                            .unwrap_or_default(),
                         error,
                     })
                     .collect();

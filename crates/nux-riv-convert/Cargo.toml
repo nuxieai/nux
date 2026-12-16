@@ -14,3 +14,6 @@ nux-schema = { path = "../nux-schema" }
 
 [dev-dependencies]
 nux-render-api = { path = "../nux-render-api" }
+
+[lints]
+workspace = true

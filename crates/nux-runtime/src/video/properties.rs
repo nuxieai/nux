@@ -51,7 +51,9 @@ pub fn starting_field_id(key: i32) -> Option<i32> {
 pub(crate) struct Values(pub [f64; 11]);
 impl Values {
     pub fn get(self, key: u16) -> Option<f64> {
-        KEYS.iter().position(|k| *k == key).map(|i| self.0[i])
+        KEYS.iter()
+            .position(|k| *k == key)
+            .and_then(|i| self.0.get(i).copied())
     }
     pub fn changed(self, after: Self) -> u16 {
         self.0

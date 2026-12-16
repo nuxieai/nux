@@ -1,7 +1,42 @@
 use super::work_task::{DynWorkTask, WorkStatus, WorkStatusHandle};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, WaitTimeoutResult};
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(not(feature = "threading"))]
+fn get_mut_unpoisoned<T>(mutex: &mut Mutex<T>) -> &mut T {
+    mutex
+        .get_mut()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(feature = "threading")]
+fn wait_while_unpoisoned<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+    condition: impl FnMut(&mut T) -> bool,
+) -> MutexGuard<'a, T> {
+    condvar
+        .wait_while(guard, condition)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn wait_timeout_while_unpoisoned<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: std::time::Duration,
+    condition: impl FnMut(&mut T) -> bool,
+) -> (MutexGuard<'a, T>, WaitTimeoutResult) {
+    condvar
+        .wait_timeout_while(guard, dur, condition)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[cfg(feature = "threading")]
 use std::{
@@ -73,7 +108,7 @@ impl WorkPool {
 
     pub fn submit(&self, task: Option<Box<dyn DynWorkTask>>) -> u64 {
         let Some(mut task) = task else { return 0 };
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = lock_unpoisoned(&self.queue);
         task.set_status(WorkStatus::Pending);
         task.set_submit_generation(queue.next_handle);
         queue.work_queue.push_back(task);
@@ -89,7 +124,7 @@ impl WorkPool {
             return true;
         }
         let task = {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = lock_unpoisoned(&self.queue);
             queue
                 .work_queue
                 .iter()
@@ -101,27 +136,26 @@ impl WorkPool {
             deliver_joined(task.as_mut());
             self.notify_delivery();
         }
-        let queue = self.queue.lock().unwrap();
-        let (_queue, _) = self
-            .completed
-            .wait_timeout_while(queue, timeout, |_| !status.is_delivered())
-            .unwrap();
+        let queue = lock_unpoisoned(&self.queue);
+        let (_queue, _) = wait_timeout_while_unpoisoned(&self.completed, queue, timeout, |_| {
+            !status.is_delivered()
+        });
         status.is_delivered()
     }
 
     fn notify_delivery(&self) {
-        let _queue = self.queue.lock().unwrap();
+        let _queue = lock_unpoisoned(&self.queue);
         self.completed.notify_all();
     }
 
     pub fn poll_completed_work(&self, max_callbacks: u32) -> u32 {
-        let mut processed = 0;
+        let mut processed = 0u32;
         // A nested poll may drain earlier work and submit more. The outer poll
         // still stops at its original submit-order boundary.
-        let submitted_before = self.queue.lock().unwrap().next_handle;
+        let submitted_before = lock_unpoisoned(&self.queue).next_handle;
         while processed < max_callbacks {
             let mut task = {
-                let mut queue = self.queue.lock().unwrap();
+                let mut queue = lock_unpoisoned(&self.queue);
                 if !queue
                     .work_queue
                     .front()
@@ -129,7 +163,10 @@ impl WorkPool {
                 {
                     break;
                 }
-                queue.work_queue.pop_front().unwrap()
+                let Some(task) = queue.work_queue.pop_front() else {
+                    break;
+                };
+                task
             };
             // Execution and callbacks may submit or recursively poll this pool.
             // No queue guard or exclusive pool borrow crosses that boundary.
@@ -137,7 +174,7 @@ impl WorkPool {
                 task.set_status(WorkStatus::Cancelled);
                 task.on_cancel();
                 self.notify_delivery();
-                processed += 1;
+                processed = processed.saturating_add(1);
                 continue;
             }
             task.set_status(WorkStatus::Running);
@@ -153,13 +190,13 @@ impl WorkPool {
                 task.on_error();
             }
             self.notify_delivery();
-            processed += 1;
+            processed = processed.saturating_add(1);
         }
         processed
     }
 
     pub fn has_pending_work(&self) -> bool {
-        !self.queue.lock().unwrap().work_queue.is_empty()
+        !lock_unpoisoned(&self.queue).work_queue.is_empty()
     }
 
     /// Some owner's work is undelivered: has_pending_work_for_owner holds for
@@ -170,9 +207,7 @@ impl WorkPool {
 
     pub fn has_pending_work_for_owner(&self, owner_id: u64) -> bool {
         // Tasks leave this queue as they are delivered.
-        self.queue
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.queue)
             .work_queue
             .iter()
             .any(|task| task.owner_id() == owner_id)
@@ -180,7 +215,7 @@ impl WorkPool {
 
     pub fn cancel_all_for_owner(&self, owner_id: u64) {
         // Polling delivers the single cancellation callback.
-        for task in &self.queue.lock().unwrap().work_queue {
+        for task in &lock_unpoisoned(&self.queue).work_queue {
             if task.owner_id() == owner_id {
                 task.cancel();
             }
@@ -192,7 +227,7 @@ impl WorkPool {
 impl Drop for WorkPool {
     fn drop(&mut self) {
         // Only tasks already marked cancelled receive destruction callbacks.
-        for mut task in self.queue.get_mut().unwrap().work_queue.drain(..) {
+        for mut task in get_mut_unpoisoned(&mut self.queue).work_queue.drain(..) {
             if task.is_cancelled() {
                 task.set_status(WorkStatus::Cancelled);
                 task.on_cancel();
@@ -262,24 +297,24 @@ impl Default for WorkPool {
 fn worker_loop(state: Arc<ThreadedState>) {
     loop {
         let mut task = {
-            let mut queue = state.queue.lock().unwrap();
-            queue = state
-                .have_work
-                .wait_while(queue, |queue| {
-                    !queue.shutdown && queue.work_queue.is_empty()
-                })
-                .unwrap();
+            let queue = lock_unpoisoned(&state.queue);
+            let mut queue = wait_while_unpoisoned(&state.have_work, queue, |queue| {
+                !queue.shutdown && queue.work_queue.is_empty()
+            });
             if queue.shutdown && queue.work_queue.is_empty() {
                 return;
             }
-            queue.work_queue.pop_front().unwrap()
+            let Some(task) = queue.work_queue.pop_front() else {
+                continue;
+            };
+            task
         };
 
         state.in_flight_count.fetch_add(1, Ordering::Relaxed);
         if task.is_cancelled() {
             task.set_status(WorkStatus::Cancelled);
             {
-                let mut completed = state.completed_queue.lock().unwrap();
+                let mut completed = lock_unpoisoned(&state.completed_queue);
                 completed.push_back(task);
                 state.in_flight_count.fetch_sub(1, Ordering::Relaxed);
             }
@@ -295,7 +330,7 @@ fn worker_loop(state: Arc<ThreadedState>) {
         } else {
             task.set_status(WorkStatus::Failed);
         }
-        state.completed_queue.lock().unwrap().push_back(task);
+        lock_unpoisoned(&state.completed_queue).push_back(task);
         state.in_flight_count.fetch_sub(1, Ordering::Relaxed);
         state.completed.notify_all();
     }
@@ -315,7 +350,7 @@ impl WorkPool {
         let Some(mut task) = task else { return 0 };
         let handle;
         {
-            let mut queue = self.state.queue.lock().unwrap();
+            let mut queue = lock_unpoisoned(&self.state.queue);
             task.set_status(WorkStatus::Pending);
             task.set_submit_generation(queue.cancel_generation);
             handle = queue.next_handle;
@@ -333,7 +368,7 @@ impl WorkPool {
 
     fn notify_delivery(&self) {
         // Synchronize with waiters after the callback's completion publication.
-        let _completed = self.state.completed_queue.lock().unwrap();
+        let _completed = lock_unpoisoned(&self.state.completed_queue);
         self.state.completed.notify_all();
     }
 
@@ -342,7 +377,7 @@ impl WorkPool {
             return true;
         }
         let claimed = {
-            let mut queue = self.state.queue.lock().unwrap();
+            let mut queue = lock_unpoisoned(&self.state.queue);
             queue
                 .work_queue
                 .iter()
@@ -353,27 +388,27 @@ impl WorkPool {
             execute_joined(task.as_mut());
             task
         } else {
-            let completed = self.state.completed_queue.lock().unwrap();
-            let (mut completed, _) = self
-                .state
-                .completed
-                .wait_timeout_while(completed, timeout, |tasks| {
+            let completed = lock_unpoisoned(&self.state.completed_queue);
+            let (mut completed, _) =
+                wait_timeout_while_unpoisoned(&self.state.completed, completed, timeout, |tasks| {
                     !tasks
                         .iter()
                         .any(|task| task.status_handle().same_task(status))
                         && !status.is_delivered()
-                })
-                .unwrap();
+                });
             let Some(index) = completed
                 .iter()
                 .position(|task| task.status_handle().same_task(status))
             else {
                 return status.is_delivered();
             };
-            completed.remove(index).unwrap()
+            let Some(task) = completed.remove(index) else {
+                return status.is_delivered();
+            };
+            task
         };
         let owner_cancelled = {
-            let mut queue = self.state.queue.lock().unwrap();
+            let mut queue = lock_unpoisoned(&self.state.queue);
             if let Some(count) = queue.undelivered_by_owner.get_mut(&task.owner_id()) {
                 *count = count.wrapping_sub(1);
                 if *count == 0 {
@@ -394,18 +429,18 @@ impl WorkPool {
     }
 
     pub fn poll_completed_work(&self, max_callbacks: u32) -> u32 {
-        let mut processed = 0;
+        let mut processed = 0u32;
         // Snapshot the completion count, not the queue itself: nested polls may
         // consume entries. Upstream notes that threaded decode delivery still
         // needs a decoded-byte budget before a production build enables it.
-        let completed = self.state.completed_queue.lock().unwrap().len();
+        let completed = lock_unpoisoned(&self.state.completed_queue).len();
         while processed < max_callbacks && (processed as usize) < completed {
-            let task = { self.state.completed_queue.lock().unwrap().pop_front() };
+            let task = { lock_unpoisoned(&self.state.completed_queue).pop_front() };
             let Some(mut task) = task else {
                 break;
             };
             let owner_cancelled = {
-                let mut queue = self.state.queue.lock().unwrap();
+                let mut queue = lock_unpoisoned(&self.state.queue);
                 if let Some(undelivered) = queue.undelivered_by_owner.get_mut(&task.owner_id()) {
                     *undelivered = undelivered.wrapping_sub(1);
                     if *undelivered == 0 {
@@ -428,7 +463,7 @@ impl WorkPool {
                 task.on_cancel();
             }
             self.notify_delivery();
-            processed += 1;
+            processed = processed.saturating_add(1);
         }
         processed
     }
@@ -437,10 +472,10 @@ impl WorkPool {
         if self.state.in_flight_count.load(Ordering::Relaxed) > 0 {
             return true;
         }
-        if !self.state.queue.lock().unwrap().work_queue.is_empty() {
+        if !lock_unpoisoned(&self.state.queue).work_queue.is_empty() {
             return true;
         }
-        if !self.state.completed_queue.lock().unwrap().is_empty() {
+        if !lock_unpoisoned(&self.state.completed_queue).is_empty() {
             return true;
         }
         false
@@ -449,27 +484,20 @@ impl WorkPool {
     /// Some owner's work is undelivered: has_pending_work_for_owner holds for
     /// at least one owner.
     pub fn has_undelivered_work(&self) -> bool {
-        !self
-            .state
-            .queue
-            .lock()
-            .unwrap()
+        !lock_unpoisoned(&self.state.queue)
             .undelivered_by_owner
             .is_empty()
     }
 
     pub fn has_pending_work_for_owner(&self, owner_id: u64) -> bool {
-        self.state
-            .queue
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.state.queue)
             .undelivered_by_owner
             .contains_key(&owner_id)
     }
 
     pub fn cancel_all_for_owner(&self, owner_id: u64) {
         {
-            let mut queue = self.state.queue.lock().unwrap();
+            let mut queue = lock_unpoisoned(&self.state.queue);
             queue.cancel_generation = queue.cancel_generation.wrapping_add(1);
             let generation = queue.cancel_generation;
             queue.cancelled_owners.insert(owner_id, generation);
@@ -480,7 +508,7 @@ impl WorkPool {
             }
         }
         {
-            let completed = self.state.completed_queue.lock().unwrap();
+            let completed = lock_unpoisoned(&self.state.completed_queue);
             for task in completed.iter() {
                 if task.owner_id() == owner_id {
                     task.cancel();
@@ -494,20 +522,20 @@ impl WorkPool {
 impl Drop for WorkPool {
     fn drop(&mut self) {
         {
-            let mut queue = self.state.queue.lock().unwrap();
+            let mut queue = lock_unpoisoned(&self.state.queue);
             queue.shutdown = true;
         }
         self.state.have_work.notify_all();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        for mut task in self.state.completed_queue.lock().unwrap().drain(..) {
+        for mut task in lock_unpoisoned(&self.state.completed_queue).drain(..) {
             if task.is_cancelled() {
                 task.set_status(WorkStatus::Cancelled);
                 task.on_cancel();
             }
         }
-        for mut task in self.state.queue.lock().unwrap().work_queue.drain(..) {
+        for mut task in lock_unpoisoned(&self.state.queue).work_queue.drain(..) {
             if task.is_cancelled() {
                 task.set_status(WorkStatus::Cancelled);
                 task.on_cancel();
@@ -528,11 +556,12 @@ pub fn get_global_work_pool_if_exists() -> Option<&'static Arc<WorkPool>> {
 
 /// Deliver at most `max_callbacks` outcomes; upstream's default budget is 32.
 pub fn rive_poll_async_work(max_callbacks: u32) -> u32 {
-    let mut processed = 0;
-    if let Some(pool) = get_global_work_pool_if_exists() {
-        if pool.has_pending_work() {
-            processed += pool.poll_completed_work(max_callbacks - processed);
-        }
+    let mut processed = 0u32;
+    if let Some(pool) = get_global_work_pool_if_exists()
+        && pool.has_pending_work()
+    {
+        processed = processed
+            .saturating_add(pool.poll_completed_work(max_callbacks.saturating_sub(processed)));
     }
     processed
 }

@@ -747,12 +747,9 @@ impl Renderer for ReplayFrameRenderer {
         sampler: ImageSampler,
         mode: nux::render_api::LayerMaskMode,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .apply_layer_mask(mask, sampler, mode);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().apply_layer_mask(mask, sampler, mode);
+        }
     }
     fn draw_image_mesh_instanced(
         &mut self,
@@ -765,12 +762,8 @@ impl Renderer for ReplayFrameRenderer {
         index_count: u32,
         instances: Option<&nux::render_api::ImageMeshInstancesHandle>,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image_mesh_instanced(
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image_mesh_instanced(
                 image,
                 sampler,
                 vertices,
@@ -780,44 +773,37 @@ impl Renderer for ReplayFrameRenderer {
                 index_count,
                 instances,
             );
+        }
     }
     fn save(&mut self) {
-        self.0.borrow_mut().as_mut().unwrap().renderer().save();
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().save();
+        }
     }
     fn restore(&mut self) {
-        self.0.borrow_mut().as_mut().unwrap().renderer().restore();
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().restore();
+        }
     }
     fn transform(&mut self, transform: Mat2D) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .transform(transform);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().transform(transform);
+        }
     }
     fn draw_path(&mut self, path: &dyn RenderPath, paint: &dyn RenderPaint) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_path(path, paint);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_path(path, paint);
+        }
     }
     fn clip_path(&mut self, path: &dyn RenderPath) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .clip_path(path);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().clip_path(path);
+        }
     }
     fn clip_stroke(&mut self, path: &dyn RenderPath, params: &nux::render_api::StrokeParams) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .clip_stroke(path, params);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().clip_stroke(path, params);
+        }
     }
     fn draw_image(
         &mut self,
@@ -826,12 +812,9 @@ impl Renderer for ReplayFrameRenderer {
         blend: BlendMode,
         opacity: f32,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image(image, sampler, blend, opacity);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image(image, sampler, blend, opacity);
+        }
     }
 
     fn draw_image_with_additiveness(
@@ -842,12 +825,15 @@ impl Renderer for ReplayFrameRenderer {
         opacity: f32,
         additiveness: f32,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image_with_additiveness(image, sampler, blend, opacity, additiveness);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image_with_additiveness(
+                image,
+                sampler,
+                blend,
+                opacity,
+                additiveness,
+            );
+        }
     }
     fn draw_image_mesh(
         &mut self,
@@ -861,12 +847,8 @@ impl Renderer for ReplayFrameRenderer {
         blend: BlendMode,
         opacity: f32,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image_mesh(
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image_mesh(
                 image,
                 sampler,
                 vertices,
@@ -877,6 +859,7 @@ impl Renderer for ReplayFrameRenderer {
                 blend,
                 opacity,
             );
+        }
     }
 
     fn draw_image_mesh_with_additiveness(
@@ -892,12 +875,8 @@ impl Renderer for ReplayFrameRenderer {
         opacity: f32,
         additiveness: f32,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image_mesh_with_additiveness(
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image_mesh_with_additiveness(
                 image,
                 sampler,
                 vertices,
@@ -909,22 +888,17 @@ impl Renderer for ReplayFrameRenderer {
                 opacity,
                 additiveness,
             );
+        }
     }
     fn modulate_opacity(&mut self, opacity: f32) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .modulate_opacity(opacity);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().modulate_opacity(opacity);
+        }
     }
     fn modulate_color(&mut self, color: u32, replace: bool) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .modulate_color(color, replace);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().modulate_color(color, replace);
+        }
     }
     fn current_transform(&self) -> Option<Mat2D> {
         // A query must never panic on a slot another call is using.
@@ -949,6 +923,7 @@ impl Renderer for ReplayFrameRenderer {
 // command buffer from the same queue before the screen flush/presentation.
 struct AppleMetalFrameSink<'a> {
     native: PersistentFactory<NativeMetalFactory>,
+    persistent_context: PersistentFactoryContext,
     drawable: &'a ProtocolObject<dyn CAMetalDrawable>,
     readback: Option<NativeMetalReadback>,
     clear_color: ColorInt,
@@ -965,9 +940,16 @@ impl<'a> AppleMetalFrameSink<'a> {
         drawable: &'a ProtocolObject<dyn CAMetalDrawable>,
         clear_color: ColorInt,
         readback: Option<NativeMetalReadback>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, ApiFailure> {
+        let persistent_context = native.persistent_context().ok_or_else(|| {
+            ApiFailure::new(
+                NuxStatus::RuntimeError,
+                "native Metal factory has no persistent context",
+            )
+        })?;
+        Ok(Self {
             native,
+            persistent_context,
             drawable,
             readback,
             clear_color,
@@ -976,7 +958,7 @@ impl<'a> AppleMetalFrameSink<'a> {
             ore_frame: None,
             target_preserved: false,
             failure: None,
-        }
+        })
     }
 
     fn finish(mut self) -> Result<NativeMetalExecutionInventory, ApiFailure> {
@@ -990,7 +972,10 @@ impl<'a> AppleMetalFrameSink<'a> {
         }
         let frame = self.screen.borrow_mut().take();
         let Some(ReplayFrame::Screen(frame)) = frame else {
-            unreachable!("successful replay opened the presentation frame")
+            return Err(ApiFailure::new(
+                NuxStatus::RuntimeError,
+                "replay did not open presentation frame",
+            ));
         };
         frame
             .finish_with_readback(self.readback.as_ref())
@@ -1012,7 +997,7 @@ impl DeferredFrameSink for AppleMetalFrameSink<'_> {
         self.native.borrow().render_mode().canvas_frame_mode()
     }
     fn factory(&mut self) -> PersistentFactoryContext {
-        self.native.persistent_context().unwrap()
+        self.persistent_context.clone()
     }
 
     fn render_context(&mut self) -> Option<PersistentFactoryContext> {
@@ -1317,7 +1302,7 @@ fn validate_operation_extensions(operation: &NuxMetalRenderOperation) -> Result<
     let caller_size = operation.struct_size;
     let capture_offset = std::mem::offset_of!(NuxMetalRenderOperation, readback_buffer);
     let capture_end = std::mem::offset_of!(NuxMetalRenderOperation, readback_bytes_per_row)
-        + std::mem::size_of::<usize>();
+        .saturating_add(std::mem::size_of::<usize>());
     let full_size = std::mem::size_of::<NuxMetalRenderOperation>();
     if caller_size as usize > capture_offset && (caller_size as usize) < capture_end {
         return Err(ApiFailure::new(
@@ -1996,7 +1981,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
             // across presentations in this exact renderer generation.
             let frame = take_frame(&mut session);
             let mut sink =
-                AppleMetalFrameSink::new(native, drawable, operation.clear_color, readback);
+                AppleMetalFrameSink::new(native, drawable, operation.clear_color, readback)?;
             replayer.borrow_mut().replay_frame(&frame, &mut sink);
             let inventory = sink.finish()?;
             player
@@ -2716,7 +2701,9 @@ pub unsafe extern "C" fn nux_player_video_present_metal_pixel_buffer(
                                 _ => NuxStatus::RuntimeError,
                             }
                         })?;
-                    let bytes = u64::from(image.width()) * u64::from(image.height()) * 4;
+                    let bytes = u64::from(image.width())
+                        .saturating_mul(u64::from(image.height()))
+                        .saturating_mul(4);
                     if bytes > 64 * 1024 * 1024 {
                         return Err(NuxStatus::LimitExceeded);
                     }

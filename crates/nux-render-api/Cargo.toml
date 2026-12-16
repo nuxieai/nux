@@ -22,3 +22,6 @@ sha2 = "0.10"
 
 [dev-dependencies]
 nux-model3d = { path = "../nux-model3d" }
+
+[lints]
+workspace = true

@@ -8,6 +8,19 @@
 //! Host authorization and allocation limits are explicit import boundaries.
 //! Applications and bindings must migrate to this API separately.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
+
 pub use nux_engine as engine;
 pub use nux_riv_convert as riv_convert;
 pub use nux_runtime::engine_now_micros;

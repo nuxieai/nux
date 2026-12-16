@@ -19,6 +19,11 @@ filegroup(name = "source_inputs", srcs = _compile_data + [source for source in _
 filegroup(name = "test_sources", srcs = _test_sources)
 filegroup(name = "example_sources", srcs = _example_sources)
 
+rust_lint_config(
+    name = "cargo_lints",
+    clippy = {"arithmetic_side_effects": "warn", "expect_used": "warn", "indexing_slicing": "warn", "panic": "warn", "unreachable": "warn", "unwrap_in_result": "warn", "unwrap_used": "warn"},
+)
+
 cargo_build_script(
     name = "nux-video-host__build_script",
     pkg_name = "nux-video-host",
@@ -47,6 +52,7 @@ rust_library(
     deps = ["//crates/nux-render-api:nux-render-api", "//crates/nux-runtime:nux-runtime"] + select({"//bazel:android": crate_deps(["jni"], package_name = "bazel/cargo/nux-video-host"), "//bazel:ios": [], "//bazel:linux": [], "//bazel:macos": [], "//bazel:windows": [], "//conditions:default": []}) + [":nux-video-host__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -77,6 +83,7 @@ rust_library(
     deps = ["//crates/nux-render-api:nux-render-api__test", "//crates/nux-runtime:nux-runtime__test"] + select({"//bazel:android": crate_deps(["jni"], package_name = "bazel/cargo/nux-video-host"), "//bazel:ios": [], "//bazel:linux": [], "//bazel:macos": [], "//bazel:windows": [], "//conditions:default": []}) + [":nux-video-host__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_test(
@@ -87,6 +94,7 @@ rust_test(
     data = _compile_data + [":nux-video-host__test__build_script"],
     env = {"OUT_DIR": "$(rootpath :nux-video-host__test__build_script)"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-video-host"),
+    lint_config = ":cargo_lints",
 )
 
 rust_test(
@@ -103,6 +111,7 @@ rust_test(
     deps = [":nux-video-host__test"] + ["//crates/nux-render-api:nux-render-api__test", "//crates/nux-runtime:nux-runtime__test"] + select({"//bazel:android": crate_deps(["jni"], package_name = "bazel/cargo/nux-video-host"), "//bazel:ios": [], "//bazel:linux": [], "//bazel:macos": [], "//bazel:windows": [], "//conditions:default": []}) + [":nux-video-host__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -133,6 +142,7 @@ rust_library(
     deps = ["//crates/nux-render-api:nux-render-api__host", "//crates/nux-runtime:nux-runtime__host"] + select({"//bazel:android": crate_deps(["jni"], package_name = "bazel/cargo/nux-video-host"), "//bazel:ios": [], "//bazel:linux": [], "//bazel:macos": [], "//bazel:windows": [], "//conditions:default": []}) + [":nux-video-host__host__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -163,6 +173,7 @@ rust_library(
     deps = ["//crates/nux-render-api:nux-render-api__editor", "//crates/nux-runtime:nux-runtime__editor"] + select({"//bazel:android": crate_deps(["jni"], package_name = "bazel/cargo/nux-video-host"), "//bazel:ios": [], "//bazel:linux": [], "//bazel:macos": [], "//bazel:windows": [], "//conditions:default": []}) + [":nux-video-host__editor__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -193,6 +204,7 @@ rust_library(
     deps = ["//crates/nux-render-api:nux-render-api__publisher", "//crates/nux-runtime:nux-runtime__publisher"] + select({"//bazel:wasm": crate_deps(["js-sys", "wasm-bindgen", "wasm-bindgen-futures", "web-sys"], package_name = "bazel/cargo/nux-video-host"), "//conditions:default": []}) + [":nux-video-host__publisher__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -223,6 +235,7 @@ rust_library(
     deps = ["//crates/nux-render-api:nux-render-api__webgpu", "//crates/nux-runtime:nux-runtime__webgpu"] + select({"//bazel:wasm": crate_deps(["js-sys", "wasm-bindgen", "wasm-bindgen-futures", "web-sys"], package_name = "bazel/cargo/nux-video-host"), "//conditions:default": []}) + [":nux-video-host__webgpu__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -253,6 +266,7 @@ rust_library(
     deps = ["//crates/nux-render-api:nux-render-api__webgl2", "//crates/nux-runtime:nux-runtime__webgl2"] + select({"//bazel:wasm": crate_deps(["js-sys", "wasm-bindgen", "wasm-bindgen-futures", "web-sys"], package_name = "bazel/cargo/nux-video-host"), "//conditions:default": []}) + [":nux-video-host__webgl2__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -283,6 +297,7 @@ rust_library(
     deps = ["//crates/nux-render-api:nux-render-api__apple", "//crates/nux-runtime:nux-runtime__apple"] + [":nux-video-host__apple__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -313,4 +328,5 @@ rust_library(
     deps = ["//crates/nux-render-api:nux-render-api__android", "//crates/nux-runtime:nux-runtime__android"] + select({"//bazel:android": crate_deps(["jni"], package_name = "bazel/cargo/nux-video-host"), "//conditions:default": []}) + [":nux-video-host__android__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-video-host"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-video-host"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )

@@ -6,6 +6,18 @@
     clippy::missing_safety_doc,
     reason = "the centralized pointer/thread/lifetime safety contract is emitted in the public nux_capi.h umbrella header"
 )]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
 
 mod live_moves;
 pub use live_moves::*;
@@ -734,7 +746,12 @@ pub(crate) unsafe fn sized_array_element<T>(
     stride: usize,
     index: usize,
 ) -> *const T {
-    unsafe { items.cast::<u8>().add(index * stride).cast::<T>() }
+    unsafe {
+        items
+            .cast::<u8>()
+            .add(index.saturating_mul(stride))
+            .cast::<T>()
+    }
 }
 
 /// Read a versioned callback-table prefix without first forming a reference to
@@ -2094,55 +2111,49 @@ fn import_callback_file(
     limits: FileImportLimits,
 ) -> Result<NuxFile, String> {
     let table = Arc::new(callbacks);
-    let use_engine = {
-        limits.preflight(bytes).map_err(|error| error.to_string())?;
-        true
-    };
-    if use_engine {
-        let factory_box: Box<dyn nux::Factory> = Box::new(CallbackFactory::new(callbacks));
-        let (engine_file, converted) =
-            engine_backend::EngineFileBackend::from_riv_bytes(bytes, factory_box)?;
-        let artboards = converted
-            .artboards
-            .iter()
-            .map(|ab| ArtboardMetadata {
-                name: ab.name.as_bytes().to_vec().into_boxed_slice(),
-                animations: ab
-                    .animations
-                    .iter()
-                    .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
-                    .collect(),
-                state_machines: ab
-                    .state_machines
-                    .iter()
-                    .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
-                    .collect(),
-            })
-            .collect();
-        let assets = FileMetadataCatalog::assets_from_bytes(bytes)?;
-        let factory = PersistentFactory::new(CallbackFactory::new(callbacks));
-        let view_model_catalog = Arc::new(
-            data_binding::build_catalog_from_bytes(bytes)
-                .unwrap_or_else(|_| NuxViewModelCatalog::empty()),
-        );
-        return Ok(NuxFile {
-            file: LegacyFileSlot(None),
-            engine: Some(engine_file),
-            metadata: FileMetadataCatalog { artboards, assets },
-            view_model_catalog,
-            #[cfg(feature = "scripting")]
-            pending_native_shader_payloads: HashMap::new(),
-            owner_thread: thread::current().id(),
-            data_binding_provenance: Arc::new(()),
-            renderer_domain: RendererDomainBinding::Callbacks { table, factory },
-            #[cfg(any(
-                all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-                feature = "android-vulkan"
-            ))]
-            asset_hooks: None,
-        });
-    }
-    unreachable!()
+    limits.preflight(bytes).map_err(|error| error.to_string())?;
+    let factory_box: Box<dyn nux::Factory> = Box::new(CallbackFactory::new(callbacks));
+    let (engine_file, converted) =
+        engine_backend::EngineFileBackend::from_riv_bytes(bytes, factory_box)?;
+    let artboards = converted
+        .artboards
+        .iter()
+        .map(|ab| ArtboardMetadata {
+            name: ab.name.as_bytes().to_vec().into_boxed_slice(),
+            animations: ab
+                .animations
+                .iter()
+                .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
+                .collect(),
+            state_machines: ab
+                .state_machines
+                .iter()
+                .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
+                .collect(),
+        })
+        .collect();
+    let assets = FileMetadataCatalog::assets_from_bytes(bytes)?;
+    let factory = PersistentFactory::new(CallbackFactory::new(callbacks));
+    let view_model_catalog = Arc::new(
+        data_binding::build_catalog_from_bytes(bytes)
+            .unwrap_or_else(|_| NuxViewModelCatalog::empty()),
+    );
+    Ok(NuxFile {
+        file: LegacyFileSlot(None),
+        engine: Some(engine_file),
+        metadata: FileMetadataCatalog { artboards, assets },
+        view_model_catalog,
+        #[cfg(feature = "scripting")]
+        pending_native_shader_payloads: HashMap::new(),
+        owner_thread: thread::current().id(),
+        data_binding_provenance: Arc::new(()),
+        renderer_domain: RendererDomainBinding::Callbacks { table, factory },
+        #[cfg(any(
+            all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+            feature = "android-vulkan"
+        ))]
+        asset_hooks: None,
+    })
 }
 
 fn empty_surface_metadata() -> FileMetadataCatalog {
@@ -3074,7 +3085,14 @@ pub unsafe extern "C" fn nux_file_import_trusted_with_host_commands(
         };
         let prepared = match unsafe { prepare_optional_host_command_import(config) } {
             Ok(Some(prepared)) => prepared,
-            Ok(None) => unreachable!("the compatibility entry requires a config"),
+            Ok(None) => {
+                publish_result(
+                    out_result,
+                    NuxStatus::InvalidArgument,
+                    "import config is required",
+                );
+                return NuxStatus::InvalidArgument;
+            }
             Err((status, message)) => {
                 publish_result(out_result, status, message);
                 return status;
@@ -3758,12 +3776,14 @@ pub unsafe extern "C" fn nux_player_new_default(
                 .default_state_machine_index()
                 .filter(|&i| i < sm_count)
                 .or_else(|| (sm_count != 0).then_some(0));
-            let (kind, motion_id, index, name) = if let Some(idx) = selected_sm {
-                let name = engine.player.state_machines()[idx].name.clone();
+            let (kind, motion_id, index, name) = if let Some(idx) = selected_sm
+                && let Some(sm) = engine.player.state_machines().get(idx)
+            {
+                let name = sm.name.clone();
                 let mid = engine.player.start_state_machine(idx);
                 (NuxPlayerKind::StateMachine, mid, idx, name)
-            } else if !engine.player.animations().is_empty() {
-                let name = engine.player.animations()[0].name.clone();
+            } else if let Some(anim) = engine.player.animations().first() {
+                let name = anim.name.clone();
                 let mid = engine.player.start_animation(0);
                 (NuxPlayerKind::LinearAnimation, mid, 0, name)
             } else {
@@ -4435,7 +4455,8 @@ fn player_operation_body(
             })
             .collect();
         let mut host_commands = Vec::with_capacity(converted.out.audio_commands.len());
-        let mut host_values = Vec::with_capacity(converted.out.audio_commands.len() * 6);
+        let mut host_values =
+            Vec::with_capacity(converted.out.audio_commands.len().saturating_mul(6));
         for cmd in converted.out.audio_commands {
             let action_idx = host_values.len();
             host_values.push(OwnedHostValue {

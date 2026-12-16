@@ -2,6 +2,18 @@
 //! flattener, pose evaluator, and orbit math shared by `nux-engine` and the
 //! Primer editor.
 
+#![deny(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::unwrap_in_result
+    )
+)]
+
 mod accessor;
 pub mod bake;
 mod budget;

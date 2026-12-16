@@ -1056,7 +1056,9 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
                 }
             };
         writer.outcomes.push(stored);
-        let stored = writer.outcomes.last().expect("just stored");
+        let Some(stored) = writer.outcomes.last() else {
+            return NuxStatus::RuntimeError;
+        };
         let outcome = NuxSceneCommandOutcome {
             struct_size: u32::try_from(std::mem::size_of::<NuxSceneCommandOutcome>())
                 .unwrap_or(u32::MAX),

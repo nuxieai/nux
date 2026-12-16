@@ -225,18 +225,14 @@ pub unsafe extern "C" fn nux_executor_submit(
             invoke,
             release,
         };
-        {
-            let _ = state
-                .queue
-                .as_ref()
-                .expect("open executor has queue")
-                .send(Box::new(move || {
-                    if let Some(shared) = shared.upgrade() {
-                        let mut state = shared.lock();
-                        state.pending = state.pending.saturating_sub(1);
-                    }
-                    job.run();
-                }));
+        if let Some(queue) = state.queue.as_ref() {
+            let _ = queue.send(Box::new(move || {
+                if let Some(shared) = shared.upgrade() {
+                    let mut state = shared.lock();
+                    state.pending = state.pending.saturating_sub(1);
+                }
+                job.run();
+            }));
         }
         NuxStatus::Ok
     })

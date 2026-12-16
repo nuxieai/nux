@@ -1,4 +1,18 @@
 // Neutral SRIV decoding/comparison shared by the corpus and native parity tests.
+#![deny(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
+
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 
@@ -280,7 +294,7 @@ pub fn parse_sriv(bytes: &[u8]) -> Result<Sriv, ParseError> {
             fields,
         });
         if kind == OpKind::Frame {
-            frame += 1;
+            frame = frame.saturating_add(1);
         }
     }
     Ok(Sriv {
@@ -606,18 +620,15 @@ fn parse_fields(
                     format!("{kind} references unknown render buffer id {id}"),
                 )
             })?;
-            let (expected_type, stride) = match kind {
-                OpKind::SetVertexBufferData => (1, 4),
-                OpKind::SetIndexBufferData => (0, 2),
-                _ => unreachable!(),
-            };
+            let is_vertex = matches!(kind, OpKind::SetVertexBufferData);
+            let (expected_type, stride) = if is_vertex { (1, 4usize) } else { (0, 2usize) };
             if info.buffer_type != expected_type {
                 return Err(ParseError::new(
                     reader.position,
                     format!("{kind} uses buffer {id} with type {}", info.buffer_type),
                 ));
             }
-            if info.size % stride != 0 {
+            if info.size.checked_rem(stride) != Some(0) {
                 return Err(ParseError::new(
                     reader.position,
                     format!(
@@ -626,16 +637,12 @@ fn parse_fields(
                     ),
                 ));
             }
-            let count = info.size / stride;
+            let count = info.size.checked_div(stride).unwrap_or(0);
             for _ in 0..count {
-                match kind {
-                    OpKind::SetVertexBufferData => {
-                        push_float(reader, fields, "value")?;
-                    }
-                    OpKind::SetIndexBufferData => {
-                        push_uint(reader, fields, "value")?;
-                    }
-                    _ => unreachable!(),
+                if is_vertex {
+                    push_float(reader, fields, "value")?;
+                } else {
+                    push_uint(reader, fields, "value")?;
                 }
             }
         }
@@ -801,18 +808,18 @@ impl<'a> Reader<'a> {
     fn read_varuint(&mut self, context: &str) -> Result<u64, ParseError> {
         let offset = self.position;
         let mut value = 0u64;
-        for index in 0..10 {
+        for index in 0u32..10 {
             let byte = *self.bytes.get(self.position).ok_or_else(|| {
                 ParseError::new(offset, format!("truncated varuint for {context}"))
             })?;
-            self.position += 1;
+            self.position = self.position.saturating_add(1);
             if index == 9 && byte > 1 {
                 return Err(ParseError::new(
                     offset,
                     format!("varuint overflow for {context}"),
                 ));
             }
-            value |= u64::from(byte & 0x7f) << (index * 7);
+            value |= u64::from(byte & 0x7f) << (index.saturating_mul(7));
             if byte & 0x80 == 0 {
                 if index > 0 && byte == 0 {
                     return Err(ParseError::new(

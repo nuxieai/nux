@@ -1345,12 +1345,20 @@ fn capi_forwards_scene3d_script_events_and_audio_commands_through_driver_and_ste
     };
 
     fn compile_luau_bytes(source: &str) -> Vec<u8> {
-        use nux_luau_compiler::functions::compile::{SafeCompileOptions, compile_source};
-        let bytes =
-            compile_source(source, &SafeCompileOptions::default()).expect("compile test luau");
+        use nux_luau_compiler::functions::luau_compile::luau_compile;
+        nux_luau_common::set_all_flags(true);
+        let mut output_size = 0usize;
+        let output = luau_compile(
+            source.as_ptr().cast(),
+            source.len(),
+            std::ptr::null_mut(),
+            &mut output_size,
+        );
+        assert!(!output.is_null(), "compile test luau");
+        let bytes = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
         let mut enveloped = Vec::with_capacity(1 + bytes.len());
         enveloped.push(0u8);
-        enveloped.extend_from_slice(&bytes);
+        enveloped.extend_from_slice(bytes);
         enveloped
     }
 

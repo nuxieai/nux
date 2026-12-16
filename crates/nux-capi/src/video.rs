@@ -365,61 +365,58 @@ pub unsafe extern "C" fn nux_player_video_step(
                 if observation > 6 || (observation == 1 && (!value.is_finite() || value < 0.0)) {
                     return Err(NuxStatus::InvalidArgument);
                 }
-                #[allow(irrefutable_let_patterns)]
-                if let VideoTarget::Engine(engine_cell, vid) = target {
-                    let (actions, cur_gen, changed) = {
-                        let mut engine = engine_cell
-                            .try_borrow_mut()
-                            .map_err(|_| NuxStatus::ReentrantCall)?;
-                        engine
-                            .player
-                            .scene
-                            .videos
-                            .step_host_observation(vid, observation, generation, value)
-                            .map_err(|()| NuxStatus::InvalidArgument)?
-                            .ok_or(NuxStatus::NotFound)?
+                let VideoTarget::Engine(engine_cell, vid) = target;
+                let (actions, cur_gen, changed) = {
+                    let mut engine = engine_cell
+                        .try_borrow_mut()
+                        .map_err(|_| NuxStatus::ReentrantCall)?;
+                    engine
+                        .player
+                        .scene
+                        .videos
+                        .step_host_observation(vid, observation, generation, value)
+                        .map_err(|()| NuxStatus::InvalidArgument)?
+                        .ok_or(NuxStatus::NotFound)?
+                };
+                for action in actions {
+                    let action = match action {
+                        nux::engine::VideoDecoderAction::Play => NuxVideoAction {
+                            kind: 0,
+                            value: 0.0,
+                            generation: cur_gen,
+                        },
+                        nux::engine::VideoDecoderAction::Pause => NuxVideoAction {
+                            kind: 1,
+                            value: 0.0,
+                            generation: cur_gen,
+                        },
+                        nux::engine::VideoDecoderAction::Seek {
+                            seconds,
+                            generation,
+                        } => NuxVideoAction {
+                            kind: 2,
+                            value: seconds,
+                            generation,
+                        },
+                        nux::engine::VideoDecoderAction::Rate(rate) => NuxVideoAction {
+                            kind: 3,
+                            value: f64::from(rate),
+                            generation: cur_gen,
+                        },
+                        nux::engine::VideoDecoderAction::Volume(volume) => NuxVideoAction {
+                            kind: 4,
+                            value: f64::from(volume),
+                            generation: cur_gen,
+                        },
+                        nux::engine::VideoDecoderAction::Dispose => NuxVideoAction {
+                            kind: 5,
+                            value: 0.0,
+                            generation: cur_gen,
+                        },
                     };
-                    for action in actions {
-                        let action = match action {
-                            nux::engine::VideoDecoderAction::Play => NuxVideoAction {
-                                kind: 0,
-                                value: 0.0,
-                                generation: cur_gen,
-                            },
-                            nux::engine::VideoDecoderAction::Pause => NuxVideoAction {
-                                kind: 1,
-                                value: 0.0,
-                                generation: cur_gen,
-                            },
-                            nux::engine::VideoDecoderAction::Seek {
-                                seconds,
-                                generation,
-                            } => NuxVideoAction {
-                                kind: 2,
-                                value: seconds,
-                                generation,
-                            },
-                            nux::engine::VideoDecoderAction::Rate(rate) => NuxVideoAction {
-                                kind: 3,
-                                value: f64::from(rate),
-                                generation: cur_gen,
-                            },
-                            nux::engine::VideoDecoderAction::Volume(volume) => NuxVideoAction {
-                                kind: 4,
-                                value: f64::from(volume),
-                                generation: cur_gen,
-                            },
-                            nux::engine::VideoDecoderAction::Dispose => NuxVideoAction {
-                                kind: 5,
-                                value: 0.0,
-                                generation: cur_gen,
-                            },
-                        };
-                        with_platform_callback(|| unsafe { callback(user_data, &action) });
-                    }
-                    return occurrence.commit_runtime_change(changed);
+                    with_platform_callback(|| unsafe { callback(user_data, &action) });
                 }
-                unreachable!()
+                occurrence.commit_runtime_change(changed)
             },
         ))
     })
