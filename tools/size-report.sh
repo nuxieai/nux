@@ -313,6 +313,10 @@ build_full_link() { # profile variant features
     echo "retired audio decoder or charset crate leaked into ${variant} graph" >&2
     return 1
   fi
+  if grep -Eq '^(image-webp|moxcms|pxfm) v' "$dependency_tree"; then
+    echo "optional software WebP or ICC color-management crate leaked into ${variant} graph" >&2
+    return 1
+  fi
 
   nm -gjU "$cargo_dylib" | grep '^_nux_' | sort -u >"$exports"
   "$ARCHIVE_NM" -gjU "$renderer_roots_archive" 2>/dev/null \
