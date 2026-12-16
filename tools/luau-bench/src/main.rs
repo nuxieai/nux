@@ -8,7 +8,7 @@
 use luau_bench::vm;
 use luau_bench::{
     BenchResult, Verdict, compare, parse_result_file, results_csv, results_json_with_precision,
-    script_benches,
+    script_benches, script_benches_strict,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +20,7 @@ use std::time::Instant;
 const USAGE: &str = "usage:
   luau-bench run --scripts <dir> [--vm nuxie] [--filter <substring>] [--runs N]
                  [--json <file>] [--csv <file>] [--meta key=value]... [--max-load <1-min load>]
-                 [--full-precision]
+                 [--full-precision] [--strict-reports]
   luau-bench compare --baseline <file> --results <file> [--ceiling 1.10] [--slack-ms 0.25]";
 
 fn main() -> ExitCode {
@@ -102,8 +102,10 @@ fn run(args: &[String]) -> Result<bool, String> {
         &[
             "scripts", "vm", "filter", "runs", "json", "csv", "meta", "max-load",
         ],
-        &["full-precision"],
+        &["full-precision", "strict-reports"],
     )?;
+    let full_precision = flags.has("full-precision");
+    let strict_reports = flags.has("strict-reports");
     let scripts_dir = PathBuf::from(flags.required("scripts")?);
     let vm_name = flags.one("vm").unwrap_or("nuxie");
     let vm = vm::by_name(vm_name).ok_or_else(|| {
@@ -174,6 +176,9 @@ fn run(args: &[String]) -> Result<bool, String> {
     );
 
     let mut benches: BTreeMap<String, BenchResult> = BTreeMap::new();
+    let mut script_expected_ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut script_bench_ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut script_errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut passes = Vec::new();
     let mut loaded_passes = 0;
     // Whole-suite passes, so a transient disturbance lands on one pass of
@@ -187,6 +192,41 @@ fn run(args: &[String]) -> Result<bool, String> {
                 eprint!("\r[pass {pass}/{runs}] {stem:<60}");
             }
             match vm.run_script(&format!("={stem}"), source) {
+                Ok(lines) if strict_reports => match script_benches_strict(stem, &lines) {
+                    Ok(found) => {
+                        let pass_ids: Vec<String> =
+                            found.iter().map(|(id, _)| id.clone()).collect();
+                        let pass_id_set: BTreeSet<String> = pass_ids.iter().cloned().collect();
+                        script_bench_ids
+                            .entry(stem.clone())
+                            .or_default()
+                            .extend(pass_id_set.iter().cloned());
+                        if pass_id_set.len() != pass_ids.len() {
+                            script_errors
+                                .entry(stem.clone())
+                                .or_default()
+                                .push(format!("pass {pass}: duplicate bench report id"));
+                            continue;
+                        }
+                        let expected = script_expected_ids
+                            .entry(stem.clone())
+                            .or_insert_with(|| pass_id_set.clone());
+                        if *expected != pass_id_set {
+                            script_errors.entry(stem.clone()).or_default().push(format!(
+                                "pass {pass}: bench set mismatch (expected {:?}, got {:?})",
+                                expected, pass_id_set
+                            ));
+                            continue;
+                        }
+                        for (id, report) in found {
+                            let median = luau_bench::median(&report.times_ms).unwrap_or(f64::NAN);
+                            benches.entry(id).or_default().pass_medians_ms.push(median);
+                        }
+                    }
+                    Err(error) => {
+                        script_errors.entry(stem.clone()).or_default().push(error);
+                    }
+                },
                 Ok(lines) => {
                     let found = script_benches(stem, &lines);
                     if found.is_empty() {
@@ -200,6 +240,9 @@ fn run(args: &[String]) -> Result<bool, String> {
                         let median = luau_bench::median(&report.times_ms).unwrap_or(f64::NAN);
                         benches.entry(id).or_default().pass_medians_ms.push(median);
                     }
+                }
+                Err(error) if strict_reports => {
+                    script_errors.entry(stem.clone()).or_default().push(error);
                 }
                 Err(error) => benches.entry(stem.clone()).or_default().errors.push(error),
             }
@@ -229,15 +272,25 @@ fn run(args: &[String]) -> Result<bool, String> {
         passes.push(json!({ "pass": pass, "seconds": (seconds * 10.0).round() / 10.0, "load_before": load_before, "load_after": load_after, "over_max_load": loaded }));
     }
 
+    if strict_reports {
+        for (stem, errs) in script_errors {
+            let targets: Vec<String> = match script_bench_ids.get(&stem) {
+                Some(ids) if !ids.is_empty() => ids.iter().cloned().collect(),
+                _ => vec![stem],
+            };
+            for id in targets {
+                benches
+                    .entry(id)
+                    .or_default()
+                    .errors
+                    .extend(errs.iter().cloned());
+            }
+        }
+    }
+
     print_run_table(vm.name(), runs, &benches);
-    let document = results_json_with_precision(
-        vm.name(),
-        runs,
-        &meta,
-        &passes,
-        &benches,
-        flags.has("full-precision"),
-    );
+    let document =
+        results_json_with_precision(vm.name(), runs, &meta, &passes, &benches, full_precision);
     if let Some(path) = flags.one("json") {
         write(
             Path::new(path),
@@ -427,6 +480,7 @@ mod tests {
             "--scripts",
             "dir",
             "--full-precision",
+            "--strict-reports",
             "--runs",
             "3",
             "--meta",
@@ -435,10 +489,16 @@ mod tests {
         .into_iter()
         .map(String::from)
         .collect();
-        let flags = Flags::parse(&args, &["scripts", "runs", "meta"], &["full-precision"]).unwrap();
+        let flags = Flags::parse(
+            &args,
+            &["scripts", "runs", "meta"],
+            &["full-precision", "strict-reports"],
+        )
+        .unwrap();
         assert_eq!(flags.one("scripts"), Some("dir"));
         assert_eq!(flags.one("runs"), Some("3"));
         assert!(flags.has("full-precision"));
+        assert!(flags.has("strict-reports"));
         assert!(!flags.has("other"));
 
         let missing_val = vec!["--scripts".to_string()];
