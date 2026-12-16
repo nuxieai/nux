@@ -1912,7 +1912,6 @@ impl Core {
                                 );
                             }
                         } else if a == 63 && nres_byte <= 2 {
-                            let mut alloced = false;
                             let str_id = match val0 {
                                 Value::String(s) => Some(s),
                                 Value::Nil => {
@@ -1925,7 +1924,6 @@ impl Core {
                                     if !self.heap.budget.has_limit()
                                         && self.heap.total_bytes() < self.heap.gc.threshold =>
                                 {
-                                    alloced = true;
                                     fast_tostring_number(&mut self.heap, x)
                                 }
                                 _ => None,
@@ -1939,7 +1937,9 @@ impl Core {
                                     frame_top
                                 };
                                 pc = call_at.wrapping_add(1);
-                                if alloced && self.heap.total_bytes() >= self.heap.gc.threshold {
+                                if self.heap.total_bytes() >= self.heap.gc.threshold
+                                    || self.heap.budget.has_limit()
+                                {
                                     sync_pc!();
                                     self.safepoint();
                                 } else {
@@ -2778,7 +2778,15 @@ impl Core {
                                             } else {
                                                 frame_top
                                             };
-                                            continue;
+                                            if self.heap.total_bytes() >= self.heap.gc.threshold
+                                                || self.heap.budget.has_limit()
+                                            {
+                                                sync_pc!();
+                                                self.safepoint();
+                                                handled = true;
+                                            } else {
+                                                continue;
+                                            }
                                         }
                                     }
                                     NativeFn::Pcall(_) | NativeFn::Xpcall(_) => {

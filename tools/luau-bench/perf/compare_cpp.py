@@ -30,7 +30,6 @@ import os
 from pathlib import Path
 import platform
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -95,10 +94,26 @@ def script_benches(script: str, lines: list[str]) -> list[tuple[str, list[float]
     return reports
 
 
+def safe_median(values: list[float]) -> float:
+    """Overflow-safe median for finite positive floats (avoids `(a + b) / 2` overflow)."""
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    lo = ordered[mid - 1]
+    hi = ordered[mid]
+    return lo + (hi - lo) * 0.5
+
+
 def geomean(values: list[float]) -> float | None:
-    if not values or any(v <= 0.0 for v in values):
+    if not values or any(not math.isfinite(v) or v <= 0.0 for v in values):
         return None
-    return math.exp(sum(math.log(v) for v in values) / len(values))
+    try:
+        res = math.exp(sum(math.log(v) for v in values) / len(values))
+    except OverflowError:
+        return None
+    return res if math.isfinite(res) and res > 0.0 else None
 
 
 def _load_average() -> list[float]:
@@ -218,7 +233,7 @@ def run_external_suite(
                 entry = benches.setdefault(
                     bench_id, {"pass_medians_ms": [], "errors": []}
                 )
-                entry["pass_medians_ms"].append(statistics.median(times_ms))
+                entry["pass_medians_ms"].append(safe_median(times_ms))
         seconds = round(time.monotonic() - started, 1)
         load_after = _load_average()
         print(
@@ -273,13 +288,21 @@ def build_results_doc(
         errors = entry.get("errors") or []
         pass_medians = entry.get("pass_medians_ms") or []
         if not errors and len(pass_medians) == runs:
-            med = statistics.median(pass_medians)
-            ok_medians.append(med)
-            bench_map[bench_id] = {
-                "status": "ok",
-                "median_ms": med,
-                "pass_medians_ms": list(pass_medians),
-            }
+            med = safe_median(pass_medians)
+            if math.isfinite(med) and med > 0.0 and all(
+                math.isfinite(v) and v > 0.0 for v in pass_medians
+            ):
+                ok_medians.append(med)
+                bench_map[bench_id] = {
+                    "status": "ok",
+                    "median_ms": med,
+                    "pass_medians_ms": list(pass_medians),
+                }
+            else:
+                bench_map[bench_id] = {
+                    "status": "error",
+                    "errors": ["non-finite or non-positive aggregate timing"],
+                }
         else:
             errs = list(errors)
             if not errs:
@@ -308,7 +331,10 @@ def build_results_doc(
 def _valid_positive_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    val = float(value)
+    try:
+        val = float(value)
+    except (OverflowError, ValueError):
+        return None
     return val if math.isfinite(val) and val > 0.0 else None
 
 
@@ -389,14 +415,19 @@ def compare_docs(
 ) -> tuple[list[tuple[float, str, float, float]], list[str], list[str]]:
     nuxie_ok, nuxie_failed = classify_benches(nuxie_doc)
     cpp_ok, cpp_failed = classify_benches(cpp_doc)
-    failed = sorted(set(nuxie_failed) | set(cpp_failed))
+    failed_set = set(nuxie_failed) | set(cpp_failed)
     rows: list[tuple[float, str, float, float]] = []
     for bench_id in sorted(set(nuxie_ok) & set(cpp_ok)):
         cpp_ms = cpp_ok[bench_id]
         nux_ms = nuxie_ok[bench_id]
-        rows.append((nux_ms / cpp_ms, bench_id, cpp_ms, nux_ms))
+        ratio = nux_ms / cpp_ms
+        if not math.isfinite(ratio) or ratio <= 0.0:
+            failed_set.add(bench_id)
+            continue
+        rows.append((ratio, bench_id, cpp_ms, nux_ms))
     rows.sort()
-    only = sorted((set(nuxie_ok) ^ set(cpp_ok)) - set(failed))
+    failed = sorted(failed_set)
+    only = sorted((set(nuxie_ok) ^ set(cpp_ok)) - failed_set)
     return rows, only, failed
 
 
@@ -426,7 +457,7 @@ def format_comparison(
     gm = geomean(ratios)
     if gm is not None:
         lines.append(
-            f"nuxie/cpp geomean {gm:.3f}x, median {statistics.median(ratios):.3f}x, "
+            f"nuxie/cpp geomean {gm:.3f}x, median {safe_median(ratios):.3f}x, "
             f"min {min(ratios):.2f}x, max {max(ratios):.2f}x"
         )
     return "\n".join(lines)
@@ -700,7 +731,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cpp_json is not None:
             args.cpp_json.parent.mkdir(parents=True, exist_ok=True)
             args.cpp_json.write_text(
-                json.dumps(cpp_doc, indent=2) + "\n", encoding="utf-8"
+                json.dumps(cpp_doc, indent=2, allow_nan=False) + "\n", encoding="utf-8"
             )
             print(f"compare_cpp: wrote {args.cpp_json}", file=sys.stderr)
 

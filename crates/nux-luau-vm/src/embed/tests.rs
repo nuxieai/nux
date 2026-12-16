@@ -3303,5 +3303,57 @@ fn safepoint_runs_after_protected_and_coroutine_returns() -> TestResult {
         )?;
     }
 
+    // 5. Fast inline `table.find` after Lua stack growth pushes `used` past
+    //    GC pressure, followed immediately by a 64 KiB `NEWTABLE`.
+    {
+        let mut vm = Vm::new()?;
+        let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+        let find_fn: Function = table_lib.get(&mut vm, "find")?;
+        let arr = vm.create_table()?;
+        arr.set(&mut vm, 1i64, 42.0f64)?;
+        let recurse = vm.load(b"rec_find", &recurse_bc)?;
+        // driver(recurse, find_fn, arr):
+        //   recurse(recurse, 100)
+        //   find_fn(arr, 42)
+        //   local t = NEWTABLE(4096, 0) -- 64 KiB
+        //   return 1
+        let driver = vm.load(
+            b"drv_find",
+            &v3_chunk(
+                &[],
+                10,
+                3,
+                &[
+                    insn_abc(op::MOVE, 3, 0, 0),
+                    insn_abc(op::MOVE, 4, 0, 0),
+                    insn_ad(op::LOADN, 5, 100),
+                    insn_abc(op::CALL, 3, 3, 2),
+                    insn_abc(op::MOVE, 3, 1, 0),
+                    insn_abc(op::MOVE, 4, 2, 0),
+                    insn_ad(op::LOADN, 5, 42),
+                    insn_abc(op::CALL, 3, 3, 2),
+                    insn_abc(op::NEWTABLE, 6, 0, 0),
+                    4096, // 64 KiB
+                    insn_ad(op::LOADN, 7, 1),
+                    insn_abc(op::RETURN, 7, 2, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let _ = vm.full_gc();
+        let live = vm.used_memory();
+        check(
+            vm.core.heap.new_table(3072, 0).is_ok(),
+            "allocate 48 KiB temporary garbage table",
+        )?;
+        vm.set_memory_limit(Some(live.saturating_add(128 * 1024)));
+        let res: f64 = driver.call(&mut vm, (&recurse, &find_fn, &arr))?;
+        check(
+            res == 1.0,
+            "safepoint after fast table.find must collect garbage before next allocation",
+        )?;
+    }
+
     Ok(())
 }
