@@ -1613,19 +1613,23 @@ impl Scene {
         let Some(idx) = self.resolve_ref(target) else {
             return false;
         };
-        let visible = !self.is_effectively_hidden(idx);
-        let current = self.read_property_number(idx, property).unwrap_or(0.0);
-        if let Some(TransitionValue::Number(initial)) = self.motions.try_start_property_transition(
-            idx,
-            property,
-            TransitionValue::Number(current),
-            TransitionValue::Number(value),
-            self.presentation_tick,
-            self.reduce_motion,
-            visible,
-        ) {
-            self.apply_property(idx, property, BorrowedValue::Number(initial));
-            return true;
+        if self.motions.has_property_transition_for(idx, property) {
+            let visible = !self.is_effectively_hidden(idx);
+            let current = self.read_property_number(idx, property).unwrap_or(0.0);
+            if let Some(TransitionValue::Number(initial)) =
+                self.motions.try_start_property_transition(
+                    idx,
+                    property,
+                    TransitionValue::Number(current),
+                    TransitionValue::Number(value),
+                    self.presentation_tick,
+                    self.reduce_motion,
+                    visible,
+                )
+            {
+                self.apply_property(idx, property, BorrowedValue::Number(initial));
+                return true;
+            }
         }
         self.apply_property(idx, property, BorrowedValue::Number(value))
     }
@@ -1636,19 +1640,23 @@ impl Scene {
         let Some(idx) = self.resolve_ref(target) else {
             return false;
         };
-        let visible = !self.is_effectively_hidden(idx);
-        let current = self.read_property_color(idx, property).unwrap_or(color);
-        if let Some(TransitionValue::Color(initial)) = self.motions.try_start_property_transition(
-            idx,
-            property,
-            TransitionValue::Color(current),
-            TransitionValue::Color(color),
-            self.presentation_tick,
-            self.reduce_motion,
-            visible,
-        ) {
-            self.apply_property(idx, property, BorrowedValue::Color(initial));
-            return true;
+        if self.motions.has_property_transition_for(idx, property) {
+            let visible = !self.is_effectively_hidden(idx);
+            let current = self.read_property_color(idx, property).unwrap_or(color);
+            if let Some(TransitionValue::Color(initial)) =
+                self.motions.try_start_property_transition(
+                    idx,
+                    property,
+                    TransitionValue::Color(current),
+                    TransitionValue::Color(color),
+                    self.presentation_tick,
+                    self.reduce_motion,
+                    visible,
+                )
+            {
+                self.apply_property(idx, property, BorrowedValue::Color(initial));
+                return true;
+            }
         }
         self.apply_property(idx, property, BorrowedValue::Color(color))
     }

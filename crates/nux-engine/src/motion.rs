@@ -807,6 +807,9 @@ pub struct MotionTable {
     /// Authored `PropertyTransition` specs (zero cost when empty).
     prop_specs: Vec<PropertyTransitionSpec>,
     free_prop_specs: Vec<u32>,
+    /// O(1) index from `(target.0 << 16) | property_key` (for `property_key != 0`)
+    /// to live `prop_specs` indices targeting that `(node, property)` pair.
+    prop_spec_index: HashMap<u64, Vec<u32>>,
     /// Running CSS property transitions (ticked before animations).
     running_prop_transitions: Vec<RunningPropertyTransition>,
 
@@ -857,6 +860,7 @@ impl MotionTable {
             transitions: Vec::new(),
             prop_specs: Vec::new(),
             free_prop_specs: Vec::new(),
+            prop_spec_index: HashMap::new(),
             running_prop_transitions: Vec::new(),
             blend_scratch: Vec::new(),
             layer_accum: Vec::new(),
@@ -1117,8 +1121,51 @@ impl MotionTable {
         }
     }
 
+    #[inline]
+    fn prop_spec_key(target: NodeIdx, property: u16) -> u64 {
+        ((target.0 as u64) << 16) | u64::from(property)
+    }
+
+    fn unindex_prop_spec(&mut self, target: NodeIdx, property: u16, id: u32) {
+        if property == 0 {
+            return;
+        }
+        let map_key = Self::prop_spec_key(target, property);
+        if let Some(bucket) = self.prop_spec_index.get_mut(&map_key) {
+            if let Some(pos) = bucket.iter().position(|&existing| existing == id) {
+                bucket.swap_remove(pos);
+            }
+            if bucket.is_empty() {
+                self.prop_spec_index.remove(&map_key);
+            }
+        }
+    }
+
+    fn index_prop_spec(&mut self, target: NodeIdx, property: u16, id: u32) {
+        if property == 0 {
+            return;
+        }
+        let bucket = self
+            .prop_spec_index
+            .entry(Self::prop_spec_key(target, property))
+            .or_default();
+        if !bucket.contains(&id) {
+            bucket.push(id);
+        }
+    }
+
+    /// O(1) check for whether any live `PropertyTransition` spec watches `(target, property)`.
+    #[inline]
+    pub fn has_property_transition_for(&self, target: NodeIdx, property: u16) -> bool {
+        property != 0
+            && !self.prop_spec_index.is_empty()
+            && self
+                .prop_spec_index
+                .contains_key(&Self::prop_spec_key(target, property))
+    }
+
     pub fn retire_property_transition(&mut self, id: u32) {
-        if let Some(spec) = self.prop_specs.get_mut(id as usize)
+        let retired = if let Some(spec) = self.prop_specs.get_mut(id as usize)
             && spec.alive
         {
             let target = spec.target;
@@ -1127,6 +1174,12 @@ impl MotionTable {
             self.free_prop_specs.push(id);
             self.running_prop_transitions
                 .retain(|r| !(r.target == target && r.property == key));
+            Some((target, key))
+        } else {
+            None
+        };
+        if let Some((target, key)) = retired {
+            self.unindex_prop_spec(target, key, id);
         }
     }
 
@@ -1165,12 +1218,15 @@ impl MotionTable {
             return false;
         }
         let mut cancel_running: Option<(NodeIdx, u16)> = None;
+        let mut reindex_key: Option<(NodeIdx, u16, u16)> = None;
         let changed = match (property, value) {
             (PROP_PROP_TRANSITION_KEY, BorrowedValue::Unsigned(v)) => {
                 let k = v as u16;
-                let c = spec.property_key != k;
+                let old_key = spec.property_key;
+                let c = old_key != k;
                 if c {
-                    cancel_running = Some((spec.target, spec.property_key));
+                    cancel_running = Some((spec.target, old_key));
+                    reindex_key = Some((spec.target, old_key, k));
                 }
                 spec.property_key = k;
                 c
@@ -1218,6 +1274,10 @@ impl MotionTable {
             }
             _ => false,
         };
+        if let Some((target, old_key, new_key)) = reindex_key {
+            self.unindex_prop_spec(target, old_key, id);
+            self.index_prop_spec(target, new_key, id);
+        }
         if let Some((target, key)) = cancel_running {
             self.running_prop_transitions
                 .retain(|r| !(r.target == target && r.property == key));
@@ -1241,15 +1301,20 @@ impl MotionTable {
         reduce_motion: bool,
         target_visible: bool,
     ) -> Option<TransitionValue> {
-        if self.prop_specs.is_empty() {
+        if property == 0 || self.prop_spec_index.is_empty() {
             return None;
         }
+        let spec_id = self
+            .prop_spec_index
+            .get(&Self::prop_spec_key(target, property))?
+            .iter()
+            .copied()
+            .max()?;
         let spec = self
             .prop_specs
-            .iter()
-            .rev()
-            .find(|s| s.alive && s.target == target && s.property_key == property)
-            .cloned()?;
+            .get(spec_id as usize)
+            .filter(|s| s.alive)?
+            .clone();
 
         // CSS Transitions 1: no before-change style, hidden, or reduced motion lands at once.
         if !target_visible
@@ -5093,5 +5158,97 @@ mod tests {
             BorrowedValue::Number(2.5),
         ));
         assert_eq!(table.sm_states[0].speed, 2.5);
+    }
+
+    #[test]
+    fn property_transition_index_tracks_rekey_override_silence_and_retire() {
+        let mut table = MotionTable::new();
+        let target = NodeIdx(10);
+        let other = NodeIdx(11);
+        let id_a = table.alloc_property_transition(NodeIdx(100), target, 0);
+        let id_b = table.alloc_property_transition(NodeIdx(101), target, 0);
+        assert!(!table.has_property_transition_for(target, 18));
+        assert!(!table.has_property_transition_for(other, 18));
+
+        // Activate both specs on property 18; highest slot id (`id_b`) wins.
+        assert!(table.set_property_transition_property(
+            id_a,
+            PROP_PROP_TRANSITION_KEY,
+            BorrowedValue::Unsigned(18),
+        ));
+        assert!(table.set_property_transition_property(
+            id_a,
+            PROP_PROP_TRANSITION_DURATION,
+            BorrowedValue::Number(0.2),
+        ));
+        assert!(table.set_property_transition_property(
+            id_b,
+            PROP_PROP_TRANSITION_KEY,
+            BorrowedValue::Unsigned(18),
+        ));
+        assert!(table.set_property_transition_property(
+            id_b,
+            PROP_PROP_TRANSITION_DURATION,
+            BorrowedValue::Number(0.5),
+        ));
+        assert!(table.has_property_transition_for(target, 18));
+        assert!(!table.has_property_transition_for(other, 18));
+
+        let started = table.try_start_property_transition(
+            target,
+            18,
+            TransitionValue::Number(0.0),
+            TransitionValue::Number(1.0),
+            1,
+            false,
+            true,
+        );
+        assert_eq!(started, Some(TransitionValue::Number(0.0)));
+        assert_eq!(table.running_prop_transitions[0].duration, 0.5);
+
+        // Retiring `id_b` falls back cleanly to `id_a`.
+        table.retire_property_transition(id_b);
+        assert!(table.has_property_transition_for(target, 18));
+        let started_a = table.try_start_property_transition(
+            target,
+            18,
+            TransitionValue::Number(0.0),
+            TransitionValue::Number(1.0),
+            2,
+            false,
+            true,
+        );
+        assert_eq!(started_a, Some(TransitionValue::Number(0.0)));
+        assert_eq!(table.running_prop_transitions[0].duration, 0.2);
+
+        // Silencing `id_a` (`propertyKey = 0`) removes `(target, 18)` from the index.
+        assert!(table.set_property_transition_property(
+            id_a,
+            PROP_PROP_TRANSITION_KEY,
+            BorrowedValue::Unsigned(0),
+        ));
+        assert!(!table.has_property_transition_for(target, 18));
+        assert_eq!(
+            table.try_start_property_transition(
+                target,
+                18,
+                TransitionValue::Number(0.0),
+                TransitionValue::Number(1.0),
+                3,
+                false,
+                true,
+            ),
+            None
+        );
+
+        // Re-keying `id_a` to another property re-indexes cleanly.
+        assert!(table.set_property_transition_property(
+            id_a,
+            PROP_PROP_TRANSITION_KEY,
+            BorrowedValue::Unsigned(37),
+        ));
+        assert!(table.has_property_transition_for(target, 37));
+        table.retire_property_transition(id_a);
+        assert!(!table.has_property_transition_for(target, 37));
     }
 }
