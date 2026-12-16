@@ -264,8 +264,8 @@ fn step(index: usize, delta: i32) -> usize {
 const NODE_BYTES: usize = 40;
 
 impl Table {
-    /// C++ `luaH_new(narray, nhash)`. Only `Heap::new_table` calls this,
-    /// after charging `capacity_for(narray, nhash)`.
+    /// C++ `luaH_new(narray, nhash)`, used by table unit tests.
+    #[cfg(test)]
     pub(crate) fn new(narray: usize, nhash: usize) -> Table {
         let mut table = Table {
             array: vec![Value::Nil; narray.min(MAXSIZE)],
@@ -273,6 +273,75 @@ impl Table {
         };
         table.set_sizenode(next_pow2(nhash.min(MAXSIZE)));
         table
+    }
+
+    /// Exact hash-node slice length allocated for `nhash` keys.
+    #[inline]
+    pub(crate) fn node_len_for(nhash: usize) -> usize {
+        next_pow2(nhash.min(MAXSIZE))
+    }
+
+    /// Builds a fresh table from pre-allocated `array` (already filled with
+    /// `Value::Nil`) and `nodes` (already filled with `Node::default()`).
+    #[inline]
+    pub(crate) fn from_parts(array: Vec<Value>, nodes: Box<[Node]>) -> Table {
+        let lastfree = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+        Table {
+            array,
+            nodes,
+            lastfree,
+            ..Table::default()
+        }
+    }
+
+    /// Clones `self` into optional pooled backing buffers (empty `array` with
+    /// exact capacity, `nodes` with exact length `self.nodes.len()`).
+    #[inline]
+    pub(crate) fn clone_with_buffers(
+        &self,
+        array: Option<Vec<Value>>,
+        nodes: Option<Box<[Node]>>,
+    ) -> Table {
+        let array = if self.array.is_empty() {
+            Vec::new()
+        } else if let Some(mut buf) = array {
+            buf.clear();
+            buf.extend_from_slice(&self.array);
+            buf
+        } else {
+            self.array.clone()
+        };
+        let nodes = if self.nodes.is_empty() {
+            Box::default()
+        } else if let Some(mut buf) = nodes
+            && buf.len() == self.nodes.len()
+        {
+            buf.copy_from_slice(&self.nodes);
+            buf
+        } else {
+            self.nodes.clone()
+        };
+        Table {
+            array,
+            nodes,
+            meta: self.meta,
+            lastfree: self.lastfree,
+            aboundary: self.aboundary,
+            tm_index_slot: Cell::new(self.tm_index_slot.get()),
+            tm_flags: Cell::new(self.tm_flags.get()),
+            readonly: self.readonly,
+            safeenv: self.safeenv,
+            has_gc_array: self.has_gc_array,
+        }
+    }
+
+    /// Detaches backing buffers on GC sweep for bounded pool recycling.
+    #[inline]
+    pub(crate) fn take_buffers(&mut self) -> (Vec<Value>, Box<[Node]>) {
+        (
+            std::mem::take(&mut self.array),
+            std::mem::take(&mut self.nodes),
+        )
     }
 
     /// Bytes of storage, for the heap accounting.
@@ -351,12 +420,12 @@ impl Table {
     /// creates a hole or populates a sparse index invalidates `aboundary` so
     /// sparse tables always use the exact Khuong-Morin search.
     #[inline(always)]
-    fn note_array_write(&mut self, idx0: usize, val: Value) {
+    fn note_array_write(&mut self, idx0: usize, is_nil: bool) {
         if self.aboundary == ABOUNDARY_INVALID {
             return;
         }
         let ab = self.aboundary as usize;
-        if val.is_nil() {
+        if is_nil {
             if idx0.saturating_add(1) == ab {
                 self.aboundary = ab.saturating_sub(1) as u32;
             } else if idx0 < ab {
@@ -407,7 +476,7 @@ impl Table {
         if let Some(slot) = self.array.get_mut(idx0) {
             *slot = val;
             self.has_gc_array |= val.is_collectable();
-            self.note_array_write(idx0, val);
+            self.note_array_write(idx0, val.is_nil());
             true
         } else {
             false
@@ -850,7 +919,7 @@ impl Table {
             {
                 *entry = *val;
                 self.has_gc_array |= val.is_collectable();
-                self.note_array_write(slot, *val);
+                self.note_array_write(slot, val.is_nil());
                 return true;
             }
             return false;
@@ -882,8 +951,9 @@ impl Table {
             }
             *entry = *val;
             self.has_gc_array |= val.is_collectable();
-            if was_nil || val.is_nil() {
-                self.note_array_write(idx0, *val);
+            let is_nil = val.is_nil();
+            if was_nil || is_nil {
+                self.note_array_write(idx0, is_nil);
             }
             return true;
         }

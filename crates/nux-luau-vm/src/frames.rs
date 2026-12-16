@@ -78,6 +78,16 @@ impl Frames {
         self.list.push(frame);
     }
 
+    /// Saves `savedpc` on the current Lua frame and pushes `frame` in one
+    /// sequence (`CALL` from the Lua dispatch loop).
+    #[inline]
+    pub(in crate::protocol) fn push_lua_from_lua(&mut self, savedpc: usize, frame: Frame) {
+        if let Some(caller) = self.list.last_mut() {
+            caller.set_savedpc(savedpc);
+        }
+        self.list.push(frame);
+    }
+
     /// Pushes `frame` with `Frame::PENDING` set and `Pending { wait, restore: None }`.
     #[inline]
     pub(in crate::protocol) fn push_pending(&mut self, mut frame: Frame, wait: Wait) {

@@ -362,21 +362,12 @@ impl LineInfo {
 /// redundantly re-probe hash node `0` before checking the key's main position.
 pub(crate) const IC_UNSET: u16 = u16::MAX;
 
-/// A function prototype, immutable once loaded and verified (except its
-/// relaxed-atomic inline slot cache `ic`).
-#[derive(Debug, Default)]
-pub(crate) struct Proto {
-    pub(crate) maxstacksize: u8,
-    pub(crate) numparams: u8,
-    pub(crate) nups: u8,
-    pub(crate) is_vararg: bool,
-    pub(crate) code: Box<[u32]>,
-    /// Per-instruction-word inline hash slot cache (`GETTABLEKS`, `SETTABLEKS`,
-    /// `NAMECALL`, `GETGLOBAL`). Two-word ops (`insn_pc`, `aux_pc`) get two
-    /// slots: `ic[insn_pc]` for the table itself and `ic[aux_pc]` for a
-    /// metatable `__index` table.
-    pub(crate) ic: Box<[AtomicU16]>,
-    pub(crate) k: Box<[Value]>,
+/// Cold prototype metadata (`children` and debug info), boxed out of the hot
+/// 64-byte [`Proto`] header so `ProtoTable` indexing stays a single power-of-two
+/// shift (`lsl #6`) while keeping `code: Box<[u32]>` 4-byte-strided for
+/// single-instruction `ldr w, [base, pc, lsl #2]` fetch.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProtoCold {
     pub(crate) children: Box<[ProtoId]>,
     /// The chunk name the proto was loaded under (C++ `source`).
     pub(crate) source: Option<StrId>,
@@ -385,13 +376,30 @@ pub(crate) struct Proto {
     pub(crate) lineinfo: Option<LineInfo>,
 }
 
+/// A function prototype, immutable once loaded and verified (except its
+/// relaxed-atomic inline slot cache `ic`).
+#[derive(Debug, Default)]
+pub(crate) struct Proto {
+    pub(crate) code: Box<[u32]>,
+    /// Per-instruction-word inline hash slot cache (`GETTABLEKS`, `SETTABLEKS`,
+    /// `NAMECALL`, `GETGLOBAL`). Two-word ops (`insn_pc`, `aux_pc`) get two
+    /// slots: `ic[insn_pc]` for the table itself and `ic[aux_pc]` for a
+    /// metatable `__index` table.
+    pub(crate) ic: Box<[AtomicU16]>,
+    pub(crate) k: Box<[Value]>,
+    pub(crate) cold: Option<Box<ProtoCold>>,
+    pub(crate) maxstacksize: u8,
+    pub(crate) numparams: u8,
+    pub(crate) nups: u8,
+    pub(crate) is_vararg: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Proto>() == 64);
+
 impl Clone for Proto {
     fn clone(&self) -> Self {
         Self {
-            maxstacksize: self.maxstacksize,
-            numparams: self.numparams,
-            nups: self.nups,
-            is_vararg: self.is_vararg,
             code: self.code.clone(),
             ic: self
                 .ic
@@ -399,21 +407,42 @@ impl Clone for Proto {
                 .map(|slot| AtomicU16::new(slot.load(Ordering::Relaxed)))
                 .collect(),
             k: self.k.clone(),
-            children: self.children.clone(),
-            source: self.source,
-            debugname: self.debugname,
-            linedefined: self.linedefined,
-            lineinfo: self.lineinfo.clone(),
+            cold: self.cold.clone(),
+            maxstacksize: self.maxstacksize,
+            numparams: self.numparams,
+            nups: self.nups,
+            is_vararg: self.is_vararg,
         }
     }
 }
 
 impl Proto {
+    #[inline]
+    pub(crate) fn children(&self) -> &[ProtoId] {
+        self.cold.as_deref().map_or(&[], |c| &c.children)
+    }
+
+    #[inline]
+    pub(crate) fn source(&self) -> Option<StrId> {
+        self.cold.as_deref().and_then(|c| c.source)
+    }
+
+    #[inline]
+    pub(crate) fn debugname(&self) -> Option<StrId> {
+        self.cold.as_deref().and_then(|c| c.debugname)
+    }
+
+    #[inline]
+    pub(crate) fn linedefined(&self) -> u32 {
+        self.cold.as_deref().map_or(0, |c| c.linedefined)
+    }
+
     /// The source line of the instruction at `pc`, or 0 without line info
     /// (C++ `currentline` returns -1 there; callers only test `> 0`).
     pub(crate) fn line(&self, pc: usize) -> i32 {
-        self.lineinfo
-            .as_ref()
+        self.cold
+            .as_deref()
+            .and_then(|c| c.lineinfo.as_ref())
             .and_then(|info| info.line(pc))
             .unwrap_or(0)
     }

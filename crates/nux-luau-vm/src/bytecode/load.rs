@@ -479,18 +479,20 @@ fn read_proto(
         std::sync::atomic::AtomicU16::new(super::IC_UNSET)
     });
     let proto = Proto {
+        code: code.into(),
+        ic: ic.into(),
+        k: k.into(),
+        cold: Some(Box::new(super::ProtoCold {
+            children: children.into(),
+            source: Some(source),
+            debugname,
+            linedefined,
+            lineinfo,
+        })),
         maxstacksize,
         numparams,
         nups,
         is_vararg,
-        code: code.into(),
-        ic: ic.into(),
-        k: k.into(),
-        children: children.into(),
-        source: Some(source),
-        debugname,
-        linedefined,
-        lineinfo,
     };
     verify(&proto, &child_nups, &vm.heap)?;
     Ok(proto)

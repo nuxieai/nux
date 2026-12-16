@@ -707,7 +707,7 @@ impl Core {
     fn frame_position(frames: &crate::frames::Observed<'_>, index: usize) -> Option<(StrId, i32)> {
         let frame = frames.get(index)?;
         let proto = frames.heap.proto(frame.proto()?);
-        let source = proto.source?;
+        let source = proto.source()?;
         Some((source, proto.line(frames.pc_of(index).saturating_sub(1))))
     }
 
@@ -761,7 +761,7 @@ impl Core {
     /// (`ErrorKind::Memory`); what is already allocated stays.
     pub fn set_memory_limit(&mut self, limit: Option<usize>) -> Option<usize> {
         if limit.is_some() {
-            self.heap.drop_exec_pool();
+            self.heap.drop_pools();
             self.exec.stack.shrink_to_fit();
             self.exec.frames.shrink_to_fit();
             self.exec.open_upvals.shrink_to_fit();
