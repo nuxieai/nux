@@ -724,8 +724,8 @@ else:
             self.assertIn("2.00x", out_partial)
             self.assertIn("failed/invalid benches: ['tests__broken']", out_partial)
 
-            # 3. Null/non-finite timing samples do not raise TypeError and are
-            #    reported as failed/invalid while valid benches still render.
+            # 3. Null/non-finite timing samples in scope do not raise TypeError
+            #    and are reported as failed/invalid while valid benches still render.
             nonfinite_json = root / "nonfinite.json"
             nonfinite_json.write_text(
                 json.dumps(
@@ -739,7 +739,7 @@ else:
                                 "median_ms": 10.0,
                                 "pass_medians_ms": [10.0],
                             },
-                            "tests__nan": {
+                            "tests__good/nan": {
                                 "status": "ok",
                                 "median_ms": None,
                                 "pass_medians_ms": [None],
@@ -766,15 +766,22 @@ else:
             self.assertEqual(rc_nan, 1)
             out_nan = stdout.getvalue()
             self.assertIn("2.00x", out_nan)
-            self.assertIn("failed/invalid benches: ['tests__nan']", out_nan)
+            self.assertIn("failed/invalid benches: ['tests__good/nan']", out_nan)
 
-            # 4. External binary emitting one valid report + one NaN report, or a
-            #    negative timing, must fail the pass instead of marking ok.
+            # 4. External binary emitting one valid report + one NaN report, one
+            #    truncated report (missing `||_||`), or a negative timing must fail.
             mixed_nan_cpp = _write_executable(
                 root / "mixed_nan_cpp",
                 f"""#!{sys.executable}
 print("|><|good|><|5.0||_||")
 print("|><|bad|><|NaN||_||")
+""",
+            )
+            truncated_cpp = _write_executable(
+                root / "truncated_cpp",
+                f"""#!{sys.executable}
+print("|><|good|><|5.0||_||")
+print("|><|truncated|><|6.0")
 """,
             )
             neg_cpp = _write_executable(
@@ -783,7 +790,11 @@ print("|><|bad|><|NaN||_||")
 print("|><|neg|><|-1.5||_||")
 """,
             )
-            for label, runner in [("mixed_nan", mixed_nan_cpp), ("neg", neg_cpp)]:
+            for label, runner in [
+                ("mixed_nan", mixed_nan_cpp),
+                ("truncated", truncated_cpp),
+                ("neg", neg_cpp),
+            ]:
                 out_json = root / f"{label}.json"
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
@@ -808,6 +819,181 @@ print("|><|neg|><|-1.5||_||")
                     "error",
                     f"{label} must mark script error",
                 )
+
+    def test_selected_script_scope_sub_microsecond_timings_and_incomplete_nuxie_passes(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "tests__fast.lua").write_text("-- fast\n", encoding="utf-8")
+            (scripts_dir / "tests__other.lua").write_text("-- other\n", encoding="utf-8")
+            (scripts_dir / "nuxie__host_only.lua").write_text(
+                "-- excluded from C++ by default\n", encoding="utf-8"
+            )
+
+            # 1. Sub-0.5us positive timing (0.0004 ms) is preserved without rounding to 0.0.
+            fast_cpp = _write_executable(
+                root / "fast_cpp",
+                f"""#!{sys.executable}
+print("|><|fast|><|0.0004||_||")
+""",
+            )
+            # Live Nuxie runner checks that only selected scripts were staged (no
+            # excluded `nuxie__*` or filtered-out `tests__other`).
+            scoped_nuxie = _write_executable(
+                root / "scoped_nuxie",
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+sdir = Path(args[args.index("--scripts") + 1])
+stems = sorted(p.stem for p in sdir.glob("*.lua"))
+assert stems == ["tests__fast"], f"unexpected staged scripts: {{stems}}"
+json_path = Path(args[args.index("--json") + 1])
+doc = {{
+    "schema": 1,
+    "vm": "nuxie",
+    "runs": 1,
+    "meta": {{"clock": "wall"}},
+    "passes": [],
+    "summary": {{"benches": 1, "ok": 1, "geomean_ms": 0.0008}},
+    "benches": {{
+        "tests__fast": {{
+            "status": "ok",
+            "median_ms": 0.0008,
+            "pass_medians_ms": [0.0008],
+        }}
+    }},
+}}
+json_path.write_text(json.dumps(doc), encoding="utf-8")
+""",
+            )
+            cpp_fast_json = root / "cpp_fast.json"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_live = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(fast_cpp),
+                        "--nuxie-bin",
+                        str(scoped_nuxie),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "fast",
+                        "--cpp-json",
+                        str(cpp_fast_json),
+                    ]
+                )
+            self.assertEqual(rc_live, 0)
+            self.assertIn("2.00x", stdout.getvalue())
+            cpp_doc = json.loads(cpp_fast_json.read_text(encoding="utf-8"))
+            self.assertEqual(
+                cpp_doc["benches"]["tests__fast"]["pass_medians_ms"], [0.0004]
+            )
+
+            # 2. Saved full-suite Nuxie JSON with unrelated failed benches outside
+            #    the selected `--filter` scope succeeds cleanly.
+            full_suite_nuxie = root / "full_suite_nuxie.json"
+            full_suite_nuxie.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "runs": 1,
+                        "meta": {"clock": "wall"},
+                        "benches": {
+                            "tests__fast": {
+                                "status": "ok",
+                                "median_ms": 0.0008,
+                                "pass_medians_ms": [0.0008],
+                            },
+                            "tests__other": {
+                                "status": "error",
+                                "errors": ["unrelated failure"],
+                            },
+                            "nuxie__host_only": {
+                                "status": "error",
+                                "errors": ["excluded host bench failure"],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_filtered_saved = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(fast_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "fast",
+                        "--nuxie-json-in",
+                        str(full_suite_nuxie),
+                    ]
+                )
+            self.assertEqual(rc_filtered_saved, 0)
+            self.assertIn("2.00x", stdout.getvalue())
+            self.assertNotIn("failed/invalid", stdout.getvalue())
+
+            # 3. Incomplete Nuxie pass series (len(pass_medians_ms) < runs) is
+            #    rejected as failed/invalid and causes exit code 1.
+            partial_nuxie = root / "partial_nuxie.json"
+            partial_nuxie.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "runs": 2,
+                        "meta": {"clock": "wall"},
+                        "benches": {
+                            "tests__fast/a": {
+                                "status": "ok",
+                                "median_ms": 1.0,
+                                "pass_medians_ms": [1.0, 1.2],
+                            },
+                            "tests__fast/b": {
+                                "status": "ok",
+                                "median_ms": 2.0,
+                                "pass_medians_ms": [2.0],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            two_case_cpp = _write_executable(
+                root / "two_case_cpp",
+                f"""#!{sys.executable}
+print("|><|a|><|0.5||_||")
+print("|><|b|><|1.0||_||")
+""",
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_incomplete = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(two_case_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "fast",
+                        "--runs",
+                        "2",
+                        "--nuxie-json-in",
+                        str(partial_nuxie),
+                    ]
+                )
+            self.assertEqual(rc_incomplete, 1)
+            out_inc = stdout.getvalue()
+            self.assertIn("2.00x", out_inc)
+            self.assertIn("failed/invalid benches: ['tests__fast/b']", out_inc)
 
 
 if __name__ == "__main__":

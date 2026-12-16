@@ -1439,6 +1439,7 @@ impl Core {
             return Ok(None);
         };
         self.finish_true_results(done.func(), callee, n, done.nresults())?;
+        self.safepoint();
         Ok(Some((done, pending)))
     }
 
@@ -1457,6 +1458,7 @@ impl Core {
         } else {
             self.finish_true_results(func, at, n, done.nresults())?;
         }
+        self.safepoint();
         self.deliver(done, pending)
     }
 

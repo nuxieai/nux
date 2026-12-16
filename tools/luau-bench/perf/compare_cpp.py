@@ -29,6 +29,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -42,13 +43,8 @@ DEFAULT_MERGE_SCRIPT = REPO_ROOT / "tests" / "luau-bench" / "merge.py"
 DEFAULT_NUXIE_BIN = REPO_ROOT / "target" / "release" / "luau-bench__bin"
 
 
-def round3(value: float) -> float:
-    return round(value, 3)
-
-
 def _is_report_candidate(line: str) -> bool:
-    stripped = line.rstrip("\r\n")
-    return stripped.find("|><|") >= 0 and stripped.endswith("||_||")
+    return "|><|" in line
 
 
 def parse_report(line: str) -> tuple[str, list[float]] | None:
@@ -281,8 +277,8 @@ def build_results_doc(
             ok_medians.append(med)
             bench_map[bench_id] = {
                 "status": "ok",
-                "median_ms": round3(med),
-                "pass_medians_ms": [round3(v) for v in pass_medians],
+                "median_ms": med,
+                "pass_medians_ms": list(pass_medians),
             }
         else:
             errs = list(errors)
@@ -303,7 +299,7 @@ def build_results_doc(
         "summary": {
             "benches": len(bench_map),
             "ok": len(ok_medians),
-            "geomean_ms": round3(gm) if gm is not None else None,
+            "geomean_ms": gm,
         },
         "benches": bench_map,
     }
@@ -316,18 +312,60 @@ def _valid_positive_float(value: Any) -> float | None:
     return val if math.isfinite(val) and val > 0.0 else None
 
 
+def bench_in_scope(bench_id: str, stems: set[str]) -> bool:
+    return bench_id in stems or any(bench_id.startswith(f"{s}/") for s in stems)
+
+
+def filter_doc_to_scripts(doc: dict[str, Any], stems: set[str]) -> dict[str, Any]:
+    raw_benches = doc.get("benches")
+    if not isinstance(raw_benches, dict):
+        return doc
+    out = dict(doc)
+    out["benches"] = {
+        bench_id: entry
+        for bench_id, entry in raw_benches.items()
+        if bench_in_scope(bench_id, stems)
+    }
+    return out
+
+
+def stage_scripts_dir(scripts: list[tuple[str, Path]], dest: Path) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    for stem, src in scripts:
+        target = dest / f"{stem}.lua"
+        try:
+            target.symlink_to(src.resolve())
+        except OSError:
+            shutil.copy2(src, target)
+    return dest
+
+
 def classify_benches(doc: dict[str, Any]) -> tuple[dict[str, float], list[str]]:
     ok: dict[str, float] = {}
     failed: list[str] = []
     raw_benches = doc.get("benches")
     if not isinstance(raw_benches, dict):
         return ok, failed
+    raw_runs = doc.get("runs")
+    expected_runs = (
+        raw_runs
+        if isinstance(raw_runs, int)
+        and not isinstance(raw_runs, bool)
+        and raw_runs >= 1
+        else None
+    )
     for bench_id, entry in sorted(raw_benches.items()):
         if not isinstance(entry, dict) or entry.get("status") != "ok":
             failed.append(bench_id)
             continue
-        passes = entry.get("pass_medians_ms")
-        if isinstance(passes, list) and passes:
+        if "pass_medians_ms" in entry and entry["pass_medians_ms"] is not None:
+            passes = entry["pass_medians_ms"]
+            if not isinstance(passes, list) or not passes:
+                failed.append(bench_id)
+                continue
+            if expected_runs is not None and len(passes) != expected_runs:
+                failed.append(bench_id)
+                continue
             parsed = [_valid_positive_float(v) for v in passes]
             if any(v is None for v in parsed):
                 failed.append(bench_id)
@@ -668,22 +706,26 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cpp_only:
             summary = cpp_doc["summary"]
+            gm = summary["geomean_ms"]
+            gm_display = f"{gm:.3f}" if isinstance(gm, (int, float)) else "None"
             print(
                 f"cpp: {summary['benches']} benches, {summary['ok']} ok, "
-                f"geomean {summary['geomean_ms']} ms"
+                f"geomean {gm_display} ms"
             )
             return 0 if summary["ok"] == summary["benches"] else 1
 
+        selected_stems = {stem for stem, _ in scripts}
         if preloaded_nuxie_doc is not None:
-            nuxie_doc = preloaded_nuxie_doc
+            nuxie_doc = filter_doc_to_scripts(preloaded_nuxie_doc, selected_stems)
         else:
             stage_out = tmp_dir / "nuxie_live.json"
+            nuxie_scripts_dir = stage_scripts_dir(scripts, tmp_dir / "nuxie_scripts")
             try:
                 nuxie_doc = run_nuxie_live(
                     nuxie_bin,
-                    scripts_dir,
+                    nuxie_scripts_dir,
                     runs=args.runs,
-                    filter_substring=args.filter,
+                    filter_substring=None,
                     stage_out=stage_out,
                     json_out=args.nuxie_json,
                 )
