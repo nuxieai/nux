@@ -216,11 +216,16 @@ def run_external_suite(
                 resolved_bin, extra, path, timeout=timeout, env=env
             )
             if err is not None:
+                print(f"[cpp pass {pass_num}/{runs}] {stem}: {err}", file=sys.stderr)
                 script_errors.setdefault(stem, []).append(err)
                 continue
             assert lines is not None
             parsed, parse_err = parse_script_reports_with_descriptions(stem, lines)
             if parse_err is not None:
+                print(
+                    f"[cpp pass {pass_num}/{runs}] {stem}: {parse_err}",
+                    file=sys.stderr,
+                )
                 script_errors.setdefault(stem, []).append(parse_err)
                 continue
             pass_ids = [bench_id for bench_id, _, _ in parsed]
@@ -229,16 +234,18 @@ def run_external_suite(
             seen = script_bench_ids.setdefault(stem, set())
             seen.update(pass_id_set)
             if len(pass_id_set) != len(pass_ids):
-                script_errors.setdefault(stem, []).append(
-                    f"pass {pass_num}: duplicate bench report id"
-                )
+                msg = f"pass {pass_num}: duplicate bench report id"
+                print(f"[cpp pass {pass_num}/{runs}] {stem}: {msg}", file=sys.stderr)
+                script_errors.setdefault(stem, []).append(msg)
                 continue
             expected = script_expected_reports.setdefault(stem, pass_report_set)
             if pass_report_set != expected:
-                script_errors.setdefault(stem, []).append(
+                msg = (
                     f"pass {pass_num}: bench set mismatch "
                     f"(expected {sorted(expected)}, got {sorted(pass_report_set)})"
                 )
+                print(f"[cpp pass {pass_num}/{runs}] {stem}: {msg}", file=sys.stderr)
+                script_errors.setdefault(stem, []).append(msg)
                 continue
             for bench_id, desc, times_ms in parsed:
                 entry = benches.setdefault(
@@ -539,6 +546,7 @@ def run_nuxie_live(
     runs: int,
     filter_substring: str | None,
     stage_out: Path,
+    timeout: float = 120.0,
     json_out: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     resolved_bin = nuxie_bin.resolve()
@@ -561,8 +569,10 @@ def run_nuxie_live(
     if filter_substring:
         cmd.extend(["--filter", filter_substring])
     try:
-        proc = subprocess.run(cmd, env=_wall_env(), check=False)
-    except OSError as exc:
+        proc = subprocess.run(cmd, env=_wall_env(), timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"nuxie runner timed out after {timeout:.1f}s") from exc
+    except (OSError, OverflowError, ValueError) as exc:
         raise RuntimeError(
             f"failed to launch nuxie runner {resolved_bin}: {exc}"
         ) from exc
@@ -982,6 +992,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             stage_out = tmp_dir / "nuxie_live.json"
             nuxie_scripts_dir = stage_scripts_dir(scripts, tmp_dir / "nuxie_scripts")
+            live_timeout = min(
+                args.timeout * max(1, len(scripts)) * max(1, effective_runs),
+                1_000_000.0,
+            )
             try:
                 nuxie_doc, nuxie_rc = run_nuxie_live(
                     nuxie_bin,
@@ -989,8 +1003,12 @@ def main(argv: list[str] | None = None) -> int:
                     runs=effective_runs,
                     filter_substring=None,
                     stage_out=stage_out,
+                    timeout=live_timeout,
                     json_out=args.nuxie_json,
                 )
+            except TimeoutError as exc:
+                print(f"compare_cpp: {exc}", file=sys.stderr)
+                return 1
             except RuntimeError as exc:
                 print(f"compare_cpp: {exc}", file=sys.stderr)
                 return 2

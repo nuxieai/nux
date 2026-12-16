@@ -56,6 +56,7 @@ pub fn parse_report_strict(line: &str) -> Option<Report> {
 pub fn script_benches(script: &str, lines: &[String]) -> Vec<(String, Report)> {
     let reports: Vec<Report> = lines
         .iter()
+        .flat_map(|entry| entry.lines())
         .filter_map(|line| parse_report(line.trim_end()))
         .collect();
     if reports.len() == 1 {
@@ -78,15 +79,17 @@ pub fn script_benches_strict(
     lines: &[String],
 ) -> Result<Vec<(String, Report)>, String> {
     let mut reports = Vec::new();
-    for line in lines {
-        let trimmed = line.trim_end();
-        if !trimmed.contains("|><|") {
-            continue;
+    for entry in lines {
+        for line in entry.lines() {
+            let trimmed = line.trim_end();
+            if !trimmed.contains("|><|") {
+                continue;
+            }
+            let Some(report) = parse_report_strict(trimmed) else {
+                return Err(format!("invalid report line: {trimmed:?}"));
+            };
+            reports.push(report);
         }
-        let Some(report) = parse_report_strict(trimmed) else {
-            return Err(format!("invalid report line: {trimmed:?}"));
-        };
-        reports.push(report);
     }
     if reports.is_empty() {
         return Err("no report line printed".into());
@@ -574,6 +577,14 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, "tests__fast");
         assert_eq!(parsed[0].1.times_ms, vec![0.0004]);
+
+        // Multi-line single `print` output splits into physical lines before parsing.
+        let multiline = vec!["|><|a|><|1.0||_||\n|><|b|><|2.0||_||".to_string()];
+        let parsed_multi = script_benches_strict("tests__multi", &multiline).unwrap();
+        assert_eq!(parsed_multi.len(), 2);
+        assert_eq!(parsed_multi[0].0, "tests__multi/a");
+        assert_eq!(parsed_multi[1].0, "tests__multi/b");
+        assert_eq!(script_benches("tests__multi", &multiline).len(), 2);
 
         // Overflow-safe median for huge finite values.
         assert_eq!(median(&[1e308, 1e308]), Some(1e308));
