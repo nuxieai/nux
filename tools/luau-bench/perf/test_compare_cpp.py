@@ -418,6 +418,163 @@ else:
             self.assertEqual(rc_timeout, 2)
             self.assertIn("--timeout", stderr.getvalue())
 
+    def test_inconsistent_duplicate_passes_vm_schema_and_non_utf8_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "micro_tests__test_Factorial.lua").write_text(
+                "-- stub\n", encoding="utf-8"
+            )
+
+            # 1. Script emits 2 reports on pass 1 and only 1 report on pass 2.
+            inconsistent_cpp = _write_executable(
+                root / "inconsistent_cpp",
+                f"""#!{sys.executable}
+from pathlib import Path
+marker = Path({str(root / "inconsistent_p1")!r})
+if not marker.exists():
+    marker.write_text("1", encoding="utf-8")
+    print("|><|a|><|1.0||_||")
+    print("|><|b|><|2.0||_||")
+else:
+    print("|><|a|><|1.1||_||")
+""",
+            )
+            inc_json = root / "inc.json"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_inc = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(inconsistent_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--runs",
+                        "2",
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(inc_json),
+                    ]
+                )
+            self.assertEqual(rc_inc, 1)
+            inc_doc = json.loads(inc_json.read_text(encoding="utf-8"))
+            self.assertEqual(inc_doc["summary"]["ok"], 0)
+            for bid in (
+                "micro_tests__test_Factorial",
+                "micro_tests__test_Factorial/a",
+                "micro_tests__test_Factorial/b",
+            ):
+                self.assertEqual(inc_doc["benches"][bid]["status"], "error")
+
+            # 2. Duplicate report id within a single pass is rejected as error.
+            dup_cpp = _write_executable(
+                root / "dup_cpp",
+                f"""#!{sys.executable}
+print("|><|same|><|1.0||_||")
+print("|><|same|><|2.0||_||")
+""",
+            )
+            dup_json = root / "dup.json"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_dup = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(dup_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(dup_json),
+                    ]
+                )
+            self.assertEqual(rc_dup, 1)
+            dup_doc = json.loads(dup_json.read_text(encoding="utf-8"))
+            self.assertEqual(dup_doc["summary"]["ok"], 0)
+
+            # 3. `--nuxie-json-in` rejects non-nuxie VM (e.g. luaur) and bad schema.
+            luaur_json = root / "luaur.json"
+            luaur_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "luaur",
+                        "benches": {
+                            "micro_tests__test_Factorial": {
+                                "status": "ok",
+                                "median_ms": 5.0,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_vm = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(dup_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(luaur_json),
+                    ]
+                )
+            self.assertEqual(rc_vm, 2)
+            self.assertIn("expected 'nuxie'", stderr.getvalue())
+
+            bad_schema_json = root / "bad_schema.json"
+            bad_schema_json.write_text(
+                json.dumps({"schema": 99, "vm": "nuxie", "benches": {}}),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_schema = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(dup_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(bad_schema_json),
+                    ]
+                )
+            self.assertEqual(rc_schema, 2)
+            self.assertIn("schema", stderr.getvalue())
+
+            # 4. Non-UTF-8 bytes in stdout/stderr do not abort the suite.
+            raw_bytes_cpp = _write_executable(
+                root / "raw_bytes_cpp",
+                f"""#!{sys.executable}
+import sys
+sys.stdout.buffer.write(b"diag: \\xff\\xfe\\n|><|Factorial|><|3.25||_||\\n")
+sys.stderr.buffer.write(b"warn: \\x80\\x81\\n")
+""",
+            )
+            raw_json = root / "raw.json"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_raw = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(raw_bytes_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(raw_json),
+                    ]
+                )
+            self.assertEqual(rc_raw, 0)
+            raw_doc = json.loads(raw_json.read_text(encoding="utf-8"))
+            self.assertEqual(raw_doc["summary"]["ok"], 1)
+            self.assertEqual(
+                raw_doc["benches"]["micro_tests__test_Factorial"]["median_ms"], 3.25
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

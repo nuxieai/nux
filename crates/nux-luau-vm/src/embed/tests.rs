@@ -2756,61 +2756,158 @@ fn fast_native_calls_enforce_max_stack_slots_and_protected_results() -> TestResu
     let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
         u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
     };
+    let insn_ad = |o: u8, a: u8, d: i16| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(d as u16) << 16)
+    };
 
-    // Calling `table.find(t, 1)` or `math.random()` at register `r8` requires
-    // `callee + 1 + nargs + MIN_STACK` (> 28) stack slots; under a tight
-    // `max_stack_slots = 24`, the inline fast paths must not bypass the stack
-    // overflow check enforced by `push_native`.
-    let call_find_at_r8 = v3_chunk(
+    // 1. `table.find`: `wrapper(find_fn, unpack_fn, packed, marker)` has
+    //    `numparams = 4, maxstack = 10` (`base = 1`, entry `need = 39`).
+    //    It marks `marker[1] = 1`, runs `unpack_fn(packed, 1, 30)` (`need = 31`,
+    //    `top = 37`), then invokes `CALL 5, 0, 2` (`callee = 6`, `nargs = 30`,
+    //    `need = 57`). Must overflow at `56` and succeed at `57`.
+    let find_wrapper_bc = v3_chunk(
         &[],
-        12,
-        3,
+        10,
+        4,
         &[
-            insn_abc(op::MOVE, 8, 0, 0),
-            insn_abc(op::MOVE, 9, 1, 0),
-            insn_abc(op::MOVE, 10, 2, 0),
-            insn_abc(op::CALL, 8, 3, 2),
-            insn_abc(op::RETURN, 8, 2, 0),
+            insn_ad(op::LOADN, 4, 1),
+            insn_abc(op::SETTABLEN, 4, 3, 0), // marker[1] = 1
+            insn_abc(op::MOVE, 5, 0, 0),      // find_fn at callee = 1 + 5 = 6
+            insn_abc(op::MOVE, 6, 1, 0),      // unpack_fn at callee = 7
+            insn_abc(op::MOVE, 7, 2, 0),      // packed
+            insn_ad(op::LOADN, 8, 1),         // i = 1
+            insn_ad(op::LOADN, 9, 30),        // j = 30
+            insn_abc(op::CALL, 6, 4, 0),      // MULTRET: 30 values at r6..r36
+            insn_abc(op::CALL, 5, 0, 2),      // need = 6 + 1 + 30 + 20 = 57
+            insn_abc(op::RETURN, 5, 2, 0),
         ],
         &[],
         0,
     );
-    let call_rand_at_r8 = v3_chunk(
-        &[],
-        12,
-        1,
-        &[
-            insn_abc(op::MOVE, 8, 0, 0),
-            insn_abc(op::CALL, 8, 1, 2),
-            insn_abc(op::RETURN, 8, 2, 0),
-        ],
-        &[],
-        0,
-    );
-    {
+    for (limit, expect_ok) in [(56usize, false), (57usize, true)] {
         let mut vm = Vm::with_limits(Limits {
-            max_stack_slots: 24,
+            max_stack_slots: limit,
             ..Limits::default()
         })?;
         let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
         let find_fn: Function = table_lib.get(&mut vm, "find")?;
-        let math_lib: Table = vm.globals()?.get(&mut vm, "math")?;
-        let rand_fn: Function = math_lib.get(&mut vm, "random")?;
+        let unpack_fn: Function = table_lib.get(&mut vm, "unpack")?;
         let arr = vm.create_table()?;
         arr.set(&mut vm, 1i64, 42.0f64)?;
-
-        let call_find = vm.load(b"tight_find", &call_find_at_r8)?;
-        let err_find = call_find.call::<_, Value>(&mut vm, (&find_fn, &arr, 42.0f64));
+        let packed = vm.create_table()?;
+        packed.set(&mut vm, 1i64, &arr)?;
+        packed.set(&mut vm, 2i64, 42.0f64)?;
+        for i in 3..=30i64 {
+            packed.set(&mut vm, i, 1.0f64)?;
+        }
+        let marker = vm.create_table()?;
+        let wrapper = vm.load(b"find_limit_wrapper", &find_wrapper_bc)?;
+        let res = wrapper.call::<_, f64>(&mut vm, (&find_fn, &unpack_fn, &packed, &marker));
+        let reached: Option<f64> = marker.get(&mut vm, 1i64)?;
         check(
-            err_find.is_err(),
-            "table.find fast path must enforce max_stack_slots",
+            reached == Some(1.0),
+            "find wrapper must execute past entry before native CALL",
         )?;
+        if expect_ok {
+            check(
+                res.ok() == Some(1.0),
+                "table.find succeeds at exact max_stack_slots = 57",
+            )?;
+        } else {
+            check(
+                res.as_ref()
+                    .is_err_and(|e| e.to_string().contains("stack overflow")),
+                "table.find fast path must raise stack overflow at max_stack_slots = 56",
+            )?;
+        }
+    }
 
-        let call_rand = vm.load(b"tight_rand", &call_rand_at_r8)?;
-        let err_rand = call_rand.call::<_, Value>(&mut vm, &rand_fn);
+    // 2. `math.random`: `wrapper()` has `numparams = 0, maxstack = 3`
+    //    (`base = 1`, entry `need = 24`), writes `marker[1] = 1`, calls 0-arg
+    //    host `pair()` at `r2` (`callee = 3`, `need = 24`) returning `(1, 10)`,
+    //    then calls `math.random(1, 10)` at `r1` (`callee = 2`, `nargs = 2`,
+    //    `need = 25`). Must overflow at `24` and succeed at `25`.
+    let rand_k = [
+        crate::bytecode::tag::CONSTANT_STRING,
+        1,
+        crate::bytecode::tag::CONSTANT_STRING,
+        2,
+        crate::bytecode::tag::CONSTANT_STRING,
+        3,
+    ];
+    let rand_wrapper_bc = v3_chunk(
+        &[b"marker", b"rand", b"pair"],
+        3,
+        0,
+        &[
+            insn_abc(op::GETGLOBAL, 0, 0, 0),
+            0, // aux: k[0] = "marker"
+            insn_ad(op::LOADN, 1, 1),
+            insn_abc(op::SETTABLEN, 1, 0, 0), // marker[1] = 1
+            insn_abc(op::GETGLOBAL, 1, 0, 0),
+            1, // aux: k[1] = "rand" at callee = 2
+            insn_abc(op::GETGLOBAL, 2, 0, 0),
+            2,                           // aux: k[2] = "pair" at callee = 3
+            insn_abc(op::CALL, 2, 1, 0), // pair() -> (1, 10) at r2, r3
+            insn_abc(op::CALL, 1, 0, 2), // rand(1, 10): need = 2 + 1 + 2 + 20 = 25
+            insn_abc(op::RETURN, 1, 2, 0),
+        ],
+        &rand_k,
+        3,
+    );
+    for (limit, expect_ok) in [(24usize, false), (25usize, true)] {
+        let mut vm = Vm::with_limits(Limits {
+            max_stack_slots: limit,
+            ..Limits::default()
+        })?;
+        let globals = vm.globals()?;
+        let math_lib: Table = globals.get(&mut vm, "math")?;
+        let rand_fn: Function = math_lib.get(&mut vm, "random")?;
+        let pair_fn = vm.create_function("pair", |_, _: ()| Ok((1.0f64, 10.0f64)))?;
+        let marker = vm.create_table()?;
+        globals.set(&mut vm, "marker", &marker)?;
+        globals.set(&mut vm, "rand", &rand_fn)?;
+        globals.set(&mut vm, "pair", &pair_fn)?;
+        let wrapper = vm.load(b"rand_limit_wrapper", &rand_wrapper_bc)?;
+        let res = wrapper.call::<_, f64>(&mut vm, ());
+        let reached: Option<f64> = marker.get(&mut vm, 1i64)?;
         check(
-            err_rand.is_err(),
-            "math.random fast path must enforce max_stack_slots",
+            reached == Some(1.0),
+            "rand wrapper must execute past entry before native CALL",
+        )?;
+        if expect_ok {
+            check(
+                res.ok().is_some_and(|v| (1.0..=10.0).contains(&v)),
+                "math.random succeeds at exact max_stack_slots = 25",
+            )?;
+        } else {
+            check(
+                res.as_ref()
+                    .is_err_and(|e| e.to_string().contains("stack overflow")),
+                "math.random fast path must raise stack overflow at max_stack_slots = 24",
+            )?;
+        }
+    }
+
+    // Fast `table.concat` must check separator length against `max_string_bytes`
+    // before inspecting the following element (raising memory error rather than
+    // invalid-value error on `{ "a"*2048, false }` with `"-"`).
+    {
+        let mut vm = Vm::with_limits(Limits {
+            max_string_bytes: 2048,
+            ..Limits::default()
+        })?;
+        let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+        let concat_fn: Function = table_lib.get(&mut vm, "concat")?;
+        let t = vm.create_table()?;
+        let s2048 = vm.create_string(&vec![b'a'; 2048])?;
+        t.set(&mut vm, 1i64, &s2048)?;
+        t.set(&mut vm, 2i64, false)?;
+        let err = concat_fn.call::<_, Value>(&mut vm, (&t, "-"));
+        check(
+            err.as_ref()
+                .is_err_and(|e| e.to_string().contains("not enough memory")),
+            "table.concat must check separator limit before validating next element",
         )?;
     }
 
