@@ -1279,6 +1279,23 @@ fn weak_kv_table_string_slot_reuse_compares_full_str_id() -> TestResult {
         t.raw_set(&mut vm, &new_key, &new_val)?;
         let _ = next_fn.call::<_, MultiValue>(&mut vm, (&t, &new_key))?;
     }
+
+    // Same check when the entry was explicitly cleared to `nil` before GC
+    // (`Table::trace` skips weak-kv tables, so `clear_entries` must still mark
+    // nil-valued nodes dead and lookups must compare full `StrId`).
+    let t2 = vm.create_table()?;
+    t2.set_metatable(&mut vm, Some(&mt))?;
+    {
+        let old_key = vm.create_string(b"old_weak_nil_before_gc")?;
+        t2.raw_set(&mut vm, &old_key, true)?;
+        t2.raw_set(&mut vm, &old_key, Value::Nil)?;
+    }
+    vm.collect();
+    for i in 0..8u32 {
+        let new_key = vm.create_string(format!("reused_weak_key_{i}").as_bytes())?;
+        t2.raw_set(&mut vm, &new_key, true)?;
+        let _ = next_fn.call::<_, MultiValue>(&mut vm, (&t2, &new_key))?;
+    }
     Ok(())
 }
 
