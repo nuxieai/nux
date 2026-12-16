@@ -12,10 +12,3 @@ impl AstVisitable for AstExprIndexExpr {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_index_expr_visit(this: *mut AstExprIndexExpr, visitor: *mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

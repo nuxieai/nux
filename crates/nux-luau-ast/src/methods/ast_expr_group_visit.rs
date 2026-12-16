@@ -11,10 +11,3 @@ impl AstVisitable for AstExprGroup {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_group_visit(this: *const AstExprGroup, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(visitor);
-    }
-}

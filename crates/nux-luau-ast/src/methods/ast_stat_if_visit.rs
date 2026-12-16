@@ -16,10 +16,3 @@ impl AstVisitable for AstStatIf {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_stat_if_visit(this: *mut AstStatIf, visitor: *mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(&mut *visitor);
-    }
-}

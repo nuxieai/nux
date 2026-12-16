@@ -11,10 +11,3 @@ impl AstVisitable for AstStatExpr {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_stat_expr_visit(this: *const AstStatExpr, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(visitor);
-    }
-}

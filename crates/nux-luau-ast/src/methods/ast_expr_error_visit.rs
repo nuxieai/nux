@@ -15,8 +15,3 @@ impl AstVisitable for AstExprError {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_error_visit(this: &AstExprError, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}

@@ -2,8 +2,9 @@
 //!
 //! `Lexeme::Type` is a newtype over `i32`, so its named values are associated
 //! consts used here as constant match patterns (`Type::Eof`), not glob-imported
-//! enum variants. `Lexeme::data` is a C `union`, so the payload arms read the
-//! active member through `unsafe { self.data.<member> }` rather than matching it.
+//! enum variants. `Lexeme::data` is a tagged `LexemeData` enum (replacing C++'s
+//! raw `union`), accessed via safe `as_data()` / `as_name()` / `as_codepoint()`
+//! helpers.
 
 use crate::functions::find_confusable::find_confusable;
 use crate::records::lexeme::{Lexeme, Type};
@@ -21,8 +22,8 @@ impl Lexeme {
     #[allow(non_snake_case)]
     #[allow(clippy::inherent_to_string)]
     pub fn to_string(&self) -> String {
-        // The active union member is selected by `self.r#type`; reading the
-        // matching member is sound for these arms.
+        // Extract the payload matching `self.r#type` via `LexemeData`'s typed
+        // accessors; mismatched variants return null / 0.
         let data_str = |fallback: &str, wrap: &dyn Fn(&str) -> String| -> String {
             let ptr = self.data.as_data();
             if !ptr.is_null() {

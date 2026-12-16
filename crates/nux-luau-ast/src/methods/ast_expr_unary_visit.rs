@@ -11,10 +11,3 @@ impl AstVisitable for AstExprUnary {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_unary_visit(this: *mut AstExprUnary, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(visitor);
-    }
-}

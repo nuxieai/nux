@@ -84,8 +84,10 @@ fn type_pack_explicit_with_cst() {
     nux_luau_common::FFlag::LuauFunctionReturnTypePackLessTypeGroups.push_test_override(true);
     let _flag = FlagGuard;
     let mut fixture = Fixture::new();
-    let mut options = ParseOptions::default();
-    options.store_cst_data = true;
+    let options = ParseOptions {
+        store_cst_data: true,
+        ..Default::default()
+    };
     let result = fixture.parse_result("type T = () -> (number, ...string)", options);
     assert!(result.errors.is_empty());
     unsafe {
@@ -127,6 +129,16 @@ impl Fixture {
         )
     }
 
+    fn parse_result_bytes(&mut self, source: &[u8], options: ParseOptions) -> ParseResult {
+        Parser::parse_bytes(
+            source,
+            source.len(),
+            &mut self.names,
+            &mut self.allocator,
+            options,
+        )
+    }
+
     /// `AstStatBlock* Fixture::parse(source)` — parse with default options and
     /// require no parse errors, returning the root block.
     fn parse(&mut self, source: &str) -> *mut AstStatBlock {
@@ -143,8 +155,10 @@ impl Fixture {
     /// `ParseResult Fixture::tryParse(source)` — parse with declaration syntax
     /// enabled; errors are returned, not thrown.
     fn try_parse(&mut self, source: &str) -> ParseResult {
-        let mut options = ParseOptions::default();
-        options.allow_declaration_syntax = true;
+        let options = ParseOptions {
+            allow_declaration_syntax: true,
+            ..Default::default()
+        };
         self.parse_result(source, options)
     }
 
@@ -166,9 +180,26 @@ impl Fixture {
     /// one parse error whose message equals `message`.
     #[allow(dead_code)]
     fn match_parse_error(&mut self, source: &str, message: &str) -> ParseResult {
-        let mut options = ParseOptions::default();
-        options.allow_declaration_syntax = true;
+        let options = ParseOptions {
+            allow_declaration_syntax: true,
+            ..Default::default()
+        };
         let result = self.parse_result(source, options);
+        assert!(
+            !result.errors.is_empty(),
+            "Expected a parse error in {source:?}"
+        );
+        assert_eq!(result.errors[0].get_message(), message);
+        result
+    }
+
+    /// Raw-byte variant of [`Fixture::match_parse_error`] for non-UTF-8 inputs.
+    fn match_parse_error_bytes(&mut self, source: &[u8], message: &str) -> ParseResult {
+        let options = ParseOptions {
+            allow_declaration_syntax: true,
+            ..Default::default()
+        };
+        let result = self.parse_result_bytes(source, options);
         assert!(
             !result.errors.is_empty(),
             "Expected a parse error in {source:?}"
@@ -186,8 +217,10 @@ impl Fixture {
         message: &str,
         location: Location,
     ) -> ParseResult {
-        let mut options = ParseOptions::default();
-        options.allow_declaration_syntax = true;
+        let options = ParseOptions {
+            allow_declaration_syntax: true,
+            ..Default::default()
+        };
         let result = self.parse_result(source, options);
         assert!(
             !result.errors.is_empty(),
@@ -201,8 +234,10 @@ impl Fixture {
     /// `ParseResult Fixture::matchParseErrorPrefix(source, prefix)`.
     #[allow(dead_code)]
     fn match_parse_error_prefix(&mut self, source: &str, prefix: &str) -> ParseResult {
-        let mut options = ParseOptions::default();
-        options.allow_declaration_syntax = true;
+        let options = ParseOptions {
+            allow_declaration_syntax: true,
+            ..Default::default()
+        };
         let result = self.parse_result(source, options);
         assert!(
             !result.errors.is_empty(),
@@ -863,8 +898,10 @@ fn mode_is_unset_if_no_hot_comment() {
 #[test]
 fn sense_hot_comment_on_first_line() {
     let mut f = Fixture::new();
-    let mut options = ParseOptions::default();
-    options.capture_comments = true;
+    let options = ParseOptions {
+        capture_comments: true,
+        ..Default::default()
+    };
 
     let result = f.parse_result("   --!strict ", options);
     assert!(
@@ -881,8 +918,10 @@ fn sense_hot_comment_on_first_line() {
 #[test]
 fn non_header_hot_comments() {
     let mut f = Fixture::new();
-    let mut options = ParseOptions::default();
-    options.capture_comments = true;
+    let options = ParseOptions {
+        capture_comments: true,
+        ..Default::default()
+    };
 
     let result = f.parse_result("do end --!strict", options);
     assert!(
@@ -905,8 +944,10 @@ fn stop_if_line_ends_with_hyphen() {
 #[test]
 fn nonstrict_mode() {
     let mut f = Fixture::new();
-    let mut options = ParseOptions::default();
-    options.capture_comments = true;
+    let options = ParseOptions {
+        capture_comments: true,
+        ..Default::default()
+    };
 
     let result = f.parse_result("--!nonstrict", options);
     assert!(result.errors.is_empty());
@@ -919,8 +960,10 @@ fn nonstrict_mode() {
 #[test]
 fn nocheck_mode() {
     let mut f = Fixture::new();
-    let mut options = ParseOptions::default();
-    options.capture_comments = true;
+    let options = ParseOptions {
+        capture_comments: true,
+        ..Default::default()
+    };
 
     let result = f.parse_result("--!nocheck", options);
     assert!(result.errors.is_empty());
@@ -1198,21 +1241,8 @@ fn error_on_non_utf8_sequence() {
     let mut f = Fixture::new();
     let expected = "Expected identifier when parsing expression, got invalid UTF-8 sequence";
 
-    // C++ passes raw `const char*` containing bytes that are not valid UTF-8.
-    // Rust `&str` must be UTF-8, but the parser reads the buffer byte-by-byte
-    // (it takes a `*const c_char`), so an unchecked transmute of the raw bytes
-    // is the faithful analog. The bytes are routed through a binding so the
-    // `invalid_from_utf8_unchecked` lint does not reject the literal.
-    let bytes_ff: &[u8] = core::hint::black_box(b"local pi = \xFF!");
-    f.match_parse_error(
-        unsafe { core::str::from_utf8_unchecked(bytes_ff) },
-        expected,
-    );
-    let bytes_e2: &[u8] = core::hint::black_box(b"local pi = \xE2!");
-    f.match_parse_error(
-        unsafe { core::str::from_utf8_unchecked(bytes_e2) },
-        expected,
-    );
+    f.match_parse_error_bytes(b"local pi = \xFF!", expected);
+    f.match_parse_error_bytes(b"local pi = \xE2!", expected);
 }
 
 #[test]
@@ -2387,7 +2417,7 @@ return
 
         let num = as_node::<AstExprConstantNumber>(at(&(*ret).list, 3).cast());
         assert!(!num.is_null());
-        assert_eq!((*num).value, 123456 as f64);
+        assert_eq!((*num).value, 123456_f64);
 
         let num = as_node::<AstExprConstantNumber>(at(&(*ret).list, 4).cast());
         assert!(!num.is_null());
@@ -2440,8 +2470,10 @@ fn end_extent_doesnt_consume_comments() {
 fn end_extent_doesnt_consume_comments_even_with_capture() {
     // Same should hold when comments are captured
     let mut f = Fixture::new();
-    let mut opts = ParseOptions::default();
-    opts.capture_comments = true;
+    let opts = ParseOptions {
+        capture_comments: true,
+        ..Default::default()
+    };
 
     let result = f.parse_result(
         r#"

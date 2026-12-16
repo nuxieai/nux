@@ -7,10 +7,3 @@ impl AstVisitable for AstAttr {
         visitor.visit_attr(self as *const Self as *mut core::ffi::c_void);
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_attr_visit(node: *mut AstAttr, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*node).visit(visitor);
-    }
-}

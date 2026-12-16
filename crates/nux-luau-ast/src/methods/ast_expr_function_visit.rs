@@ -32,7 +32,3 @@ impl AstVisitable for AstExprFunction {
         }
     }
 }
-
-pub fn ast_expr_function_visit(this: &AstExprFunction, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}

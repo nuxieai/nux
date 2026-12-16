@@ -12,10 +12,3 @@ impl AstVisitable for AstExprBinary {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_binary_visit(this: *const AstExprBinary, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(visitor);
-    }
-}

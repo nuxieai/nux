@@ -15,8 +15,3 @@ impl AstVisitable for AstExprInstantiate {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_expr_instantiate_visit(this: &AstExprInstantiate, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}

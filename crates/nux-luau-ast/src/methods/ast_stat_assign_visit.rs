@@ -20,10 +20,3 @@ impl AstVisitable for AstStatAssign {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_stat_assign_visit(this: *const AstStatAssign, visitor: &mut dyn AstVisitor) {
-    unsafe {
-        (*this).visit(visitor);
-    }
-}

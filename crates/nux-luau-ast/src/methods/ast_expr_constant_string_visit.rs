@@ -7,7 +7,3 @@ impl AstVisitable for AstExprConstantString {
         visitor.visit_expr_constant_string(self as *const Self as *mut core::ffi::c_void);
     }
 }
-
-pub fn ast_expr_constant_string_visit(this: &AstExprConstantString, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}

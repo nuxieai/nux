@@ -37,8 +37,3 @@ impl AstVisitable for AstStatClass {
         }
     }
 }
-
-#[allow(non_snake_case)]
-pub fn ast_stat_class_visit(this: &AstStatClass, visitor: &mut dyn AstVisitor) {
-    this.visit(visitor);
-}

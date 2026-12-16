@@ -12,7 +12,6 @@ pub mod is_digit_lexer;
 pub mod is_enough_values;
 pub mod is_expr_l_value;
 pub mod is_hex_digit;
-pub mod is_l_value;
 pub mod is_literal_table;
 pub mod is_newline;
 pub mod is_space;
