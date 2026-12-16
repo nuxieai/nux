@@ -37,15 +37,15 @@ impl Parser<'_, '_> {
 
             let vars = unsafe { (*local_stat).vars };
             for i in 0..vars.size {
-                let local = unsafe { *vars.data.add(i) };
-                if !self.check_duplicate_export_value(unsafe { (*local).name }, unsafe {
-                    (*local).location
-                }) {
+                let (local, local_name, local_loc) = unsafe {
+                    let local = *vars.data.add(i);
+                    (local, (*local).name, (*local).location)
+                };
+                if !self.check_duplicate_export_value(local_name, local_loc) {
+                    let dup_name = self.lexer.names().as_str_lossy(local_name).into_owned();
                     self.report_location_c_char_item(
-                        unsafe { (*local).location },
-                        format_args!("Duplicate exported identifier '{}'", unsafe {
-                            core::ffi::CStr::from_ptr((*local).name.value).to_string_lossy()
-                        }),
+                        local_loc,
+                        format_args!("Duplicate exported identifier '{}'", dup_name),
                     )?;
                     continue;
                 }
@@ -91,7 +91,10 @@ impl Parser<'_, '_> {
 
         if attributes.size != 0 && self.lexer.current().r#type != Type::ReservedFunction {
             let loc = self.lexer.current().location;
-            let current_str = self.lexer.current().to_string(self.lexer.source());
+            let current_str = self
+                .lexer
+                .current()
+                .to_string(self.lexer.source(), self.lexer.names());
             self.report_location_c_char_item(
                 loc,
                 format_args!(
@@ -142,18 +145,17 @@ impl Parser<'_, '_> {
                 return Ok(func_stat);
             }
 
-            let func = unsafe {
-                func_stat as *mut crate::records::ast_stat_local_function::AstStatLocalFunction
+            let (name, fn_name, fn_loc) = unsafe {
+                let func =
+                    func_stat as *mut crate::records::ast_stat_local_function::AstStatLocalFunction;
+                let name = (*func).name;
+                (name, (*name).name, (*name).location)
             };
-            let name = unsafe { (*func).name };
-            if !self
-                .check_duplicate_export_value(unsafe { (*name).name }, unsafe { (*name).location })
-            {
+            if !self.check_duplicate_export_value(fn_name, fn_loc) {
+                let dup_name = self.lexer.names().as_str_lossy(fn_name).into_owned();
                 self.report_location_c_char_item(
-                    unsafe { (*name).location },
-                    format_args!("Duplicate exported identifier '{}'", unsafe {
-                        core::ffi::CStr::from_ptr((*name).name.value).to_string_lossy()
-                    }),
+                    fn_loc,
+                    format_args!("Duplicate exported identifier '{}'", dup_name),
                 )?;
             }
 
@@ -163,8 +165,10 @@ impl Parser<'_, '_> {
             }
             func_stat
         } else if self.lexer.current().r#type == Type::Name
-            && AstName::ast_name_c_char(self.lexer.current().data.as_name())
-                .operator_eq_c_char(c"const".as_ptr())
+            && self
+                .lexer
+                .names()
+                .eq_str(self.lexer.current().data.as_name(), "const")
         {
             let const_keyword_location = self.lexer.current().location;
             self.next_lexeme();
@@ -199,22 +203,24 @@ impl Parser<'_, '_> {
             return self.export_local_stat_value(stat, const_keyword_location);
         } else if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
             && self.lexer.current().r#type == Type::Name
-            && AstName::ast_name_c_char(self.lexer.current().data.as_name())
-                .operator_eq_c_char(c"class".as_ptr())
+            && self
+                .lexer
+                .names()
+                .eq_str(self.lexer.current().data.as_name(), "class")
         {
             self.next_lexeme();
             let stat = self.parse_class_stat(start, true)?;
-            let class_stat = unsafe { stat as *mut crate::records::ast_stat_class::AstStatClass };
+            let class_stat = stat as *mut crate::records::ast_stat_class::AstStatClass;
             if !class_stat.is_null() {
-                let name = unsafe { (*class_stat).name };
-                if !self.check_duplicate_export_value(unsafe { (*name).name }, unsafe {
-                    (*name).location
-                }) {
+                let (name, cls_name, cls_loc) = unsafe {
+                    let name = (*class_stat).name;
+                    (name, (*name).name, (*name).location)
+                };
+                if !self.check_duplicate_export_value(cls_name, cls_loc) {
+                    let dup_name = self.lexer.names().as_str_lossy(cls_name).into_owned();
                     self.report_location_c_char_item(
-                        unsafe { (*name).location },
-                        format_args!("Duplicate exported class '{}'", unsafe {
-                            core::ffi::CStr::from_ptr((*name).name.value).to_string_lossy()
-                        }),
+                        cls_loc,
+                        format_args!("Duplicate exported class '{}'", dup_name),
                     )?;
                 }
 

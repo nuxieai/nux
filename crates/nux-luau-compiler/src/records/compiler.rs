@@ -24,6 +24,7 @@ use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
+use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 /// Zero-sized sentinel returned on fatal compile error.
 ///
@@ -61,7 +62,7 @@ pub struct Compiler<'a, 'enc> {
     pub names: &'a mut AstNameTable,
     pub exports: Exports,
     pub builtins_fold: bool,
-    pub builtins_fold_library_k: bool,
+    pub builtins_fold_library_k: DenseHashSet<AstName>,
     pub reg_top: u32,
     pub stack_size: u32,
     pub arg_count: usize,

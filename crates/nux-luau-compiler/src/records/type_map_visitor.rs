@@ -4,9 +4,10 @@ use crate::enums::global::Global;
 use crate::functions::is_matching_global::is_matching_global;
 use crate::functions::is_matching_global_member::is_matching_global_member;
 use crate::records::builtin_ast_types::BuiltinAstTypes;
-use crate::records::compile_options::HostVectorType;
+use crate::records::compile_options::{with_c_str_bytes, HostVectorType};
 use crate::type_aliases::library_member_type_callback::LibraryMemberTypeCallback;
 use alloc::vec::Vec;
+use nux_luau_ast::enums::ast_table_access::AstTableAccess;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_binary::{AstExprBinary, AstExprBinaryOp};
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
@@ -26,6 +27,7 @@ use nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion;
 use nux_luau_ast::records::ast_expr_unary::{AstExprUnary, AstExprUnaryOp};
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
+use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_stat::AstStat;
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
@@ -62,6 +64,7 @@ pub struct TypeMapVisitor<'a, 'enc> {
     pub(crate) builtin_types: &'a BuiltinAstTypes,
     pub(crate) builtin_calls: &'a DenseHashMap<*mut AstExprCall, i32>,
     pub(crate) globals: &'a DenseHashMap<AstName, Global>,
+    pub(crate) names: &'a AstNameTable,
     pub(crate) library_member_type_cb: LibraryMemberTypeCallback,
     pub(crate) bytecode: &'a mut BytecodeBuilder<'enc>,
 
@@ -83,6 +86,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
         builtin_types: &'a BuiltinAstTypes,
         builtin_calls: &'a DenseHashMap<*mut AstExprCall, i32>,
         globals: &'a DenseHashMap<AstName, Global>,
+        names: &'a AstNameTable,
         library_member_type_cb: LibraryMemberTypeCallback,
         bytecode: &'a mut BytecodeBuilder<'enc>,
     ) -> Self {
@@ -95,6 +99,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             builtin_types,
             builtin_calls,
             globals,
+            names,
             library_member_type_cb,
             bytecode,
             type_aliases: DenseHashMap::new(AstName::new()),
@@ -152,6 +157,9 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
         if ty.is_null() {
             return core::ptr::null();
         }
+        if self.builtin_types.builtin_primitive(ty).is_some() {
+            return ty;
+        }
 
         unsafe {
             if let Some(ref_node) = ast_node_as::<AstTypeReference>(ty as *mut AstNode).as_ref() {
@@ -191,6 +199,8 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             &self.type_aliases,
             self.host_vector_type,
             self.userdata_types,
+            self.builtin_types,
+            self.names,
             self.bytecode,
             &mut seen_aliases,
         );
@@ -215,6 +225,8 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             &self.type_aliases,
             self.host_vector_type,
             self.userdata_types,
+            self.builtin_types,
+            self.names,
             self.bytecode,
             &mut seen_aliases,
         );
@@ -293,7 +305,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
                 if let [arg] = *call_ref.args.as_slice() {
                     let func = call_ref.func;
 
-                    if is_matching_global(self.globals, func, c"ipairs".as_ptr()) {
+                    if is_matching_global(self.globals, self.names, func, "ipairs") {
                         if let Some(indexer) = self.try_get_table_indexer(arg) {
                             self.record_resolved_type_ast_local_ast_type(
                                 *var0,
@@ -304,7 +316,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
                                 indexer.result_type,
                             );
                         }
-                    } else if is_matching_global(self.globals, func, c"pairs".as_ptr()) {
+                    } else if is_matching_global(self.globals, self.names, func, "pairs") {
                         if let Some(indexer) = self.try_get_table_indexer(arg) {
                             self.record_resolved_type_ast_local_ast_type(*var0, indexer.index_type);
                             self.record_resolved_type_ast_local_ast_type(
@@ -363,6 +375,8 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             &self.type_aliases,
             self.host_vector_type,
             self.userdata_types,
+            self.builtin_types,
+            self.names,
             &mut *self.bytecode,
         );
         if !type_str.is_empty() {
@@ -458,7 +472,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
                     ast_node_as::<AstTypeTable>(type_ptr as *mut AstNode).as_ref()
                 {
                     for prop in table_ty.props.as_slice() {
-                        if prop.name.value == node.index.value {
+                        if prop.name == node.index && prop.access != AstTableAccess::Write {
                             self.record_resolved_type_ast_expr_ast_type(node_ptr, prop.r#type);
                             return false;
                         }
@@ -469,12 +483,10 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
 
         if let Some(&type_bc) = self.expr_types.find(&node.expr) {
             if type_bc == LBC_TYPE_VECTOR {
-                let is_xyz = node.index.operator_eq_c_char(c"X".as_ptr())
-                    || node.index.operator_eq_c_char(c"Y".as_ptr())
-                    || node.index.operator_eq_c_char(c"Z".as_ptr())
-                    || node.index.operator_eq_c_char(c"x".as_ptr())
-                    || node.index.operator_eq_c_char(c"y".as_ptr())
-                    || node.index.operator_eq_c_char(c"z".as_ptr());
+                let is_xyz = matches!(
+                    self.names.as_bytes(node.index),
+                    b"X" | b"Y" | b"Z" | b"x" | b"y" | b"z"
+                );
 
                 if is_xyz {
                     self.record_resolved_type_ast_expr_ast_type(
@@ -486,8 +498,8 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             }
         }
 
-        if is_matching_global_member(self.globals, node, c"vector".as_ptr(), c"zero".as_ptr())
-            || is_matching_global_member(self.globals, node, c"vector".as_ptr(), c"one".as_ptr())
+        if is_matching_global_member(self.globals, self.names, node, "vector", "zero")
+            || is_matching_global_member(self.globals, self.names, node, "vector", "one")
         {
             self.record_resolved_type_ast_expr_ast_type(
                 node_ptr,
@@ -500,7 +512,13 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             let raw_ty = unsafe {
                 ast_node_as::<AstExprGlobal>(node.expr as *mut AstNode)
                     .as_ref()
-                    .map(|object| library_member_type_cb(object.name.value, node.index.value))
+                    .map(|object| {
+                        with_c_str_bytes(self.names.as_bytes(object.name), |lib_ptr| {
+                            with_c_str_bytes(self.names.as_bytes(node.index), |mem_ptr| {
+                                library_member_type_cb(lib_ptr, mem_ptr)
+                            })
+                        })
+                    })
             };
             if let Some(raw_ty) = raw_ty {
                 let ty = LuauBytecodeType(raw_ty as u16);

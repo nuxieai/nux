@@ -1,5 +1,4 @@
 use crate::enums::type_constant_folding::Type;
-use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::functions::sref_compiler_alt_c::with_ast_array_bytes;
 use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
@@ -106,12 +105,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                             .exported_functions
                             .contains(&(*expr_local).local))
                 {
-                    let (cid, hash) = with_ast_name_bytes((*(*expr_local).local).name, |bytes| {
-                        (
-                            self.bytecode.add_constant_string_bytes(bytes),
-                            nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes(bytes) as u8,
-                        )
-                    });
+                    let bytes = self.names.as_bytes((*(*expr_local).local).name);
+                    let cid = self.bytecode.add_constant_string_bytes(bytes);
+                    let hash = nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes(bytes) as u8;
                     if cid < 0 {
                         return Err(self.abort_compile(
                             (*expr_local).base.base.location,

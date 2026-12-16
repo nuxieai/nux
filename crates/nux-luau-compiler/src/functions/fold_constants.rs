@@ -9,9 +9,11 @@ use crate::type_aliases::local_constant_change_log::LocalConstantChangeLog;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_local::AstLocal;
+use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
+use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fold_constants(
@@ -20,7 +22,7 @@ pub(crate) fn fold_constants(
     locals: &mut DenseHashMap<*mut AstLocal, Constant>,
     const_strings: &mut ConstStringPool<'_>,
     builtins: Option<&DenseHashMap<*mut AstExprCall, i32>>,
-    fold_library_k: bool,
+    fold_library_k: &DenseHashSet<AstName>,
     vector_double_precision: bool,
     library_member_constant_cb: LibraryMemberConstantCallback,
     root: *mut AstNode,

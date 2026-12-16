@@ -1,4 +1,3 @@
-use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes;
@@ -14,9 +13,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         unsafe {
             if self.can_import(expr) {
                 let name = (*expr).name;
-                let id0 = with_ast_name_bytes(name, |bytes| {
-                    self.bytecode.add_constant_string_bytes(bytes)
-                });
+                let id0 = self
+                    .bytecode
+                    .add_constant_string_bytes(self.names.as_bytes(name));
 
                 if id0 < 0 {
                     let location = (*expr).base.base.location;
@@ -40,12 +39,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
 
             let name = (*expr).name;
-            let (cid, hash) = with_ast_name_bytes(name, |bytes| {
-                (
-                    self.bytecode.add_constant_string_bytes(bytes),
-                    (bytecode_builder_get_string_hash_bytes(bytes) & 0xFF) as u8,
-                )
-            });
+            let bytes = self.names.as_bytes(name);
+            let cid = self.bytecode.add_constant_string_bytes(bytes);
+            let hash = (bytecode_builder_get_string_hash_bytes(bytes) & 0xFF) as u8;
 
             if cid < 0 {
                 let location = (*expr).base.base.location;

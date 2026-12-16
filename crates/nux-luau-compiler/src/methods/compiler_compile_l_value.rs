@@ -61,11 +61,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 if !expr.is_null() {
                     if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get() {
                         if let Some(class_local) = self.class_locals.find(&(*expr).name) {
-                            return Err(self.abort_compile((*expr).base.base.location, format_args!(
+                            let class_name = self.names.as_str_lossy((*expr).name).into_owned();
+                            let def_line = (**class_local).location.begin.line.saturating_add(1);
+                            return Err(self.abort_compile(
+                                (*expr).base.base.location,
+                                format_args!(
                                     "'{}' refers to a class and cannot be used as a variable name (defined on line {})",
-                                    core::ffi::CStr::from_ptr((*expr).name.value).to_string_lossy(),
-                                    (**class_local).location.begin.line.saturating_add(1)
-                                )));
+                                    class_name, def_line
+                                ),
+                            ));
                         }
                     }
                     LValue {

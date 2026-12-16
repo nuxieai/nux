@@ -29,11 +29,9 @@ impl Lexer<'_, '_> {
         };
 
         if self.read_names {
-            self.names
-                .get_or_add_with_type(slice.as_ptr() as *const core::ffi::c_char, slice.len())
+            self.names.get_or_add_with_type_bytes(slice)
         } else {
-            self.names
-                .get_with_type(slice.as_ptr() as *const core::ffi::c_char, slice.len())
+            self.names.get_with_type_bytes(slice)
         }
     }
 }

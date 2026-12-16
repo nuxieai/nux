@@ -7,10 +7,10 @@
 //! `as_codepoint()` helpers.
 
 use crate::functions::find_confusable::find_confusable;
-use crate::records::lexeme::{Lexeme, Type};
+use crate::records::ast_name_table::AstNameTable;
+use crate::records::lexeme::{Lexeme, LexemeData, Type};
 use alloc::format;
 use alloc::string::String;
-use core::ffi::CStr;
 
 #[allow(non_upper_case_globals)]
 const kReserved: [&str; 21] = [
@@ -21,9 +21,9 @@ const kReserved: [&str; 21] = [
 impl Lexeme {
     #[allow(non_snake_case)]
     #[allow(clippy::inherent_to_string)]
-    pub fn to_string(&self, source: &[u8]) -> String {
+    pub fn to_string(&self, source: &[u8], names: &AstNameTable) -> String {
         // Extract the payload matching `self.r#type` via `LexemeData`'s typed
-        // accessors; mismatched variants return None / null / 0.
+        // accessors; mismatched variants return None / AstName::NONE / 0.
         let data_str = |fallback: &str, wrap: &dyn Fn(&str) -> String| -> String {
             if let Some(bytes) = self.data_bytes(source) {
                 // String and name lexemes may hold any byte (escapes such as
@@ -36,12 +36,9 @@ impl Lexeme {
         };
 
         let name_str = |fallback: &str| -> String {
-            let ptr = self.data.as_name();
-            if !ptr.is_null() {
-                let s = unsafe { CStr::from_ptr(ptr).to_string_lossy() };
-                format!("'{}'", s)
-            } else {
-                String::from(fallback)
+            match self.data {
+                LexemeData::Name(name) => format!("'{}'", names.as_str_lossy(name)),
+                _ => String::from(fallback),
             }
         };
 

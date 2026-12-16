@@ -8,7 +8,7 @@ use crate::records::parser::Parser;
 fn parser_parse_captures_lexemes_independently_of_comment_locations() {
     let source = "-- note\nlocal value = 42";
     let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new(&mut allocator);
+    let mut names = AstNameTable::new();
     let result = Parser::parse(
         source,
         source.len(),
@@ -37,7 +37,7 @@ fn parser_parse_captures_lexemes_independently_of_comment_locations() {
 fn parser_parse_fatal_result_defaults_lexemes_empty() {
     let source = "local =\n".repeat(200);
     let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new(&mut allocator);
+    let mut names = AstNameTable::new();
     let result = Parser::parse(
         &source,
         source.len(),

@@ -17,7 +17,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         if self.upvals.len() >= K_MAX_UPVALUE_COUNT {
             let local_ref = unsafe { &*local };
-            let name = unsafe { core::ffi::CStr::from_ptr(local_ref.name.value) }.to_string_lossy();
+            let name = self.names.as_str_lossy(local_ref.name).into_owned();
             return Err(self.abort_compile(
                 local_ref.location,
                 format_args!(

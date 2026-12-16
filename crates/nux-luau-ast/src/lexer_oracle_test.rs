@@ -6,7 +6,6 @@
 
 #![cfg(test)]
 
-use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::lexeme::Type;
 use crate::records::lexer::Lexer;
@@ -40,8 +39,7 @@ fn hex(bytes: &[u8]) -> String {
 /// Tokenize `fixture` and produce the same `<type>|<bL>|<bC>|<eL>|<eC>|<hex>`
 /// dump the C++ oracle emits.
 fn dump(fixture: &[u8]) -> String {
-    let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new(&mut allocator);
+    let mut names = AstNameTable::new();
     let mut lexer = Lexer::new(fixture, &mut names, Position { line: 0, column: 0 });
 
     let mut out = String::new();
@@ -63,9 +61,9 @@ fn dump(fixture: &[u8]) -> String {
                 .expect("data lexeme must have in-bounds byte slice");
             out.push_str(&hex(bytes));
         } else if is_name_type(t) {
-            let ptr = lex.data.as_name();
-            if !ptr.is_null() {
-                let bytes = unsafe { core::ffi::CStr::from_ptr(ptr).to_bytes() };
+            let name = lex.data.as_name();
+            if !name.is_empty() {
+                let bytes = lexer.names().as_bytes(name);
                 out.push_str(&hex(bytes));
             }
         }

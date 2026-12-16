@@ -92,10 +92,10 @@ impl<'src, 'names> Parser<'src, 'names> {
             .map(|f| f.resume_position)
             .unwrap_or(Position { line: 0, column: 0 });
 
-        let name_self = names.get_or_add_c_str(c"self".as_ptr());
-        let name_number = names.get_or_add_c_str(c"number".as_ptr());
-        let name_error = names.get_or_add_c_str(c"%error-id%".as_ptr());
-        let name_nil = names.get_or_add_c_str(c"nil".as_ptr());
+        let name_self = names.get_or_add_str("self");
+        let name_number = names.get_or_add_str("number");
+        let name_error = names.get_or_add_str(K_PARSE_NAME_ERROR);
+        let name_nil = names.get_or_add_str("nil");
 
         let mut parser = Parser {
             options: options.clone(),

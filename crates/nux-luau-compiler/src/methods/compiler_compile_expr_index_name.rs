@@ -1,4 +1,3 @@
-use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
@@ -43,16 +42,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 && !(nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
                     && self.class_locals.contains(&(*import_root).name))
             {
-                let id0 = with_ast_name_bytes((*import_root).name, |bytes| {
-                    self.bytecode.add_constant_string_bytes(bytes)
-                });
-                let id1 = with_ast_name_bytes((*import1).index, |bytes| {
-                    self.bytecode.add_constant_string_bytes(bytes)
-                });
+                let id0 = self
+                    .bytecode
+                    .add_constant_string_bytes(self.names.as_bytes((*import_root).name));
+                let id1 = self
+                    .bytecode
+                    .add_constant_string_bytes(self.names.as_bytes((*import1).index));
                 let id2 = if !import2.is_null() {
-                    with_ast_name_bytes((*import2).index, |bytes| {
-                        self.bytecode.add_constant_string_bytes(bytes)
-                    })
+                    self.bytecode
+                        .add_constant_string_bytes(self.names.as_bytes((*import2).index))
                 } else {
                     -1
                 };
@@ -70,7 +68,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     if (0..32768).contains(&cid) {
                         self.bytecode
                             .emit_ad(LuauOpcode::LOP_GETIMPORT, target, cid as i16);
-                        self.bytecode.emit_aux(iid as u32);
+                        self.bytecode.emit_aux(iid);
                         return Ok(());
                     }
                 }
@@ -91,12 +89,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             };
 
             self.set_debug_line_location(&expr_ref.index_location);
-            let (cid, hash) = with_ast_name_bytes(expr_ref.index, |bytes| {
-                (
-                    self.bytecode.add_constant_string_bytes(bytes),
-                    bytecode_builder_get_string_hash_bytes(bytes) as u8,
-                )
-            });
+            let bytes = self.names.as_bytes(expr_ref.index);
+            let cid = self.bytecode.add_constant_string_bytes(bytes);
+            let hash = bytecode_builder_get_string_hash_bytes(bytes) as u8;
             if cid < 0 {
                 return Err(self.abort_compile(
                     expr_ref.base.base.location,

@@ -1,15 +1,8 @@
 use crate::records::builtin::Builtin;
-use core::ffi::CStr;
-use nux_luau_ast::records::ast_name::AstName;
+use nux_luau_ast::records::ast_name_table::AstNameTable;
 
 impl Builtin {
-    pub fn is_global(&self, name: &str) -> bool {
-        if self.object != AstName::default() || self.method.value.is_null() {
-            return false;
-        }
-        unsafe {
-            let method_bytes = CStr::from_ptr(self.method.value).to_bytes();
-            method_bytes == name.as_bytes()
-        }
+    pub fn is_global(&self, names: &AstNameTable, name: &str) -> bool {
+        self.object.is_empty() && names.eq_str(self.method, name)
     }
 }

@@ -18,7 +18,10 @@ impl Parser<'_, '_> {
         let attributes: AstArray<*mut AstAttr> = p.parse_attributes(true)?;
 
         if p.lexer.current().r#type != Type::ReservedFunction {
-            let current_str = p.lexer.current().to_string(p.lexer.source());
+            let current_str = p
+                .lexer
+                .current()
+                .to_string(p.lexer.source(), p.lexer.names());
             return Ok(p.report_expr_error(
                 start,
                 AstArray::default(),

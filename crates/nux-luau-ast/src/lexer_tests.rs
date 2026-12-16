@@ -14,8 +14,6 @@
 #![cfg(test)]
 #![allow(non_snake_case)]
 
-use core::ffi::CStr;
-
 use crate::enums::type_lexer::Type;
 use crate::functions::find_confusable::find_confusable;
 use crate::records::allocator::Allocator;
@@ -29,8 +27,7 @@ use crate::records::position::Position;
 
 /// Set up a lexer directly over `input` (no NUL terminator needed) and run `f`.
 fn with_lexer<R>(input: &[u8], f: impl FnOnce(&mut Lexer<'_, '_>) -> R) -> R {
-    let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new(&mut allocator);
+    let mut names = AstNameTable::new();
     let mut lexer = Lexer::new(input, &mut names, Position { line: 0, column: 0 });
     f(&mut lexer)
 }
@@ -54,14 +51,8 @@ fn ch(c: u8) -> Type {
 }
 
 /// The interned name of a `Name`/reserved lexeme (`Lexeme::name` in C++).
-fn name_str(lx: &Lexeme) -> String {
-    let ptr = lx.data.as_name();
-    if ptr.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned()
+fn name_str(lx: &Lexeme, names: &AstNameTable) -> String {
+    names.as_str_lossy(lx.data.as_name()).into_owned()
 }
 
 /// The raw payload bytes of a data-bearing lexeme (`std::string(lexeme.data,
@@ -145,15 +136,15 @@ fn lookahead() {
 
         let cur = *lexer.current();
         assert_eq!(cur.r#type, Type::Name);
-        assert_eq!(name_str(&cur), "foo");
+        assert_eq!(name_str(&cur, lexer.names()), "foo");
         let la = lexer.lookahead();
         assert_eq!(la.r#type, Type::Name);
-        assert_eq!(name_str(&la), "bar");
+        assert_eq!(name_str(&la, lexer.names()), "bar");
 
         lexer.next();
         let cur = *lexer.current();
         assert_eq!(cur.r#type, Type::Name);
-        assert_eq!(name_str(&cur), "bar");
+        assert_eq!(name_str(&cur, lexer.names()), "bar");
         assert_eq!(lexer.lookahead().r#type, ch(b':'));
 
         lexer.next();
@@ -192,24 +183,24 @@ fn string_interpolation_full() {
         let src = lexer.source();
         let interp_begin = *lexer.next();
         assert_eq!(interp_begin.r#type, Type::InterpStringBegin);
-        assert_eq!(interp_begin.to_string(src), "`foo {");
+        assert_eq!(interp_begin.to_string(src, lexer.names()), "`foo {");
 
         let quote1 = *lexer.next();
         assert_eq!(quote1.r#type, Type::QuotedString);
-        assert_eq!(quote1.to_string(src), "\"bar\"");
+        assert_eq!(quote1.to_string(src, lexer.names()), "\"bar\"");
 
         let interp_mid = *lexer.next();
         assert_eq!(interp_mid.r#type, Type::InterpStringMid);
-        assert_eq!(interp_mid.to_string(src), "} {");
+        assert_eq!(interp_mid.to_string(src, lexer.names()), "} {");
         assert_eq!(interp_mid.location.begin.column, 11);
 
         let quote2 = *lexer.next();
         assert_eq!(quote2.r#type, Type::QuotedString);
-        assert_eq!(quote2.to_string(src), "\"baz\"");
+        assert_eq!(quote2.to_string(src, lexer.names()), "\"baz\"");
 
         let interp_end = *lexer.next();
         assert_eq!(interp_end.r#type, Type::InterpStringEnd);
-        assert_eq!(interp_end.to_string(src), "} end`");
+        assert_eq!(interp_end.to_string(src, lexer.names()), "} end`");
         assert_eq!(interp_end.location.begin.column, 19);
     });
 }
@@ -412,7 +403,7 @@ fn parse_bytes_preserves_non_utf8_string_and_interp_escapes() {
     {
         let src = br#""\255\xfe\128""#;
         let mut allocator = Allocator::allocator();
-        let mut names = AstNameTable::new(&mut allocator);
+        let mut names = AstNameTable::new();
         let mut parser =
             Parser::new_bytes(src, &mut names, &mut allocator, ParseOptions::default());
         let arr = parser
@@ -426,7 +417,7 @@ fn parse_bytes_preserves_non_utf8_string_and_interp_escapes() {
     {
         let src = br#"`pre\255\xfepost`"#;
         let mut allocator = Allocator::allocator();
-        let mut names = AstNameTable::new(&mut allocator);
+        let mut names = AstNameTable::new();
         let mut parser =
             Parser::new_bytes(src, &mut names, &mut allocator, ParseOptions::default());
         let arr = parser
@@ -440,7 +431,7 @@ fn parse_bytes_preserves_non_utf8_string_and_interp_escapes() {
     {
         let src = b"[[\r\n\xff\xfe\r\nend]]";
         let mut allocator = Allocator::allocator();
-        let mut names = AstNameTable::new(&mut allocator);
+        let mut names = AstNameTable::new();
         let mut parser =
             Parser::new_bytes(src, &mut names, &mut allocator, ParseOptions::default());
         let arr = parser
@@ -453,7 +444,7 @@ fn parse_bytes_preserves_non_utf8_string_and_interp_escapes() {
     // Full Parser::parse_bytes with quoted, interpolated, raw non-UTF-8 strings, and underscored numbers
     let src = b"return \"\\255\\xfe\\128\", `pre\\255{1_000}post\\xfe`, [[\r\n\xff\xfe]]";
     let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new(&mut allocator);
+    let mut names = AstNameTable::new();
     let result = Parser::parse_bytes(
         src,
         src.len(),
@@ -488,13 +479,14 @@ fn lexeme_offset_zero_and_confusable_lookup_are_safe() {
         assert_eq!(num.r#type, Type::Number);
         assert_eq!(num.data.as_data_offset(), Some(0));
         assert_eq!(num.data_bytes(src), Some(b"123".as_slice()));
-        assert_eq!(num.to_string(src), "'123'");
+        assert_eq!(num.to_string(src, lexer.names()), "'123'");
     });
 
     // Synthetic lexeme (LexemeData::None) uses fallback labels.
+    let empty_names = AstNameTable::new();
     let synthetic = Lexeme::new(Location::default(), Type::QuotedString);
     assert_eq!(synthetic.data_bytes(b"anything"), None);
-    assert_eq!(synthetic.to_string(b""), "string");
+    assert_eq!(synthetic.to_string(b"", &empty_names), "string");
 
     // Confusable lookup returns safe Option<&'static str>.
     assert_eq!(find_confusable(0x2024), Some("."));
@@ -503,7 +495,7 @@ fn lexeme_offset_zero_and_confusable_lookup_are_safe() {
     // Direct method callback to Parser::run_parse must compile and work without a wrapper closure.
     let src = "return 1";
     let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new(&mut allocator);
+    let mut names = AstNameTable::new();
     let parsed = Parser::run_parse(
         src,
         src.len(),
@@ -514,4 +506,42 @@ fn lexeme_offset_zero_and_confusable_lookup_are_safe() {
     );
     assert!(parsed.errors.is_empty());
     assert!(!parsed.root.is_null());
+}
+
+#[test]
+fn lexeme_name_and_attribute_to_string_match_empty_and_missing_semantics() {
+    // Bare '@' has LexemeData::Name(AstName::NONE) -> formats as "''".
+    with_lexer(b"@ ", |lexer| {
+        let src = lexer.source();
+        let attr = *lexer.next();
+        assert_eq!(attr.r#type, Type::Attribute);
+        assert!(attr.data.as_name().is_empty());
+        assert_eq!(attr.to_string(src, lexer.names()), "''");
+    });
+
+    // When read_names is false, an uninterned identifier / attribute carries LexemeData::None.
+    with_lexer(b"fresh_ident @fresh_attr", |lexer| {
+        lexer.set_read_names(false);
+        let src = lexer.source();
+        let ident = *lexer.next();
+        assert_eq!(ident.r#type, Type::Name);
+        assert!(ident.data.as_name().is_empty());
+        assert_eq!(ident.to_string(src, lexer.names()), "identifier");
+
+        let attr = *lexer.next();
+        assert_eq!(attr.r#type, Type::Attribute);
+        assert!(attr.data.as_name().is_empty());
+        assert_eq!(attr.to_string(src, lexer.names()), "attribute");
+    });
+
+    // Synthetic Name / Attribute lexemes use their fallback labels.
+    let names = AstNameTable::new();
+    assert_eq!(
+        Lexeme::new(Location::default(), Type::Name).to_string(b"", &names),
+        "identifier"
+    );
+    assert_eq!(
+        Lexeme::new(Location::default(), Type::Attribute).to_string(b"", &names),
+        "attribute"
+    );
 }

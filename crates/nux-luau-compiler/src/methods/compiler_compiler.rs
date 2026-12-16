@@ -9,6 +9,7 @@ use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::location::Location;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
+use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     #[allow(clippy::self_named_constructors)]
@@ -22,7 +23,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             .as_deref()
             .map(|s| lookup_ast_name(names, s))
             .unwrap_or_default();
-        let export_name = names.get_or_add_c_str(c"__EXP".as_ptr());
+        let export_name = names.get_or_add_str("__EXP");
 
         let mut compiler = Compiler {
             error: None,
@@ -59,7 +60,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 true,
             )),
             builtins_fold: false,
-            builtins_fold_library_k: false,
+            builtins_fold_library_k: DenseHashSet::new(AstName::default()),
             reg_top: 0,
             stack_size: 0,
             arg_count: 0,

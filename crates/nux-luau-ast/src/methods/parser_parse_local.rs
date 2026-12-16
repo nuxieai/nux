@@ -86,7 +86,10 @@ impl Parser<'_, '_> {
         } else {
             if attributes.size != 0 {
                 let loc = self.lexer.current().location;
-                let current_str = self.lexer.current().to_string(self.lexer.source());
+                let current_str = self
+                    .lexer
+                    .current()
+                    .to_string(self.lexer.source(), self.lexer.names());
                 return Ok(self.report_stat_error(
                     loc,
                     AstArray {

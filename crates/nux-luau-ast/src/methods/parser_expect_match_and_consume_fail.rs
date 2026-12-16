@@ -14,11 +14,12 @@ impl Parser<'_, '_> {
             begin: &MatchLexeme,
             extra: Option<&str>,
         ) -> Result<(), crate::records::parser::ParseAbort> {
-            let type_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), type_).to_string(&[]);
-            let match_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), begin.type_).to_string(&[]);
+            let type_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), type_).to_string(&[], self.lexer.names());
+            let match_string = Lexeme::new(Location::new(Position::new(0, 0), Position::new(0, 0)), begin.type_).to_string(&[], self.lexer.names());
 
             let source = self.lexer.source();
-            let current_lexeme = self.lexer.current();
+            let current_lexeme = *self.lexer.current();
+            let current_str = current_lexeme.to_string(source, self.lexer.names());
             let extra_str = extra.unwrap_or("");
 
             if current_lexeme.location.begin.line == begin.position.line {
@@ -29,7 +30,7 @@ impl Parser<'_, '_> {
                         type_string,
                         match_string,
                         begin.position.column.saturating_add(1),
-                        current_lexeme.to_string(source),
+                        current_str,
                         extra_str
                     ),
                 )?;
@@ -41,7 +42,7 @@ impl Parser<'_, '_> {
                         type_string,
                         match_string,
                         begin.position.line.saturating_add(1),
-                        current_lexeme.to_string(source),
+                        current_str,
                         extra_str
                     ),
                 )?;

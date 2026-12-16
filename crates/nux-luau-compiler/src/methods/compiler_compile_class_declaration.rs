@@ -51,29 +51,26 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             // class constant dumped `(props: 0, methods: 0)`.
             let mut shape = nux_luau_bytecode::records::class_shape::ClassShape::default();
             let class_name = (*(*decl).name).name;
-            let class_name_cid =
-                crate::functions::sref_compiler::with_ast_name_bytes(class_name, |bytes| {
-                    self.bytecode.add_constant_string_bytes(bytes)
-                });
+            let class_name_cid = self
+                .bytecode
+                .add_constant_string_bytes(self.names.as_bytes(class_name));
             self.check_constant(class_name_cid, &(*(*decl).name).location)?;
             shape.className = class_name_cid;
             let temp = self.alloc_reg(decl as *mut _, 1)?;
             for member in (*decl).members.as_slice() {
                 match member {
                     Variant2::V0(prop) => {
-                        let cid = crate::functions::sref_compiler::with_ast_name_bytes(
-                            prop.name,
-                            |bytes| self.bytecode.add_constant_string_bytes(bytes),
-                        );
+                        let cid = self
+                            .bytecode
+                            .add_constant_string_bytes(self.names.as_bytes(prop.name));
                         self.check_constant(cid, &prop.name_location)?;
                         shape.propertyNames.push(cid);
                     }
                     Variant2::V1(method) => {
                         self.compile_expr_function(method.function, temp)?;
-                        let cid = crate::functions::sref_compiler::with_ast_name_bytes(
-                            method.function_name,
-                            |bytes| self.bytecode.add_constant_string_bytes(bytes),
-                        );
+                        let cid = self
+                            .bytecode
+                            .add_constant_string_bytes(self.names.as_bytes(method.function_name));
                         self.check_constant(cid, &(*method.function).base.base.location)?;
                         shape.methodNames.push(cid);
                         self.bytecode

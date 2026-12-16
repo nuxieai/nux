@@ -7,9 +7,7 @@ use crate::records::ast_node::AstNode;
 #[allow(non_snake_case)]
 pub fn get_identifier(node: *mut AstExpr) -> AstName {
     if node.is_null() {
-        return AstName {
-            value: core::ptr::null(),
-        };
+        return AstName::new();
     }
 
     unsafe {
@@ -26,7 +24,5 @@ pub fn get_identifier(node: *mut AstExpr) -> AstName {
         }
     }
 
-    AstName {
-        value: core::ptr::null(),
-    }
+    AstName::new()
 }

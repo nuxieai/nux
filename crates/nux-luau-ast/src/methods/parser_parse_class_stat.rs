@@ -72,8 +72,10 @@ impl Parser<'_, '_> {
 
         let mut super_ = core::ptr::null_mut();
         if self.lexer.current().r#type == Type::Name
-            && AstName::ast_name_c_char(self.lexer.current().data.as_name())
-                .operator_eq_c_char(c"extends".as_ptr())
+            && self
+                .lexer
+                .names()
+                .eq_str(self.lexer.current().data.as_name(), "extends")
         {
             self.next_lexeme();
             super_ = self.parse_class_ref_expr()?;
@@ -90,8 +92,9 @@ impl Parser<'_, '_> {
         {
             let mut qualifier_location: Option<Location> = None;
             if p.lexer.current().r#type == Type::Name
-                && AstName::ast_name_c_char(p.lexer.current().data.as_name())
-                    .operator_eq_c_char(c"public".as_ptr())
+                && p.lexer
+                    .names()
+                    .eq_str(p.lexer.current().data.as_name(), "public")
             {
                 qualifier_location = Some(p.lexer.current().location);
                 p.next_lexeme();
@@ -111,28 +114,19 @@ impl Parser<'_, '_> {
                     prop_type = p.parse_type_bool(false)?;
                 }
 
-                unsafe {
-                    if !prop_name.name.value.is_null()
-                        && *prop_name.name.value == b'_' as core::ffi::c_char
-                        && *prop_name.name.value.add(1) == b'_' as core::ffi::c_char
-                    {
-                        p.report_location_c_char_item(
-                            prop_name.location,
-                            format_args!("Class properties cannot start with '__'"),
-                        )?;
-                    }
+                if p.lexer.names().as_bytes(prop_name.name).starts_with(b"__") {
+                    p.report_location_c_char_item(
+                        prop_name.location,
+                        format_args!("Class properties cannot start with '__'"),
+                    )?;
                 }
 
                 if class_member_namespace.contains(&prop_name.name) {
-                    unsafe {
-                        p.report_location_c_char_item(
-                            prop_name.location,
-                            format_args!(
-                                "Duplicate class member '{}'",
-                                core::ffi::CStr::from_ptr(prop_name.name.value).to_string_lossy()
-                            ),
-                        )?;
-                    }
+                    let dup_name = p.lexer.names().as_str_lossy(prop_name.name).into_owned();
+                    p.report_location_c_char_item(
+                        prop_name.location,
+                        format_args!("Duplicate class member '{}'", dup_name),
+                    )?;
                 } else {
                     class_member_namespace.insert(prop_name.name);
 
@@ -170,49 +164,61 @@ impl Parser<'_, '_> {
 
                 p.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
-                unsafe {
+                let first_arg_info = unsafe {
                     if (*body).args.size > 0 {
                         let first_arg = *(*body).args.data;
-                        if (*first_arg).name.operator_eq_c_char(c"self".as_ptr())
-                            && !(*first_arg).annotation.is_null()
-                        {
-                            p.report_location_c_char_item(
-                                (*(*first_arg).annotation).base.location,
-                                format_args!("The 'self' parameter cannot have a type annotation"),
-                            )?;
+                        if !(*first_arg).annotation.is_null() {
+                            Some(((*first_arg).name, (*(*first_arg).annotation).base.location))
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((first_arg_name, annot_loc)) = first_arg_info {
+                    if p.lexer.names().eq_str(first_arg_name, "self") {
+                        p.report_location_c_char_item(
+                            annot_loc,
+                            format_args!("The 'self' parameter cannot have a type annotation"),
+                        )?;
                     }
                 }
 
-                let name_str = unsafe {
-                    core::ffi::CStr::from_ptr(name.name.value)
-                        .to_str()
-                        .unwrap_or("")
-                };
-                if name_str.starts_with("__") {
-                    if EXPLICITLY_DISALLOWED_METAMETHODS.contains(&name_str) {
-                        p.report_location_c_char_item(
-                            name.location,
-                            format_args!("Classes cannot define '{}' as a metamethod", name_str),
-                        )?;
+                let bad_metamethod = p.lexer.names().as_str(name.name).and_then(|name_str| {
+                    if !name_str.starts_with("__") {
+                        None
+                    } else if EXPLICITLY_DISALLOWED_METAMETHODS.contains(&name_str) {
+                        Some((true, alloc::string::String::from(name_str)))
                     } else if !ALLOWED_METAMETHODS.contains(&name_str) {
+                        Some((false, alloc::string::String::from(name_str)))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((disallowed, name_owned)) = bad_metamethod {
+                    if disallowed {
                         p.report_location_c_char_item(
                             name.location,
-                            format_args!("Cannot use '{}' as a method name: names starting with '__' are reserved", name_str),
+                            format_args!("Classes cannot define '{}' as a metamethod", name_owned),
+                        )?;
+                    } else {
+                        p.report_location_c_char_item(
+                            name.location,
+                            format_args!(
+                                "Cannot use '{}' as a method name: names starting with '__' are reserved",
+                                name_owned
+                            ),
                         )?;
                     }
                 }
 
                 if class_member_namespace.contains(&name.name) {
-                    unsafe {
-                        p.report_location_c_char_item(
-                            name.location,
-                            format_args!(
-                                "Duplicate class member '{}'",
-                                core::ffi::CStr::from_ptr(name.name.value).to_string_lossy()
-                            ),
-                        )?;
-                    }
+                    let dup_name = p.lexer.names().as_str_lossy(name.name).into_owned();
+                    p.report_location_c_char_item(
+                        name.location,
+                        format_args!("Duplicate class member '{}'", dup_name),
+                    )?;
                 } else {
                     class_member_namespace.insert(name.name);
 
@@ -243,16 +249,17 @@ impl Parser<'_, '_> {
         p.expect_and_consume_type(Type::ReservedEnd, "class")?;
         let location = Location::new(start.begin, end.end);
 
+        let (name_local_loc, name_local_name) =
+            unsafe { ((*name_local).location, (*name_local).name) };
         if p.recursion_counter > 1 {
-            unsafe {
-                p.report_location_c_char_item(
-                    (*name_local).location,
-                    format_args!(
-                        "Cannot declare class '{}' inside another statement or expression",
-                        core::ffi::CStr::from_ptr((*name_local).name.value).to_string_lossy()
-                    ),
-                )?;
-            }
+            let cls_name = p.lexer.names().as_str_lossy(name_local_name).into_owned();
+            p.report_location_c_char_item(
+                name_local_loc,
+                format_args!(
+                    "Cannot declare class '{}' inside another statement or expression",
+                    cls_name
+                ),
+            )?;
         }
 
         let copied_declarations = p.copy_scratch(declarations);
@@ -264,21 +271,19 @@ impl Parser<'_, '_> {
             exported,
         ));
 
-        let name_local_name = unsafe { (*name_local).name };
         if p.classes_within_module.contains(&name_local_name) {
             let expressions = p.copy_initializer_list_t(&[]);
             let statements = p.copy_initializer_list_t(&[cls as *mut AstStat]);
-            unsafe {
-                return Ok(p.report_stat_error(
-                    (*name_local).location,
-                    expressions,
-                    statements,
-                    format_args!(
-                        "A class named '{}' has already been declared in this module",
-                        core::ffi::CStr::from_ptr(name_local_name.value).to_string_lossy()
-                    ),
-                )? as *mut AstStat);
-            }
+            let cls_name = p.lexer.names().as_str_lossy(name_local_name).into_owned();
+            return Ok(p.report_stat_error(
+                name_local_loc,
+                expressions,
+                statements,
+                format_args!(
+                    "A class named '{}' has already been declared in this module",
+                    cls_name
+                ),
+            )? as *mut AstStat);
         }
         p.classes_within_module.set(name_local_name, cls);
         Ok(cls as *mut AstStat)

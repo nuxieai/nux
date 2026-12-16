@@ -1,6 +1,7 @@
 //! Faithful port of Luau `Lexeme` (`Ast/include/Luau/Lexer.h`).
 
 pub use crate::enums::type_lexer::Type;
+use crate::records::ast_name::AstName;
 use crate::records::location::Location;
 
 /// `Lexeme::QuoteStyle` (`Ast/include/Luau/Lexer.h`) — the delimiter of a quoted
@@ -27,7 +28,7 @@ pub enum LexemeData {
     None,
     /// Byte offset into the lexer's source buffer (`&[u8]`).
     Data(u32),
-    Name(*const core::ffi::c_char),
+    Name(AstName),
     Codepoint(u32),
 }
 
@@ -41,10 +42,10 @@ impl LexemeData {
     }
 
     #[inline]
-    pub fn as_name(self) -> *const core::ffi::c_char {
+    pub fn as_name(self) -> AstName {
         match self {
-            Self::Name(p) => p,
-            _ => core::ptr::null(),
+            Self::Name(name) => name,
+            _ => AstName::NONE,
         }
     }
 

@@ -45,14 +45,7 @@ impl Parser<'_, '_> {
                 let current_name = current.data.as_name();
 
                 if nux_luau_common::FFlag::LuauExportValueSyntax.get()
-                    && unsafe {
-                        AstName::operator_eq_c_char(
-                            &AstName {
-                                value: current_name,
-                            },
-                            c"export".as_ptr(),
-                        )
-                    }
+                    && p.lexer.names().eq_str(current_name, "export")
                 {
                     let keyword_loc = current.location;
                     p.next_lexeme();
@@ -69,14 +62,7 @@ impl Parser<'_, '_> {
                         &attributes,
                         Some(cst_attr_lists),
                     )?
-                } else if unsafe {
-                    AstName::operator_eq_c_char(
-                        &AstName {
-                            value: current_name,
-                        },
-                        c"const".as_ptr(),
-                    )
-                } {
+                } else if p.lexer.names().eq_str(current_name, "const") {
                     let keyword_loc = current.location;
                     p.next_lexeme();
 
@@ -94,14 +80,7 @@ impl Parser<'_, '_> {
                         Some(cst_attr_lists),
                     )?
                 } else if p.options.allow_declaration_syntax
-                    && unsafe {
-                        AstName::operator_eq_c_char(
-                            &AstName {
-                                value: current_name,
-                            },
-                            c"declare".as_ptr(),
-                        )
-                    }
+                    && p.lexer.names().eq_str(current_name, "declare")
                 {
                     let expr = p.parse_primary_expr(true)?;
                     p.parse_declaration(&unsafe { (*expr).base.location }, &attributes)?
@@ -120,7 +99,7 @@ impl Parser<'_, '_> {
         let source = self.lexer.source();
         let current = self.lexer.current();
         let loc = current.location;
-        let current_str = current.to_string(source);
+        let current_str = current.to_string(source, self.lexer.names());
 
         self.report_stat_error(
             loc,

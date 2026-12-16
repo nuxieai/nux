@@ -147,31 +147,35 @@ fn compile_or_throw_inner(
         );
     }
 
-    if options.optimization_level >= 1
-        && (!compiler.names.get(c"getfenv".as_ptr()).value.is_null()
-            || !compiler.names.get(c"setfenv".as_ptr()).value.is_null())
-    {
-        let mut fenv_visitor =
-            FenvVisitor::fenv_visitor(&mut compiler.getfenv_used, &mut compiler.setfenv_used);
-        unsafe {
-            nux_luau_ast::visit::ast_stat_visit(root as *mut AstStat, &mut fenv_visitor);
+    if options.optimization_level >= 1 {
+        let getfenv_name = compiler.names.get_str("getfenv");
+        let setfenv_name = compiler.names.get_str("setfenv");
+        if !getfenv_name.is_empty() || !setfenv_name.is_empty() {
+            let mut fenv_visitor = FenvVisitor::fenv_visitor(
+                getfenv_name,
+                setfenv_name,
+                &mut compiler.getfenv_used,
+                &mut compiler.setfenv_used,
+            );
+            unsafe {
+                nux_luau_ast::visit::ast_stat_visit(root as *mut AstStat, &mut fenv_visitor);
+            }
         }
     }
 
     if options.optimization_level >= 2 && !compiler.getfenv_used && !compiler.setfenv_used {
         compiler.builtins_fold = true;
 
-        let math = compiler.names.get(c"math".as_ptr());
-        if !math.value.is_null() && get_global_state(&compiler.globals, math) == Global::Default {
-            compiler.builtins_fold_library_k = true;
-        } else {
+        let math = compiler.names.get_str("math");
+        if !math.is_empty() && get_global_state(&compiler.globals, math) == Global::Default {
+            compiler.builtins_fold_library_k.insert(math);
+        }
+        if options.library_member_constant_cb.is_some() {
             for lib_name in options.libraries_with_known_members.iter() {
                 let name = lookup_ast_name(compiler.names, lib_name);
-                if !name.value.is_null()
-                    && get_global_state(&compiler.globals, name) == Global::Default
+                if !name.is_empty() && get_global_state(&compiler.globals, name) == Global::Default
                 {
-                    compiler.builtins_fold_library_k = true;
-                    break;
+                    compiler.builtins_fold_library_k.insert(name);
                 }
             }
         }
@@ -199,7 +203,7 @@ fn compile_or_throw_inner(
             &mut compiler.locstants,
             &mut compiler.const_strings,
             compiler.builtins_fold.then_some(&compiler.builtins),
-            compiler.builtins_fold_library_k,
+            &compiler.builtins_fold_library_k,
             options.vector_precision == 1,
             options.library_member_constant_cb,
             root_node,
@@ -209,13 +213,13 @@ fn compile_or_throw_inner(
             None,
         )?;
 
-        predict_table_shapes(&mut compiler.table_shapes, root_node);
+        predict_table_shapes(&mut compiler.table_shapes, root_node, compiler.names);
     }
 
     if !options.userdata_types.is_empty() {
         for ud_name in options.userdata_types.iter() {
             let name = lookup_ast_name(compiler.names, ud_name);
-            if !name.value.is_null() {
+            if !name.is_empty() {
                 let tag = compiler.bytecode.add_userdata_type(ud_name) as u8;
                 compiler.userdata_types.set(name, tag);
             }
@@ -245,6 +249,7 @@ fn compile_or_throw_inner(
             &compiler.builtin_types,
             &compiler.builtins,
             &compiler.globals,
+            compiler.names,
             options.library_member_type_cb,
             compiler.bytecode,
         );

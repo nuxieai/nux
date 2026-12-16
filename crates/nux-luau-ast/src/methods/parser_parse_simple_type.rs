@@ -169,7 +169,7 @@ impl Parser<'_, '_> {
             name = self.parse_index_name("field name", &prefix_point_position)?;
         } else if self.lexer.current().r#type == Type::Dot3 {
             self.report_unexpected_dot3_after_type_name()?;
-        } else if name.name.operator_eq_c_char(c"typeof".as_ptr()) {
+        } else if self.lexer.names().eq_str(name.name, "typeof") {
             return self.parse_simple_type_typeof(start);
         }
 
@@ -365,7 +365,10 @@ impl Parser<'_, '_> {
         let ast_error_location = Location::new(self.lexer.previous_location().end, start.begin);
         // The parse error includes the next lexeme to make it easier to display where the error is.
         let parse_error_location = Location::new(self.lexer.previous_location().end, start.end);
-        let current_str = self.lexer.current().to_string(self.lexer.source());
+        let current_str = self
+            .lexer
+            .current()
+            .to_string(self.lexer.source(), self.lexer.names());
         Ok(AstTypeOrPack {
             r#type: self.report_missing_type_error(
                 parse_error_location,

@@ -37,7 +37,7 @@ pub fn compile_or_throw_bytecode_builder_string_compile_options_parse_options(
     parse_options: &ParseOptions,
 ) -> Result<(), CompileOrThrowError> {
     let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new(&mut allocator);
+    let mut names = AstNameTable::new();
     let result = Parser::parse(
         source,
         source.len(),

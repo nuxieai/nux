@@ -25,11 +25,11 @@ impl Parser<'_, '_> {
             && self.lexer.lookahead().r#type != Type(':' as i32)
         {
             let current_name = self.lexer.current().data.as_name();
-            if AstName::ast_name_c_char(current_name).operator_eq_c_char(c"read".as_ptr()) {
+            if self.lexer.names().eq_str(current_name, "read") {
                 let loc = Some(self.lexer.current().location);
                 self.next_lexeme();
                 return (AstTableAccess::Read, loc);
-            } else if AstName::ast_name_c_char(current_name).operator_eq_c_char(c"write".as_ptr()) {
+            } else if self.lexer.names().eq_str(current_name, "write") {
                 let loc = Some(self.lexer.current().location);
                 self.next_lexeme();
                 return (AstTableAccess::Write, loc);
@@ -155,10 +155,14 @@ impl Parser<'_, '_> {
         }
 
         if let Some(chars_unwrapped) = chars.filter(|_| !contains_null) {
+            let prop_bytes: alloc::vec::Vec<u8> = chars_unwrapped
+                .as_slice()
+                .iter()
+                .map(|&ch| ch as u8)
+                .collect();
+            let prop_name = self.lexer.names.get_or_add_bytes(&prop_bytes);
             self.scratch_table_type_props.push(AstTableProp {
-                name: AstName {
-                    value: chars_unwrapped.data,
-                },
+                name: prop_name,
                 location: begin.location,
                 r#type,
                 access,

@@ -82,7 +82,7 @@ impl Parser<'_, '_> {
         let invalid_first_param = match p.scratch_first(args) {
             None => true,
             Some(first) => {
-                first.name.name.operator_ne_c_char(c"self".as_ptr()) || !first.annotation.is_null()
+                !p.lexer.names().eq_str(first.name.name, "self") || !first.annotation.is_null()
             }
         };
         if invalid_first_param {

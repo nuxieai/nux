@@ -49,11 +49,7 @@ impl Parser<'_, '_> {
         let equals_position = self.lexer.current().location.begin;
         self.expect_and_consume_char('=', "table field")?;
 
-        let len = unsafe { core::ffi::CStr::from_ptr(name.name.value).to_bytes().len() };
-        let name_string = AstArray {
-            data: name.name.value as *mut core::ffi::c_char,
-            size: len,
-        };
+        let name_string = self.copy_ast_name_bytes(name.name);
 
         let key = self.alloc(
             crate::methods::ast_expr_constant_string_ast_expr_constant_string::ast_expr_constant_string_ast_expr_constant_string(

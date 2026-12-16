@@ -570,7 +570,7 @@ mod tests {
     #[test]
     fn scratch_guard_truncates_across_nesting_early_return_and_abort() {
         let mut allocator = Allocator::allocator();
-        let mut names = AstNameTable::new(&mut allocator);
+        let mut names = AstNameTable::new();
         let mut parser = Parser::new("", &mut names, &mut allocator, ParseOptions::default());
 
         {
@@ -657,7 +657,7 @@ declare function f(a, b: number)
 
         for store_cst_data in [false, true] {
             let mut allocator = Allocator::allocator();
-            let mut names = AstNameTable::new(&mut allocator);
+            let mut names = AstNameTable::new();
             let options = ParseOptions {
                 store_cst_data,
                 allow_declaration_syntax: true,
@@ -676,7 +676,7 @@ declare function f(a, b: number)
 
         for store_cst_data in [false, true] {
             let mut allocator = Allocator::allocator();
-            let mut names = AstNameTable::new(&mut allocator);
+            let mut names = AstNameTable::new();
             let options = ParseOptions {
                 store_cst_data,
                 allow_declaration_syntax: true,
@@ -698,7 +698,7 @@ declare function f(a, b: number)
         // Fatal ParseAbort via deep recursion inside nested tables/types must also unwind cleanly.
         let deep = format!("local x = {}{}", "{".repeat(1200), "}".repeat(1200));
         let mut allocator = Allocator::allocator();
-        let mut names = AstNameTable::new(&mut allocator);
+        let mut names = AstNameTable::new();
         let options = ParseOptions {
             store_cst_data: true,
             ..Default::default()
@@ -730,7 +730,7 @@ declare function f(a, b: number)
 
                 for store_cst_data in [false, true] {
                     let mut allocator = Allocator::allocator();
-                    let mut names = AstNameTable::new(&mut allocator);
+                    let mut names = AstNameTable::new();
                     let options = ParseOptions {
                         store_cst_data,
                         ..Default::default()
@@ -756,7 +756,7 @@ declare function f(a, b: number)
 
                 for store_cst_data in [false, true] {
                     let mut allocator = Allocator::allocator();
-                    let mut names = AstNameTable::new(&mut allocator);
+                    let mut names = AstNameTable::new();
                     let options = ParseOptions {
                         store_cst_data,
                         ..Default::default()

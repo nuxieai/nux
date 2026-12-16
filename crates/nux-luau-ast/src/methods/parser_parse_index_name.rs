@@ -22,9 +22,7 @@ impl Parser<'_, '_> {
             && current.location.begin.line == previous.line
         {
             let result = Name {
-                name: AstName {
-                    value: current.data.as_name(),
-                },
+                name: current.data.as_name(),
                 location: current.location,
             };
 
