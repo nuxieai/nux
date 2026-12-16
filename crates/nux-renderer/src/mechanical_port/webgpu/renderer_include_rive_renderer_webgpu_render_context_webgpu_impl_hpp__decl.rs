@@ -192,6 +192,7 @@ pub(crate) struct RenderContextWebGPUImpl {
     pub(crate) m_featherAtlasTexture: ManuallyDrop<WagyuTexture>,
     pub(crate) m_featherAtlasTextureView: ManuallyDrop<TextureView>,
     pub(crate) m_drawPipelines: ManuallyDrop<BTreeMap<u64, DrawPipeline>>,
+    pub(crate) m_wgslShaderModules: ManuallyDrop<BTreeMap<usize, ShaderModule>>,
     pub(crate) m_imageSamplers: ManuallyDrop<[Sampler; ImageSampler::MAX_SAMPLER_PERMUTATIONS]>,
     pub(crate) m_samplerBindings: ManuallyDrop<BindGroup>,
     pub(crate) m_emptyBindingsLayout: ManuallyDrop<BindGroupLayout>,
@@ -378,6 +379,7 @@ impl Drop for RenderContextWebGPUImpl {
             ManuallyDrop::drop(&mut self.m_samplerBindings);
             dropArrayReverse(&mut self.m_imageSamplers);
             ManuallyDrop::drop(&mut self.m_drawPipelines);
+            ManuallyDrop::drop(&mut self.m_wgslShaderModules);
             ManuallyDrop::drop(&mut self.m_featherAtlasTextureView);
             ManuallyDrop::drop(&mut self.m_featherAtlasTexture);
             ManuallyDrop::drop(&mut self.m_featherAtlasPipeline);
