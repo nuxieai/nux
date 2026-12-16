@@ -1202,26 +1202,21 @@ fn next_atomic_backing_allocation(
     if required == 0 {
         return (current_allocated != 0).then_some(0);
     }
-    if required <= current_allocated && required.saturating_mul(4) >= current_allocated {
+    // Retain the high-water allocation across mixed-size render targets (for
+    // example, an offscreen canvas rendered alongside a HiDPI swapchain in the
+    // same frame) instead of shrinking and reallocating tens of megabytes of
+    // storage buffers every frame. Zero-size teardown above still frees VRAM.
+    if required <= current_allocated {
         return None;
     }
     let aligned_limit = max_allocation & !4095;
-    let target = if required > current_allocated {
-        let with_headroom = required
-            .saturating_add(required / 4)
-            .next_multiple_of(4096);
-        if aligned_limit >= required {
-            with_headroom.min(aligned_limit)
-        } else {
-            required
-        }
+    let with_headroom = required
+        .saturating_add(required / 4)
+        .next_multiple_of(4096);
+    let target = if aligned_limit >= required {
+        with_headroom.min(aligned_limit)
     } else {
-        let shrunk = required.next_multiple_of(4096);
-        if aligned_limit >= required {
-            shrunk.min(aligned_limit)
-        } else {
-            required
-        }
+        required
     };
     Some(target.max(required))
 }
@@ -1371,6 +1366,7 @@ pub(crate) fn newContext(
         m_featherAtlasTexture: std::mem::ManuallyDrop::new(WagyuTexture::default()),
         m_featherAtlasTextureView: std::mem::ManuallyDrop::new(TextureView::default()),
         m_drawPipelines: std::mem::ManuallyDrop::new(Default::default()),
+        m_wgslShaderModules: std::mem::ManuallyDrop::new(Default::default()),
         m_imageSamplers: std::mem::ManuallyDrop::new(std::array::from_fn(|_| Sampler::default())),
         m_samplerBindings: std::mem::ManuallyDrop::new(BindGroup::default()),
         m_emptyBindingsLayout: std::mem::ManuallyDrop::new(BindGroupLayout::default()),
@@ -1659,8 +1655,8 @@ pub(crate) fn makeDrawPipeline(
     interlockMode: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::InterlockMode,
     shaderMiscFlags: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::ShaderMiscFlags,
     framebufferFormat: TextureFormat,
-    vertexShaderModule: ShaderModule,
-    fragmentShaderModule: ShaderModule,
+    vertexShaderModule: super::webgpu_decl::WGPUShaderModule,
+    fragmentShaderModule: super::webgpu_decl::WGPUShaderModule,
     vertexShaderSource: Option<&str>,
     fragmentShaderSource: Option<&str>,
     pipelineState: &crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::PipelineState,
@@ -1840,7 +1836,7 @@ pub(crate) fn makeDrawPipeline(
     let fragmentConstants = buildConstantEntries(fragmentShaderSource, &permutationFlags);
 
     let mut fragmentState = WGPUFragmentState::default();
-    fragmentState.module = fragmentShaderModule.Get();
+    fragmentState.module = fragmentShaderModule;
     fragmentState.entryPoint = stringView("main");
     fragmentState.constantCount = fragmentConstants.len();
     fragmentState.constants = fragmentConstants.as_ptr();
@@ -1880,7 +1876,7 @@ pub(crate) fn makeDrawPipeline(
     let mut descriptor = WGPURenderPipelineDescriptor::default();
     descriptor.label = stringView(&label);
     descriptor.layout = pipelineLayout;
-    descriptor.vertex.module = vertexShaderModule.Get();
+    descriptor.vertex.module = vertexShaderModule;
     descriptor.vertex.entryPoint = stringView("main");
     descriptor.vertex.constantCount = vertexConstants.len();
     descriptor.vertex.constants = vertexConstants.as_ptr();
@@ -2127,8 +2123,90 @@ fn compilePLSDrawShaders(
     )
 }
 
-fn compileWGSLDrawShader(device: &Device, source: &str, label: &str) -> ShaderModule {
-    compileShaderModuleWGSL(device, source, label)
+fn cachedWGSLDrawShader(
+    context: &mut RenderContextWebGPUImpl,
+    source: &'static str,
+    label: &str,
+) -> super::webgpu_decl::WGPUShaderModule {
+    let key = source.as_ptr() as usize;
+    if let Some(existing) = context.m_wgslShaderModules.get(&key) {
+        return existing.Get();
+    }
+    let module = compileShaderModuleWGSL(&context.m_device, source, label);
+    let raw = module.Get();
+    context.m_wgslShaderModules.insert(key, module);
+    raw
+}
+
+fn atomicUbershaderFeatures(
+    combinedShaderFeatures: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::ShaderFeatures,
+    drawType: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::DrawType,
+    shaderMiscFlags: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::ShaderMiscFlags,
+    fixedFunctionColorOutput: bool,
+    platformFeatures: &crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::PlatformFeatures,
+) -> crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::ShaderFeatures {
+    use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::{
+        InterlockMode, ShaderFeatures, ShaderFeaturesMaskForDraw, UbershaderFeaturesMaskFor,
+    };
+    let drawMask = ShaderFeaturesMaskForDraw(drawType, InterlockMode::atomics);
+    let mut requested = ShaderFeatures(combinedShaderFeatures.0 & drawMask.0);
+    // In WebGPU coalesced atomic mode (!fixedFunctionColorOutput), the storage
+    // color buffer is always bound and the non-fixedcolor WGSL fragment shaders
+    // branch dynamically on per-path blendMode != 0. Unifying
+    // ENABLE_ADVANCED_BLEND into the single ubershader prevents mid-gesture
+    // pipeline compilation whenever an advanced-blend shape enters or leaves
+    // the viewport.
+    if !fixedFunctionColorOutput {
+        requested = ShaderFeatures(
+            (requested.0 | ShaderFeatures::ENABLE_ADVANCED_BLEND.0) & drawMask.0,
+        );
+    }
+    UbershaderFeaturesMaskFor(
+        requested,
+        drawType,
+        InterlockMode::atomics,
+        shaderMiscFlags,
+        platformFeatures,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drawPipelineKey(
+    drawType: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::DrawType,
+    shaderFeatures: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::ShaderFeatures,
+    interlockMode: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::InterlockMode,
+    shaderMiscFlags: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::ShaderMiscFlags,
+    drawContents: crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::DrawContents,
+    fixedFunctionColorOutput: bool,
+    blendMode: nux_render_api::BlendMode,
+    framebufferFormat: TextureFormat,
+    msaa: bool,
+    targetIsGLFBO0: bool,
+    platformFeatures: &crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::PlatformFeatures,
+) -> u64 {
+    let mut pipelineKey =
+        crate::mechanical_port::source::renderer::src::gpu_cpp::getPipelineUniqueKey(
+            drawType,
+            shaderFeatures,
+            interlockMode,
+            shaderMiscFlags,
+            drawContents,
+            fixedFunctionColorOutput,
+            blendMode,
+            platformFeatures,
+        );
+    pipelineKey = pipelineKey << 1 | u64::from(msaa);
+    pipelineKey = pipelineKey << 1 | u64::from(targetIsGLFBO0);
+    assert!(matches!(
+        framebufferFormat,
+        TextureFormat::BGRA8Unorm | TextureFormat::RGBA8Unorm
+    ));
+    pipelineKey = pipelineKey << 1 | u64::from(framebufferFormat == TextureFormat::BGRA8Unorm);
+    pipelineKey = pipelineKey << 1
+        | u64::from(
+            crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::drawTypeHasPipelineDynamicState(drawType),
+        );
+    pipelineKey
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2174,18 +2252,21 @@ pub(crate) fn newDrawPipeline(
         .collect();
 
     let fixedColor = shaderMiscFlags.has(ShaderMiscFlags::fixedFunctionColorOutput);
-    let (vertexModule, fragmentModule, vertexSource, fragmentSource) = match interlockMode {
-        InterlockMode::rasterOrdering | InterlockMode::clockwise => {
-            let (vertex, fragment) = compilePLSDrawShaders(
-                context,
-                drawType,
-                shaderFeatures,
-                interlockMode,
-                shaderMiscFlags,
-                targetIsGLFBO0,
-            );
-            (vertex, fragment, None, None)
-        }
+    let (_ownedPlsModules, vertexModule, fragmentModule, vertexSource, fragmentSource) =
+        match interlockMode {
+            InterlockMode::rasterOrdering | InterlockMode::clockwise => {
+                let (vertex, fragment) = compilePLSDrawShaders(
+                    context,
+                    drawType,
+                    shaderFeatures,
+                    interlockMode,
+                    shaderMiscFlags,
+                    targetIsGLFBO0,
+                );
+                let vertexRaw = vertex.Get();
+                let fragmentRaw = fragment.Get();
+                (Some((vertex, fragment)), vertexRaw, fragmentRaw, None, None)
+            }
         InterlockMode::atomics => {
             let (vertex, fragment, vertexLabel, fragmentLabel) = match drawType {
                 DrawType::midpointFanPatches
@@ -2278,8 +2359,9 @@ pub(crate) fn newDrawPipeline(
                 _ => unreachable!("non-atomic draw type in atomic shader selection"),
             };
             (
-                compileWGSLDrawShader(&context.m_device, vertex, vertexLabel),
-                compileWGSLDrawShader(&context.m_device, fragment, fragmentLabel),
+                None,
+                cachedWGSLDrawShader(context, vertex, vertexLabel),
+                cachedWGSLDrawShader(context, fragment, fragmentLabel),
                 Some(vertex),
                 Some(fragment),
             )
@@ -2406,8 +2488,9 @@ pub(crate) fn newDrawPipeline(
                 _ => unreachable!("unsupported draw type in depthStencil shader selection"),
             };
             (
-                compileWGSLDrawShader(&context.m_device, vertex, vertexLabel),
-                compileWGSLDrawShader(&context.m_device, fragment, fragmentLabel),
+                None,
+                cachedWGSLDrawShader(context, vertex, vertexLabel),
+                cachedWGSLDrawShader(context, fragment, fragmentLabel),
                 Some(vertex),
                 Some(fragment),
             )
@@ -2425,8 +2508,8 @@ pub(crate) fn newDrawPipeline(
             interlockMode,
             shaderMiscFlags,
             framebufferFormat,
-            vertexModule.clone(),
-            fragmentModule.clone(),
+            vertexModule,
+            fragmentModule,
             vertexSource,
             fragmentSource,
             &pass.pipelineState,
@@ -3632,6 +3715,81 @@ pub(crate) fn initGPUObjects(context: &mut RenderContextWebGPUImpl) {
     *context.m_colorRampPipeline = Some(Box::new(colorRamp));
     *context.m_tessellatePipeline = Some(Box::new(tessellate));
     *context.m_featherAtlasPipeline = Some(Box::new(featherAtlas));
+    prewarmAtomicUbershaderPipelines(context);
+}
+
+fn prewarmAtomicUbershaderPipelines(context: &mut RenderContextWebGPUImpl) {
+    use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::{
+        DrawContents, DrawType, InterlockMode, ShaderFeatures, ShaderMiscFlags,
+    };
+
+    if !context.platformFeatures().supportsAtomicMode
+        || !context.platformFeatures().avoidFixedFunctionAtomicColorOutput
+    {
+        return;
+    }
+
+    const ATOMIC_PREWARM_SPECS: [(DrawType, ShaderMiscFlags); 9] = [
+        (
+            DrawType::renderPassInitialize,
+            ShaderMiscFlags::storeColorClear,
+        ),
+        (
+            DrawType::renderPassInitialize,
+            ShaderMiscFlags::loadColorFromDstTexture,
+        ),
+        (DrawType::renderPassInitialize, ShaderMiscFlags::none),
+        (DrawType::midpointFanPatches, ShaderMiscFlags::none),
+        (DrawType::interiorTriangulation, ShaderMiscFlags::none),
+        (DrawType::featherAtlasBlit, ShaderMiscFlags::none),
+        (DrawType::imageRect, ShaderMiscFlags::none),
+        (DrawType::imageMesh, ShaderMiscFlags::none),
+        (
+            DrawType::renderPassResolve,
+            ShaderMiscFlags::coalescedResolveAndTransfer,
+        ),
+    ];
+
+    for (drawType, shaderMiscFlags) in ATOMIC_PREWARM_SPECS {
+        let shaderFeatures = atomicUbershaderFeatures(
+            ShaderFeatures::NONE,
+            drawType,
+            shaderMiscFlags,
+            false,
+            context.platformFeatures(),
+        );
+        for framebufferFormat in [TextureFormat::BGRA8Unorm, TextureFormat::RGBA8Unorm] {
+            let key = drawPipelineKey(
+                drawType,
+                shaderFeatures,
+                InterlockMode::atomics,
+                shaderMiscFlags,
+                DrawContents::none,
+                false,
+                nux_render_api::BlendMode::SrcOver,
+                framebufferFormat,
+                false,
+                false,
+                context.platformFeatures(),
+            );
+            if !context.m_drawPipelines.contains_key(&key) {
+                let pipeline = newDrawPipeline(
+                    context,
+                    drawType,
+                    shaderFeatures,
+                    InterlockMode::atomics,
+                    shaderMiscFlags,
+                    DrawContents::none,
+                    nux_render_api::BlendMode::SrcOver,
+                    false,
+                    framebufferFormat,
+                    false,
+                    false,
+                );
+                context.m_drawPipelines.insert(key, pipeline);
+            }
+        }
+    }
 }
 
 fn makeTexture(
@@ -4271,11 +4429,6 @@ unsafe fn executeDrawList(
             };
         #[cfg(not(feature = "native-wagyu-experimental"))]
         let targetIsGLFBO0 = false;
-        let shaderFeatures = if desc.interlockMode == InterlockMode::atomics {
-            desc.combinedShaderFeatures
-        } else {
-            batch.shaderFeatures
-        };
         let mut shaderMiscFlags = batch.shaderMiscFlags;
         if desc.interlockMode == InterlockMode::atomics && !desc.fixedFunctionColorOutput {
             if drawType == DrawType::renderPassInitialize {
@@ -4288,26 +4441,31 @@ unsafe fn executeDrawList(
                 shaderMiscFlags |= ShaderMiscFlags::coalescedResolveAndTransfer;
             }
         }
-        let mut pipelineKey =
-            crate::mechanical_port::source::renderer::src::gpu_cpp::getPipelineUniqueKey(
+        let shaderFeatures = if desc.interlockMode == InterlockMode::atomics {
+            atomicUbershaderFeatures(
+                desc.combinedShaderFeatures,
                 drawType,
-                shaderFeatures,
-                desc.interlockMode,
                 shaderMiscFlags,
-                batch.drawContents,
                 desc.fixedFunctionColorOutput,
-                batch.firstBlendMode,
                 context.platformFeatures(),
-            );
-        pipelineKey = pipelineKey << 1 | u64::from(renderPass.msaa());
-        pipelineKey = pipelineKey << 1 | u64::from(targetIsGLFBO0);
+            )
+        } else {
+            batch.shaderFeatures
+        };
         let framebufferFormat = renderTarget.framebufferFormat();
-        assert!(matches!(
+        let pipelineKey = drawPipelineKey(
+            drawType,
+            shaderFeatures,
+            desc.interlockMode,
+            shaderMiscFlags,
+            batch.drawContents,
+            desc.fixedFunctionColorOutput,
+            batch.firstBlendMode,
             framebufferFormat,
-            TextureFormat::BGRA8Unorm | TextureFormat::RGBA8Unorm
-        ));
-        pipelineKey = pipelineKey << 1 | u64::from(framebufferFormat == TextureFormat::BGRA8Unorm);
-        pipelineKey = pipelineKey << 1 | u64::from(crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::drawTypeHasPipelineDynamicState(drawType));
+            renderPass.msaa(),
+            targetIsGLFBO0,
+            context.platformFeatures(),
+        );
         if !context.m_drawPipelines.contains_key(&pipelineKey) {
             let pipeline = newDrawPipeline(
                 context,
@@ -5303,7 +5461,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_backing_allocation_reuses_buffers_within_headroom_and_shrinks_when_much_smaller() {
+    fn atomic_backing_allocation_retains_high_water_mark_and_frees_on_zero() {
         let limit = 128 * 1024 * 1024;
         // First allocation grows with 25% headroom (4096-byte aligned).
         let alloc = next_atomic_backing_allocation(0, 17_940_480, limit).expect("initial allocation");
@@ -5315,8 +5473,10 @@ mod tests {
         assert_eq!(next_atomic_backing_allocation(alloc, 19_415_040, limit), None);
         assert_eq!(next_atomic_backing_allocation(alloc, 21_872_640, limit), None);
 
-        // Switching to a smaller offscreen canvas within 4x also reuses without thrashing.
+        // Smaller offscreen canvases rendered in the same frame reuse the
+        // high-water backing without mid-frame shrink/reallocate thrash.
         assert_eq!(next_atomic_backing_allocation(alloc, alloc / 2, limit), None);
+        assert_eq!(next_atomic_backing_allocation(alloc, alloc / 5, limit), None);
 
         // Exceeding allocated capacity reallocates with headroom.
         let grown = next_atomic_backing_allocation(alloc, alloc + 4096, limit).expect("growth");
@@ -5327,12 +5487,89 @@ mod tests {
         let near_limit = next_atomic_backing_allocation(0, 126_877_696, limit).expect("near limit");
         assert!(near_limit >= 126_877_696 && near_limit <= limit, "capped at limit: {near_limit}");
 
-        // Shrinking by > 4x reclaims VRAM.
-        let shrunk = next_atomic_backing_allocation(alloc, alloc / 5, limit).expect("shrink");
-        assert!(shrunk < alloc);
-
         // Zero frees buffers; repeated zero is a no-op.
         assert_eq!(next_atomic_backing_allocation(alloc, 0, limit), Some(0));
         assert_eq!(next_atomic_backing_allocation(0, 0, limit), None);
+    }
+
+    #[test]
+    fn coalesced_atomic_ubershader_keys_collapse_feature_bit_churn() {
+        use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::{
+            DrawContents, DrawType, InterlockMode, PlatformFeatures, ShaderFeatures,
+            ShaderMiscFlags,
+        };
+        let mut platform = PlatformFeatures::default();
+        platform.supportsAtomicMode = true;
+        platform.avoidFixedFunctionAtomicColorOutput = true;
+
+        let feature_sets = [
+            ShaderFeatures::NONE,
+            ShaderFeatures::ENABLE_CLIPPING,
+            ShaderFeatures(
+                ShaderFeatures::ENABLE_CLIPPING.0
+                    | ShaderFeatures::ENABLE_FEATHER.0
+                    | ShaderFeatures::ENABLE_EVEN_ODD.0,
+            ),
+            ShaderFeatures(
+                ShaderFeatures::ENABLE_CLIP_RECT.0
+                    | ShaderFeatures::ENABLE_ADVANCED_BLEND.0
+                    | ShaderFeatures::ENABLE_HSL_BLEND_MODES.0
+                    | ShaderFeatures::ENABLE_DITHER.0
+                    | ShaderFeatures::ENABLE_ANGULAR_GRADIENT.0,
+            ),
+        ];
+
+        for (draw_type, misc) in [
+            (DrawType::renderPassInitialize, ShaderMiscFlags::storeColorClear),
+            (
+                DrawType::renderPassInitialize,
+                ShaderMiscFlags::loadColorFromDstTexture,
+            ),
+            (DrawType::midpointFanPatches, ShaderMiscFlags::none),
+            (DrawType::outerCurvePatches, ShaderMiscFlags::none),
+            (DrawType::interiorTriangulation, ShaderMiscFlags::none),
+            (DrawType::featherAtlasBlit, ShaderMiscFlags::none),
+            (DrawType::imageRect, ShaderMiscFlags::none),
+            (DrawType::imageMesh, ShaderMiscFlags::none),
+            (
+                DrawType::renderPassResolve,
+                ShaderMiscFlags::coalescedResolveAndTransfer,
+            ),
+        ] {
+            let base_features =
+                atomicUbershaderFeatures(ShaderFeatures::NONE, draw_type, misc, false, &platform);
+            let base_key = drawPipelineKey(
+                draw_type,
+                base_features,
+                InterlockMode::atomics,
+                misc,
+                DrawContents::none,
+                false,
+                nux_render_api::BlendMode::SrcOver,
+                TextureFormat::BGRA8Unorm,
+                false,
+                false,
+                &platform,
+            );
+            for features in feature_sets {
+                let resolved =
+                    atomicUbershaderFeatures(features, draw_type, misc, false, &platform);
+                assert_eq!(resolved, base_features);
+                let key = drawPipelineKey(
+                    draw_type,
+                    resolved,
+                    InterlockMode::atomics,
+                    misc,
+                    DrawContents::none,
+                    false,
+                    nux_render_api::BlendMode::SrcOver,
+                    TextureFormat::BGRA8Unorm,
+                    false,
+                    false,
+                    &platform,
+                );
+                assert_eq!(key, base_key);
+            }
+        }
     }
 }
