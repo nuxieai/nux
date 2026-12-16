@@ -112,6 +112,12 @@ pub(crate) enum NativeFn {
     ///
     /// [`Core::enter_pcall`]: crate::vm::Core::enter_pcall
     Pcall(ResumableFn),
+    /// `xpcall`: parallel to [`NativeFn::Pcall`], entering [`Core::enter_xpcall`]
+    /// directly on `CALL` when both callee and handler are functions.
+    Xpcall(ResumableFn),
+    /// `math.random`: runs inline inside `CALL` without dropping the register
+    /// window when arguments are plain numbers; falls back to [`PlainFn`].
+    MathRandom(PlainFn),
     /// `string.format`: runs framelessly in a stack buffer on `CALL` when no
     /// `__tostring` metamethod or error occurs; otherwise falls back to the
     /// resumable framed entry.

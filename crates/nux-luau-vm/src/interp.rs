@@ -100,6 +100,11 @@ fn pack_env(env: TableId, safe: bool, meta_ok: bool, meta_gt1: bool) -> u64 {
 }
 
 #[inline(always)]
+fn update_env(env_safe: u64, env: TableId, safe: bool) -> u64 {
+    (env_safe & !((1u64 << 33) - 1)) | u64::from(env.0) | (u64::from(safe) << 32)
+}
+
+#[inline(always)]
 fn env_id_of(env_safe: u64) -> TableId {
     TableId(env_safe as u32)
 }
@@ -324,7 +329,7 @@ impl Core {
         mode: CallMode,
     ) -> VmResult<()> {
         if let Some(pending) = self.exec.frames.top_pending_or_insert() {
-            pending.wait = Wait::Op(finish);
+            pending.wait = Wait::Op(Box::new(finish));
         }
         self.push_call(func, nargs, nresults, mode)
     }
@@ -1188,23 +1193,6 @@ impl Core {
                             return Ok(CallSlow::SameFrame);
                         }
                     }
-                    NativeFn::Pcall(_) => {
-                        if nargs >= 1
-                            && let Value::Function(f) = self.get(callee.wrapping_add(1))
-                            && let Function::Lua(lua) = self.heap.function(f)
-                        {
-                            let proto_id = lua.proto_id;
-                            let callee_env = lua.env;
-                            let callee_proto = protos.get(proto_id);
-                            let frame = self.enter_pcall(
-                                (callee, id, nargs, nresults),
-                                (f, proto_id),
-                                callee_proto,
-                                pc,
-                            )?;
-                            return Ok(CallSlow::SwitchLua(frame, callee_env, 0));
-                        }
-                    }
                     NativeFn::CoResume(_) => {
                         if let Some((frame, next_pc)) =
                             self.enter_co_resume((callee, id, nargs, nresults), pc, false)
@@ -1230,9 +1218,12 @@ impl Core {
                         }
                     }
                     NativeFn::Plain(_)
+                    | NativeFn::MathRandom(_)
                     | NativeFn::Interruptible(_)
                     | NativeFn::HostPlain(..)
                     | NativeFn::Resumable(_)
+                    | NativeFn::Pcall(_)
+                    | NativeFn::Xpcall(_)
                     | NativeFn::Format(_)
                     | NativeFn::TableFind(_)
                     | NativeFn::HostFull(..) => {}
@@ -1515,8 +1506,6 @@ impl Core {
         // The prototypes, held for the loop (heap.rs, "Prototypes"). Nothing
         // the loop runs adds one, but a newer table is picked up anyway.
         let mut protos = std::sync::Arc::clone(self.heap.proto_table());
-        let meta_ok = self.limits.max_meta_chain > 0;
-        let meta_gt1 = self.limits.max_meta_chain > 1;
         'frame: loop {
             let Some(frame) = self.exec.frames.last() else {
                 return Ok(Exit::Returned);
@@ -1542,14 +1531,13 @@ impl Core {
             let mut env_safe = pack_env(
                 env_init,
                 self.heap.table(env_init).safeenv,
-                meta_ok,
-                meta_gt1,
+                self.limits.max_meta_chain > 0,
+                self.limits.max_meta_chain > 1,
             );
             let mut base = frame.base();
             let mut frame_top = frame.top();
             let mut pc = frame.savedpc();
             let mut code: &[u32] = &proto.code;
-            let mut k: &[Value] = &proto.k;
 
             // Switches the locals to frame `$frame` running `$proto` with
             // environment `$env` from `$pc`.
@@ -1560,17 +1548,14 @@ impl Core {
                     let next_env: TableId = $env;
                     proto = next_proto;
                     closure = frame.closure;
-                    env_safe = pack_env(
-                        next_env,
-                        self.heap.table(next_env).safeenv,
-                        meta_ok,
-                        meta_gt1,
-                    );
+                    if next_env != env_id_of(env_safe) {
+                        env_safe =
+                            update_env(env_safe, next_env, self.heap.table(next_env).safeenv);
+                    }
                     base = frame.base();
                     frame_top = frame.top();
                     pc = $pc;
                     code = &next_proto.code;
-                    k = &next_proto.k;
                 }};
             }
             // Refreshes `env_safe` for the running closure after a native call
@@ -1578,18 +1563,17 @@ impl Core {
             macro_rules! refresh_env {
                 () => {{
                     let cur_env = self.closure_env(closure);
-                    env_safe =
-                        pack_env(cur_env, self.heap.table(cur_env).safeenv, meta_ok, meta_gt1);
+                    env_safe = update_env(env_safe, cur_env, self.heap.table(cur_env).safeenv);
                 }};
             }
             macro_rules! kst {
                 ($i:expr) => {
-                    k.get($i as usize).copied().unwrap_or_default()
+                    proto.k.get($i as usize).copied().unwrap_or_default()
                 };
             }
             macro_rules! kst_ref {
                 ($i:expr) => {
-                    k.get($i as usize).unwrap_or(&NIL)
+                    proto.k.get($i as usize).unwrap_or(&NIL)
                 };
             }
             macro_rules! aux {
@@ -1641,7 +1625,7 @@ impl Core {
                         continue;
                     }
                     sync_pc!();
-                    if !self.arith_tail($insn, k, pc)? {
+                    if !self.arith_tail($insn, &proto.k, pc)? {
                         continue 'frame;
                     }
                 }};
@@ -1660,7 +1644,7 @@ impl Core {
                         _ => {}
                     }
                     sync_pc!();
-                    if !self.arith_tail($insn, k, pc)? {
+                    if !self.arith_tail($insn, &proto.k, pc)? {
                         continue 'frame;
                     }
                 }};
@@ -1689,7 +1673,7 @@ impl Core {
                         _ => {}
                     }
                     sync_pc!();
-                    if !self.arith_tail($insn, k, pc)? {
+                    if !self.arith_tail($insn, &proto.k, pc)? {
                         continue 'frame;
                     }
                 }};
@@ -1739,7 +1723,7 @@ impl Core {
                         _ => {}
                     }
                     sync_pc!();
-                    if !self.arith_tail($insn, k, pc)? {
+                    if !self.arith_tail($insn, &proto.k, pc)? {
                         continue 'frame;
                     }
                 }};
@@ -2245,7 +2229,7 @@ impl Core {
                             }
                         }
                         pc = pc.wrapping_add(1);
-                        if !self.op_getimport_slow(a, env_id, k, aux, base, pc)? {
+                        if !self.op_getimport_slow(a, env_id, &proto.k, aux, base, pc)? {
                             continue 'frame;
                         }
                     }
@@ -2264,8 +2248,8 @@ impl Core {
                             if let &Value::Number(n) = key {
                                 let i = n as i32;
                                 if f64::from(i) == n
-                                    && i >= 1
-                                    && let Some(&v) = table.array().get(i.wrapping_sub(1) as usize)
+                                    && let Some(&v) =
+                                        table.array().get((i as u32).wrapping_sub(1) as usize)
                                     && (!v.is_nil() || table.meta.is_none())
                                 {
                                     set_r!(a, v);
@@ -2294,10 +2278,9 @@ impl Core {
                             if let &Value::Number(n) = key {
                                 let i = n as i32;
                                 if f64::from(i) == n
-                                    && i >= 1
                                     && self.heap.table_set_live_array_slot(
                                         t,
-                                        i.wrapping_sub(1) as usize,
+                                        (i as u32).wrapping_sub(1) as usize,
                                         v,
                                     )
                                 {
@@ -2609,49 +2592,80 @@ impl Core {
                         } else {
                             usize::from(b).wrapping_sub(1)
                         };
+                        let mut handled = false;
                         if let Value::Function(id) = callee_value {
-                            if id == closure && !proto.is_vararg {
-                                let frame = self
-                                    .enter_lua_fixed_self(callee, id, proto, nargs, nresults, pc)?;
-                                base = frame.base();
-                                frame_top = frame.top();
-                                pc = 0;
-                                regs = window!();
-                                continue;
-                            }
-                            match self.heap.function(id) {
-                                Function::Lua(lua) => {
-                                    let proto_id = lua.proto_id;
-                                    let callee_env = lua.env;
-                                    let callee_proto = protos.get(proto_id);
-                                    let frame = if !callee_proto.is_vararg {
-                                        self.enter_lua_fixed(
-                                            callee,
-                                            (id, proto_id),
-                                            callee_proto,
-                                            nargs,
-                                            nresults,
-                                            pc,
-                                        )?
-                                    } else {
-                                        self.enter_lua_vararg(
-                                            callee,
-                                            (id, proto_id),
-                                            callee_proto,
-                                            nargs,
-                                            nresults,
-                                            pc,
-                                        )?
-                                    };
+                            let lua_call = if id == closure {
+                                let pid = self
+                                    .exec
+                                    .frames
+                                    .last()
+                                    .map_or(crate::value::ProtoId::default(), Frame::lua_proto);
+                                Some((pid, env_id_of(env_safe), proto, true))
+                            } else if let Function::Lua(lua) = self.heap.function(id) {
+                                Some((lua.proto_id, lua.env, protos.get(lua.proto_id), false))
+                            } else {
+                                None
+                            };
+                            if let Some((proto_id, callee_env, callee_proto, is_self)) = lua_call {
+                                let same_env = is_self
+                                    || (callee_env == env_id_of(env_safe) && !self.env_changed);
+                                let frame = if !callee_proto.is_vararg {
+                                    self.enter_lua_fixed(
+                                        callee,
+                                        (id, proto_id),
+                                        callee_proto,
+                                        nargs,
+                                        nresults,
+                                        pc,
+                                        same_env,
+                                    )?
+                                } else {
+                                    self.enter_lua_vararg(
+                                        callee,
+                                        (id, proto_id),
+                                        callee_proto,
+                                        nargs,
+                                        nresults,
+                                        pc,
+                                        same_env,
+                                    )?
+                                };
+                                if is_self {
+                                    base = frame.base();
+                                    frame_top = frame.top();
+                                    pc = 0;
+                                } else {
                                     switch_to!(frame, callee_proto, callee_env, 0);
-                                    regs = window!();
-                                    continue;
                                 }
-                                Function::Native(native) => match native.func {
+                                handled = true;
+                            } else if let Function::Native(native) = self.heap.function(id) {
+                                let func = native.func;
+                                match func {
                                     NativeFn::Plain(_)
+                                    | NativeFn::MathRandom(_)
                                     | NativeFn::Interruptible(_)
                                     | NativeFn::HostPlain(..) => {
-                                        let func = native.func;
+                                        if matches!(func, NativeFn::MathRandom(_))
+                                            && c <= 2
+                                            && self.exec.frames.len().saturating_add(1)
+                                                < self.limits.max_calls
+                                            && let Some(r) = crate::libs::math::random_fast(
+                                                &mut self.rng_state,
+                                                regs,
+                                                a,
+                                                nargs,
+                                            )
+                                        {
+                                            if c != 1 {
+                                                set_r!(a, Value::Number(r));
+                                            }
+                                            self.exec.top = if c == 0 {
+                                                callee.wrapping_add(1)
+                                            } else {
+                                                frame_top
+                                            };
+                                            continue;
+                                        }
                                         sync_pc!();
                                         if self.call_frameless(
                                             host,
@@ -2667,15 +2681,11 @@ impl Core {
                                             continue 'frame;
                                         }
                                         refresh_env!();
-                                        regs = window!();
-                                        continue;
+                                        handled = true;
                                     }
                                     NativeFn::Format(_) => {
-                                        if self.call_format_fast(callee, nargs, nresults, frame_top)
-                                        {
-                                            regs = window!();
-                                            continue;
-                                        }
+                                        handled = self
+                                            .call_format_fast(callee, nargs, nresults, frame_top);
                                     }
                                     NativeFn::TableFind(_)
                                         if c <= 2
@@ -2696,19 +2706,55 @@ impl Core {
                                             continue;
                                         }
                                     }
+                                    NativeFn::Pcall(_) | NativeFn::Xpcall(_) => {
+                                        let is_xpcall = matches!(func, NativeFn::Xpcall(_));
+                                        let min_args = if is_xpcall { 2 } else { 1 };
+                                        if nargs >= min_args
+                                            && let Value::Function(f) =
+                                                self.get(callee.wrapping_add(1))
+                                            && let Function::Lua(lua) = self.heap.function(f)
+                                        {
+                                            let handler = if is_xpcall {
+                                                let h = self.get(callee.wrapping_add(2));
+                                                if matches!(h, Value::Function(_)) {
+                                                    Some(h)
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            if !is_xpcall || handler.is_some() {
+                                                let proto_id = lua.proto_id;
+                                                let callee_env = lua.env;
+                                                let callee_proto = protos.get(proto_id);
+                                                let frame = self.enter_protected(
+                                                    (callee, id, nargs, nresults),
+                                                    (f, proto_id),
+                                                    callee_proto,
+                                                    handler,
+                                                    pc,
+                                                )?;
+                                                switch_to!(frame, callee_proto, callee_env, 0);
+                                                handled = true;
+                                            }
+                                        }
+                                    }
                                     _ => {}
-                                },
+                                }
                             }
                         }
-                        match self
-                            .op_call_slow(host, &protos, callee, nargs, nresults, frame_top, pc)?
-                        {
-                            CallSlow::SameFrame => refresh_env!(),
-                            CallSlow::SwitchLua(frame, env, next_pc) => {
-                                switch_to!(frame, protos.get(frame.lua_proto()), env, next_pc);
+                        if !handled {
+                            match self.op_call_slow(
+                                host, &protos, callee, nargs, nresults, frame_top, pc,
+                            )? {
+                                CallSlow::SameFrame => refresh_env!(),
+                                CallSlow::SwitchLua(frame, env, next_pc) => {
+                                    switch_to!(frame, protos.get(frame.lua_proto()), env, next_pc);
+                                }
+                                CallSlow::ReenterFrame => continue 'frame,
+                                CallSlow::Exit(exit) => return Ok(exit),
                             }
-                            CallSlow::ReenterFrame => continue 'frame,
-                            CallSlow::Exit(exit) => return Ok(exit),
                         }
                     }
                     op::RETURN => {
@@ -2745,6 +2791,13 @@ impl Core {
                                 base = caller.base();
                                 frame_top = caller.top();
                                 pc = caller.savedpc();
+                            } else if done.has(Frame::SAME_ENV) && !self.env_changed {
+                                proto = protos.get(caller.lua_proto());
+                                closure = caller.closure;
+                                base = caller.base();
+                                frame_top = caller.top();
+                                pc = caller.savedpc();
+                                code = &proto.code;
                             } else {
                                 let caller_env = self.closure_env(caller.closure);
                                 switch_to!(
@@ -2808,6 +2861,7 @@ impl Core {
                         let want = o == op::JUMPIFEQ;
                         let result = match (ra, rb) {
                             (&Value::Number(x), &Value::Number(y)) => Some(x == y),
+                            (&Value::String(x), &Value::String(y)) => Some(x.index == y.index),
                             (&Value::Table(_), &Value::Table(_))
                             | (&Value::Userdata(_), &Value::Userdata(_)) => None,
                             (&Value::Integer(x), &Value::Integer(y)) => Some(x == y),
@@ -2828,30 +2882,52 @@ impl Core {
                         let aux = aux!();
                         let (ra, rb) = (r_ref!(insn_a(insn)), r_ref!(aux as u8));
                         let want = o == op::JUMPIFLE;
-                        if let (&Value::Number(x), &Value::Number(y)) = (ra, rb) {
-                            if (x <= y) == want {
-                                jump_checked_continue!(insn_d(insn));
-                            } else {
-                                pc = pc.wrapping_add(1);
-                                continue;
+                        match (ra, rb) {
+                            (&Value::Number(x), &Value::Number(y)) => {
+                                if (x <= y) == want {
+                                    jump_checked_continue!(insn_d(insn));
+                                } else {
+                                    pc = pc.wrapping_add(1);
+                                    continue;
+                                }
                             }
-                        } else {
-                            compare_tail!(insn, aux);
+                            (&Value::String(x), &Value::String(y)) => {
+                                let le = x.index == y.index
+                                    || self.heap.str_bytes(x) <= self.heap.str_bytes(y);
+                                if le == want {
+                                    jump_checked_continue!(insn_d(insn));
+                                } else {
+                                    pc = pc.wrapping_add(1);
+                                    continue;
+                                }
+                            }
+                            _ => compare_tail!(insn, aux),
                         }
                     }
                     o @ (op::JUMPIFLT | op::JUMPIFNOTLT) => {
                         let aux = aux!();
                         let (ra, rb) = (r_ref!(insn_a(insn)), r_ref!(aux as u8));
                         let want = o == op::JUMPIFLT;
-                        if let (&Value::Number(x), &Value::Number(y)) = (ra, rb) {
-                            if (x < y) == want {
-                                jump_checked_continue!(insn_d(insn));
-                            } else {
-                                pc = pc.wrapping_add(1);
-                                continue;
+                        match (ra, rb) {
+                            (&Value::Number(x), &Value::Number(y)) => {
+                                if (x < y) == want {
+                                    jump_checked_continue!(insn_d(insn));
+                                } else {
+                                    pc = pc.wrapping_add(1);
+                                    continue;
+                                }
                             }
-                        } else {
-                            compare_tail!(insn, aux);
+                            (&Value::String(x), &Value::String(y)) => {
+                                let lt = x.index != y.index
+                                    && self.heap.str_bytes(x) < self.heap.str_bytes(y);
+                                if lt == want {
+                                    jump_checked_continue!(insn_d(insn));
+                                } else {
+                                    pc = pc.wrapping_add(1);
+                                    continue;
+                                }
+                            }
+                            _ => compare_tail!(insn, aux),
                         }
                     }
                     op::ADD => {
@@ -2880,7 +2956,7 @@ impl Core {
                             continue;
                         }
                         sync_pc!();
-                        if !self.arith_tail(insn, k, pc)? {
+                        if !self.arith_tail(insn, &proto.k, pc)? {
                             continue 'frame;
                         }
                     }
@@ -2931,7 +3007,7 @@ impl Core {
                             continue;
                         }
                         sync_pc!();
-                        if !self.arith_tail(insn, k, pc)? {
+                        if !self.arith_tail(insn, &proto.k, pc)? {
                             continue 'frame;
                         }
                     }
@@ -2996,7 +3072,7 @@ impl Core {
                             _ => {}
                         }
                         sync_pc!();
-                        if !self.arith_tail(insn, k, pc)? {
+                        if !self.arith_tail(insn, &proto.k, pc)? {
                             continue 'frame;
                         }
                     }

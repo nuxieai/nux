@@ -434,13 +434,61 @@ pub(crate) fn pcg32_seed(state: &mut u64, seed: u64) {
     pcg32_random(state);
 }
 
+/// Exact `2^-64` (`ldexp(1.0, -64)`).
+const INV_2_64: f64 = f64::from_bits(0x3bf0_0000_0000_0000);
+
+/// Frameless inline fast path for `math.random([l [, u]])` called from `CALL`.
+#[inline]
+pub(crate) fn random_fast(rng_state: &mut u64, regs: &[Value], a: u8, nargs: usize) -> Option<f64> {
+    match nargs {
+        0 => {
+            let lo = u64::from(pcg32_random(rng_state));
+            let hi = u64::from(pcg32_random(rng_state));
+            Some((lo | (hi << 32)) as f64 * INV_2_64)
+        }
+        1 => {
+            let &Value::Number(x) = regs.get(usize::from(a).wrapping_add(1))? else {
+                return None;
+            };
+            let u = x as i32;
+            if u < 1 {
+                return None;
+            }
+            let r = u64::from(u as u32).wrapping_mul(u64::from(pcg32_random(rng_state)));
+            Some(f64::from((r >> 32).wrapping_add(1) as i32))
+        }
+        2 => {
+            let arg_base = usize::from(a).wrapping_add(1);
+            let (&Value::Number(x), &Value::Number(y)) =
+                (regs.get(arg_base)?, regs.get(arg_base.wrapping_add(1))?)
+            else {
+                return None;
+            };
+            let l = x as i32;
+            let u = y as i32;
+            if l > u {
+                return None;
+            }
+            let ul = (u as u32).wrapping_sub(l as u32);
+            if ul == u32::MAX {
+                return None;
+            }
+            let r = u64::from(ul)
+                .wrapping_add(1)
+                .wrapping_mul(u64::from(pcg32_random(rng_state)));
+            Some(f64::from(i64::from(l).wrapping_add((r >> 32) as i64) as i32))
+        }
+        _ => None,
+    }
+}
+
 fn random(vm: &mut Core, args: Args) -> VmResult<usize> {
     let r = match args.nargs {
         0 => {
             let lo = u64::from(pcg32_random(&mut vm.rng_state));
             let hi = u64::from(pcg32_random(&mut vm.rng_state));
             // ldexp(double(lo | hi << 32), -64)
-            (lo | (hi << 32)) as f64 * 2.0f64.powi(-64)
+            (lo | (hi << 32)) as f64 * INV_2_64
         }
         1 => {
             let u = vm.check_integer(args, 1)?;
@@ -467,7 +515,7 @@ fn random(vm: &mut Core, args: Args) -> VmResult<usize> {
         }
         _ => return Err(vm.lib_error("wrong number of arguments")),
     };
-    vm.ret(&[Value::Number(r)])
+    vm.ret1(Value::Number(r))
 }
 
 fn randomseed(vm: &mut Core, args: Args) -> VmResult<usize> {
@@ -619,7 +667,7 @@ pub(crate) fn open(vm: &mut Core) -> VmResult<()> {
         ("modf", plain(modf)),
         ("pow", plain(pow)),
         ("rad", plain(rad)),
-        ("random", plain(random)),
+        ("random", NativeFn::MathRandom(random)),
         ("randomseed", plain(randomseed)),
         ("sinh", plain(sinh)),
         ("sin", plain(sin)),

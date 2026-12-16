@@ -42,7 +42,7 @@ pub(crate) fn open(vm: &mut Core) -> VmResult<()> {
             ("type", plain(type_)),
             ("typeof", plain(typeof_)),
             ("pcall", NativeFn::Pcall(pcall)),
-            ("xpcall", resumable(xpcall)),
+            ("xpcall", NativeFn::Xpcall(xpcall)),
         ],
     )?;
     // C++ `auxopen`: the iterator is a separate, nameless closure.
@@ -149,6 +149,7 @@ fn setfenv(vm: &mut Core, args: Args) -> VmResult<usize> {
         && let Function::Lua(c) = vm.heap.function_mut(id)
     {
         c.env = table;
+        vm.env_changed = true;
         return vm.ret(&[f]);
     }
     Err(vm.lib_error("'setfenv' cannot change environment of given object"))
@@ -666,11 +667,7 @@ fn pcall(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
     let func = args.base;
     let saved = vm.saved_calls();
     let mode = protected_mode(vm);
-    let cont = Protected {
-        callee: func,
-        handler: None,
-        saved,
-    };
+    let cont = Protected::pcall(func, saved);
     vm.request_call(func, args.nargs.saturating_sub(1), MULTRET, mode, cont)
 }
 
@@ -686,11 +683,7 @@ fn xpcall(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
     vm.set(func, f);
     let saved = vm.saved_calls();
     let mode = protected_mode(vm);
-    let cont = Protected {
-        callee: func,
-        handler: Some(base),
-        saved,
-    };
+    let cont = Protected::xpcall(func, base, saved);
     vm.request_call(func, args.nargs.saturating_sub(2), MULTRET, mode, cont)
 }
 
@@ -698,30 +691,40 @@ fn xpcall(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
 /// `luaB_xpcallcont`). The handler, if any, ran in the driver's catch
 /// (`HostedVm::catch`) before the unwind.
 pub(crate) struct Protected {
-    callee: usize,
-    handler: Option<usize>,
+    callee: u32,
+    handler: Option<u32>,
     saved: Saved,
 }
 
 impl Protected {
     /// `pcall`'s continuation for the function at `callee`, with the
     /// counters `saved` before its call.
+    #[inline]
     pub(crate) fn pcall(callee: usize, saved: Saved) -> Protected {
         Protected {
-            callee,
+            callee: callee as u32,
             handler: None,
             saved,
         }
     }
 
-    /// `pcall`'s continuation (no handler) and its callee's slot: when the
-    /// callee returns, the results complete in place
-    /// (`Core::deliver`).
-    pub(crate) fn pcall_callee(&self) -> Option<usize> {
-        match self.handler {
-            None => Some(self.callee),
-            Some(_) => None,
+    /// `xpcall`'s continuation for the function at `callee` and error handler
+    /// at `handler`, with the counters `saved` before its call.
+    #[inline]
+    pub(crate) fn xpcall(callee: usize, handler: usize, saved: Saved) -> Protected {
+        Protected {
+            callee: callee as u32,
+            handler: Some(handler as u32),
+            saved,
         }
+    }
+
+    /// The protected call's callee slot (`pcall` or `xpcall`): when the
+    /// callee returns normally, the results complete in place
+    /// (`Core::deliver`).
+    #[inline]
+    pub(crate) fn protected_callee(&self) -> usize {
+        self.callee as usize
     }
 
     pub(crate) fn resume(
@@ -733,7 +736,7 @@ impl Protected {
         let base = args.base;
         match (outcome, self.handler) {
             (Outcome::Ok, None) => {
-                let func = self.callee;
+                let func = self.callee as usize;
                 let n = vm.exec.top.saturating_sub(func);
                 let top = vm.exec.top;
                 vm.ensure_stack(top.saturating_add(1))?;
@@ -758,8 +761,8 @@ impl Protected {
 
     pub(crate) fn catch(&self) -> Option<Catch> {
         Some(Catch {
-            callee: self.callee,
-            handler: self.handler,
+            callee: self.callee as usize,
+            handler: self.handler.map(|h| h as usize),
             saved: self.saved,
         })
     }
