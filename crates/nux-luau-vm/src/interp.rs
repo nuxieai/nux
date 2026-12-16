@@ -171,34 +171,33 @@ fn vector_component_id(vec_keys: [StrId; 6], v: [f32; 3], key: StrId) -> Option<
 /// Multi-hop (depth 2..7) `__index` table chain lookup for `GETTABLEKS` and
 /// `NAMECALL` (1-hop `mt.__index` is checked inline in `run_frames`).
 #[inline(never)]
-fn index_str_chain_deep(
-    heap: &crate::heap::Heap,
+fn index_str_chain_deep<'a>(
+    heap: &'a crate::heap::Heap,
     max_meta_chain: u32,
     tm_index: StrId,
     mut cur_mt: TableId,
     key_id: StrId,
     ic: Option<&AtomicU16>,
-) -> Option<Value> {
+) -> Option<&'a Value> {
     for _ in 2..max_meta_chain.min(8) {
         let mt_tbl = heap.table(cur_mt);
         match mt_tbl.get_str_hint(tm_index) {
-            Value::Nil => return Some(Value::Nil),
-            Value::Table(idx_t) => {
+            None => return Some(&NIL),
+            Some(&Value::Table(idx_t)) => {
                 let next_tbl = if idx_t == cur_mt {
                     mt_tbl
                 } else {
                     heap.table(idx_t)
                 };
-                let mv = next_tbl.get_str_cached(key_id, ic);
-                if !mv.is_nil() {
+                if let Some(mv) = next_tbl.get_str_cached_ref(key_id, ic) {
                     return Some(mv);
                 }
                 let Some(next_mt) = next_tbl.meta else {
-                    return Some(Value::Nil);
+                    return Some(&NIL);
                 };
                 cur_mt = next_mt;
             }
-            _ => return None,
+            Some(_) => return None,
         }
     }
     None
@@ -259,7 +258,7 @@ impl Core {
     /// The raw upvalue slot `i` of a Lua closure (a value or `UpRef`).
     fn closure_upval_raw(&self, id: FnId, i: usize) -> Value {
         match self.heap.function(id) {
-            Function::Lua(c) => c.upvals.get(i).copied().unwrap_or_default(),
+            Function::Lua(c) => *c.upvals.get(i).unwrap_or(&NIL),
             Function::Native(_) => Value::Nil,
         }
     }
@@ -921,6 +920,58 @@ impl Core {
             return Err(self.runtime_error("invalid child prototype"));
         };
         let nups = usize::from(protos.get(child_id).nups);
+        // Fast path for 1- or 2-upval closures with non-ref, non-self captures:
+        // populate `Upvals::{One,Two}` directly before `new_function`, avoiding
+        // a second arena lookup and `[Value::Nil; 8]` scratch array.
+        if nups == 1 {
+            let c0 = code.get(pc).copied().unwrap_or(0);
+            let k0 = insn_a(c0);
+            let ub0 = insn_b(c0);
+            if k0 != CAPTURE_REF && !(k0 == CAPTURE_VAL && ub0 == a) {
+                let u0 = if k0 == CAPTURE_VAL {
+                    self.get(base.wrapping_add(usize::from(ub0)))
+                } else {
+                    self.closure_upval_raw(closure, usize::from(ub0))
+                };
+                let f = self.heap.new_function(Function::Lua(LuaClosure {
+                    proto_id: child_id,
+                    env: env_id,
+                    upvals: Upvals::One(u0),
+                }))?;
+                self.set(base.wrapping_add(usize::from(a)), Value::Function(f));
+                self.safepoint();
+                return Ok(pc.wrapping_add(1));
+            }
+        } else if nups == 2 {
+            let c0 = code.get(pc).copied().unwrap_or(0);
+            let c1 = code.get(pc.wrapping_add(1)).copied().unwrap_or(0);
+            let (k0, ub0) = (insn_a(c0), insn_b(c0));
+            let (k1, ub1) = (insn_a(c1), insn_b(c1));
+            if k0 != CAPTURE_REF
+                && k1 != CAPTURE_REF
+                && !(k0 == CAPTURE_VAL && ub0 == a)
+                && !(k1 == CAPTURE_VAL && ub1 == a)
+            {
+                let u0 = if k0 == CAPTURE_VAL {
+                    self.get(base.wrapping_add(usize::from(ub0)))
+                } else {
+                    self.closure_upval_raw(closure, usize::from(ub0))
+                };
+                let u1 = if k1 == CAPTURE_VAL {
+                    self.get(base.wrapping_add(usize::from(ub1)))
+                } else {
+                    self.closure_upval_raw(closure, usize::from(ub1))
+                };
+                let f = self.heap.new_function(Function::Lua(LuaClosure {
+                    proto_id: child_id,
+                    env: env_id,
+                    upvals: Upvals::Two([u0, u1]),
+                }))?;
+                self.set(base.wrapping_add(usize::from(a)), Value::Function(f));
+                self.safepoint();
+                return Ok(pc.wrapping_add(2));
+            }
+        }
         let closure_value = LuaClosure {
             proto_id: child_id,
             env: env_id,
@@ -1193,30 +1244,6 @@ impl Core {
                             return Ok(CallSlow::SameFrame);
                         }
                     }
-                    NativeFn::CoResume(_) => {
-                        if let Some((frame, next_pc)) =
-                            self.enter_co_resume((callee, id, nargs, nresults), pc, false)
-                        {
-                            let co_env = self.closure_env(frame.closure);
-                            return Ok(CallSlow::SwitchLua(frame, co_env, next_pc));
-                        }
-                    }
-                    NativeFn::CoWrap(_) => {
-                        if let Some((frame, next_pc)) =
-                            self.enter_co_resume((callee, id, nargs, nresults), pc, true)
-                        {
-                            let co_env = self.closure_env(frame.closure);
-                            return Ok(CallSlow::SwitchLua(frame, co_env, next_pc));
-                        }
-                    }
-                    NativeFn::CoYield(_) => {
-                        if let Some((frame, next_pc)) =
-                            self.enter_co_yield((callee, id, nargs, nresults), pc)
-                        {
-                            let resumer_env = self.closure_env(frame.closure);
-                            return Ok(CallSlow::SwitchLua(frame, resumer_env, next_pc));
-                        }
-                    }
                     NativeFn::Plain(_)
                     | NativeFn::MathRandom(_)
                     | NativeFn::Interruptible(_)
@@ -1226,6 +1253,9 @@ impl Core {
                     | NativeFn::Xpcall(_)
                     | NativeFn::Format(_)
                     | NativeFn::TableFind(_)
+                    | NativeFn::CoResume(_)
+                    | NativeFn::CoWrap(_)
+                    | NativeFn::CoYield(_)
                     | NativeFn::HostFull(..) => {}
                 },
             }
@@ -1568,7 +1598,7 @@ impl Core {
             }
             macro_rules! kst {
                 ($i:expr) => {
-                    proto.k.get($i as usize).copied().unwrap_or_default()
+                    *proto.k.get($i as usize).unwrap_or(&NIL)
                 };
             }
             macro_rules! kst_ref {
@@ -1610,6 +1640,13 @@ impl Core {
                     let v = $v;
                     if let Some(slot) = regs.get_mut(usize::from($i)) {
                         *slot = v;
+                    }
+                }};
+            }
+            macro_rules! copy_r {
+                ($i:expr, $src:expr) => {{
+                    if let Some(slot) = regs.get_mut(usize::from($i)) {
+                        *slot = *$src;
                     }
                 }};
             }
@@ -2085,13 +2122,13 @@ impl Core {
                         continue;
                     }
                     op::LOADK => {
-                        set_r!(insn_a(insn), kst!(insn_d(insn)));
+                        copy_r!(insn_a(insn), kst_ref!(insn_d(insn)));
                         continue;
                     }
                     op::LOADKX => {
                         let aux = aux!();
                         pc = pc.wrapping_add(1);
-                        set_r!(insn_a(insn), kst!(aux));
+                        copy_r!(insn_a(insn), kst_ref!(aux));
                         continue;
                     }
                     op::MOVE => {
@@ -2102,21 +2139,20 @@ impl Core {
                     op::GETGLOBAL => {
                         let a = insn_a(insn);
                         let insn_pc = pc.wrapping_sub(1);
-                        let key = *kst_ref!(aux!());
+                        let key = kst_ref!(aux!());
                         let env_id = env_id_of(env_safe);
                         if meta_chain_ok(env_safe)
-                            && let Value::String(key_id) = key
-                        {
-                            let v = self
+                            && let &Value::String(key_id) = key
+                            && let Some(v) = self
                                 .heap
                                 .table(env_id)
-                                .get_str_cached(key_id, proto.ic.get(insn_pc));
-                            if !v.is_nil() {
-                                set_r!(a, v);
-                                pc = pc.wrapping_add(1);
-                                continue;
-                            }
+                                .get_str_cached_ref(key_id, proto.ic.get(insn_pc))
+                        {
+                            copy_r!(a, v);
+                            pc = pc.wrapping_add(1);
+                            continue;
                         }
+                        let key = *key;
                         pc = pc.wrapping_add(1);
                         if !self.op_getglobal_slow(a, env_id, key, base, pc)? {
                             continue 'frame;
@@ -2133,16 +2169,18 @@ impl Core {
                         let a = insn_a(insn);
                         let b = insn_b(insn);
                         let raw = match self.heap.function(closure) {
-                            Function::Lua(c) => {
-                                c.upvals.get(usize::from(b)).copied().unwrap_or_default()
-                            }
-                            Function::Native(_) => Value::Nil,
+                            Function::Lua(c) => c.upvals.get(usize::from(b)).unwrap_or(&NIL),
+                            Function::Native(_) => &NIL,
                         };
                         match raw {
-                            Value::UpRef(id) => match self.heap.upval(id) {
-                                Upval::Closed(v) => {
-                                    set_r!(a, v);
+                            &Value::UpRef(id) => match *self.heap.upval_ref(id) {
+                                Upval::Closed(ref v) => {
+                                    copy_r!(a, v);
                                     continue;
+                                }
+                                Upval::Open(thread, slot) if thread == self.current => {
+                                    let v = self.get(slot as usize);
+                                    self.set(base.wrapping_add(usize::from(a)), v);
                                 }
                                 Upval::Open(..) => {
                                     sync_pc!();
@@ -2151,40 +2189,46 @@ impl Core {
                                 }
                             },
                             v => {
-                                set_r!(a, v);
+                                copy_r!(a, v);
                                 continue;
                             }
                         }
                     }
                     op::SETUPVAL => {
-                        let v = *r_ref!(insn_a(insn));
+                        let v_ref = r_ref!(insn_a(insn));
                         let b = insn_b(insn);
-                        let raw = match self.heap.function(closure) {
-                            Function::Lua(c) => {
-                                c.upvals.get(usize::from(b)).copied().unwrap_or_default()
-                            }
-                            Function::Native(_) => Value::Nil,
+                        let up_id = match self.heap.function(closure) {
+                            Function::Lua(c) => match c.upvals.get(usize::from(b)) {
+                                Some(&Value::UpRef(id)) => Some(id),
+                                _ => None,
+                            },
+                            Function::Native(_) => None,
                         };
-                        match raw {
-                            Value::UpRef(id) => match self.heap.upval(id) {
+                        if let Some(id) = up_id {
+                            let v = *v_ref;
+                            match *self.heap.upval_ref(id) {
                                 Upval::Closed(_) => {
                                     self.heap.set_upval(id, Upval::Closed(v));
                                     continue;
+                                }
+                                Upval::Open(thread, slot) if thread == self.current => {
+                                    self.set(slot as usize, v);
                                 }
                                 Upval::Open(..) => {
                                     sync_pc!();
                                     self.upval_set(id, v);
                                 }
-                            },
-                            _ => {
-                                if let Function::Lua(c) =
-                                    self.heap.function_mut_if(closure, v.is_collectable())
-                                    && let Some(slot) = c.upvals.get_mut(usize::from(b))
-                                {
-                                    *slot = v;
-                                }
-                                continue;
                             }
+                        } else {
+                            let collectable = v_ref.is_collectable();
+                            let v = *v_ref;
+                            if let Function::Lua(c) =
+                                self.heap.function_mut_if(closure, collectable)
+                                && let Some(slot) = c.upvals.get_mut(usize::from(b))
+                            {
+                                *slot = v;
+                            }
+                            continue;
                         }
                     }
                     op::CLOSEUPVALS => {
@@ -2193,9 +2237,9 @@ impl Core {
                     }
                     op::GETIMPORT => {
                         let a = insn_a(insn);
-                        let kv = *kst_ref!(insn_d(insn));
+                        let kv = kst_ref!(insn_d(insn));
                         if !kv.is_nil() && env_is_safe(env_safe) {
-                            set_r!(a, kv);
+                            copy_r!(a, kv);
                             pc = pc.wrapping_add(1);
                             continue;
                         }
@@ -2206,26 +2250,24 @@ impl Core {
                             let env_tbl = self.heap.table(env_id);
                             let count = aux >> 30;
                             if count == 1
-                                && let Value::String(k0) = *kst_ref!(import_key(aux, 0))
+                                && let &Value::String(k0) = kst_ref!(import_key(aux, 0))
+                                && let Some(v) =
+                                    env_tbl.get_str_cached_ref(k0, proto.ic.get(insn_pc))
                             {
-                                let v = env_tbl.get_str_cached(k0, proto.ic.get(insn_pc));
-                                if !v.is_nil() {
-                                    set_r!(a, v);
-                                    pc = pc.wrapping_add(1);
-                                    continue;
-                                }
+                                copy_r!(a, v);
+                                pc = pc.wrapping_add(1);
+                                continue;
                             } else if count == 2
-                                && let Value::String(k0) = *kst_ref!(import_key(aux, 0))
-                                && let Value::Table(t1) =
-                                    env_tbl.get_str_cached(k0, proto.ic.get(insn_pc))
-                                && let Value::String(k1) = *kst_ref!(import_key(aux, 1))
+                                && let &Value::String(k0) = kst_ref!(import_key(aux, 0))
+                                && let Some(&Value::Table(t1)) =
+                                    env_tbl.get_str_cached_ref(k0, proto.ic.get(insn_pc))
+                                && let &Value::String(k1) = kst_ref!(import_key(aux, 1))
+                                && let Some(v) =
+                                    self.heap.table(t1).get_str_cached_ref(k1, proto.ic.get(pc))
                             {
-                                let v = self.heap.table(t1).get_str_cached(k1, proto.ic.get(pc));
-                                if !v.is_nil() {
-                                    set_r!(a, v);
-                                    pc = pc.wrapping_add(1);
-                                    continue;
-                                }
+                                copy_r!(a, v);
+                                pc = pc.wrapping_add(1);
+                                continue;
                             }
                         }
                         pc = pc.wrapping_add(1);
@@ -2248,17 +2290,20 @@ impl Core {
                             if let &Value::Number(n) = key {
                                 let i = n as i32;
                                 if f64::from(i) == n
-                                    && let Some(&v) =
+                                    && let Some(v) =
                                         table.array().get((i as u32).wrapping_sub(1) as usize)
                                     && (!v.is_nil() || table.meta.is_none())
                                 {
-                                    set_r!(a, v);
+                                    copy_r!(a, v);
                                     continue;
                                 }
                             }
-                            let v = table.get(*key);
-                            if !v.is_nil() || table.meta.is_none() {
-                                set_r!(a, v);
+                            if let Some(v) = table.get_ref(*key) {
+                                copy_r!(a, v);
+                                continue;
+                            }
+                            if table.meta.is_none() {
+                                set_r!(a, Value::Nil);
                                 continue;
                             }
                         }
@@ -2273,7 +2318,7 @@ impl Core {
                         if meta_chain_ok(env_safe)
                             && let &Value::Table(t) = r_ref!(b)
                         {
-                            let v = *r_ref!(a);
+                            let v = r_ref!(a);
                             let key = r_ref!(c);
                             if let &Value::Number(n) = key {
                                 let i = n as i32;
@@ -2298,15 +2343,16 @@ impl Core {
                         let a = insn_a(insn);
                         let b = insn_b(insn);
                         let insn_pc = pc.wrapping_sub(1);
-                        let key = *kst_ref!(aux!());
+                        let key = kst_ref!(aux!());
                         let mut missed = None;
-                        if let Value::String(key_id) = key {
+                        if let &Value::String(key_id) = key {
                             match *r_ref!(b) {
                                 Value::Table(t) if meta_chain_ok(env_safe) => {
                                     let table = self.heap.table(t);
-                                    let v = table.get_str_cached(key_id, proto.ic.get(insn_pc));
-                                    if !v.is_nil() {
-                                        set_r!(a, v);
+                                    if let Some(v) =
+                                        table.get_str_cached_ref(key_id, proto.ic.get(insn_pc))
+                                    {
+                                        copy_r!(a, v);
                                         pc = pc.wrapping_add(1);
                                         continue;
                                     }
@@ -2324,21 +2370,22 @@ impl Core {
                                                 .unwrap_or_default();
                                             let mt_tbl = self.heap.table(cur_mt);
                                             match mt_tbl.get_str_hint(tm_index) {
-                                                Value::Nil => {
+                                                None => {
                                                     set_r!(a, Value::Nil);
                                                     pc = pc.wrapping_add(1);
                                                     continue;
                                                 }
-                                                Value::Table(idx_t) => {
+                                                Some(&Value::Table(idx_t)) => {
                                                     let next_tbl = if idx_t == cur_mt {
                                                         mt_tbl
                                                     } else {
                                                         self.heap.table(idx_t)
                                                     };
-                                                    let mv = next_tbl
-                                                        .get_str_cached(key_id, proto.ic.get(pc));
-                                                    if !mv.is_nil() {
-                                                        set_r!(a, mv);
+                                                    if let Some(mv) = next_tbl.get_str_cached_ref(
+                                                        key_id,
+                                                        proto.ic.get(pc),
+                                                    ) {
+                                                        copy_r!(a, mv);
                                                         pc = pc.wrapping_add(1);
                                                         continue;
                                                     }
@@ -2357,14 +2404,14 @@ impl Core {
                                                                 key_id,
                                                                 proto.ic.get(pc),
                                                             ) {
-                                                                set_r!(a, mv);
+                                                                copy_r!(a, mv);
                                                                 pc = pc.wrapping_add(1);
                                                                 continue;
                                                             }
                                                         }
                                                     }
                                                 }
-                                                _ => {}
+                                                Some(_) => {}
                                             }
                                             missed = Some(t);
                                         }
@@ -2384,6 +2431,7 @@ impl Core {
                                 _ => {}
                             }
                         }
+                        let key = *key;
                         pc = pc.wrapping_add(1);
                         if !self.op_gettableks_slow(host, a, b, key, missed, base, pc)? {
                             continue 'frame;
@@ -2393,22 +2441,21 @@ impl Core {
                         let a = insn_a(insn);
                         let b = insn_b(insn);
                         let insn_pc = pc.wrapping_sub(1);
-                        let key = *kst_ref!(aux!());
+                        let key = kst_ref!(aux!());
                         if meta_chain_ok(env_safe)
                             && let &Value::Table(t) = r_ref!(b)
-                            && let Value::String(key_id) = key
-                        {
-                            let v = *r_ref!(a);
-                            if self.heap.table_set_live_str_slot_cached(
+                            && let &Value::String(key_id) = key
+                            && self.heap.table_set_live_str_slot_cached(
                                 t,
                                 key_id,
-                                v,
+                                r_ref!(a),
                                 proto.ic.get(insn_pc),
-                            ) {
-                                pc = pc.wrapping_add(1);
-                                continue;
-                            }
+                            )
+                        {
+                            pc = pc.wrapping_add(1);
+                            continue;
                         }
+                        let key = *key;
                         pc = pc.wrapping_add(1);
                         if !self.op_settableks_slow(a, b, key, base, pc)? {
                             continue 'frame;
@@ -2423,17 +2470,18 @@ impl Core {
                         {
                             let table = self.heap.table(t);
                             let idx = usize::from(c);
-                            if let Some(&v) = table.array().get(idx) {
+                            if let Some(v) = table.array().get(idx) {
                                 if !v.is_nil() || table.meta.is_none() {
-                                    set_r!(a, v);
+                                    copy_r!(a, v);
                                     continue;
                                 }
-                            } else {
-                                let v = table.get_int(i64::from(c).wrapping_add(1));
-                                if !v.is_nil() || table.meta.is_none() {
-                                    set_r!(a, v);
-                                    continue;
-                                }
+                            } else if let Some(v) = table.get_int_ref(i64::from(c).wrapping_add(1))
+                            {
+                                copy_r!(a, v);
+                                continue;
+                            } else if table.meta.is_none() {
+                                set_r!(a, Value::Nil);
+                                continue;
                             }
                         }
                         if !self.op_gettablen_slow(insn, base, pc)? {
@@ -2446,11 +2494,11 @@ impl Core {
                         let c = insn_c(insn);
                         if meta_chain_ok(env_safe)
                             && let &Value::Table(t) = r_ref!(b)
+                            && self
+                                .heap
+                                .table_set_live_array_slot(t, usize::from(c), r_ref!(a))
                         {
-                            let v = *r_ref!(a);
-                            if self.heap.table_set_live_array_slot(t, usize::from(c), v) {
-                                continue;
-                            }
+                            continue;
                         }
                         if !self.op_settablen_slow(insn, base, pc)? {
                             continue 'frame;
@@ -2487,14 +2535,14 @@ impl Core {
                         let b = insn_b(insn);
                         let insn_pc = pc.wrapping_sub(1);
                         let kidx = aux!();
-                        let key = *kst_ref!(kidx);
-                        let rb = *r_ref!(b);
-                        if let Value::String(key_id) = key {
-                            match rb {
+                        let key = kst_ref!(kidx);
+                        if let &Value::String(key_id) = key {
+                            match *r_ref!(b) {
                                 Value::Table(t) if meta_chain_ok(env_safe) => {
                                     let table = self.heap.table(t);
-                                    let mut v = table.get_str_cached(key_id, proto.ic.get(insn_pc));
-                                    if v.is_nil()
+                                    let mut v =
+                                        table.get_str_cached_ref(key_id, proto.ic.get(insn_pc));
+                                    if v.is_none()
                                         && meta_chain_gt1(env_safe)
                                         && let Some(cur_mt) = table.meta
                                     {
@@ -2504,14 +2552,17 @@ impl Core {
                                             .copied()
                                             .unwrap_or_default();
                                         let mt_tbl = self.heap.table(cur_mt);
-                                        if let Value::Table(idx_t) = mt_tbl.get_str_hint(tm_index) {
+                                        if let Some(&Value::Table(idx_t)) =
+                                            mt_tbl.get_str_hint(tm_index)
+                                        {
                                             let next_tbl = if idx_t == cur_mt {
                                                 mt_tbl
                                             } else {
                                                 self.heap.table(idx_t)
                                             };
-                                            v = next_tbl.get_str_cached(key_id, proto.ic.get(pc));
-                                            if v.is_nil()
+                                            v = next_tbl
+                                                .get_str_cached_ref(key_id, proto.ic.get(pc));
+                                            if v.is_none()
                                                 && let Some(next_mt) = next_tbl.meta
                                                 && let Some(mv) = index_str_chain_deep(
                                                     &self.heap,
@@ -2521,19 +2572,20 @@ impl Core {
                                                     key_id,
                                                     proto.ic.get(pc),
                                                 )
+                                                && !mv.is_nil()
                                             {
-                                                v = mv;
+                                                v = Some(mv);
                                             }
                                         }
                                     }
-                                    if !v.is_nil() {
-                                        set_r!(a.wrapping_add(1), rb);
-                                        set_r!(a, v);
+                                    if let Some(v) = v {
+                                        set_r!(a.wrapping_add(1), Value::Table(t));
+                                        copy_r!(a, v);
                                         pc = pc.wrapping_add(1);
                                         continue;
                                     }
                                 }
-                                Value::String(_) if meta_chain_gt1(env_safe) => {
+                                Value::String(s) if meta_chain_gt1(env_safe) => {
                                     if let Some(mt) = self.string_meta {
                                         let mt_tbl = self.heap.table(mt);
                                         let tm_namecall = self
@@ -2549,25 +2601,24 @@ impl Core {
                                         if mt_tbl
                                             .get_tm_cached(tm_namecall, TM_FLAG_NAMECALL)
                                             .is_nil()
-                                            && let Value::Table(str_lib) =
+                                            && let Some(&Value::Table(str_lib)) =
                                                 mt_tbl.get_str_hint(tm_index)
-                                        {
-                                            let v = self
+                                            && let Some(v) = self
                                                 .heap
                                                 .table(str_lib)
-                                                .get_str_cached(key_id, proto.ic.get(pc));
-                                            if !v.is_nil() {
-                                                set_r!(a.wrapping_add(1), rb);
-                                                set_r!(a, v);
-                                                pc = pc.wrapping_add(1);
-                                                continue;
-                                            }
+                                                .get_str_cached_ref(key_id, proto.ic.get(pc))
+                                        {
+                                            set_r!(a.wrapping_add(1), Value::String(s));
+                                            copy_r!(a, v);
+                                            pc = pc.wrapping_add(1);
+                                            continue;
                                         }
                                     }
                                 }
                                 _ => {}
                             }
                         }
+                        let key = *key;
                         pc = pc.wrapping_add(1);
                         if !self.op_namecall_slow(a, b, kidx, key, base, pc)? {
                             continue 'frame;
@@ -2740,6 +2791,29 @@ impl Core {
                                             }
                                         }
                                     }
+                                    NativeFn::CoResume(_)
+                                    | NativeFn::CoWrap(_)
+                                    | NativeFn::CoYield(_) => {
+                                        let switched = match func {
+                                            NativeFn::CoYield(_) => self
+                                                .enter_co_yield((callee, id, nargs, nresults), pc),
+                                            _ => self.enter_co_resume(
+                                                (callee, id, nargs, nresults),
+                                                pc,
+                                                matches!(func, NativeFn::CoWrap(_)),
+                                            ),
+                                        };
+                                        if let Some((frame, next_pc)) = switched {
+                                            let next_env = self.closure_env(frame.closure);
+                                            switch_to!(
+                                                frame,
+                                                protos.get(frame.lua_proto()),
+                                                next_env,
+                                                next_pc
+                                            );
+                                            handled = true;
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
@@ -2774,7 +2848,7 @@ impl Core {
                             let nresults = done.nresults();
                             if nresults == 1 {
                                 let v = if n >= 1 {
-                                    self.exec.stack.get(ra).copied().unwrap_or_default()
+                                    *self.exec.stack.get(ra).unwrap_or(&NIL)
                                 } else {
                                     Value::Nil
                                 };
@@ -3018,35 +3092,43 @@ impl Core {
                         arith_vvn!(insn, insn_a(insn), /, kst_ref!(insn_b(insn)), r_ref!(insn_c(insn)))
                     }
                     op::AND => {
-                        let x = *r_ref!(insn_b(insn));
-                        let out = if x.truthy() { *r_ref!(insn_c(insn)) } else { x };
+                        let b = insn_b(insn);
+                        let out = if r_ref!(b).truthy() {
+                            *r_ref!(insn_c(insn))
+                        } else {
+                            *r_ref!(b)
+                        };
                         set_r!(insn_a(insn), out);
                         continue;
                     }
                     op::OR => {
-                        let x = *r_ref!(insn_b(insn));
-                        let out = if x.truthy() { x } else { *r_ref!(insn_c(insn)) };
+                        let b = insn_b(insn);
+                        let out = if r_ref!(b).truthy() {
+                            *r_ref!(b)
+                        } else {
+                            *r_ref!(insn_c(insn))
+                        };
                         set_r!(insn_a(insn), out);
                         continue;
                     }
                     op::ANDK => {
-                        let x = *r_ref!(insn_b(insn));
-                        let out = if x.truthy() {
-                            *kst_ref!(insn_c(insn))
+                        let b = insn_b(insn);
+                        if r_ref!(b).truthy() {
+                            copy_r!(insn_a(insn), kst_ref!(insn_c(insn)));
                         } else {
-                            x
-                        };
-                        set_r!(insn_a(insn), out);
+                            let out = *r_ref!(b);
+                            set_r!(insn_a(insn), out);
+                        }
                         continue;
                     }
                     op::ORK => {
-                        let x = *r_ref!(insn_b(insn));
-                        let out = if x.truthy() {
-                            x
+                        let b = insn_b(insn);
+                        if r_ref!(b).truthy() {
+                            let out = *r_ref!(b);
+                            set_r!(insn_a(insn), out);
                         } else {
-                            *kst_ref!(insn_c(insn))
-                        };
-                        set_r!(insn_a(insn), out);
+                            copy_r!(insn_a(insn), kst_ref!(insn_c(insn)));
+                        }
                         continue;
                     }
                     op::CONCAT => {
@@ -3195,7 +3277,7 @@ impl Core {
                             }
                             let table = self.heap.table(t);
                             let arr = table.array();
-                            if let Some(&value) = arr.get(index)
+                            if let Some(value) = arr.get(index)
                                 && !value.is_nil()
                             {
                                 let next = index.wrapping_add(1);
@@ -3205,7 +3287,7 @@ impl Core {
                                 );
                                 set_r!(a.wrapping_add(3), Value::Number(next as f64));
                                 if nvars >= 2 {
-                                    set_r!(a.wrapping_add(4), value);
+                                    copy_r!(a.wrapping_add(4), value);
                                 }
                                 pc = jump(pc, insn_d(insn));
                                 continue;
@@ -3219,14 +3301,13 @@ impl Core {
                                 && !node.val.is_nil()
                             {
                                 let next = index.wrapping_add(1);
-                                let (key, value) = (node.key, node.val);
                                 set_r!(
                                     a.wrapping_add(2),
                                     Value::LightUserdata(next as u64, LU_TAG_ITERATOR)
                                 );
-                                set_r!(a.wrapping_add(3), key);
+                                copy_r!(a.wrapping_add(3), &node.key);
                                 if nvars >= 2 {
-                                    set_r!(a.wrapping_add(4), value);
+                                    copy_r!(a.wrapping_add(4), &node.val);
                                 }
                                 pc = jump(pc, insn_d(insn));
                                 continue;

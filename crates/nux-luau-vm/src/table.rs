@@ -575,15 +575,15 @@ impl Table {
             .map_or(Value::Nil, |n| n.val)
     }
 
-    /// String lookup accelerated by a per-instruction inline slot cache, with
-    /// an inline single-probe miss on the key's main position so absent keys
-    /// on non-colliding chains never leave the fast path.
-    ///
-    /// A non-nil `node.val` guarantees `!node.dead` (`dead` is only ever set on
-    /// nil nodes during GC clearing/tracing and cleared on every key insert), so
-    /// a live hit skips both the `dead` load and redundant `StrId::hash` compare.
+    /// String lookup accelerated by a per-instruction inline slot cache,
+    /// returning a direct `&Value` borrow on live hits so callers copy the
+    /// 16-byte `Value` without scalarizing `(tag, [u8; 15])` or using `sret`.
     #[inline(always)]
-    pub(crate) fn get_str_cached(&self, key: StrId, cache: Option<&AtomicU16>) -> Value {
+    pub(crate) fn get_str_cached_ref(
+        &self,
+        key: StrId,
+        cache: Option<&AtomicU16>,
+    ) -> Option<&Value> {
         let mut tried = usize::MAX;
         if let Some(slot) = cache {
             let idx = usize::from(slot.load(Ordering::Relaxed));
@@ -592,14 +592,14 @@ impl Table {
                     && s.index == key.index
                     && !node.val.is_nil()
                 {
-                    return node.val;
+                    return Some(&node.val);
                 }
                 tried = idx;
             }
         }
         let len = self.nodes.len();
         if len == 0 {
-            return Value::Nil;
+            return None;
         }
         let mp = hash_str(key) & len.wrapping_sub(1);
         if let Some(node) = self.nodes.get(mp) {
@@ -611,21 +611,21 @@ impl Table {
                 if let (Some(slot), Ok(idx)) = (cache, u16::try_from(mp)) {
                     slot.store(idx, Ordering::Relaxed);
                 }
-                return node.val;
+                return Some(&node.val);
             }
             if node.next == 0 {
-                return Value::Nil;
+                return None;
             }
         }
-        self.get_str_cached_miss(key, cache)
+        self.get_str_cached_miss_ref(key, cache)
     }
 
     /// `__index` lookup on a metatable accelerated by `tm_index_slot` and
-    /// `TM_FLAG_INDEX`.
+    /// `TM_FLAG_INDEX`. Returns `None` when absent or nil.
     #[inline(always)]
-    pub(crate) fn get_str_hint(&self, key: StrId) -> Value {
+    pub(crate) fn get_str_hint(&self, key: StrId) -> Option<&Value> {
         if self.nodes.is_empty() || (self.tm_flags.get() & TM_FLAG_INDEX) != 0 {
-            return Value::Nil;
+            return None;
         }
         let idx = usize::from(self.tm_index_slot.get());
         if let Some(node) = self.nodes.get(idx)
@@ -633,18 +633,18 @@ impl Table {
             && s.index == key.index
         {
             if !node.val.is_nil() {
-                return node.val;
+                return Some(&node.val);
             }
             if !node.dead {
                 self.tm_flags.set(self.tm_flags.get() | TM_FLAG_INDEX);
-                return Value::Nil;
+                return None;
             }
         }
         self.get_str_hint_miss(key)
     }
 
     #[inline(never)]
-    fn get_str_hint_miss(&self, key: StrId) -> Value {
+    fn get_str_hint_miss(&self, key: StrId) -> Option<&Value> {
         if let Some(i) = self.find_str(key)
             && let Some(node) = self.nodes.get(i)
             && !node.val.is_nil()
@@ -652,10 +652,10 @@ impl Table {
             if let Ok(idx) = u16::try_from(i) {
                 self.tm_index_slot.set(idx);
             }
-            return node.val;
+            return Some(&node.val);
         }
         self.tm_flags.set(self.tm_flags.get() | TM_FLAG_INDEX);
-        Value::Nil
+        None
     }
 
     /// Metamethod lookup with negative caching under `flag` (`TM_FLAG_*`).
@@ -672,22 +672,65 @@ impl Table {
     }
 
     #[inline(never)]
-    fn get_str_cached_miss(&self, key: StrId, cache: Option<&AtomicU16>) -> Value {
+    fn get_str_cached_miss_ref(&self, key: StrId, cache: Option<&AtomicU16>) -> Option<&Value> {
         if let Some(i) = self.find_str(key) {
             if let (Some(slot), Ok(idx)) = (cache, u16::try_from(i)) {
                 slot.store(idx, Ordering::Relaxed);
             }
-            return self.nodes.get(i).map_or(Value::Nil, |n| n.val);
+            return self.nodes.get(i).and_then(
+                |n| {
+                    if n.val.is_nil() { None } else { Some(&n.val) }
+                },
+            );
         }
-        Value::Nil
+        None
     }
 
     #[inline]
     pub(crate) fn get_int(&self, index: i64) -> Value {
         if let Some(slot) = array_slot(index, self.array.len()) {
-            return self.array.get(slot).copied().unwrap_or_default();
+            return *self.array.get(slot).unwrap_or(&Value::Nil);
         }
         self.get_hash(Value::Number(index as f64))
+    }
+
+    #[inline]
+    pub(crate) fn get_str_ref(&self, key: StrId) -> Option<&Value> {
+        self.find_str(key)
+            .and_then(|i| self.nodes.get(i))
+            .map(|n| &n.val)
+            .filter(|v| !v.is_nil())
+    }
+
+    #[inline]
+    pub(crate) fn get_int_ref(&self, index: i64) -> Option<&Value> {
+        if let Some(slot) = array_slot(index, self.array.len()) {
+            return self.array.get(slot).filter(|v| !v.is_nil());
+        }
+        self.get_hash_ref(Value::Number(index as f64))
+    }
+
+    #[inline]
+    fn get_hash_ref(&self, key: Value) -> Option<&Value> {
+        self.find_node(key)
+            .and_then(|i| self.nodes.get(i))
+            .map(|n| &n.val)
+            .filter(|v| !v.is_nil())
+    }
+
+    /// Raw get returning `Some(&Value)` for a present non-nil entry and `None`
+    /// otherwise, avoiding 16-byte value copies across tag checks.
+    #[inline]
+    pub(crate) fn get_ref(&self, key: Value) -> Option<&Value> {
+        match key {
+            Value::String(s) => self.get_str_ref(s),
+            Value::Number(_) => match array_index(key) {
+                Some(i) => self.get_int_ref(i),
+                None => self.get_hash_ref(key),
+            },
+            Value::Nil => None,
+            _ => self.get_hash_ref(key),
+        }
     }
 
     #[inline]
@@ -793,7 +836,7 @@ impl Table {
     /// cannot trigger `__newindex`: writable table, slot exists, and either
     /// already holds a non-nil value or the table has no metatable.
     #[inline(always)]
-    pub(crate) fn set_live_slot(&mut self, key: Value, val: Value) -> bool {
+    pub(crate) fn set_live_slot(&mut self, key: Value, val: &Value) -> bool {
         if self.readonly {
             return false;
         }
@@ -805,9 +848,9 @@ impl Table {
             if let Some(entry) = self.array.get_mut(slot)
                 && (!entry.is_nil() || no_meta)
             {
-                *entry = val;
+                *entry = *val;
                 self.has_gc_array |= val.is_collectable();
-                self.note_array_write(slot, val);
+                self.note_array_write(slot, *val);
                 return true;
             }
             return false;
@@ -815,7 +858,7 @@ impl Table {
         if let Some(entry) = self.hash_slot_mut(key)
             && (!entry.is_nil() || no_meta)
         {
-            *entry = val;
+            *entry = *val;
             if matches!(key, Value::String(_)) {
                 self.tm_flags.set(0);
             }
@@ -828,7 +871,7 @@ impl Table {
     /// table is writable and either the slot is non-nil or the table has no
     /// metatable.
     #[inline(always)]
-    pub(crate) fn set_live_array_slot(&mut self, idx0: usize, val: Value) -> bool {
+    pub(crate) fn set_live_array_slot(&mut self, idx0: usize, val: &Value) -> bool {
         if self.readonly {
             return false;
         }
@@ -837,10 +880,10 @@ impl Table {
             if was_nil && self.meta.is_some() {
                 return false;
             }
-            *entry = val;
+            *entry = *val;
             self.has_gc_array |= val.is_collectable();
             if was_nil || val.is_nil() {
-                self.note_array_write(idx0, val);
+                self.note_array_write(idx0, *val);
             }
             return true;
         }
@@ -853,7 +896,7 @@ impl Table {
     pub(crate) fn set_live_str_slot_cached(
         &mut self,
         key: StrId,
-        val: Value,
+        val: &Value,
         cache: Option<&AtomicU16>,
     ) -> bool {
         if self.readonly {
@@ -866,12 +909,12 @@ impl Table {
                 && s.index == key.index
             {
                 if !node.val.is_nil() {
-                    node.val = val;
+                    node.val = *val;
                     self.tm_flags.set(0);
                     return true;
                 }
                 if !node.dead && self.meta.is_none() {
-                    node.val = val;
+                    node.val = *val;
                     self.tm_flags.set(0);
                     return true;
                 }
@@ -884,7 +927,7 @@ impl Table {
     fn set_live_str_slot_cached_miss(
         &mut self,
         key: StrId,
-        val: Value,
+        val: &Value,
         cache: Option<&AtomicU16>,
     ) -> bool {
         let Some(i) = self.find_str(key) else {
@@ -897,7 +940,7 @@ impl Table {
         if let Some(node) = self.nodes.get_mut(i)
             && (!node.val.is_nil() || no_meta)
         {
-            node.val = val;
+            node.val = *val;
             self.tm_flags.set(0);
             return true;
         }
@@ -1552,7 +1595,7 @@ mod tests {
         let k_namecall = crate::value::StrId::new(2, b"__namecall");
 
         // Initially absent -> negative flags populated.
-        assert!(mt.get_str_hint(k_index).is_nil());
+        assert!(mt.get_str_hint(k_index).is_none());
         assert_ne!(mt.tm_flags.get() & super::TM_FLAG_INDEX, 0);
         assert!(
             mt.get_tm_cached(k_namecall, super::TM_FLAG_NAMECALL)
@@ -1563,23 +1606,23 @@ mod tests {
         // Insert `__index` -> negative bit cleared, hint caches slot.
         let v1 = Value::Table(crate::value::TableId(7));
         assert!(mt.set(Value::String(k_index), v1, &mut budget).is_ok());
-        assert!(mt.get_str_hint(k_index).raw_eq(v1));
+        assert!(mt.get_str_hint(k_index).is_some_and(|v| v.raw_eq(v1)));
         assert_ne!(mt.tm_index_slot.get(), super::TM_SLOT_NONE);
 
         // Overwrite `__index` to nil via `set_live_str_slot_cached` -> returns nil.
-        assert!(mt.set_live_str_slot_cached(k_index, Value::Nil, None));
-        assert!(mt.get_str_hint(k_index).is_nil());
+        assert!(mt.set_live_str_slot_cached(k_index, &Value::Nil, None));
+        assert!(mt.get_str_hint(k_index).is_none());
         assert_ne!(mt.tm_flags.get() & super::TM_FLAG_INDEX, 0);
 
         // GC trace marks the nil entry dead; re-inserting must find the new slot.
         mt.trace(false, false, |_| {});
         let v2 = Value::Table(crate::value::TableId(9));
         assert!(mt.set(Value::String(k_index), v2, &mut budget).is_ok());
-        assert!(mt.get_str_hint(k_index).raw_eq(v2));
+        assert!(mt.get_str_hint(k_index).is_some_and(|v| v.raw_eq(v2)));
 
         // Clear resets hint and flags cleanly.
         mt.clear();
-        assert!(mt.get_str_hint(k_index).is_nil());
+        assert!(mt.get_str_hint(k_index).is_none());
         assert!(mt.set(Value::String(k_namecall), v2, &mut budget).is_ok());
         assert!(
             mt.get_tm_cached(k_namecall, super::TM_FLAG_NAMECALL)

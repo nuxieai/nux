@@ -181,6 +181,15 @@ impl Frame {
     /// A Lua frame whose closure shares the caller's environment table (when
     /// `Core::env_changed` is false, `RETURN` reuses `env_safe` directly).
     pub(crate) const SAME_ENV: u8 = 16;
+    /// A `coroutine.yield` native frame pushed by `enter_co_yield` without a
+    /// `Pending` entry (equivalent to `Wait::Yield`, `restore: None`).
+    pub(crate) const YIELDING: u8 = 32;
+    /// A `coroutine.resume` native frame pushed by `enter_co_resume` without a
+    /// `Pending` entry (`proto.0` holds `ResumeCont::at`).
+    pub(crate) const CO_RESUME: u8 = 64;
+    /// A `coroutine.wrap` native frame pushed by `enter_co_resume` without a
+    /// `Pending` entry (`proto.0` holds `ResumeCont::at`).
+    pub(crate) const CO_WRAP: u8 = 128;
 
     #[inline]
     pub(crate) fn lua(
@@ -229,16 +238,38 @@ impl Frame {
         closure: FnId,
         nargs: usize,
     ) -> Frame {
+        Self::native_flagged(func, base, top, nresults, closure, nargs, 0, 0)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn native_flagged(
+        func: usize,
+        base: usize,
+        top: usize,
+        nresults: i32,
+        closure: FnId,
+        nargs: usize,
+        flags: u8,
+        resume_at: usize,
+    ) -> Frame {
         Frame {
             func: narrow(func),
             base: narrow(base),
             top: narrow(top),
             aux: narrow(nargs),
             closure,
-            proto: ProtoId::default(),
+            proto: ProtoId(narrow(resume_at)),
             nresults,
-            flags: 0,
+            flags,
         }
+    }
+
+    /// The `ResumeCont::at` slot stored in a `CO_RESUME` / `CO_WRAP` native
+    /// frame's unused `proto` field.
+    #[inline]
+    pub(crate) fn resume_at(&self) -> usize {
+        self.proto.0 as usize
     }
 
     #[inline]
@@ -526,7 +557,7 @@ impl Core {
 
     #[inline]
     pub(crate) fn get(&self, slot: usize) -> Value {
-        self.exec.stack.get(slot).copied().unwrap_or_default()
+        *self.exec.stack.get(slot).unwrap_or(&Value::Nil)
     }
 
     #[inline]
@@ -972,8 +1003,10 @@ impl Core {
     pub(crate) fn fast_tm(&self, mt: Option<TableId>, tm: Tm) -> Option<Value> {
         let table = self.heap.table(mt?);
         let key = self.tm(tm);
+        if tm == Tm::Index {
+            return table.get_str_hint(key).copied();
+        }
         let v = match tm {
-            Tm::Index => table.get_str_hint(key),
             Tm::NewIndex => table.get_tm_cached(key, crate::table::TM_FLAG_NEWINDEX),
             Tm::NameCall => table.get_tm_cached(key, crate::table::TM_FLAG_NAMECALL),
             Tm::ToString => table.get_tm_cached(key, crate::table::TM_FLAG_TOSTRING),

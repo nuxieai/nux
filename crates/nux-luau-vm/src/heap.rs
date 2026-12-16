@@ -144,6 +144,24 @@ impl<T: Default> Arena<T> {
         dummy
     }
 
+    /// Borrows two distinct slots `a` and `b` mutably without moving either
+    /// slot out of the arena.
+    #[inline]
+    fn get_pair_mut_both(&mut self, a: u32, b: u32) -> Option<(&mut T, &mut T)> {
+        let ia = a as usize;
+        let ib = b as usize;
+        if ia == ib || ia >= self.items.len() || ib >= self.items.len() {
+            return None;
+        }
+        if ia < ib {
+            let (left, right) = self.items.split_at_mut_checked(ib)?;
+            Some((left.get_mut(ia)?, right.first_mut()?))
+        } else {
+            let (left, right) = self.items.split_at_mut_checked(ia)?;
+            Some((right.first_mut()?, left.get_mut(ib)?))
+        }
+    }
+
     /// Borrows `src` immutably and distinct `dst` mutably without moving
     /// either slot out of the arena.
     #[inline]
@@ -1441,6 +1459,17 @@ impl Heap {
         self.threads.get_mut(id.0)
     }
 
+    /// Borrows two distinct threads mutably in one arena lookup for fast
+    /// coroutine switches.
+    #[inline]
+    pub(crate) fn thread_pair_mut(
+        &mut self,
+        a: ThreadId,
+        b: ThreadId,
+    ) -> Option<(&mut Thread, &mut Thread)> {
+        self.threads.get_pair_mut_both(a.0, b.0)
+    }
+
     /// The bytes of every parked thread's stack (`Core::accounting_drift`).
     pub(crate) fn thread_stack_bytes(&self) -> usize {
         self.threads
@@ -1705,7 +1734,7 @@ impl Heap {
     /// Store `val` into an existing slot of `key` in table `id` when writable
     /// and either non-nil or metatable-free, past the write barrier.
     #[inline(always)]
-    pub(crate) fn table_set_live_slot(&mut self, id: TableId, key: Value, val: Value) -> bool {
+    pub(crate) fn table_set_live_slot(&mut self, id: TableId, key: Value, val: &Value) -> bool {
         if self
             .tables
             .get_opt_mut(id.0)
@@ -1727,7 +1756,7 @@ impl Heap {
         &mut self,
         id: TableId,
         idx0: usize,
-        val: Value,
+        val: &Value,
     ) -> bool {
         if self
             .tables
@@ -1812,7 +1841,7 @@ impl Heap {
         &mut self,
         id: TableId,
         key: StrId,
-        val: Value,
+        val: &Value,
         cache: Option<&AtomicU16>,
     ) -> bool {
         if self
@@ -1929,6 +1958,11 @@ impl Heap {
     #[inline]
     pub(crate) fn upval(&self, id: UpvalId) -> Upval {
         *self.upvals.get(id.0)
+    }
+
+    #[inline]
+    pub(crate) fn upval_ref(&self, id: UpvalId) -> &Upval {
+        self.upvals.get(id.0)
     }
 
     #[inline]

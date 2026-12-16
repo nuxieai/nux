@@ -141,15 +141,15 @@ const _: () = assert!(core::mem::size_of::<Value>() == 16);
 const _: () = assert!(core::mem::size_of::<StrId>() == 8);
 
 impl Value {
-    #[inline]
-    pub(crate) fn is_nil(self) -> bool {
+    #[inline(always)]
+    pub(crate) fn is_nil(&self) -> bool {
         matches!(self, Value::Nil)
     }
 
     /// Whether this value references a garbage-collected heap object
     /// (C++ `iscollectable`).
     #[inline(always)]
-    pub(crate) const fn is_collectable(self) -> bool {
+    pub(crate) const fn is_collectable(&self) -> bool {
         matches!(
             self,
             Value::String(_)
@@ -163,8 +163,8 @@ impl Value {
     }
 
     /// Lua truthiness: everything but `nil` and `false`.
-    #[inline]
-    pub(crate) fn truthy(self) -> bool {
+    #[inline(always)]
+    pub(crate) fn truthy(&self) -> bool {
         !matches!(self, Value::Nil | Value::Boolean(false))
     }
 
@@ -175,8 +175,8 @@ impl Value {
 
     /// The index of `type_name` in [`TYPE_NAMES`] (`Core::type_name_str`
     /// keeps them interned).
-    #[inline]
-    pub(crate) fn type_index(self) -> usize {
+    #[inline(always)]
+    pub(crate) fn type_index(&self) -> usize {
         match self {
             Value::Nil => 0,
             Value::Boolean(_) => 1,

@@ -744,7 +744,7 @@ impl Core {
         let nresults = done.nresults();
         if nresults == 1 {
             let v = if n >= 1 {
-                self.exec.stack.get(first).copied().unwrap_or_default()
+                *self.exec.stack.get(first).unwrap_or(&Value::Nil)
             } else {
                 Value::Nil
             };
@@ -823,7 +823,7 @@ impl Core {
     /// `setfenv` change the environment). On error the frame is pushed if
     /// no observer did, so the catcher unwinds through it as through any
     /// frame.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn call_frameless(
         &mut self,
         host: &mut dyn Dispatch,
@@ -1386,7 +1386,7 @@ impl Core {
     /// pads with nil if `nresults > total` and sets `exec.top` without
     /// self-copying `func ..` over itself.
     #[inline]
-    fn finish_results_in_place(
+    pub(in crate::protocol) fn finish_results_in_place(
         &mut self,
         func: usize,
         total: usize,
