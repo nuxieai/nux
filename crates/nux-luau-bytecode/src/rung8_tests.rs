@@ -12,7 +12,7 @@ fn namecalludata_validation_accepts_call_feedback() {
     let function_id = builder.begin_function(0, false);
     let method = b"method";
     assert_eq!(
-        builder.add_constant_string(StringRef::new(method.as_ptr().cast(), method.len())),
+        builder.add_constant_string(StringRef::from_bytes(method)),
         0
     );
     builder.emit_abc(LuauOpcode::LOP_NAMECALLUDATA, 0, 1, 0);
@@ -106,8 +106,7 @@ fn decoded_string_constants_own_bytes_and_survive_non_utf8_after_table_drop() {
     let mut builder = BytecodeBuilder::new(None);
     let function_id = builder.begin_function(0, false);
     let raw_bytes: &[u8] = b"\xff\xfehello";
-    let cid =
-        builder.add_constant_string(StringRef::new(raw_bytes.as_ptr().cast(), raw_bytes.len()));
+    let cid = builder.add_constant_string(StringRef::from_bytes(raw_bytes));
     assert_eq!(cid, 0);
     builder.emit_abc(LuauOpcode::LOP_LOADK, 0, cid as u8, 0);
     builder.emit_abc(LuauOpcode::LOP_RETURN, 0, 2, 0);
@@ -151,7 +150,7 @@ fn decoded_string_constants_own_bytes_and_survive_non_utf8_after_table_drop() {
 fn decoded_empty_string_constant_roundtrips_through_bytecode_builder() {
     let mut builder = BytecodeBuilder::new(None);
     let function_id = builder.begin_function(0, false);
-    let empty_sref = StringRef::new(b"\0".as_ptr().cast(), 0);
+    let empty_sref = StringRef::from_bytes(&[]);
     let cid = builder.add_constant_string(empty_sref);
     assert_eq!(cid, 0);
     builder.emit_abc(LuauOpcode::LOP_LOADK, 0, cid as u8, 0);
@@ -199,8 +198,12 @@ fn intern_owned_bytes_deduplicates_and_releases_on_clear_strings() {
     let mut bcb = BytecodeBuilder::new(None);
     let a = bcb.intern_owned_bytes(b"shared_literal");
     let b = bcb.intern_owned_bytes(b"shared_literal");
-    assert_eq!(a.data, b.data);
-    assert_eq!(a.length, b.length);
+    assert_eq!(a.as_bytes(), b.as_bytes());
+    assert_eq!(a.len(), b.len());
+    assert!(alloc::sync::Arc::ptr_eq(
+        a.data.as_ref().unwrap(),
+        b.data.as_ref().unwrap()
+    ));
     assert_eq!(bcb.owned_strings.len(), 1);
     assert_eq!(bcb.add_string_table_entry(a), bcb.add_string_table_entry(b));
 
@@ -333,7 +336,7 @@ fn from_function_bytecode_rejects_invalid_instruction_streams() {
     assert_eq!(decoded_jumpx.instructions[1].op, LuauOpcode::LOP_JUMPX);
 
     // Run SCCP over the decoded graph containing standalone LOP_JUMPX.
-    let ops = crate::records::bc_vm_const_impl::BcVmConstImpl::new(&mut decoded_jumpx);
+    let ops = crate::records::bc_vm_const_impl::BcVmConstImpl::new();
     crate::functions::fold_constants::fold_constants(&mut decoded_jumpx, &ops);
 
     // Round-trip back through BytecodeGraphSerializer and verify the patched LOP_JUMPX target.
@@ -481,7 +484,7 @@ fn from_function_bytecode_rejects_invalid_instruction_streams() {
             .any(|edge| edge.target == loop_block_op),
         "backward standalone LOP_JUMPX must attach a self-edge to the split loop block"
     );
-    let loop_ops = crate::records::bc_vm_const_impl::BcVmConstImpl::new(&mut decoded_loop);
+    let loop_ops = crate::records::bc_vm_const_impl::BcVmConstImpl::new();
     crate::functions::fold_constants::fold_constants(&mut decoded_loop, &loop_ops);
     assert_eq!(
         decoded_loop.instructions[2].op,
@@ -1051,23 +1054,20 @@ fn failed_graph_serialization_rolls_back_prototype_on_shared_builder() {
 fn get_string_table_round_trips_non_utf8_and_shares_decoded_arcs() {
     let raw_bytes: &[u8] = b"\xff\x00\xfe\x80binary_name";
     let mut bcb = BytecodeBuilder::new(None);
-    let sref = crate::records::string_ref::StringRef {
-        data: raw_bytes.as_ptr().cast(),
-        length: raw_bytes.len(),
-    };
+    let sref = crate::records::string_ref::StringRef::from_bytes(raw_bytes);
 
     let fid1 = bcb.begin_function(0, false);
-    let cid1 = bcb.add_constant_string(sref);
-    bcb.set_debug_function_name(sref);
-    bcb.push_debug_local(sref, 0, 0, 1);
-    bcb.push_debug_local(sref, 1, 0, 1);
-    bcb.push_debug_upval(sref);
+    let cid1 = bcb.add_constant_string(sref.clone());
+    bcb.set_debug_function_name(sref.clone());
+    bcb.push_debug_local(sref.clone(), 0, 0, 1);
+    bcb.push_debug_local(sref.clone(), 1, 0, 1);
+    bcb.push_debug_upval(sref.clone());
     bcb.emit_ad(LuauOpcode::LOP_LOADK, 0, cid1 as i16);
     bcb.emit_abc(LuauOpcode::LOP_RETURN, 0, 2, 0);
     bcb.end_function(2, 1, 0, 0);
 
     let fid2 = bcb.begin_function(0, false);
-    let cid2 = bcb.add_constant_string(sref);
+    let cid2 = bcb.add_constant_string(sref.clone());
     bcb.set_debug_function_name(sref);
     bcb.emit_ad(LuauOpcode::LOP_LOADK, 0, cid2 as i16);
     bcb.emit_abc(LuauOpcode::LOP_RETURN, 0, 2, 0);

@@ -23,11 +23,11 @@ impl Parser {
         &mut self,
         start: &Location,
         attributes: &AstArray<*mut AstAttr>,
-    ) -> *mut AstStat {
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         // `declare` token is already parsed at this point
 
         if (attributes.size != 0) && (self.lexer.current().r#type != Type::ReservedFunction) {
-            return self.report_stat_error(
+            return Ok(self.report_stat_error(
                 self.lexer.current().location,
                 AstArray::default(),
                 AstArray::default(),
@@ -35,18 +35,19 @@ impl Parser {
                     "Expected a function type declaration after attribute, but got {} instead",
                     self.lexer.current().to_string()
                 ),
-            ) as *mut AstStat;
+            )? as *mut AstStat);
         }
 
-        if self.lexer.current().r#type == Type::ReservedFunction {
+        Ok(if self.lexer.current().r#type == Type::ReservedFunction {
             self.next_lexeme();
 
-            let global_name = self.parse_name("global function name");
-            let (generics, generic_packs) = self.parse_generic_type_list(false, None, None, None);
+            let global_name = self.parse_name("global function name")?;
+            let (generics, generic_packs) =
+                self.parse_generic_type_list(false, None, None, None)?;
 
             let match_paren = MatchLexeme::new(self.lexer.current());
 
-            self.expect_and_consume_type(Type('(' as i32), "global function declaration");
+            self.expect_and_consume_type(Type('(' as i32), "global function declaration")?;
 
             let mut args = TempVector::new(&mut self.scratch_binding);
 
@@ -62,21 +63,22 @@ impl Parser {
                     core::ptr::null_mut(),
                     core::ptr::null_mut(),
                     false,
-                );
+                )?;
                 vararg = res.0;
                 vararg_location = res.1;
                 vararg_annotation = res.2;
             }
 
-            self.expect_match_and_consume(')', &match_paren, false);
+            self.expect_match_and_consume(')', &match_paren, false)?;
 
-            let mut ret_types = self.parse_optional_return_type(None);
+            let mut ret_types = self.parse_optional_return_type(None)?;
             if ret_types.is_null() {
-                ret_types = unsafe {
-                    (*self.allocator).alloc(AstTypePackExplicit::new(
+                ret_types = {
+                    let __alloc_val = AstTypePackExplicit::new(
                         self.lexer.current().location,
                         AstTypeList::default(),
-                    ))
+                    );
+                    self.alloc(__alloc_val)
                 } as *mut crate::records::ast_type_pack::AstTypePack;
             }
             let end = self.lexer.current().location;
@@ -86,12 +88,12 @@ impl Parser {
 
             for i in 0..args.size() {
                 if args[i].annotation.is_null() {
-                    return self.report_stat_error(
+                    return Ok(self.report_stat_error(
                         Location::new(start.begin, end.end),
                         AstArray::default(),
                         AstArray::default(),
                         format_args!("All declaration parameters must be annotated"),
-                    ) as *mut AstStat;
+                    )? as *mut AstStat);
                 }
 
                 vars.push_back(args[i].annotation);
@@ -99,16 +101,16 @@ impl Parser {
             }
 
             if vararg && vararg_annotation.is_null() {
-                return self.report_stat_error(
+                return Ok(self.report_stat_error(
                     Location::new(start.begin, end.end),
                     AstArray::default(),
                     AstArray::default(),
                     format_args!("All declaration parameters must be annotated"),
-                ) as *mut AstStat;
+                )? as *mut AstStat);
             }
 
-            unsafe {
-                (*self.allocator).alloc(AstStatDeclareFunction {
+            {
+                let __alloc_val = AstStatDeclareFunction {
                     base: crate::records::ast_stat::AstStat::new(
                         <AstStatDeclareFunction as crate::rtti::AstNodeClass>::CLASS_INDEX,
                         Location::new(start.begin, end.end),
@@ -126,7 +128,8 @@ impl Parser {
                     vararg,
                     vararg_location,
                     ret_types,
-                }) as *mut AstStat
+                };
+                self.alloc(__alloc_val) as *mut AstStat
             }
         } else if if FFlag::LuauDisallowExternClassInTypeDefinitions.get() {
             AstName::ast_name_c_char(self.lexer.current().data.as_name())
@@ -159,7 +162,7 @@ impl Parser {
                     } else {
                         unsafe { core::ffi::CStr::from_ptr(got).to_string_lossy() }
                     };
-                    return self.report_stat_error(
+                    return Ok(self.report_stat_error(
                         self.lexer.current().location,
                         AstArray::default(),
                         AstArray::default(),
@@ -167,21 +170,21 @@ impl Parser {
                             "Expected `type` keyword after `extern`, but got {} instead",
                             got_str
                         ),
-                    ) as *mut AstStat;
+                    )? as *mut AstStat);
                 }
             }
 
             self.next_lexeme();
 
             let class_start = self.lexer.current().location;
-            let class_name = self.parse_name("type name");
+            let class_name = self.parse_name("type name")?;
             let mut super_name: Option<AstName> = None;
 
             if AstName::ast_name_c_char(self.lexer.current().data.as_name())
                 .operator_eq_c_char(c"extends".as_ptr())
             {
                 self.next_lexeme();
-                super_name = Some(self.parse_name("supertype name").name);
+                super_name = Some(self.parse_name("supertype name")?.name);
             }
 
             if FFlag::LuauDisallowExternClassInTypeDefinitions.get() || found_extern {
@@ -200,7 +203,7 @@ impl Parser {
                             "Expected `with` keyword before listing properties of the external type, but got {} instead",
                             got_str
                         ),
-                    );
+                    )?;
                 } else {
                     self.next_lexeme();
                 }
@@ -216,10 +219,10 @@ impl Parser {
                 if self.lexer.current().r#type == Type::Attribute
                     || self.lexer.current().r#type == Type::AttributeOpen
                 {
-                    attributes = self.parse_attributes(core::ptr::null_mut());
+                    attributes = self.parse_attributes(core::ptr::null_mut())?;
 
                     if self.lexer.current().r#type != Type::ReservedFunction {
-                        return self.report_stat_error(
+                        return Ok(self.report_stat_error(
                             self.lexer.current().location,
                             AstArray::default(),
                             AstArray::default(),
@@ -227,15 +230,15 @@ impl Parser {
                                 "Expected a method type declaration after attribute, but got {} instead",
                                 self.lexer.current().to_string()
                             ),
-                        ) as *mut AstStat;
+                        )? as *mut AstStat);
                     }
                 }
 
                 // There are two possibilities: Either it's a property or a function.
                 if self.lexer.current().r#type == Type::ReservedFunction {
-                    props.push_back(self.parse_declared_extern_type_method(&attributes));
+                    props.push_back(self.parse_declared_extern_type_method(&attributes)?);
                 } else if self.lexer.current().r#type == Type('[' as i32) {
-                    let begin = self.lexer.current().clone();
+                    let begin = *self.lexer.current();
                     self.next_lexeme(); // [
 
                     if (self.lexer.current().r#type == Type::RawString
@@ -247,9 +250,9 @@ impl Parser {
 
                         let name_end = *self.lexer.previous_location();
 
-                        self.expect_match_and_consume(']', &MatchLexeme::new(&begin), false);
-                        self.expect_and_consume_char(':', "property type annotation");
-                        let ty = self.parse_type_bool(false);
+                        self.expect_match_and_consume(']', &MatchLexeme::new(&begin), false)?;
+                        self.expect_and_consume_char(':', "property type annotation")?;
+                        let ty = self.parse_type_bool(false)?;
 
                         // since AstName contains a char*, it can't contain null
                         let mut contains_null = false;
@@ -262,11 +265,9 @@ impl Parser {
                             }
                         }
 
-                        if chars.is_some() && !contains_null {
+                        if let Some(chars) = chars.filter(|_| !contains_null) {
                             props.push_back(AstDeclaredExternTypeProperty {
-                                name: AstName {
-                                    value: chars.unwrap().data,
-                                },
+                                name: AstName { value: chars.data },
                                 name_location: Location::new(name_begin.begin, name_end.end),
                                 ty,
                                 is_method: false,
@@ -282,19 +283,19 @@ impl Parser {
                                 format_args!(
                                     "String literal contains malformed escape sequence or \\0"
                                 ),
-                            );
+                            )?;
                         }
                     } else if !indexer.is_null() {
                         let bad_indexer_res =
-                            self.parse_table_indexer(AstTableAccess::ReadWrite, None, begin);
+                            self.parse_table_indexer(AstTableAccess::ReadWrite, None, begin)?;
                         let bad_indexer = bad_indexer_res.node;
                         self.report(
                             unsafe { (*bad_indexer).location },
                             format_args!("Cannot have more than one indexer on an extern type"),
-                        );
+                        )?;
                     } else {
                         indexer = self
-                            .parse_table_indexer(AstTableAccess::ReadWrite, None, begin)
+                            .parse_table_indexer(AstTableAccess::ReadWrite, None, begin)?
                             .node;
                     }
                 } else {
@@ -327,21 +328,18 @@ impl Parser {
                                     "Expected blank or 'read' or 'write' attribute, got '{}'",
                                     got_str
                                 ),
-                            );
+                            )?;
                             self.lexer.next();
                         }
                     }
 
                     let prop_start = self.lexer.current().location;
-                    let prop_name = self.parse_name_opt("property name");
-
-                    if prop_name.is_none() {
+                    let Some(prop_name) = self.parse_name_opt("property name")? else {
                         break;
-                    }
-                    let prop_name = prop_name.unwrap();
+                    };
 
-                    self.expect_and_consume_char(':', "property type annotation");
-                    let prop_type = self.parse_type_bool(false);
+                    self.expect_and_consume_char(':', "property type annotation")?;
+                    let prop_type = self.parse_type_bool(false)?;
                     props.push_back(AstDeclaredExternTypeProperty {
                         name: prop_name.name,
                         name_location: prop_name.location,
@@ -359,27 +357,27 @@ impl Parser {
             let class_end = self.lexer.current().location;
             self.next_lexeme(); // skip past `end`
 
-            unsafe {
-                (*self.allocator).alloc(AstStatDeclareExternType::new(
+            {
+                let __alloc_val = AstStatDeclareExternType::new(
                     Location::new(class_start.begin, class_end.end),
                     class_name.name,
                     super_name,
                     self.copy_temp_vector_t(&props),
                     indexer,
-                )) as *mut AstStat
+                );
+                self.alloc(__alloc_val) as *mut AstStat
             }
-        } else if let Some(global_name) = self.parse_name_opt("global variable name") {
-            self.expect_and_consume_char(':', "global variable declaration");
+        } else if let Some(global_name) = self.parse_name_opt("global variable name")? {
+            self.expect_and_consume_char(':', "global variable declaration")?;
 
-            let ty = self.parse_type_bool(true);
-            unsafe {
-                (*self.allocator).alloc(AstStatDeclareGlobal::new(
-                    Location::new(start.begin, (*ty).base.location.end),
-                    global_name.name,
-                    global_name.location,
-                    ty,
-                )) as *mut AstStat
-            }
+            let ty = self.parse_type_bool(true)?;
+            let ty_end = unsafe { (*ty).base.location.end };
+            self.alloc(AstStatDeclareGlobal::new(
+                Location::new(start.begin, ty_end),
+                global_name.name,
+                global_name.location,
+                ty,
+            )) as *mut AstStat
         } else {
             self.report_stat_error(
                 *start,
@@ -388,7 +386,7 @@ impl Parser {
                 format_args!(
                     "declare must be followed by an identifier, 'function', or 'extern type'"
                 ),
-            ) as *mut AstStat
-        }
+            )? as *mut AstStat
+        })
     }
 }

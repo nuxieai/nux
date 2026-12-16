@@ -6,19 +6,19 @@ use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_index_expr::AstExprIndexExpr;
 use nux_luau_ast::records::ast_expr_index_name::AstExprIndexName;
 use nux_luau_ast::records::ast_node::AstNode;
-use nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash;
+use nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes;
 use nux_luau_common::enums::luau_bytecode_type::LBC_TYPE_TABLE;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_l_value_use(
         &mut self,
         lv: &LValue,
         reg: u8,
         set: bool,
         target_expr: *mut AstExpr,
-    ) {
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
         // C++ `compileLValueUse` opens with `setDebugLine(lv.location)` so the store/load
         // instruction is attributed to the index's own location (e.g. the `["d"]` line of
         // `a["b"]["c"]["d"] = 4`), not whatever line was set while compiling the lvalue base.
@@ -27,51 +27,65 @@ impl Compiler {
             match lv.kind {
                 Kind::Kind_Local => {
                     if set {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_MOVE, lv.reg, reg, 0);
+                        self.bytecode.emit_abc(LuauOpcode::LOP_MOVE, lv.reg, reg, 0);
                     } else {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_MOVE, reg, lv.reg, 0);
+                        self.bytecode.emit_abc(LuauOpcode::LOP_MOVE, reg, lv.reg, 0);
                     }
                 }
                 Kind::Kind_Upvalue => {
                     if set {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_SETUPVAL, reg, lv.upval, 0);
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_SETUPVAL, reg, lv.upval, 0);
                     } else {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_GETUPVAL, reg, lv.upval, 0);
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_GETUPVAL, reg, lv.upval, 0);
                     }
                 }
                 Kind::Kind_Global => {
-                    let cid = (*self.bytecode).add_constant_string(lv.name);
+                    let (cid, hash) = lv.name.with_bytes(|bytes| {
+                        (
+                            self.bytecode.add_constant_string_bytes(bytes),
+                            bytecode_builder_get_string_hash_bytes(bytes) as u8,
+                        )
+                    });
                     if cid < 0 {
-                        CompileError::raise(
-                            &lv.location,
+                        return Err(self.abort_compile(
+                            lv.location,
                             format_args!("Exceeded constant limit; simplify the code to compile"),
-                        );
+                        ));
                     }
 
-                    let hash = bytecode_builder_get_string_hash(lv.name) as u8;
                     if set {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_SETGLOBAL, reg, 0, hash);
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_SETGLOBAL, reg, 0, hash);
                     } else {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_GETGLOBAL, reg, 0, hash);
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_GETGLOBAL, reg, 0, hash);
                     }
-                    (*self.bytecode).emit_aux(cid as u32);
+                    self.bytecode.emit_aux(cid as u32);
                 }
                 Kind::Kind_IndexName => {
-                    let cid = (*self.bytecode).add_constant_string(lv.name);
+                    let (cid, hash) = lv.name.with_bytes(|bytes| {
+                        (
+                            self.bytecode.add_constant_string_bytes(bytes),
+                            bytecode_builder_get_string_hash_bytes(bytes) as u8,
+                        )
+                    });
                     if cid < 0 {
-                        CompileError::raise(
-                            &lv.location,
+                        return Err(self.abort_compile(
+                            lv.location,
                             format_args!("Exceeded constant limit; simplify the code to compile"),
-                        );
+                        ));
                     }
 
-                    let hash = bytecode_builder_get_string_hash(lv.name) as u8;
                     if set {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_SETTABLEKS, reg, lv.reg, hash);
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_SETTABLEKS, reg, lv.reg, hash);
                     } else {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_GETTABLEKS, reg, lv.reg, hash);
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_GETTABLEKS, reg, lv.reg, hash);
                     }
-                    (*self.bytecode).emit_aux(cid as u32);
+                    self.bytecode.emit_aux(cid as u32);
 
                     if !target_expr.is_null() {
                         let target_expr_index_name =
@@ -90,19 +104,11 @@ impl Compiler {
                 }
                 Kind::Kind_IndexNumber => {
                     if set {
-                        (*self.bytecode).emit_abc(
-                            LuauOpcode::LOP_SETTABLEN,
-                            reg,
-                            lv.reg,
-                            lv.number,
-                        );
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_SETTABLEN, reg, lv.reg, lv.number);
                     } else {
-                        (*self.bytecode).emit_abc(
-                            LuauOpcode::LOP_GETTABLEN,
-                            reg,
-                            lv.reg,
-                            lv.number,
-                        );
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_GETTABLEN, reg, lv.reg, lv.number);
                     }
 
                     if !target_expr.is_null() {
@@ -122,9 +128,11 @@ impl Compiler {
                 }
                 Kind::Kind_IndexExpr => {
                     if set {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_SETTABLE, reg, lv.reg, lv.index);
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_SETTABLE, reg, lv.reg, lv.index);
                     } else {
-                        (*self.bytecode).emit_abc(LuauOpcode::LOP_GETTABLE, reg, lv.reg, lv.index);
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_GETTABLE, reg, lv.reg, lv.index);
                     }
 
                     if !target_expr.is_null() {
@@ -151,5 +159,7 @@ impl Compiler {
                 _ => LUAU_ASSERT!(false),
             }
         }
+
+        Ok(())
     }
 }

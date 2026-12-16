@@ -8,8 +8,11 @@ use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
 use nux_luau_ast::rtti;
 
-impl Compiler {
-    pub fn compile_expr_side(&mut self, node: *mut AstExpr) {
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn compile_expr_side(
+        &mut self,
+        node: *mut AstExpr,
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
             let ast_node = &*(node as *mut nux_luau_ast::records::ast_node::AstNode);
             if rtti::ast_node_is::<AstExprLocal>(ast_node)
@@ -18,7 +21,7 @@ impl Compiler {
                 || rtti::ast_node_is::<AstExprFunction>(ast_node)
                 || self.is_constant(node)
             {
-                return;
+                return Ok(());
             }
 
             if rtti::ast_node_as::<AstExprCall>(
@@ -26,12 +29,14 @@ impl Compiler {
             )
             .is_null()
             {
-                (*self.bytecode)
+                self.bytecode
                     .add_debug_remark(format_args!("expression only compiled for side effects"));
             }
 
             let mut rsi = self.reg_scope_compiler();
-            self.compile_expr_auto(node, &mut rsi);
+            self.compile_expr_auto(node, &mut rsi)?;
         }
+
+        Ok(())
     }
 }

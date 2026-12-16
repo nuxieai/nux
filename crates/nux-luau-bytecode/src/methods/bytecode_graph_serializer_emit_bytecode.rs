@@ -10,28 +10,34 @@ use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
 use alloc::vec::Vec;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl<'a> BytecodeGraphSerializer<'a> {
+impl BytecodeGraphSerializer<'_, '_> {
     pub fn emit_bytecode(&mut self) -> Vec<u32> {
         let schedule = self.reschedule();
         let mut insns_pc: Vec<u32> = Vec::new();
         insns_pc.resize(self.func.instructions.len(), u32::MAX);
 
-        for i in 0..schedule.len() {
-            let block_op = schedule[i as usize];
-            let fallthrough = {
-                let block: &BcBlock = &self.func.blocks[block_op.index as usize];
-                block
-                    .successors
-                    .iter()
-                    .find(|edge| edge.kind == BcBlockEdgeKind::Fallthrough)
-                    .map(|edge| edge.target)
-            };
+        for (i, &block_op) in schedule.iter().enumerate() {
+            let fallthrough = self
+                .func
+                .blocks
+                .get(block_op.index as usize)
+                .and_then(|block| {
+                    block
+                        .successors
+                        .iter()
+                        .find(|edge| edge.kind == BcBlockEdgeKind::Fallthrough)
+                        .map(|edge| edge.target)
+                });
             if let Some(fallthrough_op) = fallthrough {
+                let Some(target_block) = self.func.blocks.get(fallthrough_op.index as usize) else {
+                    self.error = true;
+                    continue;
+                };
+                let is_live = (target_block.flags & BcBlockFlag::Dead as u8) == 0;
+                let next_block = schedule.get(i.saturating_add(1)).copied();
                 if fallthrough_op != self.func.exit_block
-                    && (self.func.blocks[fallthrough_op.index as usize].flags
-                        & BcBlockFlag::Dead as u8)
-                        == 0
-                    && (i + 1 >= schedule.len() || fallthrough_op != schedule[(i + 1) as usize])
+                    && is_live
+                    && next_block != Some(fallthrough_op)
                 {
                     let mut jump = BcJump::<VmConst>::create(self.func);
                     jump.set_target(fallthrough_op);
@@ -39,14 +45,28 @@ impl<'a> BytecodeGraphSerializer<'a> {
                     insns_pc.resize(self.func.instructions.len(), u32::MAX);
                 }
             }
-            let ops = {
-                let block: &mut BcBlock = self.func.block_op(block_op);
-                block.startpc = self.bcb.get_debug_pc();
-                block.ops.iter().cloned().collect::<Vec<_>>()
+            let Some(ops) = self
+                .func
+                .blocks
+                .get_mut(block_op.index as usize)
+                .map(|block| {
+                    block.startpc = self.bcb.get_debug_pc();
+                    block.ops.clone()
+                })
+            else {
+                self.error = true;
+                continue;
             };
             for op in ops {
-                LUAU_ASSERT!(op.kind == BcOpKind::Inst);
-                insns_pc[op.index as usize] = self.bcb.get_debug_pc();
+                if op.kind != BcOpKind::Inst {
+                    self.error = true;
+                    continue;
+                }
+                let Some(slot) = insns_pc.get_mut(op.index as usize) else {
+                    self.error = true;
+                    continue;
+                };
+                *slot = self.bcb.get_debug_pc();
                 self.emit_instruction(op);
             }
         }

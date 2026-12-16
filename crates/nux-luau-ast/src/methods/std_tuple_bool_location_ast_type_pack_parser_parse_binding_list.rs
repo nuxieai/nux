@@ -16,7 +16,7 @@ impl Parser {
         initial_comma_position: *mut Position,
         vararg_annotation_colon_position: *mut Position,
         is_const: bool,
-    ) -> (bool, Location, *mut AstTypePack) {
+    ) -> Result<(bool, Location, *mut AstTypePack), crate::records::parser::ParseAbort> {
         let mut local_comma_positions = TempVector::new(&mut self.scratch_position);
 
         if !comma_positions.is_null() && !initial_comma_position.is_null() {
@@ -39,7 +39,7 @@ impl Parser {
                     }
 
                     self.next_lexeme();
-                    tail_annotation = self.parse_variadic_argument_type_pack();
+                    tail_annotation = self.parse_variadic_argument_type_pack()?;
                 }
 
                 if !comma_positions.is_null() {
@@ -48,10 +48,10 @@ impl Parser {
                     }
                 }
 
-                return (true, vararg_location, tail_annotation);
+                return Ok((true, vararg_location, tail_annotation));
             }
 
-            result.push_back(self.parse_binding(is_const));
+            result.push_back(self.parse_binding(is_const)?);
 
             if self.lexer.current().r#type != crate::records::lexeme::Type::Comma {
                 break;
@@ -70,6 +70,6 @@ impl Parser {
             }
         }
 
-        (false, Location::default(), std::ptr::null_mut())
+        Ok((false, Location::default(), std::ptr::null_mut()))
     }
 }

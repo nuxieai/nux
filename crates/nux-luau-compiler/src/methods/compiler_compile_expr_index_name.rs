@@ -1,20 +1,20 @@
-use crate::functions::sref_compiler::sref_ast_name;
+use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
 use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_ast::records::ast_expr_index_name::AstExprIndexName;
-use nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash;
+use nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_expr_index_name(
         &mut self,
         expr: *mut AstExprIndexName,
         target: u8,
         target_temp: bool,
-    ) {
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
             let expr_ref = &*expr;
             self.set_debug_line_ast_node(expr as *mut _);
@@ -44,27 +44,35 @@ impl Compiler {
                 && !(nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
                     && self.class_locals.contains(&(*import_root).name))
             {
-                let id0 = (*self.bytecode).add_constant_string(sref_ast_name((*import_root).name));
-                let id1 = (*self.bytecode).add_constant_string(sref_ast_name((*import1).index));
+                let id0 = with_ast_name_bytes((*import_root).name, |bytes| {
+                    self.bytecode.add_constant_string_bytes(bytes)
+                });
+                let id1 = with_ast_name_bytes((*import1).index, |bytes| {
+                    self.bytecode.add_constant_string_bytes(bytes)
+                });
                 let id2 = if !import2.is_null() {
-                    (*self.bytecode).add_constant_string(sref_ast_name((*import2).index))
+                    with_ast_name_bytes((*import2).index, |bytes| {
+                        self.bytecode.add_constant_string_bytes(bytes)
+                    })
                 } else {
                     -1
                 };
 
-                if id0 >= 0 && id1 >= 0 && (import2.is_null() || id2 >= 0) {
-                    if id0 < 1024 && id1 < 1024 && (import2.is_null() || id2 < 1024) {
-                        let iid = if !import2.is_null() {
-                            get_import_id_3(id0, id1, id2)
-                        } else {
-                            get_import_id_2(id0, id1)
-                        };
-                        let cid = (*self.bytecode).add_import(iid);
-                        if cid >= 0 && cid < 32768 {
-                            (*self.bytecode).emit_ad(LuauOpcode::LOP_GETIMPORT, target, cid as i16);
-                            (*self.bytecode).emit_aux(iid as u32);
-                            return;
-                        }
+                if (0..1024).contains(&id0)
+                    && (0..1024).contains(&id1)
+                    && (import2.is_null() || (0..1024).contains(&id2))
+                {
+                    let iid = if !import2.is_null() {
+                        get_import_id_3(id0, id1, id2)
+                    } else {
+                        get_import_id_2(id0, id1)
+                    };
+                    let cid = self.bytecode.add_import(iid);
+                    if (0..32768).contains(&cid) {
+                        self.bytecode
+                            .emit_ad(LuauOpcode::LOP_GETIMPORT, target, cid as i16);
+                        self.bytecode.emit_aux(iid as u32);
+                        return Ok(());
                     }
                 }
             }
@@ -74,34 +82,36 @@ impl Compiler {
                 if local_reg >= 0 {
                     local_reg as u8
                 } else if target_temp {
-                    self.compile_expr_temp(expr_ref.expr, target);
+                    self.compile_expr_temp(expr_ref.expr, target)?;
                     target
                 } else {
-                    self.compile_expr_auto(expr_ref.expr, &mut rs)
+                    self.compile_expr_auto(expr_ref.expr, &mut rs)?
                 }
             } else {
-                self.compile_expr_auto(expr_ref.expr, &mut rs)
+                self.compile_expr_auto(expr_ref.expr, &mut rs)?
             };
 
             self.set_debug_line_location(&expr_ref.index_location);
-            let iname = sref_ast_name(expr_ref.index);
-            let cid = (*self.bytecode).add_constant_string(iname);
+            let (cid, hash) = with_ast_name_bytes(expr_ref.index, |bytes| {
+                (
+                    self.bytecode.add_constant_string_bytes(bytes),
+                    bytecode_builder_get_string_hash_bytes(bytes) as u8,
+                )
+            });
             if cid < 0 {
-                CompileError::raise(
-                    &expr_ref.base.base.location,
+                return Err(self.abort_compile(
+                    expr_ref.base.base.location,
                     format_args!("Exceeded constant limit; simplify the code to compile"),
-                );
+                ));
             }
 
-            (*self.bytecode).emit_abc(
-                LuauOpcode::LOP_GETTABLEKS,
-                target,
-                reg,
-                bytecode_builder_get_string_hash(iname) as u8,
-            );
-            (*self.bytecode).emit_aux(cid as u32);
+            self.bytecode
+                .emit_abc(LuauOpcode::LOP_GETTABLEKS, target, reg, hash);
+            self.bytecode.emit_aux(cid as u32);
             self.hint_temporary_expr_reg_type(expr_ref.expr, reg as i32, LuauBytecodeType(4), 2);
         }
+
+        Ok(())
     }
 }
 

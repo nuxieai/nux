@@ -25,7 +25,7 @@ impl Parser {
 
                     while current_line == parser.lexer.current().location.begin.line
                         && lexeme_type != r#type
-                        && parser.match_recovery_stop_on_token[lexeme_type.0 as usize] == 0
+                        && parser.match_recovery_stop_on_token.get(lexeme_type.0 as usize).copied().unwrap_or(0) == 0
                     {
                         parser.next_lexeme();
                         lexeme_type = parser.lexer.current().r#type;

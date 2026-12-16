@@ -1375,7 +1375,7 @@ impl Chunk {
 /// Compiles Luau source into raw bytecode bytes (including leading `0`
 /// diagnostic blobs on syntax errors) without calling the C `luau_compile`
 /// entry point.
-#[cfg(all(feature = "compiler", panic = "unwind"))]
+#[cfg(feature = "compiler")]
 pub fn compile_raw(source: &[u8]) -> Vec<u8> {
     nux_luau_common::set_all_flags(true);
     match nux_luau_compiler::compile_source_bytes(
@@ -1392,32 +1392,10 @@ pub fn compile_raw(source: &[u8]) -> Vec<u8> {
     }
 }
 
-#[cfg(all(feature = "compiler", not(panic = "unwind")))]
-pub fn compile_raw(source: &[u8]) -> Vec<u8> {
-    use nux_luau_ast::records::parse_options::ParseOptions;
-    use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
-    use nux_luau_compiler::functions::compile::compile_bytes;
-    use nux_luau_compiler::records::compile_options::CompileOptions;
-
-    struct NoopEncoder;
-    impl BytecodeEncoder for NoopEncoder {
-        fn encode(&mut self, _data: &mut [u32]) {}
-    }
-
-    nux_luau_common::set_all_flags(true);
-    let mut encoder = NoopEncoder;
-    compile_bytes(
-        source,
-        &CompileOptions::default(),
-        &ParseOptions::default(),
-        &mut encoder as *mut dyn BytecodeEncoder,
-    )
-}
-
 /// Compiles Luau source with the vendored compiler under the product flag
 /// profile and the old binding crate's default options (optimization 1, debug
 /// 1).
-#[cfg(all(feature = "compiler", panic = "unwind"))]
+#[cfg(feature = "compiler")]
 pub fn compile(source: &[u8]) -> Result<Vec<u8>> {
     nux_luau_common::set_all_flags(true);
     nux_luau_compiler::compile_source_bytes_checked(
@@ -1436,21 +1414,4 @@ pub fn compile(source: &[u8]) -> Result<Vec<u8>> {
             Error::runtime(":0: compilation failed")
         }
     })
-}
-
-#[cfg(all(feature = "compiler", not(panic = "unwind")))]
-pub fn compile(source: &[u8]) -> Result<Vec<u8>> {
-    let bytes = compile_raw(source);
-    match bytes.split_first() {
-        Some((0, message)) => {
-            let message = String::from_utf8_lossy(message).into_owned();
-            let incomplete_input = message.contains("<eof>");
-            Err(Error::SyntaxError {
-                message,
-                incomplete_input,
-            })
-        }
-        Some(_) => Ok(bytes),
-        None => Err(Error::runtime("the Luau compiler returned nothing")),
-    }
 }

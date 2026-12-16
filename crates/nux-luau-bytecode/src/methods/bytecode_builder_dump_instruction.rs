@@ -11,11 +11,14 @@ use nux_luau_common::macros::luau_insn_c::LUAU_INSN_C;
 use nux_luau_common::macros::luau_insn_d::LUAU_INSN_D;
 use nux_luau_common::macros::luau_insn_op::LUAU_INSN_OP;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn dump_instruction(&self, code: &[u32], result: &mut String, target_label: i32) -> usize {
-        let insn = code[0];
+        let Some(&insn) = code.first() else {
+            return 0;
+        };
+        let aux = code.get(1).copied().unwrap_or(0);
         let op = LUAU_INSN_OP(insn);
-        let op_enum = unsafe { core::mem::transmute::<u8, LuauOpcode>(op as u8) };
+        let op_enum = LuauOpcode::from(op as u8);
 
         match op_enum {
             LuauOpcode::LOP_LOADNIL => {
@@ -67,18 +70,18 @@ impl BytecodeBuilder {
             LuauOpcode::LOP_GETGLOBAL => {
                 formatAppend(
                     result,
-                    format_args!("GETGLOBAL R{} K{} [", LUAU_INSN_A(insn), code[1]),
+                    format_args!("GETGLOBAL R{} K{} [", LUAU_INSN_A(insn), aux),
                 );
-                self.dump_constant(result, code[1] as i32, false);
+                self.dump_constant(result, aux as i32, false);
                 result.push_str("]\n");
                 2
             }
             LuauOpcode::LOP_SETGLOBAL => {
                 formatAppend(
                     result,
-                    format_args!("SETGLOBAL R{} K{} [", LUAU_INSN_A(insn), code[1]),
+                    format_args!("SETGLOBAL R{} K{} [", LUAU_INSN_A(insn), aux),
                 );
-                self.dump_constant(result, code[1] as i32, false);
+                self.dump_constant(result, aux as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -140,10 +143,10 @@ impl BytecodeBuilder {
                         "GETTABLEKS R{} R{} K{} [",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        code[1]
+                        aux
                     ),
                 );
-                self.dump_constant(result, code[1] as i32, false);
+                self.dump_constant(result, aux as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -154,10 +157,10 @@ impl BytecodeBuilder {
                         "SETTABLEKS R{} R{} K{} [",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        code[1]
+                        aux
                     ),
                 );
-                self.dump_constant(result, code[1] as i32, false);
+                self.dump_constant(result, aux as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -168,7 +171,7 @@ impl BytecodeBuilder {
                         "GETTABLEN R{} R{} {}\n",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        LUAU_INSN_C(insn) + 1
+                        LUAU_INSN_C(insn).wrapping_add(1)
                     ),
                 );
                 1
@@ -180,7 +183,7 @@ impl BytecodeBuilder {
                         "SETTABLEN R{} R{} {}\n",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        LUAU_INSN_C(insn) + 1
+                        LUAU_INSN_C(insn).wrapping_add(1)
                     ),
                 );
                 1
@@ -199,10 +202,10 @@ impl BytecodeBuilder {
                         "NAMECALL R{} R{} K{} [",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        code[1]
+                        aux
                     ),
                 );
-                self.dump_constant(result, code[1] as i32, false);
+                self.dump_constant(result, aux as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -212,8 +215,8 @@ impl BytecodeBuilder {
                     format_args!(
                         "CALL R{} {} {}\n",
                         LUAU_INSN_A(insn),
-                        LUAU_INSN_B(insn) as i32 - 1,
-                        LUAU_INSN_C(insn) as i32 - 1
+                        (LUAU_INSN_B(insn) as i32).wrapping_sub(1),
+                        (LUAU_INSN_C(insn) as i32).wrapping_sub(1)
                     ),
                 );
                 1
@@ -224,9 +227,9 @@ impl BytecodeBuilder {
                     format_args!(
                         "CALLFB R{} {} {} [{}]\n",
                         LUAU_INSN_A(insn),
-                        LUAU_INSN_B(insn) as i32 - 1,
-                        LUAU_INSN_C(insn) as i32 - 1,
-                        code[1] as c_int
+                        (LUAU_INSN_B(insn) as i32).wrapping_sub(1),
+                        (LUAU_INSN_C(insn) as i32).wrapping_sub(1),
+                        aux as c_int
                     ),
                 );
                 2
@@ -237,7 +240,7 @@ impl BytecodeBuilder {
                     format_args!(
                         "RETURN R{} {}\n",
                         LUAU_INSN_A(insn),
-                        LUAU_INSN_B(insn) as i32 - 1
+                        (LUAU_INSN_B(insn) as i32).wrapping_sub(1)
                     ),
                 );
                 1
@@ -266,7 +269,7 @@ impl BytecodeBuilder {
                     format_args!(
                         "JUMPIFEQ R{} R{} L{}\n",
                         LUAU_INSN_A(insn),
-                        code[1],
+                        aux,
                         target_label
                     ),
                 );
@@ -278,7 +281,7 @@ impl BytecodeBuilder {
                     format_args!(
                         "JUMPIFLE R{} R{} L{}\n",
                         LUAU_INSN_A(insn),
-                        code[1],
+                        aux,
                         target_label
                     ),
                 );
@@ -290,7 +293,7 @@ impl BytecodeBuilder {
                     format_args!(
                         "JUMPIFLT R{} R{} L{}\n",
                         LUAU_INSN_A(insn),
-                        code[1],
+                        aux,
                         target_label
                     ),
                 );
@@ -302,7 +305,7 @@ impl BytecodeBuilder {
                     format_args!(
                         "JUMPIFNOTEQ R{} R{} L{}\n",
                         LUAU_INSN_A(insn),
-                        code[1],
+                        aux,
                         target_label
                     ),
                 );
@@ -314,7 +317,7 @@ impl BytecodeBuilder {
                     format_args!(
                         "JUMPIFNOTLE R{} R{} L{}\n",
                         LUAU_INSN_A(insn),
-                        code[1],
+                        aux,
                         target_label
                     ),
                 );
@@ -326,7 +329,7 @@ impl BytecodeBuilder {
                     format_args!(
                         "JUMPIFNOTLT R{} R{} L{}\n",
                         LUAU_INSN_A(insn),
-                        code[1],
+                        aux,
                         target_label
                     ),
                 );
@@ -626,9 +629,10 @@ impl BytecodeBuilder {
                         if LUAU_INSN_B(insn) == 0 {
                             0
                         } else {
-                            1 << (LUAU_INSN_B(insn) as i32 - 1)
+                            1i32.checked_shl(LUAU_INSN_B(insn).wrapping_sub(1))
+                                .unwrap_or(0)
                         },
-                        code[1]
+                        aux
                     ),
                 );
                 2
@@ -647,8 +651,8 @@ impl BytecodeBuilder {
                         "SETLIST R{} R{} {} [{}]\n",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        LUAU_INSN_C(insn) as i32 - 1,
-                        code[1]
+                        (LUAU_INSN_C(insn) as i32).wrapping_sub(1),
+                        aux
                     ),
                 );
                 2
@@ -681,8 +685,8 @@ impl BytecodeBuilder {
                         "FORGLOOP R{} L{} {}{}\n",
                         LUAU_INSN_A(insn),
                         target_label,
-                        code[1] as u8,
-                        if (code[1] as i32) < 0 { " [inext]" } else { "" }
+                        aux as u8,
+                        if (aux as i32) < 0 { " [inext]" } else { "" }
                     ),
                 );
                 2
@@ -707,7 +711,7 @@ impl BytecodeBuilder {
                     format_args!(
                         "GETVARARGS R{} {}\n",
                         LUAU_INSN_A(insn),
-                        LUAU_INSN_B(insn) as i32 - 1
+                        (LUAU_INSN_B(insn) as i32).wrapping_sub(1)
                     ),
                 );
                 1
@@ -717,7 +721,7 @@ impl BytecodeBuilder {
                     result,
                     format_args!("DUPCLOSURE R{} K{} [", LUAU_INSN_A(insn), LUAU_INSN_D(insn)),
                 );
-                self.dump_constant(result, LUAU_INSN_D(insn) as i32, false);
+                self.dump_constant(result, LUAU_INSN_D(insn), false);
                 result.push_str("]\n");
                 1
             }
@@ -732,9 +736,9 @@ impl BytecodeBuilder {
             LuauOpcode::LOP_LOADKX => {
                 formatAppend(
                     result,
-                    format_args!("LOADKX R{} K{} [", LUAU_INSN_A(insn), code[1]),
+                    format_args!("LOADKX R{} K{} [", LUAU_INSN_A(insn), aux),
                 );
-                self.dump_constant(result, code[1] as i32, false);
+                self.dump_constant(result, aux as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -768,7 +772,7 @@ impl BytecodeBuilder {
                         "FASTCALL2 {} R{} R{} L{}\n",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        code[1],
+                        aux,
                         target_label
                     ),
                 );
@@ -781,11 +785,11 @@ impl BytecodeBuilder {
                         "FASTCALL2K {} R{} K{} L{} [",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        code[1],
+                        aux,
                         target_label
                     ),
                 );
-                self.dump_constant(result, code[1] as i32, false);
+                self.dump_constant(result, aux as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -796,8 +800,8 @@ impl BytecodeBuilder {
                         "FASTCALL3 {} R{} R{} R{} L{}\n",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        code[1] & 0xff,
-                        (code[1] >> 8) & 0xff,
+                        aux & 0xff,
+                        (aux >> 8) & 0xff,
                         target_label
                     ),
                 );
@@ -836,7 +840,7 @@ impl BytecodeBuilder {
                         "JUMPXEQKNIL R{} L{}{}\n",
                         LUAU_INSN_A(insn),
                         target_label,
-                        if (code[1] >> 31) != 0 { " NOT" } else { "" }
+                        if (aux >> 31) != 0 { " NOT" } else { "" }
                     ),
                 );
                 2
@@ -847,9 +851,9 @@ impl BytecodeBuilder {
                     format_args!(
                         "JUMPXEQKB R{} {} L{}{}\n",
                         LUAU_INSN_A(insn),
-                        code[1] & 1,
+                        aux & 1,
                         target_label,
-                        if (code[1] >> 31) != 0 { " NOT" } else { "" }
+                        if (aux >> 31) != 0 { " NOT" } else { "" }
                     ),
                 );
                 2
@@ -860,12 +864,12 @@ impl BytecodeBuilder {
                     format_args!(
                         "JUMPXEQKN R{} K{} L{}{} [",
                         LUAU_INSN_A(insn),
-                        code[1] & 0xffffff,
+                        aux & 0xffffff,
                         target_label,
-                        if (code[1] >> 31) != 0 { " NOT" } else { "" }
+                        if (aux >> 31) != 0 { " NOT" } else { "" }
                     ),
                 );
-                self.dump_constant(result, (code[1] & 0xffffff) as i32, false);
+                self.dump_constant(result, (aux & 0xffffff) as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -875,12 +879,12 @@ impl BytecodeBuilder {
                     format_args!(
                         "JUMPXEQKS R{} K{} L{}{} [",
                         LUAU_INSN_A(insn),
-                        code[1] & 0xffffff,
+                        aux & 0xffffff,
                         target_label,
-                        if (code[1] >> 31) != 0 { " NOT" } else { "" }
+                        if (aux >> 31) != 0 { " NOT" } else { "" }
                     ),
                 );
-                self.dump_constant(result, (code[1] & 0xffffff) as i32, false);
+                self.dump_constant(result, (aux & 0xffffff) as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -891,10 +895,10 @@ impl BytecodeBuilder {
                         "GETUDATAKS R{} R{} K{} [",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        LUAU_INSN_AUX_KV16(code[1])
+                        LUAU_INSN_AUX_KV16(aux)
                     ),
                 );
-                self.dump_constant(result, LUAU_INSN_AUX_KV16(code[1]) as i32, false);
+                self.dump_constant(result, LUAU_INSN_AUX_KV16(aux) as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -905,10 +909,10 @@ impl BytecodeBuilder {
                         "SETUDATAKS R{} R{} K{} [",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        LUAU_INSN_AUX_KV16(code[1])
+                        LUAU_INSN_AUX_KV16(aux)
                     ),
                 );
-                self.dump_constant(result, LUAU_INSN_AUX_KV16(code[1]) as i32, false);
+                self.dump_constant(result, LUAU_INSN_AUX_KV16(aux) as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -919,10 +923,10 @@ impl BytecodeBuilder {
                         "NAMECALLUDATA R{} R{} K{} [",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        LUAU_INSN_AUX_KV16(code[1])
+                        LUAU_INSN_AUX_KV16(aux)
                     ),
                 );
-                self.dump_constant(result, LUAU_INSN_AUX_KV16(code[1]) as i32, false);
+                self.dump_constant(result, LUAU_INSN_AUX_KV16(aux) as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -935,7 +939,7 @@ impl BytecodeBuilder {
                         LUAU_INSN_C(insn)
                     ),
                 );
-                self.dump_constant(result, code[1] as i32, false);
+                self.dump_constant(result, aux as i32, false);
                 result.push_str("]\n");
                 2
             }
@@ -945,7 +949,7 @@ impl BytecodeBuilder {
                     format_args!(
                         "CMPPROTO R{} #{} L{}\n",
                         LUAU_INSN_A(insn),
-                        code[1],
+                        aux,
                         target_label
                     ),
                 );
@@ -958,10 +962,10 @@ impl BytecodeBuilder {
                         "NEWCLASS R{} R{} K{} [",
                         LUAU_INSN_A(insn),
                         LUAU_INSN_B(insn),
-                        code[1]
+                        aux
                     ),
                 );
-                self.dump_constant(result, code[1] as i32, false);
+                self.dump_constant(result, aux as i32, false);
                 result.push_str("]\n");
                 2
             }

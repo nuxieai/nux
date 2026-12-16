@@ -2,14 +2,14 @@ use crate::records::cost_visitor::CostVisitor;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 
-impl CostVisitor {
+impl CostVisitor<'_> {
     pub(crate) fn assign(&mut self, expr: *mut AstExpr) {
         cost_visitor_assign(self, expr);
     }
 }
 
 #[allow(non_snake_case)]
-pub fn cost_visitor_assign(visitor: &mut CostVisitor, expr: *mut AstExpr) {
+pub fn cost_visitor_assign(visitor: &mut CostVisitor<'_>, expr: *mut AstExpr) {
     unsafe {
         if expr.is_null() {
             return;
@@ -35,6 +35,6 @@ pub fn cost_visitor_assign(visitor: &mut CostVisitor, expr: *mut AstExpr) {
 }
 
 #[allow(non_snake_case)]
-pub fn cost_visitor_assign_impl(visitor: &mut CostVisitor, expr: *mut AstExpr) {
+pub fn cost_visitor_assign_impl(visitor: &mut CostVisitor<'_>, expr: *mut AstExpr) {
     cost_visitor_assign(visitor, expr);
 }

@@ -8,16 +8,16 @@ use nux_luau_ast::records::ast_stat_local::AstStatLocal;
 use nux_luau_ast::records::ast_stat_local_function::AstStatLocalFunction;
 use nux_luau_ast::rtti;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn validate_continue_until(
         &mut self,
         cont: *mut AstStat,
         condition: *mut AstExpr,
         body: *mut AstStatBlock,
         start: usize,
-    ) {
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
         let mut visitor = UndefinedLocalVisitor {
-            self_: self as *mut Compiler,
+            self_: self,
             undef: core::ptr::null_mut(),
             locals: nux_luau_common::records::dense_hash_set::DenseHashSet::new(
                 core::ptr::null_mut(),
@@ -44,15 +44,14 @@ impl Compiler {
             nux_luau_ast::visit::ast_expr_visit(condition, &mut visitor);
 
             if !visitor.undef.is_null() {
-                CompileError::raise(
-                    &(*condition).base.location,
-                    format_args!(
+                return Err(self.abort_compile((*condition).base.location, format_args!(
                         "Local {} used in the repeat..until condition is undefined because continue statement on line {} jumps over it",
                         core::ffi::CStr::from_ptr((*visitor.undef).name.value).to_string_lossy(),
-                        (*cont).base.location.begin.line + 1
-                    )
-                );
+                        (*cont).base.location.begin.line.saturating_add(1)
+                    )));
             }
         }
+
+        Ok(())
     }
 }

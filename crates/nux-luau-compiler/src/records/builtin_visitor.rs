@@ -30,6 +30,7 @@ pub struct BuiltinVisitor {
 }
 
 impl BuiltinVisitor {
+    #[allow(clippy::self_named_constructors)]
     pub fn builtin_visitor(
         result: &mut DenseHashMap<*mut AstExprCall, i32>,
         globals: &DenseHashMap<AstName, Global>,
@@ -42,7 +43,7 @@ impl BuiltinVisitor {
         unsafe {
             let mut ptr = options.disabled_builtins;
             if !ptr.is_null() {
-                while *ptr != core::ptr::null() {
+                while !(*ptr).is_null() {
                     let s = *ptr;
 
                     if let Some(dot) = memchr::memchr(
@@ -52,19 +53,24 @@ impl BuiltinVisitor {
                         let lib_ptr = s;
                         let lib_len = dot;
 
-                        let (library, _library_type) =
-                            names.get_with_type(lib_ptr, lib_len as usize);
+                        let (library, _library_type) = names.get_with_type(lib_ptr, lib_len);
                         let name = names.get(dot_ptr(dot, s));
 
-                        if !library.value.is_null() && !name.value.is_null() {
-                            if get_global_state(globals, name) == Global::Default {
-                                let builtin = Builtin {
-                                    object: library,
-                                    method: name,
-                                };
-                                let bfid = get_builtin_function_id(&builtin, options);
-                                if bfid >= 0 {
-                                    builtin_is_disabled[bfid as usize] = true;
+                        if !library.value.is_null()
+                            && !name.value.is_null()
+                            && get_global_state(globals, name) == Global::Default
+                        {
+                            let builtin = Builtin {
+                                object: library,
+                                method: name,
+                            };
+                            let bfid = get_builtin_function_id(&builtin, options);
+                            if bfid >= 0 {
+                                if let Some(slot) = usize::try_from(bfid)
+                                    .ok()
+                                    .and_then(|i| builtin_is_disabled.get_mut(i))
+                                {
+                                    *slot = true;
                                 }
                             }
                         }
@@ -79,7 +85,12 @@ impl BuiltinVisitor {
                             };
                             let bfid = get_builtin_function_id(&builtin, options);
                             if bfid >= 0 {
-                                builtin_is_disabled[bfid as usize] = true;
+                                if let Some(slot) = usize::try_from(bfid)
+                                    .ok()
+                                    .and_then(|i| builtin_is_disabled.get_mut(i))
+                                {
+                                    *slot = true;
+                                }
                             }
                         }
                     }
@@ -122,7 +133,12 @@ impl BuiltinVisitor {
 
             let mut bfid = get_builtin_function_id(&builtin, options);
 
-            if bfid >= 0 && self.builtin_is_disabled[bfid as usize] {
+            if usize::try_from(bfid)
+                .ok()
+                .and_then(|i| self.builtin_is_disabled.get(i))
+                .copied()
+                .unwrap_or(false)
+            {
                 bfid = -1;
             }
 
@@ -160,7 +176,7 @@ unsafe fn dot_ptr(dot_index: usize, base: *const c_char) -> *const c_char {
 unsafe fn c_str_len(mut s: *const c_char) -> usize {
     let mut len = 0usize;
     while *s != 0 {
-        len += 1;
+        len = len.saturating_add(1);
         s = s.add(1);
     }
     len

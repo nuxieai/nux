@@ -23,7 +23,7 @@ impl Lexer {
 
         let read_names = self.read_names;
         let data = unsafe { self.buffer.add(start_offset as usize) };
-        let length = (self.offset - start_offset) as usize;
+        let length = self.offset.saturating_sub(start_offset) as usize;
         let names: &mut AstNameTable = unsafe { &mut *self.names };
 
         if read_names {

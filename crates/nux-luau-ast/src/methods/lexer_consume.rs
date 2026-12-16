@@ -12,7 +12,7 @@ impl Lexer {
             ));
         }
 
-        self.offset += 1;
+        self.offset = self.offset.saturating_add(1);
     }
 }
 

@@ -38,7 +38,7 @@ impl Lexer {
             codepoint <<= 6;
             codepoint |= ((self.peekch() as u8) & 0b0011_1111) as u32;
             self.consume();
-            i += 1;
+            i = i.saturating_add(1);
         }
 
         let mut result = Lexeme::new(Location::new(start, self.position()), Type::BrokenUnicode);

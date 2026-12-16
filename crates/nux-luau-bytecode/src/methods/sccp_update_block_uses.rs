@@ -10,7 +10,12 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
         reachable.insert(entry);
         reachable.insert(exit);
         while let Some(index) = worklist.pop() {
-            let successors = self.func().blocks[index as usize].successors.clone();
+            let successors = self
+                .func()
+                .blocks
+                .get(index as usize)
+                .map(|b| b.successors.clone())
+                .unwrap_or_default();
             for edge in successors.iter() {
                 let successor = edge.target.index;
                 if !reachable.contains(&successor) {
@@ -21,10 +26,11 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
         }
         for index in 0..self.func().blocks.len() {
             let count = self.block_uses.get_or_insert(index as u32).size() as u32;
-            let block = &mut self.func_mut().blocks[index];
-            block.useCount = count;
-            if !reachable.contains(&(index as u32)) {
-                block.flags |= BcBlockFlag::Dead as u8;
+            if let Some(block) = self.func_mut().blocks.get_mut(index) {
+                block.useCount = count;
+                if !reachable.contains(&(index as u32)) {
+                    block.flags |= BcBlockFlag::Dead as u8;
+                }
             }
         }
     }

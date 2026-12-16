@@ -9,7 +9,11 @@ impl<'a> CallInliner<'a> {
             0
         };
 
-        let caller_reg = self.target_reg + 1 + vararg_offset + reg;
+        let caller_reg = self
+            .target_reg
+            .wrapping_add(1)
+            .wrapping_add(vararg_offset)
+            .wrapping_add(reg);
         nux_luau_common::LUAU_ASSERT!(caller_reg < self.caller.maxstacksize);
         caller_reg
     }

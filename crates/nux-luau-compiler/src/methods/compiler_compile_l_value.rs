@@ -1,7 +1,6 @@
 use crate::enums::kind::Kind;
-use crate::functions::sref_compiler::sref_ast_name;
 use crate::records::compiler::Compiler;
-use crate::records::l_value::LValue;
+use crate::records::l_value::{LValue, LValueName};
 use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
@@ -11,10 +10,14 @@ use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::rtti;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Compiler {
-    pub fn compile_l_value(&mut self, node: *mut AstExpr, rs: &mut RegScope) -> LValue {
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn compile_l_value(
+        &mut self,
+        node: *mut AstExpr,
+        rs: &mut RegScope<'_, '_>,
+    ) -> Result<LValue, crate::records::compiler::CompileAbort> {
         self.set_debug_line_ast_node(node as *mut _);
-        unsafe {
+        Ok(unsafe {
             let expr = rtti::ast_node_as::<AstExprLocal>(node as *mut _);
             if !expr.is_null() {
                 if nux_luau_common::FFlag::LuauExportValueSyntax.get()
@@ -22,15 +25,15 @@ impl Compiler {
                     && (!nux_luau_common::FFlag::LuauOptimizeExportTable.get()
                         || !self.exports.exported_functions.contains(&(*expr).local))
                 {
-                    return LValue {
+                    return Ok(LValue {
                         kind: Kind::Kind_IndexName,
-                        reg: self.get_export_table_reg(node as *mut _),
+                        reg: self.get_export_table_reg(node as *mut _)?,
                         upval: 0,
                         index: 0,
                         number: 0,
-                        name: sref_ast_name((*(*expr).local).name),
+                        name: LValueName::AstName((*(*expr).local).name),
                         location: (*node).base.location,
-                    };
+                    });
                 }
                 let reg = self.get_expr_local_reg(node);
                 if reg >= 0 {
@@ -48,7 +51,7 @@ impl Compiler {
                     LValue {
                         kind: Kind::Kind_Upvalue,
                         reg: 0,
-                        upval: self.get_upval((*expr).local),
+                        upval: self.get_upval((*expr).local)?,
                         index: 0,
                         number: 0,
                         name: Default::default(),
@@ -60,14 +63,11 @@ impl Compiler {
                 if !expr.is_null() {
                     if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get() {
                         if let Some(class_local) = self.class_locals.find(&(*expr).name) {
-                            crate::records::compile_error::CompileError::raise(
-                                &(*expr).base.base.location,
-                                format_args!(
+                            return Err(self.abort_compile((*expr).base.base.location, format_args!(
                                     "'{}' refers to a class and cannot be used as a variable name (defined on line {})",
                                     core::ffi::CStr::from_ptr((*expr).name.value).to_string_lossy(),
-                                    (**class_local).location.begin.line + 1
-                                ),
-                            );
+                                    (**class_local).location.begin.line.saturating_add(1)
+                                )));
                         }
                     }
                     LValue {
@@ -76,7 +76,7 @@ impl Compiler {
                         upval: 0,
                         index: 0,
                         number: 0,
-                        name: sref_ast_name((*expr).name),
+                        name: LValueName::AstName((*expr).name),
                         location: (*node).base.location,
                     }
                 } else {
@@ -84,18 +84,18 @@ impl Compiler {
                     if !expr.is_null() {
                         LValue {
                             kind: Kind::Kind_IndexName,
-                            reg: self.compile_expr_auto((*expr).expr, rs),
+                            reg: self.compile_expr_auto((*expr).expr, rs)?,
                             upval: 0,
                             index: 0,
                             number: 0,
-                            name: sref_ast_name((*expr).index),
+                            name: LValueName::AstName((*expr).index),
                             location: (*node).base.location,
                         }
                     } else {
                         let expr = rtti::ast_node_as::<AstExprIndexExpr>(node as *mut _);
                         if !expr.is_null() {
-                            let reg = self.compile_expr_auto((*expr).expr, rs);
-                            self.compile_l_value_index(reg, (*expr).index, rs)
+                            let reg = self.compile_expr_auto((*expr).expr, rs)?;
+                            self.compile_l_value_index(reg, (*expr).index, rs)?
                         } else {
                             LUAU_ASSERT!(false);
                             LValue {
@@ -111,6 +111,6 @@ impl Compiler {
                     }
                 }
             }
-        }
+        })
     }
 }

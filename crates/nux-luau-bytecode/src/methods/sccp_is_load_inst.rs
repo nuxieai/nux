@@ -6,13 +6,19 @@ use nux_luau_common::enums::luau_opcode::LuauOpcode;
 impl<'func, 'ops> Sccp<'func, 'ops> {
     pub fn is_load_inst(&self, op: BcOp) -> bool {
         op.kind == BcOpKind::Inst
-            && matches!(
-                self.func().instructions[op.index as usize].op,
-                LuauOpcode::LOP_LOADK
-                    | LuauOpcode::LOP_LOADKX
-                    | LuauOpcode::LOP_LOADN
-                    | LuauOpcode::LOP_LOADB
-                    | LuauOpcode::LOP_LOADNIL
-            )
+            && self
+                .func()
+                .instructions
+                .get(op.index as usize)
+                .is_some_and(|inst| {
+                    matches!(
+                        inst.op,
+                        LuauOpcode::LOP_LOADK
+                            | LuauOpcode::LOP_LOADKX
+                            | LuauOpcode::LOP_LOADN
+                            | LuauOpcode::LOP_LOADB
+                            | LuauOpcode::LOP_LOADNIL
+                    )
+                })
     }
 }

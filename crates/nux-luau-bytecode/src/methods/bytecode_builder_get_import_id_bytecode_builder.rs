@@ -1,6 +1,6 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn get_import_id(id0: i32) -> u32 {
         nux_luau_common::LUAU_ASSERT!((id0 as u32) < 1024);
         (1u32 << 30) | ((id0 as u32) << 20)

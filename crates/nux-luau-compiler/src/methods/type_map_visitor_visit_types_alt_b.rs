@@ -4,7 +4,7 @@ use crate::records::type_map_visitor::TypeMapVisitor;
 use nux_luau_ast::records::ast_stat::AstStat;
 use nux_luau_ast::records::ast_stat_repeat::AstStatRepeat;
 
-pub fn visit_ast_stat_repeat(this: &mut TypeMapVisitor<'_>, node: *mut AstStatRepeat) -> bool {
+pub fn visit_ast_stat_repeat(this: &mut TypeMapVisitor<'_, '_>, node: *mut AstStatRepeat) -> bool {
     unsafe {
         if node.is_null() {
             return false;
@@ -29,7 +29,7 @@ pub fn visit_ast_stat_repeat(this: &mut TypeMapVisitor<'_>, node: *mut AstStatRe
     false
 }
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_stat_repeat(&mut self, node: *mut AstStatRepeat) -> bool {
         visit_ast_stat_repeat(self, node)
     }

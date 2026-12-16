@@ -2,7 +2,7 @@ use crate::records::cost::Cost;
 use crate::records::cost_visitor::CostVisitor;
 use nux_luau_ast::records::ast_stat_while::AstStatWhile;
 
-impl CostVisitor {
+impl CostVisitor<'_> {
     pub fn visit_ast_stat_while(&mut self, node: *mut core::ffi::c_void) -> bool {
         unsafe {
             let node = &*(node as *mut AstStatWhile);

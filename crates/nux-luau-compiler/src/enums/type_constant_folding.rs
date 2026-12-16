@@ -1,6 +1,7 @@
 #[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Type {
+    #[default]
     Type_Unknown,
     Type_Nil,
     Type_Boolean,
@@ -22,10 +23,4 @@ impl Type {
     pub const Type_Vectord: Self = Self::Type_Vectord;
     pub const Type_String: Self = Self::Type_String;
     pub const Type_Table: Self = Self::Type_Table;
-}
-
-impl Default for Type {
-    fn default() -> Self {
-        Self::Type_Unknown
-    }
 }

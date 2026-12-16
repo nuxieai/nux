@@ -13,7 +13,7 @@ impl<'a> BytecodeGraphParser<'a> {
             value: BcImmValue::Import(value),
         });
 
-        op.index = (self.func.immediates.len() - 1) as u32;
+        op.index = self.func.immediates.len().saturating_sub(1) as u32;
         self.func.add_use_inst(inst, op);
     }
 }

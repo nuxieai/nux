@@ -5,7 +5,7 @@ use nux_luau_ast::records::ast_name::AstName;
 
 use crate::enums::global::Global;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn can_import_chain(&self, expr: *mut AstExprGlobal) -> bool {
         if self.options.optimization_level < 1 {
             return false;

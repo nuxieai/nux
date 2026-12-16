@@ -2,7 +2,7 @@ use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_node::AstNode;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn should_share_closure(&mut self, func: *mut AstExprFunction) -> bool {
         let f = match self.functions.find(&func) {
             Some(f) => f,

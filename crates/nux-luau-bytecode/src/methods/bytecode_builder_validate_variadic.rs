@@ -9,35 +9,38 @@ use nux_luau_common::macros::luau_insn_b::LUAU_INSN_B;
 use nux_luau_common::macros::luau_insn_c::LUAU_INSN_C;
 use nux_luau_common::macros::luau_insn_op::LUAU_INSN_OP;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn validate_variadic(&self) {
         let mut variadic_seq = false;
         let mut insn_targets = Vec::with_capacity(self.insns.len());
         insn_targets.resize(self.insns.len(), false);
 
-        let mut i = 0;
-        while i < self.insns.len() {
-            let insn = self.insns[i];
+        let mut i = 0usize;
+        while let Some(&insn) = self.insns.get(i) {
             let op = LuauOpcode::from(LUAU_INSN_OP(insn) as u8);
 
             let target = getJumpTarget(insn, i as u32);
 
-            if target >= 0 && !isFastCall(op) {
-                LUAU_ASSERT!((target as usize) < self.insns.len());
-                insn_targets[target as usize] = true;
+            if let Ok(target_idx) = usize::try_from(target) {
+                if !isFastCall(op) {
+                    LUAU_ASSERT!(target_idx < self.insns.len());
+                    if let Some(slot) = insn_targets.get_mut(target_idx) {
+                        *slot = true;
+                    }
+                }
             }
 
-            i += getOpLength(op) as usize;
+            let op_len = usize::try_from(getOpLength(op)).unwrap_or(1).max(1);
+            i = i.saturating_add(op_len);
             LUAU_ASSERT!(i <= self.insns.len());
         }
 
-        let mut i = 0;
-        while i < self.insns.len() {
-            let insn = self.insns[i];
+        let mut i = 0usize;
+        while let Some(&insn) = self.insns.get(i) {
             let op = LuauOpcode::from(LUAU_INSN_OP(insn) as u8);
 
             if variadic_seq {
-                LUAU_ASSERT!(!insn_targets[i]);
+                LUAU_ASSERT!(!insn_targets.get(i).copied().unwrap_or(false));
             }
 
             if op == LuauOpcode::LOP_CALL || op == LuauOpcode::LOP_CALLFB {
@@ -61,14 +64,15 @@ impl BytecodeBuilder {
                 LUAU_ASSERT!(variadic_seq);
                 variadic_seq = false;
             } else if op == LuauOpcode::LOP_FASTCALL {
-                let call_target = (i as i32 + LUAU_INSN_C(insn) as i32 + 1) as usize;
-                LUAU_ASSERT!(
-                    call_target < self.insns.len()
-                        && LuauOpcode::from(LUAU_INSN_OP(self.insns[call_target]) as u8)
-                            == LuauOpcode::LOP_CALL
-                );
+                let call_target = i
+                    .saturating_add(LUAU_INSN_C(insn) as usize)
+                    .saturating_add(1);
+                let target_insn = self.insns.get(call_target).copied();
+                LUAU_ASSERT!(target_insn.is_some_and(
+                    |w| LuauOpcode::from(LUAU_INSN_OP(w) as u8) == LuauOpcode::LOP_CALL
+                ));
 
-                if LUAU_INSN_B(self.insns[call_target]) == 0 {
+                if target_insn.is_some_and(|w| LUAU_INSN_B(w) == 0) {
                     LUAU_ASSERT!(variadic_seq);
                 } else {
                     LUAU_ASSERT!(!variadic_seq);
@@ -86,7 +90,8 @@ impl BytecodeBuilder {
                 LUAU_ASSERT!(!variadic_seq);
             }
 
-            i += getOpLength(op) as usize;
+            let op_len = usize::try_from(getOpLength(op)).unwrap_or(1).max(1);
+            i = i.saturating_add(op_len);
             LUAU_ASSERT!(i <= self.insns.len());
         }
 

@@ -19,14 +19,12 @@ pub fn get_builtin(
     globals: &DenseHashMap<AstName, Global>,
     variables: &DenseHashMap<*mut AstLocal, Variable>,
 ) -> Builtin {
-    let node_ptr = node;
-    if node_ptr.is_null() {
+    if node.is_null() {
         return Builtin::default();
     }
+    let ast_node = node as *mut AstNode;
 
-    let expr_local = unsafe { rtti::ast_node_as::<AstExprLocal>(node_ptr as *mut AstNode) };
-    if !expr_local.is_null() {
-        let expr = unsafe { &*expr_local };
+    if let Some(expr) = unsafe { rtti::ast_node_as::<AstExprLocal>(ast_node).as_ref() } {
         if let Some(v) = variables.find(&expr.local) {
             if !v.written && !v.init.is_null() {
                 return get_builtin(v.init, globals, variables);
@@ -35,35 +33,32 @@ pub fn get_builtin(
         return Builtin::default();
     }
 
-    let expr_index = unsafe { rtti::ast_node_as::<AstExprIndexName>(node_ptr as *mut AstNode) };
-    if !expr_index.is_null() {
-        let expr = unsafe { &*expr_index };
-        let object_local = unsafe { rtti::ast_node_as::<AstExprLocal>(expr.expr as *mut AstNode) };
-        if !object_local.is_null() {
-            let object = unsafe { &*object_local };
+    if let Some(expr) = unsafe { rtti::ast_node_as::<AstExprIndexName>(ast_node).as_ref() } {
+        if let Some(object) =
+            unsafe { rtti::ast_node_as::<AstExprLocal>(expr.expr as *mut AstNode).as_ref() }
+        {
             if let Some(v) = variables.find(&object.local) {
                 if !v.written && !v.init.is_null() {
-                    let mut target_global: *mut AstExprGlobal = core::ptr::null_mut();
-
-                    let global_expr =
-                        unsafe { rtti::ast_node_as::<AstExprGlobal>(v.init as *mut AstNode) };
-                    if !global_expr.is_null() {
-                        target_global = global_expr;
-                    } else {
-                        let binary_expr =
-                            unsafe { rtti::ast_node_as::<AstExprBinary>(v.init as *mut AstNode) };
-                        if !binary_expr.is_null() {
-                            let cond = unsafe { &*binary_expr };
+                    let target_global = unsafe {
+                        if let Some(global) =
+                            rtti::ast_node_as::<AstExprGlobal>(v.init as *mut AstNode).as_ref()
+                        {
+                            Some(global)
+                        } else if let Some(cond) =
+                            rtti::ast_node_as::<AstExprBinary>(v.init as *mut AstNode).as_ref()
+                        {
                             if cond.op == AstExprBinary_Op::Or {
-                                target_global = unsafe {
-                                    rtti::ast_node_as::<AstExprGlobal>(cond.left as *mut AstNode)
-                                };
+                                rtti::ast_node_as::<AstExprGlobal>(cond.left as *mut AstNode)
+                                    .as_ref()
+                            } else {
+                                None
                             }
+                        } else {
+                            None
                         }
-                    }
+                    };
 
-                    if !target_global.is_null() {
-                        let global = unsafe { &*target_global };
+                    if let Some(global) = target_global {
                         if get_global_state(globals, global.name) == Global::Default {
                             return Builtin {
                                 object: global.name,
@@ -75,10 +70,9 @@ pub fn get_builtin(
             }
         }
 
-        let object_global =
-            unsafe { rtti::ast_node_as::<AstExprGlobal>(expr.expr as *mut AstNode) };
-        if !object_global.is_null() {
-            let object = unsafe { &*object_global };
+        if let Some(object) =
+            unsafe { rtti::ast_node_as::<AstExprGlobal>(expr.expr as *mut AstNode).as_ref() }
+        {
             if get_global_state(globals, object.name) == Global::Default {
                 return Builtin {
                     object: object.name,
@@ -90,9 +84,7 @@ pub fn get_builtin(
         return Builtin::default();
     }
 
-    let expr_global = unsafe { rtti::ast_node_as::<AstExprGlobal>(node_ptr as *mut AstNode) };
-    if !expr_global.is_null() {
-        let expr = unsafe { &*expr_global };
+    if let Some(expr) = unsafe { rtti::ast_node_as::<AstExprGlobal>(ast_node).as_ref() } {
         if get_global_state(globals, expr.name) == Global::Default {
             return Builtin {
                 object: AstName::new(),

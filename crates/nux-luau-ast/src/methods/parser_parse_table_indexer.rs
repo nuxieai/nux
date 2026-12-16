@@ -12,42 +12,38 @@ impl Parser {
         access: AstTableAccess,
         access_location: Option<Location>,
         begin: Lexeme,
-    ) -> TableIndexerResult {
-        let index = self.parse_type_bool(false);
+    ) -> Result<TableIndexerResult, crate::records::parser::ParseAbort> {
+        let index = self.parse_type_bool(false)?;
 
-        let indexer_close_found = self.expect_and_consume_char(']', "table field");
+        let indexer_close_found = self.expect_and_consume_char(']', "table field")?;
         let indexer_close_position = if indexer_close_found {
             self.lexer.previous_location().begin
         } else {
             Position::missing()
         };
 
-        let colon_found = self.expect_and_consume_char(':', "table field");
+        let colon_found = self.expect_and_consume_char(':', "table field")?;
         let colon_position = if colon_found {
             self.lexer.previous_location().begin
         } else {
             Position::missing()
         };
 
-        let result = self.parse_type_bool(false);
+        let result = self.parse_type_bool(false)?;
 
-        let node = unsafe {
-            (*self.allocator).alloc(AstTableIndexer {
-                index_type: index,
-                result_type: result,
-                location: Location::new(begin.location.begin, unsafe {
-                    (*result).base.location.end
-                }),
-                access,
-                access_location,
-            })
-        };
+        let node = self.alloc(AstTableIndexer {
+            index_type: index,
+            result_type: result,
+            location: Location::new(begin.location.begin, unsafe { (*result).base.location.end }),
+            access,
+            access_location,
+        });
 
-        TableIndexerResult {
+        Ok(TableIndexerResult {
             node,
             indexer_open_position: begin.location.begin,
             indexer_close_position,
             colon_position,
-        }
+        })
     }
 }

@@ -7,17 +7,31 @@ use crate::type_aliases::bc_edges::BcEdges;
 impl<'func, 'ops> Sccp<'func, 'ops> {
     pub fn remove_dead_edges(&mut self, inst_op: BcOp) {
         let targets = self.jump_targets(inst_op);
-        let block_op = self.func().instructions[inst_op.index as usize].block;
+        let Some(block_op) = self
+            .func()
+            .instructions
+            .get(inst_op.index as usize)
+            .map(|inst| inst.block)
+        else {
+            return;
+        };
         let mut live_target = None;
         for target in targets {
             if target.dead {
-                let successors = &self.func().blocks[block_op.index as usize].successors;
-                let filtered: BcEdges = successors
-                    .iter()
-                    .copied()
-                    .filter(|edge| edge.target != target.block_op)
-                    .collect();
-                self.func_mut().blocks[block_op.index as usize].successors = filtered;
+                let filtered: Option<BcEdges> =
+                    self.func().blocks.get(block_op.index as usize).map(|b| {
+                        b.successors
+                            .iter()
+                            .copied()
+                            .filter(|edge| edge.target != target.block_op)
+                            .collect()
+                    });
+                if let (Some(filtered), Some(block)) = (
+                    filtered,
+                    self.func_mut().blocks.get_mut(block_op.index as usize),
+                ) {
+                    block.successors = filtered;
+                }
             } else {
                 live_target = Some(target.block_op);
             }
@@ -25,7 +39,9 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
         let Some(live_target) = live_target else {
             return;
         };
-        let block = &mut self.func_mut().blocks[block_op.index as usize];
+        let Some(block) = self.func_mut().blocks.get_mut(block_op.index as usize) else {
+            return;
+        };
         if let Some(edge) = block
             .successors
             .iter_mut()

@@ -14,7 +14,7 @@ impl AstTypePackVariadic {
                     location,
                 },
             },
-            variadic_type: variadic_type,
+            variadic_type,
         }
     }
 }

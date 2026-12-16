@@ -7,9 +7,13 @@ use nux_luau_ast::records::ast_expr_binary::{AstExprBinary, AstExprBinaryOp};
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Compiler {
-    pub fn compile_compare_jump(&mut self, expr: *mut AstExprBinary, not_: bool) -> usize {
-        unsafe {
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn compile_compare_jump(
+        &mut self,
+        expr: *mut AstExprBinary,
+        not_: bool,
+    ) -> Result<usize, crate::records::compiler::CompileAbort> {
+        Ok(unsafe {
             let expr_ref = &*expr;
             let mut left = expr_ref.left;
             let mut right = expr_ref.right;
@@ -31,7 +35,7 @@ impl Compiler {
             }
 
             let mut rs = self.reg_scope_compiler();
-            let rl = self.compile_expr_auto(left, &mut rs);
+            let rl = self.compile_expr_auto(left, &mut rs)?;
 
             if is_eq && operand_is_constant {
                 let cv = self.get_constant(right);
@@ -41,10 +45,10 @@ impl Compiler {
                     Type::Type_Nil => (LuauOpcode::LOP_JUMPXEQKNIL, 0),
                     Type::Type_Boolean => (LuauOpcode::LOP_JUMPXEQKB, cv.data.as_bool() as i32),
                     Type::Type_Number => {
-                        (LuauOpcode::LOP_JUMPXEQKN, self.get_constant_index(right))
+                        (LuauOpcode::LOP_JUMPXEQKN, self.get_constant_index(right)?)
                     }
                     Type::Type_String => {
-                        (LuauOpcode::LOP_JUMPXEQKS, self.get_constant_index(right))
+                        (LuauOpcode::LOP_JUMPXEQKS, self.get_constant_index(right)?)
                     }
                     _ => {
                         LUAU_ASSERT!(false);
@@ -53,39 +57,39 @@ impl Compiler {
                 };
 
                 if cid_val < 0 {
-                    CompileError::raise(
-                        &expr_ref.base.base.location,
+                    return Err(self.abort_compile(
+                        expr_ref.base.base.location,
                         format_args!("Exceeded constant limit; simplify the code to compile"),
-                    );
+                    ));
                 }
 
-                let jump_label = (*self.bytecode).emit_label();
+                let jump_label = self.bytecode.emit_label();
                 let flip = if (expr_ref.op == AstExprBinaryOp::CompareEq) == not_ {
                     0x80000000
                 } else {
                     0
                 };
 
-                (*self.bytecode).emit_ad(opc, rl, 0);
-                (*self.bytecode).emit_aux((cid_val as u32) | flip);
+                self.bytecode.emit_ad(opc, rl, 0);
+                self.bytecode.emit_aux((cid_val as u32) | flip);
 
                 jump_label
             } else {
                 let opc = self.get_jump_op_compare(expr_ref.op, not_);
-                let rr = self.compile_expr_auto(right, &mut rs);
-                let jump_label = (*self.bytecode).emit_label();
+                let rr = self.compile_expr_auto(right, &mut rs)?;
+                let jump_label = self.bytecode.emit_label();
 
                 if expr_ref.op == AstExprBinaryOp::CompareGt
                     || expr_ref.op == AstExprBinaryOp::CompareGe
                 {
-                    (*self.bytecode).emit_ad(opc, rr, 0);
-                    (*self.bytecode).emit_aux(rl as u32);
+                    self.bytecode.emit_ad(opc, rr, 0);
+                    self.bytecode.emit_aux(rl as u32);
                 } else {
-                    (*self.bytecode).emit_ad(opc, rl, 0);
-                    (*self.bytecode).emit_aux(rr as u32);
+                    self.bytecode.emit_ad(opc, rl, 0);
+                    self.bytecode.emit_aux(rr as u32);
                 }
                 jump_label
             }
-        }
+        })
     }
 }

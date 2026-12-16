@@ -4,6 +4,7 @@ use alloc::alloc::{alloc, Layout};
 
 #[allow(non_snake_case)]
 impl Allocator {
+    #[allow(clippy::self_named_constructors)]
     pub fn allocator() -> Self {
         unsafe {
             let layout = Layout::new::<Page>();

@@ -6,16 +6,24 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a> BytecodeGraphParser<'a> {
     pub fn add_jump_input(&mut self, inst: BcOp, target: i32) {
-        let opcode = self.func.instructions[inst.index as usize].op;
+        let Some(opcode) = self
+            .func
+            .instructions
+            .get(inst.index as usize)
+            .map(|i| i.op)
+        else {
+            return;
+        };
         LUAU_ASSERT!(!is_fast_call(opcode));
         if target < 0 {
             LUAU_ASSERT!(opcode == LuauOpcode::LOP_LOADB);
             return;
         }
         let target = target as u32;
-        let it = self.block_by_pc.find(&target);
+        let it = self.block_by_pc.find(&target).copied();
         LUAU_ASSERT!(it.is_some());
-        let bc_op = *it.unwrap();
-        self.func.add_use_inst(inst, bc_op);
+        if let Some(bc_op) = it {
+            self.func.add_use_inst(inst, bc_op);
+        }
     }
 }

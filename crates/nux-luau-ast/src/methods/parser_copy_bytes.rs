@@ -11,9 +11,7 @@ impl Parser {
         };
 
         unsafe {
-            let storage =
-                crate::records::allocator::Allocator::allocate(&mut *self.allocator, len + 1)
-                    as *mut c_char;
+            let storage = self.allocate(len.saturating_add(1)) as *mut c_char;
 
             if len > 0 {
                 core::ptr::copy_nonoverlapping(data.as_ptr() as *const c_char, storage, len);

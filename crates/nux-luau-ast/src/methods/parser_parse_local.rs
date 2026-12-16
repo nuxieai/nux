@@ -25,12 +25,12 @@ impl Parser {
         attributes: &AstArray<*mut AstAttr>,
         is_const: bool,
         cst_attr_lists: *mut TempVector<'_, *mut CstAttrList>,
-    ) -> *mut AstStat {
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         if !is_const {
             self.next_lexeme();
         }
 
-        if self.lexer.current().r#type == Type::ReservedFunction {
+        Ok(if self.lexer.current().r#type == Type::ReservedFunction {
             let mut match_function = *self.lexer.current();
             self.next_lexeme();
 
@@ -45,9 +45,9 @@ impl Parser {
                 match_function.location.begin.column = start.begin.column;
             }
 
-            let name = self.parse_name("variable name");
+            let name = self.parse_name("variable name")?;
 
-            self.match_recovery_stop_on_token[Type::ReservedEnd.0 as usize] += 1;
+            self.push_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
             let (body, var) = self.parse_function_body(
                 false,
@@ -57,25 +57,23 @@ impl Parser {
                 attributes,
                 is_const,
                 core::ptr::null_mut(),
-            );
+            )?;
 
-            self.match_recovery_stop_on_token[Type::ReservedEnd.0 as usize] -= 1;
+            self.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
             let location = Location::new(start.begin, unsafe { (*body).base.base.location.end });
 
-            let node = unsafe {
-                (*self.allocator).alloc(AstStatLocalFunction::new(
-                    location,
-                    var,
-                    body,
-                    is_const,
-                    if is_const && nux_luau_common::FFlag::LuauStoreConstKeywordBegin.get() {
-                        keyword_position
-                    } else {
-                        Position::missing()
-                    },
-                ))
-            };
+            let node = self.alloc(AstStatLocalFunction::new(
+                location,
+                var,
+                body,
+                is_const,
+                if is_const && nux_luau_common::FFlag::LuauStoreConstKeywordBegin.get() {
+                    keyword_position
+                } else {
+                    Position::missing()
+                },
+            ));
 
             if self.options.store_cst_data {
                 let cst_node = unsafe {
@@ -98,10 +96,10 @@ impl Parser {
                 );
             }
 
-            return node as *mut AstStat;
+            return Ok(node as *mut AstStat);
         } else {
             if attributes.size != 0 {
-                return self.report_stat_error(
+                return Ok(self.report_stat_error(
                     self.lexer.current().location,
                     AstArray {
                         data: core::ptr::null_mut(),
@@ -115,10 +113,10 @@ impl Parser {
                         "Expected 'function' after local declaration with attribute, but got {} instead",
                         self.lexer.current().to_string()
                     ),
-                ) as *mut AstStat;
+                )? as *mut AstStat);
             }
 
-            self.match_recovery_stop_on_token[Type::Operator.0 as usize] += 1;
+            self.push_match_recovery_stop(Type::Operator.0 as usize);
 
             let mut names = TempVector::new(&mut self.scratch_binding);
             let mut vars_comma_positions = AstArray {
@@ -134,7 +132,7 @@ impl Parser {
                     core::ptr::null_mut(),
                     core::ptr::null_mut(),
                     is_const,
-                );
+                )?;
             } else {
                 self.parse_binding_list(
                     &mut names,
@@ -143,10 +141,10 @@ impl Parser {
                     core::ptr::null_mut(),
                     core::ptr::null_mut(),
                     is_const,
-                );
+                )?;
             }
 
-            self.match_recovery_stop_on_token[Type::Operator.0 as usize] -= 1;
+            self.pop_match_recovery_stop(Type::Operator.0 as usize);
 
             let mut vars = TempVector::new(&mut self.scratch_local);
             let mut values = TempVector::new(&mut self.scratch_expr);
@@ -159,9 +157,9 @@ impl Parser {
                 self.next_lexeme();
 
                 if self.options.store_cst_data {
-                    self.parse_expr_list(&mut values, Some(&mut values_comma_positions));
+                    self.parse_expr_list(&mut values, Some(&mut values_comma_positions))?;
                 } else {
-                    self.parse_expr_list(&mut values, None);
+                    self.parse_expr_list(&mut values, None)?;
                 }
             }
 
@@ -175,23 +173,25 @@ impl Parser {
                 unsafe { (**values.back()).base.location }
             };
 
-            let node = unsafe {
-                (*self.allocator).alloc(AstStatLocal::new(
+            let node = {
+                let __alloc_val = AstStatLocal::new(
                     Location::new(start.begin, end.end),
                     self.copy_temp_vector_t(&vars),
                     self.copy_temp_vector_t(&values),
                     equals_sign_location,
                     is_const,
-                ))
+                );
+                self.alloc(__alloc_val)
             };
 
             if self.options.store_cst_data {
-                let cst_node = unsafe {
-                    (*self.allocator).alloc(CstStatLocal::new(
+                let cst_node = {
+                    let __alloc_val = CstStatLocal::new(
                         self.extract_annotation_colon_positions(&names),
                         vars_comma_positions,
                         self.copy_temp_vector_t(&values_comma_positions),
-                    ))
+                    );
+                    self.alloc(__alloc_val)
                 };
                 self.cst_node_map.try_insert(
                     node as *mut crate::records::ast_node::AstNode,
@@ -203,10 +203,10 @@ impl Parser {
                 self.report(
                     unsafe { (*node).base.base.location },
                     format_args!("Missing initializer in const declaration"),
-                );
+                )?;
             }
 
-            return node as *mut AstStat;
-        }
+            return Ok(node as *mut AstStat);
+        })
     }
 }

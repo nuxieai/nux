@@ -1,14 +1,5 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Function {
     pub vararg: bool,
     pub loop_depth: u32,
-}
-
-impl Default for Function {
-    fn default() -> Self {
-        Self {
-            vararg: false,
-            loop_depth: 0,
-        }
-    }
 }

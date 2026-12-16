@@ -37,10 +37,10 @@ macro_rules! VCONST {
         if nux_luau_common::FFlag::LuauVirtualBcBuilder.get() {
             $builder.validate_const_type($v as i32, VCONST!(@kind $kind));
         } else {
-            LUAU_ASSERT!(
-                ($v as usize) < $builder.constants.len()
-                    && $builder.constants[$v as usize].r#type == VCONST!(@kind $kind)
-            );
+            LUAU_ASSERT!($builder
+                .constants
+                .get($v as usize)
+                .is_some_and(|c| c.r#type == VCONST!(@kind $kind)));
         }
     };
 }

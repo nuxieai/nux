@@ -8,18 +8,25 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
     pub fn simplify_phis(&mut self) {
         let blocks: Vec<BcOp> = self.flow_worklist_set.iter().copied().collect();
         for block_op in blocks {
-            let phis: Vec<BcOp> = self.func().blocks[block_op.index as usize]
-                .phis
-                .iter()
-                .copied()
-                .collect();
+            let phis: Vec<BcOp> = self
+                .func()
+                .blocks
+                .get(block_op.index as usize)
+                .map(|b| b.phis.iter().copied().collect())
+                .unwrap_or_default();
             for op in phis {
                 LUAU_ASSERT!(op.kind == BcOpKind::Phi);
-                let operands = self.func().phis[op.index as usize].ops.clone();
-                if operands.is_empty() {
+                let Some(operands) = self
+                    .func()
+                    .phis
+                    .get(op.index as usize)
+                    .map(|p| p.ops.clone())
+                else {
                     continue;
-                }
-                let unique = operands[0];
+                };
+                let Some(&unique) = operands.first() else {
+                    continue;
+                };
                 if operands.iter().skip(1).any(|operand| *operand != unique) {
                     continue;
                 }
@@ -31,10 +38,12 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
                     }
                     self.push_use(unique, use_op);
                 }
-                self.func_mut().phis[op.index as usize].uses.clear();
-                self.func_mut().blocks[block_op.index as usize]
-                    .phis
-                    .retain(|candidate| *candidate != op);
+                if let Some(phi) = self.func_mut().phis.get_mut(op.index as usize) {
+                    phi.uses.clear();
+                }
+                if let Some(block) = self.func_mut().blocks.get_mut(block_op.index as usize) {
+                    block.phis.retain(|candidate| *candidate != op);
+                }
             }
         }
     }

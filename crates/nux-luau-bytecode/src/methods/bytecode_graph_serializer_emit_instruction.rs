@@ -8,9 +8,12 @@ use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::macros::luau_unreachable::LUAU_UNREACHABLE;
 
-impl<'a> BytecodeGraphSerializer<'a> {
+impl BytecodeGraphSerializer<'_, '_> {
     pub fn emit_instruction(&mut self, insn_op: BcOp) {
-        let mut insn: BcInst = self.func.inst_op(insn_op).clone();
+        let Some(mut insn) = self.func.instructions.get(insn_op.index as usize).cloned() else {
+            self.error = true;
+            return;
+        };
         let insn: &mut BcInst = &mut insn;
         self.bcb.set_debug_line(insn.line as i32);
         match insn.op {
@@ -85,15 +88,22 @@ impl<'a> BytecodeGraphSerializer<'a> {
                 self.bcb
                     .emit_ad(LuauOpcode::LOP_GETIMPORT, out, vm_const_input_d as i16);
                 let components_count = self.get_imm_int(insn, 1) as u32;
-                LUAU_ASSERT!(components_count > 0 && components_count <= 3);
-                LUAU_ASSERT!(insn.ops.len() - 2 == components_count as usize);
+                if components_count == 0
+                    || components_count > 3
+                    || insn.ops.len().saturating_sub(2) != components_count as usize
+                {
+                    self.error = true;
+                    return;
+                }
                 let mut aux = components_count << 30;
                 for component in 0..components_count {
-                    let component_id = self.get_vm_const_input_raw(insn, (2 + component) as u8);
+                    let component_id =
+                        self.get_vm_const_input_raw(insn, 2u32.saturating_add(component) as u8);
                     if component_id > 0x3ff {
                         self.error = true;
                     }
-                    aux |= component_id << (20 - 10 * component);
+                    let shift = 20u32.saturating_sub(10u32.saturating_mul(component));
+                    aux |= component_id.checked_shl(shift).unwrap_or(0);
                 }
                 self.bcb.emit_aux(aux);
             }
@@ -120,11 +130,12 @@ impl<'a> BytecodeGraphSerializer<'a> {
                 let imm_int = self.get_imm_int(insn, 1);
                 let out = self.get_register(insn_op);
                 self.bcb.emit_abc(insn.op, out, reg_input_0, imm_int as u8);
-                let vm_const_input_aux = self.get_vm_const_input_aux(insn, 2);
-                if insn.op == LuauOpcode::LOP_SETUDATAKS {
+                if insn.op == LuauOpcode::LOP_GETUDATAKS {
+                    let key_id = self.get_vm_const_input_d(insn, 2) as u32;
                     let slot = self.get_imm_int(insn, 3) as u32;
-                    self.bcb.emit_aux(vm_const_input_aux | slot << 16);
+                    self.bcb.emit_aux(key_id | (slot << 16));
                 } else {
+                    let vm_const_input_aux = self.get_vm_const_input_aux(insn, 2);
                     self.bcb.emit_aux(vm_const_input_aux);
                 }
             }
@@ -134,11 +145,12 @@ impl<'a> BytecodeGraphSerializer<'a> {
                 let imm_int = self.get_imm_int(insn, 2);
                 self.bcb
                     .emit_abc(insn.op, reg_input_0, reg_input_1, imm_int as u8);
-                let vm_const_input_aux = self.get_vm_const_input_aux(insn, 3);
                 if insn.op == LuauOpcode::LOP_SETUDATAKS {
+                    let key_id = self.get_vm_const_input_d(insn, 3) as u32;
                     let slot = self.get_imm_int(insn, 4) as u32;
-                    self.bcb.emit_aux(vm_const_input_aux | slot << 16);
+                    self.bcb.emit_aux(key_id | (slot << 16));
                 } else {
+                    let vm_const_input_aux = self.get_vm_const_input_aux(insn, 3);
                     self.bcb.emit_aux(vm_const_input_aux);
                 }
             }
@@ -150,7 +162,7 @@ impl<'a> BytecodeGraphSerializer<'a> {
                     LuauOpcode::LOP_GETTABLEN,
                     out,
                     reg_input_0,
-                    (imm_int - 1) as u8,
+                    imm_int.wrapping_sub(1) as u8,
                 );
             }
             LuauOpcode::LOP_SETTABLEN => {
@@ -161,7 +173,7 @@ impl<'a> BytecodeGraphSerializer<'a> {
                     LuauOpcode::LOP_SETTABLEN,
                     reg_input_0,
                     reg_input_1,
-                    (imm_int - 1) as u8,
+                    imm_int.wrapping_sub(1) as u8,
                 );
             }
             LuauOpcode::LOP_NEWCLOSURE => {
@@ -175,11 +187,12 @@ impl<'a> BytecodeGraphSerializer<'a> {
                 let imm_int = self.get_imm_int(insn, 1);
                 let out = self.get_register(insn_op);
                 self.bcb.emit_abc(insn.op, out, reg_input_0, imm_int as u8);
-                let vm_const_input_aux = self.get_vm_const_input_aux(insn, 2);
                 if insn.op == LuauOpcode::LOP_NAMECALLUDATA {
+                    let key_id = self.get_vm_const_input_d(insn, 2) as u32;
                     let slot = self.get_imm_int(insn, 3) as u32;
-                    self.bcb.emit_aux(vm_const_input_aux | slot << 16);
+                    self.bcb.emit_aux(key_id | (slot << 16));
                 } else {
+                    let vm_const_input_aux = self.get_vm_const_input_aux(insn, 2);
                     self.bcb.emit_aux(vm_const_input_aux);
                 }
             }
@@ -190,8 +203,8 @@ impl<'a> BytecodeGraphSerializer<'a> {
                 self.bcb.emit_abc(
                     LuauOpcode::LOP_CALL,
                     reg_input_2,
-                    (imm_int_0 + 1) as u8,
-                    (imm_int_1 + 1) as u8,
+                    imm_int_0.wrapping_add(1) as u8,
+                    imm_int_1.wrapping_add(1) as u8,
                 );
             }
             LuauOpcode::LOP_CALLFB => {
@@ -202,19 +215,22 @@ impl<'a> BytecodeGraphSerializer<'a> {
                 self.bcb.emit_abc(
                     LuauOpcode::LOP_CALLFB,
                     reg_input_3,
-                    (imm_int_0 + 1) as u8,
-                    (imm_int_1 + 1) as u8,
+                    imm_int_0.wrapping_add(1) as u8,
+                    imm_int_1.wrapping_add(1) as u8,
                 );
                 self.bcb.emit_aux(imm_int_2 as u32);
             }
             LuauOpcode::LOP_RETURN => {
-                LUAU_ASSERT!(insn.ops.len() > 1);
+                if insn.ops.len() <= 1 {
+                    self.error = true;
+                    return;
+                }
                 let reg_input_1 = self.get_reg_input(insn, 1);
                 let imm_int_0 = self.get_imm_int(insn, 0);
                 self.bcb.emit_abc(
                     LuauOpcode::LOP_RETURN,
                     reg_input_1,
-                    (imm_int_0 + 1) as u8,
+                    imm_int_0.wrapping_add(1) as u8,
                     0,
                 );
             }
@@ -271,9 +287,12 @@ impl<'a> BytecodeGraphSerializer<'a> {
                     .emit_abc(insn.op, out, reg_input_0, vm_const_input_abc);
             }
             LuauOpcode::LOP_CONCAT => {
-                LUAU_ASSERT!(insn.ops.len() > 0);
+                if insn.ops.is_empty() {
+                    self.error = true;
+                    return;
+                }
                 let reg_input_0 = self.get_reg_input(insn, 0);
-                let last_idx = insn.ops.len() - 1;
+                let last_idx = insn.ops.len().saturating_sub(1);
                 let reg_input_last = self.get_reg_input(insn, last_idx as u8);
                 let out = self.get_register(insn_op);
                 self.bcb
@@ -299,13 +318,22 @@ impl<'a> BytecodeGraphSerializer<'a> {
                     .emit_ad(LuauOpcode::LOP_DUPTABLE, out, vm_const_input_d as i16);
             }
             LuauOpcode::LOP_SETLIST => {
-                LUAU_ASSERT!(insn.ops.len() > 2);
+                if insn.ops.len() <= 2 {
+                    self.error = true;
+                    return;
+                }
                 let reg_input_2 = self.get_reg_input(insn, 2);
                 let imm_int_1 = self.get_imm_int(insn, 1);
-                LUAU_ASSERT!(imm_int_1 < 255);
+                if imm_int_1 >= 255 {
+                    self.error = true;
+                    return;
+                }
                 let mut start_reg = reg_input_2;
                 if imm_int_1 != 0 {
-                    LUAU_ASSERT!(insn.ops.len() > 3);
+                    if insn.ops.len() <= 3 {
+                        self.error = true;
+                        return;
+                    }
                     start_reg = self.get_reg_input(insn, 3);
                 }
                 let imm_int_0 = self.get_imm_int(insn, 0);
@@ -313,7 +341,7 @@ impl<'a> BytecodeGraphSerializer<'a> {
                     LuauOpcode::LOP_SETLIST,
                     reg_input_2,
                     start_reg,
-                    (imm_int_1 + 1) as u8,
+                    imm_int_1.wrapping_add(1) as u8,
                 );
                 self.bcb.emit_aux(imm_int_0 as u32);
             }
@@ -406,13 +434,20 @@ impl<'a> BytecodeGraphSerializer<'a> {
                 self.bcb.emit_aux(aux);
             }
             LuauOpcode::LOP_GETVARARGS => {
-                LUAU_ASSERT!(insn.ops.len() == 2 && insn.ops[0].kind == BcOpKind::VmReg);
-                let reg_index = insn.ops[0].index;
+                let Some(op0) = insn.ops.first() else {
+                    self.error = true;
+                    return;
+                };
+                if insn.ops.len() != 2 || op0.kind != BcOpKind::VmReg {
+                    self.error = true;
+                    return;
+                }
+                let reg_index = self.get_register(*op0);
                 let imm_int_1 = self.get_imm_int(insn, 1);
                 self.bcb.emit_abc(
                     LuauOpcode::LOP_GETVARARGS,
-                    reg_index as u8,
-                    (imm_int_1 + 1) as u8,
+                    reg_index,
+                    imm_int_1.wrapping_add(1) as u8,
                     0,
                 );
             }

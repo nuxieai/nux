@@ -7,18 +7,16 @@ use nux_luau_ast::records::parse_result::ParseResult;
 use nux_luau_ast::records::parser::Parser;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
-use nux_luau_common::functions::format::format;
 use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 
 use crate::functions::compile_or_throw_compiler::compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_options;
-use crate::records::compile_error::CompileError;
 use crate::records::compile_options::CompileOptions;
 
 pub(crate) fn compile_bytes_raw(
     source: &[u8],
     options: &CompileOptions,
     parse_options: &ParseOptions,
-    encoder: Option<*mut dyn BytecodeEncoder>,
+    encoder: Option<&mut dyn BytecodeEncoder>,
 ) -> Result<Vec<u8>, String> {
     LUAU_TIMETRACE_SCOPE!("compile", "Compiler");
 
@@ -34,28 +32,41 @@ pub(crate) fn compile_bytes_raw(
 
     if let Some(parse_error) = result.errors.first() {
         let line = parse_error.get_location().begin.line.saturating_add(1);
-        let error = format!(":{line}: {}", parse_error.what());
+        let error = alloc::format!(":{line}: {}", parse_error.what());
         return Err(error);
     }
 
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut bcb = BytecodeBuilder::new(encoder);
-        compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_options(
-            &mut bcb, &result, &mut names, options,
-        );
-        bcb.get_bytecode().to_vec()
-    })) {
-        Ok(bytecode) => Ok(bytecode),
-        Err(payload) => match payload.downcast::<CompileError>() {
-            // C++ `catch (CompileError& e)`: the panic payload IS the thrown
-            // CompileError; recover its location/message rather than raising anew.
-            Ok(compile_error) => {
-                let line = compile_error.get_location().begin.line.saturating_add(1);
-                let error = format!(":{line}: {}", compile_error.message);
-                Err(error)
+    let mut bcb = BytecodeBuilder::new(encoder);
+    match compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_options(
+        &mut bcb, &result, &mut names, options,
+    ) {
+        Ok(()) => Ok(bcb.get_bytecode().to_vec()),
+        Err(compile_error) => {
+            let line = compile_error.get_location().begin.line.saturating_add(1);
+            let error = alloc::format!(":{line}: {}", compile_error.message);
+            Err(error)
+        }
+    }
+}
+
+/// Legacy raw-pointer encoder bridge used by [`compile`] and [`compile_bytes`].
+///
+/// Defers forming an `&mut dyn BytecodeEncoder` until
+/// `BytecodeBuilder::end_function` actually invokes `encode`, matching the
+/// pre-existing behavior where syntax or early compile errors never touch the
+/// encoder pointer.
+struct LazyRawEncoder(*mut dyn BytecodeEncoder);
+
+impl BytecodeEncoder for LazyRawEncoder {
+    fn encode(&mut self, data: &mut [u32]) {
+        if !self.0.is_null() {
+            // SAFETY: Legacy callers of `compile` / `compile_bytes` supply
+            // either null or a valid, exclusively accessible `BytecodeEncoder`
+            // for the duration of compilation.
+            unsafe {
+                (*self.0).encode(data);
             }
-            Err(other) => std::panic::resume_unwind(other),
-        },
+        }
     }
 }
 
@@ -71,13 +82,23 @@ pub fn compile(
 /// [`compile`] over raw source bytes. C++ `Luau::compile` takes a
 /// `std::string`, which is bytes: a source may hold non-UTF-8 bytes in its
 /// string literals (Latin-1 conformance scripts do).
+///
+/// Retained for legacy raw-pointer callers (such as benchmark/conformance
+/// harnesses). Prefer [`compile_source`] / [`compile_source_bytes`] /
+/// [`compile_source_bytes_checked`] in new Rust code.
 pub fn compile_bytes(
     source: &[u8],
     options: &CompileOptions,
     parse_options: &ParseOptions,
     encoder: *mut dyn BytecodeEncoder,
 ) -> Vec<u8> {
-    match compile_bytes_raw(source, options, parse_options, Some(encoder)) {
+    let mut raw_encoder = LazyRawEncoder(encoder);
+    let encoder_ref = if encoder.is_null() {
+        None
+    } else {
+        Some(&mut raw_encoder as &mut dyn BytecodeEncoder)
+    };
+    match compile_bytes_raw(source, options, parse_options, encoder_ref) {
         Ok(bytecode) => bytecode,
         Err(error) => BytecodeBuilder::get_error(&error),
     }
@@ -88,7 +109,6 @@ pub fn compile_bytes(
 ///
 /// Mirrors [`CompileOptions`] without raw C string pointers or FFI callbacks so
 /// safe Rust callers cannot pass dangling or non-NUL-terminated pointers.
-#[cfg(panic = "unwind")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeCompileOptions {
     pub optimization_level: i32,
@@ -105,7 +125,6 @@ pub struct SafeCompileOptions {
     pub disabled_builtins: Vec<String>,
 }
 
-#[cfg(panic = "unwind")]
 impl Default for SafeCompileOptions {
     fn default() -> Self {
         Self {
@@ -125,26 +144,23 @@ impl Default for SafeCompileOptions {
     }
 }
 
-#[cfg(panic = "unwind")]
 fn to_optional_cstring(
     field: &str,
     value: Option<&str>,
 ) -> Result<Option<alloc::ffi::CString>, String> {
     match value {
-        Some(s) => alloc::ffi::CString::new(s)
-            .map(Some)
-            .map_err(|_| format!("invalid compile option `{field}`: contains interior NUL byte")),
+        Some(s) => alloc::ffi::CString::new(s).map(Some).map_err(|_| {
+            alloc::format!("invalid compile option `{field}`: contains interior NUL byte")
+        }),
         None => Ok(None),
     }
 }
 
-#[cfg(panic = "unwind")]
 struct NullTerminatedCStrings {
     _storage: Vec<alloc::ffi::CString>,
     ptrs: Vec<*const core::ffi::c_char>,
 }
 
-#[cfg(panic = "unwind")]
 impl NullTerminatedCStrings {
     fn build(field: &str, values: &[String]) -> Result<Option<Self>, String> {
         if values.is_empty() {
@@ -153,7 +169,7 @@ impl NullTerminatedCStrings {
         let mut storage = Vec::with_capacity(values.len());
         for value in values {
             let cstr = alloc::ffi::CString::new(value.as_str()).map_err(|_| {
-                format!("invalid compile option `{field}`: contains interior NUL byte")
+                alloc::format!("invalid compile option `{field}`: contains interior NUL byte")
             })?;
             storage.push(cstr);
         }
@@ -177,16 +193,15 @@ impl NullTerminatedCStrings {
 }
 
 /// Structured error returned by [`compile_source_bytes_checked`].
-#[cfg(panic = "unwind")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileSourceError {
     /// Expected parse, compile, or option-validation diagnostic.
     Diagnostic(String),
-    /// Unexpected internal panic recovered at the compiler unwind boundary.
+    /// Unexpected internal panic recovered at the compiler unwind boundary
+    /// (only possible in `panic = "unwind"` builds).
     InternalPanic,
 }
 
-#[cfg(panic = "unwind")]
 impl CompileSourceError {
     pub fn into_message(self) -> String {
         match self {
@@ -199,9 +214,9 @@ impl CompileSourceError {
 /// Compile Luau source bytes into raw Luau bytecode, distinguishing expected
 /// parse/compile diagnostics from recovered internal compiler panics.
 ///
-/// Available only in `panic = "unwind"` builds because the ported compiler
-/// signals `CompileError` via unwinding and recovers it with `catch_unwind`.
-#[cfg(panic = "unwind")]
+/// Works on both `panic = "unwind"` and `panic = "abort"` targets (including
+/// `wasm32-unknown-unknown`): parse and compile diagnostics are propagated via
+/// `Result` without unwinding.
 pub fn compile_source_bytes_checked(
     source: &[u8],
     options: &SafeCompileOptions,
@@ -251,6 +266,7 @@ pub fn compile_source_bytes_checked(
         disabled_builtins: NullTerminatedCStrings::as_ptr(disabled_builtins.as_ref()),
     };
 
+    #[cfg(panic = "unwind")]
     let bytes = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         compile_bytes_raw(source, &raw_options, &ParseOptions::default(), None)
     })) {
@@ -258,6 +274,11 @@ pub fn compile_source_bytes_checked(
         Ok(Err(message)) => return Err(CompileSourceError::Diagnostic(message)),
         Err(_) => return Err(CompileSourceError::InternalPanic),
     };
+
+    #[cfg(not(panic = "unwind"))]
+    let bytes = compile_bytes_raw(source, &raw_options, &ParseOptions::default(), None)
+        .map_err(CompileSourceError::Diagnostic)?;
+
     match bytes.split_first() {
         Some((0, message)) => Err(CompileSourceError::Diagnostic(
             String::from_utf8_lossy(message).into_owned(),
@@ -274,10 +295,6 @@ pub fn compile_source_bytes_checked(
 ///
 /// Returns `Ok(bytecode)` on success, or `Err(message)` with the formatted
 /// parse/compile diagnostic (`":<line>: <reason>"`) on failure.
-///
-/// Available only in `panic = "unwind"` builds because the ported compiler
-/// signals `CompileError` via unwinding and recovers it with `catch_unwind`.
-#[cfg(panic = "unwind")]
 pub fn compile_source_bytes(
     source: &[u8],
     options: &SafeCompileOptions,
@@ -286,15 +303,11 @@ pub fn compile_source_bytes(
 }
 
 /// Compile a Luau source string into raw Luau bytecode.
-///
-/// Available only in `panic = "unwind"` builds because the ported compiler
-/// signals `CompileError` via unwinding and recovers it with `catch_unwind`.
-#[cfg(panic = "unwind")]
 pub fn compile_source(source: &str, options: &SafeCompileOptions) -> Result<Vec<u8>, String> {
     compile_source_bytes(source.as_bytes(), options)
 }
 
-#[cfg(all(test, panic = "unwind"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::functions::luau_compile::luau_compile;
@@ -348,7 +361,7 @@ mod tests {
             "expected line-prefixed syntax diagnostic, got {syntax_err:?}"
         );
 
-        // Exceeding local register limit triggers a CompileError throw/catch.
+        // Exceeding local register limit triggers a CompileError without unwinding.
         let mut many_locals = String::new();
         for i in 0..210 {
             many_locals.push_str(&format!("local v{i} = g()\n"));
@@ -359,6 +372,95 @@ mod tests {
         assert!(
             compile_err.starts_with(':'),
             "expected line-prefixed compile diagnostic, got {compile_err:?}"
+        );
+    }
+
+    #[test]
+    fn compile_source_handles_non_unwinding_parser_and_compiler_limits() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        let opts = SafeCompileOptions::default();
+
+        // 1. Parser recursion limit exceeded under the default LuauRecursionLimit (1000)
+        // (previously raised via ParseError::raise).
+        let mut deep_parens = String::from("return ");
+        for _ in 0..1200 {
+            deep_parens.push('(');
+        }
+        deep_parens.push('1');
+        for _ in 0..1200 {
+            deep_parens.push(')');
+        }
+        let err = compile_source_bytes_checked(deep_parens.as_bytes(), &opts)
+            .expect_err("deeply nested parens must fail with diagnostic");
+        assert!(
+            matches!(err, CompileSourceError::Diagnostic(ref m) if m.contains("recursion")),
+            "expected recursion-limit Diagnostic (not InternalPanic), got {err:?}"
+        );
+
+        // 2. Parser error limit exceeded
+        let many_syntax_errors = "local =\n".repeat(200);
+        let err = compile_source_bytes_checked(many_syntax_errors.as_bytes(), &opts)
+            .expect_err("many syntax errors must fail with diagnostic");
+        assert!(matches!(err, CompileSourceError::Diagnostic(_)));
+
+        // 3. Upvalue limit exceeded (>200 non-constant upvalues across two scopes
+        // so neither enclosing function hits the 200-local limit first).
+        let mut many_upvals = String::new();
+        for i in 0..105 {
+            many_upvals.push_str(&format!("local a{i} = g()\n"));
+        }
+        many_upvals.push_str("return function()\n");
+        for i in 0..105 {
+            many_upvals.push_str(&format!("  local b{i} = g()\n"));
+        }
+        many_upvals.push_str("  return function() return ");
+        for i in 0..105 {
+            if i > 0 {
+                many_upvals.push_str(" + ");
+            }
+            many_upvals.push_str(&format!("a{i} + b{i}"));
+        }
+        many_upvals.push_str(" end\nend\n");
+        let err = compile_source_bytes_checked(many_upvals.as_bytes(), &opts)
+            .expect_err("too many upvalues must fail with diagnostic");
+        assert!(
+            matches!(err, CompileSourceError::Diagnostic(ref m) if m.contains("upvalue")),
+            "expected upvalue limit diagnostic, got {err:?}"
+        );
+
+        // 4. Invalid break / continue / vararg outside vararg function / export errors
+        for bad in [
+            "break",
+            "continue",
+            "local function f() return ... end",
+            "repeat continue; local x = 1 until x == 1",
+            "local function f() export local x = 1 end",
+            "export local x = 1\nreturn 1",
+        ] {
+            let err = compile_source_bytes_checked(bad.as_bytes(), &opts)
+                .expect_err(&format!("expected diagnostic for {bad:?}"));
+            assert!(
+                matches!(err, CompileSourceError::Diagnostic(_)),
+                "expected Diagnostic for {bad:?}, got {err:?}"
+            );
+            assert!(compile_source(bad, &opts).is_err());
+            assert!(compile_source_bytes(bad.as_bytes(), &opts).is_err());
+        }
+
+        // 5. Userdata type limit exceeded (>32)
+        let too_many_ud = SafeCompileOptions {
+            userdata_types: (0..40).map(|i| format!("UD{i}")).collect(),
+            ..SafeCompileOptions::default()
+        };
+        let err = compile_source_bytes_checked(b"return 1", &too_many_ud)
+            .expect_err("too many userdata types must fail with diagnostic");
+        assert!(
+            matches!(err, CompileSourceError::Diagnostic(ref m) if m.contains("userdata")),
+            "expected userdata diagnostic, got {err:?}"
         );
     }
 
@@ -436,5 +538,191 @@ mod tests {
                 .unwrap_or_else(|e| panic!("expected compilation to succeed for {src}: {e}"));
             assert!(!bc.is_empty() && bc[0] != 0);
         }
+    }
+
+    #[test]
+    fn compile_source_handles_deeply_nested_types_tables_and_blocks() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        let opts = SafeCompileOptions::default();
+
+        // 300 nested array types: valid under default LuauRecursionLimit (1000)
+        // and must stay well within debug / WASM stack budgets.
+        let mut nested_arrays_ok = String::from("type T = ");
+        for _ in 0..300 {
+            nested_arrays_ok.push('{');
+        }
+        nested_arrays_ok.push_str("number");
+        for _ in 0..300 {
+            nested_arrays_ok.push('}');
+        }
+        nested_arrays_ok.push_str("\nreturn 1\n");
+        let bc = compile_source(&nested_arrays_ok, &opts)
+            .expect("300 nested array types must compile cleanly");
+        assert!(bc.first().is_some_and(|&ver| ver >= 3));
+
+        // 600 nested array types exceed LuauRecursionLimit (each `{...}` increments
+        // twice: parse_simple_type + parse_table_type) and must fail cleanly with
+        // a diagnostic rather than overflowing the stack.
+        let mut nested_arrays_limit = String::from("type T = ");
+        for _ in 0..600 {
+            nested_arrays_limit.push('{');
+        }
+        nested_arrays_limit.push_str("number");
+        for _ in 0..600 {
+            nested_arrays_limit.push('}');
+        }
+        let err = compile_source_bytes_checked(nested_arrays_limit.as_bytes(), &opts)
+            .expect_err("600 nested array types must exceed recursion limit");
+        assert!(
+            matches!(err, CompileSourceError::Diagnostic(ref m) if m.contains("recursion")),
+            "expected recursion-limit diagnostic, got {err:?}"
+        );
+
+        // Nested parenthesized types and nested generic types.
+        let mut nested_group_types = String::from("type G = ");
+        for _ in 0..250 {
+            nested_group_types.push('(');
+        }
+        nested_group_types.push_str("number");
+        for _ in 0..250 {
+            nested_group_types.push(')');
+        }
+        nested_group_types.push_str("\nreturn 1\n");
+        assert!(compile_source(&nested_group_types, &opts).is_ok());
+
+        let mut nested_generic_types = String::from("type R = ");
+        for _ in 0..250 {
+            nested_generic_types.push_str("A<");
+        }
+        nested_generic_types.push_str("number");
+        for _ in 0..250 {
+            nested_generic_types.push('>');
+        }
+        nested_generic_types.push_str("\nreturn 1\n");
+        assert!(compile_source(&nested_generic_types, &opts).is_ok());
+
+        // Nested table constructors and nested if blocks.
+        let mut nested_tables = String::from("return ");
+        for _ in 0..250 {
+            nested_tables.push('{');
+        }
+        nested_tables.push('1');
+        for _ in 0..250 {
+            nested_tables.push('}');
+        }
+        assert!(compile_source(&nested_tables, &opts).is_ok());
+
+        let mut nested_ifs = String::new();
+        for _ in 0..180 {
+            nested_ifs.push_str("if true then\n");
+        }
+        nested_ifs.push_str("return 1\n");
+        for _ in 0..180 {
+            nested_ifs.push_str("end\n");
+        }
+        assert!(compile_source(&nested_ifs, &opts).is_ok());
+    }
+
+    #[test]
+    fn compile_bytes_does_not_dereference_encoder_on_syntax_error() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        struct DummyEncoder;
+        impl BytecodeEncoder for DummyEncoder {
+            fn encode(&mut self, _data: &mut [u32]) {
+                panic!("encoder must not be invoked on a syntax error");
+            }
+        }
+
+        // Non-null dangling pointer: must never be converted to `&mut` or
+        // dereferenced when parsing fails.
+        let dangling: *mut dyn BytecodeEncoder =
+            core::ptr::NonNull::<DummyEncoder>::dangling().as_ptr();
+        let bytes = compile_bytes(
+            b"local =",
+            &CompileOptions::default(),
+            &ParseOptions::default(),
+            dangling,
+        );
+        assert_eq!(bytes.first(), Some(&0));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn constant_folding_stops_invoking_callbacks_after_string_length_overflow() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        CALL_COUNT.store(0, Ordering::SeqCst);
+
+        extern "C" fn overflow_cb(
+            _library: *const core::ffi::c_char,
+            _member: *const core::ffi::c_char,
+            constant: *mut crate::type_aliases::compile_constant::CompileConstant,
+        ) {
+            CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+            let raw = constant as crate::type_aliases::compile_constant::CompileConstant;
+            crate::functions::set_compile_constant_string::set_compile_constant_string(
+                raw,
+                c"x".as_ptr(),
+                (u32::MAX as usize).saturating_add(1),
+            );
+            // Subsequent fallback setters in the same callback must not erase
+            // the sticky StringLengthOverflow error sentinel.
+            crate::functions::set_compile_constant_nil::set_compile_constant_nil(raw);
+            crate::functions::set_compile_constant_boolean::set_compile_constant_boolean(raw, true);
+            crate::functions::set_compile_constant_number::set_compile_constant_number(raw, 42.0);
+            crate::functions::set_compile_constant_integer_64::set_compile_constant_integer_64(
+                raw, 7,
+            );
+            crate::functions::set_compile_constant_vector::set_compile_constant_vector(
+                raw, 1.0, 2.0, 3.0, 0.0,
+            );
+            crate::functions::set_compile_constant_vectord::set_compile_constant_vectord(
+                raw, 1.0, 2.0, 3.0, 0.0,
+            );
+            crate::functions::set_compile_constant_string::set_compile_constant_string(
+                raw,
+                c"fallback".as_ptr(),
+                8,
+            );
+        }
+
+        let libs = [c"custom".as_ptr(), core::ptr::null()];
+        let opts = CompileOptions {
+            optimization_level: 2,
+            libraries_with_known_members: libs.as_ptr(),
+            library_member_constant_cb: Some(overflow_cb),
+            ..CompileOptions::default()
+        };
+
+        let err = compile_bytes_raw(
+            b"local a = custom.first + custom.second\nlocal b = custom.third\nreturn a, b\n",
+            &opts,
+            &ParseOptions::default(),
+            None,
+        )
+        .expect_err("string length overflow must fail compilation");
+        assert!(
+            err.contains("Exceeded custom string constant length limit"),
+            "unexpected diagnostic: {err}"
+        );
+        assert_eq!(
+            CALL_COUNT.load(Ordering::SeqCst),
+            1,
+            "constant folding must stop invoking callbacks after a fatal error"
+        );
     }
 }

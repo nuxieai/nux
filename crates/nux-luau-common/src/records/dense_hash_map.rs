@@ -56,12 +56,45 @@ where
     pub fn get_or_insert(&mut self, key: K) -> &mut V {
         self.impl_.rehash_if_full(&key);
         let idx = self.impl_.insert_unsafe(key);
-        &mut self.impl_.data[idx].1
+        &mut self
+            .impl_
+            .data
+            .get_mut(idx)
+            .expect("inserted slot in bounds")
+            .1
     }
 
     /// `const Value* find(const Key&) const`. Reference: `DenseHash.h:588-593`.
     pub fn find(&self, key: &K) -> Option<&V> {
-        self.impl_.find(key).map(|idx| &self.impl_.data[idx].1)
+        self.impl_
+            .find(key)
+            .and_then(|idx| self.impl_.data.get(idx).map(|slot| &slot.1))
+    }
+
+    /// Borrowed lookup by precomputed `hash` and key predicate `matches`,
+    /// avoiding allocation of an owned `K` on cache hits.
+    pub fn find_by(&self, hash: usize, matches: impl FnMut(&K) -> bool) -> Option<&V> {
+        self.impl_
+            .find_by(hash, matches)
+            .and_then(|idx| self.impl_.data.get(idx).map(|slot| &slot.1))
+    }
+
+    /// Single-probe borrowed lookup-or-insert using a precomputed `hash`.
+    /// On a hit, returns `Some((&mut V, false))` without calling `make_key` or
+    /// `make_value`. On a miss, inserts in place using the same `hash`.
+    pub fn find_or_insert_by(
+        &mut self,
+        hash: usize,
+        matches: impl FnMut(&K) -> bool,
+        make_key: impl FnOnce() -> K,
+        make_value: impl FnOnce() -> V,
+    ) -> Option<(&mut V, bool)> {
+        let (idx, fresh) = self.impl_.find_or_insert_by(hash, matches, make_key)?;
+        let slot = self.impl_.data.get_mut(idx)?;
+        if fresh {
+            slot.1 = make_value();
+        }
+        Some((&mut slot.1, fresh))
     }
 
     /// std-style alias for generated Rust that spelled C++ `find` as `get`.
@@ -71,10 +104,8 @@ where
 
     /// `Value* find(const Key&)`. Reference: `DenseHash.h:596-601`.
     pub fn find_mut(&mut self, key: &K) -> Option<&mut V> {
-        match self.impl_.find(key) {
-            Some(idx) => Some(&mut self.impl_.data[idx].1),
-            None => None,
-        }
+        let idx = self.impl_.find(key)?;
+        self.impl_.data.get_mut(idx).map(|slot| &mut slot.1)
     }
 
     /// std-style alias for generated Rust that spelled C++ `find` as `get_mut`.
@@ -104,11 +135,16 @@ where
         // Value is fresh if container count has increased
         let fresh = self.impl_.size() > before;
 
+        let slot = self
+            .impl_
+            .data
+            .get_mut(idx)
+            .expect("inserted slot in bounds");
         if fresh {
-            self.impl_.data[idx].1 = value;
+            slot.1 = value;
         }
 
-        (&mut self.impl_.data[idx].1, fresh)
+        (&mut slot.1, fresh)
     }
 
     /// `size`. Reference: `DenseHash.h:640-643`.

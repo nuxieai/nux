@@ -29,11 +29,25 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 
 pub fn compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_options(
-    bytecode: &mut BytecodeBuilder,
+    bytecode: &mut BytecodeBuilder<'_>,
     parse_result: &ParseResult,
     names: &mut AstNameTable,
     input_options: &CompileOptions,
-) {
+) -> Result<(), CompileError> {
+    let checkpoint = bytecode.checkpoint();
+    let result = compile_or_throw_inner(bytecode, parse_result, names, input_options);
+    if result.is_err() {
+        bytecode.rollback(checkpoint);
+    }
+    result
+}
+
+fn compile_or_throw_inner(
+    bytecode: &mut BytecodeBuilder<'_>,
+    parse_result: &ParseResult,
+    names: &mut AstNameTable,
+    input_options: &CompileOptions,
+) -> Result<(), CompileError> {
     LUAU_TIMETRACE_SCOPE!("compileOrThrow", "Compiler");
 
     LUAU_ASSERT!(!parse_result.root.is_null());
@@ -73,7 +87,11 @@ pub fn compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_opt
 
     let mut compiler = Compiler::compiler(bytecode, &options, names);
 
-    assign_mutable(&mut compiler.globals, names, options.mutable_globals);
+    assign_mutable(
+        &mut compiler.globals,
+        compiler.names,
+        options.mutable_globals,
+    );
     if nux_luau_common::FFlag::LuauOptimizeExportTable.get() {
         track_values(
             &mut compiler.globals,
@@ -93,8 +111,8 @@ pub fn compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_opt
     }
 
     if options.optimization_level >= 1
-        && (!names.get(c"getfenv".as_ptr()).value.is_null()
-            || !names.get(c"setfenv".as_ptr()).value.is_null())
+        && (!compiler.names.get(c"getfenv".as_ptr()).value.is_null()
+            || !compiler.names.get(c"setfenv".as_ptr()).value.is_null())
     {
         let mut fenv_visitor =
             FenvVisitor::fenv_visitor(&mut compiler.getfenv_used, &mut compiler.setfenv_used);
@@ -104,16 +122,16 @@ pub fn compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_opt
     }
 
     if options.optimization_level >= 2 && !compiler.getfenv_used && !compiler.setfenv_used {
-        compiler.builtins_fold = &compiler.builtins as *const _;
+        compiler.builtins_fold = true;
 
-        let math = names.get(c"math".as_ptr());
+        let math = compiler.names.get(c"math".as_ptr());
         if !math.value.is_null() && get_global_state(&compiler.globals, math) == Global::Default {
             compiler.builtins_fold_library_k = true;
         } else if !options.libraries_with_known_members.is_null() {
             unsafe {
                 let mut ptr = options.libraries_with_known_members;
                 while !(*ptr).is_null() {
-                    let name = names.get(*ptr);
+                    let name = compiler.names.get(*ptr);
                     if !name.value.is_null()
                         && get_global_state(&compiler.globals, name) == Global::Default
                     {
@@ -133,7 +151,7 @@ pub fn compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_opt
             &compiler.variables,
             &options,
             root_node,
-            names,
+            compiler.names,
         );
 
         build_table_constant_map(
@@ -146,16 +164,16 @@ pub fn compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_opt
             &mut compiler.constants,
             &mut compiler.variables,
             &mut compiler.locstants,
-            compiler.builtins_fold,
+            compiler.builtins_fold.then_some(&compiler.builtins),
             compiler.builtins_fold_library_k,
             options.vector_precision == 1,
             options.library_member_constant_cb,
             root_node,
-            names,
+            compiler.names,
             &compiler.table_constants,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+            None,
+            None,
+        )?;
 
         predict_table_shapes(&mut compiler.table_shapes, root_node);
     }
@@ -163,22 +181,28 @@ pub fn compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_opt
     if !options.userdata_types.is_null() {
         unsafe {
             let mut ptr = options.userdata_types;
+            let mut count: usize = 0;
             while !(*ptr).is_null() {
-                let name = names.get(*ptr);
+                let name = compiler.names.get(*ptr);
                 if !name.value.is_null() {
                     let name_str = core::ffi::CStr::from_ptr(name.value).to_string_lossy();
                     *compiler.userdata_types.get_or_insert(name) =
-                        bytecode.add_userdata_type(&name_str) as u8;
+                        compiler.bytecode.add_userdata_type(&name_str) as u8;
                 }
                 ptr = ptr.add(1);
+                count = count.saturating_add(1);
             }
 
-            let count = ptr.offset_from(options.userdata_types) as u16;
-            if count > (LBC_TYPE_TAGGED_USERDATA_END.0 - LBC_TYPE_TAGGED_USERDATA_BASE.0) {
-                CompileError::raise(
-                    &(*root).base.base.location,
+            let limit = usize::from(
+                LBC_TYPE_TAGGED_USERDATA_END
+                    .0
+                    .saturating_sub(LBC_TYPE_TAGGED_USERDATA_BASE.0),
+            );
+            if count > limit {
+                return Err(CompileError::from_args(
+                    (*root).base.base.location,
                     format_args!("Exceeded userdata type limit in the compilation options"),
-                );
+                ));
             }
         }
     }
@@ -195,13 +219,15 @@ pub fn compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_opt
             &compiler.builtins,
             &compiler.globals,
             options.library_member_type_cb,
-            bytecode,
+            compiler.bytecode,
         );
     }
 
     for expr in functions {
         let mut protoflags = 0u8;
-        compiler.compile_function(expr, &mut protoflags);
+        compiler
+            .compile_function(expr, &mut protoflags)
+            .map_err(|_| compiler.take_error())?;
 
         if (protoflags & LuauProtoFlag::LPF_NATIVE_FUNCTION as u8) != 0
             && (main_flags & LuauProtoFlag::LPF_NATIVE_MODULE as u8) == 0
@@ -229,12 +255,15 @@ pub fn compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_opt
         )
     };
 
-    let mainid = compiler.compile_function(&mut main, &mut main_flags);
+    let mainid = compiler
+        .compile_function(&mut main, &mut main_flags)
+        .map_err(|_| compiler.take_error())?;
 
     let main_ptr = &mut main as *mut AstExprFunction;
     let mainf = compiler.functions.find(&main_ptr);
-    LUAU_ASSERT!(mainf.map_or(false, |f| f.upvals.is_empty()));
+    LUAU_ASSERT!(mainf.is_some_and(|f| f.upvals.is_empty()));
 
-    bytecode.set_main_function(mainid);
-    bytecode.finalize();
+    compiler.bytecode.set_main_function(mainid);
+    compiler.bytecode.finalize();
+    Ok(())
 }

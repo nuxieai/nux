@@ -25,14 +25,14 @@ impl Parser {
         start: &Location,
         exported: bool,
         type_keyword_position: Position,
-    ) -> *mut AstStat {
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         // parsing a type function
         if self.lexer.current().r#type == Type::ReservedFunction {
             return self.parse_type_function(start, exported, type_keyword_position);
         }
 
         // note: `type` token is already parsed for us, so we just parse the rest
-        let name = match self.parse_name_opt("type name") {
+        let name = match self.parse_name_opt("type name")? {
             Some(name) => name,
             // Use error name if the name is missing
             None => Name {
@@ -50,47 +50,44 @@ impl Parser {
                 Some(&mut generics_open_position),
                 Some(&mut generics_comma_positions),
                 Some(&mut generics_close_position),
-            )
+            )?
         } else {
-            self.parse_generic_type_list(true, None, None, None)
+            self.parse_generic_type_list(true, None, None, None)?
         };
 
-        let equals_found = self.expect_and_consume_char('=', "type alias");
+        let equals_found = self.expect_and_consume_char('=', "type alias")?;
         let equals_position = if equals_found {
             self.lexer.previous_location().begin
         } else {
             Position::missing()
         };
 
-        let type_ = self.parse_type_bool(false);
+        let type_ = self.parse_type_bool(false)?;
 
-        let node = unsafe {
-            (*self.allocator).alloc(AstStatTypeAlias::new_simple(
-                Location::new(start.begin, (*type_).base.location.end),
-                name.name,
-                name.location,
-                generics,
-                generic_packs,
-                type_,
-                exported,
-            ))
-        };
+        let type_end = unsafe { (*type_).base.location.end };
+        let node = self.alloc(AstStatTypeAlias::new_simple(
+            Location::new(start.begin, type_end),
+            name.name,
+            name.location,
+            generics,
+            generic_packs,
+            type_,
+            exported,
+        ));
 
         if self.options.store_cst_data {
             let generics_comma = self.copy_temp_vector_t(&generics_comma_positions);
-            let cst_node = unsafe {
-                (*self.allocator).alloc(CstStatTypeAlias::new(
-                    type_keyword_position,
-                    generics_open_position,
-                    generics_comma,
-                    generics_close_position,
-                    equals_position,
-                ))
-            };
+            let cst_node = self.alloc(CstStatTypeAlias::new(
+                type_keyword_position,
+                generics_open_position,
+                generics_comma,
+                generics_close_position,
+                equals_position,
+            ));
             self.cst_node_map
                 .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
         }
 
-        node as *mut AstStat
+        Ok(node as *mut AstStat)
     }
 }

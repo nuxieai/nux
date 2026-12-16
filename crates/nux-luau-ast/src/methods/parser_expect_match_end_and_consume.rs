@@ -9,7 +9,7 @@ impl Parser {
             &mut self,
             type_: Type,
             begin: &MatchLexeme,
-        ) -> bool {
+        ) -> Result<bool, crate::records::parser::ParseAbort> {
             if self.lexer.current().r#type != type_ {
                 return self.expect_match_end_and_consume_fail_with_lookahead(type_, begin);
             }
@@ -31,7 +31,7 @@ impl Parser {
 
             self.next_lexeme();
 
-            true
+            Ok(true)
         }
     }
 }

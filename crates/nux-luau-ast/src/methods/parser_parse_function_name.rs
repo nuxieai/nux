@@ -12,7 +12,7 @@ impl Parser {
         &mut self,
         hasself: &mut bool,
         debugname: &mut AstName,
-    ) -> *mut AstExpr {
+    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
         let current = self.lexer.current();
         if current.r#type == Type::Name {
             *debugname = AstName {
@@ -21,7 +21,7 @@ impl Parser {
         }
 
         // parse funcname into a chain of indexing operators
-        let mut expr = self.parse_name_expr("function name");
+        let mut expr = self.parse_name_expr("function name")?;
 
         let old_recursion_count = self.recursion_counter;
 
@@ -29,31 +29,28 @@ impl Parser {
             let op_position = self.lexer.current().location.begin;
             self.next_lexeme();
 
-            let name = self.parse_name("field name");
+            let name = self.parse_name("field name")?;
 
             // while we could concatenate the name chain, for now let's just write the short name
             *debugname = name.name;
 
             let location = unsafe { Location::new((*expr).base.location.begin, name.location.end) };
-            expr = unsafe {
-                (*self.allocator).alloc(AstExprIndexName {
-                    base: AstExpr {
-                        base: crate::records::ast_node::AstNode {
-                            class_index:
-                                <AstExprIndexName as crate::rtti::AstNodeClass>::CLASS_INDEX,
-                            location,
-                        },
+            expr = self.alloc(AstExprIndexName {
+                base: AstExpr {
+                    base: crate::records::ast_node::AstNode {
+                        class_index: <AstExprIndexName as crate::rtti::AstNodeClass>::CLASS_INDEX,
+                        location,
                     },
-                    expr,
-                    index: name.name,
-                    index_location: name.location,
-                    op_position,
-                    op: '.' as core::ffi::c_char,
-                }) as *mut AstExpr
-            };
+                },
+                expr,
+                index: name.name,
+                index_location: name.location,
+                op_position,
+                op: '.' as core::ffi::c_char,
+            }) as *mut AstExpr;
 
             // note: while the parser isn't recursive here, we're generating recursive structures of unbounded depth
-            self.increment_recursion_counter("function name");
+            self.increment_recursion_counter("function name")?;
         }
 
         self.recursion_counter = old_recursion_count;
@@ -63,32 +60,29 @@ impl Parser {
             let op_position = self.lexer.current().location.begin;
             self.next_lexeme();
 
-            let name = self.parse_name("method name");
+            let name = self.parse_name("method name")?;
 
             // while we could concatenate the name chain, for now let's just write the short name
             *debugname = name.name;
 
             let location = unsafe { Location::new((*expr).base.location.begin, name.location.end) };
-            expr = unsafe {
-                (*self.allocator).alloc(AstExprIndexName {
-                    base: AstExpr {
-                        base: crate::records::ast_node::AstNode {
-                            class_index:
-                                <AstExprIndexName as crate::rtti::AstNodeClass>::CLASS_INDEX,
-                            location,
-                        },
+            expr = self.alloc(AstExprIndexName {
+                base: AstExpr {
+                    base: crate::records::ast_node::AstNode {
+                        class_index: <AstExprIndexName as crate::rtti::AstNodeClass>::CLASS_INDEX,
+                        location,
                     },
-                    expr,
-                    index: name.name,
-                    index_location: name.location,
-                    op_position,
-                    op: ':' as core::ffi::c_char,
-                }) as *mut AstExpr
-            };
+                },
+                expr,
+                index: name.name,
+                index_location: name.location,
+                op_position,
+                op: ':' as core::ffi::c_char,
+            }) as *mut AstExpr;
 
             *hasself = true;
         }
 
-        expr
+        Ok(expr)
     }
 }

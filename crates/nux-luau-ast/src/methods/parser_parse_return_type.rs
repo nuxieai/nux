@@ -18,39 +18,39 @@ use crate::records::temp_vector::TempVector;
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 
 impl Parser {
-    pub fn parse_return_type(&mut self) -> *mut AstTypePack {
-        self.increment_recursion_counter("type annotation");
+    pub fn parse_return_type(
+        &mut self,
+    ) -> Result<*mut AstTypePack, crate::records::parser::ParseAbort> {
+        self.increment_recursion_counter("type annotation")?;
         let begin = *self.lexer.current();
 
         if self.lexer.current().r#type != Type('(' as i32) {
             if crate::functions::should_parse_type_pack::should_parse_type_pack(&mut self.lexer) {
                 return self.parse_type_pack();
             } else {
-                let ty = self.parse_type_bool(false);
+                let ty = self.parse_type_bool(false)?;
+                let ty_loc = unsafe { (*ty).base.location };
                 let types_array = self.copy_t_usize(&ty as *const *mut AstType, 1);
-                let node = unsafe {
-                    (*self.allocator).alloc(AstTypePackExplicit::new(
-                        (*ty).base.location,
-                        AstTypeList {
-                            types: types_array,
-                            tail_type: core::ptr::null_mut(),
-                        },
-                    ))
-                };
+                let node = self.alloc(AstTypePackExplicit::new(
+                    ty_loc,
+                    AstTypeList {
+                        types: types_array,
+                        tail_type: core::ptr::null_mut(),
+                    },
+                ));
                 if self.options.store_cst_data {
+                    let cst_node = self.alloc(CstTypePackExplicit::cst_type_pack_explicit());
                     self.cst_node_map.try_insert(
                         node as *mut crate::records::ast_node::AstNode,
-                        unsafe {
-                            (*self.allocator).alloc(CstTypePackExplicit::cst_type_pack_explicit())
-                        } as *mut crate::records::cst_node::CstNode,
+                        cst_node as *mut crate::records::cst_node::CstNode,
                     );
                 }
-                return node as *mut AstTypePack;
+                return Ok(node as *mut AstTypePack);
             }
         }
 
         self.next_lexeme();
-        self.match_recovery_stop_on_token[Type::SkinnyArrow.0 as usize] += 1;
+        self.push_match_recovery_stop(Type::SkinnyArrow.0 as usize);
 
         let mut result: TempVector<'_, *mut AstType> = TempVector::new(&mut self.scratch_type);
         let mut result_names: TempVector<'_, Option<AstArgumentName>> =
@@ -69,30 +69,30 @@ impl Parser {
                     &mut result_names,
                     &mut comma_positions,
                     &mut name_colon_positions,
-                );
+                )?;
             } else {
                 vararg_annotation = self.parse_type_list(
                     &mut result,
                     &mut result_names,
                     core::ptr::null_mut(),
                     core::ptr::null_mut(),
-                );
+                )?;
             }
         }
 
         let location = Location::new(begin.location.begin, self.lexer.current().location.end);
         let close_paren_found = self.expect_match_and_consume(
-            ')' as char,
+            ')',
             &crate::records::match_lexeme::MatchLexeme::new(&begin),
             true,
-        );
+        )?;
         let close_parentheses_position = if close_paren_found {
             self.lexer.previous_location().begin
         } else {
             Position::missing()
         };
 
-        self.match_recovery_stop_on_token[Type::SkinnyArrow.0 as usize] -= 1;
+        self.pop_match_recovery_stop(Type::SkinnyArrow.0 as usize);
 
         if self.lexer.current().r#type != Type::SkinnyArrow && result_names.empty() {
             if result.size() == 1 {
@@ -103,28 +103,24 @@ impl Parser {
                         || self.lexer.current().r#type == Type('&' as i32)
                         || self.lexer.current().r#type == Type('|' as i32))
                 {
-                    inner = unsafe {
-                        (*self.allocator)
-                            .alloc(AstTypeGroup::new(location, *result.operator_index(0)))
-                            as *mut AstType
-                    };
+                    inner = self.alloc(AstTypeGroup::new(location, *result.operator_index(0)))
+                        as *mut AstType;
                     if self.options.store_cst_data {
+                        let cst_node = self.alloc(CstTypeGroup::new(if close_paren_found {
+                            close_parentheses_position
+                        } else {
+                            Position::missing()
+                        }));
                         self.cst_node_map.try_insert(
                             inner as *mut crate::records::ast_node::AstNode,
-                            unsafe {
-                                (*self.allocator).alloc(CstTypeGroup::new(if close_paren_found {
-                                    close_parentheses_position
-                                } else {
-                                    Position::missing()
-                                }))
-                            } as *mut crate::records::cst_node::CstNode,
+                            cst_node as *mut crate::records::cst_node::CstNode,
                         );
                     }
                 } else {
                     inner = *result.operator_index(0);
                 }
 
-                let return_type = self.parse_type_suffix(inner, &begin.location);
+                let return_type = self.parse_type_suffix(inner, &begin.location)?;
 
                 if nux_luau_common::DFFlag::DebugLuauReportReturnTypeVariadicWithTypeSuffix.get()
                     && !vararg_annotation.is_null()
@@ -133,9 +129,8 @@ impl Parser {
                             &*return_type
                         }))
                 {
-                    unsafe {
-                        crate::LUAU_TELEMETRY_PARSED_RETURN_TYPE_VARIADIC_WITH_TYPE_SUFFIX = true;
-                    }
+                    crate::LUAU_TELEMETRY_PARSED_RETURN_TYPE_VARIADIC_WITH_TYPE_SUFFIX
+                        .store(true, core::sync::atomic::Ordering::Relaxed);
                 }
 
                 let end_pos = if result.size() == 1 {
@@ -145,15 +140,13 @@ impl Parser {
                 };
 
                 let types_array = self.copy_t_usize(&return_type as *const *mut AstType, 1);
-                let node = unsafe {
-                    (*self.allocator).alloc(AstTypePackExplicit::new(
-                        Location::new(location.begin, end_pos),
-                        AstTypeList {
-                            types: types_array,
-                            tail_type: vararg_annotation,
-                        },
-                    ))
-                };
+                let node = self.alloc(AstTypePackExplicit::new(
+                    Location::new(location.begin, end_pos),
+                    AstTypeList {
+                        types: types_array,
+                        tail_type: vararg_annotation,
+                    },
+                ));
 
                 if self.options.store_cst_data {
                     let cst = if nux_luau_common::FFlag::LuauFunctionReturnTypePackLessTypeGroups
@@ -168,40 +161,39 @@ impl Parser {
                     } else {
                         CstTypePackExplicit::cst_type_pack_explicit()
                     };
+                    let cst_node = self.alloc(cst);
                     self.cst_node_map.try_insert(
                         node as *mut crate::records::ast_node::AstNode,
-                        unsafe { (*self.allocator).alloc(cst) }
-                            as *mut crate::records::cst_node::CstNode,
+                        cst_node as *mut crate::records::cst_node::CstNode,
                     );
                 }
-                return node as *mut AstTypePack;
+                return Ok(node as *mut AstTypePack);
             }
 
             let types_array = self.copy_temp_vector_t(&result);
-            let node = unsafe {
-                (*self.allocator).alloc(AstTypePackExplicit::new(
-                    location,
-                    AstTypeList {
-                        types: types_array,
-                        tail_type: vararg_annotation,
-                    },
-                ))
-            };
+            let node = self.alloc(AstTypePackExplicit::new(
+                location,
+                AstTypeList {
+                    types: types_array,
+                    tail_type: vararg_annotation,
+                },
+            ));
 
             if self.options.store_cst_data {
                 let comma_positions_array = self.copy_temp_vector_t(&comma_positions);
+                let cst_node = self.alloc(
+                    CstTypePackExplicit::cst_type_pack_explicit_position_position_ast_array_position(
+                        location.begin,
+                        close_parentheses_position,
+                        comma_positions_array,
+                    ),
+                );
                 self.cst_node_map.try_insert(
                     node as *mut crate::records::ast_node::AstNode,
-                    unsafe {
-                        (*self.allocator).alloc(CstTypePackExplicit::cst_type_pack_explicit_position_position_ast_array_position(
-                            location.begin,
-                            close_parentheses_position,
-                            comma_positions_array,
-                        ))
-                    } as *mut crate::records::cst_node::CstNode,
+                    cst_node as *mut crate::records::cst_node::CstNode,
                 );
             }
-            return node as *mut AstTypePack;
+            return Ok(node as *mut AstTypePack);
         }
 
         let return_arrow_position = self.lexer.current().location.begin;
@@ -228,7 +220,7 @@ impl Parser {
             params_copy,
             param_names_copy,
             vararg_annotation,
-        );
+        )?;
 
         if self.options.store_cst_data
             && !tail.is_null()
@@ -236,44 +228,43 @@ impl Parser {
         {
             let name_colon_positions_array = self.copy_temp_vector_t(&name_colon_positions);
             let comma_positions_array = self.copy_temp_vector_t(&comma_positions);
-            self.cst_node_map
-                .try_insert(tail as *mut crate::records::ast_node::AstNode, unsafe {
-                    (*self.allocator).alloc(CstTypeFunction::new(
-                        Position::missing(),
-                        AstArray {
-                            data: core::ptr::null_mut(),
-                            size: 0,
-                        },
-                        Position::missing(),
-                        location.begin,
-                        name_colon_positions_array,
-                        comma_positions_array,
-                        close_parentheses_position,
-                        return_arrow_position,
-                    ))
-                }
-                    as *mut crate::records::cst_node::CstNode);
+            let cst_node = self.alloc(CstTypeFunction::new(
+                Position::missing(),
+                AstArray {
+                    data: core::ptr::null_mut(),
+                    size: 0,
+                },
+                Position::missing(),
+                location.begin,
+                name_colon_positions_array,
+                comma_positions_array,
+                close_parentheses_position,
+                return_arrow_position,
+            ));
+            self.cst_node_map.try_insert(
+                tail as *mut crate::records::ast_node::AstNode,
+                cst_node as *mut crate::records::cst_node::CstNode,
+            );
         }
 
         let types_array = self.copy_t_usize(&tail as *const *mut AstType, 1);
-        let node = unsafe {
-            (*self.allocator).alloc(AstTypePackExplicit::new(
-                Location::new(location.begin, (*tail).base.location.end),
-                AstTypeList {
-                    types: types_array,
-                    tail_type: core::ptr::null_mut(),
-                },
-            ))
-        };
+        let tail_end = unsafe { (*tail).base.location.end };
+        let node = self.alloc(AstTypePackExplicit::new(
+            Location::new(location.begin, tail_end),
+            AstTypeList {
+                types: types_array,
+                tail_type: core::ptr::null_mut(),
+            },
+        ));
 
         if self.options.store_cst_data {
-            self.cst_node_map
-                .try_insert(node as *mut crate::records::ast_node::AstNode, unsafe {
-                    (*self.allocator).alloc(CstTypePackExplicit::cst_type_pack_explicit())
-                }
-                    as *mut crate::records::cst_node::CstNode);
+            let cst_node = self.alloc(CstTypePackExplicit::cst_type_pack_explicit());
+            self.cst_node_map.try_insert(
+                node as *mut crate::records::ast_node::AstNode,
+                cst_node as *mut crate::records::cst_node::CstNode,
+            );
         }
 
-        node as *mut AstTypePack
+        Ok(node as *mut AstTypePack)
     }
 }

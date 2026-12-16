@@ -12,19 +12,16 @@ impl Parser {
         expressions: AstArray<*mut AstExpr>,
         statements: AstArray<*mut AstStat>,
         format: core::fmt::Arguments<'_>,
-    ) -> *mut AstStatError {
-        self.report(location, format);
+    ) -> Result<*mut AstStatError, crate::records::parser::ParseAbort> {
+        self.report(location, format)?;
 
         let message_index = (self.parse_errors.len() as u32).saturating_sub(1);
 
-        unsafe {
-            let allocator = &mut *self.allocator;
-            allocator.alloc(AstStatError::new(
-                location,
-                expressions,
-                statements,
-                message_index,
-            ))
-        }
+        Ok(self.alloc(AstStatError::new(
+            location,
+            expressions,
+            statements,
+            message_index,
+        )))
     }
 }

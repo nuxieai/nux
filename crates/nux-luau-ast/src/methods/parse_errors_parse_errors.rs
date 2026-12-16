@@ -7,7 +7,10 @@ impl ParseErrors {
         LUAU_ASSERT!(!errors.is_empty());
 
         let message = if errors.len() == 1 {
-            errors[0].what().to_string()
+            errors
+                .first()
+                .map(|e| e.what().to_string())
+                .unwrap_or_default()
         } else {
             alloc::format!("{} parse errors", errors.len())
         };

@@ -5,7 +5,8 @@ use crate::records::bc_op::BcOp;
 
 impl BcFunction {
     pub fn add_imm_value(&mut self, imm: &BcImm) -> BcOp {
+        let idx = self.immediates.len() as u32;
         self.immediates.push(*imm);
-        BcOp::bc_op_bc_op_kind_u32(BcOpKind::Imm, (self.immediates.len() - 1) as u32)
+        BcOp::bc_op_bc_op_kind_u32(BcOpKind::Imm, idx)
     }
 }

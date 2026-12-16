@@ -1,9 +1,9 @@
-use crate::records::thread_context::ThreadContext;
+use crate::type_aliases::thread_context_provider::ThreadContextHandle;
 
 #[allow(non_snake_case)]
 #[derive(Debug)]
 pub struct OptionalTailScope {
-    pub(crate) context: *mut ThreadContext,
+    pub(crate) context: Option<ThreadContextHandle>,
     pub(crate) token: u16,
     pub(crate) threshold: u32,
     pub(crate) microsec: u32,
@@ -11,8 +11,5 @@ pub struct OptionalTailScope {
 }
 
 impl Drop for OptionalTailScope {
-    fn drop(&mut self) {
-        // The implementation of the destructor is a separate item.
-        // This file only defines the record structure.
-    }
+    fn drop(&mut self) {}
 }

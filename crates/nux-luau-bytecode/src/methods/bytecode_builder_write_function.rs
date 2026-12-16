@@ -5,26 +5,18 @@ use crate::functions::write_float::write_float;
 use crate::functions::write_int::write_int;
 use crate::functions::write_var_int::write_var_int;
 use crate::records::bytecode_builder::BytecodeBuilder;
-use crate::records::class_shape::ClassShape;
-use crate::records::constant::Constant;
-use crate::records::debug_local_bytecode_builder::DebugLocal;
-use crate::records::debug_upval::DebugUpval;
-use crate::records::function::Function;
-use crate::records::table_shape::TableShape;
-use crate::records::typed_local_bytecode_builder::TypedLocal;
-use crate::records::typed_upval::TypedUpval;
-use alloc::string::String;
 use alloc::vec::Vec;
-use core::cmp;
 use nux_luau_common::enums::luau_bytecode_tag::LuauBytecodeTag;
 use nux_luau_common::enums::luau_feedback_type::LuauFeedbackType;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::FFlag;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn write_function(&mut self, ss: &mut Vec<u8>, id: u32, flags: u8, cost: u64) {
         LUAU_ASSERT!(id < self.functions.len() as u32);
-        let func = &self.functions[id as usize];
+        let Some(func) = self.functions.get(id as usize) else {
+            return;
+        };
 
         // header
         write_byte(ss, func.maxstacksize);
@@ -55,7 +47,10 @@ impl BytecodeBuilder {
                 write_byte(&mut self.temp_type_info, l.reg);
                 write_var_int(&mut self.temp_type_info, l.startpc as u64);
                 LUAU_ASSERT!(l.endpc >= l.startpc);
-                write_var_int(&mut self.temp_type_info, (l.endpc - l.startpc) as u64);
+                write_var_int(
+                    &mut self.temp_type_info,
+                    l.endpc.saturating_sub(l.startpc) as u64,
+                );
             }
 
             write_var_int(ss, self.temp_type_info.len() as u64);
@@ -131,22 +126,26 @@ impl BytecodeBuilder {
                     write_int(ss, c.value.as_import() as i32);
                 }
                 Type::Type_Table => {
-                    let shape = &self.table_shapes[c.value.as_table() as usize];
-                    if shape.hasConstants {
-                        write_byte(
-                            ss,
-                            LuauBytecodeTag::LBC_CONSTANT_TABLE_WITH_CONSTANTS.0 as u8,
-                        );
-                        write_var_int(ss, shape.length as u64);
-                        for i in 0..shape.length as usize {
-                            write_var_int(ss, shape.keys[i] as u64);
-                            write_int(ss, shape.constants[i]);
-                        }
-                    } else {
-                        write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_TABLE.0 as u8);
-                        write_var_int(ss, shape.length as u64);
-                        for i in 0..shape.length as usize {
-                            write_var_int(ss, shape.keys[i] as u64);
+                    if let Some(shape) = self.table_shapes.get(c.value.as_table() as usize) {
+                        let len = (shape.length as usize).min(shape.keys.len());
+                        if shape.hasConstants {
+                            write_byte(
+                                ss,
+                                LuauBytecodeTag::LBC_CONSTANT_TABLE_WITH_CONSTANTS.0 as u8,
+                            );
+                            write_var_int(ss, len as u64);
+                            for (&key, &val) in
+                                shape.keys.iter().zip(shape.constants.iter()).take(len)
+                            {
+                                write_var_int(ss, key as u32 as u64);
+                                write_int(ss, val);
+                            }
+                        } else {
+                            write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_TABLE.0 as u8);
+                            write_var_int(ss, len as u64);
+                            for &key in shape.keys.iter().take(len) {
+                                write_var_int(ss, key as u32 as u64);
+                            }
                         }
                     }
                 }
@@ -156,8 +155,9 @@ impl BytecodeBuilder {
                 }
                 Type::Type_ClassShape => {
                     write_byte(ss, LuauBytecodeTag::LBC_CONSTANT_CLASS_SHAPE.0 as u8);
-                    let cs = &self.class_shapes[c.value.as_class_shape() as usize];
-                    self.write_class_shape(ss, cs);
+                    if let Some(cs) = self.class_shapes.get(c.value.as_class_shape() as usize) {
+                        self.write_class_shape(ss, cs);
+                    }
                 }
             }
         }
@@ -170,7 +170,7 @@ impl BytecodeBuilder {
         }
 
         // debug info
-        write_var_int(ss, func.debuglinedefined as u64);
+        write_var_int(ss, func.debuglinedefined as u32 as u64);
         write_var_int(ss, func.debugname as u64);
 
         let mut has_lines = true;

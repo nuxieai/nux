@@ -11,7 +11,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 
 impl Parser {
-    pub fn parse_repeat(&mut self) -> *mut AstStat {
+    pub fn parse_repeat(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
 
         let match_repeat = *self.lexer.current();
@@ -20,17 +20,17 @@ impl Parser {
         let locals_begin = self.save_locals();
 
         unsafe {
-            (*self.function_stack.last_mut().unwrap()).loop_depth += 1;
+            self.inc_loop_depth();
         }
 
-        let body = self.parse_block_no_scope();
+        let body = self.parse_block_no_scope()?;
 
         unsafe {
-            (*self.function_stack.last_mut().unwrap()).loop_depth -= 1;
+            self.dec_loop_depth();
         }
 
         let has_until = self
-            .expect_match_end_and_consume(Type::ReservedUntil, &MatchLexeme::new(&match_repeat));
+            .expect_match_end_and_consume(Type::ReservedUntil, &MatchLexeme::new(&match_repeat))?;
         unsafe {
             (*body).has_end = has_until;
         }
@@ -40,27 +40,25 @@ impl Parser {
             Position::missing()
         };
 
-        let cond = self.parse_expr_i32(0);
+        let cond = self.parse_expr_i32(0)?;
 
         self.restore_locals(locals_begin);
 
-        let node = unsafe {
-            (*self.allocator).alloc(AstStatRepeat::new(
-                Location::new(start.begin, unsafe { (*cond).base.location }.end),
-                cond,
-                body,
-                has_until,
-            ))
-        };
+        let node = self.alloc(AstStatRepeat::new(
+            Location::new(start.begin, unsafe { (*cond).base.location }.end),
+            cond,
+            body,
+            has_until,
+        ));
 
         if self.options.store_cst_data {
-            let cst_node = unsafe { (*self.allocator).alloc(CstStatRepeat::new(until_position)) };
+            let cst_node = self.alloc(CstStatRepeat::new(until_position));
             self.cst_node_map.try_insert(
                 node as *mut crate::records::ast_node::AstNode,
                 cst_node as *mut crate::records::cst_node::CstNode,
             );
         }
 
-        node as *mut AstStat
+        Ok(node as *mut AstStat)
     }
 }

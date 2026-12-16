@@ -12,8 +12,8 @@ impl Parser {
         // shadow before the slot is reassigned to the freshly allocated local.
         let shadow = *self.local_map.get_or_insert(name.name);
 
-        let function_depth = self.function_stack.len() - 1;
-        let loop_depth = self.function_stack.last().unwrap().loop_depth as usize;
+        let function_depth = self.function_stack.len().saturating_sub(1);
+        let loop_depth = self.current_loop_depth() as usize;
 
         let new_local = AstLocal {
             name: name.name,
@@ -27,7 +27,7 @@ impl Parser {
         };
 
         // Safety: self.allocator is a raw pointer to the arena Allocator.
-        let local = unsafe { (*self.allocator).alloc(new_local) };
+        let local = self.alloc(new_local);
 
         *self.local_map.get_or_insert(name.name) = local;
         self.local_stack.push(local);

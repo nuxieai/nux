@@ -7,7 +7,7 @@ use nux_luau_common::enums::luau_bytecode_type::{
     LuauBytecodeType, LBC_TYPE_NUMBER, LBC_TYPE_VECTOR,
 };
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_expr_unary(&mut self, node: *mut AstExprUnary) -> bool {
         unsafe {
             if node.is_null() {

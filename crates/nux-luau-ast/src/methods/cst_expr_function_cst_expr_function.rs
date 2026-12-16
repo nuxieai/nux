@@ -4,6 +4,12 @@ use crate::records::cst_node::CstNode;
 use crate::records::position::Position;
 use crate::rtti::CstNodeClass;
 
+impl Default for CstExprFunction {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CstExprFunction {
     pub fn new() -> Self {
         Self {

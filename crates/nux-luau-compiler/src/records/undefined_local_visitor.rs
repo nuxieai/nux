@@ -40,13 +40,13 @@ use nux_luau_ast::records::ast_visitor::AstVisitor;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 #[derive(Debug, Clone)]
-pub struct UndefinedLocalVisitor {
-    pub(crate) self_: *mut Compiler,
+pub struct UndefinedLocalVisitor<'b, 'a, 'enc> {
+    pub(crate) self_: &'b Compiler<'a, 'enc>,
     pub(crate) undef: *mut AstLocal,
     pub(crate) locals: DenseHashSet<*mut AstLocal>,
 }
 
-impl AstVisitor for UndefinedLocalVisitor {
+impl AstVisitor for UndefinedLocalVisitor<'_, '_, '_> {
     fn visit_expr_local(&mut self, node: *mut core::ffi::c_void) -> bool {
         self.visit_ast_expr_local(node.cast())
     }

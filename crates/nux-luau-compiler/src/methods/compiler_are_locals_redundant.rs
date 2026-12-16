@@ -3,7 +3,7 @@ use crate::records::variable::Variable;
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_stat_local::AstStatLocal;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn are_locals_redundant(&mut self, stat: *mut AstStatLocal) -> bool {
         unsafe {
             if stat.is_null() {
@@ -34,7 +34,7 @@ impl Compiler {
                     None => return false,
                 };
 
-                let v: &Variable = &*v_ptr;
+                let v: &Variable = v_ptr;
                 if !v.constant {
                     return false;
                 }

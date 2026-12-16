@@ -2,7 +2,7 @@ use crate::records::cost::Cost;
 use crate::records::cost_visitor::CostVisitor;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 
-impl CostVisitor {
+impl CostVisitor<'_> {
     pub fn visit_ast_stat_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
         unsafe {
             let node = &*(node as *mut AstStatAssign);
@@ -11,15 +11,15 @@ impl CostVisitor {
                 let var_ptr = *node
                     .vars
                     .as_slice()
-                    .get(i as usize)
+                    .get(i)
                     .unwrap_or(&core::ptr::null_mut());
                 self.assign(var_ptr);
             }
 
             let mut i = 0;
-            while i < node.vars.len() as usize || i < node.values.len() as usize {
+            while i < node.vars.len() || i < node.values.len() {
                 let mut ac = Cost::default();
-                if i < node.vars.len() as usize {
+                if i < node.vars.len() {
                     let var_ptr = *node
                         .vars
                         .as_slice()
@@ -27,7 +27,7 @@ impl CostVisitor {
                         .unwrap_or(&core::ptr::null_mut());
                     ac = ac.add(&self.model(var_ptr));
                 }
-                if i < node.values.len() as usize {
+                if i < node.values.len() {
                     let val_ptr = *node
                         .values
                         .as_slice()
@@ -43,7 +43,7 @@ impl CostVisitor {
                     self.result.operator_add_assign(&ac);
                 }
 
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
 

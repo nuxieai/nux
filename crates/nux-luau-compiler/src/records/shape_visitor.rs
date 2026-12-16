@@ -10,6 +10,7 @@ use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::records::ast_expr_table::AstExprTable;
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
+use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
 use nux_luau_ast::records::ast_stat_function::AstStatFunction;
@@ -38,114 +39,79 @@ impl<'a> ShapeVisitor<'a> {
     }
 
     fn assign_field_name(&mut self, expr: *mut AstExpr, index: AstName) {
-        let lv = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(
-                expr as *mut nux_luau_ast::records::ast_node::AstNode,
-            )
-        };
-        if lv.is_null() {
+        let Some(lv) = (unsafe {
+            nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(expr as *mut AstNode).as_ref()
+        }) else {
             return;
-        }
+        };
 
-        let table_opt = self.tables.find(&unsafe { (*lv).local });
-        if let Some(&table) = table_opt {
+        if let Some(&table) = self.tables.find(&lv.local) {
             let field = (table, index);
 
             if !self.fields.contains(&field) {
                 self.fields.insert(field);
-                // C++ `shapes[*table].hashSize += 1` — operator[] inserts a default
-                // shape on miss. `find_mut` does NOT insert, so the FIRST field of
-                // every table found no shape and never counted -> predictions 0.
-                self.shapes.get_or_insert(table).hash_size += 1;
+                let shape = self.shapes.get_or_insert(table);
+                shape.hash_size = shape.hash_size.saturating_add(1);
             }
         }
     }
 
     fn assign_field_expr(&mut self, expr: *mut AstExpr, index: *mut AstExpr) {
-        let lv = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(
-                expr as *mut nux_luau_ast::records::ast_node::AstNode,
-            )
-        };
-        if lv.is_null() {
+        let Some(lv) = (unsafe {
+            nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(expr as *mut AstNode).as_ref()
+        }) else {
             return;
-        }
-
-        let table_opt = self.tables.find(&unsafe { (*lv).local });
-        let table = match table_opt {
-            Some(t) => *t,
-            None => return,
         };
 
-        let number = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<AstExprConstantNumber>(
-                index as *mut nux_luau_ast::records::ast_node::AstNode,
-            )
+        let Some(&table) = self.tables.find(&lv.local) else {
+            return;
         };
-        if !number.is_null() {
-            // C++ `shapes[*table]` inserts-on-miss; `find_mut` did not, so array
-            // predictions never started.
+
+        if let Some(number) = unsafe {
+            nux_luau_ast::rtti::ast_node_as::<AstExprConstantNumber>(index as *mut AstNode).as_ref()
+        } {
             let shape = self.shapes.get_or_insert(table);
-            if unsafe { (*number).value } == (shape.array_size as f64 + 1.0) {
-                shape.array_size += 1;
+            if number.value == (shape.array_size as f64 + 1.0) {
+                shape.array_size = shape.array_size.saturating_add(1);
             }
-        } else {
-            let iter = unsafe {
-                nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(
-                    index as *mut nux_luau_ast::records::ast_node::AstNode,
-                )
-            };
-            if !iter.is_null() {
-                if let Some(&bound) = self.loops.find(&unsafe { (*iter).local }) {
-                    let shape = self.shapes.get_or_insert(table);
-                    if shape.array_size == 0 {
-                        shape.array_size = bound;
-                    }
+        } else if let Some(iter) = unsafe {
+            nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(index as *mut AstNode).as_ref()
+        } {
+            if let Some(&bound) = self.loops.find(&iter.local) {
+                let shape = self.shapes.get_or_insert(table);
+                if shape.array_size == 0 {
+                    shape.array_size = bound;
                 }
             }
         }
     }
 
     fn assign(&mut self, var: *mut AstExpr) {
-        let index_name = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<AstExprIndexName>(
-                var as *mut nux_luau_ast::records::ast_node::AstNode,
-            )
-        };
-        if !index_name.is_null() {
-            self.assign_field_name(unsafe { (*index_name).expr }, unsafe {
-                (*index_name).index
-            });
+        if let Some(index_name) = unsafe {
+            nux_luau_ast::rtti::ast_node_as::<AstExprIndexName>(var as *mut AstNode).as_ref()
+        } {
+            self.assign_field_name(index_name.expr, index_name.index);
             return;
         }
 
-        let index_expr = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<AstExprIndexExpr>(
-                var as *mut nux_luau_ast::records::ast_node::AstNode,
-            )
-        };
-        if !index_expr.is_null() {
-            self.assign_field_expr(unsafe { (*index_expr).expr }, unsafe {
-                (*index_expr).index
-            });
+        if let Some(index_expr) = unsafe {
+            nux_luau_ast::rtti::ast_node_as::<AstExprIndexExpr>(var as *mut AstNode).as_ref()
+        } {
+            self.assign_field_expr(index_expr.expr, index_expr.index);
         }
     }
 }
 
 impl<'a> AstVisitor for ShapeVisitor<'a> {
     fn visit_stat_local(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = unsafe { &mut *(node as *mut AstStatLocal) };
+        let node = unsafe { &*(node as *const AstStatLocal) };
 
-        if node.vars.size == 1 && node.values.size == 1 {
-            let value = unsafe { *node.values.data.add(0) };
-            // C++ uses getTableHint, which unwraps `setmetatable(table_literal, ...)` to the
-            // inner table literal. Casting the initializer straight to AstExprTable missed
-            // that form, so a table behind setmetatable was never tracked and its predicted
-            // shape stayed (0,0) -> NEWTABLE with size 0.
-            let table = crate::functions::get_table_hint::get_table_hint(value);
-            if !table.is_null() && unsafe { (*table).items.size } == 0 {
-                let var = unsafe { *node.vars.data.add(0) };
-                self.tables.try_insert(var, table);
+        if let ([var], [value]) = (node.vars.as_slice(), node.values.as_slice()) {
+            let table = crate::functions::get_table_hint::get_table_hint(*value);
+            if let Some(table_ref) = unsafe { table.as_ref() } {
+                if table_ref.items.is_empty() {
+                    self.tables.try_insert(*var, table);
+                }
             }
         }
 
@@ -153,15 +119,13 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
     }
 
     fn visit_stat_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = unsafe { &mut *(node as *mut AstStatAssign) };
+        let node = unsafe { &*(node as *const AstStatAssign) };
 
-        for i in 0..node.vars.size as usize {
-            let var = unsafe { *node.vars.data.add(i) };
+        for &var in node.vars.as_slice() {
             self.assign(var);
         }
 
-        for i in 0..node.values.size as usize {
-            let value = unsafe { *node.values.data.add(i) };
+        for &value in node.values.as_slice() {
             unsafe { nux_luau_ast::visit::ast_expr_visit(value, self as &mut dyn AstVisitor) };
         }
 
@@ -169,13 +133,13 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
     }
 
     fn visit_stat_function(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = unsafe { &mut *(node as *mut AstStatFunction) };
+        let node = unsafe { &*(node as *const AstStatFunction) };
 
         self.assign(node.name);
 
         unsafe {
             nux_luau_ast::visit::ast_expr_visit(
-                node.func as *mut nux_luau_ast::records::ast_expr::AstExpr,
+                node.func as *mut AstExpr,
                 self as &mut dyn AstVisitor,
             )
         };
@@ -184,24 +148,22 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
     }
 
     fn visit_stat_for(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = unsafe { &mut *(node as *mut AstStatFor) };
+        let node = unsafe { &*(node as *const AstStatFor) };
 
         let from = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<AstExprConstantNumber>(
-                node.from as *mut nux_luau_ast::records::ast_node::AstNode,
-            )
+            nux_luau_ast::rtti::ast_node_as::<AstExprConstantNumber>(node.from as *mut AstNode)
+                .as_ref()
         };
         let to = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<AstExprConstantNumber>(
-                node.to as *mut nux_luau_ast::records::ast_node::AstNode,
-            )
+            nux_luau_ast::rtti::ast_node_as::<AstExprConstantNumber>(node.to as *mut AstNode)
+                .as_ref()
         };
 
-        if !from.is_null() && !to.is_null() {
-            let from_val = unsafe { (*from).value };
-            let to_val = unsafe { (*to).value };
+        if let (Some(from_ref), Some(to_ref)) = (from, to) {
+            let from_val = from_ref.value;
+            let to_val = to_ref.value;
 
-            if from_val == 1.0 && to_val >= 1.0 && to_val <= 16.0 && node.step.is_null() {
+            if from_val == 1.0 && (1.0..=16.0).contains(&to_val) && node.step.is_null() {
                 self.loops.try_insert(node.var, to_val as core::ffi::c_uint);
             }
         }

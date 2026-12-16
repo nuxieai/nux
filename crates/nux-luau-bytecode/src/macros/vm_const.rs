@@ -8,7 +8,7 @@ macro_rules! VM_CONST {
         #[allow(non_snake_case)]
         pub(crate) fn $name(
             &self,
-        ) -> crate::records::bc_ref::BcRef<crate::records::vm_const::VmConst> {
+        ) -> $crate::records::bc_ref::BcRef<$crate::records::vm_const::VmConst> {
             self.getVmConst($idx)
         }
 

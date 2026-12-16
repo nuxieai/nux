@@ -19,17 +19,20 @@ use crate::records::position::Position;
 use crate::records::temp_vector::TempVector;
 
 impl Parser {
-    pub fn parse_function_args(&mut self, func: *mut AstExpr, self_: bool) -> *mut AstExpr {
-        if self.lexer.current().r#type == Type('(' as i32) {
+    pub fn parse_function_args(
+        &mut self,
+        func: *mut AstExpr,
+        self_: bool,
+    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+        Ok(if self.lexer.current().r#type == Type('(' as i32) {
             let arg_start = self.lexer.current().location.end;
 
             if unsafe { (*func).base.location.end.line } != self.lexer.current().location.begin.line
             {
-                self.report_ambiguous_call_error();
+                self.report_ambiguous_call_error()?;
             }
 
-            let match_paren =
-                crate::records::match_lexeme::MatchLexeme::new(&*self.lexer.current());
+            let match_paren = crate::records::match_lexeme::MatchLexeme::new(self.lexer.current());
             self.next_lexeme();
 
             let mut args = TempVector::new(&mut self.scratch_expr);
@@ -43,13 +46,13 @@ impl Parser {
                     } else {
                         None
                     },
-                );
+                )?;
             }
 
             let end = self.lexer.current().location;
             let arg_end = end.end;
 
-            let closing_paren_found = self.expect_match_and_consume(')', &match_paren, true);
+            let closing_paren_found = self.expect_match_and_consume(')', &match_paren, true)?;
 
             let args_array = self.copy_temp_vector_t(&args);
             let explicit_types: AstArray<AstTypeOrPack> = AstArray {
@@ -57,21 +60,20 @@ impl Parser {
                 size: 0,
             };
 
-            let node = unsafe {
-                (*self.allocator).alloc(AstExprCall::new(
-                    Location::new((*func).base.location.begin, end.end),
-                    func,
-                    args_array,
-                    self_,
-                    explicit_types,
-                    Location::new(arg_start, arg_end),
-                ))
-            };
+            let func_begin = unsafe { (*func).base.location.begin };
+            let node = self.alloc(AstExprCall::new(
+                Location::new(func_begin, end.end),
+                func,
+                args_array,
+                self_,
+                explicit_types,
+                Location::new(arg_start, arg_end),
+            ));
 
             if self.options.store_cst_data {
                 let comma_positions_array = self.copy_temp_vector_t(&comma_positions);
-                let cst_node = unsafe {
-                    (*self.allocator).alloc(CstExprCall::new(
+                let cst_node = {
+                    let __alloc_val = CstExprCall::new(
                         match_paren.position,
                         if closing_paren_found {
                             self.lexer.previous_location().begin
@@ -79,7 +81,8 @@ impl Parser {
                             Position::missing()
                         },
                         comma_positions_array,
-                    ))
+                    );
+                    self.alloc(__alloc_val)
                 };
                 self.cst_node_map
                     .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
@@ -88,7 +91,7 @@ impl Parser {
             node as *mut AstExpr
         } else if self.lexer.current().r#type == Type('{' as i32) {
             let arg_start = self.lexer.current().location.end;
-            let expr = self.parse_table_constructor();
+            let expr = self.parse_table_constructor()?;
             let arg_end = self.lexer.previous_location().end;
 
             let exprs = self.copy_t_usize(&expr as *const *mut AstExpr, 1);
@@ -97,28 +100,26 @@ impl Parser {
                 size: 0,
             };
 
-            let node = unsafe {
-                (*self.allocator).alloc(AstExprCall::new(
-                    Location::new((*func).base.location.begin, (*expr).base.location.end),
-                    func,
-                    exprs,
-                    self_,
-                    explicit_types,
-                    Location::new(arg_start, arg_end),
-                ))
-            };
+            let loc =
+                unsafe { Location::new((*func).base.location.begin, (*expr).base.location.end) };
+            let node = self.alloc(AstExprCall::new(
+                loc,
+                func,
+                exprs,
+                self_,
+                explicit_types,
+                Location::new(arg_start, arg_end),
+            ));
 
             if self.options.store_cst_data {
-                let cst_node = unsafe {
-                    (*self.allocator).alloc(CstExprCall::new(
-                        Position::missing(),
-                        Position::missing(),
-                        AstArray {
-                            data: core::ptr::null_mut(),
-                            size: 0,
-                        },
-                    ))
-                };
+                let cst_node = self.alloc(CstExprCall::new(
+                    Position::missing(),
+                    Position::missing(),
+                    AstArray {
+                        data: core::ptr::null_mut(),
+                        size: 0,
+                    },
+                ));
                 self.cst_node_map
                     .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
             }
@@ -128,7 +129,7 @@ impl Parser {
             || self.lexer.current().r#type == Type::QuotedString
         {
             let arg_location = self.lexer.current().location;
-            let expr = self.parse_string();
+            let expr = self.parse_string()?;
 
             let exprs = self.copy_t_usize(&expr as *const *mut AstExpr, 1);
             let explicit_types: AstArray<AstTypeOrPack> = AstArray {
@@ -136,35 +137,33 @@ impl Parser {
                 size: 0,
             };
 
-            let node = unsafe {
-                (*self.allocator).alloc(AstExprCall::new(
-                    Location::new((*func).base.location.begin, (*expr).base.location.end),
-                    func,
-                    exprs,
-                    self_,
-                    explicit_types,
-                    arg_location,
-                ))
-            };
+            let loc =
+                unsafe { Location::new((*func).base.location.begin, (*expr).base.location.end) };
+            let node = self.alloc(AstExprCall::new(
+                loc,
+                func,
+                exprs,
+                self_,
+                explicit_types,
+                arg_location,
+            ));
 
             if self.options.store_cst_data {
-                let cst_node = unsafe {
-                    (*self.allocator).alloc(CstExprCall::new(
-                        Position::missing(),
-                        Position::missing(),
-                        AstArray {
-                            data: core::ptr::null_mut(),
-                            size: 0,
-                        },
-                    ))
-                };
+                let cst_node = self.alloc(CstExprCall::new(
+                    Position::missing(),
+                    Position::missing(),
+                    AstArray {
+                        data: core::ptr::null_mut(),
+                        size: 0,
+                    },
+                ));
                 self.cst_node_map
                     .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
             }
 
             node as *mut AstExpr
         } else {
-            self.report_function_args_error(func, self_)
-        }
+            self.report_function_args_error(func, self_)?
+        })
     }
 }

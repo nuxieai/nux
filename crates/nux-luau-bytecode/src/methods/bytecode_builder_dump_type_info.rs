@@ -1,12 +1,11 @@
 use crate::functions::get_base_type_string::get_base_type_string;
 use crate::records::bytecode_builder::BytecodeBuilder;
 use alloc::string::String;
-use core::ffi::CStr;
 use nux_luau_common::enums::luau_bytecode_type::LBC_TYPE_FUNCTION;
 use nux_luau_common::functions::format_append::formatAppend;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn dump_type_info(&self) -> String {
         let mut result = String::new();
 
@@ -14,11 +13,9 @@ impl BytecodeBuilder {
 
         for (i, function) in self.functions.iter().enumerate() {
             let typeinfo = function.typeinfo.as_slice();
-            if typeinfo.is_empty() {
+            let Some(&encoded_type) = typeinfo.first() else {
                 continue;
-            }
-
-            let encoded_type = typeinfo[0];
+            };
 
             LUAU_ASSERT!(encoded_type == LBC_TYPE_FUNCTION.0 as u8);
 
@@ -26,23 +23,21 @@ impl BytecodeBuilder {
 
             LUAU_ASSERT!(typeinfo.len() >= 2);
 
-            let numparams = typeinfo[1];
+            let numparams = typeinfo.get(1).copied().unwrap_or(0);
 
-            LUAU_ASSERT!((1 + numparams as usize - 1) < typeinfo.len());
+            LUAU_ASSERT!(numparams as usize <= typeinfo.len().saturating_sub(2));
 
-            for j in 0..numparams {
-                let et = typeinfo[2 + j as usize];
+            for (j, &et) in typeinfo.iter().skip(2).take(numparams as usize).enumerate() {
                 let optional = if (et & LBC_TYPE_OPTIONAL_BIT) != 0 {
                     "?"
                 } else {
                     ""
                 };
 
-                let base_type_str =
-                    unsafe { CStr::from_ptr(get_base_type_string(et)).to_string_lossy() };
+                let base_type_str = get_base_type_string(et);
                 formatAppend(&mut result, format_args!("{}{}", base_type_str, optional));
 
-                if j + 1 != numparams {
+                if j.saturating_add(1) != numparams as usize {
                     formatAppend(&mut result, format_args!(", "));
                 }
             }

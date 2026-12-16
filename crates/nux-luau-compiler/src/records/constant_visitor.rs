@@ -1,20 +1,23 @@
 //! Source: `Compiler/src/ConstantFolding.cpp:944-1396`
 
 use crate::enums::table_constant_kind::TableConstantKind;
+use crate::enums::type_constant_folding::Type;
+use crate::records::compile_error::CompileError;
 use crate::records::constant::{Constant, ConstantData};
 use crate::records::variable::Variable;
 use crate::type_aliases::expr_constant_change_log::ExprConstantChangeLog;
 use crate::type_aliases::library_member_constant_callback::LibraryMemberConstantCallback;
 use crate::type_aliases::local_constant_change_log::LocalConstantChangeLog;
+use alloc::string::String;
 use alloc::vec::Vec;
-use nux_luau_ast::records::ast_array::AstArray;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_expr_table::Item;
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
+use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 #[derive(Debug)]
@@ -22,7 +25,7 @@ pub struct ConstantVisitor<'a> {
     pub(crate) constants: &'a mut DenseHashMap<*mut AstExpr, Constant>,
     pub(crate) variables: &'a mut DenseHashMap<*mut AstLocal, Variable>,
     pub(crate) locals: &'a mut DenseHashMap<*mut AstLocal, Constant>,
-    pub(crate) builtins: *const DenseHashMap<*mut AstExprCall, i32>,
+    pub(crate) builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
     pub(crate) fold_library_k: bool,
     pub(crate) vector_double_precision: bool,
     pub(crate) library_member_constant_cb: LibraryMemberConstantCallback,
@@ -32,29 +35,29 @@ pub struct ConstantVisitor<'a> {
     pub(crate) builtin_args: Vec<Constant>,
     pub(crate) constant_table_locals: &'a DenseHashMap<*mut AstLocal, TableConstantKind>,
     pub(crate) table_locals: DenseHashMap<*mut AstLocal, Constant>,
-    pub(crate) expr_change_log: *mut ExprConstantChangeLog,
-    pub(crate) local_change_log: *mut LocalConstantChangeLog,
+    pub(crate) expr_change_log: Option<&'a mut ExprConstantChangeLog>,
+    pub(crate) local_change_log: Option<&'a mut LocalConstantChangeLog>,
+    pub(crate) error: Option<CompileError>,
 }
 
 impl<'a> ConstantVisitor<'a> {
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::self_named_constructors)]
     pub fn constant_visitor(
         constants: &'a mut DenseHashMap<*mut AstExpr, Constant>,
         variables: &'a mut DenseHashMap<*mut AstLocal, Variable>,
         locals: &'a mut DenseHashMap<*mut AstLocal, Constant>,
-        builtins: *const DenseHashMap<*mut AstExprCall, i32>,
+        builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
         fold_library_k: bool,
         vector_double_precision: bool,
         library_member_constant_cb: LibraryMemberConstantCallback,
         string_table: &'a mut AstNameTable,
         constant_table_locals: &'a DenseHashMap<*mut AstLocal, TableConstantKind>,
-        expr_change_log: *mut ExprConstantChangeLog,
-        local_change_log: *mut LocalConstantChangeLog,
+        expr_change_log: Option<&'a mut ExprConstantChangeLog>,
+        local_change_log: Option<&'a mut LocalConstantChangeLog>,
     ) -> Self {
-        let mut constant_tables = Vec::new();
-        constant_tables.reserve(16);
-
+        let constant_tables = Vec::with_capacity(16);
         let table_locals = DenseHashMap::new(core::ptr::null_mut());
-
         let was_empty = constants.empty() && locals.empty();
 
         Self {
@@ -73,65 +76,67 @@ impl<'a> ConstantVisitor<'a> {
             table_locals,
             expr_change_log,
             local_change_log,
+            error: None,
         }
     }
 
     fn analyze(&mut self, node: *mut AstExpr) -> Constant {
         let mut result = Constant::default();
-        result.r#type = crate::enums::type_constant_folding::Type::Type_Unknown;
-
-        let node_ref = unsafe { &*node };
+        if node.is_null() || self.error.is_some() {
+            return result;
+        }
+        let ast_node = node as *mut AstNode;
 
         if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_group::AstExprGroup>(
-                node as *mut nux_luau_ast::records::ast_node::AstNode,
+                ast_node,
             )
-            .as_mut()
+            .as_ref()
         } {
             result = self.analyze(expr.expr);
         } else if nux_luau_ast::rtti::ast_node_is::<
             nux_luau_ast::records::ast_expr_constant_nil::AstExprConstantNil,
-        >(node as *mut nux_luau_ast::records::ast_node::AstNode)
+        >(ast_node)
         {
-            result.r#type = crate::enums::type_constant_folding::Type::Type_Nil;
+            result.r#type = Type::Type_Nil;
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_constant_bool::AstExprConstantBool,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
-            result.r#type = crate::enums::type_constant_folding::Type::Type_Boolean;
+            result.r#type = Type::Type_Boolean;
             result.data = ConstantData::Boolean(expr.value);
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_constant_number::AstExprConstantNumber,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
-            result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
+            result.r#type = Type::Type_Number;
             result.data = ConstantData::Number(expr.value);
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_constant_integer::AstExprConstantInteger,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
-            result.r#type = crate::enums::type_constant_folding::Type::Type_Integer;
+            result.r#type = Type::Type_Integer;
             result.data = ConstantData::Integer64(expr.value);
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_constant_string::AstExprConstantString,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
-            result.r#type = crate::enums::type_constant_folding::Type::Type_String;
+            result.r#type = Type::Type_String;
             result.data = ConstantData::String(expr.value.data as *const core::ffi::c_char);
             result.string_length = expr.value.size as u32;
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_local::AstExprLocal>(
-                node as *mut nux_luau_ast::records::ast_node::AstNode,
+                ast_node,
             )
-            .as_mut()
+            .as_ref()
         } {
             if let Some(l) = self.locals.find(&expr.local) {
                 result = *l;
@@ -140,117 +145,102 @@ impl<'a> ConstantVisitor<'a> {
             }
         } else if nux_luau_ast::rtti::ast_node_is::<
             nux_luau_ast::records::ast_expr_global::AstExprGlobal,
-        >(node as *mut nux_luau_ast::records::ast_node::AstNode)
+        >(ast_node)
+            || nux_luau_ast::rtti::ast_node_is::<
+                nux_luau_ast::records::ast_expr_varargs::AstExprVarargs,
+            >(ast_node)
         {
             // nope
-        } else if nux_luau_ast::rtti::ast_node_is::<
-            nux_luau_ast::records::ast_expr_varargs::AstExprVarargs,
-        >(node as *mut nux_luau_ast::records::ast_node::AstNode)
+        } else if let Some(expr) =
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprCall>(ast_node).as_ref() }
         {
-            // nope
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_call::AstExprCall>(
-                node as *mut nux_luau_ast::records::ast_node::AstNode,
-            )
-            .as_mut()
-        } {
             self.analyze(expr.func);
 
-            let bfid = if !self.builtins.is_null() {
-                unsafe { &*self.builtins }
-                    .find(&(expr as *mut nux_luau_ast::records::ast_expr_call::AstExprCall))
-            } else {
-                None
-            };
+            let expr_ptr = expr as *const AstExprCall as *mut AstExprCall;
+            let bfid = self.builtins.and_then(|b| b.find(&expr_ptr).copied());
+            let args = expr.args.as_slice();
 
-            if let Some(bfid_ptr) = bfid {
-                if *bfid_ptr != 0 {
-                    let offset = self.builtin_args.len();
-                    let mut can_fold = true;
+            if let Some(bfid_val) = bfid.filter(|&v| v != 0) {
+                let offset = self.builtin_args.len();
+                let mut can_fold = true;
 
-                    self.builtin_args.reserve(offset + expr.args.size as usize);
+                self.builtin_args.reserve(args.len());
 
-                    for i in 0..expr.args.size as usize {
-                        let ac = self.analyze(unsafe { *expr.args.data.add(i) });
+                for &arg in args {
+                    let ac = self.analyze(arg);
 
-                        if ac.r#type == crate::enums::type_constant_folding::Type::Type_Unknown
-                            || ac.r#type == crate::enums::type_constant_folding::Type::Type_Table
-                        {
-                            can_fold = false;
-                        } else {
-                            self.builtin_args.push(ac);
-                        }
+                    if ac.r#type == Type::Type_Unknown || ac.r#type == Type::Type_Table {
+                        can_fold = false;
+                    } else {
+                        self.builtin_args.push(ac);
                     }
+                }
 
-                    if can_fold {
-                        nux_luau_common::LUAU_ASSERT!(
-                            self.builtin_args.len() == offset + expr.args.size as usize
-                        );
+                if can_fold {
+                    nux_luau_common::LUAU_ASSERT!(
+                        self.builtin_args.len() == offset.saturating_add(args.len())
+                    );
+                    if let Some(arg_slice) = self.builtin_args.get(offset..) {
                         result = crate::functions::fold_builtin::fold_builtin(
                             self.string_table,
-                            *bfid_ptr,
-                            unsafe { self.builtin_args.as_ptr().add(offset) },
-                            expr.args.size as usize,
+                            bfid_val,
+                            arg_slice.as_ptr(),
+                            args.len(),
                             self.vector_double_precision,
                         );
                     }
-
-                    self.builtin_args.resize(offset, Constant::default());
-                } else {
-                    for i in 0..expr.args.size as usize {
-                        self.analyze(unsafe { *expr.args.data.add(i) });
-                    }
                 }
+
+                self.builtin_args.resize(offset, Constant::default());
             } else {
-                for i in 0..expr.args.size as usize {
-                    self.analyze(unsafe { *expr.args.data.add(i) });
+                for &arg in args {
+                    self.analyze(arg);
                 }
             }
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_index_name::AstExprIndexName,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
             let value = self.analyze(expr.expr);
-            if value.r#type == crate::enums::type_constant_folding::Type::Type_Table {
+            if value.r#type == Type::Type_Table {
                 let table_index = value.data.as_table();
                 nux_luau_common::LUAU_ASSERT!(table_index < self.constant_tables.len());
-                if table_index < self.constant_tables.len() {
-                    let props = &self.constant_tables[table_index];
+                if let Some(props) = self.constant_tables.get(table_index) {
                     if let Some(prop) = props.find(&expr.index) {
                         result = *prop;
                     }
                 }
-            } else if value.r#type == crate::enums::type_constant_folding::Type::Type_Vectorf {
+            } else if value.r#type == Type::Type_Vectorf {
                 let [vx, vy, vz, _] = value.data.as_vectorf();
                 let index_str =
                     unsafe { core::ffi::CStr::from_ptr(expr.index.value).to_string_lossy() };
                 if index_str == "x" || index_str == "X" {
-                    result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
+                    result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vx as f64);
                 } else if index_str == "y" || index_str == "Y" {
-                    result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
+                    result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vy as f64);
                 } else if index_str == "z" || index_str == "Z" {
-                    result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
+                    result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vz as f64);
                 }
 
                 // Do not handle 'w' component because it isn't known if the runtime will be configured in 3-wide or 4-wide mode
                 // In 3-wide, access to 'w' will call unspecified metamethod or fail
-            } else if value.r#type == crate::enums::type_constant_folding::Type::Type_Vectord {
+            } else if value.r#type == Type::Type_Vectord {
                 let [vx, vy, vz, _] = value.data.as_vectord();
                 let index_str =
                     unsafe { core::ffi::CStr::from_ptr(expr.index.value).to_string_lossy() };
                 if index_str == "x" || index_str == "X" {
-                    result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
+                    result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vx);
                 } else if index_str == "y" || index_str == "Y" {
-                    result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
+                    result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vy);
                 } else if index_str == "z" || index_str == "Z" {
-                    result.r#type = crate::enums::type_constant_folding::Type::Type_Number;
+                    result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vz);
                 }
 
@@ -260,43 +250,50 @@ impl<'a> ConstantVisitor<'a> {
                 if let Some(eg) = unsafe {
                     nux_luau_ast::rtti::ast_node_as::<
                         nux_luau_ast::records::ast_expr_global::AstExprGlobal,
-                    >(expr.expr as *mut nux_luau_ast::records::ast_node::AstNode)
-                    .as_mut()
+                    >(expr.expr as *mut AstNode)
+                    .as_ref()
                 } {
                     let eg_name =
                         unsafe { core::ffi::CStr::from_ptr(eg.name.value).to_string_lossy() };
-                    let index_str =
-                        unsafe { core::ffi::CStr::from_ptr(expr.index.value).to_string_lossy() };
                     if eg_name == "math" {
                         result = crate::functions::fold_builtin_math::fold_builtin_math(expr.index);
                     }
 
-                    if self.library_member_constant_cb.is_some()
-                        && result.r#type == crate::enums::type_constant_folding::Type::Type_Unknown
-                    {
-                        let cb = self.library_member_constant_cb.unwrap();
-                        // C++ passes reinterpret_cast<CompileConstant*>(&result): the
-                        // pointer VALUE handed to the callback must be &result itself.
-                        let constant_ptr = &mut result as *mut Constant
-                            as *mut crate::type_aliases::compile_constant::CompileConstant;
-                        unsafe { cb(eg.name.value, expr.index.value, constant_ptr) };
+                    if let Some(cb) = self.library_member_constant_cb {
+                        if result.r#type == Type::Type_Unknown {
+                            // C++ passes reinterpret_cast<CompileConstant*>(&result): the
+                            // pointer VALUE handed to the callback must be &result itself.
+                            let constant_ptr = &mut result as *mut Constant
+                                as *mut crate::type_aliases::compile_constant::CompileConstant;
+                            unsafe { cb(eg.name.value, expr.index.value, constant_ptr) };
 
-                        if self.vector_double_precision
-                            && result.r#type
-                                == crate::enums::type_constant_folding::Type::Type_Vectorf
-                        {
-                            let [v0, v1, v2, v3] = result.data.as_vectorf();
-                            result.r#type = crate::enums::type_constant_folding::Type::Type_Vectord;
-                            result.data =
-                                ConstantData::Vectord([v0 as f64, v1 as f64, v2 as f64, v3 as f64]);
-                        } else if !self.vector_double_precision
-                            && result.r#type
-                                == crate::enums::type_constant_folding::Type::Type_Vectord
-                        {
-                            let [v0, v1, v2, v3] = result.data.as_vectord();
-                            result.r#type = crate::enums::type_constant_folding::Type::Type_Vectorf;
-                            result.data =
-                                ConstantData::Vectorf([v0 as f32, v1 as f32, v2 as f32, v3 as f32]);
+                            if matches!(result.data, ConstantData::StringLengthOverflow) {
+                                self.error.get_or_insert_with(|| {
+                                    CompileError::new(
+                                        Location::default(),
+                                        String::from(
+                                            "Exceeded custom string constant length limit",
+                                        ),
+                                    )
+                                });
+                                result = Constant::default();
+                            } else if self.vector_double_precision
+                                && result.r#type == Type::Type_Vectorf
+                            {
+                                let [v0, v1, v2, v3] = result.data.as_vectorf();
+                                result.r#type = Type::Type_Vectord;
+                                result.data = ConstantData::Vectord([
+                                    v0 as f64, v1 as f64, v2 as f64, v3 as f64,
+                                ]);
+                            } else if !self.vector_double_precision
+                                && result.r#type == Type::Type_Vectord
+                            {
+                                let [v0, v1, v2, v3] = result.data.as_vectord();
+                                result.r#type = Type::Type_Vectorf;
+                                result.data = ConstantData::Vectorf([
+                                    v0 as f32, v1 as f32, v2 as f32, v3 as f32,
+                                ]);
+                            }
                         }
                     }
                 }
@@ -304,32 +301,32 @@ impl<'a> ConstantVisitor<'a> {
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_index_expr::AstExprIndexExpr,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
             let index_val = self.analyze(expr.index);
             let table_val = self.analyze(expr.expr);
 
-            if table_val.r#type == crate::enums::type_constant_folding::Type::Type_Table
-                && index_val.r#type == crate::enums::type_constant_folding::Type::Type_String
-            {
+            if table_val.r#type == Type::Type_Table && index_val.r#type == Type::Type_String {
                 let table_index = table_val.data.as_table();
                 nux_luau_common::LUAU_ASSERT!(table_index < self.constant_tables.len());
-                if table_index < self.constant_tables.len() && index_val.string_length != 0 {
-                    let props = &self.constant_tables[table_index];
-                    let index_name = self
-                        .string_table
-                        .get_or_add(index_val.data.as_string(), index_val.string_length as usize);
-                    if let Some(prop) = props.find(&index_name) {
-                        result = *prop;
+                if index_val.string_length != 0 {
+                    if let Some(props) = self.constant_tables.get(table_index) {
+                        let index_name = self.string_table.get_or_add(
+                            index_val.data.as_string(),
+                            index_val.string_length as usize,
+                        );
+                        if let Some(prop) = props.find(&index_name) {
+                            result = *prop;
+                        }
                     }
                 }
             }
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_function::AstExprFunction,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
             unsafe {
                 nux_luau_ast::visit::ast_stat_visit(
@@ -339,23 +336,27 @@ impl<'a> ConstantVisitor<'a> {
             }
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_table::AstExprTable>(
-                node as *mut nux_luau_ast::records::ast_node::AstNode,
+                ast_node,
             )
-            .as_mut()
+            .as_ref()
         } {
             let mut props = DenseHashMap::new(AstName::new());
-            for i in 0..expr.items.size as usize {
-                let item = unsafe { &*expr.items.data.add(i) };
-
+            let items = expr.items.as_slice();
+            for item in items {
                 let value_val = self.analyze(item.value);
+                if self.error.is_some() {
+                    return Constant::default();
+                }
 
                 if !item.key.is_null() {
                     let key_val = self.analyze(item.key);
+                    if self.error.is_some() {
+                        return Constant::default();
+                    }
 
-                    if key_val.r#type == crate::enums::type_constant_folding::Type::Type_String
-                        && value_val.r#type
-                            != crate::enums::type_constant_folding::Type::Type_Unknown
-                        && value_val.r#type != crate::enums::type_constant_folding::Type::Type_Table
+                    if key_val.r#type == Type::Type_String
+                        && value_val.r#type != Type::Type_Unknown
+                        && value_val.r#type != Type::Type_Table
                         && key_val.string_length != 0
                     {
                         let const_key = self
@@ -366,32 +367,35 @@ impl<'a> ConstantVisitor<'a> {
                 }
             }
 
-            if props.size() == expr.items.size as usize {
-                result.r#type = crate::enums::type_constant_folding::Type::Type_Table;
+            if props.size() == items.len() {
+                result.r#type = Type::Type_Table;
                 result.data = ConstantData::Table(self.constant_tables.len());
                 self.constant_tables.push(props);
             }
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_unary::AstExprUnary>(
-                node as *mut nux_luau_ast::records::ast_node::AstNode,
+                ast_node,
             )
-            .as_mut()
+            .as_ref()
         } {
             let arg = self.analyze(expr.expr);
 
-            if arg.r#type != crate::enums::type_constant_folding::Type::Type_Unknown {
+            if arg.r#type != Type::Type_Unknown {
                 crate::functions::fold_unary::fold_unary(&mut result, expr.op, &arg);
             }
         } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_binary::AstExprBinary,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_binary::AstExprBinary>(
+                ast_node,
+            )
+            .as_ref()
         } {
             let la = self.analyze(expr.left);
             let ra = self.analyze(expr.right);
+            if self.error.is_some() {
+                return Constant::default();
+            }
 
-            if la.r#type != crate::enums::type_constant_folding::Type::Type_Unknown {
+            if la.r#type != Type::Type_Unknown {
                 crate::functions::fold_binary::fold_binary(
                     &mut result,
                     expr.op,
@@ -403,22 +407,24 @@ impl<'a> ConstantVisitor<'a> {
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
-            let arg = self.analyze(expr.expr);
-            result = arg;
+            result = self.analyze(expr.expr);
         } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_if_else::AstExprIfElse,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_if_else::AstExprIfElse>(
+                ast_node,
+            )
+            .as_ref()
         } {
             let cond = self.analyze(expr.condition);
             let true_expr = self.analyze(expr.true_expr);
             let false_expr = self.analyze(expr.false_expr);
+            if self.error.is_some() {
+                return Constant::default();
+            }
 
-            if cond.r#type != crate::enums::type_constant_folding::Type::Type_Unknown {
+            if cond.r#type != Type::Type_Unknown {
                 result = if cond.is_truthful() {
                     true_expr
                 } else {
@@ -428,8 +434,8 @@ impl<'a> ConstantVisitor<'a> {
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_interp_string::AstExprInterpString,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
             // C++ analyzes EVERY sub-expression (no early break) so that constants
             // are recorded for all of them — including local references nested in
@@ -438,13 +444,12 @@ impl<'a> ConstantVisitor<'a> {
             // (areLocalsRedundant) would reach compile_expr with no register and
             // trip the upvalue assert.
             let mut only_constant_sub_expr = true;
-            for i in 0..expr.expressions.size as usize {
-                if self
-                    .analyze(unsafe { *expr.expressions.data.add(i) })
-                    .r#type
-                    != crate::enums::type_constant_folding::Type::Type_String
-                {
+            for &sub in expr.expressions.as_slice() {
+                if self.analyze(sub).r#type != Type::Type_String {
                     only_constant_sub_expr = false;
+                }
+                if self.error.is_some() {
+                    return Constant::default();
                 }
             }
 
@@ -459,23 +464,26 @@ impl<'a> ConstantVisitor<'a> {
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_instantiate::AstExprInstantiate,
-            >(node as *mut nux_luau_ast::records::ast_node::AstNode)
-            .as_mut()
+            >(ast_node)
+            .as_ref()
         } {
             result = self.analyze(expr.expr);
         } else {
             nux_luau_common::LUAU_ASSERT!(false, "Unknown expression type");
         }
 
+        if self.error.is_some() {
+            return Constant::default();
+        }
         self.record_expr_constant(node, result);
 
         result
     }
 
     fn record_expr_constant(&mut self, key: *mut AstExpr, value: Constant) {
-        if value.r#type == crate::enums::type_constant_folding::Type::Type_Table {
+        if value.r#type == Type::Type_Table {
             // Table constants are recorded in a separate map
-        } else if value.r#type != crate::enums::type_constant_folding::Type::Type_Unknown {
+        } else if value.r#type != Type::Type_Unknown {
             self.log_expr_change(key, None);
             *self.constants.get_or_insert(key) = value;
         } else if self.was_empty {
@@ -489,9 +497,9 @@ impl<'a> ConstantVisitor<'a> {
     }
 
     fn record_local_constant(&mut self, key: *mut AstLocal, value: Constant) {
-        if value.r#type == crate::enums::type_constant_folding::Type::Type_Table {
+        if value.r#type == Type::Type_Table {
             // Table constants are recorded in a separate map
-        } else if value.r#type != crate::enums::type_constant_folding::Type::Type_Unknown {
+        } else if value.r#type != Type::Type_Unknown {
             self.log_local_change(key, None);
             *self.locals.get_or_insert(key) = value;
         } else if self.was_empty {
@@ -503,51 +511,47 @@ impl<'a> ConstantVisitor<'a> {
     }
 
     fn log_expr_change(&mut self, key: *mut AstExpr, existing: Option<Constant>) {
-        if self.expr_change_log.is_null() {
-            return;
+        if let Some(log) = self.expr_change_log.as_deref_mut() {
+            let old = existing
+                .or_else(|| self.constants.find(&key).copied())
+                .unwrap_or_default();
+            let was_absent = existing.is_none() && self.constants.find(&key).is_none();
+
+            log.push(crate::records::expr_constant_change::ExprConstantChange {
+                key,
+                old_value: old,
+                was_absent,
+            });
         }
-
-        let old = existing
-            .or_else(|| self.constants.find(&key).copied())
-            .unwrap_or_default();
-        let was_absent = existing.is_none() && self.constants.find(&key).is_none();
-
-        let log = unsafe { &mut *self.expr_change_log };
-        log.push(crate::records::expr_constant_change::ExprConstantChange {
-            key,
-            old_value: old,
-            was_absent,
-        });
     }
 
     fn log_local_change(&mut self, key: *mut AstLocal, existing: Option<Constant>) {
-        if self.local_change_log.is_null() {
-            return;
+        if let Some(log) = self.local_change_log.as_deref_mut() {
+            let old = existing
+                .or_else(|| self.locals.find(&key).copied())
+                .unwrap_or_default();
+            let was_absent = existing.is_none() && self.locals.find(&key).is_none();
+
+            log.push(crate::records::local_constant_change::LocalConstantChange {
+                key,
+                old_value: old,
+                was_absent,
+            });
         }
-
-        let old = existing
-            .or_else(|| self.locals.find(&key).copied())
-            .unwrap_or_default();
-        let was_absent = existing.is_none() && self.locals.find(&key).is_none();
-
-        let log = unsafe { &mut *self.local_change_log };
-        log.push(crate::records::local_constant_change::LocalConstantChange {
-            key,
-            old_value: old,
-            was_absent,
-        });
     }
 
     fn record_value(&mut self, local: *mut AstLocal, value: Constant) {
-        let v = self.variables.find_mut(&local).unwrap();
+        let Some(v) = self.variables.find_mut(&local) else {
+            nux_luau_common::LUAU_ASSERT!(false, "local missing from variables map");
+            return;
+        };
 
         if !v.written {
-            if value.r#type == crate::enums::type_constant_folding::Type::Type_Table {
+            if value.r#type == Type::Type_Table {
                 v.constant = false;
                 self.table_locals.try_insert(local, value);
             } else {
-                v.constant =
-                    value.r#type != crate::enums::type_constant_folding::Type::Type_Unknown;
+                v.constant = value.r#type != Type::Type_Unknown;
                 self.record_local_constant(local, value);
             }
         }
@@ -557,61 +561,57 @@ impl<'a> ConstantVisitor<'a> {
         &mut self,
         node: *mut nux_luau_ast::records::ast_stat_local::AstStatLocal,
     ) -> bool {
-        let node_ref = unsafe { &*node };
+        if self.error.is_some() {
+            return false;
+        }
+        let Some(node_ref) = (unsafe { node.as_ref() }) else {
+            return false;
+        };
+        let vars = node_ref.vars.as_slice();
+        let values = node_ref.values.as_slice();
 
-        for i in 0..node_ref.vars.size.min(node_ref.values.size) {
-            let rhs = unsafe { *node_ref.values.data.add(i) };
+        for (&local, &rhs) in vars.iter().zip(values.iter()) {
             let arg = self.analyze(rhs);
+            if self.error.is_some() {
+                return false;
+            }
 
-            if arg.r#type == crate::enums::type_constant_folding::Type::Type_Table {
-                let local = unsafe { *node_ref.vars.data.add(i) };
-
+            if arg.r#type == Type::Type_Table {
                 let kind = self.constant_table_locals.find(&local);
-                if let Some(k) = kind {
-                    if *k == crate::enums::table_constant_kind::TableConstantKind::ConstantTable {
-                        self.record_value(local, arg);
-                    } else {
-                        self.record_value(local, Constant::default());
-                    }
+                if matches!(kind, Some(&TableConstantKind::ConstantTable)) {
+                    self.record_value(local, arg);
                 } else {
                     self.record_value(local, Constant::default());
                 }
             } else {
-                self.record_value(unsafe { *node_ref.vars.data.add(i) }, arg);
+                self.record_value(local, arg);
             }
         }
 
-        if node_ref.vars.size > node_ref.values.size {
-            let last = if node_ref.values.size > 0 {
-                Some(unsafe { *node_ref.values.data.add(node_ref.values.size as usize - 1) })
-            } else {
-                None
-            };
-            let mult_ret =
-                last.map_or(false, |l| {
-                    nux_luau_ast::rtti::ast_node_is::<
-                        nux_luau_ast::records::ast_expr_call::AstExprCall,
-                    >(l as *mut nux_luau_ast::records::ast_node::AstNode)
-                        || nux_luau_ast::rtti::ast_node_is::<
-                            nux_luau_ast::records::ast_expr_varargs::AstExprVarargs,
-                        >(
-                            l as *mut nux_luau_ast::records::ast_node::AstNode
-                        )
-                });
+        if vars.len() > values.len() {
+            let mult_ret = values.last().copied().is_some_and(|l| {
+                nux_luau_ast::rtti::ast_node_is::<AstExprCall>(l as *mut AstNode)
+                    || nux_luau_ast::rtti::ast_node_is::<
+                        nux_luau_ast::records::ast_expr_varargs::AstExprVarargs,
+                    >(l as *mut AstNode)
+            });
 
             if !mult_ret {
-                for i in node_ref.values.size..node_ref.vars.size {
+                for &local in vars.get(values.len()..).unwrap_or(&[]) {
                     let nil = Constant {
-                        r#type: crate::enums::type_constant_folding::Type::Type_Nil,
+                        r#type: Type::Type_Nil,
                         string_length: 0,
                         data: Default::default(),
                     };
-                    self.record_value(unsafe { *node_ref.vars.data.add(i as usize) }, nil);
+                    self.record_value(local, nil);
                 }
             }
         } else {
-            for i in node_ref.vars.size..node_ref.values.size {
-                self.analyze(unsafe { *node_ref.values.data.add(i as usize) });
+            for &rhs in values.get(vars.len()..).unwrap_or(&[]) {
+                self.analyze(rhs);
+                if self.error.is_some() {
+                    return false;
+                }
             }
         }
 
@@ -620,8 +620,8 @@ impl<'a> ConstantVisitor<'a> {
 }
 
 impl<'a> AstVisitor for ConstantVisitor<'a> {
-    fn visit_node(&mut self, node: *mut core::ffi::c_void) -> bool {
-        true
+    fn visit_node(&mut self, _node: *mut core::ffi::c_void) -> bool {
+        self.error.is_none()
     }
 
     fn visit_expr(&mut self, node: *mut core::ffi::c_void) -> bool {

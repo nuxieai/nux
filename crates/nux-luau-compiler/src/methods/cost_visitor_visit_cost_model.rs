@@ -1,9 +1,9 @@
 use crate::records::cost_visitor::CostVisitor;
 use nux_luau_ast::records::ast_expr::AstExpr;
 
-impl CostVisitor {
+impl CostVisitor<'_> {
     pub fn visit_ast_expr(&mut self, node: *mut AstExpr) -> bool {
-        unsafe {
+        {
             if node.is_null() {
                 return false;
             }

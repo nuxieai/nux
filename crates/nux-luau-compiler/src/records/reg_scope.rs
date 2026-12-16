@@ -66,12 +66,12 @@ use crate::records::compiler::Compiler;
 // between sibling sub-expressions and tripping `assert!(top <= regTop)` in
 // `reg_scope_compiler_i32`.
 #[derive(Debug)]
-pub struct RegScope {
-    pub(crate) self_: *mut Compiler,
+pub struct RegScope<'a, 'enc> {
+    pub(crate) self_: *mut Compiler<'a, 'enc>,
     pub(crate) old_top: core::ffi::c_uint,
 }
 
-impl Drop for RegScope {
+impl Drop for RegScope<'_, '_> {
     fn drop(&mut self) {
         // C++ `~RegScope() { self->regTop = oldTop; }`
         unsafe {

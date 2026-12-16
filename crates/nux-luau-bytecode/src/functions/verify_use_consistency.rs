@@ -20,13 +20,19 @@ pub fn verify_use_consistency(function: &BcFunction) -> bool {
         }
 
         for phi_op in &block.phis {
-            for operand in &function.phis[phi_op.index as usize].ops {
+            let Some(phi) = function.phis.get(phi_op.index as usize) else {
+                return false;
+            };
+            for operand in &phi.ops {
                 result &= check_operand(*phi_op, *operand);
             }
         }
 
         for inst_op in &block.ops {
-            for operand in &function.instructions[inst_op.index as usize].ops {
+            let Some(inst) = function.instructions.get(inst_op.index as usize) else {
+                return false;
+            };
+            for operand in &inst.ops {
                 result &= check_operand(*inst_op, *operand);
             }
         }

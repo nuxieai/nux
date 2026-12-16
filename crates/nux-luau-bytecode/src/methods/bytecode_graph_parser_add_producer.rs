@@ -5,13 +5,10 @@ use crate::type_aliases::reg::Reg;
 
 impl<'a> BytecodeGraphParser<'a> {
     pub fn add_producer(&mut self, reg: Reg, op: BcOp) {
-        let block_producers: &mut BlockProducers =
-            &mut self.producers[self.current_block.index as usize];
-
-        block_producers.own.insert(reg, op);
-
+        if let Some(block_producers) = self.producers.get_mut(self.current_block.index as usize) {
+            block_producers.own.insert(reg, op);
+            block_producers.invalidAfter = core::cmp::max(reg as i32, block_producers.invalidAfter);
+        }
         self.func.regs.insert(op, reg);
-
-        block_producers.invalidAfter = core::cmp::max(reg as i32, block_producers.invalidAfter);
     }
 }

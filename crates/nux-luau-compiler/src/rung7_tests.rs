@@ -67,23 +67,19 @@ fn class_declarations_are_hoisted_for_forward_references() {
     let _guard = crate::rung8_tests::FLAG_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let old = nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get();
-    nux_luau_common::FFlag::DebugLuauUserDefinedClasses.set(true);
+    let _flag = crate::rung8_tests::ScopedFlag::enter(
+        &nux_luau_common::FFlag::DebugLuauUserDefinedClasses,
+        true,
+    );
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let source =
-            String::from("local ref = Point\nclass Point\n    public x\nend\nreturn ref, Point");
-        let mut bytecode = BytecodeBuilder::new(None);
-        compile_or_throw_bytecode_builder_string_compile_options_parse_options(
-            &mut bytecode,
-            &source,
-            &CompileOptions::default(),
-            &ParseOptions::default(),
-        );
-        bytecode.get_bytecode().to_vec()
-    }));
-
-    nux_luau_common::FFlag::DebugLuauUserDefinedClasses.set(old);
-    let bytecode = result.expect("class hoisting compilation should succeed");
-    assert!(!bytecode.starts_with(b"\0"));
+    let source = "local ref = Point\nclass Point\n    public x\nend\nreturn ref, Point";
+    let mut bytecode = BytecodeBuilder::new(None);
+    compile_or_throw_bytecode_builder_string_compile_options_parse_options(
+        &mut bytecode,
+        source,
+        &CompileOptions::default(),
+        &ParseOptions::default(),
+    )
+    .expect("class hoisting compilation should succeed");
+    assert!(!bytecode.get_bytecode().starts_with(b"\0"));
 }

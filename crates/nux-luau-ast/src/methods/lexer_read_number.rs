@@ -39,7 +39,7 @@ impl Lexer {
             Location::new(*start, self.position()),
             Type::Number,
             unsafe { self.buffer.add(start_offset as usize) },
-            (self.offset - start_offset) as usize,
+            self.offset.saturating_sub(start_offset) as usize,
         )
     }
 }

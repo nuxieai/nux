@@ -2,9 +2,7 @@ use alloc::vec::Vec;
 use core::ffi::c_char;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_interp_string::AstExprInterpString;
-use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
-use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
@@ -13,24 +11,24 @@ use crate::records::constant::{Constant, ConstantData};
 
 pub fn fold_interp_string(
     result: &mut Constant,
-    expr: *mut AstExprInterpString,
+    expr: &AstExprInterpString,
     constants: &mut DenseHashMap<*mut AstExpr, Constant>,
     string_table: &mut AstNameTable,
 ) {
-    let expr = unsafe { &*expr };
-    LUAU_ASSERT!(expr.strings.len() == expr.expressions.len() + 1);
+    let strings = expr.strings.as_slice();
+    let expressions = expr.expressions.as_slice();
+    LUAU_ASSERT!(strings.len() == expressions.len().saturating_add(1));
 
     let mut result_length: usize = 0;
-    for index in 0..expr.strings.len() {
-        let string = expr.strings.as_slice()[index];
-        result_length += string.len();
-        if index < expr.expressions.len() {
-            let expr_ptr = expr.expressions.as_slice()[index];
-            let c = constants.find(&expr_ptr);
-            LUAU_ASSERT!(c.is_some());
-            let c = c.unwrap();
+    for (index, string) in strings.iter().enumerate() {
+        result_length = result_length.saturating_add(string.len());
+        if let Some(&expr_ptr) = expressions.get(index) {
+            let Some(c) = constants.find(&expr_ptr) else {
+                LUAU_ASSERT!(false, "missing folded sub-expression constant");
+                return;
+            };
             LUAU_ASSERT!(c.r#type == Type::Type_String);
-            result_length += c.string_length as usize;
+            result_length = result_length.saturating_add(c.string_length as usize);
         }
     }
 
@@ -52,25 +50,15 @@ pub fn fold_interp_string(
 
     let mut tmp = Vec::with_capacity(result_length);
 
-    for index in 0..expr.strings.len() {
-        let string = expr.strings.as_slice()[index];
-        let slice = unsafe {
-            core::slice::from_raw_parts(string.as_slice().as_ptr() as *const u8, string.len())
-        };
-        tmp.extend_from_slice(slice);
-        if index < expr.expressions.len() {
-            let expr_ptr = expr.expressions.as_slice()[index];
-            let c = constants.find(&expr_ptr);
-            LUAU_ASSERT!(c.is_some());
-            let c = c.unwrap();
-            let string_slice = c.get_string();
-            let string_bytes = unsafe {
-                core::slice::from_raw_parts(
-                    string_slice.as_slice().as_ptr() as *const u8,
-                    string_slice.len(),
-                )
+    for (index, string) in strings.iter().enumerate() {
+        tmp.extend(string.as_slice().iter().map(|&b| b as u8));
+        if let Some(&expr_ptr) = expressions.get(index) {
+            let Some(c) = constants.find(&expr_ptr) else {
+                LUAU_ASSERT!(false, "missing folded sub-expression constant");
+                return;
             };
-            tmp.extend_from_slice(string_bytes);
+            let string_slice = c.get_string();
+            tmp.extend(string_slice.as_slice().iter().map(|&b| b as u8));
         }
     }
 

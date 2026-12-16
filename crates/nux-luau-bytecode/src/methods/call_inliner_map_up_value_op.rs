@@ -8,7 +8,7 @@ impl<'a> CallInliner<'a> {
         LUAU_ASSERT!(target_upval.kind == BcOpKind::VmUpvalue);
         BcOp::bc_op_bc_op_kind_u32(
             BcOpKind::VmUpvalue,
-            self.caller_up_val_size_before_inline as u32 + target_upval.index,
+            (self.caller_up_val_size_before_inline as u32).saturating_add(target_upval.index),
         )
     }
 }

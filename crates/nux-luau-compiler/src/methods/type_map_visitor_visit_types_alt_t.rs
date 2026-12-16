@@ -3,7 +3,7 @@ use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_if_else::AstExprIfElse;
 use nux_luau_ast::records::ast_type::AstType;
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_expr_if_else(&mut self, node: *mut AstExprIfElse) -> bool {
         unsafe {
             if node.is_null() {

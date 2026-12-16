@@ -2,15 +2,15 @@ use crate::enums::constant_number_parse_result::ConstantNumberParseResult;
 use crate::functions::parse_integer::parse_integer;
 
 pub fn parse_double(result: &mut f64, data: &str) -> ConstantNumberParseResult {
-    let bytes = data.as_bytes();
-
     // binary literal
-    if bytes.len() >= 3 && bytes[0] == b'0' && (bytes[1] == b'b' || bytes[1] == b'B') {
-        return parse_integer(result, &data[2..], 2);
+    if let Some(rest) = data.strip_prefix("0b").or_else(|| data.strip_prefix("0B")) {
+        if !rest.is_empty() {
+            return parse_integer(result, rest, 2);
+        }
     }
 
     // hexadecimal literal
-    if bytes.len() >= 3 && bytes[0] == b'0' && (bytes[1] == b'x' || bytes[1] == b'X') {
+    if data.len() >= 3 && (data.starts_with("0x") || data.starts_with("0X")) {
         // pass in '0x' prefix, it's handled by 'strtoull' in C++ / parse_integer in Rust
         return parse_integer(result, data, 16);
     }

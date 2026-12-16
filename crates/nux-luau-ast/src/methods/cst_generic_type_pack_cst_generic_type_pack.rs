@@ -9,8 +9,8 @@ impl CstGenericTypePack {
             base: CstNode {
                 class_index: <Self as CstNodeClass>::CLASS_INDEX,
             },
-            ellipsis_position: ellipsis_position,
-            default_equals_position: default_equals_position,
+            ellipsis_position,
+            default_equals_position,
         }
     }
 }

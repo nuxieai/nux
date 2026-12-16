@@ -4,7 +4,7 @@ use crate::records::constant::Constant;
 use crate::records::constant::ConstantValue;
 use crate::records::constant_key::ConstantKey;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn add_constant_boolean(&mut self, value: bool) -> i32 {
         let c = Constant {
             r#type: Type::Type_Boolean,

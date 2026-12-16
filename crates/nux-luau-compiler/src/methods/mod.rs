@@ -7,7 +7,6 @@ pub mod builtin_visitor_visit;
 pub mod compile_error_compile_error_compiler;
 pub mod compile_error_compile_error_compiler_alt_b;
 pub mod compile_error_get_location;
-pub mod compile_error_raise;
 pub mod compile_error_what;
 pub mod compiler_alloc_reg;
 pub mod compiler_always_terminates;

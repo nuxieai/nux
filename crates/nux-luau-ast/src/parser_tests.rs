@@ -2600,3 +2600,36 @@ fn parse_error_missing_type_annotation() {
         assert_eq!(result.errors[0].get_message(), "Expected type, got 'end'");
     }
 }
+
+#[test]
+fn table_type_recovers_array_element_after_rejected_string_property() {
+    let mut f = Fixture::new();
+    let result = f.try_parse("type T = {[\"\\0\"]: number, number}");
+    assert_eq!(
+        result.errors.len(),
+        1,
+        "expected only the malformed string property error, got: {:?}",
+        result
+            .errors
+            .iter()
+            .map(|e| e.get_message())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        result.errors[0].get_message().contains("\\0"),
+        "unexpected error message: {}",
+        result.errors[0].get_message()
+    );
+    unsafe {
+        let alias =
+            ast_node_as::<AstStatTypeAlias>((*result.root).body.as_slice()[0] as *mut AstNode);
+        assert!(!alias.is_null());
+        let table = ast_node_as::<AstTypeTable>((*alias).type_ptr as *mut AstNode);
+        assert!(!table.is_null());
+        assert_eq!((*table).props.size, 0);
+        assert!(
+            !(*table).indexer.is_null(),
+            "expected recovered array indexer after rejected string property"
+        );
+    }
+}

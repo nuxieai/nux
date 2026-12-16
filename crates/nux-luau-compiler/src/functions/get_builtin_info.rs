@@ -3,8 +3,14 @@ use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction;
 use nux_luau_common::macros::luau_unreachable::LUAU_UNREACHABLE;
 
 pub(crate) fn get_builtin_info(bfid: i32) -> BuiltinInfo {
+    let Some(builtin) = u8::try_from(bfid)
+        .ok()
+        .and_then(LuauBuiltinFunction::from_u8)
+    else {
+        LUAU_UNREACHABLE!();
+    };
     #[allow(non_upper_case_globals)]
-    match unsafe { core::mem::transmute::<u8, LuauBuiltinFunction>(bfid as u8) } {
+    match builtin {
         LuauBuiltinFunction::LBF_NONE => BuiltinInfo {
             params: -1,
             results: -1,

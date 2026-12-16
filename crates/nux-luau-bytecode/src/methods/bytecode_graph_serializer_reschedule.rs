@@ -5,12 +5,11 @@ use crate::records::bc_op::BcOp;
 use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
 use nux_luau_common::LUAU_ASSERT;
 
-impl<'a> BytecodeGraphSerializer<'a> {
+impl BytecodeGraphSerializer<'_, '_> {
     pub fn reschedule(&mut self) -> Vec<BcOp> {
-        let mut sorted_blocks: Vec<BcOp> = Vec::new();
-        sorted_blocks.reserve(self.func.blocks.len());
-        for i in 0..self.func.blocks.len() {
-            if (self.func.blocks[i as usize].flags & BcBlockFlag::Dead as u8) == 0 {
+        let mut sorted_blocks: Vec<BcOp> = Vec::with_capacity(self.func.blocks.len());
+        for (i, block) in self.func.blocks.iter().enumerate() {
+            if (block.flags & BcBlockFlag::Dead as u8) == 0 {
                 sorted_blocks.push(BcOp::bc_op_bc_op_kind_u32(BcOpKind::Block, i as u32));
             }
         }

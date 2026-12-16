@@ -3,7 +3,7 @@ use nux_luau_ast::records::ast_stat_local_function::AstStatLocalFunction;
 use nux_luau_ast::records::ast_type_pack_explicit::AstTypePackExplicit;
 
 pub fn visit_ast_stat_local_function(
-    this: &mut TypeMapVisitor<'_>,
+    this: &mut TypeMapVisitor<'_, '_>,
     node: *mut AstStatLocalFunction,
 ) -> bool {
     unsafe {
@@ -20,9 +20,7 @@ pub fn visit_ast_stat_local_function(
 
             if !type_pack.is_null() {
                 let type_list = &(*type_pack).type_list;
-                let types = type_list.types.as_slice();
-                if !types.is_empty() {
-                    let first_type = types[0];
+                if let Some(&first_type) = type_list.types.as_slice().first() {
                     this.function_return_types.try_insert(n.name, first_type);
                 }
             }
@@ -32,7 +30,7 @@ pub fn visit_ast_stat_local_function(
     true // Let generic visitor step into all expressions
 }
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_stat_local_function(&mut self, node: *mut AstStatLocalFunction) -> bool {
         visit_ast_stat_local_function(self, node)
     }
@@ -45,7 +43,7 @@ impl TypeMapVisitor<'_> {
             node,
             &self.type_aliases,
             self.host_vector_type,
-            &self.userdata_types,
+            self.userdata_types,
             &mut *self.bytecode,
         );
         if !type_str.is_empty() {
@@ -56,11 +54,11 @@ impl TypeMapVisitor<'_> {
 }
 
 trait VisitAstStatLocalFunction {
-    fn visit(&mut self, visitor: &mut TypeMapVisitor<'_>);
+    fn visit(&mut self, visitor: &mut TypeMapVisitor<'_, '_>);
 }
 
 impl VisitAstStatLocalFunction for AstStatLocalFunction {
-    fn visit(&mut self, visitor: &mut TypeMapVisitor<'_>) {
+    fn visit(&mut self, visitor: &mut TypeMapVisitor<'_, '_>) {
         visitor.visit_ast_stat_local_function(self as *mut AstStatLocalFunction);
     }
 }

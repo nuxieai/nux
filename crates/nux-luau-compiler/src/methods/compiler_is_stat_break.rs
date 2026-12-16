@@ -4,7 +4,7 @@ use nux_luau_ast::records::ast_stat::AstStat;
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
 use nux_luau_ast::records::ast_stat_break::AstStatBreak;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn is_stat_break(&mut self, node: *mut AstStat) -> bool {
         unsafe {
             if node.is_null() {

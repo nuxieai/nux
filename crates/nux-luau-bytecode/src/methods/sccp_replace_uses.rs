@@ -23,7 +23,14 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
             {
                 continue;
             }
-            let opcode = self.func().instructions[op.index as usize].op;
+            let Some(opcode) = self
+                .func()
+                .instructions
+                .get(op.index as usize)
+                .map(|i| i.op)
+            else {
+                continue;
+            };
             LUAU_ASSERT!(opcode != LuauOpcode::LOP_JUMPX);
             if isJumpD(opcode) {
                 self.remove_dead_edges(op);

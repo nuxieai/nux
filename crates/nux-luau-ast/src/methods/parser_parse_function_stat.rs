@@ -18,7 +18,7 @@ impl Parser {
         &mut self,
         attributes: &AstArray<*mut AstAttr>,
         cst_attr_lists: *mut TempVector<'_, *mut CstAttrList>,
-    ) -> *mut AstStatFunction {
+    ) -> Result<*mut AstStatFunction, crate::records::parser::ParseAbort> {
         let start = self.get_attribute_start_location(
             attributes,
             cst_attr_lists,
@@ -30,22 +30,22 @@ impl Parser {
 
         let mut hasself = false;
         let mut debugname = AstName::new();
-        let mut expr = self.parse_function_name(&mut hasself, &mut debugname);
+        let mut expr = self.parse_function_name(&mut hasself, &mut debugname)?;
 
         if !self.is_expr_l_value(expr) {
             expr = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                self.report_l_value_error(expr) as *mut AstExpr
+                self.report_l_value_error(expr)? as *mut AstExpr
             } else {
                 let expressions = self.copy_initializer_list_t(&[expr]);
                 self.report_expr_error(
                     unsafe { (*expr).base.location },
                     expressions,
                     format_args!("Assigned expression must be a variable or a field"),
-                ) as *mut AstExpr
+                )? as *mut AstExpr
             };
         }
 
-        self.match_recovery_stop_on_token[Type::ReservedEnd.0 as usize] += 1;
+        self.push_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
         let (body, _) = self.parse_function_body(
             hasself,
@@ -55,17 +55,16 @@ impl Parser {
             attributes,
             false,
             core::ptr::null_mut(),
-        );
+        )?;
 
-        self.match_recovery_stop_on_token[Type::ReservedEnd.0 as usize] -= 1;
+        self.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
-        let node = unsafe {
-            (*self.allocator).alloc(AstStatFunction::new(
-                Location::new(start.begin, (*body).base.base.location.end),
-                expr,
-                body,
-            ))
-        };
+        let body_end = unsafe { (*body).base.base.location.end };
+        let node = self.alloc(AstStatFunction::new(
+            Location::new(start.begin, body_end),
+            expr,
+            body,
+        ));
 
         if self.options.store_cst_data {
             let cst_node = unsafe {
@@ -84,6 +83,6 @@ impl Parser {
             );
         }
 
-        node as *mut AstStatFunction
+        Ok(node)
     }
 }

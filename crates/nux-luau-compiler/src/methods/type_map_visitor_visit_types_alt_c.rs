@@ -2,7 +2,7 @@ use crate::records::type_map_visitor::TypeMapVisitor;
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
 use nux_luau_ast::records::ast_type::AstType;
 
-pub fn visit_ast_stat_for(this: &mut TypeMapVisitor<'_>, node: *mut AstStatFor) -> bool {
+pub fn visit_ast_stat_for(this: &mut TypeMapVisitor<'_, '_>, node: *mut AstStatFor) -> bool {
     unsafe {
         if !node.is_null() {
             let n = &*node;
@@ -13,7 +13,7 @@ pub fn visit_ast_stat_for(this: &mut TypeMapVisitor<'_>, node: *mut AstStatFor) 
     true
 }
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_stat_for(&mut self, node: *mut AstStatFor) -> bool {
         visit_ast_stat_for(self, node)
     }

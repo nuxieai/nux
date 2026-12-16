@@ -13,6 +13,7 @@ use crate::records::location::Location;
 use crate::rtti::AstNodeClass;
 
 impl AstExprFunction {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         location: Location,
         attributes: AstArray<*mut AstAttr>,
@@ -53,7 +54,10 @@ impl AstExprFunction {
     }
 }
 
+/// # Safety
+/// `self_` and pointer fields must come from the AST allocator or be null.
 #[export_name = "luaur_ast_expr_function_ast_expr_function"]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ast_expr_function_ast_expr_function(
     location: Location,
     attributes: AstArray<*mut AstAttr>,

@@ -1,7 +1,6 @@
 use crate::records::bc_function::VmConst;
 use crate::records::bc_load_nil::BcLoadNil;
 use crate::records::call_inliner::CallInliner;
-use crate::type_aliases::reg::Reg;
 
 impl<'a> CallInliner<'a> {
     pub fn fill_under_call_arguments(&mut self) {
@@ -14,11 +13,13 @@ impl<'a> CallInliner<'a> {
         self.call_params
             .resize(self.target.numparams as usize, Default::default());
 
-        for param in (call_param_size + 1..=self.target.numparams).rev() {
+        for param in (call_param_size.saturating_add(1)..=self.target.numparams).rev() {
             let mut load_nil = BcLoadNil::<VmConst>::create(self.caller);
-            load_nil.set_out_reg(self.target_reg + param);
+            load_nil.set_out_reg(self.target_reg.wrapping_add(param));
             load_nil.prepend_to(inline_entry_block);
-            self.call_params[(param - 1) as usize] = load_nil.op();
+            if let Some(slot) = self.call_params.get_mut(param.saturating_sub(1) as usize) {
+                *slot = load_nil.op();
+            }
         }
     }
 }

@@ -28,56 +28,54 @@ pub fn to_function_bytecode_bytecode_builder_comp_time_bc_function(
         bcb.push_debug_upval(upval_ref);
     }
 
-    let mut consts: Vec<u16> = Vec::with_capacity(fn_.constants.len());
+    let mut consts: Vec<u32> = Vec::with_capacity(fn_.constants.len());
 
     for c in &fn_.constants {
-        match c.kind {
-            BcVmConstKind::Nil => consts.push(bcb.add_constant_nil() as u16),
-            BcVmConstKind::Boolean => {
-                consts.push(bcb.add_constant_boolean(c.value.as_bool()) as u16)
-            }
-            BcVmConstKind::Number => {
-                consts.push(bcb.add_constant_number(c.value.as_number()) as u16)
-            }
+        let cid = match c.kind {
+            BcVmConstKind::Nil => bcb.add_constant_nil(),
+            BcVmConstKind::Boolean => bcb.add_constant_boolean(c.value.as_bool()),
+            BcVmConstKind::Number => bcb.add_constant_number(c.value.as_number()),
             BcVmConstKind::Vectorf => {
                 let value = c.value.as_vectorf();
-                consts
-                    .push(bcb.add_constant_vectorf(value[0], value[1], value[2], value[3]) as u16);
+                bcb.add_constant_vectorf(value[0], value[1], value[2], value[3])
             }
             BcVmConstKind::Vectord => {
                 let value = c.value.as_vectord();
-                consts
-                    .push(bcb.add_constant_vectord(value[0], value[1], value[2], value[3]) as u16);
+                bcb.add_constant_vectord(value[0], value[1], value[2], value[3])
             }
             BcVmConstKind::String => {
                 let sref = match c.value.as_arc_bytes() {
                     Some(bytes) => bcb.intern_owned_arc(bytes),
                     None => bcb.intern_owned_bytes(c.value.as_bytes()),
                 };
-                consts.push(bcb.add_constant_string(sref) as u16)
+                bcb.add_constant_string(sref)
             }
-            BcVmConstKind::Import => consts.push(bcb.add_import(c.value.as_import()) as u16),
+            BcVmConstKind::Import => bcb.add_import(c.value.as_import()),
             BcVmConstKind::Table => {
                 let value_table = c.value.as_table();
-                LUAU_ASSERT!(value_table < fn_.table_shapes.len() as u32);
-                consts.push(bcb.add_constant_table(&fn_.table_shapes[value_table as usize]) as u16);
+                let Some(shape) = fn_.table_shapes.get(value_table as usize) else {
+                    bcb.abort_function();
+                    return Vec::new();
+                };
+                bcb.add_constant_table(shape)
             }
-            BcVmConstKind::Closure => {
-                consts.push(bcb.add_constant_closure(c.value.as_closure()) as u16)
-            }
-            BcVmConstKind::Integer => {
-                consts.push(bcb.add_constant_integer(c.value.as_integer()) as u16)
-            }
+            BcVmConstKind::Closure => bcb.add_constant_closure(c.value.as_closure()),
+            BcVmConstKind::Integer => bcb.add_constant_integer(c.value.as_integer()),
             BcVmConstKind::ClassShape => {
                 LUAU_ASSERT!(nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get());
                 let value_class_shape = c.value.as_class_shape();
-                LUAU_ASSERT!(value_class_shape < fn_.class_shapes.len() as u32);
-                consts.push(
-                    bcb.add_class_shape(fn_.class_shapes[value_class_shape as usize].clone())
-                        as u16,
-                );
+                let Some(shape) = fn_.class_shapes.get(value_class_shape as usize) else {
+                    bcb.abort_function();
+                    return Vec::new();
+                };
+                bcb.add_class_shape(shape.clone())
             }
-        }
+        };
+        let Ok(cid_u32) = u32::try_from(cid) else {
+            bcb.abort_function();
+            return Vec::new();
+        };
+        consts.push(cid_u32);
     }
 
     for fid in &fn_.protos {
@@ -95,30 +93,26 @@ pub fn to_function_bytecode_bytecode_builder_comp_time_bc_function(
     }
 
     for local in &fn_.local_types {
-        let startpc = if local.startpc < insns_pc.len() as u32 {
-            insns_pc[local.startpc as usize]
-        } else {
-            bcb.get_debug_pc()
-        };
-        let endpc = if local.endpc < insns_pc.len() as u32 {
-            insns_pc[local.endpc as usize]
-        } else {
-            bcb.get_debug_pc()
-        };
+        let startpc = insns_pc
+            .get(local.startpc as usize)
+            .copied()
+            .unwrap_or_else(|| bcb.get_debug_pc());
+        let endpc = insns_pc
+            .get(local.endpc as usize)
+            .copied()
+            .unwrap_or_else(|| bcb.get_debug_pc());
         bcb.push_local_type_info(local.r#type, local.reg, startpc, endpc);
     }
 
     for local in &fn_.locals {
-        let startpc = if local.startpc < insns_pc.len() as u32 {
-            insns_pc[local.startpc as usize]
-        } else {
-            bcb.get_debug_pc()
-        };
-        let endpc = if local.endpc < insns_pc.len() as u32 {
-            insns_pc[local.endpc as usize]
-        } else {
-            bcb.get_debug_pc()
-        };
+        let startpc = insns_pc
+            .get(local.startpc as usize)
+            .copied()
+            .unwrap_or_else(|| bcb.get_debug_pc());
+        let endpc = insns_pc
+            .get(local.endpc as usize)
+            .copied()
+            .unwrap_or_else(|| bcb.get_debug_pc());
         let varname = bcb.intern_owned_arc(&local.varname);
         bcb.push_debug_local(varname, local.reg, startpc, endpc);
     }

@@ -18,7 +18,7 @@ impl<'a> BytecodeGraphParser<'a> {
             producers.multiReturnStart = target_reg;
             producers.invalidAfter = 255;
         } else {
-            producers.invalidAfter = (target_reg as i32) - 1 + nresults;
+            producers.invalidAfter = (target_reg as i32).wrapping_sub(1).wrapping_add(nresults);
         }
     }
 }

@@ -1,11 +1,17 @@
 #[allow(unused_macros)]
 macro_rules! VJUMP {
     ($v:expr, $i:expr, $insns:expr, $insnvalid:expr) => {
-        LUAU_ASSERT!(
-            (($i as isize) + 1 + ($v as isize)) >= 0
-                && (($i as isize) + 1 + ($v as isize)) < ($insns.len() as isize)
-                && $insnvalid[($i as isize + 1 + ($v as isize)) as usize] != 0
-        )
+        LUAU_ASSERT!({
+            let target = ($i as isize)
+                .checked_add(1)
+                .and_then(|n| n.checked_add($v as isize));
+            target.is_some_and(|t| {
+                usize::try_from(t)
+                    .ok()
+                    .and_then(|idx| $insnvalid.get(idx))
+                    .is_some_and(|&valid| valid != 0)
+            })
+        })
     };
 }
 

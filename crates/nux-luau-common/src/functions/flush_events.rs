@@ -1,6 +1,3 @@
-//! Source: `Common/src/TimeTrace.cpp:142-251` (hand-ported)
-//! Appends the buffered events for one thread to the Chrome-trace `trace.json`
-//! file, byte-for-byte matching the C++ formatter (Enter/Leave/ArgName/ArgValue).
 use crate::enums::event_type::EventType;
 use crate::functions::format_append::formatAppend;
 use crate::macros::luau_assert::LUAU_ASSERT;
@@ -8,7 +5,7 @@ use crate::records::event::Event;
 use crate::records::global_context::GlobalContext;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::{c_char, CStr};
+use core::ffi::c_char;
 use std::io::Write;
 
 /// Reads the NUL-terminated string at byte offset `pos` in the data buffer.
@@ -27,13 +24,8 @@ fn data_str(data: &[c_char], pos: u32) -> String {
 }
 
 pub fn flush_events(context: &GlobalContext, thread_id: u32, events: &[Event], data: &[c_char]) {
-    // std::scoped_lock lock(context.mutex);
-    let mut state = context
-        .state
-        .lock()
-        .expect("TimeTrace GlobalContext mutex poisoned");
+    let mut state = context.state.lock().unwrap_or_else(|e| e.into_inner());
 
-    // if (!context.traceFile) { context.traceFile = fopen("trace.json", "w"); ... fprintf(..., "[\n"); }
     if state.trace_file.is_none() {
         match std::fs::File::create("trace.json") {
             Ok(mut file) => {
@@ -48,7 +40,6 @@ pub fn flush_events(context: &GlobalContext, thread_id: u32, events: &[Event], d
     const TEMP_RESERVE: usize = 64 * 1024;
     temp.reserve(TEMP_RESERVE);
 
-    // Formatting state
     let mut unfinished_enter = false;
     let mut unfinished_args = false;
 
@@ -64,16 +55,14 @@ pub fn flush_events(context: &GlobalContext, thread_id: u32, events: &[Event], d
                     unfinished_enter = false;
                 }
 
-                if let Some(&token) = state.tokens.get(ev.token as usize) {
-                    let name = unsafe { CStr::from_ptr(token.name) }.to_string_lossy();
-                    let category = unsafe { CStr::from_ptr(token.category) }.to_string_lossy();
+                if let Some(token) = state.tokens.get(ev.token as usize) {
                     let microsec = ev.data.microsec();
 
                     formatAppend(
                         &mut temp,
                         format_args!(
                             r#"{{"name": "{}", "cat": "{}", "ph": "B", "ts": {}, "pid": 0, "tid": {}"#,
-                            name, category, microsec, thread_id
+                            token.name, token.category, microsec, thread_id
                         ),
                     );
                     unfinished_enter = true;
@@ -118,7 +107,6 @@ pub fn flush_events(context: &GlobalContext, thread_id: u32, events: &[Event], d
             }
         }
 
-        // Don't want to hit the string capacity and reallocate
         if temp.len() > TEMP_RESERVE.saturating_sub(1024) {
             if let Some(file) = state.trace_file.as_mut() {
                 let _ = file.write_all(temp.as_bytes());

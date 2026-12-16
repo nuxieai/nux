@@ -3,15 +3,22 @@ use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::location::Location;
 
-impl Compiler {
-    pub fn patch_jump(&mut self, node: *mut AstNode, label: usize, target: usize) {
-        let ok = unsafe { (*self.bytecode).patch_jump_d(label, target) };
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    pub fn patch_jump(
+        &mut self,
+        node: *mut AstNode,
+        label: usize,
+        target: usize,
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
+        let ok = self.bytecode.patch_jump_d(label, target);
         if !ok {
             let location = unsafe { (*node).location };
-            CompileError::raise(
-                &location,
+            return Err(self.abort_compile(
+                location,
                 format_args!("Exceeded jump distance limit; simplify the code to compile"),
-            );
+            ));
         }
+
+        Ok(())
     }
 }

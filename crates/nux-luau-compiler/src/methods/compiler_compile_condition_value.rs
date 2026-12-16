@@ -1,7 +1,5 @@
 use crate::enums::type_constant_folding::Type;
 use crate::records::compiler::Compiler;
-use crate::records::constant::Constant;
-use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_binary::{AstExprBinary, AstExprBinaryOp};
 use nux_luau_ast::records::ast_expr_group::AstExprGroup;
@@ -9,64 +7,60 @@ use nux_luau_ast::records::ast_expr_unary::{AstExprUnary, AstExprUnaryOp};
 use nux_luau_ast::rtti;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_condition_value(
         &mut self,
         node: *mut AstExpr,
         target: *const u8,
         skip_jump: &mut Vec<usize>,
         only_truth: bool,
-    ) {
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
+        let target_reg = unsafe { target.as_ref().copied() };
+
         if let Some(cv) = self.constants.find(&node) {
             if cv.r#type != Type::Type_Unknown {
                 if cv.is_truthful() == only_truth {
-                    if !target.is_null() {
-                        self.compile_expr_temp(node, unsafe { *target });
+                    if let Some(treg) = target_reg {
+                        self.compile_expr_temp(node, treg)?;
                     }
-                    skip_jump.push(unsafe { (*self.bytecode).emit_label() });
-                    unsafe {
-                        (*self.bytecode).emit_ad(LuauOpcode::LOP_JUMP, 0, 0);
-                    }
+                    skip_jump.push(self.bytecode.emit_label());
+                    self.bytecode.emit_ad(LuauOpcode::LOP_JUMP, 0, 0);
                 }
-                return;
+                return Ok(());
             }
         }
 
-        let expr = unsafe { rtti::ast_node_as::<AstExprBinary>(node as *mut _) };
-        if !expr.is_null() {
-            match unsafe { (*expr).op } {
+        if let Some(expr_ref) =
+            unsafe { rtti::ast_node_as::<AstExprBinary>(node as *mut _).as_ref() }
+        {
+            match expr_ref.op {
                 AstExprBinaryOp::And | AstExprBinaryOp::Or => {
-                    if only_truth == (unsafe { (*expr).op } == AstExprBinaryOp::And) {
+                    if only_truth == (expr_ref.op == AstExprBinaryOp::And) {
                         let mut else_jump = Vec::new();
                         self.compile_condition_value(
-                            unsafe { (*expr).left },
+                            expr_ref.left,
                             core::ptr::null(),
                             &mut else_jump,
                             !only_truth,
-                        );
+                        )?;
                         self.compile_condition_value(
-                            unsafe { (*expr).right },
+                            expr_ref.right,
                             target,
                             skip_jump,
                             only_truth,
-                        );
-                        let else_label = unsafe { (*self.bytecode).emit_label() };
-                        self.patch_jumps(node as *mut _, &mut else_jump, else_label);
+                        )?;
+                        let else_label = self.bytecode.emit_label();
+                        self.patch_jumps(node as *mut _, &else_jump, else_label)?;
                     } else {
+                        self.compile_condition_value(expr_ref.left, target, skip_jump, only_truth)?;
                         self.compile_condition_value(
-                            unsafe { (*expr).left },
+                            expr_ref.right,
                             target,
                             skip_jump,
                             only_truth,
-                        );
-                        self.compile_condition_value(
-                            unsafe { (*expr).right },
-                            target,
-                            skip_jump,
-                            only_truth,
-                        );
+                        )?;
                     }
-                    return;
+                    return Ok(());
                 }
                 AstExprBinaryOp::CompareNe
                 | AstExprBinaryOp::CompareEq
@@ -74,64 +68,58 @@ impl Compiler {
                 | AstExprBinaryOp::CompareLe
                 | AstExprBinaryOp::CompareGt
                 | AstExprBinaryOp::CompareGe => {
-                    if !target.is_null() {
-                        unsafe {
-                            (*self.bytecode).emit_abc(
-                                LuauOpcode::LOP_LOADB,
-                                *target,
-                                if only_truth { 1 } else { 0 },
-                                0,
-                            );
-                        }
+                    if let Some(treg) = target_reg {
+                        self.bytecode.emit_abc(
+                            LuauOpcode::LOP_LOADB,
+                            treg,
+                            u8::from(only_truth),
+                            0,
+                        );
                     }
-                    let jump_label = self.compile_compare_jump(expr, !only_truth);
+                    let expr_ptr = expr_ref as *const AstExprBinary as *mut AstExprBinary;
+                    let jump_label = self.compile_compare_jump(expr_ptr, !only_truth)?;
                     skip_jump.push(jump_label);
-                    return;
+                    return Ok(());
                 }
                 _ => {}
             }
         }
 
-        let expr = unsafe { rtti::ast_node_as::<AstExprUnary>(node as *mut _) };
-        if !expr.is_null() {
-            if target.is_null() && unsafe { (*expr).op } == AstExprUnaryOp::Not {
-                self.compile_condition_value(
-                    unsafe { (*expr).expr },
-                    target,
-                    skip_jump,
-                    !only_truth,
-                );
-                return;
+        if let Some(expr_ref) =
+            unsafe { rtti::ast_node_as::<AstExprUnary>(node as *mut _).as_ref() }
+        {
+            if target_reg.is_none() && expr_ref.op == AstExprUnaryOp::Not {
+                self.compile_condition_value(expr_ref.expr, target, skip_jump, !only_truth)?;
+                return Ok(());
             }
         }
 
-        let expr = unsafe { rtti::ast_node_as::<AstExprGroup>(node as *mut _) };
-        if !expr.is_null() {
-            self.compile_condition_value(unsafe { (*expr).expr }, target, skip_jump, only_truth);
-            return;
+        if let Some(expr_ref) =
+            unsafe { rtti::ast_node_as::<AstExprGroup>(node as *mut _).as_ref() }
+        {
+            self.compile_condition_value(expr_ref.expr, target, skip_jump, only_truth)?;
+            return Ok(());
         }
 
         let mut rs = self.reg_scope_compiler();
-        let reg = if !target.is_null() {
-            unsafe {
-                self.compile_expr_temp(node, *target);
-                *target
-            }
+        let reg = if let Some(treg) = target_reg {
+            self.compile_expr_temp(node, treg)?;
+            treg
         } else {
-            self.compile_expr_auto(node, &mut rs)
+            self.compile_expr_auto(node, &mut rs)?
         };
 
-        skip_jump.push(unsafe { (*self.bytecode).emit_label() });
-        unsafe {
-            (*self.bytecode).emit_ad(
-                if only_truth {
-                    LuauOpcode::LOP_JUMPIF
-                } else {
-                    LuauOpcode::LOP_JUMPIFNOT
-                },
-                reg,
-                0,
-            );
-        }
+        skip_jump.push(self.bytecode.emit_label());
+        self.bytecode.emit_ad(
+            if only_truth {
+                LuauOpcode::LOP_JUMPIF
+            } else {
+                LuauOpcode::LOP_JUMPIFNOT
+            },
+            reg,
+            0,
+        );
+
+        Ok(())
     }
 }

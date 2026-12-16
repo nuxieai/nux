@@ -1,4 +1,5 @@
 use crate::records::lexeme::Type;
+use crate::records::parse_error::ParseError;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_noinline::LUAU_NOINLINE;
 
@@ -8,10 +9,14 @@ impl Parser {
         &mut self,
         type_: Type,
         context: &str,
-    ) -> bool {
+    ) -> Result<bool, crate::records::parser::ParseAbort> {
         LUAU_NOINLINE! {
-            fn inner(parser: &mut Parser, type_: Type, context: &str) -> bool {
-                parser.expect_and_consume_fail(type_, context);
+            fn inner(
+                parser: &mut Parser,
+                type_: Type,
+                context: &str,
+            ) -> Result<bool, crate::records::parser::ParseAbort> {
+                parser.expect_and_consume_fail(type_, context)?;
 
                 // check if this is an extra token and the expected token is next
                 if parser.lexer.lookahead().r#type == type_ {
@@ -20,7 +25,7 @@ impl Parser {
                     parser.next_lexeme();
                 }
 
-                false
+                Ok(false)
             }
         }
 

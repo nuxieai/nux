@@ -2,7 +2,11 @@ use crate::records::temp_vector::TempVector;
 
 impl<'a, T> TempVector<'a, T> {
     pub fn end(&self) -> *const T {
-        unsafe { (*self.storage).as_ptr().add(self.offset + self.size_) }
+        unsafe {
+            (*self.storage)
+                .as_ptr()
+                .add(self.offset.saturating_add(self.size_))
+        }
     }
 }
 

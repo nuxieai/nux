@@ -11,22 +11,24 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 
 impl Parser {
-    pub fn parse_method_call(&mut self, start: Position, mut expr: *mut AstExpr) -> *mut AstExpr {
+    pub fn parse_method_call(
+        &mut self,
+        start: Position,
+        mut expr: *mut AstExpr,
+    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
         let op_position = self.lexer.current().location.begin;
         self.next_lexeme();
 
-        let index: Name = self.parse_index_name("method name", &op_position);
+        let index: Name = self.parse_index_name("method name", &op_position)?;
 
-        let func = unsafe {
-            (*self.allocator).alloc(AstExprIndexName::new(
-                Location::new(start, index.location.end),
-                expr,
-                index.name,
-                index.location,
-                op_position,
-                ':' as core::ffi::c_char,
-            ))
-        };
+        let func = self.alloc(AstExprIndexName::new(
+            Location::new(start, index.location.end),
+            expr,
+            index.name,
+            index.location,
+            op_position,
+            ':' as core::ffi::c_char,
+        ));
 
         let mut type_arguments: crate::records::ast_array::AstArray<AstTypeOrPack> =
             crate::records::ast_array::AstArray {
@@ -35,7 +37,7 @@ impl Parser {
             };
 
         let mut cst_type_arguments: *mut CstTypeInstantiation = if self.options.store_cst_data {
-            unsafe { (*self.allocator).alloc(CstTypeInstantiation::default()) }
+            self.alloc(CstTypeInstantiation::default())
         } else {
             core::ptr::null_mut()
         };
@@ -43,10 +45,10 @@ impl Parser {
         if self.lexer.current().r#type == Type('<' as i32)
             && self.lexer.lookahead().r#type == Type('<' as i32)
         {
-            type_arguments = self.parse_type_instantiation_expr(cst_type_arguments, None);
+            type_arguments = self.parse_type_instantiation_expr(cst_type_arguments, None)?;
         }
 
-        expr = self.parse_function_args(func as *mut AstExpr, true);
+        expr = self.parse_function_args(func as *mut AstExpr, true)?;
 
         if self.options.store_cst_data {
             if let Some(cst_node_ptr) = self
@@ -77,6 +79,6 @@ impl Parser {
             }
         }
 
-        expr
+        Ok(expr)
     }
 }

@@ -2,7 +2,7 @@ use crate::enums::dump_flags::DumpFlags;
 use crate::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::functions::vformat_append::vformatAppend;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn add_debug_remark(&mut self, args: core::fmt::Arguments<'_>) {
         if (self.dump_flags & (DumpFlags::Dump_Remarks as u32)) == 0 {
             return;
@@ -21,13 +21,12 @@ impl BytecodeBuilder {
         self.debug_remarks
             .push((self.insns.len() as u32, offset as u32));
 
-        let remark_len = self.debug_remark_buffer.as_bytes()[offset..]
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(self.debug_remark_buffer.len() - offset) as i32;
-
-        let remark_str =
-            self.debug_remark_buffer[offset..offset + (remark_len as usize)].to_string();
+        let remark_str = self
+            .debug_remark_buffer
+            .get(offset..)
+            .and_then(|s| s.split('\0').next())
+            .unwrap_or("")
+            .to_owned();
 
         self.dump_remarks.push((self.debug_line, remark_str));
     }

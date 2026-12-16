@@ -1,6 +1,6 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
 
-impl BytecodeBuilder {
+impl BytecodeBuilder<'_> {
     pub fn clear_state(&mut self) {
         self.insns.clear();
         self.lines.clear();

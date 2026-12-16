@@ -5,10 +5,11 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'func, 'ops> Sccp<'func, 'ops> {
     pub fn visit_phi(&mut self, phi_op: BcOp) {
-        let (ops, uses) = {
-            let phi = &self.func().phis[phi_op.index as usize];
+        let Some((ops, uses)) = self.func().phis.get(phi_op.index as usize).map(|phi| {
             LUAU_ASSERT!(!phi.ops.is_empty());
             (phi.ops.clone(), phi.uses.clone())
+        }) else {
+            return;
         };
         let mut fold = ConstnessLattice::default();
         for op in ops.iter() {

@@ -9,13 +9,13 @@ use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_node::AstNode;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn cost_model_inlined_call(
         &mut self,
         expr: *mut AstExprCall,
         func: *mut AstExprFunction,
-    ) -> u64 {
-        unsafe {
+    ) -> Result<u64, crate::records::compiler::CompileAbort> {
+        Ok(unsafe {
             let func_ref = &*func;
             let expr_ref = &*expr;
 
@@ -27,14 +27,14 @@ impl Compiler {
                     core::ptr::null_mut()
                 };
 
-                if i + 1 == expr_ref.args.size
+                if i.saturating_add(1) == expr_ref.args.size
                     && func_ref.args.size > expr_ref.args.size
                     && self.is_expr_mult_ret(arg)
                 {
                     break;
                 }
 
-                if self.variables.find(&var).map_or(false, |vv| vv.written) {
+                if self.variables.find(&var).is_some_and(|vv| vv.written) {
                     continue;
                 }
 
@@ -58,16 +58,17 @@ impl Compiler {
                 &mut self.constants,
                 &mut self.variables,
                 &mut self.locstants,
-                self.builtins_fold,
+                self.builtins_fold.then_some(&self.builtins),
                 self.builtins_fold_library_k,
                 self.options.vector_precision == 1,
                 self.options.library_member_constant_cb,
                 func_ref.body as *mut AstNode,
-                &mut *self.names,
+                self.names,
                 &self.table_constants,
-                &mut self.expr_changes as *mut _,
-                &mut self.local_changes as *mut _,
-            );
+                Some(&mut self.expr_changes),
+                Some(&mut self.local_changes),
+            )
+            .map_err(|e| self.abort_with_error(e))?;
 
             let cost = model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
                 func_ref.body as *mut AstNode,
@@ -94,6 +95,6 @@ impl Compiler {
             );
 
             cost
-        }
+        })
     }
 }

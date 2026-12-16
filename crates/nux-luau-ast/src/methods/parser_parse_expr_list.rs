@@ -9,8 +9,8 @@ impl Parser {
         &mut self,
         result: &mut TempVector<'_, *mut AstExpr>,
         mut comma_positions: Option<&mut TempVector<'_, Position>>,
-    ) {
-        result.push_back(self.parse_expr_i32(0));
+    ) -> Result<(), crate::records::parser::ParseAbort> {
+        result.push_back(self.parse_expr_i32(0)?);
 
         while self.lexer.current().r#type == Type(',' as i32) {
             if let Some(ref mut positions) = comma_positions {
@@ -23,11 +23,12 @@ impl Parser {
                 self.report(
                     self.lexer.current().location,
                     format_args!("Expected expression after ',' but got ')' instead"),
-                );
+                )?;
                 break;
             }
 
-            result.push_back(self.parse_expr_i32(0));
+            result.push_back(self.parse_expr_i32(0)?);
         }
+        Ok(())
     }
 }

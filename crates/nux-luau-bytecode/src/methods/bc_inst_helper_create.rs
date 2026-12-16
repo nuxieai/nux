@@ -1,7 +1,5 @@
 use crate::records::bc_function::BcFunction;
-use crate::records::bc_inst::BcInst;
 use crate::records::bc_inst_helper::BcInstHelper;
-use crate::records::bc_ref::BcRef;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 pub trait BcInstHelperCreate {
@@ -14,12 +12,7 @@ impl<'a> BcInstHelper<'a> {
         T: BcInstHelperCreate,
     {
         let op = graph.add_inst();
-        {
-            let inst = graph.inst_op(op);
-            inst.op = T::OPCODE;
-        }
-        let graph_ptr = graph as *mut BcFunction;
-        let inst = unsafe { (*graph_ptr).inst(op) };
-        BcInstHelper::new(unsafe { &mut *graph_ptr }, inst)
+        graph.inst_op(op).op = T::OPCODE;
+        BcInstHelper::new(graph, op)
     }
 }

@@ -1,30 +1,34 @@
 use crate::enums::bc_op_kind::BcOpKind;
-use crate::records::bc_function::BcFunction;
 use crate::records::bc_op::BcOp;
-use crate::records::bc_phi::BcPhi;
 use crate::records::call_inliner::CallInliner;
 
 impl<'a> CallInliner<'a> {
     pub fn set_return_op(&mut self, idx: u32, op: BcOp) {
-        if (idx as usize) >= self.return_ops.len() {
-            self.return_ops.resize(idx as usize + 1, BcOp::new());
+        let idx = idx as usize;
+        if idx >= self.return_ops.len() {
+            self.return_ops.resize(idx.saturating_add(1), BcOp::new());
         }
 
-        if self.return_ops[idx as usize].kind == BcOpKind::None {
-            self.return_ops[idx as usize] = op;
+        let Some(&existing) = self.return_ops.get(idx) else {
+            return;
+        };
+        if existing.kind == BcOpKind::None {
+            if let Some(slot) = self.return_ops.get_mut(idx) {
+                *slot = op;
+            }
             return;
         }
 
-        if self.return_ops[idx as usize].kind != BcOpKind::Phi {
+        if existing.kind != BcOpKind::Phi {
             let phi_op = self.caller.add_phi();
-            self.caller
-                .add_use_phi(phi_op, self.return_ops[idx as usize]);
-            self.return_ops[idx as usize] = phi_op;
+            self.caller.add_use_phi(phi_op, existing);
+            if let Some(slot) = self.return_ops.get_mut(idx) {
+                *slot = phi_op;
+            }
         } else {
-            let mut phi = self.caller.phi(self.return_ops[idx as usize]);
-            let exists = phi.operator_deref().ops.iter().any(|phi_op| *phi_op == op);
+            let exists = self.caller.phi(existing).operator_deref().ops.contains(&op);
             if !exists {
-                self.caller.add_use_phi(self.return_ops[idx as usize], op);
+                self.caller.add_use_phi(existing, op);
             }
         }
     }

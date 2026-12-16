@@ -42,40 +42,10 @@ fn assert_scenario(scenario: &Scenario, actual: &str) {
     }
 }
 
-#[cfg(panic = "unwind")]
 fn compile_luau(source: &str) -> Vec<u8> {
     nux_luau_common::set_all_flags(true);
     nux_luau_compiler::compile_source(source, &nux_luau_compiler::SafeCompileOptions::default())
         .unwrap_or_else(|error| panic!("pinned Luau compiler failed: {error}"))
-}
-
-#[cfg(not(panic = "unwind"))]
-fn compile_luau(source: &str) -> Vec<u8> {
-    use nux_luau_compiler::functions::compile::compile_bytes;
-    use nux_luau_compiler::records::compile_options::CompileOptions;
-    use nux_luau_compiler::{BytecodeEncoder, ParseOptions};
-
-    struct NoopEncoder;
-    impl BytecodeEncoder for NoopEncoder {
-        fn encode(&mut self, _data: &mut [u32]) {}
-    }
-
-    nux_luau_common::set_all_flags(true);
-    let mut encoder = NoopEncoder;
-    let bytecode = compile_bytes(
-        source.as_bytes(),
-        &CompileOptions::default(),
-        &ParseOptions::default(),
-        &mut encoder as *mut dyn BytecodeEncoder,
-    );
-    match bytecode.split_first() {
-        Some((0, message)) => panic!(
-            "pinned Luau compiler failed: {}",
-            String::from_utf8_lossy(message)
-        ),
-        Some(_) => bytecode,
-        None => panic!("pinned Luau compiler returned no bytecode"),
-    }
 }
 
 fn run_rust_scenario(vm: &ScriptVm, scenario: &Scenario) -> String {

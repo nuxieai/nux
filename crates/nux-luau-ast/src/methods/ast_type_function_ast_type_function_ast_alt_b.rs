@@ -22,7 +22,7 @@ impl AstTypeFunction {
         arg_names: AstArray<Option<AstArgumentName>>,
         return_types: *mut AstTypePack,
     ) -> Self {
-        LUAU_ASSERT!(arg_names.len() == 0 || arg_names.len() == arg_types.types.len());
+        LUAU_ASSERT!(arg_names.is_empty() || arg_names.len() == arg_types.types.len());
 
         Self {
             base: AstType {

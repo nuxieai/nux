@@ -4,7 +4,7 @@ use crate::records::cost_visitor::CostVisitor;
 
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
 
-pub fn visit_ast_stat_for(this: &mut CostVisitor, node: *mut core::ffi::c_void) -> bool {
+pub fn visit_ast_stat_for(this: &mut CostVisitor<'_>, node: *mut core::ffi::c_void) -> bool {
     unsafe {
         let stat_for: &mut AstStatFor = &mut *(node as *mut AstStatFor);
 

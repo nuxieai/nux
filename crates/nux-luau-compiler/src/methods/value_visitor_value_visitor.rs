@@ -9,6 +9,7 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 impl ValueVisitor {
+    #[allow(clippy::self_named_constructors)]
     pub fn value_visitor(
         globals: &mut DenseHashMap<AstName, Global>,
         variables: &mut DenseHashMap<*mut AstLocal, Variable>,

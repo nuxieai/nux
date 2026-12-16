@@ -24,13 +24,12 @@ use crate::records::cst_node::CstNode;
 /// over the class name, folded to a positive `i32` so it can never collide with
 /// a future "no class" sentinel (e.g. `-1`).
 pub const fn ast_rtti_index(name: &str) -> i32 {
-    let bytes = name.as_bytes();
+    let mut bytes = name.as_bytes();
     let mut hash: u32 = 0x811c_9dc5;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u32;
+    while let Some((&byte, rest)) = bytes.split_first() {
+        hash ^= byte as u32;
         hash = hash.wrapping_mul(0x0100_0193);
-        i += 1;
+        bytes = rest;
     }
     (hash & 0x7fff_ffff) as i32
 }

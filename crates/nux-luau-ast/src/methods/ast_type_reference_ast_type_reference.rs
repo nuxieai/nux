@@ -8,6 +8,7 @@ use crate::records::location::Location;
 use crate::rtti::AstNodeClass;
 
 impl AstTypeReference {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         location: Location,
         prefix: Option<AstName>,
@@ -37,6 +38,7 @@ impl AstTypeReference {
 }
 
 #[allow(non_snake_case)]
+#[allow(clippy::too_many_arguments)]
 pub fn ast_type_reference_ast_type_reference(
     location: Location,
     prefix: Option<AstName>,

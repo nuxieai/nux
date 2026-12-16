@@ -19,7 +19,7 @@ impl AstTypeFunction {
         return_types: *mut AstTypePack,
     ) -> Self {
         nux_luau_common::LUAU_ASSERT!(
-            arg_names.len() == 0 || arg_names.len() == arg_types.types.len()
+            arg_names.is_empty() || arg_names.len() == arg_types.types.len()
         );
 
         Self {

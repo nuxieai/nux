@@ -11,7 +11,7 @@ use nux_luau_common::enums::luau_bytecode_type::{
     LBC_TYPE_STRING, LBC_TYPE_VECTOR,
 };
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_expr_index_name(&mut self, node: *mut AstExprIndexName) -> bool {
         unsafe {
             if node.is_null() {

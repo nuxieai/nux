@@ -10,6 +10,6 @@ impl BcFunction {
             ops: Default::default(),
             uses: Default::default(),
         });
-        BcOp::bc_op_bc_op_kind_u32(BcOpKind::Phi, (self.phis.len() - 1) as u32)
+        BcOp::bc_op_bc_op_kind_u32(BcOpKind::Phi, self.phis.len().saturating_sub(1) as u32)
     }
 }

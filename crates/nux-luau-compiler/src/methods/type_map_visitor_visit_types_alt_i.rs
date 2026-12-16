@@ -4,7 +4,7 @@ use nux_luau_ast::records::ast_expr_index_expr::AstExprIndexExpr;
 use nux_luau_ast::records::ast_table_indexer::AstTableIndexer;
 use nux_luau_ast::visit;
 
-impl TypeMapVisitor<'_> {
+impl TypeMapVisitor<'_, '_> {
     pub fn visit_ast_expr_index_expr(&mut self, node: *mut AstExprIndexExpr) -> bool {
         unsafe {
             let expr = (*node).expr;

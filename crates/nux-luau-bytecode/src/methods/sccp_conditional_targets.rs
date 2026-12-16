@@ -15,10 +15,12 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
         target_taken_on_true: bool,
     ) -> Vec<JumpTarget> {
         LUAU_ASSERT!(target.kind == BcOpKind::Block);
-        let inst = &self.func().instructions[inst_op.index as usize];
-        let fallthrough = self
-            .get_fallthrough(inst.block)
-            .expect("conditional branch fallthrough");
+        let Some(inst) = self.func().instructions.get(inst_op.index as usize) else {
+            return Vec::new();
+        };
+        let Some(fallthrough) = self.get_fallthrough(inst.block) else {
+            return Vec::new();
+        };
         let mut target_dead = false;
         let mut fallthrough_dead = false;
         if condition == ConditionState::AlwaysTrue {

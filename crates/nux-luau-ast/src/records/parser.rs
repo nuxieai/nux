@@ -40,6 +40,14 @@ use crate::type_aliases::ast_class_member::AstClassMember;
 use crate::type_aliases::cst_node_map::CstNodeMap;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
+/// Zero-sized sentinel returned on fatal parse abort.
+///
+/// The diagnostic itself is appended to `Parser::parse_errors` so recursive
+/// parser frames return a compact, `Copy`, `Drop`-free `Result<T, ParseAbort>`
+/// instead of carrying a 56-byte `ParseError` on every stack frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseAbort;
+
 #[allow(non_snake_case)]
 #[derive(Debug)]
 pub struct Parser {
@@ -108,5 +116,13 @@ impl Default for Local {
             local: core::ptr::null_mut(),
             offset: 0,
         }
+    }
+}
+
+impl Parser {
+    #[cold]
+    pub(crate) fn abort_parse(&mut self, location: Location, message: String) -> ParseAbort {
+        self.parse_errors.push(ParseError::new(location, message));
+        ParseAbort
     }
 }

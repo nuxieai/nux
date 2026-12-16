@@ -5,32 +5,48 @@ use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 
 pub(crate) static FLAG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub(crate) struct ScopedFlag {
+    flag: &'static nux_luau_common::records::f_value::FValue<bool>,
+    previous: bool,
+}
+
+impl ScopedFlag {
+    pub(crate) fn enter(
+        flag: &'static nux_luau_common::records::f_value::FValue<bool>,
+        value: bool,
+    ) -> Self {
+        let previous = flag.get();
+        flag.set(value);
+        Self { flag, previous }
+    }
+}
+
+impl Drop for ScopedFlag {
+    fn drop(&mut self) {
+        self.flag.set(self.previous);
+    }
+}
+
 #[test]
 fn class_inheritance_emits_newclass() {
     let _guard = FLAG_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let old = nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get();
-    nux_luau_common::FFlag::DebugLuauUserDefinedClasses.set(true);
+    let _flag = ScopedFlag::enter(&nux_luau_common::FFlag::DebugLuauUserDefinedClasses, true);
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let source =
-            String::from("class Parent\nend\nclass Child extends Parent\nend\nreturn Child");
-        let mut bytecode = BytecodeBuilder::new(None);
-        bytecode.set_dump_flags(BytecodeBuilder::DUMP_CODE);
-        compile_or_throw_bytecode_builder_string_compile_options_parse_options(
-            &mut bytecode,
-            &source,
-            &CompileOptions::default(),
-            &ParseOptions::default(),
-        );
+    let source = "class Parent\nend\nclass Child extends Parent\nend\nreturn Child";
+    let mut bytecode = BytecodeBuilder::new(None);
+    bytecode.set_dump_flags(BytecodeBuilder::DUMP_CODE);
+    compile_or_throw_bytecode_builder_string_compile_options_parse_options(
+        &mut bytecode,
+        source,
+        &CompileOptions::default(),
+        &ParseOptions::default(),
+    )
+    .expect("class inheritance compilation should succeed");
 
-        (bytecode.get_bytecode().to_vec(), bytecode.dump_everything())
-    }));
-
-    nux_luau_common::FFlag::DebugLuauUserDefinedClasses.set(old);
-    let (bytecode, dump) = result.expect("class inheritance compilation should succeed");
-    assert!(!bytecode.starts_with(b"\0"));
+    let dump = bytecode.dump_everything();
+    assert!(!bytecode.get_bytecode().starts_with(b"\0"));
     assert!(dump.contains("NEWCLASS R0 R255"));
     assert!(dump.contains("NEWCLASS R1 R0"));
 }
@@ -40,9 +56,8 @@ fn export_table_optimization_is_dark_by_default() {
     let _guard = FLAG_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let old_syntax = nux_luau_common::FFlag::LuauExportValueSyntax.get();
-    let old_optimize = nux_luau_common::FFlag::LuauOptimizeExportTable.get();
-    nux_luau_common::FFlag::LuauExportValueSyntax.set(true);
+    let _syntax = ScopedFlag::enter(&nux_luau_common::FFlag::LuauExportValueSyntax, true);
+    let _optimize = ScopedFlag::enter(&nux_luau_common::FFlag::LuauOptimizeExportTable, false);
 
     let compile = |optimize: bool| {
         nux_luau_common::FFlag::LuauOptimizeExportTable.set(optimize);
@@ -50,20 +65,16 @@ fn export_table_optimization_is_dark_by_default() {
         bytecode.set_dump_flags(BytecodeBuilder::DUMP_CODE);
         compile_or_throw_bytecode_builder_string_compile_options_parse_options(
             &mut bytecode,
-            &String::from("export local x = 5"),
+            "export local x = 5",
             &CompileOptions::default(),
             &ParseOptions::default(),
-        );
+        )
+        .expect("export path should compile");
         bytecode.dump_everything()
     };
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (compile(false), compile(true))
-    }));
-
-    nux_luau_common::FFlag::LuauExportValueSyntax.set(old_syntax);
-    nux_luau_common::FFlag::LuauOptimizeExportTable.set(old_optimize);
-    let (legacy, optimized) = result.expect("both export paths should compile");
+    let legacy = compile(false);
+    let optimized = compile(true);
     assert!(legacy.contains("NEWTABLE"));
     assert!(optimized.contains("DUPTABLE"));
 }

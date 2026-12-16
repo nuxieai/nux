@@ -32,25 +32,208 @@ use crate::records::temp_vector::TempVector;
 use crate::rtti::AstNodeClass;
 
 impl Parser {
-    pub fn parse_simple_type(
+    #[inline(never)]
+    fn parse_simple_type_typeof(
         &mut self,
-        allow_pack: bool,
-        in_declaration_context: bool,
-    ) -> AstTypeOrPack {
-        self.increment_recursion_counter("type annotation");
+        start: Location,
+    ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
+        let typeof_begin = *self.lexer.current();
+        let open_paren_found = self.expect_and_consume_char('(', "typeof type")?;
 
-        let start = self.lexer.current().location;
+        let expr = self.parse_expr_i32(0)?;
 
-        let mut attributes = AstArray {
+        let end = self.lexer.current().location;
+        let close_paren_found = self.expect_match_and_consume(
+            ')',
+            &crate::records::match_lexeme::MatchLexeme::new(&typeof_begin),
+            false,
+        )?;
+
+        let node = self.alloc(AstTypeTypeof::new(
+            Location::new(start.begin, end.end),
+            expr,
+        )) as *mut AstType;
+        if self.options.store_cst_data {
+            let cst_node = self.alloc(CstTypeTypeof::new(
+                if open_paren_found {
+                    typeof_begin.location.begin
+                } else {
+                    Position::missing()
+                },
+                if close_paren_found {
+                    end.begin
+                } else {
+                    Position::missing()
+                },
+            ));
+            self.cst_node_map
+                .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+        }
+        Ok(AstTypeOrPack {
+            r#type: node,
+            type_pack: core::ptr::null_mut(),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_simple_type_name_with_cst(
+        &mut self,
+        start: Location,
+        prefix: Option<AstName>,
+        prefix_point_position: Position,
+        prefix_location: Option<Location>,
+        prefix_local: *mut crate::records::ast_local::AstLocal,
+        name: Name,
+    ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
+        let mut has_parameters = false;
+        let mut parameters = AstArray {
             data: core::ptr::null_mut(),
             size: 0,
         };
+        let mut parameters_opening_position = Position::missing();
+        let mut parameters_comma_positions = TempVector::new(&mut self.scratch_position);
+        let mut parameters_closing_position = Position::missing();
 
-        if self.lexer.current().r#type == Type::Attribute
-            || self.lexer.current().r#type == Type::AttributeOpen
-        {
+        if self.lexer.current().r#type == Type::Less {
+            has_parameters = true;
+            parameters = self.parse_type_params(
+                Some(&mut parameters_opening_position),
+                Some(&mut parameters_comma_positions),
+                Some(&mut parameters_closing_position),
+            )?;
+        }
+
+        let end = *self.lexer.previous_location();
+
+        let node = self.alloc(AstTypeReference::new(
+            Location::new(start.begin, end.end),
+            prefix,
+            name.name,
+            prefix_location,
+            name.location,
+            has_parameters,
+            parameters,
+            prefix_local,
+        )) as *mut AstType;
+        let cst_node = {
+            let __alloc_val = CstTypeReference::new(
+                prefix_point_position,
+                parameters_opening_position,
+                self.copy_temp_vector_t(&parameters_comma_positions),
+                parameters_closing_position,
+            );
+            self.alloc(__alloc_val)
+        };
+        self.cst_node_map
+            .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
+        Ok(AstTypeOrPack {
+            r#type: node,
+            type_pack: core::ptr::null_mut(),
+        })
+    }
+
+    #[inline(never)]
+    fn report_unexpected_dot3_after_type_name(
+        &mut self,
+    ) -> Result<(), crate::records::parser::ParseAbort> {
+        self.report(
+            self.lexer.current().location,
+            format_args!(
+                "Unexpected '...' after type name; type pack is not allowed in this context"
+            ),
+        )?;
+        self.next_lexeme();
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn parse_simple_type_name(
+        &mut self,
+    ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
+        let start = self.lexer.current().location;
+        let mut prefix: Option<AstName> = None;
+        let mut prefix_point_position = Position::missing();
+        let mut prefix_location: Option<Location> = None;
+        let mut prefix_local = core::ptr::null_mut();
+        let mut name = self.parse_name("type name")?;
+
+        if self.lexer.current().r#type == Type(b'.' as i32) {
+            prefix_point_position = self.lexer.current().location.begin;
+            self.next_lexeme();
+
+            prefix = Some(name.name);
+            prefix_location = Some(name.location);
+
+            if nux_luau_common::FFlag::LuauTrackPrefixLocal.get() {
+                prefix_local = self
+                    .local_map
+                    .find(&name.name)
+                    .copied()
+                    .filter(|local| !local.is_null())
+                    .unwrap_or(core::ptr::null_mut());
+            }
+
+            name = self.parse_index_name("field name", &prefix_point_position)?;
+        } else if self.lexer.current().r#type == Type::Dot3 {
+            self.report_unexpected_dot3_after_type_name()?;
+        } else if name.name.operator_eq_c_char(c"typeof".as_ptr()) {
+            return self.parse_simple_type_typeof(start);
+        }
+
+        if self.options.store_cst_data {
+            return self.parse_simple_type_name_with_cst(
+                start,
+                prefix,
+                prefix_point_position,
+                prefix_location,
+                prefix_local,
+                name,
+            );
+        }
+
+        let mut has_parameters = false;
+        let mut parameters = AstArray {
+            data: core::ptr::null_mut(),
+            size: 0,
+        };
+        if self.lexer.current().r#type == Type::Less {
+            has_parameters = true;
+            parameters = self.parse_type_params(None, None, None)?;
+        }
+
+        let end = *self.lexer.previous_location();
+
+        let node = self.alloc(AstTypeReference::new(
+            Location::new(start.begin, end.end),
+            prefix,
+            name.name,
+            prefix_location,
+            name.location,
+            has_parameters,
+            parameters,
+            prefix_local,
+        )) as *mut AstType;
+        Ok(AstTypeOrPack {
+            r#type: node,
+            type_pack: core::ptr::null_mut(),
+        })
+    }
+
+    /// Cold/non-recursive simple-type arms kept out-of-line so recursive type
+    /// parsing (`parse_type_bool -> parse_simple_type -> parse_table_type /
+    /// parse_function_type`) keeps a minimal stack frame in debug/WASM builds.
+    #[inline(never)]
+    fn parse_simple_type_other(
+        &mut self,
+        allow_pack: bool,
+        in_declaration_context: bool,
+    ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
+        let start = self.lexer.current().location;
+        let ty = self.lexer.current().r#type;
+
+        if ty == Type::Attribute || ty == Type::AttributeOpen {
             if !in_declaration_context {
-                return AstTypeOrPack {
+                return Ok(AstTypeOrPack {
                     r#type: self.report_type_error(
                         start,
                         AstArray {
@@ -58,17 +241,17 @@ impl Parser {
                             size: 0,
                         },
                         format_args!("attributes are not allowed in declaration context"),
-                    ) as *mut AstType,
+                    )? as *mut AstType,
                     type_pack: core::ptr::null_mut(),
-                };
+                });
             } else {
-                attributes = Parser::parse_attributes(self, core::ptr::null_mut());
+                let attributes = Parser::parse_attributes(self, core::ptr::null_mut())?;
                 return self.parse_function_type(allow_pack, &attributes);
             }
-        } else if self.lexer.current().r#type == Type::ReservedNil {
+        } else if ty == Type::ReservedNil {
             self.next_lexeme();
-            let node = unsafe {
-                (*self.allocator).alloc(AstTypeReference::new(
+            let node = {
+                let __alloc_val = AstTypeReference::new(
                     start,
                     None,
                     self.name_nil,
@@ -80,31 +263,26 @@ impl Parser {
                         size: 0,
                     },
                     core::ptr::null_mut(),
-                )) as *mut AstType
+                );
+                self.alloc(__alloc_val) as *mut AstType
             };
-            return AstTypeOrPack {
+            return Ok(AstTypeOrPack {
                 r#type: node,
                 type_pack: core::ptr::null_mut(),
-            };
-        } else if self.lexer.current().r#type == Type::ReservedTrue {
+            });
+        } else if ty == Type::ReservedTrue {
             self.next_lexeme();
-            return AstTypeOrPack {
-                r#type: unsafe {
-                    (*self.allocator).alloc(AstTypeSingletonBool::new(start, true)) as *mut AstType
-                },
+            return Ok(AstTypeOrPack {
+                r#type: self.alloc(AstTypeSingletonBool::new(start, true)) as *mut AstType,
                 type_pack: core::ptr::null_mut(),
-            };
-        } else if self.lexer.current().r#type == Type::ReservedFalse {
+            });
+        } else if ty == Type::ReservedFalse {
             self.next_lexeme();
-            return AstTypeOrPack {
-                r#type: unsafe {
-                    (*self.allocator).alloc(AstTypeSingletonBool::new(start, false)) as *mut AstType
-                },
+            return Ok(AstTypeOrPack {
+                r#type: self.alloc(AstTypeSingletonBool::new(start, false)) as *mut AstType,
                 type_pack: core::ptr::null_mut(),
-            };
-        } else if self.lexer.current().r#type == Type::RawString
-            || self.lexer.current().r#type == Type::QuotedString
-        {
+            });
+        } else if ty == Type::RawString || ty == Type::QuotedString {
             let mut style = crate::enums::quote_style_cst::QuoteStyle::QuotedDouble;
             let mut block_depth: u32 = 0;
             if self.options.store_cst_data {
@@ -123,27 +301,22 @@ impl Parser {
             } else {
                 None
             }) {
-                let node = unsafe {
-                    (*self.allocator).alloc(AstTypeSingletonString::new(start, value))
-                        as *mut AstType
-                };
+                let node = self.alloc(AstTypeSingletonString::new(start, value)) as *mut AstType;
                 if self.options.store_cst_data {
-                    let cst_node = unsafe {
-                        (*self.allocator).alloc(CstTypeSingletonString::new(
-                            original_string,
-                            style,
-                            block_depth,
-                        ))
-                    };
+                    let cst_node = self.alloc(CstTypeSingletonString::new(
+                        original_string,
+                        style,
+                        block_depth,
+                    ));
                     self.cst_node_map
                         .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
                 }
-                return AstTypeOrPack {
+                return Ok(AstTypeOrPack {
                     r#type: node,
                     type_pack: core::ptr::null_mut(),
-                };
+                });
             } else {
-                return AstTypeOrPack {
+                return Ok(AstTypeOrPack {
                     r#type: self.report_type_error(
                         start,
                         AstArray {
@@ -151,15 +324,13 @@ impl Parser {
                             size: 0,
                         },
                         format_args!("String literal contains malformed escape sequence"),
-                    ) as *mut AstType,
+                    )? as *mut AstType,
                     type_pack: core::ptr::null_mut(),
-                };
+                });
             }
-        } else if self.lexer.current().r#type == Type::InterpStringBegin
-            || self.lexer.current().r#type == Type::InterpStringSimple
-        {
-            self.parse_interp_string();
-            return AstTypeOrPack {
+        } else if ty == Type::InterpStringBegin || ty == Type::InterpStringSimple {
+            self.parse_interp_string()?;
+            return Ok(AstTypeOrPack {
                 r#type: self.report_type_error(
                     start,
                     AstArray {
@@ -167,12 +338,12 @@ impl Parser {
                         size: 0,
                     },
                     format_args!("Interpolated string literals cannot be used as types"),
-                ) as *mut AstType,
+                )? as *mut AstType,
                 type_pack: core::ptr::null_mut(),
-            };
-        } else if self.lexer.current().r#type == Type::BrokenString {
+            });
+        } else if ty == Type::BrokenString {
             self.next_lexeme();
-            return AstTypeOrPack {
+            return Ok(AstTypeOrPack {
                 r#type: self.report_type_error(
                     start,
                     AstArray {
@@ -180,153 +351,13 @@ impl Parser {
                         size: 0,
                     },
                     format_args!("Malformed string; did you forget to finish it?"),
-                ) as *mut AstType,
+                )? as *mut AstType,
                 type_pack: core::ptr::null_mut(),
-            };
-        } else if self.lexer.current().r#type == Type::Name {
-            let mut prefix: Option<AstName> = None;
-            let mut prefix_point_position = Position::missing();
-            let mut prefix_location: Option<Location> = None;
-            let mut prefix_local = core::ptr::null_mut();
-            let mut name = self.parse_name("type name");
-
-            if self.lexer.current().r#type == Type(b'.' as i32) {
-                prefix_point_position = self.lexer.current().location.begin;
-                self.next_lexeme();
-
-                prefix = Some(name.name);
-                prefix_location = Some(name.location);
-
-                if nux_luau_common::FFlag::LuauTrackPrefixLocal.get() {
-                    prefix_local = self
-                        .local_map
-                        .find(&name.name)
-                        .copied()
-                        .filter(|local| !local.is_null())
-                        .unwrap_or(core::ptr::null_mut());
-                }
-
-                name = self.parse_index_name("field name", &prefix_point_position);
-            } else if self.lexer.current().r#type == Type::Dot3 {
-                self.report(
-                    self.lexer.current().location,
-                    format_args!("Unexpected '...' after type name; type pack is not allowed in this context"),
-                );
-                self.next_lexeme();
-            } else if name.name.operator_eq_c_char(c"typeof".as_ptr()) {
-                let typeof_begin = *self.lexer.current();
-                let open_paren_found = self.expect_and_consume_char('(', "typeof type");
-
-                let expr = self.parse_expr_i32(0);
-
-                let mut end = self.lexer.current().location;
-                let close_paren_found = self.expect_match_and_consume(
-                    ')',
-                    &crate::records::match_lexeme::MatchLexeme::new(&typeof_begin),
-                    false,
-                );
-
-                let node = unsafe {
-                    (*self.allocator).alloc(AstTypeTypeof::new(
-                        Location::new(start.begin, end.end),
-                        expr,
-                    )) as *mut AstType
-                };
-                if self.options.store_cst_data {
-                    let cst_node = unsafe {
-                        (*self.allocator).alloc(CstTypeTypeof::new(
-                            if open_paren_found {
-                                typeof_begin.location.begin
-                            } else {
-                                Position::missing()
-                            },
-                            if close_paren_found {
-                                end.begin
-                            } else {
-                                Position::missing()
-                            },
-                        ))
-                    };
-                    self.cst_node_map
-                        .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
-                }
-                return AstTypeOrPack {
-                    r#type: node,
-                    type_pack: core::ptr::null_mut(),
-                };
-            }
-
-            let mut has_parameters = false;
-            let mut parameters = AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            };
-            let mut parameters_opening_position = Position::missing();
-            let mut parameters_comma_positions = TempVector::new(&mut self.scratch_position);
-            let mut parameters_closing_position = Position::missing();
-
-            if self.lexer.current().r#type == Type::Less {
-                has_parameters = true;
-                if self.options.store_cst_data {
-                    parameters = self.parse_type_params(
-                        Some(&mut parameters_opening_position),
-                        Some(&mut parameters_comma_positions),
-                        Some(&mut parameters_closing_position),
-                    );
-                } else {
-                    parameters = self.parse_type_params(None, None, None);
-                }
-            }
-
-            let end = *self.lexer.previous_location();
-
-            let node = unsafe {
-                (*self.allocator).alloc(AstTypeReference::new(
-                    Location::new(start.begin, end.end),
-                    prefix,
-                    name.name,
-                    prefix_location,
-                    name.location,
-                    has_parameters,
-                    parameters,
-                    prefix_local,
-                )) as *mut AstType
-            };
-            if self.options.store_cst_data {
-                let cst_node = unsafe {
-                    (*self.allocator).alloc(CstTypeReference::new(
-                        prefix_point_position,
-                        parameters_opening_position,
-                        self.copy_temp_vector_t(&parameters_comma_positions),
-                        parameters_closing_position,
-                    ))
-                };
-                self.cst_node_map
-                    .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
-            }
-            return AstTypeOrPack {
-                r#type: node,
-                type_pack: core::ptr::null_mut(),
-            };
-        } else if self.lexer.current().r#type == Type(b'{' as i32) {
-            return AstTypeOrPack {
-                r#type: self.parse_table_type(in_declaration_context),
-                type_pack: core::ptr::null_mut(),
-            };
-        } else if self.lexer.current().r#type == Type('(' as i32)
-            || self.lexer.current().r#type == Type::Less
-        {
-            return self.parse_function_type(
-                allow_pack,
-                &AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
-            );
-        } else if self.lexer.current().r#type == Type::ReservedFunction {
+            });
+        } else if ty == Type::ReservedFunction {
             self.next_lexeme();
 
-            return AstTypeOrPack {
+            return Ok(AstTypeOrPack {
                 r#type: self.report_type_error(
                     start,
                     AstArray {
@@ -336,22 +367,49 @@ impl Parser {
                     format_args!(
                         "Using 'function' as a type annotation is not supported, consider replacing with a function type annotation e.g. '(...any) -> ...any'"
                     ),
-                ) as *mut AstType,
+                )? as *mut AstType,
                 type_pack: core::ptr::null_mut(),
-            };
+            });
         }
 
         // For a missing type annotation, capture 'space' between last token and the next one
         let ast_error_location = Location::new(self.lexer.previous_location().end, start.begin);
         // The parse error includes the next lexeme to make it easier to display where the error is.
         let parse_error_location = Location::new(self.lexer.previous_location().end, start.end);
-        AstTypeOrPack {
+        Ok(AstTypeOrPack {
             r#type: self.report_missing_type_error(
                 parse_error_location,
                 ast_error_location,
                 format_args!("Expected type, got {}", self.lexer.current().to_string()),
-            ) as *mut AstType,
+            )? as *mut AstType,
             type_pack: core::ptr::null_mut(),
+        })
+    }
+
+    pub fn parse_simple_type(
+        &mut self,
+        allow_pack: bool,
+        in_declaration_context: bool,
+    ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
+        self.increment_recursion_counter("type annotation")?;
+
+        let ty = self.lexer.current().r#type;
+        if ty == Type(b'{' as i32) {
+            return Ok(AstTypeOrPack {
+                r#type: self.parse_table_type(in_declaration_context)?,
+                type_pack: core::ptr::null_mut(),
+            });
         }
+        if ty == Type('(' as i32) || ty == Type::Less {
+            let empty_attrs = AstArray {
+                data: core::ptr::null_mut(),
+                size: 0,
+            };
+            return self.parse_function_type(allow_pack, &empty_attrs);
+        }
+        if ty == Type::Name {
+            return self.parse_simple_type_name();
+        }
+        self.parse_simple_type_other(allow_pack, in_declaration_context)
     }
 }

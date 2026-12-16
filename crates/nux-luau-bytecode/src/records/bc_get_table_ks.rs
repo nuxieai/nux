@@ -18,9 +18,9 @@ pub struct BcGetTableKS<'a, T = VmConst> {
 }
 
 impl<'a, T> BcGetTableKS<'a, T> {
-    pub fn from(graph: *mut BcFunction, inst: BcRef<'a, BcInst>) -> Self {
+    pub fn from(graph: &'a mut BcFunction, op: BcOp) -> Self {
         Self {
-            base: BcInstHelper::new(unsafe { &mut *graph }, inst),
+            base: BcInstHelper::new(graph, op),
             _marker: PhantomData,
         }
     }

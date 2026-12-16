@@ -13,11 +13,11 @@ impl Lexer {
         let current_lexeme = self.lexeme;
         let current_prev_location = self.prev_location;
         let current_brace_stack_size = self.brace_stack.len();
-        let current_brace_type = if self.brace_stack.is_empty() {
-            BraceType::Normal
-        } else {
-            *self.brace_stack.last().unwrap()
-        };
+        let current_brace_type = self
+            .brace_stack
+            .last()
+            .copied()
+            .unwrap_or(BraceType::Normal);
 
         let result = *self.next();
 

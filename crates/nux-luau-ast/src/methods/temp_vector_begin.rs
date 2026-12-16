@@ -2,7 +2,7 @@ use crate::records::temp_vector::TempVector;
 
 impl<'a, T> TempVector<'a, T> {
     pub fn begin(&self) -> core::slice::Iter<'_, T> {
-        unsafe { (&*self.storage)[self.offset..].iter() }
+        unsafe { (&*self.storage).get(self.offset..).unwrap_or(&[]).iter() }
     }
 }
 

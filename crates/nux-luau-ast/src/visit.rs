@@ -88,8 +88,8 @@ pub unsafe fn ast_node_visit(
 // per concrete node type; each downcast is sound for the same reason as
 // `ast_node_as` (standard-layout, base at offset 0).
 //
-// # Safety
-// `node` must be null or point to a live AST node.
+/// # Safety
+/// `node` must be null or point to a live AST node.
 pub unsafe fn dispatch_node(
     node: *mut crate::records::ast_node::AstNode,
     visitor: &mut dyn AstVisitor,

@@ -15,7 +15,56 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 const K_PARSE_NAME_ERROR: &str = "%error-id%";
 
 impl Parser {
-    pub fn new(
+    /// Allocate a value in this parser's arena.
+    ///
+    /// Sound because `Parser::new` / `Parser::new_bytes` are `pub(crate)` and only
+    /// constructed inside `Parser::parse_bytes` / `Parser::run_parse` with a valid
+    /// `&mut Allocator` that outlives the `Parser`; the short-lived `&mut Allocator`
+    /// created here never overlaps `self.lexer`'s `AstNameTable` accesses.
+    #[inline]
+    pub(crate) fn alloc<T>(&mut self, value: T) -> *mut T {
+        unsafe { (*self.allocator).alloc(value) }
+    }
+
+    #[inline]
+    pub(crate) fn allocate(&mut self, size: usize) -> *mut u8 {
+        unsafe { (*self.allocator).allocate(size) }
+    }
+
+    #[inline]
+    pub(crate) fn push_match_recovery_stop(&mut self, token: usize) {
+        if let Some(slot) = self.match_recovery_stop_on_token.get_mut(token) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop_match_recovery_stop(&mut self, token: usize) {
+        if let Some(slot) = self.match_recovery_stop_on_token.get_mut(token) {
+            *slot = slot.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inc_loop_depth(&mut self) {
+        if let Some(func) = self.function_stack.last_mut() {
+            func.loop_depth = func.loop_depth.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dec_loop_depth(&mut self) {
+        if let Some(func) = self.function_stack.last_mut() {
+            func.loop_depth = func.loop_depth.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current_loop_depth(&self) -> u32 {
+        self.function_stack.last().map_or(0, |f| f.loop_depth)
+    }
+
+    pub(crate) fn new(
         buffer: &str,
         names: &mut AstNameTable,
         allocator: *mut Allocator,
@@ -28,7 +77,7 @@ impl Parser {
     /// `const char*` and a length, so a source need not be UTF-8 (string
     /// literals may hold any byte); the lexer reads the same pointer and
     /// length either way.
-    pub fn new_bytes(
+    pub(crate) fn new_bytes(
         buffer: &[u8],
         names: &mut AstNameTable,
         allocator: *mut Allocator,
@@ -111,8 +160,18 @@ impl Parser {
         parser.name_error = names.get_or_add_c_str(c"%error-id%".as_ptr());
         parser.name_nil = names.get_or_add_c_str(c"nil".as_ptr());
 
-        parser.match_recovery_stop_on_token[Type::ReservedEnd.0 as usize] = 0;
-        parser.match_recovery_stop_on_token[Type::Eof.0 as usize] = 1;
+        if let Some(slot) = parser
+            .match_recovery_stop_on_token
+            .get_mut(Type::ReservedEnd.0 as usize)
+        {
+            *slot = 0;
+        }
+        if let Some(slot) = parser
+            .match_recovery_stop_on_token
+            .get_mut(Type::Eof.0 as usize)
+        {
+            *slot = 1;
+        }
 
         parser.lexer.set_skip_comments(true);
 

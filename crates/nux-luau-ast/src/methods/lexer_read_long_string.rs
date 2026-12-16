@@ -27,14 +27,14 @@ impl Lexer {
                     LUAU_ASSERT!(self.peekch() == ']');
                     self.consume(); // skip (second) ]
 
-                    let end_offset = self.offset - sep as u32 - 2;
+                    let end_offset = self.offset.saturating_sub(sep as u32).saturating_sub(2);
                     LUAU_ASSERT!(end_offset >= start_offset);
 
                     return Lexeme::with_data(
                         Location::new(*start, self.position()),
                         ok,
                         unsafe { self.buffer.add(start_offset as usize) },
-                        (end_offset - start_offset) as usize,
+                        end_offset.saturating_sub(start_offset) as usize,
                     );
                 }
             } else {

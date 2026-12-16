@@ -1,15 +1,10 @@
 #[allow(unused_macros)]
 macro_rules! VREGRANGE {
     ($v:expr, $count:expr, $func:expr) => {
-        LUAU_ASSERT!(
-            (($v as i32)
-                + (if ($count as i32) < 0 {
-                    0
-                } else {
-                    $count as i32
-                })) as u32
-                <= ($func.maxstacksize as u32)
-        )
+        LUAU_ASSERT!({
+            let count = ($count as i32).max(0) as u32;
+            ($v as u32).saturating_add(count) <= ($func.maxstacksize as u32)
+        })
     };
 }
 

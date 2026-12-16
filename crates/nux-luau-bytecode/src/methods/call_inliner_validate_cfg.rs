@@ -16,7 +16,9 @@ impl<'a> CallInliner<'a> {
                         return false;
                     }
 
-                    let other = &self.caller.blocks[edge.target.index as usize];
+                    let Some(other) = self.caller.blocks.get(edge.target.index as usize) else {
+                        return false;
+                    };
 
                     if (other.flags & BcBlockFlag::Dead as u8) != 0 {
                         return false;
@@ -35,7 +37,9 @@ impl<'a> CallInliner<'a> {
             };
 
         for i in 0..self.caller.blocks.len() {
-            let block = &self.caller.blocks[i];
+            let Some(block) = self.caller.blocks.get(i) else {
+                return false;
+            };
 
             if (block.flags & BcBlockFlag::Dead as u8) != 0 {
                 continue;

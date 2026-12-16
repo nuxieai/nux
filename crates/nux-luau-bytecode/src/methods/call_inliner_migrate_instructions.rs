@@ -1,24 +1,29 @@
 use crate::enums::bc_op_kind::BcOpKind;
-use crate::records::bc_inst::BcInst;
+use crate::records::bc_call_fb::BcCallFB;
+use crate::records::bc_function::VmConst;
 use crate::records::bc_op::BcOp;
-use crate::records::bc_ref::BcRef;
 use crate::records::call_inliner::CallInliner;
-use crate::type_aliases::bc_ops::BcOps;
-
 use alloc::vec::Vec;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a> CallInliner<'a> {
     pub fn migrate_instructions(&mut self) {
-        let call_line = self.call.base.operator_deref().line;
-        for i in 0..self.target.instructions.len() as u32 {
+        let call_line = self
+            .caller
+            .instructions
+            .get(self.call_op.index as usize)
+            .map(|inst| inst.line)
+            .unwrap_or(0);
+        let target_insts_len = self.target.instructions.len() as u32;
+        for i in 0..target_insts_len {
             let target_insn_op = BcOp::bc_op_bc_op_kind_u32(BcOpKind::Inst, i);
-            let caller_insn_op =
-                BcOp::bc_op_bc_op_kind_u32(BcOpKind::Inst, self.caller_inst_size_before_inline + i);
-            let target_inst_data = {
-                let target_inst = self.target.inst(target_insn_op);
-                target_inst.operator_deref().clone()
+            let caller_insn_op = BcOp::bc_op_bc_op_kind_u32(
+                BcOpKind::Inst,
+                self.caller_inst_size_before_inline.saturating_add(i),
+            );
+            let Some(target_inst_data) = self.target.instructions.get(i as usize).cloned() else {
+                break;
             };
             let target_ops: Vec<BcOp> = target_inst_data.ops.iter().copied().collect();
             let target_reg = self.target.regs.get(&target_insn_op).copied();
@@ -27,13 +32,16 @@ impl<'a> CallInliner<'a> {
                 | LuauOpcode::LOP_RETURN
                 | LuauOpcode::LOP_CALLFB
                 | LuauOpcode::LOP_CALL => {
-                    let imm_op =
-                        target_inst_data.ops[if target_inst_data.op == LuauOpcode::LOP_SETLIST {
-                            1
-                        } else {
-                            0
-                        }];
-                    self.target.immediates[imm_op.index as usize].value.as_int() < 0
+                    let imm_idx = if target_inst_data.op == LuauOpcode::LOP_SETLIST {
+                        1
+                    } else {
+                        0
+                    };
+                    target_inst_data
+                        .ops
+                        .get(imm_idx)
+                        .and_then(|imm_op| self.target.immediates.get(imm_op.index as usize))
+                        .is_some_and(|imm| imm.value.as_int() < 0)
                 }
                 _ => false,
             };
@@ -48,15 +56,26 @@ impl<'a> CallInliner<'a> {
             LUAU_ASSERT!(target_inst_data.block.kind == BcOpKind::Block);
             let mapped_block = BcOp::bc_op_bc_op_kind_u32(
                 BcOpKind::Block,
-                self.caller_blocks_size_before_inline + target_inst_data.block.index,
+                self.caller_blocks_size_before_inline
+                    .saturating_add(target_inst_data.block.index),
             );
-            self.caller.instructions[caller_insn_op.index as usize].op = target_inst_data.op;
-            self.caller.instructions[caller_insn_op.index as usize].block = mapped_block;
-            self.caller.instructions[caller_insn_op.index as usize].line = call_line;
+            if let Some(inst) = self
+                .caller
+                .instructions
+                .get_mut(caller_insn_op.index as usize)
+            {
+                inst.op = target_inst_data.op;
+                inst.block = mapped_block;
+                inst.line = call_line;
+            }
 
-            let last = *target_ops.last().unwrap();
+            let last = target_ops.last().copied().unwrap_or_default();
             let last_is_get_var_arg = last.kind == BcOpKind::Inst
-                && self.target.instructions[last.index as usize].op == LuauOpcode::LOP_GETVARARGS;
+                && self
+                    .target
+                    .instructions
+                    .get(last.index as usize)
+                    .is_some_and(|inst| inst.op == LuauOpcode::LOP_GETVARARGS);
 
             if self.target.is_vararg && is_multi_consumer && last_is_get_var_arg {
                 for inp in target_ops {
@@ -65,18 +84,14 @@ impl<'a> CallInliner<'a> {
                         self.caller.add_use_inst(caller_insn_op, mapped);
                     } else {
                         LUAU_ASSERT!(self.var_arg_moves.contains_key(&inp));
-                        let moves = self.var_arg_moves.get(&inp).unwrap().clone();
-                        for move_op in moves {
-                            self.caller.add_use_inst(caller_insn_op, move_op);
+                        if let Some(moves) = self.var_arg_moves.get(&inp).cloned() {
+                            for move_op in moves {
+                                self.caller.add_use_inst(caller_insn_op, move_op);
+                            }
                         }
                     }
                 }
-                let instructions = &self.caller.instructions as *const Vec<BcInst>;
-                let mut caller_inst = BcRef {
-                    vec: unsafe { &*instructions },
-                    op: caller_insn_op,
-                };
-                self.make_fixed_consumer(&mut caller_inst);
+                self.make_fixed_consumer(caller_insn_op);
             } else {
                 for inp in target_ops {
                     let mapped = self.map_to_caller_op(inp);
@@ -89,13 +104,13 @@ impl<'a> CallInliner<'a> {
                 self.caller.regs.insert(caller_insn_op, mapped_reg);
             }
 
-            if self.caller.instructions[caller_insn_op.index as usize].op == LuauOpcode::LOP_CALLFB
+            if self
+                .caller
+                .instructions
+                .get(caller_insn_op.index as usize)
+                .is_some_and(|inst| inst.op == LuauOpcode::LOP_CALLFB)
             {
-                let caller_ptr: *mut crate::records::bc_function::BcFunction = self.caller;
-                let inst_ref = unsafe { (&*caller_ptr).inst(caller_insn_op) };
-                let mut fb_call = crate::records::bc_call_fb::BcCallFB::<
-                    crate::records::bc_function::VmConst,
-                >::from(caller_ptr, inst_ref);
+                let mut fb_call = BcCallFB::<VmConst>::from(self.caller, caller_insn_op);
                 let fb_slot = fb_call.fb_slot();
                 if fb_slot != -1 {
                     fb_call.set_fb_slot((fb_slot as u32).wrapping_add(self.caller_fb_vec_size));

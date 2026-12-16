@@ -40,9 +40,13 @@ const EXPLICITLY_DISALLOWED_METAMETHODS: &[&str] =
     &["__index", "__newindex", "__mode", "__metatable", "__type"];
 
 impl Parser {
-    pub fn parse_class_stat(&mut self, start: &Location, exported: bool) -> *mut AstStat {
+    pub fn parse_class_stat(
+        &mut self,
+        start: &Location,
+        exported: bool,
+    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         nux_luau_common::LUAU_ASSERT!(FFlag::DebugLuauUserDefinedClasses.get());
-        let name_opt = self.parse_name_opt("type name");
+        let name_opt = self.parse_name_opt("type name")?;
 
         let name = name_opt.unwrap_or_else(|| Name {
             name: self.name_error,
@@ -50,7 +54,7 @@ impl Parser {
         });
 
         let name_local = unsafe {
-            let function_depth = self.function_stack.len() - 1;
+            let function_depth = self.function_stack.len().saturating_sub(1);
             let loop_depth = self
                 .function_stack
                 .last()
@@ -72,7 +76,7 @@ impl Parser {
                 .operator_eq_c_char(c"extends".as_ptr())
         {
             self.next_lexeme();
-            super_ = self.parse_class_ref_expr();
+            super_ = self.parse_class_ref_expr()?;
         }
 
         let mut declarations = TempVector::new(&mut self.scratch_class_declarations);
@@ -94,11 +98,9 @@ impl Parser {
 
             if qualifier_location.is_some() && self.lexer.current().r#type != Type::ReservedFunction
             {
-                let prop_name_opt = self.parse_name_opt("class property name");
-                if prop_name_opt.is_none() {
+                let Some(prop_name) = self.parse_name_opt("class property name")? else {
                     continue;
-                }
-                let prop_name = prop_name_opt.unwrap();
+                };
 
                 let mut prop_type: *mut AstType = core::ptr::null_mut();
                 let mut type_colon_location: Option<Location> = None;
@@ -106,7 +108,7 @@ impl Parser {
                 if self.lexer.current().r#type == Type(':' as i32) {
                     type_colon_location = Some(self.lexer.current().location);
                     self.next_lexeme();
-                    prop_type = self.parse_type_bool(false);
+                    prop_type = self.parse_type_bool(false)?;
                 }
 
                 unsafe {
@@ -117,7 +119,7 @@ impl Parser {
                         self.report_location_c_char_item(
                             prop_name.location,
                             format_args!("Class properties cannot start with '__'"),
-                        );
+                        )?;
                     }
                 }
 
@@ -129,7 +131,7 @@ impl Parser {
                                 "Duplicate class member '{}'",
                                 core::ffi::CStr::from_ptr(prop_name.name.value).to_string_lossy()
                             ),
-                        );
+                        )?;
                     }
                 } else {
                     class_member_namespace.insert(prop_name.name);
@@ -149,9 +151,9 @@ impl Parser {
                 let match_function = *self.lexer.current();
                 self.next_lexeme();
 
-                let name = self.parse_name("method name");
+                let name = self.parse_name("method name")?;
 
-                self.match_recovery_stop_on_token[Type::ReservedEnd.0 as usize] += 1;
+                self.push_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
                 let (body, _) = self.parse_function_body(
                     false,
@@ -161,9 +163,9 @@ impl Parser {
                     &AstArray::default(),
                     false,
                     core::ptr::null_mut(),
-                );
+                )?;
 
-                self.match_recovery_stop_on_token[Type::ReservedEnd.0 as usize] -= 1;
+                self.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
                 unsafe {
                     if (*body).args.size > 0 {
@@ -174,7 +176,7 @@ impl Parser {
                             self.report_location_c_char_item(
                                 (*(*first_arg).annotation).base.location,
                                 format_args!("The 'self' parameter cannot have a type annotation"),
-                            );
+                            )?;
                         }
                     }
                 }
@@ -189,12 +191,12 @@ impl Parser {
                         self.report_location_c_char_item(
                             name.location,
                             format_args!("Classes cannot define '{}' as a metamethod", name_str),
-                        );
+                        )?;
                     } else if !ALLOWED_METAMETHODS.contains(&name_str) {
                         self.report_location_c_char_item(
                             name.location,
                             format_args!("Cannot use '{}' as a method name: names starting with '__' are reserved", name_str),
-                        );
+                        )?;
                     }
                 }
 
@@ -206,7 +208,7 @@ impl Parser {
                                 "Duplicate class member '{}'",
                                 core::ffi::CStr::from_ptr(name.name.value).to_string_lossy()
                             ),
-                        );
+                        )?;
                     }
                 } else {
                     class_member_namespace.insert(name.name);
@@ -225,13 +227,13 @@ impl Parser {
                     format_args!(
                         "Only class properties and functions can be declared within a class"
                     ),
-                );
+                )?;
                 self.next_lexeme();
             }
         }
 
         let end = self.lexer.current().location;
-        self.expect_and_consume_type(Type::ReservedEnd, "class");
+        self.expect_and_consume_type(Type::ReservedEnd, "class")?;
         let location = Location::new(start.begin, end.end);
 
         if self.recursion_counter > 1 {
@@ -242,27 +244,25 @@ impl Parser {
                         "Cannot declare class '{}' inside another statement or expression",
                         core::ffi::CStr::from_ptr((*name_local).name.value).to_string_lossy()
                     ),
-                );
+                )?;
             }
         }
 
         let copied_declarations = self.copy_temp_vector_t(&declarations);
-        let cls: *mut AstStatClass = unsafe {
-            (*self.allocator).alloc(AstStatClass::new(
-                location,
-                name_local,
-                super_,
-                copied_declarations,
-                exported,
-            ))
-        };
+        let cls: *mut AstStatClass = self.alloc(AstStatClass::new(
+            location,
+            name_local,
+            super_,
+            copied_declarations,
+            exported,
+        ));
 
         let name_local_name = unsafe { (*name_local).name };
         if self.classes_within_module.contains(&name_local_name) {
             let expressions = self.copy_initializer_list_t(&[]);
             let statements = self.copy_initializer_list_t(&[cls as *mut AstStat]);
             unsafe {
-                return self.report_stat_error(
+                return Ok(self.report_stat_error(
                     (*name_local).location,
                     expressions,
                     statements,
@@ -270,10 +270,10 @@ impl Parser {
                         "A class named '{}' has already been declared in this module",
                         core::ffi::CStr::from_ptr(name_local_name.value).to_string_lossy()
                     ),
-                ) as *mut AstStat;
+                )? as *mut AstStat);
             }
         }
         *self.classes_within_module.get_or_insert(name_local_name) = cls;
-        cls as *mut AstStat
+        Ok(cls as *mut AstStat)
     }
 }

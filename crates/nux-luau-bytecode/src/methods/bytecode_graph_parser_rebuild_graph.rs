@@ -21,7 +21,7 @@ impl<'a> BytecodeGraphParser<'a> {
     pub fn rebuild_graph(
         &mut self,
         code: &[Instruction],
-        lines: &mut Vec<u32>,
+        lines: &[u32],
         pcs: &mut Vec<u32>,
     ) -> bool {
         if validate_instructions(code).is_none() {
@@ -97,12 +97,17 @@ impl<'a> BytecodeGraphParser<'a> {
             self.add_producer(i, BcOp::bc_op_bc_op_kind_u32(BcOpKind::VmReg, i as u32));
         }
 
-        for block_index in 0..self.func.blocks.len() {
-            self.producers[block_index].unsealed_preds =
-                self.func.blocks[block_index].predecessors.len() as u32;
+        for (block_index, block) in self.func.blocks.iter().enumerate() {
+            if let Some(prod) = self.producers.get_mut(block_index) {
+                prod.unsealed_preds = block.predecessors.len() as u32;
+            }
         }
         for block_index in 0..self.func.blocks.len() {
-            if self.producers[block_index].unsealed_preds == 0 {
+            if self
+                .producers
+                .get(block_index)
+                .is_some_and(|prod| prod.unsealed_preds == 0)
+            {
                 self.seal_block(BcOp::bc_op_bc_op_kind_u32(
                     BcOpKind::Block,
                     block_index as u32,
@@ -142,12 +147,14 @@ impl<'a> BytecodeGraphParser<'a> {
                 .append_instruction(node_op);
             let node = node_op;
             self.func.inst_op(node_op).block = self.current_block;
-            if (i as usize) < lines.len() {
-                self.func.inst_op(node_op).line = lines[i as usize];
+            if let Some(&line) = lines.get(i as usize) {
+                self.func.inst_op(node_op).line = line;
             }
             self.func.inst_op(node_op).op = op;
 
-            pcs[i as usize] = node_op.index;
+            if let Some(pc_slot) = pcs.get_mut(i as usize) {
+                *pc_slot = node_op.index;
+            }
 
             let parse_jump = |parser: &mut BytecodeGraphParser,
                               op: LuauOpcode,
@@ -191,22 +198,24 @@ impl<'a> BytecodeGraphParser<'a> {
                     }
                     LuauOpcode::LOP_FORNPREP => {
                         // forg loop protocol: A, A+1, A+2 are used for iteration protocol; A+3, ... are loop variables
-                        parser.add_vm_reg_input(node, LUAU_INSN_A(insn) as u8);
-                        parser.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 1) as u8);
-                        parser.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 2) as u8);
+                        let reg_a = LUAU_INSN_A(insn) as u8;
+                        parser.add_vm_reg_input(node, reg_a);
+                        parser.add_vm_reg_input(node, reg_a.wrapping_add(1));
+                        parser.add_vm_reg_input(node, reg_a.wrapping_add(2));
                         parser.add_jump_input(node, jump_target);
-                        parser.func.regs.insert(node_op, LUAU_INSN_A(insn) as u8);
+                        parser.func.regs.insert(node_op, reg_a);
                         let __proj1 = parser.func.add_proj(node_op, 0);
-                        parser.add_producer(LUAU_INSN_A(insn) as u8, __proj1);
+                        parser.add_producer(reg_a, __proj1);
                         let __proj2 = parser.func.add_proj(node_op, 1);
-                        parser.add_producer((LUAU_INSN_A(insn) + 1) as u8, __proj2);
+                        parser.add_producer(reg_a.wrapping_add(1), __proj2);
                         let __proj3 = parser.func.add_proj(node_op, 2);
-                        parser.add_producer((LUAU_INSN_A(insn) + 2) as u8, __proj3);
+                        parser.add_producer(reg_a.wrapping_add(2), __proj3);
                     }
                     LuauOpcode::LOP_FORNLOOP => {
-                        parser.add_vm_reg_input(node, LUAU_INSN_A(insn) as u8);
-                        parser.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 1) as u8);
-                        parser.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 2) as u8);
+                        let reg_a = LUAU_INSN_A(insn) as u8;
+                        parser.add_vm_reg_input(node, reg_a);
+                        parser.add_vm_reg_input(node, reg_a.wrapping_add(1));
+                        parser.add_vm_reg_input(node, reg_a.wrapping_add(2));
                         parser.add_jump_input(node, jump_target);
                     }
                     _ => {
@@ -277,7 +286,9 @@ impl<'a> BytecodeGraphParser<'a> {
                     let components_count = (aux >> 30) as i32;
                     self.add_imm_input_bc_inst_i32(node, components_count);
                     for component in 0..components_count {
-                        self.add_vm_const_input(node, (aux >> (20 - 10 * component)) & 0x3ff);
+                        let shift = 20i32.saturating_sub(10i32.saturating_mul(component));
+                        let comp = aux.checked_shr(shift as u32).unwrap_or(0) & 0x3ff;
+                        self.add_vm_const_input(node, comp);
                     }
                     self.add_producer(LUAU_INSN_A(insn) as u8, node_op);
                 }
@@ -320,14 +331,14 @@ impl<'a> BytecodeGraphParser<'a> {
 
                 LuauOpcode::LOP_GETTABLEN => {
                     self.add_vm_reg_input(node, LUAU_INSN_B(insn) as u8);
-                    self.add_imm_input_bc_inst_i32(node, (LUAU_INSN_C(insn) + 1) as i32);
+                    self.add_imm_input_bc_inst_i32(node, LUAU_INSN_C(insn).wrapping_add(1) as i32);
                     self.add_producer(LUAU_INSN_A(insn) as u8, node_op);
                 }
 
                 LuauOpcode::LOP_SETTABLEN => {
                     self.add_vm_reg_input(node, LUAU_INSN_A(insn) as u8);
                     self.add_vm_reg_input(node, LUAU_INSN_B(insn) as u8);
-                    self.add_imm_input_bc_inst_i32(node, (LUAU_INSN_C(insn) + 1) as i32);
+                    self.add_imm_input_bc_inst_i32(node, LUAU_INSN_C(insn).wrapping_add(1) as i32);
                 }
 
                 LuauOpcode::LOP_NEWCLOSURE => {
@@ -336,6 +347,7 @@ impl<'a> BytecodeGraphParser<'a> {
                 }
 
                 LuauOpcode::LOP_NAMECALLUDATA | LuauOpcode::LOP_NAMECALL => {
+                    let reg_a = LUAU_INSN_A(insn) as u8;
                     self.add_vm_reg_input(node, LUAU_INSN_B(insn) as u8);
                     self.add_imm_input_bc_inst_i32(node, LUAU_INSN_C(insn) as i32);
                     if op == LuauOpcode::LOP_NAMECALLUDATA {
@@ -344,16 +356,17 @@ impl<'a> BytecodeGraphParser<'a> {
                     } else {
                         self.add_vm_const_input(node, aux);
                     }
-                    self.func.regs.insert(node_op, LUAU_INSN_A(insn) as u8);
+                    self.func.regs.insert(node_op, reg_a);
                     let __proj4 = self.func.add_proj(node_op, 0);
-                    self.add_producer(LUAU_INSN_A(insn) as u8, __proj4);
+                    self.add_producer(reg_a, __proj4);
                     let __proj5 = self.func.add_proj(node_op, 1);
-                    self.add_producer((LUAU_INSN_A(insn) + 1) as u8, __proj5);
+                    self.add_producer(reg_a.wrapping_add(1), __proj5);
                 }
 
                 LuauOpcode::LOP_CALL | LuauOpcode::LOP_CALLFB => {
-                    let nparams = LUAU_INSN_B(insn) as i32 - 1;
-                    let nresults = LUAU_INSN_C(insn) as i32 - 1;
+                    let reg_a = LUAU_INSN_A(insn) as u8;
+                    let nparams = (LUAU_INSN_B(insn) as i32).wrapping_sub(1);
+                    let nresults = (LUAU_INSN_C(insn) as i32).wrapping_sub(1);
                     self.add_imm_input_bc_inst_i32(node, nparams);
                     self.add_imm_input_bc_inst_i32(node, nresults);
                     if op == LuauOpcode::LOP_CALLFB {
@@ -361,19 +374,17 @@ impl<'a> BytecodeGraphParser<'a> {
                     }
 
                     // Call target.
-                    self.add_vm_reg_input(node, LUAU_INSN_A(insn) as u8);
+                    self.add_vm_reg_input(node, reg_a);
                     // Fixed arguments.
                     let mut j = 1i32;
                     while j <= nparams {
-                        self.add_vm_reg_input(node, (LUAU_INSN_A(insn) as i32 + j) as u8);
-                        j += 1;
+                        self.add_vm_reg_input(node, reg_a.wrapping_add(j as u8));
+                        j = j.saturating_add(1);
                     }
 
                     if nparams < 0 {
-                        let producers_up_to_top = self.find_producers_up_to_top(
-                            self.current_block,
-                            (LUAU_INSN_A(insn) + 1) as u8,
-                        );
+                        let producers_up_to_top = self
+                            .find_producers_up_to_top(self.current_block, reg_a.wrapping_add(1));
                         for inp in producers_up_to_top {
                             self.func.add_use_inst(node, inp);
                         }
@@ -382,34 +393,30 @@ impl<'a> BytecodeGraphParser<'a> {
                     if let Some(block_producers) =
                         self.producers.get_mut(self.current_block.index as usize)
                     {
-                        BytecodeGraphParser::apply_call(
-                            block_producers,
-                            node_op,
-                            LUAU_INSN_A(insn) as u8,
-                            nresults,
-                        );
+                        BytecodeGraphParser::apply_call(block_producers, node_op, reg_a, nresults);
                     }
 
-                    self.func.regs.insert(node_op, LUAU_INSN_A(insn) as u8);
+                    self.func.regs.insert(node_op, reg_a);
                     let mut j = 0i32;
                     while j < nresults {
                         let __proj6 = self.func.add_proj(node_op, j as u32);
-                        self.add_producer((LUAU_INSN_A(insn) as i32 + j) as u8, __proj6);
-                        j += 1;
+                        self.add_producer(reg_a.wrapping_add(j as u8), __proj6);
+                        j = j.saturating_add(1);
                     }
                 }
 
                 LuauOpcode::LOP_RETURN => {
-                    let nresults = LUAU_INSN_B(insn) as i32 - 1;
+                    let reg_a = LUAU_INSN_A(insn) as u8;
+                    let nresults = (LUAU_INSN_B(insn) as i32).wrapping_sub(1);
                     self.add_imm_input_bc_inst_i32(node, nresults);
                     let mut j = 0i32;
                     while j < nresults {
-                        self.add_vm_reg_input(node, (LUAU_INSN_A(insn) as i32 + j) as u8);
-                        j += 1;
+                        self.add_vm_reg_input(node, reg_a.wrapping_add(j as u8));
+                        j = j.saturating_add(1);
                     }
                     if nresults < 0 {
-                        let producers_up_to_top = self
-                            .find_producers_up_to_top(self.current_block, LUAU_INSN_A(insn) as u8);
+                        let producers_up_to_top =
+                            self.find_producers_up_to_top(self.current_block, reg_a);
                         for inp in producers_up_to_top {
                             self.func.add_use_inst(node, inp);
                         }
@@ -478,10 +485,8 @@ impl<'a> BytecodeGraphParser<'a> {
 
                 LuauOpcode::LOP_CONCAT => {
                     LUAU_ASSERT!(LUAU_INSN_B(insn) <= LUAU_INSN_C(insn));
-                    let mut param = LUAU_INSN_B(insn);
-                    while param <= LUAU_INSN_C(insn) {
+                    for param in LUAU_INSN_B(insn)..=LUAU_INSN_C(insn) {
                         self.add_vm_reg_input(node, param as u8);
-                        param += 1;
                     }
                     self.add_producer(LUAU_INSN_A(insn) as u8, node_op);
                 }
@@ -503,18 +508,19 @@ impl<'a> BytecodeGraphParser<'a> {
                 }
 
                 LuauOpcode::LOP_SETLIST => {
-                    let count = LUAU_INSN_C(insn) as i32 - 1;
+                    let count = (LUAU_INSN_C(insn) as i32).wrapping_sub(1);
+                    let reg_b = LUAU_INSN_B(insn) as u8;
                     self.add_imm_input_bc_inst_i32(node, aux as i32);
                     self.add_imm_input_bc_inst_i32(node, count);
                     self.add_vm_reg_input(node, LUAU_INSN_A(insn) as u8);
                     let mut param = 0i32;
                     while param < count {
-                        self.add_vm_reg_input(node, (LUAU_INSN_B(insn) as i32 + param) as u8);
-                        param += 1;
+                        self.add_vm_reg_input(node, reg_b.wrapping_add(param as u8));
+                        param = param.saturating_add(1);
                     }
                     if count < 0 {
-                        let producers_up_to_top = self
-                            .find_producers_up_to_top(self.current_block, LUAU_INSN_B(insn) as u8);
+                        let producers_up_to_top =
+                            self.find_producers_up_to_top(self.current_block, reg_b);
                         for inp in producers_up_to_top {
                             self.func.add_use_inst(node, inp);
                         }
@@ -524,9 +530,10 @@ impl<'a> BytecodeGraphParser<'a> {
                 LuauOpcode::LOP_FORGPREP
                 | LuauOpcode::LOP_FORGPREP_NEXT
                 | LuauOpcode::LOP_FORGPREP_INEXT => {
-                    self.add_vm_reg_input(node, LUAU_INSN_A(insn) as u8);
-                    self.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 1) as u8);
-                    self.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 2) as u8);
+                    let reg_a = LUAU_INSN_A(insn) as u8;
+                    self.add_vm_reg_input(node, reg_a);
+                    self.add_vm_reg_input(node, reg_a.wrapping_add(1));
+                    self.add_vm_reg_input(node, reg_a.wrapping_add(2));
                     let loop_insn_pc = get_jump_target(insn, i);
                     self.add_jump_input(node, loop_insn_pc);
                     let Ok(target_pc_usize) = usize::try_from(loop_insn_pc) else {
@@ -542,19 +549,22 @@ impl<'a> BytecodeGraphParser<'a> {
                         return false;
                     };
                     let vars = (loop_aux & 0xFF) as i32;
-                    self.func.regs.insert(node_op, LUAU_INSN_A(insn) as u8);
+                    self.func.regs.insert(node_op, reg_a);
+                    let max_idx = core::cmp::max(vars, 2);
                     let mut idx = 0i32;
-                    while idx <= core::cmp::max(vars, 2) {
-                        let __proj7 = self.func.add_proj(node_op, (2 + idx) as u32);
-                        self.add_producer((LUAU_INSN_A(insn) as i32 + 2 + idx) as u8, __proj7);
-                        idx += 1;
+                    while idx <= max_idx {
+                        let proj_off = 2u32.wrapping_add(idx as u32);
+                        let __proj7 = self.func.add_proj(node_op, proj_off);
+                        self.add_producer(reg_a.wrapping_add(proj_off as u8), __proj7);
+                        idx = idx.saturating_add(1);
                     }
                 }
 
                 LuauOpcode::LOP_FORGLOOP => {
-                    self.add_vm_reg_input(node, LUAU_INSN_A(insn) as u8);
-                    self.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 1) as u8);
-                    self.add_vm_reg_input(node, (LUAU_INSN_A(insn) + 2) as u8);
+                    let reg_a = LUAU_INSN_A(insn) as u8;
+                    self.add_vm_reg_input(node, reg_a);
+                    self.add_vm_reg_input(node, reg_a.wrapping_add(1));
+                    self.add_vm_reg_input(node, reg_a.wrapping_add(2));
                     self.add_imm_input_bc_inst_bool(node, (aux >> 31) != 0);
                     let vars = (aux & 0xFF) as i32;
                     self.add_imm_input_bc_inst_i32(node, vars);
@@ -601,25 +611,28 @@ impl<'a> BytecodeGraphParser<'a> {
                 }
 
                 LuauOpcode::LOP_GETVARARGS => {
+                    let reg_a = LUAU_INSN_A(insn) as u8;
                     self.func.add_use_inst(
                         node,
                         BcOp::bc_op_bc_op_kind_u32(BcOpKind::VmReg, LUAU_INSN_A(insn)),
                     );
-                    let count = LUAU_INSN_B(insn) as i32 - 1;
+                    let count = (LUAU_INSN_B(insn) as i32).wrapping_sub(1);
                     self.add_imm_input_bc_inst_i32(node, count);
-                    self.func.regs.insert(node_op, LUAU_INSN_A(insn) as u8);
+                    self.func.regs.insert(node_op, reg_a);
                     if count < 0 {
-                        let block_producers =
-                            &mut self.producers[self.current_block.index as usize];
-                        block_producers.multiReturn = node_op;
-                        block_producers.multiReturnStart = LUAU_INSN_A(insn) as u8;
-                        block_producers.invalidAfter = 255;
+                        if let Some(block_producers) =
+                            self.producers.get_mut(self.current_block.index as usize)
+                        {
+                            block_producers.multiReturn = node_op;
+                            block_producers.multiReturnStart = reg_a;
+                            block_producers.invalidAfter = 255;
+                        }
                     } else {
                         let mut j = 0i32;
                         while j < count {
                             let __proj8 = self.func.add_proj(node_op, j as u32);
-                            self.add_producer((LUAU_INSN_A(insn) as i32 + j) as u8, __proj8);
-                            j += 1;
+                            self.add_producer(reg_a.wrapping_add(j as u8), __proj8);
+                            j = j.saturating_add(1);
                         }
                     }
                 }

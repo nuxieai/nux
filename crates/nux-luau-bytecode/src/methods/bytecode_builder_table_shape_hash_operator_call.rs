@@ -7,12 +7,17 @@ impl TableShapeHash {
         // FNV-1a inspired hash (note that we feed integers instead of bytes)
         let mut hash: u32 = 2166136261;
 
-        for i in 0..(v.length as usize) {
-            hash ^= v.keys[i] as u32;
+        for (&k, &c) in v
+            .keys
+            .iter()
+            .zip(v.constants.iter())
+            .take(v.length as usize)
+        {
+            hash ^= k as u32;
             hash = hash.wrapping_mul(16777619);
 
             if v.hasConstants {
-                hash ^= v.constants[i] as u32;
+                hash ^= c as u32;
                 hash = hash.wrapping_mul(16777619);
             }
         }

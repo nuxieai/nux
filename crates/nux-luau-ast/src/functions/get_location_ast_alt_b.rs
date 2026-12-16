@@ -7,7 +7,10 @@ pub fn get_location(
     if type_list.types.size > 0 {
         unsafe {
             let first = *type_list.types.data.add(0);
-            let last = *type_list.types.data.add(type_list.types.size - 1);
+            let last = *type_list
+                .types
+                .data
+                .add(type_list.types.size.saturating_sub(1));
 
             result = crate::records::location::Location {
                 begin: (*first).base.location.begin,

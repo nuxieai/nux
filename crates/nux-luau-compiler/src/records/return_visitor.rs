@@ -34,13 +34,13 @@
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 
-#[derive(Debug, Clone, Copy)]
-pub struct ReturnVisitor {
-    pub(crate) self_: *mut Compiler,
+#[derive(Debug)]
+pub struct ReturnVisitor<'b, 'a, 'enc> {
+    pub(crate) self_: &'b mut Compiler<'a, 'enc>,
     pub(crate) returns_one: bool,
 }
 
-impl AstVisitor for ReturnVisitor {
+impl AstVisitor for ReturnVisitor<'_, '_, '_> {
     fn visit_expr(&mut self, node: *mut core::ffi::c_void) -> bool {
         self.visit_ast_expr(node.cast())
     }

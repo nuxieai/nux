@@ -15,11 +15,15 @@ use crate::records::deprecated_info::DeprecatedInfo;
 
 impl AstAttr {
     pub fn deprecated_info(&self) -> DeprecatedInfo {
-        let mut info = DeprecatedInfo::default();
-        info.deprecated = self.r#type == AstAttrType::Deprecated;
+        let mut info = DeprecatedInfo {
+            deprecated: self.r#type == AstAttrType::Deprecated,
+            ..Default::default()
+        };
 
-        if info.deprecated && self.args.len() > 0 {
-            let arg0 = self.args.as_slice()[0];
+        if info.deprecated && !self.args.is_empty() {
+            let Some(&arg0) = self.args.as_slice().first() else {
+                return DeprecatedInfo::default();
+            };
             if !arg0.is_null()
                 && crate::rtti::ast_node_is::<AstExprTable>(unsafe { &*(arg0 as *mut AstNode) })
             {

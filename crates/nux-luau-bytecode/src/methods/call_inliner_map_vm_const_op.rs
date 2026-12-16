@@ -9,6 +9,6 @@ pub fn call_inliner_map_vm_const_op(
     LUAU_ASSERT!(target_vm_const.kind == BcOpKind::VmConst);
     BcOp {
         kind: BcOpKind::VmConst,
-        index: caller_vm_const_size_before_inline + target_vm_const.index,
+        index: caller_vm_const_size_before_inline.saturating_add(target_vm_const.index),
     }
 }

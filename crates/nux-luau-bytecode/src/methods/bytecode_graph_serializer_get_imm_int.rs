@@ -1,13 +1,16 @@
 use crate::enums::bc_imm_kind::BcImmKind;
-use crate::records::bc_imm::BcImm;
 use crate::records::bc_inst::BcInst;
 use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
-use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl<'a> BytecodeGraphSerializer<'a> {
+impl BytecodeGraphSerializer<'_, '_> {
     pub fn get_imm_int(&mut self, insn: &mut BcInst, index: u8) -> i32 {
-        let imm: &mut BcImm = self.get_imm(insn, index);
-        LUAU_ASSERT!(imm.kind == BcImmKind::Int);
+        let Some(imm) = self.try_get_imm(insn, index) else {
+            return 0;
+        };
+        if imm.kind != BcImmKind::Int {
+            self.error = true;
+            return 0;
+        }
         imm.value.as_int()
     }
 }

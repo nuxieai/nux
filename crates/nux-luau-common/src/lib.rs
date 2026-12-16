@@ -5,7 +5,6 @@
     non_snake_case,
     non_upper_case_globals,
     private_bounds,
-    static_mut_refs,
     unreachable_code,
     unreachable_patterns,
     unused_assignments,
@@ -35,19 +34,10 @@ pub mod type_aliases;
 #[cfg(test)]
 mod vec_deque_tests;
 
-/// Minimal libc surface for wasm. On `wasm32-unknown-unknown` (no libc) every
-/// shim is needed; on libc-bearing wasm (e.g. `wasm32-wasip1`, used to run the
-/// suite on a 32-bit-pointer platform) the allocator shims are gated off inside
-/// the module so they don't clash with wasi-libc's, while the functions wasi
-/// lacks (mmap stubs, etc.) are still provided.
+/// Minimal libc allocator surface for `wasm32-unknown-unknown` (legacy
+/// `luau_compile` output allocation).
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_libc;
-
-/// Pure-Rust `strtod` shim for wasm (no libc on `wasm32-unknown-unknown`). The
-/// scanning core is unit-tested natively, so the module is also compiled under
-/// `test`; only the `#[no_mangle]` C entry point is wasm-gated.
-#[cfg(any(target_arch = "wasm32", test))]
-pub mod strtod_shim;
 
 // C++ exposes this at namespace scope; codegen_assert! and friends reference
 // `nux_luau_common::assert_call_handler` directly.

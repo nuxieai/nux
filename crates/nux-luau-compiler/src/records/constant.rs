@@ -7,8 +7,9 @@ pub struct Constant {
     pub(crate) data: ConstantData,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub enum ConstantData {
+    #[default]
     None,
     Boolean(bool),
     Number(f64),
@@ -17,6 +18,7 @@ pub enum ConstantData {
     Vectord([f64; 4]),
     Table(usize),
     String(*const core::ffi::c_char),
+    StringLengthOverflow,
 }
 
 impl ConstantData {
@@ -90,11 +92,5 @@ impl Default for Constant {
             string_length: 0,
             data: ConstantData::None,
         }
-    }
-}
-
-impl Default for ConstantData {
-    fn default() -> Self {
-        Self::None
     }
 }

@@ -3,7 +3,7 @@ use nux_luau_ast::records::ast_expr_binary::AstExprBinaryOp;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn get_jump_op_compare(&mut self, op: AstExprBinaryOp, not_: bool) -> LuauOpcode {
         match op {
             AstExprBinaryOp::CompareNe => {

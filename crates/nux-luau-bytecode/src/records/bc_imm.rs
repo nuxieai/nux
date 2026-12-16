@@ -6,6 +6,15 @@ pub struct BcImm {
     pub value: BcImmValue,
 }
 
+impl Default for BcImm {
+    fn default() -> Self {
+        Self {
+            kind: BcImmKind::Int,
+            value: BcImmValue::Int(0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BcImmValue {
     Boolean(bool),

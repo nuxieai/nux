@@ -8,17 +8,19 @@ use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion;
 use nux_luau_ast::records::ast_node::AstNode;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn get_function_expr(&mut self, node: *mut AstExpr) -> *mut AstExprFunction {
         unsafe {
             let expr_local = nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(node as *mut AstNode);
             if !expr_local.is_null() {
-                let lv = self.variables.find(&(*expr_local).local);
-                if lv.map_or(true, |lv| lv.written || lv.init.is_null()) {
+                let Some(lv) = self.variables.find(&(*expr_local).local) else {
+                    return core::ptr::null_mut();
+                };
+                if lv.written || lv.init.is_null() {
                     return core::ptr::null_mut();
                 }
 
-                return self.get_function_expr(lv.unwrap().init);
+                return self.get_function_expr(lv.init);
             }
 
             let expr_index =

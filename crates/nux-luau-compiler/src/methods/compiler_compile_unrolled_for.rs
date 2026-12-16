@@ -10,14 +10,14 @@ use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_stat::AstStat;
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_unrolled_for(
         &mut self,
         stat: *mut AstStatFor,
         trip_count: i32,
         from: f64,
         step: f64,
-    ) {
+    ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
             let stat_ref = &*stat;
             let old_locals = self.local_stack.len();
@@ -43,43 +43,56 @@ impl Compiler {
                     &mut self.constants,
                     &mut self.variables,
                     &mut self.locstants,
-                    self.builtins_fold,
+                    self.builtins_fold.then_some(&self.builtins),
                     self.builtins_fold_library_k,
                     self.options.vector_precision == 1,
                     self.options.library_member_constant_cb,
                     stat as *mut AstNode,
-                    &mut *self.names,
+                    self.names,
                     &self.table_constants,
                     if iv == 0 {
-                        &mut self.expr_changes as *mut _
+                        Some(&mut self.expr_changes)
                     } else {
-                        core::ptr::null_mut()
+                        None
                     },
                     if iv == 0 {
-                        &mut self.local_changes as *mut _
+                        Some(&mut self.local_changes)
                     } else {
-                        core::ptr::null_mut()
+                        None
                     },
-                );
+                )
+                .map_err(|e| self.abort_with_error(e))?;
 
                 let iter_jumps = self.loop_jumps.len();
-                self.compile_stat(stat_ref.body as *mut AstStat);
+                self.compile_stat(stat_ref.body as *mut AstStat)?;
 
-                let cont_label = (*self.bytecode).emit_label();
+                let cont_label = self.bytecode.emit_label();
 
-                for i in iter_jumps..self.loop_jumps.len() {
-                    if self.loop_jumps[i].r#type == LoopJumpType::Continue {
-                        self.patch_jump(stat as *mut AstNode, self.loop_jumps[i].label, cont_label);
-                    }
+                let cont_labels: Vec<usize> = self
+                    .loop_jumps
+                    .get(iter_jumps..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|j| j.r#type == LoopJumpType::Continue)
+                    .map(|j| j.label)
+                    .collect();
+                for label in cont_labels {
+                    self.patch_jump(stat as *mut AstNode, label, cont_label)?;
                 }
             }
 
-            let end_label = (*self.bytecode).emit_label();
+            let end_label = self.bytecode.emit_label();
 
-            for i in old_jumps..self.loop_jumps.len() {
-                if self.loop_jumps[i].r#type == LoopJumpType::Break {
-                    self.patch_jump(stat as *mut AstNode, self.loop_jumps[i].label, end_label);
-                }
+            let break_labels: Vec<usize> = self
+                .loop_jumps
+                .get(old_jumps..)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|j| j.r#type == LoopJumpType::Break)
+                .map(|j| j.label)
+                .collect();
+            for label in break_labels {
+                self.patch_jump(stat as *mut AstNode, label, end_label)?;
             }
 
             self.loop_jumps.resize(
@@ -103,5 +116,7 @@ impl Compiler {
                 &self.local_changes,
             );
         }
+
+        Ok(())
     }
 }

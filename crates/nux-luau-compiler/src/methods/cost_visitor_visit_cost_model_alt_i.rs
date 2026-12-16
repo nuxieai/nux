@@ -5,7 +5,7 @@ use nux_luau_ast::records::ast_stat_compound_assign::AstStatCompoundAssign;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 use nux_luau_ast::rtti::ast_node_is;
 
-impl CostVisitor {
+impl CostVisitor<'_> {
     pub fn visit_ast_stat_compound_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
         if node.is_null() {
             return true;

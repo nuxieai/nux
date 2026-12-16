@@ -4,7 +4,10 @@ use crate::records::ast_expr_local::AstExprLocal;
 use crate::records::parser::Parser;
 
 impl Parser {
-    pub fn report_l_value_error(&mut self, expr: *mut AstExpr) -> *mut AstExprError {
+    pub fn report_l_value_error(
+        &mut self,
+        expr: *mut AstExpr,
+    ) -> Result<*mut AstExprError, crate::records::parser::ParseAbort> {
         let local_expr = unsafe {
             crate::rtti::ast_node_as::<AstExprLocal>(expr as *mut crate::records::ast_node::AstNode)
         };
@@ -29,7 +32,15 @@ impl Parser {
             let class_stat = self.get_matching_class(expr);
             if !class_stat.is_null() {
                 let name = unsafe { (*(*class_stat).name).name.value };
-                let line = unsafe { (*class_stat).base.base.location.begin.line + 1 };
+                let line = unsafe {
+                    (*class_stat)
+                        .base
+                        .base
+                        .location
+                        .begin
+                        .line
+                        .saturating_add(1)
+                };
                 let location = unsafe { (*expr).base.location };
                 let expressions = self.copy_initializer_list_t(&[expr]);
                 return self.report_expr_error(

@@ -11,7 +11,9 @@ use crate::records::position::Position;
 use crate::records::temp_vector::TempVector;
 
 impl Parser {
-    pub fn parse_block_no_scope(&mut self) -> *mut AstStatBlock {
+    pub fn parse_block_no_scope(
+        &mut self,
+    ) -> Result<*mut AstStatBlock, crate::records::parser::ParseAbort> {
         let mut body = TempVector::new(&mut self.scratch_stat);
 
         let prev_position = self.lexer.previous_location().end;
@@ -19,9 +21,9 @@ impl Parser {
         while !self.block_follow(self.lexer.current()) {
             let old_recursion_count = self.recursion_counter;
 
-            self.increment_recursion_counter("block");
+            self.increment_recursion_counter("block")?;
 
-            let stat = self.parse_stat();
+            let stat = self.parse_stat()?;
 
             self.recursion_counter = old_recursion_count;
 
@@ -44,12 +46,9 @@ impl Parser {
 
         let location = Location::new(prev_position, self.lexer.current().location.begin);
 
-        let node = unsafe {
-            (*self.allocator).alloc(AstStatBlock::new(
-                location,
-                self.copy_temp_vector_t(&body),
-                true,
-            ))
+        let node = {
+            let __alloc_val = AstStatBlock::new(location, self.copy_temp_vector_t(&body), true);
+            self.alloc(__alloc_val)
         };
 
         // C++ parseBlockNoScope creates NO CstNode for a block (there is no
@@ -57,6 +56,6 @@ impl Parser {
         // the module/root block a spurious CST entry (do/while/etc. blocks get their
         // own CstStatDo/... from their statement parser). Removed.
 
-        node as *mut AstStatBlock
+        Ok(node)
     }
 }

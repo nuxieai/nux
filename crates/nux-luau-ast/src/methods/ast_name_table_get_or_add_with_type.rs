@@ -35,7 +35,7 @@ impl AstNameTable {
         // the same bytes into an allocator-owned buffer and repoint at it.
         // (C++ does this via `const_cast<Entry&>`; `insert_mut` is the faithful
         // Rust spelling of that mutation.)
-        let name_data = unsafe { (*allocator).allocate(length + 1) };
+        let name_data = unsafe { (*allocator).allocate(length.saturating_add(1)) };
         unsafe {
             core::ptr::copy_nonoverlapping(name as *const u8, name_data, length);
             *name_data.add(length) = 0;

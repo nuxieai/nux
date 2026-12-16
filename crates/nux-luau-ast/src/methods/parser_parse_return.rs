@@ -9,7 +9,7 @@ use crate::records::position::Position;
 use crate::records::temp_vector::TempVector;
 
 impl Parser {
-    pub fn parse_return(&mut self) -> *mut AstStat {
+    pub fn parse_return(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
         self.next_lexeme();
 
@@ -26,7 +26,7 @@ impl Parser {
                 } else {
                     None
                 },
-            );
+            )?;
         }
 
         let end = if list.empty() {
@@ -36,17 +36,14 @@ impl Parser {
         };
 
         let list_array = self.copy_temp_vector_t(&list);
-        let node = unsafe {
-            (*self.allocator).alloc(AstStatReturn::new(
-                Location::new(start.begin, end.end),
-                list_array,
-            ))
-        };
+        let node = self.alloc(AstStatReturn::new(
+            Location::new(start.begin, end.end),
+            list_array,
+        ));
 
         if self.options.store_cst_data {
             let comma_positions_array = self.copy_temp_vector_t(&comma_positions);
-            let cst_node =
-                unsafe { (*self.allocator).alloc(CstStatReturn::new(comma_positions_array)) };
+            let cst_node = self.alloc(CstStatReturn::new(comma_positions_array));
             self.cst_node_map.try_insert(
                 node as *mut crate::records::ast_node::AstNode,
                 cst_node as *mut crate::records::cst_node::CstNode,
@@ -58,12 +55,12 @@ impl Parser {
                 self.report_location_c_char_item(
                     unsafe { (*node).base.base.location },
                     format_args!("Exporting values is not compatible with top-level return (export/return conflict)"),
-                );
+                )?;
             }
 
             self.has_module_return = true;
         }
 
-        node as *mut AstStat
+        Ok(node as *mut AstStat)
     }
 }

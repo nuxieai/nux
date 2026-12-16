@@ -14,6 +14,8 @@ impl AstVisitable for AstExprIfElse {
     }
 }
 
+/// # Safety
+/// `this` and `visitor` must be valid non-null pointers.
 #[export_name = "luaur_ast_expr_if_else_visit"]
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn ast_expr_if_else_visit(

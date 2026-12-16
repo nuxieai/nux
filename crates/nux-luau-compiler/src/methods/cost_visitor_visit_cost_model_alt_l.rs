@@ -3,7 +3,7 @@ use crate::records::cost_visitor::CostVisitor;
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
 use nux_luau_ast::visit::ast_stat_visit;
 
-pub fn visit_ast_stat_block(this: &mut CostVisitor, node: *mut core::ffi::c_void) -> bool {
+pub fn visit_ast_stat_block(this: &mut CostVisitor<'_>, node: *mut core::ffi::c_void) -> bool {
     unsafe {
         if node.is_null() {
             return false;
@@ -19,7 +19,7 @@ pub fn visit_ast_stat_block(this: &mut CostVisitor, node: *mut core::ffi::c_void
             // C++ stops modelling a block once a statement unconditionally terminates
             // (return/break/continue, or an if whose branches all terminate); the rest
             // is dead. The placeholder always-false here over-counted post-return code.
-            if always_terminates(&*this.constants, stat) {
+            if always_terminates(this.constants, stat) {
                 break;
             }
         }
@@ -28,7 +28,7 @@ pub fn visit_ast_stat_block(this: &mut CostVisitor, node: *mut core::ffi::c_void
     false
 }
 
-impl CostVisitor {
+impl CostVisitor<'_> {
     pub fn visit_ast_stat_block(&mut self, node: *mut core::ffi::c_void) -> bool {
         visit_ast_stat_block(self, node)
     }

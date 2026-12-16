@@ -5,6 +5,7 @@ use crate::records::position::Position;
 use crate::rtti::CstNodeClass;
 
 impl CstTypePackExplicit {
+    #[allow(clippy::self_named_constructors)]
     pub fn cst_type_pack_explicit() -> Self {
         Self {
             base: CstNode::new(<Self as CstNodeClass>::CLASS_INDEX),

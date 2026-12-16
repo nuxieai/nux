@@ -5,7 +5,8 @@ use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
+    #[allow(clippy::too_many_arguments)]
     pub fn try_compile_inlined_call(
         &mut self,
         expr: *mut AstExprCall,
@@ -16,113 +17,123 @@ impl Compiler {
         threshold_base: i32,
         threshold_max_boost: i32,
         depth_limit: i32,
-    ) -> bool {
-        unsafe {
-            let fi = self.functions.find(&func);
-            LUAU_ASSERT!(fi.is_some());
-            let fi = fi.unwrap();
-            let fi_stack_size = fi.stack_size;
-            let mut call_cost_model = fi.cost_model;
-            let fi_cost_model = fi.cost_model;
+    ) -> Result<bool, crate::records::compiler::CompileAbort> {
+        let Some(fi) = self.functions.find(&func) else {
+            LUAU_ASSERT!(false, "function missing from functions map");
+            return Ok(false);
+        };
+        let fi_stack_size = fi.stack_size;
+        let mut call_cost_model = fi.cost_model;
+        let fi_cost_model = fi.cost_model;
 
-            if self.reg_top > 128 || fi_stack_size > 32 {
-                (*self.bytecode)
-                    .add_debug_remark(format_args!("inlining failed: high register pressure"));
-                return false;
-            }
+        if self.reg_top > 128 || fi_stack_size > 32 {
+            self.bytecode
+                .add_debug_remark(format_args!("inlining failed: high register pressure"));
+            return Ok(false);
+        }
 
-            if self.inline_frames.len() as i32 >= depth_limit {
-                (*self.bytecode)
-                    .add_debug_remark(format_args!("inlining failed: too many inlined frames"));
-                return false;
-            }
+        if self.inline_frames.len() as i32 >= depth_limit {
+            self.bytecode
+                .add_debug_remark(format_args!("inlining failed: too many inlined frames"));
+            return Ok(false);
+        }
 
-            for frame in &self.inline_frames {
-                if frame.func == func {
-                    (*self.bytecode).add_debug_remark(format_args!(
-                        "inlining failed: can't inline recursive calls"
-                    ));
-                    return false;
-                }
-            }
-
-            if mult_ret {
-                (*self.bytecode).add_debug_remark(format_args!(
-                    "inlining failed: can't convert fixed returns to multret"
+        for frame in &self.inline_frames {
+            if frame.func == func {
+                self.bytecode.add_debug_remark(format_args!(
+                    "inlining failed: can't inline recursive calls"
                 ));
-                return false;
+                return Ok(false);
             }
+        }
 
-            let mut varc = [false; 8];
-            let mut has_constant = false;
+        if mult_ret {
+            self.bytecode.add_debug_remark(format_args!(
+                "inlining failed: can't convert fixed returns to multret"
+            ));
+            return Ok(false);
+        }
 
-            let mut i = 0usize;
-            while i < (*func).args.size && i < (*expr).args.size && i < 8 {
-                if self.is_constant(*(*expr).args.data.add(i)) {
-                    varc[i] = true;
+        let func_args = unsafe { (*func).args.as_slice() };
+        let (expr_args, expr_func) = unsafe { ((*expr).args.as_slice(), (*expr).func) };
+
+        let mut varc = [false; 8];
+        let mut has_constant = false;
+
+        let shared_len = func_args.len().min(expr_args.len()).min(varc.len());
+        for (slot, &arg) in varc.iter_mut().zip(expr_args.iter()).take(shared_len) {
+            if self.is_constant(arg) {
+                *slot = true;
+                has_constant = true;
+            }
+        }
+
+        if expr_args
+            .last()
+            .is_some_and(|&last| !self.is_expr_mult_ret(last))
+        {
+            let start = expr_args.len();
+            let end = func_args.len().min(varc.len());
+            if let Some(tail) = varc.get_mut(start..end) {
+                for slot in tail {
+                    *slot = true;
                     has_constant = true;
                 }
-                i += 1;
             }
+        }
 
-            if (*expr).args.size != 0
-                && !self.is_expr_mult_ret(*(*expr).args.data.add((*expr).args.size - 1))
-            {
-                i = (*expr).args.size;
-                while i < (*func).args.size && i < 8 {
-                    varc[i] = true;
-                    has_constant = true;
-                    i += 1;
-                }
-            }
+        if has_constant {
+            call_cost_model = self.cost_model_inlined_call(expr, func)?;
+        }
 
-            if has_constant {
-                call_cost_model = self.cost_model_inlined_call(expr, func);
-            }
+        let inlined_cost = compute_cost(
+            call_cost_model,
+            varc.as_ptr(),
+            core::cmp::min(func_args.len(), 8),
+        );
+        let baseline_cost = compute_cost(fi_cost_model, core::ptr::null(), 0).saturating_add(3);
+        let inline_profit = if inlined_cost == 0 {
+            threshold_max_boost
+        } else {
+            let scaled = baseline_cost.saturating_mul(100);
+            core::cmp::min(
+                threshold_max_boost,
+                scaled
+                    .checked_div(inlined_cost)
+                    .unwrap_or(threshold_max_boost),
+            )
+        };
 
-            let inlined_cost = compute_cost(
-                call_cost_model,
-                varc.as_ptr(),
-                core::cmp::min((*func).args.size, 8),
-            );
-            let baseline_cost = compute_cost(fi_cost_model, core::ptr::null(), 0) + 3;
-            let inline_profit = if inlined_cost == 0 {
-                threshold_max_boost
-            } else {
-                core::cmp::min(threshold_max_boost, 100 * baseline_cost / inlined_cost)
-            };
+        let threshold = threshold_base.saturating_mul(inline_profit) / 100;
 
-            let threshold = threshold_base * inline_profit / 100;
+        if nux_luau_common::FFlag::LuauCompileIifeInline.get() {
+            let is_iife = !unwrap_expr_of_type::<AstExprFunction>(expr_func).is_null();
 
-            if nux_luau_common::FFlag::LuauCompileIifeInline.get() {
-                let is_iife = !unwrap_expr_of_type::<AstExprFunction>((*expr).func).is_null();
-
-                if inlined_cost > threshold && !is_iife {
-                    (*self.bytecode).add_debug_remark(format_args!(
-                        "inlining failed: too expensive (cost {}, profit {:.2}x)",
-                        inlined_cost,
-                        inline_profit as f64 / 100.0
-                    ));
-                    return false;
-                }
-            } else if inlined_cost > threshold {
-                (*self.bytecode).add_debug_remark(format_args!(
+            if inlined_cost > threshold && !is_iife {
+                self.bytecode.add_debug_remark(format_args!(
                     "inlining failed: too expensive (cost {}, profit {:.2}x)",
                     inlined_cost,
-                    inline_profit as f64 / 100.0
+                    f64::from(inline_profit) / 100.0
                 ));
-                return false;
+                return Ok(false);
             }
-
-            (*self.bytecode).add_debug_remark(format_args!(
-                "inlining succeeded (cost {}, profit {:.2}x, depth {})",
+        } else if inlined_cost > threshold {
+            self.bytecode.add_debug_remark(format_args!(
+                "inlining failed: too expensive (cost {}, profit {:.2}x)",
                 inlined_cost,
-                inline_profit as f64 / 100.0,
-                self.inline_frames.len() as i32
+                f64::from(inline_profit) / 100.0
             ));
-
-            self.compile_inlined_call(expr, func, target, target_count);
-            true
+            return Ok(false);
         }
+
+        self.bytecode.add_debug_remark(format_args!(
+            "inlining succeeded (cost {}, profit {:.2}x, depth {})",
+            inlined_cost,
+            f64::from(inline_profit) / 100.0,
+            self.inline_frames.len() as i32
+        ));
+
+        self.compile_inlined_call(expr, func, target, target_count)?;
+        Ok(true)
     }
 }

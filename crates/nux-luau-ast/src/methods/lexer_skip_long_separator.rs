@@ -18,13 +18,13 @@ impl Lexer {
 
         while self.peekch() == '=' {
             self.consume();
-            count += 1;
+            count = count.saturating_add(1);
         }
 
         if start == self.peekch() {
             count
         } else {
-            -count - 1
+            count.wrapping_neg().wrapping_sub(1)
         }
     }
 }

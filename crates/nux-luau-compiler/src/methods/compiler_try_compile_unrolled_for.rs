@@ -7,13 +7,13 @@ use crate::records::constant::Constant;
 use crate::records::variable::Variable;
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
 
-impl Compiler {
+impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn try_compile_unrolled_for(
         &mut self,
         stat: *mut AstStatFor,
         threshold_base: i32,
         threshold_max_boost: i32,
-    ) -> bool {
+    ) -> Result<bool, crate::records::compiler::CompileAbort> {
         let stat_ref = unsafe { &*stat };
 
         let one = Constant {
@@ -44,31 +44,31 @@ impl Compiler {
         };
 
         if trip_count < 0 {
-            unsafe {
-                (*self.bytecode)
+            {
+                self.bytecode
                     .add_debug_remark(format_args!("loop unroll failed: invalid iteration count"));
             }
-            return false;
+            return Ok(false);
         }
 
         if trip_count > threshold_base {
-            unsafe {
-                (*self.bytecode).add_debug_remark(format_args!(
+            {
+                self.bytecode.add_debug_remark(format_args!(
                     "loop unroll failed: too many iterations ({})",
                     trip_count
                 ));
             }
-            return false;
+            return Ok(false);
         }
 
         if let Some(lv) = self.variables.find(&stat_ref.var) {
             if lv.written {
-                unsafe {
-                    (*self.bytecode).add_debug_remark(format_args!(
+                {
+                    self.bytecode.add_debug_remark(format_args!(
                         "loop unroll failed: mutable loop variable"
                     ));
                 }
-                return false;
+                return Ok(false);
             }
         }
 
@@ -82,30 +82,38 @@ impl Compiler {
         );
 
         let varc = true;
-        let unrolled_cost = compute_cost(cost_model, &varc as *const bool, 1) * trip_count;
-        let baseline_cost = (compute_cost(cost_model, core::ptr::null(), 0) + 1) * trip_count;
+        let unrolled_cost =
+            compute_cost(cost_model, &varc as *const bool, 1).saturating_mul(trip_count);
+        let baseline_cost = compute_cost(cost_model, core::ptr::null(), 0)
+            .saturating_add(1)
+            .saturating_mul(trip_count);
         let unroll_profit = if unrolled_cost == 0 {
             threshold_max_boost
         } else {
-            threshold_max_boost.min(100 * baseline_cost / unrolled_cost)
+            threshold_max_boost.min(
+                baseline_cost
+                    .saturating_mul(100)
+                    .checked_div(unrolled_cost)
+                    .unwrap_or(threshold_max_boost),
+            )
         };
 
-        let threshold = threshold_base * unroll_profit / 100;
+        let threshold = threshold_base.saturating_mul(unroll_profit) / 100;
 
         if unrolled_cost > threshold {
-            unsafe {
-                (*self.bytecode).add_debug_remark(format_args!(
+            {
+                self.bytecode.add_debug_remark(format_args!(
                     "loop unroll failed: too expensive (iterations {}, cost {}, profit {:.2}x)",
                     trip_count,
                     unrolled_cost,
                     unroll_profit as f64 / 100.0
                 ));
             }
-            return false;
+            return Ok(false);
         }
 
-        unsafe {
-            (*self.bytecode).add_debug_remark(format_args!(
+        {
+            self.bytecode.add_debug_remark(format_args!(
                 "loop unroll succeeded (iterations {}, cost {}, profit {:.2}x)",
                 trip_count,
                 unrolled_cost,
@@ -118,7 +126,7 @@ impl Compiler {
             trip_count,
             fromc.data.as_number(),
             stepc.data.as_number(),
-        );
-        true
+        )?;
+        Ok(true)
     }
 }

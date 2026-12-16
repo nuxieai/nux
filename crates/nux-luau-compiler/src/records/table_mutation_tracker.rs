@@ -30,6 +30,7 @@ pub struct TableMutationTracker<'a> {
 }
 
 impl<'a> TableMutationTracker<'a> {
+    #[allow(clippy::self_named_constructors)]
     pub fn table_mutation_tracker(variables: &'a DenseHashMap<*mut AstLocal, Variable>) -> Self {
         Self {
             variables,

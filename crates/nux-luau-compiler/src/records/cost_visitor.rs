@@ -28,16 +28,16 @@ use nux_luau_ast::records::ast_visitor::AstVisitor;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 #[derive(Debug)]
-pub struct CostVisitor {
-    pub(crate) builtins: *const DenseHashMap<*mut AstExprCall, i32>,
-    pub(crate) constants: *const DenseHashMap<*mut AstExpr, Constant>,
+pub struct CostVisitor<'a> {
+    pub(crate) builtins: &'a DenseHashMap<*mut AstExprCall, i32>,
+    pub(crate) constants: &'a DenseHashMap<*mut AstExpr, Constant>,
     pub(crate) vars: DenseHashMap<*mut AstLocal, u64>,
     pub(crate) result: Cost,
 }
 
-impl CostVisitor {
+impl CostVisitor<'_> {
     pub fn model(&mut self, node: *mut AstExpr) -> Cost {
-        if unsafe { &*self.constants }.find(&node).is_some() {
+        if self.constants.find(&node).is_some() {
             return Cost::new(0, Cost::kLiteral);
         }
 
@@ -66,7 +66,7 @@ impl CostVisitor {
         } else if let Some(expr) =
             unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprCall>(node_ptr).as_mut() }
         {
-            let bfid = unsafe { &*self.builtins }.find(&(expr as *mut AstExprCall));
+            let bfid = self.builtins.find(&(expr as *mut AstExprCall));
             let builtin = bfid.copied().unwrap_or(0)
                 != nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction::LBF_NONE
                     as i32;
@@ -161,7 +161,7 @@ impl CostVisitor {
 // Statement kinds C++ doesn't override (return/expr/function/...) fall through to
 // the trait defaults (descend), and their child expressions are charged via
 // visit_expr -> visit_ast_expr -> model().
-impl AstVisitor for CostVisitor {
+impl AstVisitor for CostVisitor<'_> {
     fn visit_expr(&mut self, node: *mut core::ffi::c_void) -> bool {
         self.visit_ast_expr(node as *mut AstExpr)
     }
