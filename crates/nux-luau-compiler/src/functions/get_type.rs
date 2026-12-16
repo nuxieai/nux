@@ -1,7 +1,9 @@
+use crate::records::builtin_ast_types::BuiltinAstTypes;
 use crate::records::compile_options::HostVectorType;
 use nux_luau_ast::records::ast_array::AstArray;
 use nux_luau_ast::records::ast_generic_type::AstGenericType;
 use nux_luau_ast::records::ast_name::AstName;
+use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_stat_type_alias::AstStatTypeAlias;
 use nux_luau_ast::records::ast_type::AstType;
 use nux_luau_ast::records::ast_type_function::AstTypeFunction;
@@ -23,17 +25,28 @@ use nux_luau_common::enums::luau_bytecode_type::{
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
+#[allow(clippy::too_many_arguments)]
 pub fn get_type(
     ty: *const AstType,
     generics: AstArray<*mut AstGenericType>,
     type_aliases: &DenseHashMap<AstName, *mut AstStatTypeAlias>,
     host_vector_type: HostVectorType,
     userdata_types: &DenseHashMap<AstName, u8>,
+    builtin_types: &BuiltinAstTypes,
+    names: &AstNameTable,
     bytecode: &mut BytecodeBuilder<'_>,
     seen_aliases: &mut DenseHashSet<AstName>,
 ) -> LuauBytecodeType {
     if ty.is_null() {
         return LBC_TYPE_ANY;
+    }
+
+    if let Some((spelling, prim)) = builtin_types.builtin_primitive(ty) {
+        return if host_vector_type.matches_spelling(spelling) {
+            LBC_TYPE_VECTOR
+        } else {
+            prim
+        };
     }
 
     let node = ty as *mut nux_luau_ast::records::ast_node::AstNode;
@@ -64,6 +77,8 @@ pub fn get_type(
                     type_aliases,
                     host_vector_type,
                     userdata_types,
+                    builtin_types,
+                    names,
                     bytecode,
                     seen_aliases,
                 );
@@ -74,11 +89,11 @@ pub fn get_type(
             return LBC_TYPE_ANY;
         }
 
-        if host_vector_type.matches(ref_node.name) {
+        if host_vector_type.matches(names, ref_node.name) {
             return LBC_TYPE_VECTOR;
         }
 
-        let prim = crate::functions::get_primitive_type::get_primitive_type(ref_node.name);
+        let prim = crate::functions::get_primitive_type::get_primitive_type(names, ref_node.name);
         if prim != LBC_TYPE_INVALID {
             return prim;
         }
@@ -109,6 +124,8 @@ pub fn get_type(
                 type_aliases,
                 host_vector_type,
                 userdata_types,
+                builtin_types,
+                names,
                 bytecode,
                 seen_aliases,
             );
@@ -149,6 +166,8 @@ pub fn get_type(
             type_aliases,
             host_vector_type,
             userdata_types,
+            builtin_types,
+            names,
             bytecode,
             seen_aliases,
         );

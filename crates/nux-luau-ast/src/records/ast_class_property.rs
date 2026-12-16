@@ -15,9 +15,7 @@ impl Default for AstClassProperty {
     fn default() -> Self {
         Self {
             qualifier_location: Location::default(),
-            name: AstName {
-                value: core::ptr::null(),
-            },
+            name: AstName::new(),
             name_location: Location::default(),
             type_colon_location: None,
             ty: core::ptr::null_mut(),

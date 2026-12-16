@@ -1,7 +1,7 @@
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Symbol {
     pub local: *mut AstLocal,
     pub global: AstName,
@@ -33,17 +33,8 @@ impl Symbol {
         if !self.local.is_null() {
             unsafe { (*self.local).name }
         } else {
-            nux_luau_common::LUAU_ASSERT!(!self.global.value.is_null());
+            nux_luau_common::LUAU_ASSERT!(!self.global.is_empty());
             self.global
-        }
-    }
-
-    pub fn c_str(&self) -> *const core::ffi::c_char {
-        if !self.local.is_null() {
-            unsafe { (*self.local).name.value }
-        } else {
-            nux_luau_common::LUAU_ASSERT!(!self.global.value.is_null());
-            self.global.value
         }
     }
 }

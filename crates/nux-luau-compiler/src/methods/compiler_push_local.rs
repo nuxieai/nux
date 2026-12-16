@@ -15,7 +15,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         if self.local_stack.len() >= K_MAX_LOCAL_COUNT {
             let local_ref = unsafe { &*local };
-            let name = unsafe { core::ffi::CStr::from_ptr(local_ref.name.value) }.to_string_lossy();
+            let name = self.names.as_str_lossy(local_ref.name).into_owned();
             return Err(self.abort_compile(
                 local_ref.location,
                 format_args!(

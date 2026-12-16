@@ -33,4 +33,10 @@ impl<'src, 'names> Lexer<'src, 'names> {
     pub fn source(&self) -> &'src [u8] {
         self.buffer
     }
+
+    /// Returns the interned identifier table used by this lexer.
+    #[inline]
+    pub fn names(&self) -> &AstNameTable {
+        self.names
+    }
 }

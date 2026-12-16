@@ -21,8 +21,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         LUAU_TIMETRACE_SCOPE!("Compiler::compileFunction", "Compiler");
         Ok(unsafe {
             let func_ref = &*func;
-            if !func_ref.debugname.value.is_null() {
-                LUAU_TIMETRACE_ARGUMENT!("name", func_ref.debugname.value);
+            if !func_ref.debugname.is_empty() {
+                LUAU_TIMETRACE_ARGUMENT!("name", self.names.as_str_lossy(func_ref.debugname));
             }
 
             LUAU_ASSERT!(!self.functions.contains(&func));
@@ -116,17 +116,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 (func_ref.base.base.location.begin.line as i32).saturating_add(1),
             );
 
-            if self.options.debug_level >= 1 && !func_ref.debugname.value.is_null() {
-                crate::functions::sref_compiler::with_ast_name_bytes(func_ref.debugname, |bytes| {
-                    self.bytecode.set_debug_function_name_bytes(bytes);
-                });
+            if self.options.debug_level >= 1 && !func_ref.debugname.is_empty() {
+                self.bytecode
+                    .set_debug_function_name_bytes(self.names.as_bytes(func_ref.debugname));
             }
 
             if self.options.debug_level >= 2 {
                 for &l in &self.upvals {
-                    crate::functions::sref_compiler::with_ast_name_bytes((*l).name, |bytes| {
-                        self.bytecode.push_debug_upval_bytes(bytes);
-                    });
+                    self.bytecode
+                        .push_debug_upval_bytes(self.names.as_bytes((*l).name));
                 }
             }
 

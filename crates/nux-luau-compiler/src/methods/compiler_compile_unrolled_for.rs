@@ -47,7 +47,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     &mut self.locstants,
                     &mut self.const_strings,
                     self.builtins_fold.then_some(&self.builtins),
-                    self.builtins_fold_library_k,
+                    &self.builtins_fold_library_k,
                     self.options.vector_precision == 1,
                     self.options.library_member_constant_cb,
                     stat as *mut AstNode,

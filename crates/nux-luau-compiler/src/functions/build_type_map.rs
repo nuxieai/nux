@@ -4,6 +4,7 @@ use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
+use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
@@ -26,6 +27,7 @@ pub fn build_type_map(
     builtin_types: &BuiltinAstTypes,
     builtin_calls: &DenseHashMap<*mut AstExprCall, i32>,
     globals: &DenseHashMap<AstName, Global>,
+    names: &AstNameTable,
     library_member_type_cb: LibraryMemberTypeCallback,
     bytecode: &mut BytecodeBuilder<'_>,
 ) {
@@ -38,6 +40,7 @@ pub fn build_type_map(
         builtin_types,
         builtin_calls,
         globals,
+        names,
         library_member_type_cb,
         bytecode,
     );

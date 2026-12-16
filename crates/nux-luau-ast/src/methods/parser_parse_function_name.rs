@@ -15,9 +15,7 @@ impl Parser<'_, '_> {
     ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
         let current = self.lexer.current();
         if current.r#type == Type::Name {
-            *debugname = AstName {
-                value: current.data.as_name(),
-            };
+            *debugname = current.data.as_name();
         }
 
         // parse funcname into a chain of indexing operators

@@ -50,15 +50,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     if let Some(&key_constant) = self.constants.find(&item.key) {
                         if key_constant.r#type == Type::Type_String {
                             let key_bytes = self.const_strings.get(key_constant.as_const_str());
-                            if !key_bytes.is_empty() {
-                                let key_name = self.names.get_or_add(
-                                    key_bytes.as_ptr().cast::<core::ffi::c_char>(),
-                                    key_bytes.len(),
-                                );
-
-                                if key_name.operator_eq_ast_name(&(*expr).index) {
-                                    match_value = item.value;
-                                }
+                            if !key_bytes.is_empty()
+                                && self.names.eq_bytes((*expr).index, key_bytes)
+                            {
+                                match_value = item.value;
                             }
                         }
                     } else {

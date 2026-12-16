@@ -13,14 +13,14 @@ pub(crate) fn assign_mutable(
     names: &AstNameTable,
     mutable_globals: &[String],
 ) {
-    let name = names.get(c"_G".as_ptr());
-    if !name.value.is_null() {
+    let name = names.get_str("_G");
+    if !name.is_empty() {
         globals.set(name, Global::Mutable);
     }
 
     for global_name in mutable_globals {
         let name = lookup_ast_name(names, global_name);
-        if !name.value.is_null() {
+        if !name.is_empty() {
             globals.set(name, Global::Mutable);
         }
     }

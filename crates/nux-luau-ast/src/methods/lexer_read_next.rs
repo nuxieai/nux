@@ -3,6 +3,7 @@
 use crate::enums::brace_type::BraceType;
 use crate::functions::is_alpha::is_alpha;
 use crate::functions::is_digit_lexer::is_digit;
+use crate::records::ast_name::AstName;
 use crate::records::lexeme::{Lexeme, Type};
 use crate::records::lexer::Lexer;
 use crate::records::location::Location;
@@ -227,17 +228,18 @@ impl Lexer<'_, '_> {
                     self.consume();
 
                     if is_alpha(self.peekch()) || self.peekch() == '_' {
-                        let attribute = self.read_name();
-                        Lexeme::with_name(
-                            Location::new(start, self.position()),
-                            Type::Attribute,
-                            attribute.0.value,
-                        )
+                        let (attribute, _) = self.read_name();
+                        let loc = Location::new(start, self.position());
+                        if attribute.is_empty() {
+                            Lexeme::new(loc, Type::Attribute)
+                        } else {
+                            Lexeme::with_name(loc, Type::Attribute, attribute)
+                        }
                     } else {
                         Lexeme::with_name(
                             Location::new(start, self.position()),
                             Type::Attribute,
-                            c"".as_ptr(),
+                            AstName::NONE,
                         )
                     }
                 }
@@ -247,8 +249,13 @@ impl Lexer<'_, '_> {
                 if is_digit(self.peekch()) {
                     self.read_number(&start, self.offset)
                 } else if is_alpha(self.peekch()) || self.peekch() == '_' {
-                    let name = self.read_name();
-                    Lexeme::with_name(Location::new(start, self.position()), name.1, name.0.value)
+                    let (name, ty) = self.read_name();
+                    let loc = Location::new(start, self.position());
+                    if name.is_empty() {
+                        Lexeme::new(loc, ty)
+                    } else {
+                        Lexeme::with_name(loc, ty, name)
+                    }
                 } else if ((self.peekch() as u8) & 0x80) != 0 {
                     self.read_utf_8_error()
                 } else {

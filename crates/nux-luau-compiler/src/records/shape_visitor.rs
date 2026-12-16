@@ -10,6 +10,7 @@ use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::records::ast_expr_table::AstExprTable;
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
+use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
@@ -23,15 +24,20 @@ use nux_luau_common::records::dense_hash_set::DenseHashSet;
 #[derive(Debug)]
 pub struct ShapeVisitor<'a> {
     pub(crate) shapes: &'a mut DenseHashMap<*mut AstExprTable, TableShape>,
+    pub(crate) names: &'a AstNameTable,
     pub(crate) tables: DenseHashMap<*mut AstLocal, *mut AstExprTable>,
     pub(crate) fields: DenseHashSet<(*mut AstExprTable, AstName), Hasher>,
     pub(crate) loops: DenseHashMap<*mut AstLocal, core::ffi::c_uint>,
 }
 
 impl<'a> ShapeVisitor<'a> {
-    pub fn new(shapes: &'a mut DenseHashMap<*mut AstExprTable, TableShape>) -> Self {
+    pub fn new(
+        shapes: &'a mut DenseHashMap<*mut AstExprTable, TableShape>,
+        names: &'a AstNameTable,
+    ) -> Self {
         ShapeVisitor {
             shapes,
+            names,
             tables: DenseHashMap::new(core::ptr::null_mut()),
             fields: DenseHashSet::new((core::ptr::null_mut(), AstName::new())),
             loops: DenseHashMap::new(core::ptr::null_mut()),
@@ -108,7 +114,7 @@ impl<'a> ShapeVisitor<'a> {
 impl<'a> AstVisitor for ShapeVisitor<'a> {
     fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
         if let ([var], [value]) = (node.vars.as_slice(), node.values.as_slice()) {
-            let table = crate::functions::get_table_hint::get_table_hint(*value);
+            let table = crate::functions::get_table_hint::get_table_hint(*value, self.names);
             if let Some(table_ref) = unsafe { table.as_ref() } {
                 if table_ref.items.is_empty() {
                     self.tables.try_insert(*var, table);

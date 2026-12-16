@@ -1,4 +1,3 @@
-use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::records::compiler::Compiler;
 use nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
@@ -26,14 +25,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get() {
             let exported_classes = self.exports.exported_classes.clone();
             for (&class_local, &class_reg) in exported_classes.iter() {
-                let (class_name_cid, hash) = unsafe {
-                    with_ast_name_bytes((*class_local).name, |bytes| {
-                        (
-                            self.bytecode.add_constant_string_bytes(bytes),
-                            bytecode_builder_get_string_hash_bytes(bytes) as u8,
-                        )
-                    })
-                };
+                let class_name = unsafe { (*class_local).name };
+                let bytes = self.names.as_bytes(class_name);
+                let class_name_cid = self.bytecode.add_constant_string_bytes(bytes);
+                let hash = bytecode_builder_get_string_hash_bytes(bytes) as u8;
                 if class_name_cid < 0 {
                     return Err(self.abort_compile(
                         loc,
@@ -50,16 +45,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         if nux_luau_common::FFlag::LuauOptimizeExportTable.get() {
             let exported_functions = self.exports.exported_functions.clone();
             for &func_local in exported_functions.iter() {
-                let (func_loc, cid, hash) = unsafe {
-                    let func_ref = &*func_local;
-                    let (cid, hash) = with_ast_name_bytes(func_ref.name, |bytes| {
-                        (
-                            self.bytecode.add_constant_string_bytes(bytes),
-                            bytecode_builder_get_string_hash_bytes(bytes) as u8,
-                        )
-                    });
-                    (func_ref.location, cid, hash)
-                };
+                let (func_name, func_loc) = unsafe { ((*func_local).name, (*func_local).location) };
+                let bytes = self.names.as_bytes(func_name);
+                let cid = self.bytecode.add_constant_string_bytes(bytes);
+                let hash = bytecode_builder_get_string_hash_bytes(bytes) as u8;
                 if cid < 0 {
                     return Err(self.abort_compile(
                         func_loc,

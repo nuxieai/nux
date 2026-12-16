@@ -20,7 +20,7 @@ impl Parser<'_, '_> {
                 // Read everything off `current_lexeme` (which borrows self.lexer)
                 // BEFORE the `&mut self` calls below, or the borrow conflicts.
                 let loc = Location::new(func_loc.begin, current_lexeme.location.begin);
-                let lexeme_str = current_lexeme.to_string(self.lexer.source());
+                let lexeme_str = current_lexeme.to_string(self.lexer.source(), self.lexer.names());
                 let expressions = self.copy_initializer_list_t(&[func]);
                 self.report_expr_error(
                     loc,

@@ -9,6 +9,7 @@
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
 use crate::records::ast_expr::AstExpr;
+use crate::records::ast_name::AstName;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchAttr, ScratchMark};
@@ -18,7 +19,7 @@ impl Parser<'_, '_> {
     pub(crate) fn validate_attribute(
         &mut self,
         loc: Location,
-        attribute_name: &str,
+        attribute_name: AstName,
         attributes: ScratchMark<ScratchAttr>,
         args: &AstArray<*mut AstExpr>,
     ) -> Result<Option<AstAttrType>, crate::records::parser::ParseAbort> {
@@ -27,22 +28,18 @@ impl Parser<'_, '_> {
         let mut r#type: Option<AstAttrType> = None;
         let mut has_deprecated_validator = false;
 
-        match attribute_name {
-            "checked" => r#type = Some(AstAttrType::Checked),
-            "native" => r#type = Some(AstAttrType::Native),
-            "deprecated" => {
+        match self.lexer.names().as_bytes(attribute_name) {
+            b"checked" => r#type = Some(AstAttrType::Checked),
+            b"native" => r#type = Some(AstAttrType::Native),
+            b"deprecated" => {
                 r#type = Some(AstAttrType::Deprecated);
                 has_deprecated_validator = true;
             }
+            // kDebugAttributeEntries: FFlag-gated debug-only attributes.
+            b"debugnoinline" if nux_luau_common::FFlag::DebugLuauNoInline.get() => {
+                r#type = Some(AstAttrType::DebugNoinline);
+            }
             _ => {}
-        }
-
-        // kDebugAttributeEntries: FFlag-gated debug-only attributes.
-        if r#type.is_none()
-            && attribute_name == "debugnoinline"
-            && nux_luau_common::FFlag::DebugLuauNoInline.get()
-        {
-            r#type = Some(AstAttrType::DebugNoinline);
         }
 
         if let Some(attr_type) = r#type {
@@ -53,9 +50,10 @@ impl Parser<'_, '_> {
                     continue;
                 };
                 if unsafe { (*attr_ptr).r#type } == attr_type {
+                    let attr_str = self.lexer.names().as_str_lossy(attribute_name).into_owned();
                     self.report(
                         loc,
-                        format_args!("Cannot duplicate attribute '@{}'", attribute_name),
+                        format_args!("Cannot duplicate attribute '@{}'", attr_str),
                     )?;
                 }
             }
@@ -69,10 +67,11 @@ impl Parser<'_, '_> {
                     self.report(error_loc, format_args!("{}", msg))?;
                 }
             }
-        } else if attribute_name.is_empty() {
+        } else if self.lexer.names().as_bytes(attribute_name).is_empty() {
             self.report(loc, format_args!("Attribute name is missing"))?;
         } else {
-            self.report(loc, format_args!("Invalid attribute '@{}'", attribute_name))?;
+            let attr_str = self.lexer.names().as_str_lossy(attribute_name).into_owned();
+            self.report(loc, format_args!("Invalid attribute '@{}'", attr_str))?;
         }
 
         Ok(r#type)
@@ -84,7 +83,7 @@ impl Parser<'_, '_> {
 pub(crate) fn parser_validate_attribute(
     parser: &mut Parser<'_, '_>,
     loc: Location,
-    attribute_name: &str,
+    attribute_name: AstName,
     attributes: ScratchMark<ScratchAttr>,
     args: &AstArray<*mut AstExpr>,
 ) -> Result<Option<AstAttrType>, crate::records::parser::ParseAbort> {

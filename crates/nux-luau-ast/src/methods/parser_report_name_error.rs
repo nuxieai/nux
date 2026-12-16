@@ -5,7 +5,10 @@ impl Parser<'_, '_> {
     LUAU_NOINLINE! {
         pub fn report_name_error(&mut self, context: &str) -> Result<(), crate::records::parser::ParseAbort> {
             let location = self.lexer.current().location;
-            let current_lexeme_string = self.lexer.current().to_string(self.lexer.source());
+            let current_lexeme_string = self
+                .lexer
+                .current()
+                .to_string(self.lexer.source(), self.lexer.names());
 
             if !context.is_empty() {
                 self.report(

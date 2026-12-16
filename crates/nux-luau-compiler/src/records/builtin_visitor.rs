@@ -23,6 +23,7 @@ pub(crate) struct BuiltinVisitor<'a> {
     pub(crate) globals: &'a DenseHashMap<AstName, Global>,
     pub(crate) variables: &'a DenseHashMap<*mut AstLocal, Variable>,
     pub(crate) options: &'a ResolvedCompileOptions<'a>,
+    pub(crate) names: &'a AstNameTable,
 }
 
 impl<'a> BuiltinVisitor<'a> {
@@ -31,7 +32,7 @@ impl<'a> BuiltinVisitor<'a> {
         globals: &'a DenseHashMap<AstName, Global>,
         variables: &'a DenseHashMap<*mut AstLocal, Variable>,
         options: &'a ResolvedCompileOptions<'a>,
-        names: &AstNameTable,
+        names: &'a AstNameTable,
     ) -> Self {
         let mut builtin_is_disabled = [false; 256];
 
@@ -40,15 +41,15 @@ impl<'a> BuiltinVisitor<'a> {
                 let library = lookup_ast_name(names, lib_str);
                 let name = lookup_ast_name(names, name_str);
 
-                if !library.value.is_null()
-                    && !name.value.is_null()
+                if !library.is_empty()
+                    && !name.is_empty()
                     && get_global_state(globals, name) == Global::Default
                 {
                     let builtin = Builtin {
                         object: library,
                         method: name,
                     };
-                    let bfid = get_builtin_function_id(&builtin, options);
+                    let bfid = get_builtin_function_id(&builtin, names, options);
                     if let Some(slot) = usize::try_from(bfid)
                         .ok()
                         .and_then(|i| builtin_is_disabled.get_mut(i))
@@ -58,12 +59,12 @@ impl<'a> BuiltinVisitor<'a> {
                 }
             } else {
                 let name = lookup_ast_name(names, disabled);
-                if !name.value.is_null() && get_global_state(globals, name) == Global::Default {
+                if !name.is_empty() && get_global_state(globals, name) == Global::Default {
                     let builtin = Builtin {
                         object: AstName::new(),
                         method: name,
                     };
-                    let bfid = get_builtin_function_id(&builtin, options);
+                    let bfid = get_builtin_function_id(&builtin, names, options);
                     if let Some(slot) = usize::try_from(bfid)
                         .ok()
                         .and_then(|i| builtin_is_disabled.get_mut(i))
@@ -80,6 +81,7 @@ impl<'a> BuiltinVisitor<'a> {
             globals,
             variables,
             options,
+            names,
         }
     }
 
@@ -94,7 +96,7 @@ impl<'a> BuiltinVisitor<'a> {
             return true;
         }
 
-        let mut bfid = get_builtin_function_id(&builtin, self.options);
+        let mut bfid = get_builtin_function_id(&builtin, self.names, self.options);
 
         if usize::try_from(bfid)
             .ok()

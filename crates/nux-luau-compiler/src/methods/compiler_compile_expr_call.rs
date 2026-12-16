@@ -1,6 +1,5 @@
 use crate::functions::get_builtin::get_builtin;
 use crate::functions::get_builtin_info::get_builtin_info;
-use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::records::builtin_info::BuiltinInfo;
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
@@ -89,18 +88,14 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 if !builtin.empty() {
                     let argc = args.len() as i32;
                     let suffix = if last_mult { "+" } else { "" };
-                    let method = unsafe { core::ffi::CStr::from_ptr(builtin.method.value) }
-                        .to_str()
-                        .unwrap_or("");
-                    if builtin.object.value.is_null() {
+                    let method = self.names.as_str(builtin.method).unwrap_or("");
+                    if builtin.object.is_empty() {
                         self.bytecode.add_debug_remark(format_args!(
                             "builtin {}/{}{}",
                             method, argc, suffix
                         ));
                     } else {
-                        let object = unsafe { core::ffi::CStr::from_ptr(builtin.object.value) }
-                            .to_str()
-                            .unwrap_or("");
+                        let object = self.names.as_str(builtin.object).unwrap_or("");
                         self.bytecode.add_debug_remark(format_args!(
                             "builtin {}.{}/{}{}",
                             object, method, argc, suffix
@@ -244,19 +239,16 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             self.set_debug_line_end(expr_ref.func as *mut AstNode);
 
             if expr_ref.self_ {
-                let (fi_expr, cid, hash) = unsafe {
+                let (fi_expr, fi_index, fi_index_location) = unsafe {
                     let fi_ref = &*nux_luau_ast::rtti::ast_node_as::<AstExprIndexName>(
                         expr_ref.func as *mut AstNode,
                     );
-                    self.set_debug_line_location(&fi_ref.index_location);
-                    let (cid, hash) = with_ast_name_bytes(fi_ref.index, |bytes| {
-                        (
-                            self.bytecode.add_constant_string_bytes(bytes),
-                            bytecode_builder_get_string_hash_bytes(bytes) as u8,
-                        )
-                    });
-                    (fi_ref.expr, cid, hash)
+                    (fi_ref.expr, fi_ref.index, fi_ref.index_location)
                 };
+                self.set_debug_line_location(&fi_index_location);
+                let bytes = self.names.as_bytes(fi_index);
+                let cid = self.bytecode.add_constant_string_bytes(bytes);
+                let hash = bytecode_builder_get_string_hash_bytes(bytes) as u8;
                 self.bytecode
                     .emit_abc(LuauOpcode::LOP_NAMECALL, regs, selfreg, hash);
                 self.bytecode.emit_aux(cid as u32);

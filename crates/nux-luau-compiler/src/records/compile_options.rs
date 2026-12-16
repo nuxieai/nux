@@ -155,7 +155,7 @@ impl<'a> ResolvedCompileOptions<'a> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HostVectorType {
     interned: AstName,
-    static_builtin: Option<&'static core::ffi::CStr>,
+    static_builtin: Option<&'static str>,
 }
 
 impl HostVectorType {
@@ -164,11 +164,11 @@ impl HostVectorType {
             return Self::default();
         };
         let static_builtin = match name {
-            "boolean" => Some(c"boolean"),
-            "number" => Some(c"number"),
-            "integer" => Some(c"integer"),
-            "string" => Some(c"string"),
-            "vector" => Some(c"vector"),
+            "boolean" => Some("boolean"),
+            "number" => Some("number"),
+            "integer" => Some("integer"),
+            "string" => Some("string"),
+            "vector" => Some("vector"),
             _ => None,
         };
         Self {
@@ -178,14 +178,19 @@ impl HostVectorType {
     }
 
     #[inline]
-    pub(crate) fn matches(&self, name: AstName) -> bool {
-        if !self.interned.value.is_null() && name == self.interned {
+    pub(crate) fn matches(&self, names: &AstNameTable, name: AstName) -> bool {
+        if !self.interned.is_empty() && name == self.interned {
             return true;
         }
         if let Some(static_name) = self.static_builtin {
-            return name.operator_eq_c_char(static_name.as_ptr());
+            return names.eq_str(name, static_name);
         }
         false
+    }
+
+    #[inline]
+    pub(crate) fn matches_spelling(&self, spelling: &str) -> bool {
+        self.static_builtin == Some(spelling)
     }
 }
 
@@ -353,13 +358,33 @@ impl ResolvedCompileOptions<'static> {
 }
 
 /// Look up an interned [`AstName`] by Rust string slice without requiring a
-/// trailing NUL byte.
+/// trailing NUL byte. Empty option strings always return [`AstName::NONE`] so
+/// they never match an interned empty quoted property name.
 #[inline]
 pub(crate) fn lookup_ast_name(names: &AstNameTable, s: &str) -> AstName {
-    if s.is_empty() || u32::try_from(s.len()).is_err() {
+    if s.is_empty() {
         return AstName::new();
     }
-    names
-        .get_with_type(s.as_ptr().cast::<core::ffi::c_char>(), s.len())
-        .0
+    names.get_str(s)
+}
+
+/// Provide a NUL-terminated `*const c_char` view of `bytes` to a legacy FFI
+/// callback without heap allocation for short identifiers.
+#[inline]
+pub(crate) fn with_c_str_bytes<R>(
+    bytes: &[u8],
+    f: impl FnOnce(*const core::ffi::c_char) -> R,
+) -> R {
+    if bytes.len() < 64 {
+        let mut buf = [0u8; 64];
+        if let Some(dst) = buf.get_mut(..bytes.len()) {
+            dst.copy_from_slice(bytes);
+        }
+        f(buf.as_ptr().cast::<core::ffi::c_char>())
+    } else {
+        let mut buf = Vec::with_capacity(bytes.len().saturating_add(1));
+        buf.extend_from_slice(bytes);
+        buf.push(0);
+        f(buf.as_ptr().cast::<core::ffi::c_char>())
+    }
 }

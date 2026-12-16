@@ -36,30 +36,28 @@ impl Parser<'_, '_> {
 
         let ident = get_identifier(expr);
 
-        if ident.operator_eq_c_char(c"type".as_ptr()) {
+        if self.lexer.names().eq_str(ident, "type") {
             return self.parse_type_alias(&unsafe { (*expr).base.location }, false, unsafe {
                 (*expr).base.location.begin
             });
         }
 
         if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
-            && ident.operator_eq_c_char(c"class".as_ptr())
+            && self.lexer.names().eq_str(ident, "class")
         {
             return self.parse_class_stat(&start, false);
         }
 
-        if ident.operator_eq_c_char(c"export".as_ptr()) {
+        if self.lexer.names().eq_str(ident, "export") {
             if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                let current = self.lexer.current();
+                let current = *self.lexer.current();
                 let is_local = current.r#type == Type::ReservedLocal;
                 let is_function = current.r#type == Type::ReservedFunction;
                 let is_const = current.r#type == Type::Name
-                    && AstName::ast_name_c_char(current.data.as_name())
-                        .operator_eq_c_char(c"const".as_ptr());
+                    && self.lexer.names().eq_str(current.data.as_name(), "const");
                 let is_class = nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
                     && current.r#type == Type::Name
-                    && AstName::ast_name_c_char(current.data.as_name())
-                        .operator_eq_c_char(c"class".as_ptr());
+                    && self.lexer.names().eq_str(current.data.as_name(), "class");
 
                 if is_local || is_function || is_const || is_class {
                     return self.parse_export_value(
@@ -72,8 +70,7 @@ impl Parser<'_, '_> {
                         None,
                     );
                 } else if current.r#type == Type::Name
-                    && AstName::ast_name_c_char(current.data.as_name())
-                        .operator_eq_c_char(c"type".as_ptr())
+                    && self.lexer.names().eq_str(current.data.as_name(), "type")
                 {
                     let type_keyword_position = current.location.begin;
                     self.next_lexeme();
@@ -84,14 +81,18 @@ impl Parser<'_, '_> {
                     );
                 }
             } else if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
-                && AstName::ast_name_c_char(self.lexer.current().data.as_name())
-                    .operator_eq_c_char(c"class".as_ptr())
+                && self
+                    .lexer
+                    .names()
+                    .eq_str(self.lexer.current().data.as_name(), "class")
             {
                 self.next_lexeme();
                 return self.parse_class_stat(&start, true);
             } else if self.lexer.current().r#type == Type::Name
-                && AstName::ast_name_c_char(self.lexer.current().data.as_name())
-                    .operator_eq_c_char(c"type".as_ptr())
+                && self
+                    .lexer
+                    .names()
+                    .eq_str(self.lexer.current().data.as_name(), "type")
             {
                 let type_keyword_position = self.lexer.current().location.begin;
                 self.next_lexeme();
@@ -103,11 +104,11 @@ impl Parser<'_, '_> {
             }
         }
 
-        if ident.operator_eq_c_char(c"continue".as_ptr()) {
+        if self.lexer.names().eq_str(ident, "continue") {
             return self.parser_parse_continue(&unsafe { (*expr).base.location });
         }
 
-        if ident.operator_eq_c_char(c"const".as_ptr()) {
+        if self.lexer.names().eq_str(ident, "const") {
             return self.parse_local(
                 unsafe { (*expr).base.location },
                 unsafe { (*expr).base.location.begin },
@@ -120,7 +121,7 @@ impl Parser<'_, '_> {
             );
         }
 
-        if self.options.allow_declaration_syntax && ident.operator_eq_c_char(c"declare".as_ptr()) {
+        if self.options.allow_declaration_syntax && self.lexer.names().eq_str(ident, "declare") {
             return self.parse_declaration(
                 &unsafe { (*expr).base.location },
                 &AstArray {

@@ -35,8 +35,7 @@ impl Parser<'_, '_> {
         if let Some(local) = value.copied().filter(|p| !p.is_null()) {
             let local_ref = unsafe { &*local };
             if local_ref.function_depth < self.type_function_depth {
-                let local_name =
-                    unsafe { core::ffi::CStr::from_ptr(local_ref.name.value).to_string_lossy() };
+                let local_name = self.lexer.names().as_str_lossy(local_ref.name).into_owned();
                 return Ok(self.report_expr_error(
                     self.lexer.current().location,
                     AstArray::default(),

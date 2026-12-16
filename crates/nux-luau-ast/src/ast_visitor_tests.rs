@@ -60,17 +60,12 @@ fn is<T: AstNodeClass>(node: &AstNode) -> bool {
     node.is::<T>()
 }
 
-/// Parse `src` (requiring no errors) and hand the root block to `f`.
-fn with_block(src: &str, f: impl FnOnce(&AstStatBlock)) {
+/// Parse `src` with `options` (requiring no errors) and hand the root block
+/// and interned name table to `f`.
+fn with_block_opts(src: &str, options: ParseOptions, f: impl FnOnce(&AstStatBlock, &AstNameTable)) {
     let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new(&mut allocator);
-    let result = Parser::parse(
-        src,
-        src.len(),
-        &mut names,
-        &mut allocator,
-        ParseOptions::default(),
-    );
+    let mut names = AstNameTable::new();
+    let result = Parser::parse(src, src.len(), &mut names, &mut allocator, options);
     assert!(
         result.errors.is_empty(),
         "unexpected parse errors: {}",
@@ -78,7 +73,12 @@ fn with_block(src: &str, f: impl FnOnce(&AstStatBlock)) {
     );
     assert!(!result.root.is_null(), "expected non-null parse root");
     let block = unsafe { &*result.root };
-    f(block);
+    f(block, &names);
+}
+
+/// Parse `src` (requiring no errors) and hand the root block to `f`.
+fn with_block(src: &str, f: impl FnOnce(&AstStatBlock)) {
+    with_block_opts(src, ParseOptions::default(), |block, _| f(block));
 }
 
 #[test]
@@ -181,6 +181,57 @@ fn typed_fallback_chains_reach_category_hooks() {
             assert!(v.types >= 3); // number, string, boolean
             assert!(v.type_packs >= 2); // explicit return pack + variadic tail pack
             assert_eq!(v.numbers, vec![42.0]);
+        },
+    );
+}
+
+#[test]
+fn quoted_empty_string_property_names_intern_as_nonzero_ast_names() {
+    use crate::records::ast_name::AstName;
+    use crate::records::ast_stat_declare_extern_type::AstStatDeclareExternType;
+    use crate::records::ast_type_table::AstTypeTable;
+
+    #[derive(Default)]
+    struct PropCollector {
+        table_props: Vec<AstName>,
+        extern_props: Vec<AstName>,
+    }
+
+    impl AstVisitor for PropCollector {
+        fn visit_type_table(&mut self, node: &AstTypeTable) -> bool {
+            for prop in node.props.as_slice() {
+                self.table_props.push(prop.name);
+            }
+            false
+        }
+
+        fn visit_stat_declare_extern_type(&mut self, node: &AstStatDeclareExternType) -> bool {
+            for prop in node.props.as_slice() {
+                self.extern_props.push(prop.name);
+            }
+            false
+        }
+    }
+
+    let opts = ParseOptions {
+        allow_declaration_syntax: true,
+        ..ParseOptions::default()
+    };
+    with_block_opts(
+        "type T = { [\"\"]: number }\ndeclare extern type E with\n  [\"\"]: number\nend\n",
+        opts,
+        |block, names| {
+            let mut v = PropCollector::default();
+            block.visit(&mut v);
+            assert_eq!(v.table_props.len(), 1);
+            assert_eq!(v.extern_props.len(), 1);
+            let table_name = v.table_props[0];
+            let extern_name = v.extern_props[0];
+            assert!(!table_name.is_empty());
+            assert_eq!(table_name, extern_name);
+            assert!(names.eq_bytes(table_name, b""));
+            assert!(names.eq_str(table_name, ""));
+            assert!(!names.eq_bytes(AstName::NONE, b""));
         },
     );
 }

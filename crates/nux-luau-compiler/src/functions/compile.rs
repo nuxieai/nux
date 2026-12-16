@@ -23,7 +23,7 @@ fn compile_bytes_with_input(
     LUAU_TIMETRACE_SCOPE!("compile", "Compiler");
 
     let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new(&mut allocator);
+    let mut names = AstNameTable::new();
     let result: ParseResult = Parser::parse_bytes(
         source,
         source.len(),
@@ -845,14 +845,13 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let _flags = nux_luau_common::ScopedAllFlags::enter(true);
 
-        extern "C" fn string_cb(
+        unsafe extern "C" fn string_cb(
             _library: *const core::ffi::c_char,
             member: *const core::ffi::c_char,
             constant: *mut crate::type_aliases::compile_constant::CompileConstant,
         ) {
             let raw = constant as crate::type_aliases::compile_constant::CompileConstant;
-            let member_name = nux_luau_ast::records::ast_name::AstName { value: member };
-            if member_name.operator_eq_c_char(c"empty".as_ptr()) {
+            if core::ffi::CStr::from_ptr(member) == c"empty" {
                 crate::functions::set_compile_constant_string::set_compile_constant_string(
                     raw,
                     core::ptr::null(),
@@ -1020,5 +1019,189 @@ mod tests {
         )
         .expect("raw inferred vector_type=number compile");
         assert_eq!(number_vec_inferred, raw_inferred);
+    }
+
+    #[test]
+    fn type_alias_shadowing_primitive_name_does_not_override_inferred_builtin_types() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        let opts = SafeCompileOptions {
+            optimization_level: 2,
+            type_info_level: 1,
+            debug_level: 0,
+            ..SafeCompileOptions::default()
+        };
+        let without_alias =
+            "\nlocal function f(a)\n  local y = math.abs(a)\n  return y + a\nend\nreturn f\n";
+        let with_alias =
+            "type number = string\nlocal function f(a)\n  local y = math.abs(a)\n  return y + a\nend\nreturn f\n";
+        assert_eq!(
+            compile_source(without_alias, &opts).expect("compile without alias"),
+            compile_source(with_alias, &opts).expect("compile with alias"),
+            "user `type number = string` must not shadow inferred BuiltinAstTypes::number_type"
+        );
+    }
+
+    #[test]
+    fn record_table_keys_remain_valid_after_name_table_growth() {
+        let mut src = String::from("local t = { first_record_key = 1, second_record_key = 2 }\n");
+        for i in 0..300 {
+            src.push_str(&alloc::format!("local ident_growth_{i} = {i}\n"));
+        }
+        src.push_str("return t, ident_growth_0\n");
+
+        let bc = compile_source(&src, &SafeCompileOptions::default())
+            .expect("table record keys must survive AstNameTable reallocation");
+        assert!(
+            bc.windows(b"first_record_key".len())
+                .any(|w| w == b"first_record_key"),
+            "first record key missing from compiled bytecode"
+        );
+        assert!(
+            bc.windows(b"second_record_key".len())
+                .any(|w| w == b"second_record_key"),
+            "second record key missing from compiled bytecode"
+        );
+    }
+
+    #[test]
+    fn write_only_quoted_table_property_is_ignored_when_inferring_reads() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        let opts = SafeCompileOptions {
+            optimization_level: 2,
+            type_info_level: 1,
+            debug_level: 0,
+            ..SafeCompileOptions::default()
+        };
+        let split_src =
+            "local function f(t: { write [\"x\"]: number, read x: any })\n  return 1 + t.x\nend\nreturn f\n";
+        let read_only_src =
+            "local function f(t: { read x: any })\n  return 1 + t.x\nend\nreturn f\n";
+        let number_src =
+            "local function f(t: { read x: number })\n  return 1 + t.x\nend\nreturn f\n";
+
+        let split_bc = compile_source(split_src, &opts).expect("compile split read/write type");
+        let read_only_bc = compile_source(read_only_src, &opts).expect("compile read-only type");
+        let number_bc = compile_source(number_src, &opts).expect("compile number read type");
+
+        assert_eq!(
+            split_bc, read_only_bc,
+            "reading `t.x` must skip `write [\"x\"]: number` and use `read x: any`"
+        );
+        assert_ne!(
+            split_bc, number_bc,
+            "commutative ADDK rewrite must not trigger when only the write type is `number`"
+        );
+    }
+
+    #[test]
+    fn library_constant_folding_is_gated_per_referenced_global() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        let opts = SafeCompileOptions {
+            optimization_level: 2,
+            debug_level: 0,
+            libraries_with_known_members: vec![String::from("HostLibrary")],
+            ..SafeCompileOptions::default()
+        };
+
+        let without_type = "\nmath = { pi = 7 }\nreturn math.pi\n";
+        let with_quoted_type =
+            "type Shape = { [\"HostLibrary\"]: boolean }\nmath = { pi = 7 }\nreturn math.pi\n";
+        let folded_math_pi = "return math.pi\n";
+
+        let bc_without = compile_source(without_type, &opts).expect("compile without type");
+        let bc_with = compile_source(with_quoted_type, &opts).expect("compile with quoted type");
+        let bc_folded = compile_source(folded_math_pi, &opts).expect("compile folded math.pi");
+        assert_eq!(
+            bc_with, bc_without,
+            "unused quoted table-type key matching libraries_with_known_members must not fold overwritten `math.pi`"
+        );
+        assert_ne!(bc_with, bc_folded);
+
+        static CALLBACK_COUNT: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        extern "C" fn record_const_cb(
+            _library: *const core::ffi::c_char,
+            _member: *const core::ffi::c_char,
+            constant: *mut crate::type_aliases::compile_constant::CompileConstant,
+        ) {
+            CALLBACK_COUNT.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            crate::functions::set_compile_constant_number::set_compile_constant_number(
+                constant as crate::type_aliases::compile_constant::CompileConstant,
+                42.0,
+            );
+        }
+
+        let libs = [c"HostLibrary".as_ptr(), core::ptr::null()];
+        let raw_opts = CompileOptions {
+            optimization_level: 2,
+            debug_level: 0,
+            libraries_with_known_members: libs.as_ptr(),
+            library_member_constant_cb: Some(record_const_cb),
+            ..CompileOptions::default()
+        };
+
+        // An unlisted global must not trigger the callback even when a quoted
+        // type property interns a listed library name.
+        CALLBACK_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+        let _ = compile_bytes_raw(
+            b"type Shape = { [\"HostLibrary\"]: boolean }\nreturn OtherLib.k\n",
+            &raw_opts,
+            &ParseOptions::default(),
+            None,
+        )
+        .expect("compile OtherLib.k");
+        assert_eq!(
+            CALLBACK_COUNT.load(core::sync::atomic::Ordering::SeqCst),
+            0,
+            "unlisted global must not invoke library_member_constant_cb"
+        );
+
+        // A written listed library must not trigger the callback even when
+        // `math` is eligible for folding in the same chunk.
+        CALLBACK_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+        let _ = compile_bytes_raw(
+            b"local p = math.pi\nHostLibrary = { k = 7 }\nreturn p, HostLibrary.k\n",
+            &raw_opts,
+            &ParseOptions::default(),
+            None,
+        )
+        .expect("compile written HostLibrary");
+        assert_eq!(
+            CALLBACK_COUNT.load(core::sync::atomic::Ordering::SeqCst),
+            0,
+            "written library global must not invoke library_member_constant_cb"
+        );
+
+        // An unwritten listed library still folds via the callback.
+        CALLBACK_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+        let bc_custom_folded = compile_bytes_raw(
+            b"return HostLibrary.k\n",
+            &raw_opts,
+            &ParseOptions::default(),
+            None,
+        )
+        .expect("compile eligible HostLibrary.k");
+        assert_eq!(
+            CALLBACK_COUNT.load(core::sync::atomic::Ordering::SeqCst),
+            1,
+            "eligible library global must invoke library_member_constant_cb"
+        );
+        let bc_literal = compile_source("return 42\n", &opts).expect("compile return 42");
+        assert_eq!(
+            bc_custom_folded, bc_literal,
+            "HostLibrary.k must fold to constant 42"
+        );
     }
 }

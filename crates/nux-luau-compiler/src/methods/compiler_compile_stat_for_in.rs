@@ -56,9 +56,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         &self.variables,
                     );
 
-                    if builtin.is_global("ipairs") {
+                    if builtin.is_global(self.names, "ipairs") {
                         skip_op = LuauOpcode::LOP_FORGPREP_INEXT;
-                    } else if builtin.is_global("pairs") {
+                    } else if builtin.is_global(self.names, "pairs") {
                         skip_op = LuauOpcode::LOP_FORGPREP_NEXT;
                     }
                 } else if stat_ref.values.size == 2 && !self.getfenv_used && !self.setfenv_used {
@@ -68,7 +68,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         &self.variables,
                     );
 
-                    if builtin.is_global("next") {
+                    if builtin.is_global(self.names, "next") {
                         skip_op = LuauOpcode::LOP_FORGPREP_NEXT;
                     }
                 }

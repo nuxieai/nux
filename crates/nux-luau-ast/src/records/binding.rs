@@ -29,7 +29,7 @@ mod tests {
     #[test]
     fn binding_default_initializes_fields_safely() {
         let binding = Binding::default();
-        assert!(binding.name.name.value.is_null());
+        assert!(binding.name.name.is_empty());
         assert_eq!(binding.name.location, Location::default());
         assert!(binding.annotation.is_null());
         assert_eq!(binding.colon_position, Position { line: 0, column: 0 });

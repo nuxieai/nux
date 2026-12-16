@@ -16,13 +16,14 @@ impl Parser<'_, '_> {
             if !local.local.is_null() && unsafe { (*local.local).is_const } {
                 let location = unsafe { (*expr).base.location };
                 let expressions = self.copy_initializer_list_t(&[expr]);
-                let name = unsafe { (*local.local).name.value };
+                let name = unsafe { (*local.local).name };
+                let name_str = self.lexer.names().as_str_lossy(name).into_owned();
                 return self.report_expr_error(
                     location,
                     expressions,
                     format_args!(
                         "Variable '{}' is constant and may not be reassigned",
-                        unsafe { core::ffi::CStr::from_ptr(name).to_string_lossy() }
+                        name_str
                     ),
                 );
             }
@@ -31,25 +32,27 @@ impl Parser<'_, '_> {
         if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get() {
             let class_stat = self.get_matching_class(expr);
             if !class_stat.is_null() {
-                let name = unsafe { (*(*class_stat).name).name.value };
-                let line = unsafe {
-                    (*class_stat)
-                        .base
-                        .base
-                        .location
-                        .begin
-                        .line
-                        .saturating_add(1)
+                let (name, line, location) = unsafe {
+                    (
+                        (*(*class_stat).name).name,
+                        (*class_stat)
+                            .base
+                            .base
+                            .location
+                            .begin
+                            .line
+                            .saturating_add(1),
+                        (*expr).base.location,
+                    )
                 };
-                let location = unsafe { (*expr).base.location };
                 let expressions = self.copy_initializer_list_t(&[expr]);
+                let name_str = self.lexer.names().as_str_lossy(name).into_owned();
                 return self.report_expr_error(
                     location,
                     expressions,
                     format_args!(
                         "'{}' refers to a class and cannot be used as a variable name (defined on line {})",
-                        unsafe { core::ffi::CStr::from_ptr(name).to_string_lossy() },
-                        line
+                        name_str, line
                     ),
                 );
             }

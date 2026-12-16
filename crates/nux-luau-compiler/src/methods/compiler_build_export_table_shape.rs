@@ -1,4 +1,3 @@
-use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
 use nux_luau_bytecode::records::table_shape::TableShape;
@@ -26,11 +25,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 }
             };
 
-            let key_cid = unsafe {
-                with_ast_name_bytes((*exported_local).name, |bytes| {
-                    self.bytecode.add_constant_string_bytes(bytes)
-                })
-            };
+            let local_name = unsafe { (*exported_local).name };
+            let key_cid = self
+                .bytecode
+                .add_constant_string_bytes(self.names.as_bytes(local_name));
             if key_cid < 0 {
                 return Ok(());
             }

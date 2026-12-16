@@ -158,7 +158,10 @@ impl Parser<'_, '_> {
                     return Ok(node as *mut AstExpr);
                 }
                 _ => {
-                    let current_str = p.lexer.current().to_string(p.lexer.source());
+                    let current_str = p
+                        .lexer
+                        .current()
+                        .to_string(p.lexer.source(), p.lexer.names());
                     return Ok(p.report_expr_error(
                         end_location,
                         AstArray {

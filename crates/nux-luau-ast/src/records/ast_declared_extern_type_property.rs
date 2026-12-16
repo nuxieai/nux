@@ -16,9 +16,7 @@ pub struct AstDeclaredExternTypeProperty {
 impl Default for AstDeclaredExternTypeProperty {
     fn default() -> Self {
         Self {
-            name: AstName {
-                value: core::ptr::null(),
-            },
+            name: AstName::new(),
             name_location: Location::default(),
             ty: core::ptr::null_mut(),
             is_method: false,

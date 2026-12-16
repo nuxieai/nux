@@ -19,7 +19,7 @@ impl Parser<'_, '_> {
                         Location::new(Position::new(0, 0), Position::new(0, 0)),
                         end_mismatch_suspect.type_,
                     )
-                    .to_string(&[]);
+                    .to_string(&[], self.lexer.names());
 
                     let suggestion = format!(
                         "; did you forget to close {} at line {}?",

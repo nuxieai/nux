@@ -59,7 +59,6 @@ pub mod set_compile_constant_string;
 pub mod set_compile_constant_vector;
 pub mod set_compile_constant_vectord;
 pub mod set_compile_options_for_native_compilation;
-pub mod sref_compiler;
 pub mod sref_compiler_alt_c;
 pub mod track_values;
 pub mod undo_changes_constant_folding;

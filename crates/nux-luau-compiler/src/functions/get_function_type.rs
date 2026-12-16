@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
+use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_stat_type_alias::AstStatTypeAlias;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::enums::luau_bytecode_type::{
@@ -11,6 +12,7 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 use crate::functions::get_type::get_type;
+use crate::records::builtin_ast_types::BuiltinAstTypes;
 use crate::records::compile_options::HostVectorType;
 
 pub(crate) fn get_function_type(
@@ -18,6 +20,8 @@ pub(crate) fn get_function_type(
     type_aliases: &DenseHashMap<AstName, *mut AstStatTypeAlias>,
     host_vector_type: HostVectorType,
     userdata_types: &DenseHashMap<AstName, u8>,
+    builtin_types: &BuiltinAstTypes,
+    names: &AstNameTable,
     bytecode: &mut BytecodeBuilder<'_>,
 ) -> Vec<u8> {
     let self_ = !func_ref.self_.is_null();
@@ -49,6 +53,8 @@ pub(crate) fn get_function_type(
                 type_aliases,
                 host_vector_type,
                 userdata_types,
+                builtin_types,
+                names,
                 bytecode,
                 &mut seen_aliases,
             )

@@ -1,4 +1,3 @@
-use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::records::compiler::Compiler;
 use nux_luau_common::enums::luau_bytecode_type::LBC_TYPE_ANY;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
@@ -25,12 +24,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             if self.options.debug_level >= 2 {
                 let debugpc = self.bytecode.get_debug_pc();
-                unsafe {
-                    with_ast_name_bytes((*local).name, |bytes| {
-                        self.bytecode
-                            .push_debug_local_bytes(bytes, l.reg, l.debugpc, debugpc);
-                    });
-                }
+                let local_name = unsafe { (*local).name };
+                let bytes = self.names.as_bytes(local_name);
+                self.bytecode
+                    .push_debug_local_bytes(bytes, l.reg, l.debugpc, debugpc);
             }
 
             if self.options.type_info_level >= 1 && i >= self.arg_count {

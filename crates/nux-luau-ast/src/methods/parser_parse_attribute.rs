@@ -17,8 +17,7 @@ impl Parser<'_, '_> {
         let empty: AstArray<*mut AstExpr> = AstArray::default();
         let loc = self.lexer.current().location;
         let name = self.lexer.current().data.as_name();
-        let name_str = unsafe { core::ffi::CStr::from_ptr(name).to_string_lossy() };
-        let ty = self.validate_attribute(loc, &name_str, attributes, &empty)?;
+        let ty = self.validate_attribute(loc, name, attributes, &empty)?;
 
         self.next_lexeme();
 
@@ -27,7 +26,7 @@ impl Parser<'_, '_> {
                 loc,
                 ty.unwrap_or(AstAttrType::Unknown),
                 empty,
-                AstName { value: name },
+                name,
             ),
         );
         self.scratch_push(attributes, node);

@@ -172,15 +172,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     let var = self.alloc_reg(stat as *mut AstNode, 1)?;
                     self.compile_expr_function((*stat).func, var)?;
 
-                    let (cid, hash) = crate::functions::sref_compiler::with_ast_name_bytes(
-                        (*(*stat).name).name,
-                        |bytes| {
-                            (
-                                self.bytecode.add_constant_string_bytes(bytes),
-                                nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes(bytes) as u8,
-                            )
-                        },
-                    );
+                    let bytes = self.names.as_bytes((*(*stat).name).name);
+                    let cid = self.bytecode.add_constant_string_bytes(bytes);
+                    let hash = nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes(bytes) as u8;
                     if cid < 0 {
                         return Err(self.abort_compile(
                             (*(*stat).name).location,

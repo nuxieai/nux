@@ -3,73 +3,65 @@ use crate::functions::get_builtin_info::get_builtin_info;
 use crate::records::builtin::Builtin;
 use crate::records::builtin_info::BuiltinInfo;
 use crate::records::compile_options::ResolvedCompileOptions;
-use nux_luau_ast::records::ast_name::AstName;
+use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction::*;
 
-fn builtin(object: &'static core::ffi::CStr, method: &'static core::ffi::CStr) -> Builtin {
+fn builtin(names: &mut AstNameTable, object: &str, method: &str) -> Builtin {
     Builtin {
-        object: AstName {
-            value: object.as_ptr(),
-        },
-        method: AstName {
-            value: method.as_ptr(),
-        },
+        object: names.get_or_add_str(object),
+        method: names.get_or_add_str(method),
     }
 }
 
 #[test]
 fn rive_builtin_names_have_pinned_ids() {
+    let mut names = AstNameTable::new();
     let options = ResolvedCompileOptions::default();
     let cases = [
-        (c"math", c"fround", LBF_RIVE_FROUND as i32),
-        (c"Vector", c"xy", LBF_VECTOR as i32),
-        (c"Vector", c"distance", LBF_RIVE_VECTOR_DISTANCE as i32),
+        ("math", "fround", LBF_RIVE_FROUND as i32),
+        ("Vector", "xy", LBF_VECTOR as i32),
+        ("Vector", "distance", LBF_RIVE_VECTOR_DISTANCE as i32),
         (
-            c"Vector",
-            c"distanceSquared",
+            "Vector",
+            "distanceSquared",
             LBF_RIVE_VECTOR_DISTANCE_SQUARED as i32,
         ),
-        (c"Vector", c"origin", LBF_RIVE_VECTOR_ORIGIN as i32),
+        ("Vector", "origin", LBF_RIVE_VECTOR_ORIGIN as i32),
         (
-            c"Vector",
-            c"lengthSquared",
+            "Vector",
+            "lengthSquared",
             LBF_RIVE_VECTOR_LENGTH_SQUARED as i32,
         ),
-        (c"Vector", c"dot", LBF_RIVE_VECTOR_DOT as i32),
-        (c"Vector", c"length", LBF_RIVE_VECTOR_MAGNITUDE as i32),
-        (c"Vector", c"normalized", LBF_RIVE_VECTOR_NORMALIZE as i32),
-        (c"Vector", c"lerp", LBF_RIVE_VECTOR_LERP as i32),
-        (c"Vector", c"cross", LBF_RIVE_VECTOR2_CROSS as i32),
+        ("Vector", "dot", LBF_RIVE_VECTOR_DOT as i32),
+        ("Vector", "length", LBF_RIVE_VECTOR_MAGNITUDE as i32),
+        ("Vector", "normalized", LBF_RIVE_VECTOR_NORMALIZE as i32),
+        ("Vector", "lerp", LBF_RIVE_VECTOR_LERP as i32),
+        ("Vector", "cross", LBF_RIVE_VECTOR2_CROSS as i32),
         (
-            c"Vector",
-            c"scaleAndAdd",
+            "Vector",
+            "scaleAndAdd",
             LBF_RIVE_VECTOR_SCALE_AND_ADD as i32,
         ),
         (
-            c"Vector",
-            c"scaleAndSub",
+            "Vector",
+            "scaleAndSub",
             LBF_RIVE_VECTOR_SCALE_AND_SUB as i32,
         ),
     ];
 
     for (object, method, expected) in cases {
+        let b = builtin(&mut names, object, method);
         assert_eq!(
-            get_builtin_function_id(&builtin(object, method), &options),
+            get_builtin_function_id(&b, &names, &options),
             expected,
-            "{}.{}",
-            object.to_string_lossy(),
-            method.to_string_lossy()
+            "{object}.{method}"
         );
     }
 
-    assert_eq!(
-        get_builtin_function_id(&builtin(c"vector", c"origin"), &options),
-        -1
-    );
-    assert_eq!(
-        get_builtin_function_id(&builtin(c"Vector", c"Distance"), &options),
-        -1
-    );
+    let b1 = builtin(&mut names, "vector", "origin");
+    assert_eq!(get_builtin_function_id(&b1, &names, &options), -1);
+    let b2 = builtin(&mut names, "Vector", "Distance");
+    assert_eq!(get_builtin_function_id(&b2, &names, &options), -1);
 }
 
 #[test]
@@ -106,22 +98,22 @@ fn integer_buffer_fastcalls_require_both_dark_flags() {
     let _guard = crate::rung8_tests::FLAG_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
+    let mut names = AstNameTable::new();
     let options = ResolvedCompileOptions::default();
+    let read_b = builtin(&mut names, "buffer", "readinteger");
+    let write_b = builtin(&mut names, "buffer", "writeinteger");
 
     nux_luau_common::FFlag::LuauIntegerFastcalls.push_test_override(true);
     nux_luau_common::FFlag::LuauIntegerBufferFastcalls.push_test_override(false);
-    let read_with_buffer_flag_off =
-        get_builtin_function_id(&builtin(c"buffer", c"readinteger"), &options);
-    let write_with_buffer_flag_off =
-        get_builtin_function_id(&builtin(c"buffer", c"writeinteger"), &options);
+    let read_with_buffer_flag_off = get_builtin_function_id(&read_b, &names, &options);
+    let write_with_buffer_flag_off = get_builtin_function_id(&write_b, &names, &options);
     nux_luau_common::FFlag::LuauIntegerBufferFastcalls.pop_test_override();
     nux_luau_common::FFlag::LuauIntegerFastcalls.pop_test_override();
 
     nux_luau_common::FFlag::LuauIntegerFastcalls.push_test_override(true);
     nux_luau_common::FFlag::LuauIntegerBufferFastcalls.push_test_override(true);
-    let read_with_both_on = get_builtin_function_id(&builtin(c"buffer", c"readinteger"), &options);
-    let write_with_both_on =
-        get_builtin_function_id(&builtin(c"buffer", c"writeinteger"), &options);
+    let read_with_both_on = get_builtin_function_id(&read_b, &names, &options);
+    let write_with_both_on = get_builtin_function_id(&write_b, &names, &options);
     nux_luau_common::FFlag::LuauIntegerBufferFastcalls.pop_test_override();
     nux_luau_common::FFlag::LuauIntegerFastcalls.pop_test_override();
 

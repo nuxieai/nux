@@ -44,11 +44,17 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             nux_luau_ast::visit::ast_expr_visit(condition, &mut visitor);
 
             if !visitor.undef.is_null() {
-                return Err(self.abort_compile((*condition).base.location, format_args!(
+                let undef_name = (*visitor.undef).name;
+                let cont_line = (*cont).base.location.begin.line.saturating_add(1);
+                let cond_loc = (*condition).base.location;
+                let undef_str = self.names.as_str_lossy(undef_name).into_owned();
+                return Err(self.abort_compile(
+                    cond_loc,
+                    format_args!(
                         "Local {} used in the repeat..until condition is undefined because continue statement on line {} jumps over it",
-                        core::ffi::CStr::from_ptr((*visitor.undef).name.value).to_string_lossy(),
-                        (*cont).base.location.begin.line.saturating_add(1)
-                    )));
+                        undef_str, cont_line
+                    ),
+                ));
             }
         }
 

@@ -33,7 +33,7 @@ impl Parser<'_, '_> {
             loop {
                 let name = p.parse_name("attribute name")?;
                 let name_loc = name.location;
-                let attr_name = name.name.value;
+                let attr_name = name.name;
                 let arg_open = *p.lexer.current();
                 let arg_open_type = arg_open.r#type;
 
@@ -71,15 +71,13 @@ impl Parser<'_, '_> {
                         }
                     }
 
-                    let attr_name_str =
-                        unsafe { core::ffi::CStr::from_ptr(attr_name).to_string_lossy() };
-                    let ty = p.validate_attribute(name_loc, &attr_name_str, attributes, &args)?;
+                    let ty = p.validate_attribute(name_loc, attr_name, attributes, &args)?;
                     let node = p.alloc(
                         AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                             Location::new(name_loc.begin, args_location.end),
                             ty.unwrap_or(AstAttrType::Unknown),
                             args,
-                            AstName { value: attr_name },
+                            attr_name,
                         ),
                     );
                     if p.options.store_cst_data {
@@ -92,15 +90,13 @@ impl Parser<'_, '_> {
                     }
                     p.scratch_push(attributes, node);
                 } else {
-                    let attr_name_str =
-                        unsafe { core::ffi::CStr::from_ptr(attr_name).to_string_lossy() };
-                    let ty = p.validate_attribute(name_loc, &attr_name_str, attributes, &empty)?;
+                    let ty = p.validate_attribute(name_loc, attr_name, attributes, &empty)?;
                     let node = p.alloc(
                         AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                             name_loc,
                             ty.unwrap_or(AstAttrType::Unknown),
                             empty,
-                            AstName { value: attr_name },
+                            attr_name,
                         ),
                     );
                     if p.options.store_cst_data {

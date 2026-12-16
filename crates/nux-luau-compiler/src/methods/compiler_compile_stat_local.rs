@@ -1,4 +1,3 @@
-use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr::AstExpr;
@@ -66,12 +65,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 {
                     self.ensure_export_table(stat as *mut AstNode)?;
 
-                    let (cid, hash) = with_ast_name_bytes((*local).name, |bytes| {
-                        (
-                            self.bytecode.add_constant_string_bytes(bytes),
-                            bytecode_builder_get_string_hash_bytes(bytes) as u8,
-                        )
-                    });
+                    let bytes = self.names.as_bytes((*local).name);
+                    let cid = self.bytecode.add_constant_string_bytes(bytes);
+                    let hash = bytecode_builder_get_string_hash_bytes(bytes) as u8;
                     if cid < 0 {
                         return Err(self.abort_compile(
                             (*local).location,

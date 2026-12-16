@@ -3,6 +3,7 @@
 use crate::enums::table_constant_kind::TableConstantKind;
 use crate::enums::type_constant_folding::Type;
 use crate::records::compile_error::CompileError;
+use crate::records::compile_options::with_c_str_bytes;
 use crate::records::constant::{CompileConstantSlot, ConstStringPool, Constant, ConstantData};
 use crate::records::variable::Variable;
 use crate::type_aliases::expr_constant_change_log::ExprConstantChangeLog;
@@ -19,6 +20,7 @@ use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 use nux_luau_ast::records::location::Location;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
+use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 #[derive(Debug)]
 pub(crate) struct ConstantVisitor<'a, 'pool> {
@@ -27,7 +29,7 @@ pub(crate) struct ConstantVisitor<'a, 'pool> {
     pub(crate) locals: &'a mut DenseHashMap<*mut AstLocal, Constant>,
     pub(crate) const_strings: &'a mut ConstStringPool<'pool>,
     pub(crate) builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
-    pub(crate) fold_library_k: bool,
+    pub(crate) fold_library_k: &'a DenseHashSet<AstName>,
     pub(crate) vector_double_precision: bool,
     pub(crate) library_member_constant_cb: LibraryMemberConstantCallback,
     pub(crate) string_table: &'a mut AstNameTable,
@@ -50,7 +52,7 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
         locals: &'a mut DenseHashMap<*mut AstLocal, Constant>,
         const_strings: &'a mut ConstStringPool<'pool>,
         builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
-        fold_library_k: bool,
+        fold_library_k: &'a DenseHashSet<AstName>,
         vector_double_precision: bool,
         library_member_constant_cb: LibraryMemberConstantCallback,
         string_table: &'a mut AstNameTable,
@@ -239,94 +241,104 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
                 }
             } else if value.r#type == Type::Type_Vectorf {
                 let [vx, vy, vz, _] = value.data.as_vectorf();
-                if expr.index.operator_eq_c_char(c"x".as_ptr())
-                    || expr.index.operator_eq_c_char(c"X".as_ptr())
-                {
-                    result.r#type = Type::Type_Number;
-                    result.data = ConstantData::Number(vx as f64);
-                } else if expr.index.operator_eq_c_char(c"y".as_ptr())
-                    || expr.index.operator_eq_c_char(c"Y".as_ptr())
-                {
-                    result.r#type = Type::Type_Number;
-                    result.data = ConstantData::Number(vy as f64);
-                } else if expr.index.operator_eq_c_char(c"z".as_ptr())
-                    || expr.index.operator_eq_c_char(c"Z".as_ptr())
-                {
-                    result.r#type = Type::Type_Number;
-                    result.data = ConstantData::Number(vz as f64);
+                match self.string_table.as_bytes(expr.index) {
+                    b"x" | b"X" => {
+                        result.r#type = Type::Type_Number;
+                        result.data = ConstantData::Number(vx as f64);
+                    }
+                    b"y" | b"Y" => {
+                        result.r#type = Type::Type_Number;
+                        result.data = ConstantData::Number(vy as f64);
+                    }
+                    b"z" | b"Z" => {
+                        result.r#type = Type::Type_Number;
+                        result.data = ConstantData::Number(vz as f64);
+                    }
+                    _ => {}
                 }
 
                 // Do not handle 'w' component because it isn't known if the runtime will be configured in 3-wide or 4-wide mode
                 // In 3-wide, access to 'w' will call unspecified metamethod or fail
             } else if value.r#type == Type::Type_Vectord {
                 let [vx, vy, vz, _] = value.data.as_vectord();
-                if expr.index.operator_eq_c_char(c"x".as_ptr())
-                    || expr.index.operator_eq_c_char(c"X".as_ptr())
-                {
-                    result.r#type = Type::Type_Number;
-                    result.data = ConstantData::Number(vx);
-                } else if expr.index.operator_eq_c_char(c"y".as_ptr())
-                    || expr.index.operator_eq_c_char(c"Y".as_ptr())
-                {
-                    result.r#type = Type::Type_Number;
-                    result.data = ConstantData::Number(vy);
-                } else if expr.index.operator_eq_c_char(c"z".as_ptr())
-                    || expr.index.operator_eq_c_char(c"Z".as_ptr())
-                {
-                    result.r#type = Type::Type_Number;
-                    result.data = ConstantData::Number(vz);
+                match self.string_table.as_bytes(expr.index) {
+                    b"x" | b"X" => {
+                        result.r#type = Type::Type_Number;
+                        result.data = ConstantData::Number(vx);
+                    }
+                    b"y" | b"Y" => {
+                        result.r#type = Type::Type_Number;
+                        result.data = ConstantData::Number(vy);
+                    }
+                    b"z" | b"Z" => {
+                        result.r#type = Type::Type_Number;
+                        result.data = ConstantData::Number(vz);
+                    }
+                    _ => {}
                 }
 
                 // Do not handle 'w' component because it isn't known if the runtime will be configured in 3-wide or 4-wide mode
                 // In 3-wide, access to 'w' will call unspecified metamethod or fail
-            } else if self.fold_library_k {
+            } else if !self.fold_library_k.empty() {
                 if let Some(eg) = unsafe {
                     nux_luau_ast::rtti::ast_node_as::<
                         nux_luau_ast::records::ast_expr_global::AstExprGlobal,
                     >(expr.expr as *mut AstNode)
                     .as_ref()
                 } {
-                    if eg.name.operator_eq_c_char(c"math".as_ptr()) {
-                        result = crate::functions::fold_builtin_math::fold_builtin_math(expr.index);
-                    }
+                    if self.fold_library_k.contains(&eg.name) {
+                        if self.string_table.eq_str(eg.name, "math") {
+                            result = crate::functions::fold_builtin_math::fold_builtin_math(
+                                self.string_table,
+                                expr.index,
+                            );
+                        }
 
-                    if let Some(cb) = self.library_member_constant_cb {
-                        if result.r#type == Type::Type_Unknown {
-                            let mut slot = CompileConstantSlot {
-                                constant: result,
-                                const_strings: self.const_strings,
-                            };
-                            let constant_ptr = (&mut slot as *mut CompileConstantSlot<'_, 'pool>)
-                                .cast::<crate::type_aliases::compile_constant::CompileConstant>();
-                            unsafe { cb(eg.name.value, expr.index.value, constant_ptr) };
-                            result = slot.constant;
-
-                            if matches!(result.data, ConstantData::StringLengthOverflow) {
-                                self.error.get_or_insert_with(|| {
-                                    CompileError::new(
-                                        Location::default(),
-                                        String::from(
-                                            "Exceeded custom string constant length limit",
-                                        ),
-                                    )
+                        if let Some(cb) = self.library_member_constant_cb {
+                            if result.r#type == Type::Type_Unknown {
+                                let mut slot = CompileConstantSlot {
+                                    constant: result,
+                                    const_strings: self.const_strings,
+                                };
+                                let constant_ptr = (&mut slot
+                                    as *mut CompileConstantSlot<'_, 'pool>)
+                                    .cast::<crate::type_aliases::compile_constant::CompileConstant>(
+                                    );
+                                with_c_str_bytes(self.string_table.as_bytes(eg.name), |lib_ptr| {
+                                    with_c_str_bytes(
+                                        self.string_table.as_bytes(expr.index),
+                                        |mem_ptr| unsafe { cb(lib_ptr, mem_ptr, constant_ptr) },
+                                    );
                                 });
-                                result = Constant::default();
-                            } else if self.vector_double_precision
-                                && result.r#type == Type::Type_Vectorf
-                            {
-                                let [v0, v1, v2, v3] = result.data.as_vectorf();
-                                result.r#type = Type::Type_Vectord;
-                                result.data = ConstantData::Vectord([
-                                    v0 as f64, v1 as f64, v2 as f64, v3 as f64,
-                                ]);
-                            } else if !self.vector_double_precision
-                                && result.r#type == Type::Type_Vectord
-                            {
-                                let [v0, v1, v2, v3] = result.data.as_vectord();
-                                result.r#type = Type::Type_Vectorf;
-                                result.data = ConstantData::Vectorf([
-                                    v0 as f32, v1 as f32, v2 as f32, v3 as f32,
-                                ]);
+                                result = slot.constant;
+
+                                if matches!(result.data, ConstantData::StringLengthOverflow) {
+                                    self.error.get_or_insert_with(|| {
+                                        CompileError::new(
+                                            Location::default(),
+                                            String::from(
+                                                "Exceeded custom string constant length limit",
+                                            ),
+                                        )
+                                    });
+                                    result = Constant::default();
+                                } else if self.vector_double_precision
+                                    && result.r#type == Type::Type_Vectorf
+                                {
+                                    let [v0, v1, v2, v3] = result.data.as_vectorf();
+                                    result.r#type = Type::Type_Vectord;
+                                    result.data = ConstantData::Vectord([
+                                        v0 as f64, v1 as f64, v2 as f64, v3 as f64,
+                                    ]);
+                                } else if !self.vector_double_precision
+                                    && result.r#type == Type::Type_Vectord
+                                {
+                                    let [v0, v1, v2, v3] = result.data.as_vectord();
+                                    result.r#type = Type::Type_Vectorf;
+                                    result.data = ConstantData::Vectorf([
+                                        v0 as f32, v1 as f32, v2 as f32, v3 as f32,
+                                    ]);
+                                }
                             }
                         }
                     }
@@ -347,10 +359,7 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
                 let index_bytes = self.const_strings.get(index_val.as_const_str());
                 if !index_bytes.is_empty() {
                     if let Some(props) = self.constant_tables.get(table_index) {
-                        let index_name = self.string_table.get_or_add(
-                            index_bytes.as_ptr().cast::<core::ffi::c_char>(),
-                            index_bytes.len(),
-                        );
+                        let index_name = self.string_table.get_or_add_bytes(index_bytes);
                         if let Some(prop) = props.find(&index_name) {
                             result = *prop;
                         }
@@ -395,10 +404,7 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
                     {
                         let key_bytes = self.const_strings.get(key_val.as_const_str());
                         if !key_bytes.is_empty() {
-                            let const_key = self.string_table.get_or_add(
-                                key_bytes.as_ptr().cast::<core::ffi::c_char>(),
-                                key_bytes.len(),
-                            );
+                            let const_key = self.string_table.get_or_add_bytes(key_bytes);
                             props.try_insert(const_key, value_val);
                         }
                     }

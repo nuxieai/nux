@@ -46,9 +46,7 @@ impl Parser<'_, '_> {
                 }
 
                 let arg_name: AstArgumentName = (
-                    AstName {
-                        value: self.lexer.current().data.as_name(),
-                    },
+                    self.lexer.current().data.as_name(),
                     self.lexer.current().location,
                 );
                 self.scratch_push(result_names, Some(arg_name));

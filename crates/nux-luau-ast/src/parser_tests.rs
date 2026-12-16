@@ -16,7 +16,7 @@
 
 #![cfg(test)]
 
-use core::ffi::{c_void, CStr};
+use core::ffi::c_void;
 
 use crate::records::allocator::Allocator;
 use crate::records::ast_name::AstName;
@@ -65,11 +65,10 @@ use crate::records::lexer::Lexer;
 // ------------------------------------------------------------------------
 
 /// The `Fixture` base used by `TEST_CASE_FIXTURE(Fixture, ...)`. Owns the arena
-/// and name table; both are boxed so their heap addresses stay stable when the
-/// `Fixture` is returned by value (the `AstNameTable` keeps a `*mut Allocator`).
+/// and name table.
 struct Fixture {
     allocator: Box<Allocator>,
-    names: Box<AstNameTable>,
+    names: AstNameTable,
 }
 
 // Luau 0.734 tests/Parser.test.cpp: type_pack_explicit_with_cst.
@@ -114,8 +113,8 @@ fn type_pack_explicit_with_cst() {
 
 impl Fixture {
     fn new() -> Fixture {
-        let mut allocator = Box::new(Allocator::allocator());
-        let names = Box::new(AstNameTable::new(&mut allocator));
+        let allocator = Box::new(Allocator::allocator());
+        let names = AstNameTable::new();
         Fixture { allocator, names }
     }
 
@@ -265,14 +264,9 @@ fn as_node<T: AstNodeClass>(node: *mut AstNode) -> *mut T {
 }
 
 /// The interned string behind an `AstName` (`name == "foo"` in C++ does a
-/// content compare; we read the C string and compare as `&str`).
-fn name_str(name: AstName) -> String {
-    if name.value.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(name.value) }
-        .to_string_lossy()
-        .into_owned()
+/// content compare; we resolve the interned bytes from `names`).
+fn name_str(names: &AstNameTable, name: AstName) -> String {
+    names.as_str_lossy(name).into_owned()
 }
 
 /// `node->location` — the `AstNode` base location of any node pointer.
@@ -491,11 +485,11 @@ fn function_return_type_should_disambiguate_from_function_type_and_multiple_retu
 
         let ty0 = as_node::<AstTypeReference>(at(ret_types, 0).cast());
         assert!(!ty0.is_null());
-        assert_eq!(name_str((*ty0).name), "number");
+        assert_eq!(name_str(&f.names, (*ty0).name), "number");
 
         let ty1 = as_node::<AstTypeReference>(at(ret_types, 1).cast());
         assert!(!ty1.is_null());
-        assert_eq!(name_str((*ty1).name), "string");
+        assert_eq!(name_str(&f.names, (*ty1).name), "string");
     }
 }
 
@@ -531,7 +525,7 @@ fn function_return_type_should_parse_as_function_type_annotation_with_no_args() 
 
         let ty = as_node::<AstTypeReference>(at(&(*fun_return_pack).type_list.types, 0).cast());
         assert!(!ty.is_null());
-        assert_eq!(name_str((*ty).name), "nil");
+        assert_eq!(name_str(&f.names, (*ty).name), "nil");
     }
 }
 
@@ -1250,8 +1244,7 @@ fn lex_broken_unicode() {
     // testInput = "\xFF\xFE☃․" — two invalid bytes, then U+2603 and U+2024.
     let test_input: &[u8] = b"\xFF\xFE\xE2\x98\x83\xE2\x80\xA4";
 
-    let mut alloc = Box::new(Allocator::allocator());
-    let mut table = Box::new(AstNameTable::new(&mut alloc));
+    let mut table = AstNameTable::new();
     let mut lexer = Lexer::new(test_input, &mut table, pos(0, 0));
 
     let _lexeme = *lexer.current();
@@ -2100,12 +2093,18 @@ fn short_array_types() {
         let indexer = (*annotation).indexer;
         assert!(!as_node::<AstTypeReference>((*indexer).index_type.cast()).is_null());
         assert_eq!(
-            name_str((*as_node::<AstTypeReference>((*indexer).index_type.cast())).name),
+            name_str(
+                &f.names,
+                (*as_node::<AstTypeReference>((*indexer).index_type.cast())).name
+            ),
             "number"
         );
         assert!(!as_node::<AstTypeReference>((*indexer).result_type.cast()).is_null());
         assert_eq!(
-            name_str((*as_node::<AstTypeReference>((*indexer).result_type.cast())).name),
+            name_str(
+                &f.names,
+                (*as_node::<AstTypeReference>((*indexer).result_type.cast())).name
+            ),
             "string"
         );
     }
@@ -2145,10 +2144,13 @@ fn short_array_types_do_not_break_field_names() {
         assert_eq!((*annotation).props.size, 1);
         assert!((*annotation).indexer.is_null());
         let prop = &(*annotation).props.as_slice()[0];
-        assert_eq!(name_str(prop.name), "string");
+        assert_eq!(name_str(&f.names, prop.name), "string");
         assert!(!as_node::<AstTypeReference>(prop.r#type.cast()).is_null());
         assert_eq!(
-            name_str((*as_node::<AstTypeReference>(prop.r#type.cast())).name),
+            name_str(
+                &f.names,
+                (*as_node::<AstTypeReference>(prop.r#type.cast())).name
+            ),
             "number"
         );
     }

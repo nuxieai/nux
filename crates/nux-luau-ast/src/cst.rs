@@ -1992,7 +1992,7 @@ type function Tf(a) return a end
 
         let cst_map = {
             let mut allocator = Allocator::allocator();
-            let mut names = AstNameTable::new(&mut allocator);
+            let mut names = AstNameTable::new();
             let options = ParseOptions {
                 store_cst_data: true,
                 ..Default::default()
@@ -2113,7 +2113,7 @@ type function Tf(a) return a end
 
         let source = "local n = 1_000i";
         let mut allocator = Allocator::allocator();
-        let mut names = AstNameTable::new(&mut allocator);
+        let mut names = AstNameTable::new();
         let result = Parser::parse(
             source,
             source.len(),
@@ -2137,7 +2137,7 @@ type function Tf(a) return a end
         // safely via CstNode::TypePackExplicit -> CstNode::TypeGroup.
         let source = "type T = Foo<(number) | string>";
         let mut allocator = Allocator::allocator();
-        let mut names = AstNameTable::new(&mut allocator);
+        let mut names = AstNameTable::new();
         let options = ParseOptions {
             store_cst_data: true,
             ..Default::default()
@@ -2159,7 +2159,7 @@ type function Tf(a) return a end
         source.push_str("end\n");
 
         let mut allocator = Allocator::allocator();
-        let mut names = AstNameTable::new(&mut allocator);
+        let mut names = AstNameTable::new();
         let result = Parser::parse(
             &source,
             source.len(),
@@ -2200,7 +2200,7 @@ type function Tf(a) return a end
                 }
 
                 let mut allocator = Allocator::allocator();
-                let mut names = AstNameTable::new(&mut allocator);
+                let mut names = AstNameTable::new();
                 let result = Parser::parse(
                     &fn_src,
                     fn_src.len(),
@@ -2216,7 +2216,7 @@ type function Tf(a) return a end
 
                 let expr_src = format!("local x = {}1{}", "(".repeat(250), ")".repeat(250));
                 let mut allocator2 = Allocator::allocator();
-                let mut names2 = AstNameTable::new(&mut allocator2);
+                let mut names2 = AstNameTable::new();
                 let result2 = Parser::parse(
                     &expr_src,
                     expr_src.len(),
@@ -2243,7 +2243,7 @@ type function Tf(a) return a end
 
                 for store_cst_data in [false, true] {
                     let mut alloc_m = Allocator::allocator();
-                    let mut names_m = AstNameTable::new(&mut alloc_m);
+                    let mut names_m = AstNameTable::new();
                     let res = Parser::parse(
                         &method_src,
                         method_src.len(),
@@ -2276,7 +2276,7 @@ type function Tf(a) return a end
 
                 for store_cst_data in [false, true] {
                     let mut alloc_i = Allocator::allocator();
-                    let mut names_i = AstNameTable::new(&mut alloc_i);
+                    let mut names_i = AstNameTable::new();
                     let res = Parser::parse(
                         &inst_src,
                         inst_src.len(),
