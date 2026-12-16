@@ -4,14 +4,27 @@
 //! needs to prove PNG, JPEG, or WebP bytes can be decoded must not pull WebGPU,
 //! WebGL, or their JavaScript host ABI into a raw `wasm32-unknown-unknown`
 //! module. Platform decoder mechanics that are part of Rive parity still live
-//! here: on macOS, PNG, JPEG, and WebP use ImageIO/CoreGraphics just like the
-//! C++ runtime.
+//! here: on Apple platforms (macOS and iOS), PNG, JPEG, and WebP use
+//! ImageIO/CoreGraphics just like the C++ runtime.
 //!
 //! The baseline entry points enforce the resource ceilings below. Product and
 //! platform admission may add stricter limits with [`ImageAdmissionPolicy`],
 //! but cannot relax those baseline ceilings. The explicitly named
 //! [`decode_image_rgba_unbounded`] entry point exists only for pinned low-level
 //! runtime compatibility and must not be used for untrusted product admission.
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
 
 #[cfg(target_vendor = "apple")]
 use std::ffi::c_void;
@@ -115,7 +128,9 @@ pub fn decode_png_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
         png::ColorType::GrayscaleAlpha => {
             let mut pixels = zeroed_buffer(decoded_sample_len(info.width, info.height, 4)?)?;
             for (out, value) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(2)) {
-                out.copy_from_slice(&[value[0], value[0], value[0], value[1]]);
+                if let [gray, alpha] = *value {
+                    out.copy_from_slice(&[gray, gray, gray, alpha]);
+                }
             }
             (BitmapPixelFormat::Rgba, pixels)
         }
@@ -151,20 +166,16 @@ pub fn decode_jpeg_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
     let width = u32::from(info.width);
     let height = u32::from(info.height);
     let expected_size = decoded_sample_len(width, height, 3)?;
-    let pixels = if info.pixel_format == jpeg_decoder::PixelFormat::RGB24 {
-        decoded
-    } else {
-        let mut pixels = zeroed_buffer(expected_size)?;
-        match info.pixel_format {
-            jpeg_decoder::PixelFormat::L8 => {
-                for (out, value) in pixels.chunks_exact_mut(3).zip(decoded) {
-                    out.fill(value);
-                }
+    let pixels = match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => decoded,
+        jpeg_decoder::PixelFormat::L8 => {
+            let mut pixels = zeroed_buffer(expected_size)?;
+            for (out, value) in pixels.chunks_exact_mut(3).zip(decoded) {
+                out.fill(value);
             }
-            jpeg_decoder::PixelFormat::L16 | jpeg_decoder::PixelFormat::CMYK32 => return None,
-            jpeg_decoder::PixelFormat::RGB24 => unreachable!(),
+            pixels
         }
-        pixels
+        jpeg_decoder::PixelFormat::L16 | jpeg_decoder::PixelFormat::CMYK32 => return None,
     };
     if pixels.len() != expected_size {
         return None;
@@ -179,6 +190,7 @@ pub fn decode_jpeg_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
 
 /// Decode the first WebP frame into RGBA at the start of the canvas, matching
 /// WebPDemuxGetFrame(1) + WebPDecode(fragment) rather than animation composition.
+#[cfg(not(target_vendor = "apple"))]
 pub fn decode_webp_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
     decoder.set_memory_limit(usize::MAX);
@@ -207,8 +219,11 @@ pub fn decode_webp_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
             .chunks_exact(channels)
             .zip(target.chunks_exact_mut(4))
         {
-            target[..3].copy_from_slice(&source[..3]);
-            target[3] = if channels == 4 { source[3] } else { 255 };
+            match *source {
+                [r, g, b, a] => target.copy_from_slice(&[r, g, b, a]),
+                [r, g, b] => target.copy_from_slice(&[r, g, b, 255]),
+                _ => return None,
+            }
         }
     }
     Some(DecodedBitmap {
@@ -222,6 +237,7 @@ pub fn decode_webp_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
 // image-webp accepts a RIFF container rather than libwebp's bare first-frame
 // fragment. Keep its encoded VP8/VP8L/ALPH payload unchanged and add only the
 // container metadata needed by that host API; do not composite frame offsets.
+#[cfg(not(target_vendor = "apple"))]
 fn first_webp_frame_container(data: &[u8]) -> Option<Vec<u8>> {
     let declared = usize::try_from(u32::from_le_bytes(data.get(4..8)?.try_into().ok()?))
         .ok()?
@@ -229,14 +245,16 @@ fn first_webp_frame_container(data: &[u8]) -> Option<Vec<u8>> {
     let data = data.get(..declared)?;
     let mut offset = 12usize;
     while offset.checked_add(8)? <= data.len() {
+        let size_start = offset.checked_add(4)?;
+        let size_end = offset.checked_add(8)?;
         let size = usize::try_from(u32::from_le_bytes(
-            data.get(offset + 4..offset + 8)?.try_into().ok()?,
+            data.get(size_start..size_end)?.try_into().ok()?,
         ))
         .ok()?;
-        let start = offset.checked_add(8)?;
+        let start = size_end;
         let end = start.checked_add(size)?;
         let payload = data.get(start..end)?;
-        if data.get(offset..offset + 4)? == b"ANMF" {
+        if data.get(offset..size_start)? == b"ANMF" {
             let header = payload.get(..16)?;
             let frame = payload.get(16..)?;
             let alpha = match frame.get(..4)? {
@@ -253,8 +271,8 @@ fn first_webp_frame_container(data: &[u8]) -> Option<Vec<u8>> {
             result.extend_from_slice(b"WEBPVP8X");
             result.extend_from_slice(&10u32.to_le_bytes());
             result.extend_from_slice(&[if alpha { 0x10 } else { 0 }, 0, 0, 0]);
-            result.extend_from_slice(&header[6..9]);
-            result.extend_from_slice(&header[9..12]);
+            result.extend_from_slice(header.get(6..9)?);
+            result.extend_from_slice(header.get(9..12)?);
             result.extend_from_slice(frame);
             return Some(result);
         }
@@ -267,7 +285,7 @@ fn first_webp_frame_container(data: &[u8]) -> Option<Vec<u8>> {
 /// no PNG/JPEG/WebP recognizer or portable-header preflight precedes ImageIO.
 #[cfg(target_vendor = "apple")]
 pub fn decode_apple_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
-    let (width, height, pixels) = decode_macos_image_rgba(data, None)?;
+    let (width, height, pixels) = decode_apple_image_rgba(data, None)?;
     Some(DecodedBitmap {
         width,
         height,
@@ -361,7 +379,9 @@ fn decode_portable_straight_png_rgba(
         png::ColorType::Rgb => {
             let mut pixels = zeroed_buffer(expected_rgba)?;
             for (out, rgb) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(3)) {
-                out.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                if let [r, g, b] = *rgb {
+                    out.copy_from_slice(&[r, g, b, 255]);
+                }
             }
             pixels
         }
@@ -375,7 +395,9 @@ fn decode_portable_straight_png_rgba(
         png::ColorType::GrayscaleAlpha => {
             let mut pixels = zeroed_buffer(expected_rgba)?;
             for (out, ga) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(2)) {
-                out.copy_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+                if let [gray, alpha] = *ga {
+                    out.copy_from_slice(&[gray, gray, gray, alpha]);
+                }
             }
             pixels
         }
@@ -407,23 +429,28 @@ fn decode_portable_straight_jpeg_rgba(
         }
         jpeg_decoder::PixelFormat::L16 => {
             for (out, value) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(2)) {
-                out.copy_from_slice(&[value[0], value[0], value[0], 255]);
+                if let [hi, _] = *value {
+                    out.copy_from_slice(&[hi, hi, hi, 255]);
+                }
             }
         }
         jpeg_decoder::PixelFormat::RGB24 => {
             for (out, rgb) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(3)) {
-                out.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                if let [r, g, b] = *rgb {
+                    out.copy_from_slice(&[r, g, b, 255]);
+                }
             }
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
             for (out, cmyk) in pixels.chunks_exact_mut(4).zip(decoded.chunks_exact(4)) {
-                let key = u16::from(cmyk[3]);
-                out.copy_from_slice(&[
-                    ((u16::from(cmyk[0]) * key + 127) / 255) as u8,
-                    ((u16::from(cmyk[1]) * key + 127) / 255) as u8,
-                    ((u16::from(cmyk[2]) * key + 127) / 255) as u8,
-                    255,
-                ]);
+                if let [c, m, y, k] = *cmyk {
+                    out.copy_from_slice(&[
+                        scale_u8_div_255(c, k),
+                        scale_u8_div_255(m, k),
+                        scale_u8_div_255(y, k),
+                        255,
+                    ]);
+                }
             }
         }
     }
@@ -481,7 +508,7 @@ fn decode_image_rgba_with_limit(
         decode_png_rgba(data, max_decoded_bytes)?
     } else if data.starts_with(&[0xff, 0xd8]) {
         decode_jpeg_rgba(data, max_decoded_bytes)?
-    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+    } else if is_webp_container(data) {
         decode_webp_rgba(data, max_decoded_bytes)?
     } else {
         return None;
@@ -513,7 +540,7 @@ pub fn preflight_encoded_image(data: &[u8]) -> Option<DecodedImageDimensions> {
         preflight_png(data)?
     } else if data.starts_with(&[0xff, 0xd8]) {
         preflight_jpeg(data)?
-    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+    } else if is_webp_container(data) {
         preflight_webp(data)?
     } else {
         return None;
@@ -530,7 +557,7 @@ fn preflight_encoded_image_with_limit(
         preflight_png_with_limit(data, max_decoded_bytes)?
     } else if data.starts_with(&[0xff, 0xd8]) {
         preflight_jpeg_with_limit(data, max_decoded_bytes)?
-    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+    } else if is_webp_container(data) {
         preflight_webp_with_limit(data, max_decoded_bytes)?
     } else {
         return None;
@@ -577,17 +604,18 @@ pub fn validate_encoded_image(data: &[u8]) -> Option<DecodedImageDimensions> {
     validate_encoded_image_with_policy(data, ImageAdmissionPolicy::BASELINE)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
-    decode_macos_image_rgba(data, max_decoded_bytes)
+    decode_apple_image_rgba(data, max_decoded_bytes)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png_decoder_with_limit(data, max_decoded_bytes);
     let info = decoder.read_header_info().ok()?;
     decoded_rgba_len_with_limit(info.width, info.height, max_decoded_bytes)?;
     let mut reader = decoder.read_info().ok()?;
+    #[cfg(feature = "icc")]
     let icc_profile = reader
         .info()
         .icc_profile
@@ -604,7 +632,11 @@ fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32
         (png::ColorType::Rgba, png::BitDepth::Eight) => decoded,
         (png::ColorType::Rgb, png::BitDepth::Eight) => decoded
             .chunks_exact(3)
-            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
+            .filter_map(|rgb| match *rgb {
+                [r, g, b] => Some([r, g, b, 255]),
+                _ => None,
+            })
+            .flatten()
             .collect(),
         (png::ColorType::Grayscale, png::BitDepth::Eight) => decoded
             .into_iter()
@@ -612,10 +644,15 @@ fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32
             .collect(),
         (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => decoded
             .chunks_exact(2)
-            .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
+            .filter_map(|pixel| match *pixel {
+                [gray, alpha] => Some([gray, gray, gray, alpha]),
+                _ => None,
+            })
+            .flatten()
             .collect(),
         _ => return None,
     };
+    #[cfg(feature = "icc")]
     if let Some(profile) = icc_profile {
         convert_icc_rgba_to_srgb(&mut pixels, info.width, &profile);
     }
@@ -680,7 +717,7 @@ unsafe extern "C" {
 }
 
 #[cfg(target_vendor = "apple")]
-fn decode_macos_image_rgba(
+fn decode_apple_image_rgba(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
 ) -> Option<(u32, u32, Vec<u8>)> {
@@ -789,17 +826,17 @@ fn decode_macos_image_rgba(
     Some((width, height, pixels))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn decode_jpeg_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
-    decode_macos_image_rgba(data, max_decoded_bytes)
+    decode_apple_image_rgba(data, max_decoded_bytes)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn decode_jpeg_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
     decode_portable_jpeg_rgba(data, max_decoded_bytes)
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(target_vendor = "apple"), test))]
 fn decode_portable_jpeg_rgba(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
@@ -815,6 +852,7 @@ fn decode_portable_jpeg_rgba(
     )?;
     let decoded = decoder.decode().ok()?;
     let info = decoder.info()?;
+    #[cfg(feature = "icc")]
     let icc_profile = decoder.icc_profile();
     let mut pixels: Vec<u8> = match info.pixel_format {
         jpeg_decoder::PixelFormat::L8 => decoded
@@ -823,25 +861,35 @@ fn decode_portable_jpeg_rgba(
             .collect(),
         jpeg_decoder::PixelFormat::L16 => decoded
             .chunks_exact(2)
-            .flat_map(|value| [value[0], value[0], value[0], 255])
+            .filter_map(|value| match *value {
+                [hi, _] => Some([hi, hi, hi, 255]),
+                _ => None,
+            })
+            .flatten()
             .collect(),
         jpeg_decoder::PixelFormat::RGB24 => decoded
             .chunks_exact(3)
-            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
+            .filter_map(|rgb| match *rgb {
+                [r, g, b] => Some([r, g, b, 255]),
+                _ => None,
+            })
+            .flatten()
             .collect(),
         jpeg_decoder::PixelFormat::CMYK32 => decoded
             .chunks_exact(4)
-            .flat_map(|cmyk| {
-                let key = u16::from(cmyk[3]);
-                [
-                    ((u16::from(cmyk[0]) * key + 127) / 255) as u8,
-                    ((u16::from(cmyk[1]) * key + 127) / 255) as u8,
-                    ((u16::from(cmyk[2]) * key + 127) / 255) as u8,
+            .filter_map(|cmyk| match *cmyk {
+                [c, m, y, k] => Some([
+                    scale_u8_div_255(c, k),
+                    scale_u8_div_255(m, k),
+                    scale_u8_div_255(y, k),
                     255,
-                ]
+                ]),
+                _ => None,
             })
+            .flatten()
             .collect(),
     };
+    #[cfg(feature = "icc")]
     if let Some(profile) = icc_profile {
         convert_icc_rgba_to_srgb(&mut pixels, u32::from(info.width), &profile);
     }
@@ -849,18 +897,19 @@ fn decode_portable_jpeg_rgba(
     Some((u32::from(info.width), u32::from(info.height), pixels))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn decode_webp_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
-    decode_macos_image_rgba(data, max_decoded_bytes)
+    decode_apple_image_rgba(data, max_decoded_bytes)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn decode_webp_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
     decoder.set_memory_limit(max_decoded_bytes.unwrap_or(usize::MAX));
     let (width, height) = decoder.dimensions();
     decoded_rgba_len_with_limit(width, height, max_decoded_bytes)?;
     let has_alpha = decoder.has_alpha();
+    #[cfg(feature = "icc")]
     let icc_profile = decoder.icc_profile().ok()?;
     let output_buffer_size = decoder.output_buffer_size()?;
     if max_decoded_bytes.is_some_and(|limit| output_buffer_size > limit) {
@@ -873,9 +922,14 @@ fn decode_webp_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u3
     } else {
         decoded
             .chunks_exact(3)
-            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
+            .filter_map(|rgb| match *rgb {
+                [r, g, b] => Some([r, g, b, 255]),
+                _ => None,
+            })
+            .flatten()
             .collect()
     };
+    #[cfg(feature = "icc")]
     if let Some(profile) = icc_profile {
         convert_icc_rgba_to_srgb(&mut pixels, width, &profile);
     }
@@ -883,7 +937,7 @@ fn decode_webp_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u3
     Some((width, height, pixels))
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(all(feature = "icc", any(not(target_vendor = "apple"), test)))]
 fn convert_icc_rgba_to_srgb(pixels: &mut [u8], width: u32, icc_profile: &[u8]) {
     let Ok(source) = moxcms::ColorProfile::new_from_slice(icc_profile) else {
         return;
@@ -906,7 +960,9 @@ fn convert_icc_rgba_to_srgb(pixels: &mut [u8], width: u32, icc_profile: &[u8]) {
     if row_bytes == 0 || !pixels.len().is_multiple_of(row_bytes) {
         return;
     }
-    let mut converted = vec![0; pixels.len()];
+    let Some(mut converted) = zeroed_buffer(pixels.len()) else {
+        return;
+    };
     for (source, destination) in pixels
         .chunks_exact(row_bytes)
         .zip(converted.chunks_exact_mut(row_bytes))
@@ -918,13 +974,109 @@ fn convert_icc_rgba_to_srgb(pixels: &mut [u8], width: u32, icc_profile: &[u8]) {
     pixels.copy_from_slice(&converted);
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[inline]
+fn scale_u8_div_255(channel: u8, factor: u8) -> u8 {
+    let numerator = u16::from(channel)
+        .saturating_mul(u16::from(factor))
+        .saturating_add(127);
+    numerator.checked_div(255).unwrap_or(0) as u8
+}
+
+#[cfg(any(not(target_vendor = "apple"), test))]
 fn premultiply_rgba(pixels: &mut [u8]) {
     for pixel in pixels.chunks_exact_mut(4) {
-        let alpha = u16::from(pixel[3]);
-        for channel in &mut pixel[..3] {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        if let [r, g, b, a] = pixel {
+            let alpha = *a;
+            *r = scale_u8_div_255(*r, alpha);
+            *g = scale_u8_div_255(*g, alpha);
+            *b = scale_u8_div_255(*b, alpha);
         }
+    }
+}
+
+fn is_webp_container(data: &[u8]) -> bool {
+    data.get(0..4) == Some(b"RIFF".as_slice()) && data.get(8..12) == Some(b"WEBP".as_slice())
+}
+
+/// Pure-Rust RFC 9649 WebP header dimension preflight (`VP8X`, `VP8 `, `VP8L`).
+///
+/// Avoids pulling `image-webp` into Apple builds (which decode WebP natively
+/// through ImageIO) and rejects truncated containers before allocation.
+fn parse_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let header: &[u8; 12] = data.get(..12)?.try_into().ok()?;
+    let [
+        b'R',
+        b'I',
+        b'F',
+        b'F',
+        s0,
+        s1,
+        s2,
+        s3,
+        b'W',
+        b'E',
+        b'B',
+        b'P',
+    ] = *header
+    else {
+        return None;
+    };
+    let riff_size = usize::try_from(u32::from_le_bytes([s0, s1, s2, s3])).ok()?;
+    if riff_size < 4 {
+        return None;
+    }
+    let riff_end = riff_size.checked_add(8)?;
+    if riff_end > data.len() {
+        return None;
+    }
+    let chunk_header: &[u8; 8] = data.get(12..20)?.try_into().ok()?;
+    let [c0, c1, c2, c3, n0, n1, n2, n3] = *chunk_header;
+    let chunk_size = usize::try_from(u32::from_le_bytes([n0, n1, n2, n3])).ok()?;
+    let chunk_end = 20usize.checked_add(chunk_size)?;
+    if chunk_end > riff_end {
+        return None;
+    }
+    let payload = data.get(20..chunk_end)?;
+    match [c0, c1, c2, c3] {
+        [b'V', b'P', b'8', b'X'] => {
+            if chunk_size != 10 {
+                return None;
+            }
+            let &[flags, r1, r2, r3, w0, w1, w2, h0, h1, h2] = payload else {
+                return None;
+            };
+            if (flags & 0xc1) != 0 || r1 != 0 || r2 != 0 || r3 != 0 {
+                return None;
+            }
+            let width = u32::from_le_bytes([w0, w1, w2, 0]).checked_add(1)?;
+            let height = u32::from_le_bytes([h0, h1, h2, 0]).checked_add(1)?;
+            Some((width, height))
+        }
+        [b'V', b'P', b'8', b' '] => {
+            let vp8: &[u8; 10] = payload.get(..10)?.try_into().ok()?;
+            let [ft0, _, _, sc0, sc1, sc2, w0, w1, h0, h1] = *vp8;
+            if (ft0 & 1) != 0 || [sc0, sc1, sc2] != [0x9d, 0x01, 0x2a] {
+                return None;
+            }
+            let width = u32::from(u16::from_le_bytes([w0, w1]) & 0x3fff);
+            let height = u32::from(u16::from_le_bytes([h0, h1]) & 0x3fff);
+            (width > 0 && height > 0).then_some((width, height))
+        }
+        [b'V', b'P', b'8', b'L'] => {
+            let vp8l: &[u8; 5] = payload.get(..5)?.try_into().ok()?;
+            let [sig, b0, b1, b2, b3] = *vp8l;
+            if sig != 0x2f {
+                return None;
+            }
+            let bits = u32::from_le_bytes([b0, b1, b2, b3]);
+            if (bits >> 29) != 0 {
+                return None;
+            }
+            let width = (bits & 0x3fff).checked_add(1)?;
+            let height = ((bits >> 14) & 0x3fff).checked_add(1)?;
+            Some((width, height))
+        }
+        _ => None,
     }
 }
 
@@ -964,9 +1116,7 @@ fn preflight_jpeg_with_limit(data: &[u8], max_decoded_bytes: Option<usize>) -> O
 }
 
 fn preflight_webp_with_limit(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32)> {
-    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
-    decoder.set_memory_limit(max_decoded_bytes.unwrap_or(usize::MAX));
-    let dimensions = decoder.dimensions();
+    let dimensions = parse_webp_dimensions(data)?;
     decoded_rgba_len_with_limit(dimensions.0, dimensions.1, max_decoded_bytes)?;
     Some(dimensions)
 }
@@ -989,9 +1139,7 @@ fn preflight_jpeg(data: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn preflight_webp(data: &[u8]) -> Option<(u32, u32)> {
-    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
-    decoder.set_memory_limit(MAX_DECODED_IMAGE_BYTES);
-    let dimensions = decoder.dimensions();
+    let dimensions = parse_webp_dimensions(data)?;
     decoded_rgba_len(dimensions.0, dimensions.1)?;
     Some(dimensions)
 }
@@ -1323,24 +1471,27 @@ mod tests {
                 _ => None,
             })
             .expect("ICC PNG");
-        let reader = png::Decoder::new(std::io::Cursor::new(encoded))
-            .read_info()
-            .expect("PNG header");
-        let profile = reader.info().icc_profile.as_ref().expect("ICC profile");
-        let mut pixel = [64, 128, 192, 77];
-        let original = pixel;
-        super::convert_icc_rgba_to_srgb(&mut pixel, 1, profile);
-        assert_ne!(pixel[..3], original[..3]);
-        assert_eq!(pixel[3], original[3]);
+        #[cfg(feature = "icc")]
+        {
+            let reader = png::Decoder::new(std::io::Cursor::new(encoded))
+                .read_info()
+                .expect("PNG header");
+            let profile = reader.info().icc_profile.as_ref().expect("ICC profile");
+            let mut pixel = [64, 128, 192, 77];
+            let original = pixel;
+            super::convert_icc_rgba_to_srgb(&mut pixel, 1, profile);
+            assert_ne!(pixel[..3], original[..3]);
+            assert_eq!(pixel[3], original[3]);
+        }
 
         let decoded = decode_image_rgba(encoded).expect("ICC PNG decode");
         assert_eq!((decoded.width, decoded.height), (319, 320));
         assert_eq!(decoded.pixels.len(), 319 * 320 * 4);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
-    fn macos_jpeg_decode_fails_closed_when_imageio_rejects_input() {
+    fn apple_jpeg_decode_fails_closed_when_imageio_rejects_input() {
         let encoded = [
             0xff, 0xd8, // SOI
             0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1352,7 +1503,7 @@ mod tests {
         ];
         let mut portable = jpeg_decoder::Decoder::new(std::io::Cursor::new(encoded));
         assert!(portable.decode().is_ok());
-        assert!(super::decode_macos_image_rgba(&encoded, None).is_none());
+        assert!(super::decode_apple_image_rgba(&encoded, None).is_none());
         assert!(decode_image_rgba(&encoded).is_none());
     }
 
@@ -1382,5 +1533,44 @@ mod tests {
             super::decode_straight_rgba_with_limit(&encoded, 8).expect("straight-alpha PNG decode");
         assert_eq!((decoded.width, decoded.height), (2, 1));
         assert_eq!(decoded.pixels, [240, 120, 60, 128, 128, 128, 255, 0]);
+    }
+
+    #[test]
+    fn parse_webp_dimensions_handles_vp8x_vp8_vp8l_and_rejects_malformed() {
+        // VP8X (extended): 320x240 => width-1=319 (0x3f,0x01,0x00), height-1=239 (0xef,0x00,0x00)
+        let mut vp8x = Vec::new();
+        vp8x.extend_from_slice(b"RIFF");
+        vp8x.extend_from_slice(&22u32.to_le_bytes());
+        vp8x.extend_from_slice(b"WEBPVP8X");
+        vp8x.extend_from_slice(&10u32.to_le_bytes());
+        vp8x.extend_from_slice(&[0x10, 0, 0, 0, 0x3f, 0x01, 0x00, 0xef, 0x00, 0x00]);
+        assert_eq!(super::parse_webp_dimensions(&vp8x), Some((320, 240)));
+
+        // Truncated RIFF length must fail closed.
+        let truncated = &vp8x[..vp8x.len() - 1];
+        assert_eq!(super::parse_webp_dimensions(truncated), None);
+
+        // Non-zero VP8X reserved bit must fail closed.
+        let mut bad_flags = vp8x.clone();
+        bad_flags[20] = 0x01;
+        assert_eq!(super::parse_webp_dimensions(&bad_flags), None);
+
+        // Invalid VP8 start code must fail closed.
+        let mut bad_vp8 = Vec::new();
+        bad_vp8.extend_from_slice(b"RIFF");
+        bad_vp8.extend_from_slice(&22u32.to_le_bytes());
+        bad_vp8.extend_from_slice(b"WEBPVP8 ");
+        bad_vp8.extend_from_slice(&10u32.to_le_bytes());
+        bad_vp8.extend_from_slice(&[0, 0, 0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00]);
+        assert_eq!(super::parse_webp_dimensions(&bad_vp8), None);
+
+        // Invalid VP8L signature byte must fail closed.
+        let mut bad_vp8l = Vec::new();
+        bad_vp8l.extend_from_slice(b"RIFF");
+        bad_vp8l.extend_from_slice(&17u32.to_le_bytes());
+        bad_vp8l.extend_from_slice(b"WEBPVP8L");
+        bad_vp8l.extend_from_slice(&5u32.to_le_bytes());
+        bad_vp8l.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(super::parse_webp_dimensions(&bad_vp8l), None);
     }
 }

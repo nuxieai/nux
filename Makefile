@@ -336,7 +336,7 @@ luau-abort-gate:
 # Library targets only (src/); deliberately NOT tests and NOT tools/ or
 # nux-scripting. NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing
 # flags leak to dependency crates; the per-crate lints tables scope correctly.
-LINT_GATE_DENY_CRATES = nux nux-schema nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
+LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
 LINT_GATE_WARN_CRATES = nux-runtime nux-binary nux-ore-metal nux-capi
 
 .PHONY: lint-gate
@@ -372,6 +372,7 @@ lint-gate:
 .PHONY: feature-compile-gate feature-compile-gate-portable feature-compile-gate-apple
 feature-compile-gate-portable:
 	@tools/report-all.sh "feature-compile-gate (portable)" \
+		"nux-image-codec --features icc" "$(RUST_BUILD) test -p nux-image-codec --features icc --lib" \
 		"nux-runtime --features editor" "$(RUST_BUILD) test -p nux-runtime --features editor --lib --test editor_stroke_invalidation" \
 		"nux-runtime --features threading" "$(RUST_BUILD) check -p nux-runtime --features threading --lib --test work_pool" \
 		"nux-runtime --features tools" "$(RUST_BUILD) check -p nux-runtime --features tools --lib --tests" \
