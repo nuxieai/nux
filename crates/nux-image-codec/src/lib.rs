@@ -895,20 +895,21 @@ fn decode_apple_image_rgba(
 
 #[cfg(target_vendor = "apple")]
 fn decode_jpeg_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
-    // Prove complete JPEG scan decoding before delegating to Apple ImageIO so
-    // truncated payloads cannot silently render partial/blank images while
-    // retaining Apple ColorSync ICC conversion and SOF3 rejection.
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
-    decoder.set_max_decoding_buffer_size(max_decoded_bytes.unwrap_or(usize::MAX));
-    decoder.read_info().ok()?;
-    let info = decoder.info()?;
-    decoded_rgba_len_with_limit(
-        u32::from(info.width),
-        u32::from(info.height),
-        max_decoded_bytes,
-    )?;
-    let decoded = decoder.decode().ok()?;
-    drop(decoded);
+    // Prove complete JPEG scan decoding in an inner scope so the portable
+    // decoder (including progressive JPEG coefficient planes) is dropped
+    // before allocating the Apple ImageIO/CoreGraphics bitmap.
+    {
+        let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
+        decoder.set_max_decoding_buffer_size(max_decoded_bytes.unwrap_or(usize::MAX));
+        decoder.read_info().ok()?;
+        let info = decoder.info()?;
+        decoded_rgba_len_with_limit(
+            u32::from(info.width),
+            u32::from(info.height),
+            max_decoded_bytes,
+        )?;
+        let _decoded = decoder.decode().ok()?;
+    }
     decode_apple_image_rgba(data, max_decoded_bytes)
 }
 
@@ -1061,10 +1062,78 @@ fn is_webp_container(data: &[u8]) -> bool {
     data.get(0..4) == Some(b"RIFF".as_slice()) && data.get(8..12) == Some(b"WEBP".as_slice())
 }
 
+fn parse_vp8_frame_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
+    let vp8: &[u8; 10] = payload.get(..10)?.try_into().ok()?;
+    let [ft0, ft1, ft2, sc0, sc1, sc2, w0, w1, h0, h1] = *vp8;
+    if (ft0 & 1) != 0 || [sc0, sc1, sc2] != [0x9d, 0x01, 0x2a] {
+        return None;
+    }
+    let first_part_size = usize::try_from(u32::from_le_bytes([ft0, ft1, ft2, 0]) >> 5).ok()?;
+    let min_payload = 10usize.checked_add(first_part_size)?;
+    if payload.len() < min_payload {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes([w0, w1]) & 0x3fff);
+    let height = u32::from(u16::from_le_bytes([h0, h1]) & 0x3fff);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn parse_vp8l_frame_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
+    // A valid VP8L payload must contain compressed pixel bitstream bytes after
+    // the 5-byte signature/dimension header.
+    if payload.len() <= 5 {
+        return None;
+    }
+    let vp8l: &[u8; 5] = payload.get(..5)?.try_into().ok()?;
+    let [sig, b0, b1, b2, b3] = *vp8l;
+    if sig != 0x2f {
+        return None;
+    }
+    let bits = u32::from_le_bytes([b0, b1, b2, b3]);
+    if (bits >> 29) != 0 {
+        return None;
+    }
+    let width = (bits & 0x3fff).checked_add(1)?;
+    let height = ((bits >> 14) & 0x3fff).checked_add(1)?;
+    Some((width, height))
+}
+
+fn validate_webp_anmf_frame(anmf_payload: &[u8]) -> Option<()> {
+    let frame_chunks = anmf_payload.get(16..)?;
+    let mut offset = 0usize;
+    let mut seen_frame = false;
+    while offset < frame_chunks.len() {
+        let header: &[u8; 8] = frame_chunks.get(offset..)?.get(..8)?.try_into().ok()?;
+        let [c0, c1, c2, c3, n0, n1, n2, n3] = *header;
+        let size = usize::try_from(u32::from_le_bytes([n0, n1, n2, n3])).ok()?;
+        let start = offset.checked_add(8)?;
+        let end = start.checked_add(size)?;
+        let sub_payload = frame_chunks.get(start..end)?;
+        match [c0, c1, c2, c3] {
+            [b'V', b'P', b'8', b' '] => {
+                parse_vp8_frame_dimensions(sub_payload)?;
+                seen_frame = true;
+            }
+            [b'V', b'P', b'8', b'L'] => {
+                parse_vp8l_frame_dimensions(sub_payload)?;
+                seen_frame = true;
+            }
+            _ => {}
+        }
+        let next = end.checked_add(size & 1)?;
+        if next > frame_chunks.len() {
+            return None;
+        }
+        offset = next;
+    }
+    seen_frame.then_some(())
+}
+
 /// Pure-Rust RFC 9649 WebP header dimension preflight (`VP8X`, `VP8 `, `VP8L`).
 ///
 /// Avoids pulling `image-webp` into Apple builds (which decode WebP natively
-/// through ImageIO) and rejects truncated containers before allocation.
+/// through ImageIO) and rejects truncated containers and incomplete frame
+/// headers before allocation.
 fn parse_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     let header: &[u8; 12] = data.get(..12)?.try_into().ok()?;
     let [
@@ -1113,38 +1182,44 @@ fn parse_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
             }
             let width = u32::from_le_bytes([w0, w1, w2, 0]).checked_add(1)?;
             let height = u32::from_le_bytes([h0, h1, h2, 0]).checked_add(1)?;
-            Some((width, height))
+            let is_animated = (flags & 0x02) != 0;
+            let mut offset = chunk_end;
+            let mut seen_image = false;
+            while offset < riff_end {
+                let sub_header: &[u8; 8] = data.get(offset..)?.get(..8)?.try_into().ok()?;
+                let [sc0, sc1, sc2, sc3, sn0, sn1, sn2, sn3] = *sub_header;
+                let sub_size = usize::try_from(u32::from_le_bytes([sn0, sn1, sn2, sn3])).ok()?;
+                let sub_start = offset.checked_add(8)?;
+                let sub_end = sub_start.checked_add(sub_size)?;
+                if sub_end > riff_end {
+                    return None;
+                }
+                let sub_payload = data.get(sub_start..sub_end)?;
+                match [sc0, sc1, sc2, sc3] {
+                    [b'V', b'P', b'8', b' '] if !is_animated => {
+                        parse_vp8_frame_dimensions(sub_payload)?;
+                        seen_image = true;
+                    }
+                    [b'V', b'P', b'8', b'L'] if !is_animated => {
+                        parse_vp8l_frame_dimensions(sub_payload)?;
+                        seen_image = true;
+                    }
+                    [b'A', b'N', b'M', b'F'] if is_animated => {
+                        validate_webp_anmf_frame(sub_payload)?;
+                        seen_image = true;
+                    }
+                    _ => {}
+                }
+                let next_offset = sub_end.checked_add(sub_size & 1)?;
+                if next_offset > riff_end {
+                    return None;
+                }
+                offset = next_offset;
+            }
+            (seen_image && offset == riff_end).then_some((width, height))
         }
-        [b'V', b'P', b'8', b' '] => {
-            let vp8: &[u8; 10] = payload.get(..10)?.try_into().ok()?;
-            let [ft0, ft1, ft2, sc0, sc1, sc2, w0, w1, h0, h1] = *vp8;
-            if (ft0 & 1) != 0 || [sc0, sc1, sc2] != [0x9d, 0x01, 0x2a] {
-                return None;
-            }
-            let first_part_size =
-                usize::try_from(u32::from_le_bytes([ft0, ft1, ft2, 0]) >> 5).ok()?;
-            let min_payload = 10usize.checked_add(first_part_size)?;
-            if payload.len() < min_payload {
-                return None;
-            }
-            let width = u32::from(u16::from_le_bytes([w0, w1]) & 0x3fff);
-            let height = u32::from(u16::from_le_bytes([h0, h1]) & 0x3fff);
-            (width > 0 && height > 0).then_some((width, height))
-        }
-        [b'V', b'P', b'8', b'L'] => {
-            let vp8l: &[u8; 5] = payload.get(..5)?.try_into().ok()?;
-            let [sig, b0, b1, b2, b3] = *vp8l;
-            if sig != 0x2f {
-                return None;
-            }
-            let bits = u32::from_le_bytes([b0, b1, b2, b3]);
-            if (bits >> 29) != 0 {
-                return None;
-            }
-            let width = (bits & 0x3fff).checked_add(1)?;
-            let height = ((bits >> 14) & 0x3fff).checked_add(1)?;
-            Some((width, height))
-        }
+        [b'V', b'P', b'8', b' '] => parse_vp8_frame_dimensions(payload),
+        [b'V', b'P', b'8', b'L'] => parse_vp8l_frame_dimensions(payload),
         _ => None,
     }
 }
@@ -1621,13 +1696,25 @@ mod tests {
 
     #[test]
     fn parse_webp_dimensions_handles_vp8x_vp8_vp8l_and_rejects_malformed() {
-        // VP8X (extended): 320x240 => width-1=319 (0x3f,0x01,0x00), height-1=239 (0xef,0x00,0x00)
+        // Bare VP8X with no image chunk must fail closed.
+        let mut bare_vp8x = Vec::new();
+        bare_vp8x.extend_from_slice(b"RIFF");
+        bare_vp8x.extend_from_slice(&22u32.to_le_bytes());
+        bare_vp8x.extend_from_slice(b"WEBPVP8X");
+        bare_vp8x.extend_from_slice(&10u32.to_le_bytes());
+        bare_vp8x.extend_from_slice(&[0x10, 0, 0, 0, 0x3f, 0x01, 0x00, 0xef, 0x00, 0x00]);
+        assert_eq!(super::parse_webp_dimensions(&bare_vp8x), None);
+
+        // VP8X (extended): 320x240 with a VP8L image chunk carrying bitstream bytes.
         let mut vp8x = Vec::new();
         vp8x.extend_from_slice(b"RIFF");
-        vp8x.extend_from_slice(&22u32.to_le_bytes());
+        vp8x.extend_from_slice(&36u32.to_le_bytes());
         vp8x.extend_from_slice(b"WEBPVP8X");
         vp8x.extend_from_slice(&10u32.to_le_bytes());
         vp8x.extend_from_slice(&[0x10, 0, 0, 0, 0x3f, 0x01, 0x00, 0xef, 0x00, 0x00]);
+        vp8x.extend_from_slice(b"VP8L");
+        vp8x.extend_from_slice(&6u32.to_le_bytes());
+        vp8x.extend_from_slice(&[0x2f, 0x3f, 0xc1, 0x3b, 0x10, 0x00]);
         assert_eq!(super::parse_webp_dimensions(&vp8x), Some((320, 240)));
 
         // Truncated RIFF length must fail closed.
@@ -1648,27 +1735,39 @@ mod tests {
         bad_vp8.extend_from_slice(&[0, 0, 0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00]);
         assert_eq!(super::parse_webp_dimensions(&bad_vp8), None);
 
-        // Truncated VP8 first-partition payload (tag declares 14-byte partition 0,
-        // but payload only has 8 bytes after the 10-byte frame header) must fail closed.
+        // Truncated VP8 first-partition payload (standalone AND wrapped in VP8X) must fail closed.
+        let short_vp8_payload = [
+            0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x34, 0x25,
+            0xa0, 0x02, 0x74, 0xba,
+        ];
         let mut short_vp8_partition = Vec::new();
         short_vp8_partition.extend_from_slice(b"RIFF");
         short_vp8_partition.extend_from_slice(&30u32.to_le_bytes());
         short_vp8_partition.extend_from_slice(b"WEBPVP8 ");
         short_vp8_partition.extend_from_slice(&18u32.to_le_bytes());
-        short_vp8_partition.extend_from_slice(&[
-            0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x34, 0x25,
-            0xa0, 0x02, 0x74, 0xba,
-        ]);
+        short_vp8_partition.extend_from_slice(&short_vp8_payload);
         assert_eq!(super::parse_webp_dimensions(&short_vp8_partition), None);
         assert_eq!(decode_image_rgba(&short_vp8_partition), None);
+
+        let mut vp8x_short_vp8 = Vec::new();
+        vp8x_short_vp8.extend_from_slice(b"RIFF");
+        vp8x_short_vp8.extend_from_slice(&48u32.to_le_bytes());
+        vp8x_short_vp8.extend_from_slice(b"WEBPVP8X");
+        vp8x_short_vp8.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_short_vp8.extend_from_slice(&[0x00, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        vp8x_short_vp8.extend_from_slice(b"VP8 ");
+        vp8x_short_vp8.extend_from_slice(&18u32.to_le_bytes());
+        vp8x_short_vp8.extend_from_slice(&short_vp8_payload);
+        assert_eq!(super::parse_webp_dimensions(&vp8x_short_vp8), None);
+        assert_eq!(decode_image_rgba(&vp8x_short_vp8), None);
 
         // Invalid VP8L signature byte must fail closed.
         let mut bad_vp8l = Vec::new();
         bad_vp8l.extend_from_slice(b"RIFF");
-        bad_vp8l.extend_from_slice(&17u32.to_le_bytes());
+        bad_vp8l.extend_from_slice(&18u32.to_le_bytes());
         bad_vp8l.extend_from_slice(b"WEBPVP8L");
-        bad_vp8l.extend_from_slice(&5u32.to_le_bytes());
-        bad_vp8l.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+        bad_vp8l.extend_from_slice(&6u32.to_le_bytes());
+        bad_vp8l.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(super::parse_webp_dimensions(&bad_vp8l), None);
     }
 
@@ -1798,7 +1897,8 @@ mod tests {
 
     #[test]
     fn rejects_incomplete_webp_frames_missing_metadata_and_truncated_iccp() {
-        // 5-byte VP8L header-only WebP (no compressed pixel bitstream).
+        // 5-byte VP8L header-only WebP (no compressed pixel bitstream) must fail
+        // closed in BOTH validate_encoded_image AND decode_image_rgba.
         let mut vp8l_header_only = Vec::new();
         vp8l_header_only.extend_from_slice(b"RIFF");
         vp8l_header_only.extend_from_slice(&18u32.to_le_bytes());
@@ -1806,6 +1906,7 @@ mod tests {
         vp8l_header_only.extend_from_slice(&5u32.to_le_bytes());
         vp8l_header_only.extend_from_slice(&[0x2f, 0x00, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(validate_encoded_image(&vp8l_header_only), None);
+        assert_eq!(decode_image_rgba(&vp8l_header_only), None);
 
         // Valid 2x2 lossy VP8 chunk bytes (FourCC + size + 48-byte payload).
         let vp8_chunk = [
