@@ -29,6 +29,9 @@ impl<'a> CallInliner<'a> {
             let mut call = BcCallFB::<VmConst>::from(self.caller, self.call_op);
             (call.param_count(), call.return_count(), call.target())
         };
+        let (Some(param_count), Some(return_count)) = (param_count, return_count) else {
+            return false;
+        };
         if param_count < 0 || return_count < 0 {
             return false;
         }

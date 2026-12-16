@@ -27,7 +27,7 @@ impl<'a, T> BcSetList<'a, T> {
         }
     }
 
-    pub fn count(&mut self) -> i32 {
+    pub fn count(&mut self) -> Option<i32> {
         self.base.int_imm_input(1)
     }
 

@@ -28,17 +28,18 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         self.local_stack.push(local);
 
         let debugpc = self.bytecode.get_debug_pc();
-        let l = self.locals.get_or_insert(local);
-        LUAU_ASSERT!(!l.allocated);
+        if let Some(l) = self.locals.get_or_insert(local) {
+            LUAU_ASSERT!(!l.allocated);
 
-        l.reg = reg;
-        l.allocated = true;
-        l.debugpc = debugpc;
-        l.allocpc = if allocpc == K_DEFAULT_ALLOC_PC {
-            l.debugpc
-        } else {
-            allocpc
-        };
+            l.reg = reg;
+            l.allocated = true;
+            l.debugpc = debugpc;
+            l.allocpc = if allocpc == K_DEFAULT_ALLOC_PC {
+                l.debugpc
+            } else {
+                allocpc
+            };
+        }
 
         Ok(())
     }

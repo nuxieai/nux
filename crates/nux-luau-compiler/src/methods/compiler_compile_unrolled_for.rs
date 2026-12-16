@@ -33,10 +33,13 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             self.local_changes.clear();
 
             for iv in 0..trip_count {
-                *self.locstants.get_or_insert(stat_ref.var) = Constant {
-                    r#type: Type::Type_Number,
-                    data: ConstantData::Number(from + f64::from(iv) * step),
-                };
+                self.locstants.set(
+                    stat_ref.var,
+                    Constant {
+                        r#type: Type::Type_Number,
+                        data: ConstantData::Number(from + f64::from(iv) * step),
+                    },
+                );
 
                 fold_constants(
                     &mut self.constants,
@@ -105,7 +108,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             self.loops.pop();
 
-            self.locstants.get_or_insert(stat_ref.var).r#type = Type::Type_Unknown;
+            if let Some(slot) = self.locstants.get_or_insert(stat_ref.var) {
+                slot.r#type = Type::Type_Unknown;
+            }
 
             undo_changes_dense_hash_map_ast_expr_constant_expr_constant_change_log(
                 &mut self.constants,

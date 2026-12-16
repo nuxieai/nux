@@ -18,10 +18,6 @@ pub fn try_read_var_int(data: &[u8], offset: &mut usize) -> Option<u32> {
     }
 }
 
-pub fn read_var_int(data: &[u8], offset: &mut usize) -> u32 {
-    try_read_var_int(data, offset).expect("invalid or truncated varint")
-}
-
 #[cfg(test)]
 mod tests {
     use super::try_read_var_int;

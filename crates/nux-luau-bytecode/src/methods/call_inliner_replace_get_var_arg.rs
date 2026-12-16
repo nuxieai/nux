@@ -13,6 +13,9 @@ impl<'a> CallInliner<'a> {
                 BcGetVarArgs::<VmConst>::from(self.target, target_get_var_args_op);
             (get_var_args.values_count(), get_var_args.start_reg())
         };
+        let Some(raw_count) = raw_count else {
+            return;
+        };
         let numparams = self.target.numparams as usize;
         let count = if raw_count < 0 {
             self.call_params.len().saturating_sub(numparams)

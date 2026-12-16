@@ -273,7 +273,7 @@ impl Parser {
                 )? as *mut AstStat);
             }
         }
-        *self.classes_within_module.get_or_insert(name_local_name) = cls;
+        self.classes_within_module.set(name_local_name, cls);
         Ok(cls as *mut AstStat)
     }
 }

@@ -5,7 +5,9 @@ use crate::records::bc_op::BcOp;
 impl BcInstHelper<'_> {
     pub(crate) fn set_bc_op(&mut self, input_idx: u32, op: BcOp) {
         let idx = input_idx as usize;
-        let inst_mut = self.operator_deref_mut();
+        let Some(inst_mut) = self.operator_deref_mut() else {
+            return;
+        };
         if idx >= inst_mut.ops.len() {
             inst_mut.ops.resize(input_idx.saturating_add(1));
         }
@@ -29,7 +31,7 @@ impl BcInstHelper<'_> {
         }
     }
 
-    pub(crate) fn operator_deref_mut(&mut self) -> &mut crate::records::bc_inst::BcInst {
+    pub(crate) fn operator_deref_mut(&mut self) -> Option<&mut crate::records::bc_inst::BcInst> {
         self.graph.inst_op(self.op)
     }
 }

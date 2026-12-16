@@ -13,7 +13,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             // the previous binding (often null) on block exit. try_insert was a no-op when
             // the key still existed, so a block-scoped alias (e.g. `type Part = number`
             // inside a do..end) leaked into the enclosing scope.
-            *self.type_aliases.get_or_insert(top.0) = top.1;
+            self.type_aliases.set(top.0, top.1);
         }
     }
 }

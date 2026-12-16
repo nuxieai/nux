@@ -11,14 +11,14 @@ pub trait VmConstOps {
         rhs_op: &BcOp,
         op: LuauOpcode,
     ) -> Option<BcOp>;
-    fn falsey(&self, func: &BcFunction, falsey_op: &BcOp) -> bool;
-    fn cmp_bc_op(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> i32;
-    fn cmp_bc_imm(&self, func: &BcFunction, lhs_op: &BcOp, rhs: &BcImm) -> i32;
+    fn falsey(&self, func: &BcFunction, falsey_op: &BcOp) -> Option<bool>;
+    fn cmp_bc_op(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> Option<i32>;
+    fn cmp_bc_imm(&self, func: &BcFunction, lhs_op: &BcOp, rhs: &BcImm) -> Option<i32>;
     fn make_nil(&self, func: &mut BcFunction) -> BcOp;
     fn make_imm_bool(&self, value: bool) -> BcImm;
     fn make_imm_int(&self, value: i32) -> BcImm;
     fn is_orderable(&self, func: &BcFunction, vm_const_op: &BcOp) -> bool;
-    fn kind_equals(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> bool;
+    fn kind_equals(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> Option<bool>;
     fn eq_bc_op(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> Option<bool>;
     fn eq_bool(&self, func: &BcFunction, lhs_op: &BcOp, rhs: bool) -> Option<bool>;
     fn eq_int(&self, func: &BcFunction, lhs_op: &BcOp, rhs: i32) -> Option<bool>;

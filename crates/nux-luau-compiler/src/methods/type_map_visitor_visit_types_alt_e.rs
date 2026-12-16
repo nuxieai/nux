@@ -47,7 +47,7 @@ impl TypeMapVisitor<'_, '_> {
             &mut *self.bytecode,
         );
         if !type_str.is_empty() {
-            *self.function_types.get_or_insert(node) = type_str;
+            self.function_types.set(node, type_str);
         }
         true
     }

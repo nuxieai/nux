@@ -15,8 +15,8 @@ impl BcVmConstImpl {
         op: LuauOpcode,
     ) -> Option<BcOp> {
         let (a, b) = {
-            let lhs = func.const_op_ref(*lhs_op);
-            let rhs = func.const_op_ref(*rhs_op);
+            let lhs = func.const_op_ref(*lhs_op)?;
+            let rhs = func.const_op_ref(*rhs_op)?;
 
             if lhs.kind != rhs.kind || lhs.kind != BcVmConstKind::Number {
                 return None;

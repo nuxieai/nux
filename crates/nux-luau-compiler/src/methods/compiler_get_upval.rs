@@ -28,7 +28,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         if self.variables.find(&local).is_some_and(|v| v.written) {
-            self.locals.get_or_insert(local).captured = true;
+            if let Some(slot) = self.locals.get_or_insert(local) {
+                slot.captured = true;
+            }
         }
 
         self.upvals.push(local);

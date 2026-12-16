@@ -19,7 +19,7 @@ impl Parser {
             return false;
         }
 
-        *self.declared_export_bindings.get_or_insert(name) = location;
+        self.declared_export_bindings.set(name, location);
         true
     }
 

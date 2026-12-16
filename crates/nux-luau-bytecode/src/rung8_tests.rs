@@ -349,10 +349,12 @@ fn from_function_bytecode_rejects_invalid_instruction_streams() {
     assert!(!serialized.is_empty());
     // Decode the serialized instruction stream directly (header = 5 bytes, types_size = 0, then codesize + insns).
     let mut off = 5usize;
-    let types_size = nux_luau_common::functions::read_var_int::read_var_int(&serialized, &mut off);
+    let types_size =
+        nux_luau_common::functions::read_var_int::try_read_var_int(&serialized, &mut off)
+            .expect("types_size");
     assert_eq!(types_size, 0);
-    let codesize =
-        nux_luau_common::functions::read_var_int::read_var_int(&serialized, &mut off) as usize;
+    let codesize = nux_luau_common::functions::read_var_int::try_read_var_int(&serialized, &mut off)
+        .expect("codesize") as usize;
     let mut emitted_insns = Vec::with_capacity(codesize);
     for _ in 0..codesize {
         let word = u32::from_le_bytes(serialized[off..off + 4].try_into().unwrap());
@@ -529,7 +531,7 @@ fn from_function_bytecode_rejects_invalid_instruction_streams() {
     err_bcb.emit_e(LuauOpcode::LOP_JUMPX, 0);
     let mut err_fn = crate::records::bc_function::BcFunction::default();
     let target_block = err_fn.add_block();
-    err_fn.block_op(target_block).startpc = (1u32 << 24) + 10;
+    err_fn.block_op(target_block).expect("target block").startpc = (1u32 << 24) + 10;
     let mut err_consts = Vec::new();
     let mut serializer =
         crate::records::comp_time_bytecode_graph_serializer::CompTimeBytecodeGraphSerializer::comp_time_bytecode_graph_serializer_comp_time_bytecode_graph_serializer(
@@ -548,10 +550,13 @@ fn from_function_bytecode_rejects_invalid_instruction_streams() {
 
     let extract_emitted_insns = |bytes: &[u8]| -> Vec<u32> {
         let mut cursor = 5usize;
-        let types_sz = nux_luau_common::functions::read_var_int::read_var_int(bytes, &mut cursor);
+        let types_sz =
+            nux_luau_common::functions::read_var_int::try_read_var_int(bytes, &mut cursor)
+                .expect("types_sz");
         assert_eq!(types_sz, 0);
         let insn_count =
-            nux_luau_common::functions::read_var_int::read_var_int(bytes, &mut cursor) as usize;
+            nux_luau_common::functions::read_var_int::try_read_var_int(bytes, &mut cursor)
+                .expect("insn_count") as usize;
         let mut out = Vec::with_capacity(insn_count);
         for _ in 0..insn_count {
             let word = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
@@ -928,8 +933,8 @@ fn failed_graph_serialization_rolls_back_prototype_on_shared_builder() {
             });
     }
     let addk = bad_fn.add_inst();
-    bad_fn.inst_op(addk).op = LuauOpcode::LOP_ADDK;
-    bad_fn.inst_op(addk).block = entry;
+    bad_fn.inst_op(addk).expect("addk").op = LuauOpcode::LOP_ADDK;
+    bad_fn.inst_op(addk).expect("addk").block = entry;
     bad_fn.add_use_inst(
         addk,
         crate::records::bc_op::BcOp::bc_op_bc_op_kind_u32(
@@ -944,7 +949,10 @@ fn failed_graph_serialization_rolls_back_prototype_on_shared_builder() {
             256,
         ),
     );
-    bad_fn.block_op(entry).append_instruction(addk);
+    bad_fn
+        .block_op(entry)
+        .expect("entry")
+        .append_instruction(addk);
     bad_fn.regs.insert(addk, 0);
     let failed_bytes =
         crate::functions::to_function_bytecode_bytecode_graph::to_function_bytecode_bytecode_builder_comp_time_bc_function(
@@ -976,24 +984,30 @@ fn failed_graph_serialization_rolls_back_prototype_on_shared_builder() {
     let jt_exit = empty_target_fn.add_block();
     empty_target_fn.entry_block = jt_entry;
     empty_target_fn.exit_block = jt_exit;
-    empty_target_fn.block_op(jt_entry).successors.push_back(
-        crate::records::bc_block_edge::BcBlockEdge {
+    empty_target_fn
+        .block_op(jt_entry)
+        .expect("jt_entry")
+        .successors
+        .push_back(crate::records::bc_block_edge::BcBlockEdge {
             kind: crate::enums::bc_block_edge_kind::BcBlockEdgeKind::Branch,
             target: jt_empty_end,
-        },
-    );
+        });
     empty_target_fn
         .block_op(jt_empty_end)
+        .expect("jt_empty_end")
         .predecessors
         .push_back(crate::records::bc_block_edge::BcBlockEdge {
             kind: crate::enums::bc_block_edge_kind::BcBlockEdgeKind::Branch,
             target: jt_entry,
         });
     let jumpx = empty_target_fn.add_inst();
-    empty_target_fn.inst_op(jumpx).op = LuauOpcode::LOP_JUMPX;
-    empty_target_fn.inst_op(jumpx).block = jt_entry;
+    empty_target_fn.inst_op(jumpx).expect("jumpx").op = LuauOpcode::LOP_JUMPX;
+    empty_target_fn.inst_op(jumpx).expect("jumpx").block = jt_entry;
     empty_target_fn.add_use_inst(jumpx, jt_empty_end);
-    empty_target_fn.block_op(jt_entry).append_instruction(jumpx);
+    empty_target_fn
+        .block_op(jt_entry)
+        .expect("jt_entry")
+        .append_instruction(jumpx);
     let empty_target_bytes =
         crate::functions::to_function_bytecode_bytecode_graph::to_function_bytecode_bytecode_builder_comp_time_bc_function(
             &mut shared_bcb,

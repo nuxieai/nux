@@ -26,8 +26,3 @@ impl_read_le!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
 pub fn try_read<T: ReadLe>(data: &[u8], offset: &mut usize) -> Option<T> {
     T::try_read_le(data, offset)
 }
-
-#[inline]
-pub fn read<T: ReadLe>(data: &[u8], offset: &mut usize) -> T {
-    T::try_read_le(data, offset).expect("read out of bounds")
-}

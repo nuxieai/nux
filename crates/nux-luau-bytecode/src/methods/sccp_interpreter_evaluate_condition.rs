@@ -18,10 +18,10 @@ impl<'a> SccpInterpreter<'a> {
             let Some(vm_const) = lhs.vm_const else {
                 return ConditionState::Unknown;
             };
-            if self.impl_.falsey(func, &vm_const) {
-                ConditionState::AlwaysFalse
-            } else {
-                ConditionState::AlwaysTrue
+            match self.impl_.falsey(func, &vm_const) {
+                Some(true) => ConditionState::AlwaysFalse,
+                Some(false) => ConditionState::AlwaysTrue,
+                None => ConditionState::Unknown,
             }
         } else if lhs.kind == Constness::ImmConstant {
             let Some(imm) = lhs.imm_const else {

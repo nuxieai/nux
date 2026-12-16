@@ -97,14 +97,15 @@ where
             return;
         }
 
-        let result = self.get_bucket(key);
-        if result.found {
-            self.do_erase(result.bucket);
+        if let Some(result) = self.get_bucket(key) {
+            if result.found {
+                self.do_erase(result.bucket);
+            }
         }
     }
 
-    pub(crate) fn insert_unsafe(&mut self, key: K) -> usize {
-        let result = self.get_bucket(&key);
+    pub(crate) fn insert_unsafe(&mut self, key: K) -> Option<usize> {
+        let result = self.get_bucket(&key)?;
 
         if !result.found {
             self.used_table.set(result.bucket, true);
@@ -114,7 +115,7 @@ where
             self.count = self.count.saturating_add(1);
         }
 
-        result.bucket
+        Some(result.bucket)
     }
 
     pub(crate) fn find(&self, key: &K) -> Option<usize> {
@@ -122,7 +123,7 @@ where
             return None;
         }
 
-        let result = self.get_bucket(key);
+        let result = self.get_bucket(key)?;
         result.found.then_some(result.bucket)
     }
 
@@ -130,18 +131,22 @@ where
         let new_size = if self.capacity == 0 {
             16
         } else {
-            self.capacity.saturating_mul(2)
+            let Some(doubled) = self.capacity.checked_mul(2) else {
+                return;
+            };
+            doubled
         };
         let mut new_table = Self::new(new_size);
 
         for bucket in self.used_table.iter() {
             if let Some(item) = self.data.get_mut(bucket).and_then(Option::take) {
-                let result = new_table.get_bucket(Iface::get_key(&item));
-                debug_assert!(!result.found);
-                new_table.used_table.set(result.bucket, true);
-                new_table.count = new_table.count.saturating_add(1);
-                if let Some(slot) = new_table.data.get_mut(result.bucket) {
-                    *slot = Some(item);
+                if let Some(result) = new_table.get_bucket(Iface::get_key(&item)) {
+                    debug_assert!(!result.found);
+                    new_table.used_table.set(result.bucket, true);
+                    new_table.count = new_table.count.saturating_add(1);
+                    if let Some(slot) = new_table.data.get_mut(result.bucket) {
+                        *slot = Some(item);
+                    }
                 }
             }
         }
@@ -177,28 +182,32 @@ where
         }
     }
 
-    fn get_bucket(&self, key: &K) -> BucketResult {
+    fn get_bucket(&self, key: &K) -> Option<BucketResult> {
         debug_assert!(self.count < self.capacity);
+        if self.capacity == 0 {
+            return None;
+        }
         let hash_mod = self.capacity.saturating_sub(1);
         let mut bucket = self.do_hash(key);
 
-        loop {
+        for _ in 0..self.capacity {
             if !self.used_table.contains(bucket) {
-                return BucketResult {
+                return Some(BucketResult {
                     bucket,
                     found: false,
-                };
+                });
             }
             if let Some(Some(item)) = self.data.get(bucket) {
                 if self.eq.eq(Iface::get_key(item), key) {
-                    return BucketResult {
+                    return Some(BucketResult {
                         bucket,
                         found: true,
-                    };
+                    });
                 }
             }
             bucket = bucket.wrapping_add(1) & hash_mod;
         }
+        None
     }
 
     fn do_erase(&mut self, bucket: usize) {
@@ -206,7 +215,7 @@ where
         let mut j = bucket;
         let hash_mod = self.capacity.saturating_sub(1);
 
-        loop {
+        for _ in 0..self.capacity {
             j = j.wrapping_add(1) & hash_mod;
             if !self.used_table.contains(j) {
                 break;

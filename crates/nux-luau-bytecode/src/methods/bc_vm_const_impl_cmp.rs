@@ -9,12 +9,12 @@ use core::cmp::Ordering;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl BcVmConstImpl {
-    pub fn cmp_bc_op(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> i32 {
-        let lhs = func.const_op_ref(*lhs_op);
-        let rhs = func.const_op_ref(*rhs_op);
+    pub fn cmp_bc_op(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> Option<i32> {
+        let lhs = func.const_op_ref(*lhs_op)?;
+        let rhs = func.const_op_ref(*rhs_op)?;
         LUAU_ASSERT!(lhs.kind == rhs.kind);
 
-        match lhs.kind {
+        Some(match lhs.kind {
             BcVmConstKind::Number => three_way(&lhs.value.as_number(), &rhs.value.as_number()),
             BcVmConstKind::Integer => three_way(&lhs.value.as_integer(), &rhs.value.as_integer()),
             BcVmConstKind::Boolean => i32::from(lhs.value.as_bool() != rhs.value.as_bool()),
@@ -24,23 +24,29 @@ impl BcVmConstImpl {
                 Ordering::Greater => 1,
             },
             _ => 0,
-        }
+        })
     }
 
-    pub fn cmp_bc_imm(&self, func: &BcFunction, lhs_op: &BcOp, rhs: &BcImm) -> i32 {
-        let lhs = func.const_op_ref(*lhs_op);
+    pub fn cmp_bc_imm(&self, func: &BcFunction, lhs_op: &BcOp, rhs: &BcImm) -> Option<i32> {
+        let lhs = func.const_op_ref(*lhs_op)?;
 
         if rhs.kind == BcImmKind::Int {
             if lhs.kind == BcVmConstKind::Number {
-                return three_way(&lhs.value.as_number(), &(rhs.value.as_int() as f64));
+                return Some(three_way(
+                    &lhs.value.as_number(),
+                    &(rhs.value.as_int() as f64),
+                ));
             }
             if lhs.kind == BcVmConstKind::Integer {
-                return three_way(&lhs.value.as_integer(), &(rhs.value.as_int() as i64));
+                return Some(three_way(
+                    &lhs.value.as_integer(),
+                    &(rhs.value.as_int() as i64),
+                ));
             }
         } else if rhs.kind == BcImmKind::Boolean && lhs.kind == BcVmConstKind::Boolean {
-            return i32::from(lhs.value.as_bool() != rhs.value.as_bool());
+            return Some(i32::from(lhs.value.as_bool() != rhs.value.as_bool()));
         }
 
-        0
+        Some(0)
     }
 }

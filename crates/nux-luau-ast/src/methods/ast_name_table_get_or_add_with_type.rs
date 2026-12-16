@@ -23,7 +23,9 @@ impl AstNameTable {
             r#type: Type::Eof,
         };
 
-        let entry = self.data.insert_mut(key);
+        let Some(entry) = self.data.insert_mut(key) else {
+            return (AstName::default(), Type::Eof);
+        };
 
         // entry already was inserted
         if entry.r#type != Type::Eof {

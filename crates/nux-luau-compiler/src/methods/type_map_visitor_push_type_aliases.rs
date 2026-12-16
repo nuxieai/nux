@@ -39,7 +39,7 @@ pub fn type_map_visitor_push_type_aliases<'a>(
                 // C++ `prevAlias = alias` overwrites typeAliases[name]; try_insert was a
                 // no-op when a same-named alias already existed (a nested redefinition),
                 // leaving the outer alias in scope.
-                *this.type_aliases.get_or_insert(alias_ref.name) = alias_ptr;
+                this.type_aliases.set(alias_ref.name, alias_ptr);
             }
         }
     }

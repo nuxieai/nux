@@ -26,7 +26,9 @@ impl ValueVisitor {
                     .as_slice()
                     .get(i)
                     .unwrap_or(&core::ptr::null_mut());
-                self.variables.get_or_insert(var_ptr).init = init_ptr;
+                if let Some(var) = self.variables.get_or_insert(var_ptr) {
+                    var.init = init_ptr;
+                }
             }
 
             for i in values_len..vars_len {
@@ -35,7 +37,9 @@ impl ValueVisitor {
                     .as_slice()
                     .get(i)
                     .unwrap_or(&core::ptr::null_mut());
-                self.variables.get_or_insert(var_ptr).init = core::ptr::null_mut();
+                if let Some(var) = self.variables.get_or_insert(var_ptr) {
+                    var.init = core::ptr::null_mut();
+                }
             }
 
             if nux_luau_common::FFlag::LuauOptimizeExportTable.get()

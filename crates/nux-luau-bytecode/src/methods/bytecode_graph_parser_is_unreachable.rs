@@ -10,7 +10,13 @@ pub fn bytecode_graph_parser_is_unreachable(
         return false;
     }
 
-    let predecessors = self_.func.block_op(block_op).predecessors.clone();
+    let Some(predecessors) = self_
+        .func
+        .block_op(block_op)
+        .map(|block| block.predecessors.clone())
+    else {
+        return true;
+    };
     for pred in &predecessors {
         if pred.kind == BcBlockEdgeKind::Loop {
             continue;

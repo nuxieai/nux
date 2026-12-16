@@ -27,7 +27,7 @@ pub fn build_table_constant_map(
         }
 
         if !tracker.escaped.contains(local) {
-            *result.get_or_insert(*local) = TableConstantKind::ConstantTable;
+            result.set(*local, TableConstantKind::ConstantTable);
         }
     }
 }

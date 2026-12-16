@@ -13,6 +13,9 @@ impl SccpState {
             return ConstnessLattice::from_kind(Constness::NotAConstant);
         }
 
-        *self.op_constness.get_or_insert(*op)
+        self.op_constness
+            .get_or_insert(*op)
+            .copied()
+            .unwrap_or_default()
     }
 }

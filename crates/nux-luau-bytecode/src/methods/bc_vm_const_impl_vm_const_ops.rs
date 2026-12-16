@@ -16,15 +16,15 @@ impl VmConstOps for BcVmConstImpl {
         BcVmConstImpl::evaluate(self, func, lhs_op, rhs_op, op)
     }
 
-    fn falsey(&self, func: &BcFunction, falsey_op: &BcOp) -> bool {
+    fn falsey(&self, func: &BcFunction, falsey_op: &BcOp) -> Option<bool> {
         BcVmConstImpl::falsey(self, func, falsey_op)
     }
 
-    fn cmp_bc_op(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> i32 {
+    fn cmp_bc_op(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> Option<i32> {
         BcVmConstImpl::cmp_bc_op(self, func, lhs_op, rhs_op)
     }
 
-    fn cmp_bc_imm(&self, func: &BcFunction, lhs_op: &BcOp, rhs: &BcImm) -> i32 {
+    fn cmp_bc_imm(&self, func: &BcFunction, lhs_op: &BcOp, rhs: &BcImm) -> Option<i32> {
         BcVmConstImpl::cmp_bc_imm(self, func, lhs_op, rhs)
     }
 
@@ -44,7 +44,7 @@ impl VmConstOps for BcVmConstImpl {
         BcVmConstImpl::is_orderable(self, func, vm_const_op)
     }
 
-    fn kind_equals(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> bool {
+    fn kind_equals(&self, func: &BcFunction, lhs_op: &BcOp, rhs_op: &BcOp) -> Option<bool> {
         BcVmConstImpl::kind_equals(self, func, lhs_op, rhs_op)
     }
 

@@ -50,8 +50,9 @@ impl<'a> ShapeVisitor<'a> {
 
             if !self.fields.contains(&field) {
                 self.fields.insert(field);
-                let shape = self.shapes.get_or_insert(table);
-                shape.hash_size = shape.hash_size.saturating_add(1);
+                if let Some(shape) = self.shapes.get_or_insert(table) {
+                    shape.hash_size = shape.hash_size.saturating_add(1);
+                }
             }
         }
     }
@@ -70,17 +71,19 @@ impl<'a> ShapeVisitor<'a> {
         if let Some(number) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<AstExprConstantNumber>(index as *mut AstNode).as_ref()
         } {
-            let shape = self.shapes.get_or_insert(table);
-            if number.value == (shape.array_size as f64 + 1.0) {
-                shape.array_size = shape.array_size.saturating_add(1);
+            if let Some(shape) = self.shapes.get_or_insert(table) {
+                if number.value == (shape.array_size as f64 + 1.0) {
+                    shape.array_size = shape.array_size.saturating_add(1);
+                }
             }
         } else if let Some(iter) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(index as *mut AstNode).as_ref()
         } {
             if let Some(&bound) = self.loops.find(&iter.local) {
-                let shape = self.shapes.get_or_insert(table);
-                if shape.array_size == 0 {
-                    shape.array_size = bound;
+                if let Some(shape) = self.shapes.get_or_insert(table) {
+                    if shape.array_size == 0 {
+                        shape.array_size = bound;
+                    }
                 }
             }
         }

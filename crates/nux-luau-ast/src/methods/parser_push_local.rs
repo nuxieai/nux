@@ -10,7 +10,11 @@ impl Parser {
         // C++: `AstLocal*& local = local_map[name.name];` — operator[] inserts a
         // null slot when absent, and the prior value becomes the new local's
         // shadow before the slot is reassigned to the freshly allocated local.
-        let shadow = *self.local_map.get_or_insert(name.name);
+        let shadow = self
+            .local_map
+            .get_or_insert(name.name)
+            .copied()
+            .unwrap_or(core::ptr::null_mut());
 
         let function_depth = self.function_stack.len().saturating_sub(1);
         let loop_depth = self.current_loop_depth() as usize;
@@ -29,7 +33,7 @@ impl Parser {
         // Safety: self.allocator is a raw pointer to the arena Allocator.
         let local = self.alloc(new_local);
 
-        *self.local_map.get_or_insert(name.name) = local;
+        self.local_map.set(name.name, local);
         self.local_stack.push(local);
 
         local

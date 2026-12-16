@@ -39,13 +39,16 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 }
 
                 if arg.is_null() {
-                    *self.locstants.get_or_insert(var) = Constant {
-                        r#type: Type::Type_Nil,
-                        data: ConstantData::default(),
-                    };
+                    self.locstants.set(
+                        var,
+                        Constant {
+                            r#type: Type::Type_Nil,
+                            data: ConstantData::default(),
+                        },
+                    );
                 } else if let Some(cv) = self.constants.find(&arg) {
                     if cv.r#type != Type::Type_Unknown {
-                        *self.locstants.get_or_insert(var) = *cv;
+                        self.locstants.set(var, *cv);
                     }
                 }
             }

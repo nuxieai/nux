@@ -189,8 +189,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 cost_model,
             );
 
-            {
-                let f = self.functions.get_or_insert(func);
+            if let Some(f) = self.functions.get_or_insert(func) {
                 f.id = fid;
                 f.upvals = self.upvals.clone();
             }
@@ -219,16 +218,19 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     None
                 };
 
-                let f = self.functions.get_or_insert(func);
-                // C++: `f.canInline = !(DebugLuauNoInline && func->hasAttribute(DebugNoinline))`.
-                f.can_inline = !nux_luau_common::FFlag::DebugLuauNoInline.get()
-                    || func_ref
-                        .get_attribute(nux_luau_ast::records::ast_attr::AstAttrType::DebugNoinline)
-                        .is_null();
-                f.stack_size = self.stack_size;
-                f.cost_model = cost_model;
-                if let Some(returns_one) = returns_one {
-                    f.returns_one = returns_one;
+                if let Some(f) = self.functions.get_or_insert(func) {
+                    // C++: `f.canInline = !(DebugLuauNoInline && func->hasAttribute(DebugNoinline))`.
+                    f.can_inline = !nux_luau_common::FFlag::DebugLuauNoInline.get()
+                        || func_ref
+                            .get_attribute(
+                                nux_luau_ast::records::ast_attr::AstAttrType::DebugNoinline,
+                            )
+                            .is_null();
+                    f.stack_size = self.stack_size;
+                    f.cost_model = cost_model;
+                    if let Some(returns_one) = returns_one {
+                        f.returns_one = returns_one;
+                    }
                 }
             }
 

@@ -25,7 +25,10 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
             }
         }
         for index in 0..self.func().blocks.len() {
-            let count = self.block_uses.get_or_insert(index as u32).size() as u32;
+            let count = self
+                .block_uses
+                .get_or_insert(index as u32)
+                .map_or(0, |uses| uses.size() as u32);
             if let Some(block) = self.func_mut().blocks.get_mut(index) {
                 block.useCount = count;
                 if !reachable.contains(&(index as u32)) {

@@ -15,15 +15,16 @@ impl BytecodeGraphSerializer<'_, '_> {
         }
 
         sorted_blocks.sort_by(|op_a, op_b| {
-            let a_block = self.func.block_op(*op_a);
-            let a_sortkey = a_block.sortkey;
-            let a_chainkey = a_block.chainkey;
-            drop(a_block);
-
-            let b_block = self.func.block_op(*op_b);
-            let b_sortkey = b_block.sortkey;
-            let b_chainkey = b_block.chainkey;
-            drop(b_block);
+            let (a_sortkey, a_chainkey) = self
+                .func
+                .blocks
+                .get(op_a.index as usize)
+                .map_or((0, 0), |block| (block.sortkey, block.chainkey));
+            let (b_sortkey, b_chainkey) = self
+                .func
+                .blocks
+                .get(op_b.index as usize)
+                .map_or((0, 0), |block| (block.sortkey, block.chainkey));
 
             if a_sortkey == b_sortkey {
                 a_chainkey.cmp(&b_chainkey)

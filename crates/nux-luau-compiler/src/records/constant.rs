@@ -142,7 +142,7 @@ impl<'a> ConstStringPool<'a> {
             start,
             len,
         };
-        *self.dedup.get_or_insert(hash) = id;
+        self.dedup.set(hash, id);
         Some(id)
     }
 
@@ -241,7 +241,7 @@ impl<'a> ConstStringPool<'a> {
             start,
             len: len_u32,
         };
-        *self.dedup.get_or_insert(hash) = id;
+        self.dedup.set(hash, id);
         Some(id)
     }
 }

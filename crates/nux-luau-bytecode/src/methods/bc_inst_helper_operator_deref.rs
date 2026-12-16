@@ -1,10 +1,12 @@
+use crate::enums::bc_op_kind::BcOpKind;
 use crate::records::bc_inst::BcInst;
 use crate::records::bc_inst_helper::BcInstHelper;
-use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl BcInstHelper<'_> {
-    pub fn operator_deref(&self) -> &BcInst {
-        LUAU_ASSERT!((self.op.index as usize) < self.graph.instructions.len());
-        &self.graph.instructions[self.op.index as usize]
+    pub fn operator_deref(&self) -> Option<&BcInst> {
+        if self.op.kind != BcOpKind::Inst {
+            return None;
+        }
+        self.graph.instructions.get(self.op.index as usize)
     }
 }

@@ -252,8 +252,11 @@ where
 
     /// Inserts `key` (or finds it if present) without checking load factor, and
     /// returns the slot index. The caller must `rehash_if_full` first.
-    pub(crate) fn insert_unsafe(&mut self, key: K) -> usize {
+    pub(crate) fn insert_unsafe(&mut self, key: K) -> Option<usize> {
         debug_assert!(!self.eq.eq(&key, &self.empty_key));
+        if self.capacity == 0 {
+            return None;
+        }
         let hashmod = self.capacity.saturating_sub(1);
         let mut bucket = self.hasher.hash(&key) & hashmod;
         for probe in 0..=hashmod {
@@ -261,18 +264,21 @@ where
                 if self.eq.eq(Iface::get_key(slot), &self.empty_key) {
                     Iface::set_key(slot, key);
                     self.count = self.count.saturating_add(1);
-                    return bucket;
+                    return Some(bucket);
                 }
                 if self.eq.eq(Iface::get_key(slot), &key) {
-                    return bucket;
+                    return Some(bucket);
                 }
             }
             bucket = bucket.wrapping_add(probe).wrapping_add(1) & hashmod;
         }
-        unreachable!(
+        debug_assert!(
+            self.count < self.capacity,
             "dense hash table is full: capacity={}, count={}",
-            self.capacity, self.count
+            self.capacity,
+            self.count
         );
+        None
     }
 
     /// Returns the slot index of `key` if present.
@@ -378,15 +384,19 @@ where
         let newsize = if self.capacity == 0 {
             16
         } else {
-            self.capacity.saturating_mul(2)
+            let Some(doubled) = self.capacity.checked_mul(2) else {
+                return;
+            };
+            doubled
         };
         let mut newtable = Self::new(self.empty_key.clone(), newsize);
         for slot in self.data.iter_mut() {
             if !self.eq.eq(Iface::get_key(slot), &self.empty_key) {
                 let key = Iface::get_key(slot).clone();
-                let idx = newtable.insert_unsafe(key);
-                if let Some(dst) = newtable.data.get_mut(idx) {
-                    *dst = mem::replace(slot, Iface::make_empty(&self.empty_key));
+                if let Some(idx) = newtable.insert_unsafe(key) {
+                    if let Some(dst) = newtable.data.get_mut(idx) {
+                        *dst = mem::replace(slot, Iface::make_empty(&self.empty_key));
+                    }
                 }
             }
         }

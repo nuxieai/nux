@@ -283,7 +283,7 @@ pub unsafe fn dispatch_node(
         _ => {
             // C++ cannot reach here: every concrete AstNode subclass overrides
             // visit. An unknown class index means arena corruption.
-            panic!("dispatch_node: unknown AST class index {}", (*node).class_index);
+            nux_luau_common::LUAU_ASSERT!(false, "dispatch_node: unknown AST class index");
         }
     }
 }

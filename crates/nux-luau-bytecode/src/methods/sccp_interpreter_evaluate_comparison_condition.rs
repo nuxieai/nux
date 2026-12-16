@@ -49,7 +49,7 @@ impl<'a> SccpInterpreter<'a> {
             let (Some(l), Some(r)) = (lhs_const.vm_const, rhs_const.vm_const) else {
                 return ConditionState::Unknown;
             };
-            if !self.impl_.kind_equals(func, &l, &r) {
+            if self.impl_.kind_equals(func, &l, &r) != Some(true) {
                 return ConditionState::Unknown;
             }
         }
@@ -73,8 +73,9 @@ impl<'a> SccpInterpreter<'a> {
 
         if lhs_const.kind == Constness::VmConstant && rhs_const.kind == Constness::VmConstant {
             if let (Some(l), Some(r)) = (lhs_const.vm_const, rhs_const.vm_const) {
-                let cmp = self.impl_.cmp_bc_op(func, &l, &r);
-                return condition(apply_op(cmp));
+                if let Some(cmp) = self.impl_.cmp_bc_op(func, &l, &r) {
+                    return condition(apply_op(cmp));
+                }
             }
         } else if lhs_const.kind == Constness::ImmConstant
             && rhs_const.kind == Constness::ImmConstant
@@ -96,15 +97,17 @@ impl<'a> SccpInterpreter<'a> {
             && rhs_const.kind == Constness::ImmConstant
         {
             if let (Some(l), Some(r)) = (lhs_const.vm_const, rhs_const.imm_const) {
-                let cmp = self.impl_.cmp_bc_imm(func, &l, &r);
-                return condition(apply_op(cmp));
+                if let Some(cmp) = self.impl_.cmp_bc_imm(func, &l, &r) {
+                    return condition(apply_op(cmp));
+                }
             }
         } else if lhs_const.kind == Constness::ImmConstant
             && rhs_const.kind == Constness::VmConstant
         {
             if let (Some(l), Some(r)) = (lhs_const.imm_const, rhs_const.vm_const) {
-                let cmp = self.impl_.cmp_bc_imm(func, &r, &l).wrapping_neg();
-                return condition(apply_op(cmp));
+                if let Some(cmp) = self.impl_.cmp_bc_imm(func, &r, &l) {
+                    return condition(apply_op(cmp.wrapping_neg()));
+                }
             }
         }
 

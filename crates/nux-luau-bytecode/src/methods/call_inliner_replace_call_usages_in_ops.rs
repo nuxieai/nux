@@ -8,7 +8,9 @@ impl<'a> crate::records::call_inliner::CallInliner<'a> {
     pub fn replace_call_usages_in_ops(&mut self, consumer: BcOp, ops: &mut BcOps) {
         for op in ops.iter_mut() {
             if let Some(proj_op) = self.call_projections.get(op) {
-                let proj: &mut BcProj = self.caller.proj_op(*proj_op);
+                let Some(proj) = self.caller.proj_op(*proj_op) else {
+                    continue;
+                };
                 LUAU_ASSERT!((proj.index as usize) < self.return_ops.len());
                 if let Some(&ret_op) = self.return_ops.get(proj.index as usize) {
                     *op = ret_op;

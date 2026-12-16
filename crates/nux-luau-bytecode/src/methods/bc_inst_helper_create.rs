@@ -12,7 +12,9 @@ impl<'a> BcInstHelper<'a> {
         T: BcInstHelperCreate,
     {
         let op = graph.add_inst();
-        graph.inst_op(op).op = T::OPCODE;
+        if let Some(inst) = graph.inst_op(op) {
+            inst.op = T::OPCODE;
+        }
         BcInstHelper::new(graph, op)
     }
 }

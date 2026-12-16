@@ -15,13 +15,13 @@ pub(crate) fn assign_mutable(
 ) {
     let name = names.get(c"_G".as_ptr());
     if !name.value.is_null() {
-        *globals.get_or_insert(name) = Global::Mutable;
+        globals.set(name, Global::Mutable);
     }
 
     for global_name in mutable_globals {
         let name = lookup_ast_name(names, global_name);
         if !name.value.is_null() {
-            *globals.get_or_insert(name) = Global::Mutable;
+            globals.set(name, Global::Mutable);
         }
     }
 }

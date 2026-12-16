@@ -74,7 +74,7 @@ where
 
     /// C++ `operator[]`: returns the value for `k`, default-inserting it at
     /// the back if absent.
-    pub fn get_or_default(&mut self, k: K) -> &mut V
+    pub fn get_or_default(&mut self, k: K) -> Option<&mut V>
     where
         V: Default,
     {
@@ -86,7 +86,7 @@ where
             self.indices.insert(k, idx);
             idx
         };
-        &mut self.pairs.get_mut(idx).expect("index in bounds").1
+        self.pairs.get_mut(idx).map(|pair| &mut pair.1)
     }
 
     /// C++ `find`: position of `k` in insertion order, or `None` (`end()`).
@@ -100,7 +100,9 @@ where
         let Some(removed) = self.indices.remove(k) else {
             return;
         };
-        self.pairs.remove(removed);
+        if removed < self.pairs.len() {
+            self.pairs.remove(removed);
+        }
         for index in self.indices.values_mut() {
             if *index > removed {
                 *index = index.saturating_sub(1);
@@ -178,9 +180,9 @@ mod tests {
     #[test]
     fn get_or_default_matches_cpp_index_operator() {
         let mut m: InsertionOrderedMap<i32, i32> = InsertionOrderedMap::new();
-        *m.get_or_default(5) = 50;
+        *m.get_or_default(5).expect("inserted") = 50;
         assert_eq!(m.get(&5), Some(&50));
-        *m.get_or_default(5) += 1; // existing: no new entry
+        *m.get_or_default(5).expect("existing") += 1; // existing: no new entry
         assert_eq!(m.get(&5), Some(&51));
         assert_eq!(m.size(), 1);
     }

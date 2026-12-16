@@ -24,14 +24,10 @@ where
         self.impl_.clear(32);
     }
 
-    pub fn insert(&mut self, key: K) -> &K {
+    pub fn insert(&mut self, key: K) -> Option<&K> {
         self.impl_.rehash_if_full(&key);
-        let bucket = self.impl_.insert_unsafe(key);
-        self.impl_
-            .data
-            .get(bucket)
-            .and_then(Option::as_ref)
-            .expect("occupied bucket")
+        let bucket = self.impl_.insert_unsafe(key)?;
+        self.impl_.data.get(bucket).and_then(Option::as_ref)
     }
 
     pub fn find(&self, key: &K) -> Option<&K> {

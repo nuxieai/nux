@@ -9,7 +9,7 @@ where
     E: DenseEq<K> + Default + Clone,
 {
     #[allow(non_snake_case)]
-    pub fn try_insert_mut(&mut self, key: K, value: V) -> (&mut V, bool) {
+    pub fn try_insert_mut(&mut self, key: K, value: V) -> Option<(&mut V, bool)> {
         self.try_insert(key, value)
     }
 }

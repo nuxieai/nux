@@ -13,7 +13,9 @@ impl<'a> BcInstHelper<'a> {
     }
 
     pub fn detach(&mut self) {
-        let block = self.operator_deref().block;
+        let Some(block) = self.operator_deref().map(|inst| inst.block) else {
+            return;
+        };
         if block.kind != crate::enums::bc_op_kind::BcOpKind::Block {
             return;
         }
@@ -21,6 +23,8 @@ impl<'a> BcInstHelper<'a> {
         if let Some(blk) = self.graph.blocks.get_mut(block.index as usize) {
             blk.ops.retain(|candidate| *candidate != op);
         }
-        self.operator_deref_mut().block = BcOp::default();
+        if let Some(inst) = self.operator_deref_mut() {
+            inst.block = BcOp::default();
+        }
     }
 }

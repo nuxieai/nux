@@ -4,30 +4,31 @@ macro_rules! LUAU_ASSERT {
     ($expr:expr) => {
         if $crate::macros::luau_assertenabled::LUAU_ASSERTENABLED {
             if !($expr) {
-                if $crate::functions::assert_call_handler::assert_call_handler(
+                let handled = $crate::functions::assert_call_handler::assert_call_handler(
                     stringify!($expr),
                     file!(),
                     line!() as i32,
                     "unknown",
-                ) != 0
-                {
-                    $crate::LUAU_DEBUGBREAK!();
-                }
+                ) == 0;
+                core::debug_assert!(handled, "LUAU_ASSERT failed: {}", stringify!($expr));
             }
         }
     };
     ($expr:expr, $msg:expr) => {
         if $crate::macros::luau_assertenabled::LUAU_ASSERTENABLED {
             if !($expr) {
-                if $crate::functions::assert_call_handler::assert_call_handler(
+                let handled = $crate::functions::assert_call_handler::assert_call_handler(
                     concat!(stringify!($expr), " : ", stringify!($msg)),
                     file!(),
                     line!() as i32,
                     "unknown",
-                ) != 0
-                {
-                    $crate::LUAU_DEBUGBREAK!();
-                }
+                ) == 0;
+                core::debug_assert!(
+                    handled,
+                    "LUAU_ASSERT failed: {} : {}",
+                    stringify!($expr),
+                    stringify!($msg)
+                );
             }
         }
     };

@@ -20,6 +20,9 @@ impl<'a> CallInliner<'a> {
             let mut ret = BcReturn::<VmConst>::from(self.target, target_return_op);
             (ret.return_count(), ret.values())
         };
+        let Some(return_count) = return_count else {
+            return false;
+        };
         if return_count < 0 {
             return false;
         }
@@ -38,11 +41,15 @@ impl<'a> CallInliner<'a> {
             i = i.saturating_add(1);
         }
 
-        let call_res = {
+        let Some(call_res) = ({
             let mut call = BcCallFB::<VmConst>::from(self.caller, self.call_op);
             call.return_count()
+        }) else {
+            return false;
         };
-        LUAU_ASSERT!(call_res >= 0);
+        if call_res < 0 {
+            return false;
+        }
         let call_res = call_res as u32;
 
         while i < call_res {

@@ -60,22 +60,20 @@ impl<T, const N: usize> SmallVector<T, N> {
         self.inner.is_empty()
     }
 
-    pub fn front(&self) -> &T {
-        &self.inner[0]
+    pub fn front(&self) -> Option<&T> {
+        self.inner.first()
     }
 
-    pub fn front_mut(&mut self) -> &mut T {
-        &mut self.inner[0]
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.inner.first_mut()
     }
 
-    pub fn back(&self) -> &T {
-        let last = self.inner.len().saturating_sub(1);
-        &self.inner[last]
+    pub fn back(&self) -> Option<&T> {
+        self.inner.last()
     }
 
-    pub fn back_mut(&mut self) -> &mut T {
-        let last = self.inner.len().saturating_sub(1);
-        &mut self.inner[last]
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        self.inner.last_mut()
     }
 
     /// std-style alias for `push_back` — translations use Vec idioms.
@@ -88,7 +86,7 @@ impl<T, const N: usize> SmallVector<T, N> {
     }
 
     /// `emplace_back` collapses to `push_back` of the constructed value.
-    pub fn emplace_back(&mut self, value: T) -> &mut T {
+    pub fn emplace_back(&mut self, value: T) -> Option<&mut T> {
         self.inner.push(value);
         self.back_mut()
     }

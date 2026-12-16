@@ -12,7 +12,9 @@ impl BcInstHelper<'_> {
         }
 
         let op = self.get_bc_op(input_idx);
-        let imm = self.graph.imm_op(op);
+        let Some(imm) = self.graph.imm_op(op) else {
+            return;
+        };
 
         LUAU_ASSERT!(imm.kind == BcImmKind::Int);
         imm.value = BcImmValue::Int(value);

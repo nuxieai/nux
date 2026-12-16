@@ -53,15 +53,17 @@ where
 
     /// `operator[]` — inserts a default value when absent and returns a mutable
     /// reference to the slot's value. Reference: `DenseHash.h:580-585`.
-    pub fn get_or_insert(&mut self, key: K) -> &mut V {
+    pub fn get_or_insert(&mut self, key: K) -> Option<&mut V> {
         self.impl_.rehash_if_full(&key);
-        let idx = self.impl_.insert_unsafe(key);
-        &mut self
-            .impl_
-            .data
-            .get_mut(idx)
-            .expect("inserted slot in bounds")
-            .1
+        let idx = self.impl_.insert_unsafe(key)?;
+        self.impl_.data.get_mut(idx).map(|slot| &mut slot.1)
+    }
+
+    /// Inserts or overwrites the value for `key`.
+    pub fn set(&mut self, key: K, value: V) {
+        if let Some(slot) = self.get_or_insert(key) {
+            *slot = value;
+        }
     }
 
     /// `const Value* find(const Key&) const`. Reference: `DenseHash.h:588-593`.
@@ -126,25 +128,21 @@ where
     /// `try_insert` — returns `(value_ref, fresh)`, where `fresh` is true only
     /// when the key was newly inserted; an existing slot keeps its value.
     /// Reference: `DenseHash.h:608-638`.
-    pub fn try_insert(&mut self, key: K, value: V) -> (&mut V, bool) {
+    pub fn try_insert(&mut self, key: K, value: V) -> Option<(&mut V, bool)> {
         self.impl_.rehash_if_full(&key);
 
         let before = self.impl_.size();
-        let idx = self.impl_.insert_unsafe(key);
+        let idx = self.impl_.insert_unsafe(key)?;
 
         // Value is fresh if container count has increased
         let fresh = self.impl_.size() > before;
 
-        let slot = self
-            .impl_
-            .data
-            .get_mut(idx)
-            .expect("inserted slot in bounds");
+        let slot = self.impl_.data.get_mut(idx)?;
         if fresh {
             slot.1 = value;
         }
 
-        (&mut slot.1, fresh)
+        Some((&mut slot.1, fresh))
     }
 
     /// `size`. Reference: `DenseHash.h:640-643`.

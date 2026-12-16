@@ -19,10 +19,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let dest = dest_reg as u8;
         if nux_luau_common::FFlag::LuauExportValueSyntax.get() && unsafe { (*decl).exported } {
             self.ensure_export_table(decl as *mut _)?;
-            *self
-                .exports
+            self.exports
                 .exported_classes
-                .get_or_insert(unsafe { (*decl).name }) = dest;
+                .set(unsafe { (*decl).name }, dest);
         }
         // C++ `RegScope _(this)` after pushLocal: reclaims the transient `temp` register on
         // scope exit so it doesn't leak past the declaration (the port had dropped this).

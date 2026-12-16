@@ -9,8 +9,10 @@ impl ValueVisitor {
 
         unsafe {
             let local = (*decl).name;
-            *self.class_locals.get_or_insert((*local).name) = local;
-            self.variables.get_or_insert(local).written = true;
+            self.class_locals.set((*local).name, local);
+            if let Some(var) = self.variables.get_or_insert(local) {
+                var.written = true;
+            }
         }
 
         true

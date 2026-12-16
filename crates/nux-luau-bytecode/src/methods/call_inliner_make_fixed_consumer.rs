@@ -4,7 +4,7 @@ use crate::records::bc_op::BcOp;
 use crate::records::bc_return::BcReturn;
 use crate::records::bc_set_list::BcSetList;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
-use nux_luau_common::macros::luau_unreachable::LUAU_UNREACHABLE;
+use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a> crate::records::call_inliner::CallInliner<'a> {
     pub fn make_fixed_consumer(&mut self, inst_op: BcOp) {
@@ -40,7 +40,7 @@ impl<'a> crate::records::call_inliner::CallInliner<'a> {
                 call.set_param_count(count);
             }
             _ => {
-                LUAU_UNREACHABLE!();
+                LUAU_ASSERT!(false, "unexpected fixed consumer opcode");
             }
         }
     }

@@ -18,10 +18,6 @@ pub fn try_read_var_int_64(data: &[u8], offset: &mut usize) -> Option<u64> {
     }
 }
 
-pub fn read_var_int_64(data: &[u8], offset: &mut usize) -> u64 {
-    try_read_var_int_64(data, offset).expect("invalid or truncated varint64")
-}
-
 #[cfg(test)]
 mod tests {
     use super::try_read_var_int_64;

@@ -232,17 +232,20 @@ impl<'a> BytecodeGraphParser<'a> {
                             .get_mut(prev_block_op.index as usize)?
                             .successors
                             .clear();
-                        self.add_successor(
+                        if !self.add_successor(
                             prev_block_op,
                             new_block_op,
                             crate::enums::bc_block_edge_kind::BcBlockEdgeKind::Fallthrough,
-                        );
+                        ) {
+                            return None;
+                        }
                         // Update all successors to have the new block as a predecessor instead of the old one.
                         for edge in &successors {
-                            let target_block = self.func.block_op(edge.target);
-                            for back_edge in target_block.predecessors.iter_mut() {
-                                if back_edge.target == prev_block_op {
-                                    back_edge.target = new_block_op;
+                            if let Some(target_block) = self.func.block_op(edge.target) {
+                                for back_edge in target_block.predecessors.iter_mut() {
+                                    if back_edge.target == prev_block_op {
+                                        back_edge.target = new_block_op;
+                                    }
                                 }
                             }
                         }
@@ -258,14 +261,18 @@ impl<'a> BytecodeGraphParser<'a> {
                         crate::enums::bc_block_edge_kind::BcBlockEdgeKind::Branch
                     };
                 let target_block = *self.block_by_pc.get(&target_u32)?;
-                self.add_successor(current_block, target_block, edge_kind);
+                if !self.add_successor(current_block, target_block, edge_kind) {
+                    return None;
+                }
             }
-            if op == LuauOpcode::LOP_RETURN {
-                self.add_successor(
+            if op == LuauOpcode::LOP_RETURN
+                && !self.add_successor(
                     current_block,
                     exit_block,
                     crate::enums::bc_block_edge_kind::BcBlockEdgeKind::Fallthrough,
-                );
+                )
+            {
+                return None;
             }
             let op_len = u32::try_from(get_op_length(op)).ok()?;
             i = i.checked_add(op_len)?;
@@ -276,12 +283,14 @@ impl<'a> BytecodeGraphParser<'a> {
             }
 
             if let Some(&next_block) = self.block_by_pc.get(&i) {
-                if is_fallthrough(op) {
-                    self.add_successor(
+                if is_fallthrough(op)
+                    && !self.add_successor(
                         current_block,
                         next_block,
                         crate::enums::bc_block_edge_kind::BcBlockEdgeKind::Fallthrough,
-                    );
+                    )
+                {
+                    return None;
                 }
                 current_block = next_block;
             }

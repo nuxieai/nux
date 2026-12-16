@@ -125,7 +125,7 @@ impl<'a> BuiltinVisitor<'a> {
 
         if bfid >= 0 {
             // C++ `result[node] = bfid` overwrites.
-            *self.result.get_or_insert(node) = bfid;
+            self.result.set(node, bfid);
         }
 
         true

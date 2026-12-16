@@ -11,7 +11,11 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
     pub fn arith_to_k(&mut self) {
         let block_count = self.func.blocks.len();
         for block_index in 0..block_count {
-            if self.block_uses.get_or_insert(block_index as u32).is_empty() {
+            if self
+                .block_uses
+                .get_or_insert(block_index as u32)
+                .is_none_or(|uses| uses.is_empty())
+            {
                 continue;
             }
             let ops: Vec<BcOp> = self
