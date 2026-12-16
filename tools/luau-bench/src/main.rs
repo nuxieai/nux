@@ -7,10 +7,11 @@
 
 use luau_bench::vm;
 use luau_bench::{
-    BenchResult, Verdict, compare, parse_result_file, results_csv, results_json, script_benches,
+    BenchResult, Verdict, compare, parse_result_file, results_csv, results_json_with_precision,
+    script_benches,
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -19,6 +20,7 @@ use std::time::Instant;
 const USAGE: &str = "usage:
   luau-bench run --scripts <dir> [--vm nuxie] [--filter <substring>] [--runs N]
                  [--json <file>] [--csv <file>] [--meta key=value]... [--max-load <1-min load>]
+                 [--full-precision]
   luau-bench compare --baseline <file> --results <file> [--ceiling 1.10] [--slack-ms 0.25]";
 
 fn main() -> ExitCode {
@@ -40,17 +42,25 @@ fn main() -> ExitCode {
 
 struct Flags {
     values: BTreeMap<String, Vec<String>>,
+    present: BTreeSet<String>,
 }
 
 impl Flags {
-    fn parse(args: &[String], known: &[&str]) -> Result<Self, String> {
+    fn parse(args: &[String], known: &[&str], bool_flags: &[&str]) -> Result<Self, String> {
         let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut present: BTreeSet<String> = BTreeSet::new();
         let mut iter = args.iter();
         while let Some(flag) = iter.next() {
-            let name = flag
-                .strip_prefix("--")
-                .filter(|name| known.contains(name))
-                .ok_or_else(|| format!("unknown argument `{flag}`\n{USAGE}"))?;
+            let Some(name) = flag.strip_prefix("--") else {
+                return Err(format!("unknown argument `{flag}`\n{USAGE}"));
+            };
+            if bool_flags.contains(&name) {
+                present.insert(name.to_string());
+                continue;
+            }
+            if !known.contains(&name) {
+                return Err(format!("unknown argument `{flag}`\n{USAGE}"));
+            }
             let value = iter
                 .next()
                 .ok_or_else(|| format!("`{flag}` needs a value"))?;
@@ -59,7 +69,11 @@ impl Flags {
                 .or_default()
                 .push(value.clone());
         }
-        Ok(Self { values })
+        Ok(Self { values, present })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.present.contains(name)
     }
 
     fn one(&self, name: &str) -> Option<&str> {
@@ -88,6 +102,7 @@ fn run(args: &[String]) -> Result<bool, String> {
         &[
             "scripts", "vm", "filter", "runs", "json", "csv", "meta", "max-load",
         ],
+        &["full-precision"],
     )?;
     let scripts_dir = PathBuf::from(flags.required("scripts")?);
     let vm_name = flags.one("vm").unwrap_or("nuxie");
@@ -215,7 +230,14 @@ fn run(args: &[String]) -> Result<bool, String> {
     }
 
     print_run_table(vm.name(), runs, &benches);
-    let document = results_json(vm.name(), runs, &meta, &passes, &benches);
+    let document = results_json_with_precision(
+        vm.name(),
+        runs,
+        &meta,
+        &passes,
+        &benches,
+        flags.has("full-precision"),
+    );
     if let Some(path) = flags.one("json") {
         write(
             Path::new(path),
@@ -283,7 +305,7 @@ fn print_run_table(vm: &str, runs: usize, benches: &BTreeMap<String, BenchResult
 }
 
 fn compare_command(args: &[String]) -> Result<bool, String> {
-    let flags = Flags::parse(args, &["baseline", "results", "ceiling", "slack-ms"])?;
+    let flags = Flags::parse(args, &["baseline", "results", "ceiling", "slack-ms"], &[])?;
     let ceiling = flags.number("ceiling", 1.10)?;
     let slack_ms = flags.number("slack-ms", 0.25)?;
     let baseline = read_results(flags.required("baseline")?)?;
@@ -393,4 +415,36 @@ fn load_average() -> Vec<f64> {
 
 fn fmt_load(load: &[f64]) -> String {
     load.first().map_or("?".into(), |one| format!("{one:.2}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Flags;
+
+    #[test]
+    fn parses_value_and_boolean_flags() {
+        let args: Vec<String> = [
+            "--scripts",
+            "dir",
+            "--full-precision",
+            "--runs",
+            "3",
+            "--meta",
+            "clock=wall",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let flags = Flags::parse(&args, &["scripts", "runs", "meta"], &["full-precision"]).unwrap();
+        assert_eq!(flags.one("scripts"), Some("dir"));
+        assert_eq!(flags.one("runs"), Some("3"));
+        assert!(flags.has("full-precision"));
+        assert!(!flags.has("other"));
+
+        let missing_val = vec!["--scripts".to_string()];
+        assert!(Flags::parse(&missing_val, &["scripts"], &["full-precision"]).is_err());
+
+        let unknown = vec!["--bogus".to_string()];
+        assert!(Flags::parse(&unknown, &["scripts"], &["full-precision"]).is_err());
+    }
 }

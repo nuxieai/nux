@@ -1987,24 +1987,7 @@ impl Core {
                             kst_ref!(aux)
                         };
                         let nres_byte = insn_c(call);
-                        if a == 52 && nres_byte <= 1 {
-                            if let Value::Table(t) = *a0
-                                && !self.heap.table(t).readonly
-                            {
-                                let n = self.heap.table(t).len();
-                                if n < self.heap.table(t).array().len() {
-                                    let val1 = *a1;
-                                    let _ = self.heap.table_set_array_slot(t, n, val1);
-                                    self.exec.top = if nres_byte == 0 {
-                                        base.wrapping_add(usize::from(insn_a(call)))
-                                    } else {
-                                        frame_top
-                                    };
-                                    pc = call_at.wrapping_add(1);
-                                    continue;
-                                }
-                            }
-                        } else if a == 61 && nres_byte <= 2 {
+                        if a == 61 && nres_byte <= 2 {
                             if let (Value::Table(t), Value::Table(mt)) = (*a0, *a1) {
                                 let tbl = self.heap.table(t);
                                 if !tbl.readonly && tbl.meta.is_none() {
@@ -2033,8 +2016,38 @@ impl Core {
                             pc = call_at.wrapping_add(1);
                             continue;
                         }
-                        let args = [*a0, *a1, Value::Nil];
-                        pc = self.op_fastcall_slow(a, call_at, call, args, 2, base, frame_top, pc);
+                        let (val0, val1) = (*a0, *a1);
+                        let mut handled = false;
+                        if a == 52
+                            && nres_byte <= 1
+                            && let Value::Table(t) = val0
+                            && !self.heap.table(t).readonly
+                        {
+                            let n = self.heap.table(t).len();
+                            if n < self.heap.table(t).array().len() {
+                                let _ = self.heap.table_set_array_slot(t, n, val1);
+                                self.exec.top = if nres_byte == 0 {
+                                    base.wrapping_add(usize::from(insn_a(call)))
+                                } else {
+                                    frame_top
+                                };
+                                pc = call_at.wrapping_add(1);
+                                if self.heap.total_bytes() >= self.heap.gc.threshold
+                                    || self.heap.budget.has_limit()
+                                {
+                                    sync_pc!();
+                                    self.safepoint();
+                                    handled = true;
+                                } else {
+                                    continue;
+                                }
+                            }
+                        }
+                        if !handled {
+                            let args = [val0, val1, Value::Nil];
+                            pc = self
+                                .op_fastcall_slow(a, call_at, call, args, 2, base, frame_top, pc);
+                        }
                     }
                     op::FASTCALL3 => {
                         let aux = aux!();

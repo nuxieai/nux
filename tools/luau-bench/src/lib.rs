@@ -114,13 +114,25 @@ pub fn results_json(
     passes: &[Value],
     benches: &BTreeMap<String, BenchResult>,
 ) -> Value {
+    results_json_with_precision(vm, runs, meta, passes, benches, false)
+}
+
+pub fn results_json_with_precision(
+    vm: &str,
+    runs: usize,
+    meta: &Map<String, Value>,
+    passes: &[Value],
+    benches: &BTreeMap<String, BenchResult>,
+    full_precision: bool,
+) -> Value {
+    let fmt_ms = |value: f64| if full_precision { value } else { round3(value) };
     let mut bench_map = Map::new();
     for (id, result) in benches {
         let entry = match result.median_ms() {
             Some(median_ms) => json!({
                 "status": "ok",
-                "median_ms": round3(median_ms),
-                "pass_medians_ms": result.pass_medians_ms.iter().map(|value| round3(*value)).collect::<Vec<_>>(),
+                "median_ms": fmt_ms(median_ms),
+                "pass_medians_ms": result.pass_medians_ms.iter().map(|value| fmt_ms(*value)).collect::<Vec<_>>(),
             }),
             None => json!({ "status": "error", "errors": result.errors }),
         };
@@ -140,7 +152,7 @@ pub fn results_json(
         "summary": {
             "benches": benches.len(),
             "ok": ok.len(),
-            "geomean_ms": geomean(&ok).map(round3),
+            "geomean_ms": geomean(&ok).map(fmt_ms),
         },
         "benches": bench_map,
     })
@@ -414,5 +426,33 @@ mod tests {
         );
         assert!(extra.passed);
         assert_eq!(extra.rows.last().unwrap().verdict, Verdict::New);
+    }
+
+    #[test]
+    fn results_json_full_precision_preserves_sub_microsecond_timings() {
+        let mut benches = BTreeMap::new();
+        benches.insert(
+            "tests__fast".to_string(),
+            BenchResult {
+                pass_medians_ms: vec![0.0004],
+                errors: Vec::new(),
+            },
+        );
+        let rounded = results_json("nuxie", 1, &Map::new(), &[], &benches);
+        assert_eq!(rounded["benches"]["tests__fast"]["median_ms"], json!(0.0));
+        assert_eq!(
+            rounded["benches"]["tests__fast"]["pass_medians_ms"],
+            json!([0.0])
+        );
+        assert_eq!(rounded["summary"]["geomean_ms"], json!(0.0));
+
+        let full = results_json_with_precision("nuxie", 1, &Map::new(), &[], &benches, true);
+        assert_eq!(full["benches"]["tests__fast"]["median_ms"], json!(0.0004));
+        assert_eq!(
+            full["benches"]["tests__fast"]["pass_medians_ms"],
+            json!([0.0004])
+        );
+        let gm = full["summary"]["geomean_ms"].as_f64().unwrap();
+        assert!((gm - 0.0004).abs() < 1e-12);
     }
 }
