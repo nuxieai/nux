@@ -176,9 +176,25 @@ impl Core {
         Ok(values.len())
     }
 
+    /// Fast single-value return for builtins.
+    #[inline]
+    pub(crate) fn ret1(&mut self, value: Value) -> VmResult<usize> {
+        let top = self.exec.top;
+        if top < self.exec.stack.len() && top < self.limits.max_stack_slots {
+            if let Some(slot) = self.exec.stack.get_mut(top) {
+                *slot = value;
+            }
+            self.exec.top = top.wrapping_add(1);
+            Ok(1)
+        } else {
+            self.push(value)?;
+            Ok(1)
+        }
+    }
+
     pub(crate) fn ret_str(&mut self, bytes: &[u8]) -> VmResult<usize> {
         let id = self.heap.intern(bytes)?;
-        self.ret(&[Value::String(id)])
+        self.ret1(Value::String(id))
     }
 
     /// A native closure value.

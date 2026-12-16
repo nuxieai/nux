@@ -1171,6 +1171,26 @@ impl Table {
         Ok(())
     }
 
+    /// Write a string key into slot 0 of a freshly created 1-node table
+    /// (`table.pack`), skipping key lookup and hashing.
+    #[inline]
+    pub(crate) fn set_fresh_str_node(&mut self, key: StrId, val: Value) -> bool {
+        if self.nodes.len() == 1
+            && let Some(node) = self.nodes.first_mut()
+            && node.key.is_nil()
+        {
+            node.key = Value::String(key);
+            node.val = val;
+            node.next = 0;
+            node.dead = false;
+            self.lastfree = 0;
+            self.tm_flags.set(0);
+            true
+        } else {
+            false
+        }
+    }
+
     /// C++ `luaH_resizearray`, used by `SETLIST`, with the growth checked
     /// against `budget` first and settled after.
     pub(crate) fn resize_array(
@@ -1178,6 +1198,26 @@ impl Table {
         nasize: usize,
         budget: &mut Budget,
     ) -> Result<(), TableError> {
+        if nasize > self.array.len() && nasize <= MAXSIZE {
+            let no_hash_int = self.nodes.is_empty()
+                || (self.nodes.len() == 1
+                    && self
+                        .nodes
+                        .first()
+                        .is_some_and(|n| !n.val.is_nil() && !matches!(n.key, Value::Number(_))));
+            if no_hash_int {
+                let before = self.capacity_bytes();
+                let after = nasize
+                    .saturating_mul(16)
+                    .saturating_add(self.nodes.len().saturating_mul(NODE_BYTES));
+                budget
+                    .check(after.saturating_sub(before))
+                    .map_err(|_| TableError::Memory)?;
+                self.array.resize(nasize, Value::Nil);
+                budget.settle(before, self.capacity_bytes());
+                return Ok(());
+            }
+        }
         let asize = self.adjustasize(nasize, None);
         let hsize = self.nodes.len();
         let before = self.capacity_bytes();
@@ -1187,15 +1227,6 @@ impl Table {
         let result = self.resize(asize, hsize);
         budget.settle(before, self.capacity_bytes());
         result
-    }
-
-    /// A copy (DUPTABLE's template clone), with its capacity checked
-    /// against and charged to `budget` first.
-    pub(crate) fn try_clone(&self, budget: &mut Budget) -> Result<Table, TableError> {
-        budget
-            .charge(self.capacity_bytes())
-            .map_err(|_| TableError::Memory)?;
-        Ok(self.clone())
     }
 
     /// Removes the entries a collection cleared (C++ `cleartable`): an

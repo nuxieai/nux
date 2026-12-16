@@ -1322,29 +1322,22 @@ impl Heap {
     /// A new empty table with room for `narray` array and `nhash` hash
     /// entries (each clamped to `MAXSIZE`), charged before it is built.
     pub(crate) fn new_table(&mut self, narray: usize, nhash: usize) -> VmResult<TableId> {
-        self.charge(TABLE_BYTES.saturating_add(Table::capacity_for(narray, nhash)))?;
-        self.insert_table(Table::new(narray, nhash))
+        let cost = TABLE_BYTES.saturating_add(Table::capacity_for(narray, nhash));
+        self.charge(cost)?;
+        self.insert_table(Table::new(narray, nhash), cost)
     }
 
     /// A copy of `source` (DUPTABLE), charged before it is built.
     pub(crate) fn clone_table(&mut self, source: TableId) -> VmResult<TableId> {
-        self.check_alloc(table_cost(self.tables.get(source.0)))?;
-        self.charge(TABLE_BYTES)?;
-        let Heap { tables, budget, .. } = self;
-        let copy = match tables.get(source.0).try_clone(budget) {
-            Ok(copy) => copy,
-            Err(_) => {
-                budget.credit(TABLE_BYTES);
-                return Err(self.memory_error());
-            }
-        };
-        self.insert_table(copy)
+        let cost = table_cost(self.tables.get(source.0));
+        self.charge(cost)?;
+        let copy = self.tables.get(source.0).clone();
+        self.insert_table(copy, cost)
     }
 
-    /// Puts an already-charged table in the arena; refunds it if the arena
+    /// Puts an already-charged table in the arena; refunds `cost` if the arena
     /// is full.
-    fn insert_table(&mut self, table: Table) -> VmResult<TableId> {
-        let cost = table_cost(&table);
+    fn insert_table(&mut self, table: Table, cost: usize) -> VmResult<TableId> {
         match self.tables.alloc(table) {
             Some(id) => Ok(TableId(id)),
             None => {
@@ -1790,6 +1783,22 @@ impl Heap {
             if any_gc {
                 self.barrier(GcRef::Table(id.0));
             }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Write a string key into slot 0 of a freshly created 1-node table
+    /// (`table.pack`), past the write barrier.
+    #[inline]
+    pub(crate) fn table_set_fresh_str_node(&mut self, id: TableId, key: StrId, val: Value) -> bool {
+        if self
+            .tables
+            .get_opt_mut(id.0)
+            .is_some_and(|t| t.set_fresh_str_node(key, val))
+        {
+            self.barrier(GcRef::Table(id.0));
             true
         } else {
             false

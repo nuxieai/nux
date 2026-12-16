@@ -374,6 +374,30 @@ fn is_space(c: u8) -> bool {
 /// hexadecimal, `inf`/`nan`), then only trailing space. Like C++, the
 /// string ends at its first NUL.
 pub(crate) fn str2d(bytes: &[u8]) -> Option<f64> {
+    // Fast path for plain decimal integers (1..=15 ASCII digits, optional
+    // leading '-'): exact in IEEE 754 f64 without general float parsing.
+    if !bytes.is_empty() && bytes.len() <= 16 {
+        let (neg, digits) = match bytes.split_first() {
+            Some((&b'-', rest)) => (true, rest),
+            _ => (false, bytes),
+        };
+        if !digits.is_empty() && digits.len() <= 15 {
+            let mut acc = 0u64;
+            let mut all_digits = true;
+            for &b in digits {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    all_digits = false;
+                    break;
+                }
+                acc = acc.wrapping_mul(10).wrapping_add(u64::from(d));
+            }
+            if all_digits {
+                let val = acc as f64;
+                return Some(if neg { -val } else { val });
+            }
+        }
+    }
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let s = bytes.get(..end)?;
     let mut i = s.iter().position(|&c| !is_space(c)).unwrap_or(s.len());

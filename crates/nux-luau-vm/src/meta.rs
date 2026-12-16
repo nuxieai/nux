@@ -635,9 +635,9 @@ impl Core {
     /// The default rendering, without `__tostring`.
     pub(crate) fn tostring_plain(&mut self, value: Value) -> VmResult<StrId> {
         match value {
-            Value::Nil => self.heap.intern(b"nil"),
-            Value::Boolean(true) => self.heap.intern(b"true"),
-            Value::Boolean(false) => self.heap.intern(b"false"),
+            Value::Nil => Ok(self.type_name_str(Value::Nil)),
+            Value::Boolean(true) => Ok(self.str_true),
+            Value::Boolean(false) => Ok(self.str_false),
             Value::Number(n) => {
                 let mut buf = [0u8; 32];
                 self.heap.intern(format_num_bytes(n, &mut buf))

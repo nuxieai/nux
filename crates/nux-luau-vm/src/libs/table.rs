@@ -30,7 +30,7 @@ pub(crate) fn open(vm: &mut Core) -> VmResult<()> {
             ("unpack", plain(unpack)),
             ("move", interruptible(tmove)),
             ("create", plain(create)),
-            ("find", resumable(find)),
+            ("find", NativeFn::TableFind(find)),
             ("clear", plain(clear)),
             ("freeze", plain(freeze)),
             ("isfrozen", plain(isfrozen)),
@@ -59,12 +59,27 @@ fn rawseti(vm: &mut Core, t: TableId, i: i32, v: Value) -> VmResult<()> {
 fn pack(vm: &mut Core, args: Args) -> VmResult<usize> {
     let n = args.nargs;
     let t = vm.new_table(n, 1)?;
-    for i in 0..n {
-        let v = vm.get(args.base.saturating_add(i));
-        let _ = vm.heap.table_set_array_slot(t, i, v);
+    if n > 0 {
+        let copied = vm
+            .exec
+            .stack
+            .get(args.base..args.base.saturating_add(n))
+            .is_some_and(|src| vm.heap.table_set_array_range(t, 0, src));
+        if !copied {
+            for i in 0..n {
+                let v = vm.get(args.base.saturating_add(i));
+                let _ = vm.heap.table_set_array_slot(t, i, v);
+            }
+        }
     }
-    vm.raw_set_str(t, "n", Value::Number(n as f64))?;
-    vm.ret(&[Value::Table(t)])
+    let str_n = vm.str_n;
+    if !vm
+        .heap
+        .table_set_fresh_str_node(t, str_n, Value::Number(n as f64))
+    {
+        vm.raw_set(t, Value::String(str_n), Value::Number(n as f64))?;
+    }
+    vm.ret1(Value::Table(t))
 }
 
 fn unpack(vm: &mut Core, args: Args) -> VmResult<usize> {
@@ -82,6 +97,22 @@ fn unpack(vm: &mut Core, args: Args) -> VmResult<usize> {
         return Err(vm.lib_error("too many results to unpack"));
     }
     let n = n.saturating_add(1);
+    if i >= 1
+        && let Ok(start) = usize::try_from(i.wrapping_sub(1))
+        && let Ok(end) = usize::try_from(e)
+        && end <= vm.heap.table(t).array().len()
+    {
+        let top = vm.exec.top;
+        vm.ensure_stack(top.saturating_add(n))?;
+        if let (Some(src), Some(dst)) = (
+            vm.heap.table(t).array().get(start..end),
+            vm.exec.stack.get_mut(top..top.saturating_add(n)),
+        ) {
+            dst.copy_from_slice(src);
+            vm.exec.top = top.saturating_add(n);
+            return Ok(n);
+        }
+    }
     let mut k = i;
     for _ in 0..n {
         let v = vm.heap.table(t).get_int(i64::from(k));
@@ -91,32 +122,20 @@ fn unpack(vm: &mut Core, args: Args) -> VmResult<usize> {
     Ok(n)
 }
 
-/// `luauF_tunpack`: all results wanted, and either the whole table
-/// (`unpack(t)`) or `unpack(t, 1, n)`, when the `n` values are all in the
-/// array part and fit the stack.
-pub(crate) fn fast_unpack(
+#[inline]
+fn fast_unpack_slice(
     vm: &mut Core,
     ra: usize,
-    nresults: i32,
-    [a0, a1, a2]: [Value; 3],
+    t: TableId,
+    start: usize,
+    end: usize,
     nparams: usize,
 ) -> Option<usize> {
-    let Value::Table(t) = a0 else { return None };
-    if nparams < 1 || nresults >= 0 {
-        return None;
+    if start >= end {
+        return Some(0);
     }
-    let n = if nparams == 1 {
-        len_of(vm, t)
-    } else if let (3, Value::Number(i), Value::Number(e)) = (nparams, a1, a2)
-        && i == 1.0
-    {
-        e as i32
-    } else {
-        return None;
-    };
-    let n = usize::try_from(n).ok()?;
-    let table = vm.heap.table(t);
-    let values = table.array().get(..n)?;
+    let n = end.wrapping_sub(start);
+    let values = vm.heap.table(t).array().get(start..end)?;
     // The library function needs `top + n + 1` slots (`check_stack`, with
     // its arguments at `ra + 1 ..`) within `Limits::max_stack_slots`; a
     // thread's stack can start above that limit, so its length alone does
@@ -136,15 +155,228 @@ pub(crate) fn fast_unpack(
     Some(n)
 }
 
-fn concat(vm: &mut Core, host: &mut dyn Dispatch, args: Args) -> VmResult<usize> {
-    let sep = match vm.opt_string(args, 2)? {
-        Some(id) => vm.heap.str_bytes(id).to_vec(),
-        None => Vec::new(),
+/// Inline `FASTCALL1` path for `table.unpack(t)` with multret (`nresults < 0`).
+#[inline]
+pub(crate) fn fast_unpack1(vm: &mut Core, ra: usize, a0: Value) -> Option<usize> {
+    let Value::Table(t) = a0 else { return None };
+    let n = vm.heap.table(t).len();
+    fast_unpack_slice(vm, ra, t, 0, n, 1)
+}
+
+/// Inline `FASTCALL3` path for `table.unpack(t, i, e)` with multret (`nresults < 0`).
+#[inline]
+pub(crate) fn fast_unpack3(
+    vm: &mut Core,
+    ra: usize,
+    a0: Value,
+    a1: Value,
+    a2: Value,
+) -> Option<usize> {
+    let (Value::Table(t), Value::Number(i), Value::Number(e)) = (a0, a1, a2) else {
+        return None;
     };
+    let i = i as i32;
+    let e = e as i32;
+    if i < 1 {
+        return None;
+    }
+    if i > e {
+        return Some(0);
+    }
+    let start = i.wrapping_sub(1) as usize;
+    let end = usize::try_from(e).ok()?;
+    fast_unpack_slice(vm, ra, t, start, end, 3)
+}
+
+/// `luauF_tunpack`: all results wanted, and `unpack(t)`, `unpack(t, i)` or
+/// `unpack(t, i, e)` (`i >= 1`), when the requested slice lives in the array
+/// part and fits the stack.
+pub(crate) fn fast_unpack(
+    vm: &mut Core,
+    ra: usize,
+    nresults: i32,
+    [a0, a1, a2]: [Value; 3],
+    nparams: usize,
+) -> Option<usize> {
+    let Value::Table(t) = a0 else { return None };
+    if nparams < 1 || nresults >= 0 {
+        return None;
+    }
+    match nparams {
+        1 => {
+            let n = vm.heap.table(t).len();
+            fast_unpack_slice(vm, ra, t, 0, n, 1)
+        }
+        2 => {
+            let Value::Number(i) = a1 else { return None };
+            let i = i as i32;
+            let e = len_of(vm, t);
+            if i < 1 {
+                return None;
+            }
+            if i > e {
+                return Some(0);
+            }
+            fast_unpack_slice(vm, ra, t, i.wrapping_sub(1) as usize, e as usize, 2)
+        }
+        3 => fast_unpack3(vm, ra, a0, a1, a2),
+        _ => None,
+    }
+}
+
+fn concat_array(
+    vm: &mut Core,
+    t: TableId,
+    sep_id: Option<crate::value::StrId>,
+    start: usize,
+    end: usize,
+    first_k: i32,
+) -> VmResult<usize> {
+    let mut stack_buf = [0u8; 2048];
+    let mut pos = 0usize;
+    let mut overflow_at: Option<usize> = None;
+    let mut bad: Option<(i32, Value)> = None;
+    let mut num_buf = [0u8; 32];
+    {
+        let sep = sep_id.map_or(&b""[..], |id| vm.heap.str_bytes(id));
+        let slice = vm.heap.table(t).array().get(start..end).unwrap_or(&[]);
+        for (idx, &v) in slice.iter().enumerate() {
+            let piece: &[u8] = match v {
+                Value::String(id) => vm.heap.str_bytes(id),
+                Value::Number(n) => crate::num::format_num_bytes(n, &mut num_buf),
+                other => {
+                    bad = Some((first_k.saturating_add(idx as i32), other));
+                    break;
+                }
+            };
+            let add_sep = if idx > 0 { sep.len() } else { 0 };
+            let next_pos = pos.saturating_add(add_sep).saturating_add(piece.len());
+            if next_pos > stack_buf.len() {
+                overflow_at = Some(idx);
+                break;
+            }
+            if add_sep > 0 {
+                if let Some(dst) = stack_buf.get_mut(pos..pos.saturating_add(add_sep)) {
+                    dst.copy_from_slice(sep);
+                }
+                pos = pos.saturating_add(add_sep);
+            }
+            if let Some(dst) = stack_buf.get_mut(pos..next_pos) {
+                dst.copy_from_slice(piece);
+            }
+            pos = next_pos;
+        }
+    }
+    if let Some((k, other)) = bad {
+        let tn = vm.obj_type_name(other);
+        return Err(vm.lib_error(format!(
+            "invalid value ({tn}) at index {k} in table for 'concat'"
+        )));
+    }
+    let Some(idx) = overflow_at else {
+        crate::libs::check_buffer(vm, pos)?;
+        return vm.ret_str(stack_buf.get(..pos).unwrap_or(b""));
+    };
+    let mut extra_total = 0usize;
+    let mut all_strings = true;
+    {
+        let sep_len = sep_id.map_or(0, |id| vm.heap.str_bytes(id).len());
+        let rem = vm
+            .heap
+            .table(t)
+            .array()
+            .get(start.saturating_add(idx)..end)
+            .unwrap_or(&[]);
+        for (rem_i, &v) in rem.iter().enumerate() {
+            if let Value::String(id) = v {
+                let add_sep = if idx > 0 || rem_i > 0 { sep_len } else { 0 };
+                extra_total = extra_total
+                    .saturating_add(add_sep)
+                    .saturating_add(vm.heap.str_bytes(id).len());
+            } else {
+                all_strings = false;
+                break;
+            }
+        }
+    }
+    if all_strings {
+        let total = pos.saturating_add(extra_total);
+        crate::libs::check_buffer(vm, total)?;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(stack_buf.get(..pos).unwrap_or(b""));
+        {
+            let sep = sep_id.map_or(&b""[..], |id| vm.heap.str_bytes(id));
+            let rem = vm
+                .heap
+                .table(t)
+                .array()
+                .get(start.saturating_add(idx)..end)
+                .unwrap_or(&[]);
+            for (rem_i, &v) in rem.iter().enumerate() {
+                if (idx > 0 || rem_i > 0) && !sep.is_empty() {
+                    out.extend_from_slice(sep);
+                }
+                if let Value::String(id) = v {
+                    out.extend_from_slice(vm.heap.str_bytes(id));
+                }
+            }
+        }
+        return vm.ret_str(&out);
+    }
+    crate::libs::check_buffer(vm, pos)?;
+    let mut out = Vec::with_capacity(pos.saturating_mul(2));
+    out.extend_from_slice(stack_buf.get(..pos).unwrap_or(b""));
+    let sep = sep_id.map_or_else(Vec::new, |id| vm.heap.str_bytes(id).to_vec());
+    let mut k = first_k.saturating_add(idx as i32);
+    for slot in start.saturating_add(idx)..end {
+        if slot > start && !sep.is_empty() {
+            append(vm, &mut out, &sep)?;
+        }
+        let v = vm
+            .heap
+            .table(t)
+            .array()
+            .get(slot)
+            .copied()
+            .unwrap_or_default();
+        match v {
+            Value::String(id) => append(vm, &mut out, vm.heap.str_bytes(id))?,
+            Value::Number(n) => {
+                append(vm, &mut out, crate::num::format_num_bytes(n, &mut num_buf))?;
+            }
+            other => {
+                let tn = vm.obj_type_name(other);
+                return Err(vm.lib_error(format!(
+                    "invalid value ({tn}) at index {k} in table for 'concat'"
+                )));
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    vm.ret_str(&out)
+}
+
+fn concat(vm: &mut Core, host: &mut dyn Dispatch, args: Args) -> VmResult<usize> {
+    let sep_id = vm.opt_string(args, 2)?;
     let t = vm.check_table(args, 1)?;
     let i = vm.opt_integer(args, 3, 1)?;
     let default_last = len_of(vm, t);
     let last = vm.opt_integer(args, 4, default_last)?;
+    if i > last {
+        return vm.ret_str(b"");
+    }
+    let count = i64::from(last).wrapping_sub(i64::from(i)).wrapping_add(1);
+    if i >= 1
+        && (!vm.interrupt_on || count < 1024)
+        && !vm.heap.budget.has_limit()
+        && vm.heap.string_limit >= 2048
+        && let Ok(start) = usize::try_from(i.wrapping_sub(1))
+        && let Ok(end) = usize::try_from(last)
+        && end <= vm.heap.table(t).array().len()
+    {
+        return concat_array(vm, t, sep_id, start, end, i);
+    }
+    let sep = sep_id.map_or_else(Vec::new, |id| vm.heap.str_bytes(id).to_vec());
     let mut out = Vec::new();
     let mut num_buf = [0u8; 32];
     let mut k = i;
@@ -461,6 +693,99 @@ fn create(vm: &mut Core, args: Args) -> VmResult<usize> {
         vm.heap.table_fill_array(t, v);
     }
     vm.ret(&[Value::Table(t)])
+}
+
+/// Frameless fast path for `table.find(t, v [, init])` called from `CALL`.
+/// Handles scans over the array part when `needle` cannot invoke `__eq`.
+#[inline]
+pub(crate) fn find_fast(
+    heap: &crate::heap::Heap,
+    regs: &[Value],
+    a: u8,
+    nargs: usize,
+) -> Option<Value> {
+    if nargs < 2 {
+        return None;
+    }
+    let arg_base = usize::from(a).wrapping_add(1);
+    let &Value::Table(t) = regs.get(arg_base)? else {
+        return None;
+    };
+    let needle = *regs.get(arg_base.wrapping_add(1))?;
+    let no_meta_eq = match needle {
+        Value::Table(nt) => heap.table(nt).meta.is_none(),
+        Value::Userdata(nu) => heap.userdata(nu).meta.is_none(),
+        Value::Integer(_) => false,
+        _ => true,
+    };
+    if !no_meta_eq {
+        return None;
+    }
+    let init: i32 = if nargs >= 3 {
+        match *regs.get(arg_base.wrapping_add(2))? {
+            Value::Nil => 1,
+            Value::Number(x) => {
+                let i = x as i32;
+                if i < 1 {
+                    return None;
+                }
+                i
+            }
+            _ => return None,
+        }
+    } else {
+        1
+    };
+    let table = heap.table(t);
+    let arr = table.array();
+    let start = init.wrapping_sub(1) as usize;
+    if let Some(slice) = arr.get(start..) {
+        match needle {
+            Value::Number(target) => {
+                for (offset, &e) in slice.iter().enumerate() {
+                    match e {
+                        Value::Number(v) if v == target => {
+                            return Some(Value::Number(
+                                start.wrapping_add(offset).wrapping_add(1) as f64
+                            ));
+                        }
+                        Value::Nil => return Some(Value::Nil),
+                        _ => {}
+                    }
+                }
+            }
+            Value::String(target) => {
+                for (offset, &e) in slice.iter().enumerate() {
+                    match e {
+                        Value::String(v) if v.index == target.index => {
+                            return Some(Value::Number(
+                                start.wrapping_add(offset).wrapping_add(1) as f64
+                            ));
+                        }
+                        Value::Nil => return Some(Value::Nil),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                for (offset, &e) in slice.iter().enumerate() {
+                    if e.is_nil() {
+                        return Some(Value::Nil);
+                    }
+                    if needle.raw_eq(e) {
+                        return Some(Value::Number(
+                            start.wrapping_add(offset).wrapping_add(1) as f64
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if table.nodes().is_empty() {
+        Some(Value::Nil)
+    } else {
+        None
+    }
 }
 
 /// C++ `tfind`: the first index from `init` whose value equals `v`

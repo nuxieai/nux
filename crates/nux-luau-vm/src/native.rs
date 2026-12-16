@@ -120,6 +120,9 @@ pub(crate) enum NativeFn {
     /// numeric or string arrays without a custom predicate; otherwise falls
     /// back to the resumable framed `Sorter`.
     Sort(ResumableFn),
+    /// `table.find`: runs framelessly on `CALL` for array scans whose needle
+    /// cannot invoke `__eq`; otherwise falls back to the resumable framed scan.
+    TableFind(ResumableFn),
     /// `coroutine.resume`: fast-paths direct coroutine switches inside `CALL`.
     CoResume(ResumableFn),
     /// `coroutine.wrap`'s returned closure: fast-paths direct switches inside `CALL`.

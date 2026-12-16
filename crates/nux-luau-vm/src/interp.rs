@@ -83,6 +83,14 @@ const CAPTURE_REF: u8 = 1;
 
 static NIL: Value = Value::Nil;
 
+/// Formats and interns a `f64` for `FASTCALL1` `tostring(x)` without bloating
+/// `run_frames`.
+#[inline(never)]
+fn fast_tostring_number(heap: &mut crate::heap::Heap, x: f64) -> Option<StrId> {
+    let mut buf = [0u8; 32];
+    heap.intern(crate::num::format_num_bytes(x, &mut buf)).ok()
+}
+
 #[inline(always)]
 fn pack_env(env: TableId, safe: bool, meta_ok: bool, meta_gt1: bool) -> u64 {
     u64::from(env.0)
@@ -1100,6 +1108,42 @@ impl Core {
     }
 
     #[inline(never)]
+    fn call_format_fast(
+        &mut self,
+        callee: usize,
+        nargs: usize,
+        nresults: i32,
+        frame_top: usize,
+    ) -> bool {
+        let need = callee
+            .saturating_add(1)
+            .saturating_add(nargs)
+            .saturating_add(MIN_STACK);
+        if self.exec.frames.len().saturating_add(1) < self.limits.max_calls
+            && need <= self.exec.stack.len()
+            && need <= self.limits.max_stack_slots
+            && let Some(str_id) = crate::libs::string::format_fast(self, callee, nargs)
+        {
+            if let Ok(want) = usize::try_from(nresults) {
+                if want >= 1 {
+                    self.set(callee, Value::String(str_id));
+                    if want > 1 {
+                        self.fill_nil(callee.wrapping_add(1), callee.wrapping_add(want));
+                    }
+                }
+                self.exec.top = frame_top;
+            } else {
+                self.set(callee, Value::String(str_id));
+                self.exec.top = callee.wrapping_add(1);
+            }
+            self.safepoint();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn op_call_slow(
         &mut self,
@@ -1122,36 +1166,6 @@ impl Core {
                     return Ok(CallSlow::SwitchLua(frame, callee_env, 0));
                 }
                 Function::Native(native) => match native.func {
-                    NativeFn::Format(_) => {
-                        let need = callee
-                            .saturating_add(1)
-                            .saturating_add(nargs)
-                            .saturating_add(MIN_STACK);
-                        if self.exec.frames.len().saturating_add(1) < self.limits.max_calls
-                            && need <= self.exec.stack.len()
-                            && need <= self.limits.max_stack_slots
-                            && let Some(str_id) =
-                                crate::libs::string::format_fast(self, callee, nargs)
-                        {
-                            if let Ok(want) = usize::try_from(nresults) {
-                                if want >= 1 {
-                                    self.set(callee, Value::String(str_id));
-                                    if want > 1 {
-                                        self.fill_nil(
-                                            callee.wrapping_add(1),
-                                            callee.wrapping_add(want),
-                                        );
-                                    }
-                                }
-                                self.exec.top = frame_top;
-                            } else {
-                                self.set(callee, Value::String(str_id));
-                                self.exec.top = callee.wrapping_add(1);
-                            }
-                            self.safepoint();
-                            return Ok(CallSlow::SameFrame);
-                        }
-                    }
                     NativeFn::Sort(_) => {
                         let need = callee
                             .saturating_add(1)
@@ -1219,6 +1233,8 @@ impl Core {
                     | NativeFn::Interruptible(_)
                     | NativeFn::HostPlain(..)
                     | NativeFn::Resumable(_)
+                    | NativeFn::Format(_)
+                    | NativeFn::TableFind(_)
                     | NativeFn::HostFull(..) => {}
                 },
             }
@@ -1825,8 +1841,111 @@ impl Core {
                             pc = call_at.wrapping_add(1);
                             continue;
                         }
-                        let args = [*a0, Value::Nil, Value::Nil];
-                        pc = self.op_fastcall_slow(a, call_at, call, args, 1, base, frame_top, pc);
+                        let val0 = *a0;
+                        if a == 57 && nres_byte == 2 {
+                            if let Some(f) = self.exec.frames.last()
+                                && let Some(n) = base
+                                    .checked_sub(f.func())
+                                    .and_then(|d| d.checked_sub(1))
+                                    .and_then(|d| d.checked_sub(usize::from(proto.numparams)))
+                            {
+                                match val0 {
+                                    Value::String(s)
+                                        if s == self.str_hash
+                                            || self.heap.str_bytes(s).first() == Some(&b'#') =>
+                                    {
+                                        set_r!(insn_a(call), Value::Number(n as f64));
+                                        self.exec.top = frame_top;
+                                        pc = call_at.wrapping_add(1);
+                                        continue;
+                                    }
+                                    Value::Number(x) => {
+                                        let idx = (x as i32).wrapping_sub(1) as u32;
+                                        if (idx as usize) < n {
+                                            let ra = base.wrapping_add(usize::from(insn_a(call)));
+                                            let first = base.wrapping_sub(n);
+                                            let v = self.get(first.wrapping_add(idx as usize));
+                                            self.set(ra, v);
+                                            self.exec.top = frame_top;
+                                            pc = call_at.wrapping_add(1);
+                                            // Falls through to `regs = window!()`.
+                                            let _ = ();
+                                        } else {
+                                            let args = [val0, Value::Nil, Value::Nil];
+                                            pc = self.op_fastcall_slow(
+                                                a, call_at, call, args, 1, base, frame_top, pc,
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        let args = [val0, Value::Nil, Value::Nil];
+                                        pc = self.op_fastcall_slow(
+                                            a, call_at, call, args, 1, base, frame_top, pc,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let args = [val0, Value::Nil, Value::Nil];
+                                pc = self.op_fastcall_slow(
+                                    a, call_at, call, args, 1, base, frame_top, pc,
+                                );
+                            }
+                        } else if a == 63 && nres_byte <= 2 {
+                            let mut alloced = false;
+                            let str_id = match val0 {
+                                Value::String(s) => Some(s),
+                                Value::Nil => {
+                                    Some(self.type_names.first().copied().unwrap_or_default())
+                                }
+                                Value::Boolean(b) => {
+                                    Some(if b { self.str_true } else { self.str_false })
+                                }
+                                Value::Number(x)
+                                    if !self.heap.budget.has_limit()
+                                        && self.heap.total_bytes() < self.heap.gc.threshold =>
+                                {
+                                    alloced = true;
+                                    fast_tostring_number(&mut self.heap, x)
+                                }
+                                _ => None,
+                            };
+                            if let Some(s) = str_id {
+                                let ra = insn_a(call);
+                                set_r!(ra, Value::String(s));
+                                self.exec.top = if nres_byte == 0 {
+                                    base.wrapping_add(usize::from(ra)).wrapping_add(1)
+                                } else {
+                                    frame_top
+                                };
+                                pc = call_at.wrapping_add(1);
+                                if alloced && self.heap.total_bytes() >= self.heap.gc.threshold {
+                                    sync_pc!();
+                                    self.safepoint();
+                                } else {
+                                    continue;
+                                }
+                            } else {
+                                let args = [val0, Value::Nil, Value::Nil];
+                                pc = self.op_fastcall_slow(
+                                    a, call_at, call, args, 1, base, frame_top, pc,
+                                );
+                            }
+                        } else if a == 53 && nres_byte == 0 {
+                            let ra = base.wrapping_add(usize::from(insn_a(call)));
+                            if let Some(n) = crate::libs::table::fast_unpack1(self, ra, val0) {
+                                self.exec.top = ra.wrapping_add(n);
+                                pc = call_at.wrapping_add(1);
+                            } else {
+                                let args = [val0, Value::Nil, Value::Nil];
+                                pc = self.op_fastcall_slow(
+                                    a, call_at, call, args, 1, base, frame_top, pc,
+                                );
+                            }
+                        } else {
+                            let args = [val0, Value::Nil, Value::Nil];
+                            pc = self
+                                .op_fastcall_slow(a, call_at, call, args, 1, base, frame_top, pc);
+                        }
                     }
                     o @ (op::FASTCALL2 | op::FASTCALL2K) => {
                         let aux = aux!();
@@ -1936,8 +2055,37 @@ impl Core {
                             pc = call_at.wrapping_add(1);
                             continue;
                         }
-                        let args = [*a0, *a1, *a2];
-                        pc = self.op_fastcall_slow(a, call_at, call, args, 3, base, frame_top, pc);
+                        let (v0, v1, v2) = (*a0, *a1, *a2);
+                        if a == 53 && nres_byte == 0 {
+                            let ra = base.wrapping_add(usize::from(insn_a(call)));
+                            if let Some(n) = crate::libs::table::fast_unpack3(self, ra, v0, v1, v2)
+                            {
+                                self.exec.top = ra.wrapping_add(n);
+                                pc = call_at.wrapping_add(1);
+                            } else {
+                                pc = self.op_fastcall_slow(
+                                    a,
+                                    call_at,
+                                    call,
+                                    [v0, v1, v2],
+                                    3,
+                                    base,
+                                    frame_top,
+                                    pc,
+                                );
+                            }
+                        } else {
+                            pc = self.op_fastcall_slow(
+                                a,
+                                call_at,
+                                call,
+                                [v0, v1, v2],
+                                3,
+                                base,
+                                frame_top,
+                                pc,
+                            );
+                        }
                     }
                     op::LOADNIL => {
                         set_r!(insn_a(insn), Value::Nil);
@@ -2447,6 +2595,7 @@ impl Core {
                         let callee_value = *r_ref!(a);
                         if self.interrupt_on {
                             self.interrupt_at(host, pc)?;
+                            regs = window!();
                         }
                         if insn_op(insn) == op::CALLFB {
                             pc = pc.wrapping_add(1);
@@ -2475,48 +2624,80 @@ impl Core {
                                     let proto_id = lua.proto_id;
                                     let callee_env = lua.env;
                                     let callee_proto = protos.get(proto_id);
-                                    if !callee_proto.is_vararg {
-                                        let frame = self.enter_lua_fixed(
+                                    let frame = if !callee_proto.is_vararg {
+                                        self.enter_lua_fixed(
                                             callee,
                                             (id, proto_id),
                                             callee_proto,
                                             nargs,
                                             nresults,
                                             pc,
-                                        )?;
-                                        switch_to!(frame, callee_proto, callee_env, 0);
-                                        regs = window!();
-                                        continue;
-                                    }
-                                }
-                                Function::Native(native)
-                                    if matches!(
-                                        native.func,
-                                        NativeFn::Plain(_)
-                                            | NativeFn::Interruptible(_)
-                                            | NativeFn::HostPlain(..)
-                                    ) =>
-                                {
-                                    let func = native.func;
-                                    sync_pc!();
-                                    if self.call_frameless(
-                                        host,
-                                        callee,
-                                        (id, func),
-                                        nargs,
-                                        nresults,
-                                        frame_top,
-                                    )? || !std::sync::Arc::ptr_eq(
-                                        &protos,
-                                        self.heap.proto_table(),
-                                    ) {
-                                        continue 'frame;
-                                    }
-                                    refresh_env!();
+                                        )?
+                                    } else {
+                                        self.enter_lua_vararg(
+                                            callee,
+                                            (id, proto_id),
+                                            callee_proto,
+                                            nargs,
+                                            nresults,
+                                            pc,
+                                        )?
+                                    };
+                                    switch_to!(frame, callee_proto, callee_env, 0);
                                     regs = window!();
                                     continue;
                                 }
-                                Function::Native(_) => {}
+                                Function::Native(native) => match native.func {
+                                    NativeFn::Plain(_)
+                                    | NativeFn::Interruptible(_)
+                                    | NativeFn::HostPlain(..) => {
+                                        let func = native.func;
+                                        sync_pc!();
+                                        if self.call_frameless(
+                                            host,
+                                            callee,
+                                            (id, func),
+                                            nargs,
+                                            nresults,
+                                            frame_top,
+                                        )? || !std::sync::Arc::ptr_eq(
+                                            &protos,
+                                            self.heap.proto_table(),
+                                        ) {
+                                            continue 'frame;
+                                        }
+                                        refresh_env!();
+                                        regs = window!();
+                                        continue;
+                                    }
+                                    NativeFn::Format(_) => {
+                                        if self.call_format_fast(callee, nargs, nresults, frame_top)
+                                        {
+                                            regs = window!();
+                                            continue;
+                                        }
+                                    }
+                                    NativeFn::TableFind(_)
+                                        if c <= 2
+                                            && self.exec.frames.len().saturating_add(1)
+                                                < self.limits.max_calls =>
+                                    {
+                                        if let Some(res) = crate::libs::table::find_fast(
+                                            &self.heap, regs, a, nargs,
+                                        ) {
+                                            if c != 1 {
+                                                set_r!(a, res);
+                                            }
+                                            self.exec.top = if c == 0 {
+                                                callee.wrapping_add(1)
+                                            } else {
+                                                frame_top
+                                            };
+                                            continue;
+                                        }
+                                    }
+                                    _ => {}
+                                },
                             }
                         }
                         match self

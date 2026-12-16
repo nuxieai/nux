@@ -693,6 +693,61 @@ impl Core {
         self.enter_lua_fixed(func, (id, proto_id), proto, nargs, nresults, savedpc)
     }
 
+    /// [`Core::enter_lua`] for a vararg prototype, called directly from `CALL`
+    /// with the prototype already looked up.
+    #[inline]
+    pub(crate) fn enter_lua_vararg(
+        &mut self,
+        func: usize,
+        (id, proto_id): (FnId, ProtoId),
+        proto: &Proto,
+        nargs: usize,
+        nresults: i32,
+        savedpc: usize,
+    ) -> VmResult<Frame> {
+        let infos = self.exec.frames.len().saturating_add(1);
+        if infos >= self.limits.max_calls {
+            self.exec.pc = savedpc;
+            self.call_depth_exceeded(infos)?;
+        }
+        let numparams = usize::from(proto.numparams);
+        let maxstack = usize::from(proto.maxstacksize);
+        let args = func.wrapping_add(1);
+        let argtop = args.wrapping_add(nargs.max(numparams));
+        let need = argtop
+            .wrapping_add(numparams)
+            .wrapping_add(maxstack)
+            .wrapping_add(MIN_STACK);
+        let physical = need.max(argtop.wrapping_add(crate::vm::WINDOW));
+        if physical > self.exec.stack.len() || need > self.limits.max_stack_slots {
+            self.exec.pc = savedpc;
+            self.ensure_frame(need, argtop)?;
+        }
+        if nargs < numparams {
+            self.fill_nil(args.wrapping_add(nargs), argtop);
+        }
+        if numparams > 0 {
+            for i in 0..numparams {
+                let v = self.get(args.wrapping_add(i));
+                self.set(argtop.wrapping_add(i), v);
+                self.set(args.wrapping_add(i), Value::Nil);
+            }
+        }
+        let top = argtop.wrapping_add(maxstack);
+        if maxstack > numparams {
+            self.fill_nil(argtop.wrapping_add(numparams), top);
+        }
+        if let Some(caller) = self.exec.frames.last_mut()
+            && caller.has(Frame::LUA)
+        {
+            caller.set_savedpc(savedpc);
+        }
+        let frame = Frame::lua(func, argtop, top, nresults, id, proto_id);
+        self.exec.frames.push(frame);
+        self.exec.top = top;
+        Ok(frame)
+    }
+
     /// `RETURN` from the plain Lua frame `done` to the plain Lua `caller`
     /// below it ([`Frames::pop_plain`] popped it): the `n` results at
     /// `first` move down to `done.func ..` by register moves, nil up to
@@ -816,6 +871,7 @@ impl Core {
             | NativeFn::Pcall(_)
             | NativeFn::Format(_)
             | NativeFn::Sort(_)
+            | NativeFn::TableFind(_)
             | NativeFn::CoResume(_)
             | NativeFn::CoWrap(_)
             | NativeFn::CoYield(_)
@@ -1029,6 +1085,7 @@ impl Core {
                     | NativeFn::Pcall(f)
                     | NativeFn::Format(f)
                     | NativeFn::Sort(f)
+                    | NativeFn::TableFind(f)
                     | NativeFn::CoResume(f)
                     | NativeFn::CoWrap(f)
                     | NativeFn::CoYield(f) => f(&mut Resume { vm: self, host }, args),

@@ -427,7 +427,9 @@ pub(crate) fn fast_select(
             }
             vm.get(first.saturating_add(i as usize))
         }
-        Value::String(s) if vm.heap.str_bytes(s).first() == Some(&b'#') => Value::Number(n as f64),
+        Value::String(s) if s == vm.str_hash || vm.heap.str_bytes(s).first() == Some(&b'#') => {
+            Value::Number(n as f64)
+        }
         _ => return None,
     };
     vm.set(ra, r);
@@ -587,7 +589,13 @@ pub(crate) fn fast_tostring(
     let s = match a0 {
         Value::String(s) => s,
         Value::Nil => vm.type_name_str(a0),
-        Value::Boolean(_) => vm.tostring_plain(a0).ok()?,
+        Value::Boolean(b) => {
+            if b {
+                vm.str_true
+            } else {
+                vm.str_false
+            }
+        }
         Value::Number(_) | Value::Integer(_) => {
             if vm.needs_gc() {
                 return None;
