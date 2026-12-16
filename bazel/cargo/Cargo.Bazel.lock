@@ -1,5 +1,5 @@
 {
-  "checksum": "9846f477ba6a596c3fd02b6c68a212cbdf1b654f8eee9e5b5c42e9c80b3fbae1",
+  "checksum": "96f058d886251098ca3f8ac394102871463286d07d5563ea1f51a43b77cbd31e",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -133,14 +133,6 @@
       "aarch64-unknown-linux-gnu",
       "x86_64-apple-darwin",
       "x86_64-apple-ios",
-      "x86_64-linux-android",
-      "x86_64-pc-windows-msvc",
-      "x86_64-unknown-linux-gnu"
-    ],
-    "cfg(not(target_vendor = \"apple\"))": [
-      "aarch64-linux-android",
-      "aarch64-unknown-linux-gnu",
-      "wasm32-unknown-unknown",
       "x86_64-linux-android",
       "x86_64-pc-windows-msvc",
       "x86_64-unknown-linux-gnu"
@@ -4426,29 +4418,24 @@
     "nux-image-codec 0.11.0": {
       "common_attrs": {
         "crate_features": [
+          "admission",
           "default",
           "icc"
         ],
-        "deps": {
-          "common": [
-            {
-              "id": "moxcms 0.8.1",
-              "target": "moxcms"
-            },
-            {
-              "id": "png 0.18.1",
-              "target": "png"
-            }
-          ],
-          "selects": {
-            "cfg(not(target_vendor = \"apple\"))": [
-              {
-                "id": "image-webp 0.2.4",
-                "target": "image_webp"
-              }
-            ]
+        "deps": [
+          {
+            "id": "image-webp 0.2.4",
+            "target": "image_webp"
+          },
+          {
+            "id": "moxcms 0.8.1",
+            "target": "moxcms"
+          },
+          {
+            "id": "png 0.18.1",
+            "target": "png"
           }
-        },
+        ],
         "edition": "2024"
       },
       "library_target_name": "nux_image_codec",
