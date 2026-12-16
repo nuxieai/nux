@@ -1859,7 +1859,6 @@ fn sync_render_paint(paint: &mut PaintEntry, opacity: f32, factory: &mut dyn Fac
             rp.join(join);
         }
     }
-    rp.color(color_modulate_opacity(paint.color, opacity));
     rp.blend_mode(paint.blend_mode);
     if let Some(feather) = paint.feather {
         rp.feather(if feather.enabled {
@@ -1873,6 +1872,7 @@ fn sync_render_paint(paint: &mut PaintEntry, opacity: f32, factory: &mut dyn Fac
     if let Some(g) = paint.gradient.as_ref()
         && !g.stops.is_empty()
     {
+        rp.color(color_modulate_opacity(paint.color, opacity));
         let mut sorted: Vec<(f32, ColorInt)> = g
             .stops
             .iter()
@@ -1895,8 +1895,13 @@ fn sync_render_paint(paint: &mut PaintEntry, opacity: f32, factory: &mut dyn Fac
         }
         paint.render_shader = Some(shader);
     } else {
+        // Clear any gradient shader before applying solid color: immediate
+        // `RiveRenderPaint::shader(None)` resets `m_simpleValue.color` to
+        // opaque black (`0xff000000`), and deferred `DeferredRenderPaint::shader(None)`
+        // clears `color_known` so the following `rp.color(...)` always lands.
         rp.shader(None);
         paint.render_shader = None;
+        rp.color(color_modulate_opacity(paint.color, opacity));
     }
     paint.last_rendered_opacity = opacity;
 }
@@ -3005,5 +3010,169 @@ mod tests {
             .expect("paint round stroke ribbon");
         assert!((paint_bounds.min_x - (-half_w)).abs() < 1e-4);
         assert!((paint_bounds.max_x - (100.0 + half_w)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sync_render_paint_clears_shader_before_setting_solid_color() {
+        use nux_render_api::{
+            ImageDecodeError, Mat2D as RenderMat2D, RawPath as ApiRawPath, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderImage,
+        };
+        use std::any::Any;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct DummyShader;
+        impl RenderShader for DummyShader {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn retain_shader(&self) -> Rc<dyn RenderShader> {
+                Rc::new(DummyShader)
+            }
+            fn shader_identity(&self) -> usize {
+                1
+            }
+        }
+
+        // Mirrors upstream `RiveRenderPaint::shader(nullptr)` resetting
+        // `m_simpleValue.color` to opaque black (`0xff000000`).
+        struct ImmediateLikePaint {
+            color: Rc<Cell<ColorInt>>,
+            has_shader: Rc<Cell<bool>>,
+        }
+        impl RenderPaint for ImmediateLikePaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, value: ColorInt) {
+                self.color.set(value);
+                self.has_shader.set(false);
+            }
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, value: Option<&dyn RenderShader>) {
+                self.has_shader.set(value.is_some());
+                self.color.set(0xff00_0000);
+            }
+            fn shader_transform(&mut self, _: RenderMat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+
+        struct ImmediateLikeFactory {
+            color: Rc<Cell<ColorInt>>,
+            has_shader: Rc<Cell<bool>>,
+        }
+        impl Factory for ImmediateLikeFactory {
+            fn make_render_buffer(
+                &mut self,
+                _: RenderBufferType,
+                _: RenderBufferFlags,
+                _: usize,
+            ) -> Box<dyn RenderBuffer> {
+                unimplemented!()
+            }
+            fn make_linear_gradient(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: &[ColorInt],
+                _: &[f32],
+            ) -> Box<dyn RenderShader> {
+                Box::new(DummyShader)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: &[ColorInt],
+                _: &[f32],
+            ) -> Box<dyn RenderShader> {
+                Box::new(DummyShader)
+            }
+            fn make_render_path(&mut self, _: ApiRawPath, _: FillRule) -> Box<dyn RenderPath> {
+                unimplemented!()
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                unimplemented!()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                Box::new(ImmediateLikePaint {
+                    color: Rc::clone(&self.color),
+                    has_shader: Rc::clone(&self.has_shader),
+                })
+            }
+            fn decode_image(&mut self, _: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                unimplemented!()
+            }
+        }
+
+        let color_cell = Rc::new(Cell::new(0));
+        let has_shader_cell = Rc::new(Cell::new(false));
+        let mut factory = ImmediateLikeFactory {
+            color: Rc::clone(&color_cell),
+            has_shader: Rc::clone(&has_shader_cell),
+        };
+
+        let mut shapes = ShapeTable::new();
+        let shape_id = shapes.alloc_shape(NodeIdx(1));
+        let paint_id = shapes.alloc_paint(
+            PaintOwner::Shape(shape_id),
+            NodeIdx(1),
+            NodeIdx(2),
+            PaintKind::Fill {
+                fill_rule: FillRule::NonZero,
+            },
+        );
+        shapes.set_paint_property(
+            paint_id,
+            PROP_SOLID_COLOR_VALUE,
+            BorrowedValue::Color(0xffee_f3ea),
+        );
+
+        // 1. Initial solid paint sync must preserve authored color.
+        sync_render_paint(&mut shapes.paints[paint_id.as_usize()], 1.0, &mut factory);
+        assert!(!has_shader_cell.get());
+        assert_eq!(color_cell.get(), 0xffee_f3ea);
+
+        // 2. Opacity update must modulate without wiping to black.
+        shapes.ensure_paint_opacity(paint_id, 0.5, &mut factory);
+        assert!(!has_shader_cell.get());
+        assert_eq!(color_cell.get(), color_modulate_opacity(0xffee_f3ea, 0.5));
+
+        // 3. Gradient -> solid transition must clear shader and restore solid color.
+        shapes.paints[paint_id.as_usize()].gradient = Some(GradientSpec {
+            is_radial: false,
+            start_x: 0.0,
+            start_y: 0.0,
+            end_x: 100.0,
+            end_y: 0.0,
+            opacity: 1.0,
+            stops: vec![
+                (NodeIdx(3), 0.0, 0xfff4_cb7c),
+                (NodeIdx(4), 1.0, 0xffe9_b64f),
+            ],
+            shader_transform: None,
+            box_gradient_values: None,
+        });
+        sync_render_paint(&mut shapes.paints[paint_id.as_usize()], 1.0, &mut factory);
+        assert!(has_shader_cell.get());
+
+        shapes.paints[paint_id.as_usize()].gradient = None;
+        shapes.set_paint_property(
+            paint_id,
+            PROP_SOLID_COLOR_VALUE,
+            BorrowedValue::Color(0xfff4_cb7c),
+        );
+        sync_render_paint(&mut shapes.paints[paint_id.as_usize()], 1.0, &mut factory);
+        assert!(!has_shader_cell.get());
+        assert_eq!(color_cell.get(), 0xfff4_cb7c);
     }
 }
