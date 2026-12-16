@@ -68,28 +68,26 @@ impl UndefinedLocalVisitor<'_, '_, '_> {
         }
     }
 
-    pub fn visit_ast_expr_local(&mut self, node: *mut AstExprLocal) -> bool {
-        unsafe {
-            if !(*node).upvalue {
-                self.check((*node).local);
-            }
+    pub fn visit_ast_expr_local(&mut self, node: &AstExprLocal) -> bool {
+        if !node.upvalue {
+            self.check(node.local);
         }
         false
     }
 
-    pub fn visit_ast_expr_function(&mut self, node: *mut AstExprFunction) -> bool {
-        unsafe {
-            let Some(f) = self.self_.functions.find(&node) else {
-                LUAU_ASSERT!(false);
-                return false;
-            };
+    pub fn visit_ast_expr_function(&mut self, node: &AstExprFunction) -> bool {
+        let node_ptr = core::ptr::from_ref(node) as *mut AstExprFunction;
+        let Some(f) = self.self_.functions.find(&node_ptr) else {
+            LUAU_ASSERT!(false);
+            return false;
+        };
 
-            for uv in &f.upvals {
-                LUAU_ASSERT!((*(*uv)).function_depth < (*node).function_depth);
+        for &uv in &f.upvals {
+            let depth = unsafe { (*uv).function_depth };
+            LUAU_ASSERT!(depth < node.function_depth);
 
-                if (*(*uv)).function_depth == (*node).function_depth.saturating_sub(1) {
-                    self.check(*uv);
-                }
+            if depth == node.function_depth.saturating_sub(1) {
+                self.check(uv);
             }
         }
         false
@@ -97,11 +95,11 @@ impl UndefinedLocalVisitor<'_, '_, '_> {
 }
 
 impl AstVisitor for UndefinedLocalVisitor<'_, '_, '_> {
-    fn visit_expr_local(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_expr_local(node.cast())
+    fn visit_expr_local(&mut self, node: &AstExprLocal) -> bool {
+        self.visit_ast_expr_local(node)
     }
 
-    fn visit_expr_function(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_expr_function(node.cast())
+    fn visit_expr_function(&mut self, node: &AstExprFunction) -> bool {
+        self.visit_ast_expr_function(node)
     }
 }

@@ -10,23 +10,21 @@ use crate::functions::get_global_state::get_global_state;
 
 pub fn is_matching_global_member(
     globals: &DenseHashMap<AstName, Global>,
-    expr: *mut AstExprIndexName,
+    expr: &AstExprIndexName,
     library: *const c_char,
     member: *const c_char,
 ) -> bool {
     let expr_global = unsafe {
-        let expr_ptr = expr;
-        let obj = (*expr_ptr).expr;
         nux_luau_ast::rtti::ast_node_as::<AstExprGlobal>(
-            obj as *mut nux_luau_ast::records::ast_node::AstNode,
+            expr.expr as *mut nux_luau_ast::records::ast_node::AstNode,
         )
+        .as_ref()
     };
 
-    if !expr_global.is_null() {
-        let object = unsafe { &*expr_global };
+    if let Some(object) = expr_global {
         return get_global_state(globals, object.name) == Global::Default
             && object.name.operator_eq_c_char(library)
-            && unsafe { (*expr).index.operator_eq_c_char(member) };
+            && expr.index.operator_eq_c_char(member);
     }
 
     false

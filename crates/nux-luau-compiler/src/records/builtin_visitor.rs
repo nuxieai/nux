@@ -83,11 +83,7 @@ impl<'a> BuiltinVisitor<'a> {
         }
     }
 
-    pub(crate) fn visit(&mut self, node: *mut AstExprCall) -> bool {
-        let Some(call) = (unsafe { node.as_ref() }) else {
-            return true;
-        };
-
+    pub(crate) fn visit(&mut self, call: &AstExprCall) -> bool {
         let builtin = if call.self_ {
             Builtin::default()
         } else {
@@ -125,7 +121,8 @@ impl<'a> BuiltinVisitor<'a> {
 
         if bfid >= 0 {
             // C++ `result[node] = bfid` overwrites.
-            self.result.set(node, bfid);
+            self.result
+                .set(core::ptr::from_ref(call) as *mut AstExprCall, bfid);
         }
 
         true
@@ -133,7 +130,7 @@ impl<'a> BuiltinVisitor<'a> {
 }
 
 impl nux_luau_ast::records::ast_visitor::AstVisitor for BuiltinVisitor<'_> {
-    fn visit_expr_call(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit(node as *mut AstExprCall)
+    fn visit_expr_call(&mut self, node: &AstExprCall) -> bool {
+        self.visit(node)
     }
 }

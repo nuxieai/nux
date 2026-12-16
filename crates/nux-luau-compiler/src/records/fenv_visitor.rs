@@ -1,5 +1,4 @@
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
-use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 
 #[derive(Debug)]
@@ -19,17 +18,12 @@ impl<'a> FenvVisitor<'a> {
 }
 
 impl<'a> AstVisitor for FenvVisitor<'a> {
-    fn visit_expr_global(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprGlobal>(node as *mut AstNode) };
-        if let Some(node) = unsafe { node.as_ref() } {
-            let name = unsafe { core::ffi::CStr::from_ptr(node.name.value).to_string_lossy() };
-            if name == "getfenv" {
-                *self.getfenv_used = true;
-            }
-            if name == "setfenv" {
-                *self.setfenv_used = true;
-            }
+    fn visit_expr_global(&mut self, node: &AstExprGlobal) -> bool {
+        if node.name.operator_eq_c_char(c"getfenv".as_ptr()) {
+            *self.getfenv_used = true;
+        }
+        if node.name.operator_eq_c_char(c"setfenv".as_ptr()) {
+            *self.setfenv_used = true;
         }
         false
     }

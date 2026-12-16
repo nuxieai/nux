@@ -15,6 +15,7 @@ use nux_luau_ast::records::ast_expr_constant_integer::AstExprConstantInteger;
 use nux_luau_ast::records::ast_expr_constant_nil::AstExprConstantNil;
 use nux_luau_ast::records::ast_expr_constant_number::AstExprConstantNumber;
 use nux_luau_ast::records::ast_expr_constant_string::AstExprConstantString;
+use nux_luau_ast::records::ast_expr_error::AstExprError;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_ast::records::ast_expr_group::AstExprGroup;
@@ -32,6 +33,7 @@ use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_stat::AstStat;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
+use nux_luau_ast::records::ast_stat_break::AstStatBreak;
 use nux_luau_ast::records::ast_stat_compound_assign::AstStatCompoundAssign;
 use nux_luau_ast::records::ast_stat_continue::AstStatContinue;
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
@@ -109,8 +111,8 @@ impl CostVisitor<'_> {
 
         self.result = Cost::default();
 
-        if !body.is_null() {
-            self.visit_ast_stat_block(body as *mut core::ffi::c_void);
+        if let Some(body) = unsafe { body.as_ref() } {
+            self.visit_ast_stat_block(body);
         }
 
         self.result =
@@ -125,7 +127,7 @@ impl CostVisitor<'_> {
         let node_ptr = node as *mut nux_luau_ast::records::ast_node::AstNode;
 
         if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprGroup>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprGroup>(node_ptr).as_ref() }
         {
             self.model(expr.expr)
         } else if nux_luau_ast::rtti::ast_node_is::<AstExprConstantNil>(node_ptr)
@@ -136,7 +138,7 @@ impl CostVisitor<'_> {
         {
             Cost::new(0, Cost::kLiteral)
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(node_ptr).as_ref() }
         {
             let constant = self.vars.find(&expr.local).copied().unwrap_or(0);
             Cost::new(0, constant)
@@ -145,9 +147,11 @@ impl CostVisitor<'_> {
         } else if nux_luau_ast::rtti::ast_node_is::<AstExprVarargs>(node_ptr) {
             Cost::new(3, 0)
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprCall>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprCall>(node_ptr).as_ref() }
         {
-            let bfid = self.builtins.find(&(expr as *mut AstExprCall));
+            let bfid = self
+                .builtins
+                .find(&(core::ptr::from_ref(expr) as *mut AstExprCall));
             let builtin = bfid.copied().unwrap_or(0)
                 != nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction::LBF_NONE
                     as i32;
@@ -171,11 +175,11 @@ impl CostVisitor<'_> {
 
             cost
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprIndexName>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprIndexName>(node_ptr).as_ref() }
         {
             self.model(expr.expr).add(&Cost::new(1, 0))
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprIndexExpr>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprIndexExpr>(node_ptr).as_ref() }
         {
             self.model(expr.expr)
                 .add(&self.model(expr.index))
@@ -183,7 +187,7 @@ impl CostVisitor<'_> {
         } else if nux_luau_ast::rtti::ast_node_is::<AstExprFunction>(node_ptr) {
             Cost::new(10, 0)
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprTable>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprTable>(node_ptr).as_ref() }
         {
             let mut cost = Cost::new(10, 0);
 
@@ -198,26 +202,26 @@ impl CostVisitor<'_> {
 
             cost
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprUnary>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprUnary>(node_ptr).as_ref() }
         {
             Cost::fold(&self.model(expr.expr), &Cost::new(0, Cost::kLiteral))
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprBinary>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprBinary>(node_ptr).as_ref() }
         {
             Cost::fold(&self.model(expr.left), &self.model(expr.right))
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprTypeAssertion>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprTypeAssertion>(node_ptr).as_ref() }
         {
             self.model(expr.expr)
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprIfElse>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprIfElse>(node_ptr).as_ref() }
         {
             self.model(expr.condition)
                 .add(&self.model(expr.true_expr))
                 .add(&self.model(expr.false_expr))
                 .add(&Cost::new(2, 0))
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprInterpString>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprInterpString>(node_ptr).as_ref() }
         {
             let mut cost = Cost::new(3, 0);
             for inner_expression in expr.expressions.iter() {
@@ -225,7 +229,7 @@ impl CostVisitor<'_> {
             }
             cost
         } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprInstantiate>(node_ptr).as_mut() }
+            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprInstantiate>(node_ptr).as_ref() }
         {
             self.model(expr.expr)
         } else {
@@ -246,276 +250,217 @@ impl CostVisitor<'_> {
         false
     }
 
-    pub fn visit_ast_stat_for(&mut self, node: *mut core::ffi::c_void) -> bool {
-        unsafe {
-            let stat_for: &mut AstStatFor = &mut *(node as *mut AstStatFor);
+    pub fn visit_ast_stat_for(&mut self, stat_for: &AstStatFor) -> bool {
+        // C++ `result += model(...)` uses Cost::operator+= (per-byte saturating add,
+        // zeroes the constant mask). Raw u64 `+=` here both mis-tracked the constant
+        // mask and overflowed once a multiplied loop cost approached u64::MAX.
+        let c_from = self.model(stat_for.from);
+        self.result.add_assign(&c_from);
 
-            // C++ `result += model(...)` uses Cost::operator+= (per-byte saturating add,
-            // zeroes the constant mask). Raw u64 `+=` here both mis-tracked the constant
-            // mask and overflowed once a multiplied loop cost approached u64::MAX.
-            let c_from = self.model(stat_for.from);
-            self.result.add_assign(&c_from);
+        let c_to = self.model(stat_for.to);
+        self.result.add_assign(&c_to);
 
-            let c_to = self.model(stat_for.to);
-            self.result.add_assign(&c_to);
-
-            if !stat_for.step.is_null() {
-                let c_step = self.model(stat_for.step);
-                self.result.add_assign(&c_step);
-            }
-
-            let mut trip_count = -1;
-            let mut from_val = 0.0;
-            let mut to_val = 0.0;
-            let mut step_val = 1.0;
-
-            if self.get_number(stat_for.from, &mut from_val)
-                && self.get_number(stat_for.to, &mut to_val)
-                && (stat_for.step.is_null() || self.get_number(stat_for.step, &mut step_val))
-            {
-                trip_count = get_trip_count(from_val, to_val, step_val);
-            }
-
-            let factor = if trip_count < 0 { 3 } else { trip_count };
-            self.loop_item(
-                stat_for.body,
-                Cost {
-                    model: 1,
-                    constant: 0,
-                },
-                factor,
-            );
+        if !stat_for.step.is_null() {
+            let c_step = self.model(stat_for.step);
+            self.result.add_assign(&c_step);
         }
+
+        let mut trip_count = -1;
+        let mut from_val = 0.0;
+        let mut to_val = 0.0;
+        let mut step_val = 1.0;
+
+        if self.get_number(stat_for.from, &mut from_val)
+            && self.get_number(stat_for.to, &mut to_val)
+            && (stat_for.step.is_null() || self.get_number(stat_for.step, &mut step_val))
+        {
+            trip_count = get_trip_count(from_val, to_val, step_val);
+        }
+
+        let factor = if trip_count < 0 { 3 } else { trip_count };
+        self.loop_item(
+            stat_for.body,
+            Cost {
+                model: 1,
+                constant: 0,
+            },
+            factor,
+        );
 
         false
     }
 
-    pub fn visit_ast_stat_for_in(&mut self, node: *mut core::ffi::c_void) -> bool {
-        unsafe {
-            let node = &*(node as *mut AstStatForIn);
-
-            for expr_ptr in node.values.as_slice() {
-                let cost = self.model(*expr_ptr);
-                // C++ `result += model(...)` — saturating add (Cost::operator+=).
-                self.result.add_assign(&cost);
-            }
-
-            self.loop_item(
-                node.body,
-                Cost {
-                    model: 1,
-                    constant: 0,
-                },
-                3,
-            );
+    pub fn visit_ast_stat_for_in(&mut self, node: &AstStatForIn) -> bool {
+        for &expr_ptr in node.values.as_slice() {
+            let cost = self.model(expr_ptr);
+            // C++ `result += model(...)` — saturating add (Cost::operator+=).
+            self.result.add_assign(&cost);
         }
+
+        self.loop_item(
+            node.body,
+            Cost {
+                model: 1,
+                constant: 0,
+            },
+            3,
+        );
 
         false
     }
 
-    pub fn visit_ast_stat_while(&mut self, node: *mut core::ffi::c_void) -> bool {
-        unsafe {
-            let node = &*(node as *mut AstStatWhile);
-
-            let condition = self.model(node.condition);
-            // C++ `loop(node->body, condition)` uses the default factor of 3, not 1.
-            self.loop_item(node.body, condition, 3);
-        }
+    pub fn visit_ast_stat_while(&mut self, node: &AstStatWhile) -> bool {
+        let condition = self.model(node.condition);
+        // C++ `loop(node->body, condition)` uses the default factor of 3, not 1.
+        self.loop_item(node.body, condition, 3);
 
         false
     }
 
-    pub fn visit_ast_stat_repeat(&mut self, node: *mut core::ffi::c_void) -> bool {
-        unsafe {
-            let node = &*(node as *mut AstStatRepeat);
+    pub fn visit_ast_stat_repeat(&mut self, node: &AstStatRepeat) -> bool {
+        let condition = self.model(node.condition);
 
-            let condition = self.model(node.condition);
-
-            // C++ `loop(node->body, condition)` uses the default factor of 3, not 1.
-            self.loop_item(node.body, condition, 3);
-        }
+        // C++ `loop(node->body, condition)` uses the default factor of 3, not 1.
+        self.loop_item(node.body, condition, 3);
 
         false
     }
 
-    pub fn visit_ast_stat_if(&mut self, node: *mut core::ffi::c_void) -> bool {
-        unsafe {
-            let node = &*(node as *mut AstStatIf);
-
-            // C++ uses isConstantFalse/isConstantTrue (full truthiness over the constant
-            // map), not getNumber — a folded boolean/string/nil condition must also prune
-            // the dead branch. getNumber only recognised Type_Number and so over-modelled
-            // const-conditional bodies (e.g. `if a == 1 then ...`).
-            if is_constant_false(self.constants, node.condition) {
-                if !node.elsebody.is_null() {
-                    ast_stat_visit(node.elsebody, self);
-                }
-                return false;
+    pub fn visit_ast_stat_if(&mut self, node: &AstStatIf) -> bool {
+        // C++ uses isConstantFalse/isConstantTrue (full truthiness over the constant
+        // map), not getNumber — a folded boolean/string/nil condition must also prune
+        // the dead branch. getNumber only recognised Type_Number and so over-modelled
+        // const-conditional bodies (e.g. `if a == 1 then ...`).
+        let taken_branch = if is_constant_false(self.constants, node.condition) {
+            Some(node.elsebody)
+        } else if is_constant_true(self.constants, node.condition) {
+            Some(node.thenbody as *mut AstStat)
+        } else {
+            None
+        };
+        if let Some(branch) = taken_branch {
+            if !branch.is_null() {
+                unsafe { ast_stat_visit(branch, self) };
             }
-
-            if is_constant_true(self.constants, node.condition) {
-                if !node.thenbody.is_null() {
-                    ast_stat_visit(node.thenbody as *mut AstStat, self);
-                }
-                return false;
-            }
-
-            // unconditional 'else' may require a jump after the 'if' body
-            // note: this ignores cases when 'then' always terminates and also assumes comparison requires an extra instruction which may be false
-            let mut else_is_if = false;
-            if !node.elsebody.is_null() {
-                else_is_if = ast_node_is::<AstStatIf>(
-                    &*(node.elsebody as *mut nux_luau_ast::records::ast_node::AstNode),
-                );
-            }
-
-            let discount = if !node.elsebody.is_null() && !else_is_if {
-                1
-            } else {
-                0
-            };
-            // C++ `result += 1 + (elsebody && !elsebody->is<AstStatIf>())` via operator+=.
-            self.result
-                .add_assign(&Cost::new(1i32.saturating_add(discount), 0));
-
-            true
-        }
-    }
-
-    pub fn visit_ast_stat_local(&mut self, node: *mut core::ffi::c_void) -> bool {
-        unsafe {
-            let node = &*(node as *mut AstStatLocal);
-
-            for i in 0..node.values.len() {
-                let expr_ptr = *node
-                    .values
-                    .as_slice()
-                    .get(i)
-                    .unwrap_or(&core::ptr::null_mut());
-                let arg = self.model(expr_ptr);
-
-                if arg.constant != 0 && i < node.vars.len() {
-                    let var_ptr = *node
-                        .vars
-                        .as_slice()
-                        .get(i)
-                        .unwrap_or(&core::ptr::null_mut());
-                    self.vars.try_insert(var_ptr, arg.constant);
-                }
-
-                self.result.operator_add_assign(&arg);
-            }
+            return false;
         }
 
-        false
-    }
+        // unconditional 'else' may require a jump after the 'if' body
+        // note: this ignores cases when 'then' always terminates and also assumes comparison requires an extra instruction which may be false
+        let else_is_if = ast_node_is::<AstStatIf>(
+            node.elsebody as *mut nux_luau_ast::records::ast_node::AstNode,
+        );
 
-    pub fn visit_ast_stat_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
-        unsafe {
-            let node = &*(node as *mut AstStatAssign);
-
-            for i in 0..node.vars.len() {
-                let var_ptr = *node
-                    .vars
-                    .as_slice()
-                    .get(i)
-                    .unwrap_or(&core::ptr::null_mut());
-                self.assign(var_ptr);
-            }
-
-            let mut i = 0;
-            while i < node.vars.len() || i < node.values.len() {
-                let mut ac = Cost::default();
-                if i < node.vars.len() {
-                    let var_ptr = *node
-                        .vars
-                        .as_slice()
-                        .get(i)
-                        .unwrap_or(&core::ptr::null_mut());
-                    ac = ac.add(&self.model(var_ptr));
-                }
-                if i < node.values.len() {
-                    let val_ptr = *node
-                        .values
-                        .as_slice()
-                        .get(i)
-                        .unwrap_or(&core::ptr::null_mut());
-                    ac = ac.add(&self.model(val_ptr));
-                }
-
-                // local->local or constant->local assignment is not free
-                if ac.model == 0 {
-                    self.result.operator_add_assign(&Cost::new(1, 0));
-                } else {
-                    self.result.operator_add_assign(&ac);
-                }
-
-                i = i.saturating_add(1);
-            }
-        }
-
-        false
-    }
-
-    pub fn visit_ast_stat_compound_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
-        if node.is_null() {
-            return true;
-        }
-
-        unsafe {
-            let node = &*(node as *mut AstStatCompoundAssign);
-
-            // assign(node->var)
-            self.assign(node.var);
-
-            // if lhs is not a local, setting it requires an extra table operation
-            let is_local = ast_node_is::<AstExprLocal>(
-                &*(node.var as *mut nux_luau_ast::records::ast_node::AstNode),
-            );
-            let cost_increment = if is_local { 1 } else { 2 };
-            self.result
-                .operator_add_assign(&Cost::new(cost_increment, 0));
-        }
+        let discount = if !node.elsebody.is_null() && !else_is_if {
+            1
+        } else {
+            0
+        };
+        // C++ `result += 1 + (elsebody && !elsebody->is<AstStatIf>())` via operator+=.
+        self.result
+            .add_assign(&Cost::new(1i32.saturating_add(discount), 0));
 
         true
     }
 
-    pub fn visit_ast_stat_break(&mut self, _node: *mut core::ffi::c_void) -> bool {
-        self.result.add_assign(&Cost::new(1, 0));
-        false
-    }
+    pub fn visit_ast_stat_local(&mut self, node: &AstStatLocal) -> bool {
+        let vars = node.vars.as_slice();
+        for (i, &expr_ptr) in node.values.as_slice().iter().enumerate() {
+            let arg = self.model(expr_ptr);
 
-    pub fn visit_ast_stat_continue(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let _node = node as *mut AstStatContinue;
-        self.result.add_assign(&Cost::new(1, 0));
-
-        false
-    }
-
-    pub fn visit_ast_stat_block(&mut self, node: *mut core::ffi::c_void) -> bool {
-        unsafe {
-            if node.is_null() {
-                return false;
+            if arg.constant != 0 {
+                if let Some(&var_ptr) = vars.get(i) {
+                    self.vars.try_insert(var_ptr, arg.constant);
+                }
             }
 
-            let block = &*(node as *const AstStatBlock);
+            self.result.operator_add_assign(&arg);
+        }
 
-            for i in 0..block.body.size {
-                let stat = *block.body.data.add(i);
+        false
+    }
 
-                ast_stat_visit(stat, self);
+    pub fn visit_ast_stat_assign(&mut self, node: &AstStatAssign) -> bool {
+        let vars = node.vars.as_slice();
+        let values = node.values.as_slice();
 
-                // C++ stops modelling a block once a statement unconditionally terminates
-                // (return/break/continue, or an if whose branches all terminate); the rest
-                // is dead. The placeholder always-false here over-counted post-return code.
-                if always_terminates(self.constants, stat) {
-                    break;
-                }
+        for &var_ptr in vars {
+            self.assign(var_ptr);
+        }
+
+        let count = vars.len().max(values.len());
+        for i in 0..count {
+            let mut ac = Cost::default();
+            if let Some(&var_ptr) = vars.get(i) {
+                ac = ac.add(&self.model(var_ptr));
+            }
+            if let Some(&val_ptr) = values.get(i) {
+                ac = ac.add(&self.model(val_ptr));
+            }
+
+            // local->local or constant->local assignment is not free
+            if ac.model == 0 {
+                self.result.operator_add_assign(&Cost::new(1, 0));
+            } else {
+                self.result.operator_add_assign(&ac);
             }
         }
 
         false
     }
+
+    pub fn visit_ast_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
+        // assign(node->var)
+        self.assign(node.var);
+
+        // if lhs is not a local, setting it requires an extra table operation
+        let is_local =
+            ast_node_is::<AstExprLocal>(node.var as *mut nux_luau_ast::records::ast_node::AstNode);
+        let cost_increment = if is_local { 1 } else { 2 };
+        self.result
+            .operator_add_assign(&Cost::new(cost_increment, 0));
+
+        true
+    }
+
+    pub fn visit_ast_stat_break(&mut self, _node: &AstStatBreak) -> bool {
+        self.result.add_assign(&Cost::new(1, 0));
+        false
+    }
+
+    pub fn visit_ast_stat_continue(&mut self, _node: &AstStatContinue) -> bool {
+        self.result.add_assign(&Cost::new(1, 0));
+
+        false
+    }
+
+    pub fn visit_ast_stat_block(&mut self, block: &AstStatBlock) -> bool {
+        for &stat in block.body.as_slice() {
+            unsafe { ast_stat_visit(stat, self) };
+
+            // C++ stops modelling a block once a statement unconditionally terminates
+            // (return/break/continue, or an if whose branches all terminate); the rest
+            // is dead. The placeholder always-false here over-counted post-return code.
+            if always_terminates(self.constants, stat) {
+                break;
+            }
+        }
+
+        false
+    }
+}
+
+macro_rules! cost_visitor_expr_hooks {
+    ($($method:ident => $ty:ty),* $(,)?) => {
+        $(
+            fn $method(&mut self, node: &$ty) -> bool {
+                // Concrete-node reference retains provenance over the full concrete
+                // `AstExpr*` struct (unlike `&node.base` in `visit_expr`), so
+                // `model`'s read-only RTTI downcasts stay within provenance bounds.
+                self.visit_ast_expr(core::ptr::from_ref(node) as *mut AstExpr)
+            }
+        )*
+    };
 }
 
 // The CostVisitor's accumulation lives in the inherent visit_ast_* methods (one
@@ -524,53 +469,73 @@ impl CostVisitor<'_> {
 // accumulation, so every function modelled to cost 0 and loops always unrolled.
 // Statement kinds C++ doesn't override (return/expr/function/...) fall through to
 // the trait defaults (descend), and their child expressions are charged via
-// visit_expr -> visit_ast_expr -> model().
+// visit_expr_* -> visit_ast_expr -> model().
 impl AstVisitor for CostVisitor<'_> {
-    fn visit_expr(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_expr(node as *mut AstExpr)
-    }
+    cost_visitor_expr_hooks!(
+        visit_expr_group => AstExprGroup,
+        visit_expr_constant_nil => AstExprConstantNil,
+        visit_expr_constant_bool => AstExprConstantBool,
+        visit_expr_constant_number => AstExprConstantNumber,
+        visit_expr_constant_integer => AstExprConstantInteger,
+        visit_expr_constant_string => AstExprConstantString,
+        visit_expr_local => AstExprLocal,
+        visit_expr_global => AstExprGlobal,
+        visit_expr_varargs => AstExprVarargs,
+        visit_expr_call => AstExprCall,
+        visit_expr_index_name => AstExprIndexName,
+        visit_expr_index_expr => AstExprIndexExpr,
+        visit_expr_function => AstExprFunction,
+        visit_expr_table => AstExprTable,
+        visit_expr_unary => AstExprUnary,
+        visit_expr_binary => AstExprBinary,
+        visit_expr_type_assertion => AstExprTypeAssertion,
+        visit_expr_if_else => AstExprIfElse,
+        visit_expr_interp_string => AstExprInterpString,
+        visit_expr_instantiate => AstExprInstantiate,
+        visit_expr_error => AstExprError,
+    );
 
-    fn visit_stat_for(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_for(&mut self, node: &AstStatFor) -> bool {
         self.visit_ast_stat_for(node)
     }
 
-    fn visit_stat_for_in(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_for_in(&mut self, node: &AstStatForIn) -> bool {
         self.visit_ast_stat_for_in(node)
     }
 
-    fn visit_stat_while(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_while(&mut self, node: &AstStatWhile) -> bool {
         self.visit_ast_stat_while(node)
     }
 
-    fn visit_stat_repeat(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_repeat(&mut self, node: &AstStatRepeat) -> bool {
         self.visit_ast_stat_repeat(node)
     }
 
-    fn visit_stat_if(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_if(&mut self, node: &AstStatIf) -> bool {
         self.visit_ast_stat_if(node)
     }
 
-    fn visit_stat_local(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
         self.visit_ast_stat_local(node)
     }
 
-    fn visit_stat_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_assign(&mut self, node: &AstStatAssign) -> bool {
         self.visit_ast_stat_assign(node)
     }
 
-    fn visit_stat_compound_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
         self.visit_ast_stat_compound_assign(node)
     }
 
-    fn visit_stat_break(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_break(&mut self, node: &AstStatBreak) -> bool {
         self.visit_ast_stat_break(node)
     }
 
-    fn visit_stat_continue(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_continue(&mut self, node: &AstStatContinue) -> bool {
         self.visit_ast_stat_continue(node)
     }
 
-    fn visit_stat_block(&mut self, node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_block(&mut self, node: &AstStatBlock) -> bool {
         self.visit_ast_stat_block(node)
     }
 }

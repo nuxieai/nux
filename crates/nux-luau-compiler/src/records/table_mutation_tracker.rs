@@ -118,89 +118,65 @@ impl<'a> TableMutationTracker<'a> {
 }
 
 impl<'a> AstVisitor for TableMutationTracker<'a> {
-    fn visit_expr_call(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = node as *mut AstExprCall;
-        unsafe {
-            for arg in (*node).args.iter() {
-                self.mark_escaped(*arg);
-            }
+    fn visit_expr_call(&mut self, node: &AstExprCall) -> bool {
+        for &arg in node.args.as_slice() {
+            self.mark_escaped(arg);
+        }
 
-            if (*node).self_ {
-                self.mark_escaped_table_index((*node).func, false);
-            }
+        if node.self_ {
+            self.mark_escaped_table_index(node.func, false);
         }
 
         true
     }
 
-    fn visit_expr_table(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = node as *mut AstExprTable;
-        unsafe {
-            for item in (*node).items.iter() {
-                if !item.key.is_null() {
-                    self.mark_escaped(item.key);
-                }
-                self.mark_escaped(item.value);
+    fn visit_expr_table(&mut self, node: &AstExprTable) -> bool {
+        for item in node.items.as_slice() {
+            if !item.key.is_null() {
+                self.mark_escaped(item.key);
             }
+            self.mark_escaped(item.value);
         }
         true
     }
 
-    fn visit_stat_local(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = node as *mut AstStatLocal;
-        unsafe {
-            for (value, _var) in (*node).values.iter().zip((*node).vars.iter()) {
-                self.mark_escaped(*value);
-            }
+    fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
+        for (&value, _var) in node.values.as_slice().iter().zip(node.vars.as_slice()) {
+            self.mark_escaped(value);
         }
         true
     }
 
-    fn visit_stat_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = node as *mut AstStatAssign;
-        unsafe {
-            for rhs in (*node).values.iter() {
-                self.mark_escaped(*rhs);
-            }
-            for lhs in (*node).vars.iter() {
-                self.mark_escaped_table_index(*lhs, true);
-            }
+    fn visit_stat_assign(&mut self, node: &AstStatAssign) -> bool {
+        for &rhs in node.values.as_slice() {
+            self.mark_escaped(rhs);
+        }
+        for &lhs in node.vars.as_slice() {
+            self.mark_escaped_table_index(lhs, true);
         }
         true
     }
 
-    fn visit_stat_compound_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = node as *mut AstStatCompoundAssign;
-        unsafe {
-            self.mark_escaped_table_index((*node).var, true);
+    fn visit_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
+        self.mark_escaped_table_index(node.var, true);
+        true
+    }
+
+    fn visit_stat_function(&mut self, node: &AstStatFunction) -> bool {
+        self.mark_escaped_table_index(node.name, true);
+        true
+    }
+
+    fn visit_stat_for_in(&mut self, node: &AstStatForIn) -> bool {
+        for &expr in node.values.as_slice() {
+            self.mark_escaped(expr);
         }
         true
     }
 
-    fn visit_stat_function(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = node as *mut AstStatFunction;
-        unsafe {
-            self.mark_escaped_table_index((*node).name, true);
-        }
-        true
-    }
-
-    fn visit_stat_for_in(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = node as *mut AstStatForIn;
-        unsafe {
-            for expr in (*node).values.iter() {
-                self.mark_escaped(*expr);
-            }
-        }
-        true
-    }
-
-    fn visit_stat_return(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = node as *mut AstStatReturn;
-        unsafe {
-            for expr in (*node).list.iter() {
-                self.mark_escaped(*expr);
-            }
+    fn visit_stat_return(&mut self, node: &AstStatReturn) -> bool {
+        for &expr in node.list.as_slice() {
+            self.mark_escaped(expr);
         }
         true
     }

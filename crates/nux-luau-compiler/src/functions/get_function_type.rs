@@ -14,13 +14,12 @@ use crate::functions::get_type::get_type;
 use crate::records::compile_options::HostVectorType;
 
 pub(crate) fn get_function_type(
-    func: *const AstExprFunction,
+    func_ref: &AstExprFunction,
     type_aliases: &DenseHashMap<AstName, *mut AstStatTypeAlias>,
     host_vector_type: HostVectorType,
     userdata_types: &DenseHashMap<AstName, u8>,
     bytecode: &mut BytecodeBuilder<'_>,
 ) -> Vec<u8> {
-    let func_ref = unsafe { &*func };
     let self_ = !func_ref.self_.is_null();
 
     let mut type_info = Vec::new();
