@@ -210,6 +210,13 @@ pub fn results_json_with_precision(
 }
 
 pub fn results_csv(benches: &BTreeMap<String, BenchResult>) -> String {
+    results_csv_with_precision(benches, false)
+}
+
+pub fn results_csv_with_precision(
+    benches: &BTreeMap<String, BenchResult>,
+    full_precision: bool,
+) -> String {
     let mut out = String::from("bench,status,median_ms,min_pass_ms,max_pass_ms,passes\n");
     for (id, result) in benches {
         let quoted = format!("\"{}\"", id.replace('"', "\"\""));
@@ -225,10 +232,17 @@ pub fn results_csv(benches: &BTreeMap<String, BenchResult>) -> String {
                     .iter()
                     .copied()
                     .fold(f64::NEG_INFINITY, f64::max);
-                out.push_str(&format!(
-                    "{quoted},ok,{median_ms:.3},{min:.3},{max:.3},{}\n",
-                    result.pass_medians_ms.len()
-                ));
+                if full_precision {
+                    out.push_str(&format!(
+                        "{quoted},ok,{median_ms},{min},{max},{}\n",
+                        result.pass_medians_ms.len()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{quoted},ok,{median_ms:.3},{min:.3},{max:.3},{}\n",
+                        result.pass_medians_ms.len()
+                    ));
+                }
             }
             None => out.push_str(&format!(
                 "{quoted},error,,,,{}\n",
@@ -505,6 +519,11 @@ mod tests {
         );
         let gm = full["summary"]["geomean_ms"].as_f64().unwrap();
         assert!((gm - 0.0004).abs() < 1e-12);
+
+        let csv_rounded = results_csv(&benches);
+        assert!(csv_rounded.contains("\"tests__fast\",ok,0.000,0.000,0.000,1\n"));
+        let csv_full = results_csv_with_precision(&benches, true);
+        assert!(csv_full.contains("\"tests__fast\",ok,0.0004,0.0004,0.0004,1\n"));
     }
 
     #[test]
