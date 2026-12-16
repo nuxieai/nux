@@ -100,3 +100,6 @@ pixel-compare = { path = "../../tools/pixel-compare" }
 [[example]]
 name = "native_metal_tracer_root"
 required-features = ["native-metal-experimental"]
+
+[lints]
+workspace = true

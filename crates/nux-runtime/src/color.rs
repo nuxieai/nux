@@ -64,7 +64,12 @@ pub fn color_modulate_opacity(value: ColorInt, opacity: f32) -> ColorInt {
     )
 }
 pub fn color_modulate(value: ColorInt, color: ColorInt, opacity: f32) -> ColorInt {
-    let mul8 = |a: u32, b: u32| ((a * b + 127) / 255) as i32;
+    let mul8 = |a: u32, b: u32| {
+        a.saturating_mul(b)
+            .saturating_add(127)
+            .checked_div(255)
+            .unwrap_or(0) as i32
+    };
     color_argb(
         opacity_to_alpha(color_opacity(value) * color_opacity(color) * opacity) as i32,
         mul8(color_red(value), color_red(color)),

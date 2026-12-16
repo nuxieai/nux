@@ -19,6 +19,11 @@ filegroup(name = "source_inputs", srcs = _compile_data + [source for source in _
 filegroup(name = "test_sources", srcs = _test_sources)
 filegroup(name = "example_sources", srcs = _example_sources)
 
+rust_lint_config(
+    name = "cargo_lints",
+    clippy = {"arithmetic_side_effects": "warn", "expect_used": "warn", "indexing_slicing": "warn", "panic": "warn", "unreachable": "warn", "unwrap_in_result": "warn", "unwrap_used": "warn"},
+)
+
 cargo_build_script(
     name = "nux-renderer__build_script",
     pkg_name = "nux-renderer",
@@ -47,6 +52,7 @@ rust_library(
     deps = ["//crates/nux-image-codec:nux-image-codec", "//crates/nux-ore-metal:nux-ore-metal", "//crates/nux-render-api:nux-render-api"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:android": [], "//bazel:ios": crate_deps(["block2", "objc2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:linux": [], "//bazel:macos": crate_deps(["block2", "objc2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:windows": [], "//conditions:default": []}) + [":nux-renderer__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -77,6 +83,7 @@ rust_library(
     deps = ["//crates/nux-image-codec:nux-image-codec__test", "//crates/nux-ore-metal:nux-ore-metal__test", "//crates/nux-render-api:nux-render-api__test"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:android": [], "//bazel:ios": crate_deps(["block2", "objc2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:linux": [], "//bazel:macos": crate_deps(["block2", "objc2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:windows": [], "//conditions:default": []}) + [":nux-renderer__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_test(
@@ -87,6 +94,7 @@ rust_test(
     data = _compile_data + [":nux-renderer__test__build_script"],
     env = {"OUT_DIR": "$(rootpath :nux-renderer__test__build_script)", "RUST_TEST_THREADS": "1"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-renderer"),
+    lint_config = ":cargo_lints",
 )
 
 rust_test(
@@ -103,6 +111,7 @@ rust_test(
     deps = [":nux-renderer__test"] + ["//crates/nux-image-codec:nux-image-codec__test", "//crates/nux-ore-metal:nux-ore-metal__test", "//crates/nux-render-api:nux-render-api__test", "//crates/nux-render-stream:nux-render-stream__test", "//crates/nux-runtime:nux-runtime__test", "//tools/pixel-compare:pixel-compare__test"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:android": [], "//bazel:ios": crate_deps(["block2", "objc2", "objc2-core-foundation", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:linux": [], "//bazel:macos": crate_deps(["block2", "objc2", "objc2-core-foundation", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:windows": [], "//conditions:default": []}) + [":nux-renderer__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+    lint_config = ":cargo_lints",
 )
 
 rust_test(
@@ -119,6 +128,7 @@ rust_test(
     deps = [":nux-renderer__test"] + ["//crates/nux-image-codec:nux-image-codec__test", "//crates/nux-ore-metal:nux-ore-metal__test", "//crates/nux-render-api:nux-render-api__test", "//crates/nux-render-stream:nux-render-stream__test", "//crates/nux-runtime:nux-runtime__test", "//tools/pixel-compare:pixel-compare__test"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:android": [], "//bazel:ios": crate_deps(["block2", "objc2", "objc2-core-foundation", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:linux": [], "//bazel:macos": crate_deps(["block2", "objc2", "objc2-core-foundation", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:windows": [], "//conditions:default": []}) + [":nux-renderer__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+    lint_config = ":cargo_lints",
 )
 
 rust_test(
@@ -135,6 +145,7 @@ rust_test(
     deps = [":nux-renderer__test"] + ["//crates/nux-image-codec:nux-image-codec__test", "//crates/nux-ore-metal:nux-ore-metal__test", "//crates/nux-render-api:nux-render-api__test", "//crates/nux-render-stream:nux-render-stream__test", "//crates/nux-runtime:nux-runtime__test", "//tools/pixel-compare:pixel-compare__test"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:android": [], "//bazel:ios": crate_deps(["block2", "objc2", "objc2-core-foundation", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:linux": [], "//bazel:macos": crate_deps(["block2", "objc2", "objc2-core-foundation", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:windows": [], "//conditions:default": []}) + [":nux-renderer__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -165,6 +176,7 @@ rust_library(
     deps = ["//crates/nux-image-codec:nux-image-codec__host", "//crates/nux-ore-metal:nux-ore-metal__host", "//crates/nux-render-api:nux-render-api__host"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:android": [], "//bazel:ios": crate_deps(["block2", "objc2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:linux": [], "//bazel:macos": crate_deps(["block2", "objc2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:windows": [], "//conditions:default": []}) + [":nux-renderer__host__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -195,6 +207,7 @@ rust_library(
     deps = ["//crates/nux-image-codec:nux-image-codec__editor", "//crates/nux-ore-metal:nux-ore-metal__editor", "//crates/nux-render-api:nux-render-api__editor"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:android": [], "//bazel:ios": crate_deps(["block2", "objc2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:linux": [], "//bazel:macos": crate_deps(["block2", "objc2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:windows": [], "//conditions:default": []}) + [":nux-renderer__editor__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -225,6 +238,7 @@ rust_library(
     deps = ["//crates/nux-image-codec:nux-image-codec__publisher", "//crates/nux-ore-metal:nux-ore-metal__publisher", "//crates/nux-render-api:nux-render-api__publisher"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:wasm": crate_deps(["raw-window-handle"], package_name = "bazel/cargo/nux-renderer"), "//conditions:default": []}) + [":nux-renderer__publisher__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -255,6 +269,7 @@ rust_library(
     deps = ["//crates/nux-image-codec:nux-image-codec__webgpu", "//crates/nux-ore-metal:nux-ore-metal__webgpu", "//crates/nux-render-api:nux-render-api__webgpu"] + crate_deps(["bytemuck", "libc", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:wasm": crate_deps(["raw-window-handle", "wasm-bindgen", "web-time"], package_name = "bazel/cargo/nux-renderer"), "//conditions:default": []}) + [":nux-renderer__webgpu__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -285,6 +300,7 @@ rust_library(
     deps = ["//crates/nux-image-codec:nux-image-codec__webgl2", "//crates/nux-ore-metal:nux-ore-metal__webgl2", "//crates/nux-render-api:nux-render-api__webgl2"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:wasm": crate_deps(["js-sys", "raw-window-handle", "wasm-bindgen", "web-sys", "web-time"], package_name = "bazel/cargo/nux-renderer"), "//conditions:default": []}) + [":nux-renderer__webgl2__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -315,6 +331,7 @@ rust_library(
     deps = ["//crates/nux-image-codec:nux-image-codec__apple", "//crates/nux-ore-metal:nux-ore-metal__apple", "//crates/nux-render-api:nux-render-api__apple"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:apple": crate_deps(["objc2"], package_name = "bazel/cargo/nux-renderer"), "//conditions:default": []}) + select({"//bazel:apple": crate_deps(["block2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//conditions:default": []}) + [":nux-renderer__apple__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_binary(
@@ -329,6 +346,7 @@ rust_binary(
     deps = ["//crates/nux-image-codec:nux-image-codec__apple", "//crates/nux-ore-metal:nux-ore-metal__apple", "//crates/nux-render-api:nux-render-api__apple"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:apple": crate_deps(["objc2"], package_name = "bazel/cargo/nux-renderer"), "//conditions:default": []}) + select({"//bazel:apple": crate_deps(["block2", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//conditions:default": []}) + [":nux-renderer__apple__build_script"] + [":nux-renderer__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 cargo_build_script(
@@ -359,4 +377,5 @@ rust_library(
     deps = ["//crates/nux-image-codec:nux-image-codec__android", "//crates/nux-ore-metal:nux-ore-metal__android", "//crates/nux-render-api:nux-render-api__android"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:native": ["//vendor/vk-mem-0.5.0:vk-mem__android"] + crate_deps(["ash"], package_name = "bazel/cargo/nux-renderer"), "//conditions:default": []}) + [":nux-renderer__android__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-renderer"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )

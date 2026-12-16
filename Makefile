@@ -320,24 +320,44 @@ luau-vm-diff:
 # abort and under unwind. Fails on any unexpected corpus failure and on any
 # line of tests/hostile/expected-failures.txt that now passes.
 # NUXIE_HOSTILE_FILTER=<path part> runs a subset of the corpus.
-.PHONY: luau-abort-gate
+.PHONY: luau-abort-gate runtime-abort-gate
 luau-abort-gate:
 	python3 "$(CURDIR)/tools/luau-abort-gate/gate.py"
 
+# --- Panic-free runtime suites under -Cpanic=abort (UNIV-8682) ----------------
+# Builds and executes the promoted runtime crates' unit and integration test
+# suites under NUX_RUNTIME_PANIC=abort (minus the two explicit unwind-boundary
+# containment tests in nux-capi that deliberately test catch_unwind, and the
+# pre-existing stale UNIV-8447 integration tests in nux-runtime/nux-video-host).
+runtime-abort-gate:
+	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
+		-p nux-image-codec -p nux-model3d -p nux-project-data \
+		-p nux-sriv -p nux-riv-convert -p nux-engine
+	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
+		-p nux-video-host --lib
+	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
+		-p nux-runtime --lib --test work_pool --test work_task
+	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
+		-p nux-capi --test capi --test lifecycle --test layout_size --test player_step \
+		--test video_reclaim_position --test android_project_data_import \
+		--test univ_2781_converted_font
+
 # --- Clippy lint gate (panic-freedom discipline) ------------------------------
-# The runtime crates opt into the panic-freedom clippy lints
-# (clippy::unwrap_used / indexing_slicing / arithmetic_side_effects):
-# - LINT_GATE_DENY_CRATES are fully clean and pin the lints at DENY in their
-#   own [lints.clippy] tables -- clippy alone fails the gate on a violation.
+# The runtime crates opt into the 7 panic-freedom clippy lints
+# (clippy::unwrap_used / expect_used / indexing_slicing / panic / unreachable /
+# arithmetic_side_effects / unwrap_in_result):
+# - LINT_GATE_DENY_CRATES are fully clean and pin all 7 lints at DENY in their
+#   crate roots (#![cfg_attr(not(test), deny(...))]) -- clippy alone fails the
+#   gate on a violation.
 # - LINT_GATE_WARN_CRATES inherit the workspace table at WARN (root
 #   Cargo.toml); their remaining own-src warning counts are printed here so
 #   regressions are visible in review. Move a crate into the deny list (and
-#   switch its lints table to the deny form) once its counts reach zero.
-# Library targets only (src/); deliberately NOT tests and NOT tools/ or
-# nux-scripting. NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing
-# flags leak to dependency crates; the per-crate lints tables scope correctly.
-LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
-LINT_GATE_WARN_CRATES = nux-runtime nux-binary nux-ore-metal nux-capi
+#   switch its crate-root attributes to deny) once its counts reach zero.
+# Library targets only (src/); deliberately NOT tests and NOT tools/.
+# NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing flags
+# leak to dependency crates; the per-crate lints tables scope correctly.
+LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-apple-product-extension nux-project-data nux-riv-convert nux-sriv nux-video-host nux-runtime nux-capi nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
+LINT_GATE_WARN_CRATES = nux-engine nux-model3d nux-binary nux-render-api nux-kernels nux-ore-metal nux-renderer
 
 .PHONY: lint-gate
 lint-gate:

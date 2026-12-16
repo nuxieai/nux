@@ -1665,7 +1665,7 @@ impl LuaScriptInstance {
             resource_limits: resource_limits::ResourceLimitTracker::default(),
             gpu_canvas_context: None,
             logging: LoggingScriptingContext::default(),
-            property_listener_owner: ScriptedPropertyListenerOwner::default(),
+            property_listener_owner: ScriptedPropertyListenerOwner,
         }
     }
 

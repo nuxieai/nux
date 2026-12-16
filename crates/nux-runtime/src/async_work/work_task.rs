@@ -103,9 +103,9 @@ impl WorkStatusHandle {
             1 => WorkStatus::Running,
             2 => WorkStatus::Completed,
             3 => WorkStatus::Failed,
-            4 => WorkStatus::Cancelled,
-            // The atomic is private and is only written from a WorkStatus.
-            _ => unreachable!("task status always contains a WorkStatus discriminant"),
+            // The atomic is private and only written from WorkStatus; treat 4
+            // (or any unexpected value) as Cancelled.
+            _ => WorkStatus::Cancelled,
         }
     }
 

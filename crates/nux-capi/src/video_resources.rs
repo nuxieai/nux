@@ -92,11 +92,17 @@ pub unsafe extern "C" fn nux_video_allocate_decoders(
         // Compute every result before touching caller memory (input may alias output).
         let output: Vec<_> = decoded
             .iter()
-            .map(|request| match choices[&request.id] {
-                Allocation::Hardware => 0,
-                Allocation::Software => 1,
-                Allocation::Poster => 2,
-                Allocation::PlatformManaged => 3,
+            .map(|request| {
+                match choices
+                    .get(&request.id)
+                    .copied()
+                    .unwrap_or(Allocation::Poster)
+                {
+                    Allocation::Hardware => 0,
+                    Allocation::Software => 1,
+                    Allocation::Poster => 2,
+                    Allocation::PlatformManaged => 3,
+                }
             })
             .collect();
         unsafe {

@@ -2,6 +2,20 @@
 //! video playback state machines, async work pool, clock, scripting
 //! host traits, and focus/scroll contracts).
 
+#![deny(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
+
 pub mod async_work;
 pub mod blend_mode;
 pub mod color;

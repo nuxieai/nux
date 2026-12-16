@@ -117,11 +117,9 @@ impl<P: ManagedPlayer> PlayerPool<P> {
             .collect();
         let allocations = allocate(&requests, budget);
         for &(id, allocation) in &allocations {
-            let entry = self
-                .entries
-                .get_mut(&id)
-                .expect("allocation for registered request");
-            if entry.player.allocation() != allocation {
+            if let Some(entry) = self.entries.get_mut(&id)
+                && entry.player.allocation() != allocation
+            {
                 entry
                     .player
                     .reclaim()
@@ -130,12 +128,9 @@ impl<P: ManagedPlayer> PlayerPool<P> {
         }
         Ok(allocations
             .into_iter()
-            .map(|(id, allocation)| {
-                let entry = self
-                    .entries
-                    .get_mut(&id)
-                    .expect("allocation for registered request");
-                (id, tick(id, &mut entry.player, allocation))
+            .filter_map(|(id, allocation)| {
+                let entry = self.entries.get_mut(&id)?;
+                Some((id, tick(id, &mut entry.player, allocation)))
             })
             .collect())
     }

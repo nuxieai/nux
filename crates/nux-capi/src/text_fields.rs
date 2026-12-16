@@ -134,9 +134,11 @@ impl RecordLayout {
             // One try for each place the field can sit, however many
             // alignments put it there.
             .filter(move |(index, place)| {
-                !fields[..*index]
-                    .iter()
-                    .any(|earlier| field_at(earlier.align) == field_at(place.align))
+                fields.get(..*index).is_some_and(|earlier_fields| {
+                    !earlier_fields
+                        .iter()
+                        .any(|earlier| field_at(earlier.align) == field_at(place.align))
+                })
             })
             .filter_map(move |(_, place)| {
                 let field = field_at(place.align)?;

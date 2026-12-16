@@ -285,7 +285,7 @@ struct OutlineBuilder {
 
 unsafe extern "C" fn append_outline(context: *mut c_void, verb: u8, points: *const f32) {
     let builder = unsafe { &mut *context.cast::<OutlineBuilder>() };
-    builder.count += 1;
+    builder.count = builder.count.saturating_add(1);
     let count = match verb {
         0 | 1 => 2,
         2 => 4,
@@ -312,20 +312,16 @@ unsafe extern "C" fn append_outline(context: *mut c_void, verb: u8, points: *con
         builder.valid = false;
         return;
     }
-    match verb {
-        0 => {
-            builder.path.move_to(points[0], points[1]);
+    match (verb, points) {
+        (0, &[x, y]) => {
+            builder.path.move_to(x, y);
             builder.started = true;
         }
-        1 => builder.path.line_to(points[0], points[1]),
-        2 => builder
-            .path
-            .quad_to_cubic(points[0], points[1], points[2], points[3]),
-        3 => builder.path.cubic_to(
-            points[0], points[1], points[2], points[3], points[4], points[5],
-        ),
-        4 => builder.path.close(),
-        _ => unreachable!(),
+        (1, &[x, y]) => builder.path.line_to(x, y),
+        (2, &[x1, y1, x2, y2]) => builder.path.quad_to_cubic(x1, y1, x2, y2),
+        (3, &[x1, y1, x2, y2, x3, y3]) => builder.path.cubic_to(x1, y1, x2, y2, x3, y3),
+        (4, &[]) => builder.path.close(),
+        _ => builder.valid = false,
     }
 }
 
@@ -383,11 +379,11 @@ unsafe extern "C" fn append_picture(context: *mut c_void, picture: *const NuxFon
     // Check the encoded dimensions too, so a small reported size cannot bypass
     // the bitmap bound. Full PNG decoding remains the renderer's responsibility.
     if png.len() < 33
-        || &png[..8] != b"\x89PNG\r\n\x1a\n"
-        || png[8..12] != 13u32.to_be_bytes()
-        || &png[12..16] != b"IHDR"
-        || png[16..20] != value.width.to_be_bytes()
-        || png[20..24] != value.height.to_be_bytes()
+        || png.get(..8) != Some(b"\x89PNG\r\n\x1a\n".as_slice())
+        || png.get(8..12) != Some(13u32.to_be_bytes().as_slice())
+        || png.get(12..16) != Some(b"IHDR".as_slice())
+        || png.get(16..20) != Some(value.width.to_be_bytes().as_slice())
+        || png.get(20..24) != Some(value.height.to_be_bytes().as_slice())
     {
         return;
     }
@@ -404,9 +400,10 @@ unsafe extern "C" fn append_picture(context: *mut c_void, picture: *const NuxFon
 
 impl HostOutline {
     fn picture(&self, glyph: u16, cluster: &[u32]) -> Option<HostGlyphPicture> {
+        let get_picture = self.0.get_picture?;
         let mut builder = PictureBuilder::default();
         unsafe {
-            self.0.get_picture.unwrap()(
+            get_picture(
                 self.0.user_data,
                 glyph,
                 cluster.as_ptr(),
@@ -419,6 +416,9 @@ impl HostOutline {
     }
 
     fn path(&self, glyph: u16, coords: &[Coord]) -> nux::runtime::math::raw_path::RawPath {
+        let Some(get_path) = self.0.get_path else {
+            return Default::default();
+        };
         let coords: Vec<_> = coords
             .iter()
             .map(|coord| NuxFontAxisCoord {
@@ -433,7 +433,7 @@ impl HostOutline {
             started: false,
         };
         unsafe {
-            self.0.get_path.unwrap()(
+            get_path(
                 self.0.user_data,
                 glyph,
                 coords.as_ptr(),
@@ -485,24 +485,22 @@ pub unsafe extern "C" fn nux_font_new_with_outline(
         let mut font = font;
         if callbacks.get_path.is_some() {
             let host = host.clone();
-            font = font
-                .as_any()
-                .downcast_ref::<HbFont>()
-                .expect("decoded HBFont")
-                .with_host_outline(std::sync::Arc::new(move |glyph, coords| {
-                    host.path(glyph, coords)
-                }));
+            let Some(hb) = font.as_any().downcast_ref::<HbFont>() else {
+                return NuxStatus::RuntimeError;
+            };
+            font = hb.with_host_outline(std::sync::Arc::new(move |glyph, coords| {
+                host.path(glyph, coords)
+            }));
         }
         if callbacks.get_picture.is_some() {
             let host = host.clone();
-            font = font
-                .as_any()
-                .downcast_ref::<HbFont>()
-                .expect("decoded HBFont")
-                .with_host_pictures(
-                    std::sync::Arc::new(move |glyph, cluster| host.picture(glyph, cluster)),
-                    HostPictureScope::Glyph,
-                );
+            let Some(hb) = font.as_any().downcast_ref::<HbFont>() else {
+                return NuxStatus::RuntimeError;
+            };
+            font = hb.with_host_pictures(
+                std::sync::Arc::new(move |glyph, cluster| host.picture(glyph, cluster)),
+                HostPictureScope::Glyph,
+            );
         }
         unsafe {
             *out_font = publish_font(font);
