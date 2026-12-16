@@ -26,7 +26,6 @@ pub mod local_constant_change;
 pub mod r#loop;
 pub mod loop_jump;
 pub mod lua_compile_options;
-pub mod reg_scope;
 pub mod return_visitor;
 pub mod shape_visitor;
 pub mod symbol;

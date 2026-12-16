@@ -1,7 +1,6 @@
 use crate::functions::sref_compiler::with_ast_name_bytes;
 use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
-use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_ast::records::ast_expr_index_name::AstExprIndexName;
 use nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes;
@@ -77,7 +76,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 }
             }
 
-            let mut rs = self.reg_scope_compiler();
+            let saved_reg_top = self.reg_top;
             let reg = if let local_reg = self.get_expr_local_reg(expr_ref.expr) {
                 if local_reg >= 0 {
                     local_reg as u8
@@ -85,10 +84,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     self.compile_expr_temp(expr_ref.expr, target)?;
                     target
                 } else {
-                    self.compile_expr_auto(expr_ref.expr, &mut rs)?
+                    self.compile_expr_auto(expr_ref.expr)?
                 }
             } else {
-                self.compile_expr_auto(expr_ref.expr, &mut rs)?
+                self.compile_expr_auto(expr_ref.expr)?
             };
 
             self.set_debug_line_location(&expr_ref.index_location);
@@ -109,6 +108,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 .emit_abc(LuauOpcode::LOP_GETTABLEKS, target, reg, hash);
             self.bytecode.emit_aux(cid as u32);
             self.hint_temporary_expr_reg_type(expr_ref.expr, reg as i32, LuauBytecodeType(4), 2);
+            self.reg_top = saved_reg_top;
         }
 
         Ok(())

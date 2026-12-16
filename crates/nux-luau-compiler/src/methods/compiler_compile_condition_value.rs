@@ -101,12 +101,12 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             return Ok(());
         }
 
-        let mut rs = self.reg_scope_compiler();
+        let saved_reg_top = self.reg_top;
         let reg = if let Some(treg) = target_reg {
             self.compile_expr_temp(node, treg)?;
             treg
         } else {
-            self.compile_expr_auto(node, &mut rs)?
+            self.compile_expr_auto(node)?
         };
 
         skip_jump.push(self.bytecode.emit_label());
@@ -120,6 +120,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             0,
         );
 
+        self.reg_top = saved_reg_top;
         Ok(())
     }
 }

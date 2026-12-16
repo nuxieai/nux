@@ -2,6 +2,7 @@
 
 use crate::enums::global::Global;
 use crate::records::builtin_ast_types::BuiltinAstTypes;
+use crate::records::compile_options::HostVectorType;
 use crate::type_aliases::library_member_type_callback::LibraryMemberTypeCallback;
 use alloc::vec::Vec;
 use nux_luau_ast::records::ast_array::AstArray;
@@ -22,7 +23,7 @@ pub struct TypeMapVisitor<'a, 'enc> {
     pub(crate) function_types: &'a mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
     pub(crate) local_types: &'a mut DenseHashMap<*mut AstLocal, LuauBytecodeType>,
     pub(crate) expr_types: &'a mut DenseHashMap<*mut AstExpr, LuauBytecodeType>,
-    pub(crate) host_vector_type: *const core::ffi::c_char,
+    pub(crate) host_vector_type: HostVectorType,
     pub(crate) userdata_types: &'a DenseHashMap<AstName, u8>,
     pub(crate) builtin_types: &'a BuiltinAstTypes,
     pub(crate) builtin_calls: &'a DenseHashMap<*mut AstExprCall, i32>,

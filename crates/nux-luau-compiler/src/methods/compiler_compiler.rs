@@ -1,6 +1,7 @@
 use crate::records::builtin_ast_types::BuiltinAstTypes;
-use crate::records::compile_options::CompileOptions;
+use crate::records::compile_options::{lookup_ast_name, ResolvedCompileOptions};
 use crate::records::compiler::Compiler;
+use crate::records::constant::ConstStringPool;
 use crate::records::exports::Exports;
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
@@ -11,23 +12,29 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     #[allow(clippy::self_named_constructors)]
-    pub fn compiler(
+    pub(crate) fn compiler(
         bytecode: &'a mut BytecodeBuilder<'enc>,
-        options: &CompileOptions,
+        options: &'a ResolvedCompileOptions<'a>,
         names: &'a mut AstNameTable,
     ) -> Compiler<'a, 'enc> {
+        let host_vector_type = options
+            .vector_type
+            .as_deref()
+            .map(|s| lookup_ast_name(names, s))
+            .unwrap_or_default();
         let export_name = names.get_or_add_c_str(c"__EXP".as_ptr());
 
         let mut compiler = Compiler {
             error: None,
             bytecode,
-            options: *options,
+            options,
             functions: DenseHashMap::new(core::ptr::null_mut()),
             locals: DenseHashMap::new(core::ptr::null_mut()),
             globals: DenseHashMap::new(AstName::default()),
             variables: DenseHashMap::new(core::ptr::null_mut()),
             constants: DenseHashMap::new(core::ptr::null_mut()),
             locstants: DenseHashMap::new(core::ptr::null_mut()),
+            const_strings: ConstStringPool::new(),
             table_constants: DenseHashMap::new(core::ptr::null_mut()),
             table_shapes: DenseHashMap::new(core::ptr::null_mut()),
             builtins: DenseHashMap::new(core::ptr::null_mut()),
@@ -40,7 +47,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             inline_builtins_backup: DenseHashMap::new(core::ptr::null_mut()),
             expr_changes: Vec::new(),
             local_changes: Vec::new(),
-            builtin_types: BuiltinAstTypes::new(options.vector_type),
+            builtin_types: BuiltinAstTypes::new(host_vector_type),
             names,
             exports: Exports::new(AstLocal::new(
                 export_name,
@@ -76,9 +83,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     }
 }
 
-pub fn compiler_compiler<'a, 'enc>(
+pub(crate) fn compiler_compiler<'a, 'enc>(
     bytecode: &'a mut BytecodeBuilder<'enc>,
-    options: &CompileOptions,
+    options: &'a ResolvedCompileOptions<'a>,
     names: &'a mut AstNameTable,
 ) -> Compiler<'a, 'enc> {
     Compiler::compiler(bytecode, options, names)

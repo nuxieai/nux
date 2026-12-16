@@ -1,5 +1,4 @@
 use crate::records::compiler::Compiler;
-use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
@@ -18,14 +17,17 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     self.compile_expr_temp(node, target)?;
                     return Ok(false);
                 }
-                let mut rs = self.reg_scope_compiler_i32(target as u32);
-                self.compile_expr_call(expr, target, 0, true, true)?;
+                let saved_reg_top = self.push_reg_scope_top(u32::from(target));
+                let res = self.compile_expr_call(expr, target, 0, true, true);
+                self.reg_top = saved_reg_top;
+                res?;
                 return Ok(true);
             } else {
                 let expr = rtti::ast_node_as::<AstExprVarargs>(node as *mut _);
                 if !expr.is_null() {
-                    let mut rs = self.reg_scope_compiler_i32(target as u32);
+                    let saved_reg_top = self.push_reg_scope_top(u32::from(target));
                     self.compile_expr_varargs(expr, target, 0, true);
+                    self.reg_top = saved_reg_top;
                     return Ok(true);
                 } else {
                     self.compile_expr_temp(node, target)?;

@@ -1,19 +1,17 @@
 use alloc::vec::Vec;
-use core::ffi::c_char;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_interp_string::AstExprInterpString;
-use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 use crate::enums::type_constant_folding::Type;
-use crate::records::constant::{Constant, ConstantData};
+use crate::records::constant::{ConstStrId, ConstStringPool, Constant, ConstantData};
 
 pub fn fold_interp_string(
     result: &mut Constant,
     expr: &AstExprInterpString,
     constants: &mut DenseHashMap<*mut AstExpr, Constant>,
-    string_table: &mut AstNameTable,
+    const_strings: &mut ConstStringPool<'_>,
 ) {
     let strings = expr.strings.as_slice();
     let expressions = expr.expressions.as_slice();
@@ -28,7 +26,7 @@ pub fn fold_interp_string(
                 return;
             };
             LUAU_ASSERT!(c.r#type == Type::Type_String);
-            result_length = result_length.saturating_add(c.string_length as usize);
+            result_length = result_length.saturating_add(c.string_len() as usize);
         }
     }
 
@@ -37,14 +35,9 @@ pub fn fold_interp_string(
         return;
     }
 
-    result.r#type = Type::Type_String;
-    result.string_length = result_length as u32;
-
     if result_length == 0 {
-        // C++ `result.valueString = ""` — a non-null pointer to a static empty C-string.
-        // A null here later trips sref()'s `LUAU_ASSERT(data.begin())` when the folded
-        // empty interpolation (e.g. `{empty}`) is emitted as a string constant.
-        result.data = ConstantData::String(c"".as_ptr());
+        result.r#type = Type::Type_String;
+        result.data = ConstantData::String(ConstStrId::EMPTY);
         return;
     }
 
@@ -57,13 +50,12 @@ pub fn fold_interp_string(
                 LUAU_ASSERT!(false, "missing folded sub-expression constant");
                 return;
             };
-            let string_slice = c.get_string();
-            tmp.extend(string_slice.as_slice().iter().map(|&b| b as u8));
+            tmp.extend_from_slice(const_strings.get(c.as_const_str()));
         }
     }
 
-    result.r#type = Type::Type_String;
-    result.string_length = result_length as u32;
-    let name = string_table.get_or_add(tmp.as_ptr() as *const c_char, tmp.len());
-    result.data = ConstantData::String(name.value);
+    if let Some(id) = const_strings.intern_bytes(&tmp) {
+        result.r#type = Type::Type_String;
+        result.data = ConstantData::String(id);
+    }
 }

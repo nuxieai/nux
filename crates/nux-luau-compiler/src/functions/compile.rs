@@ -9,12 +9,14 @@ use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
 use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 
-use crate::functions::compile_or_throw_compiler::compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_options;
-use crate::records::compile_options::CompileOptions;
+use crate::functions::compile_or_throw_compiler::compile_or_throw_with_input;
+use crate::records::compile_options::{
+    CompileOptions, CompileOptionsInput, ResolvedCompileOptions,
+};
 
-pub(crate) fn compile_bytes_raw(
+fn compile_bytes_with_input(
     source: &[u8],
-    options: &CompileOptions,
+    options: CompileOptionsInput<'_>,
     parse_options: &ParseOptions,
     encoder: Option<&mut dyn BytecodeEncoder>,
 ) -> Result<Vec<u8>, String> {
@@ -37,9 +39,7 @@ pub(crate) fn compile_bytes_raw(
     }
 
     let mut bcb = BytecodeBuilder::new(encoder);
-    match compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_options(
-        &mut bcb, &result, &mut names, options,
-    ) {
+    match compile_or_throw_with_input(&mut bcb, &result, &mut names, options) {
         Ok(()) => Ok(bcb.get_bytecode().to_vec()),
         Err(compile_error) => {
             let line = compile_error.get_location().begin.line.saturating_add(1);
@@ -47,6 +47,34 @@ pub(crate) fn compile_bytes_raw(
             Err(error)
         }
     }
+}
+
+pub(crate) fn compile_bytes_resolved(
+    source: &[u8],
+    options: &ResolvedCompileOptions<'_>,
+    parse_options: &ParseOptions,
+    encoder: Option<&mut dyn BytecodeEncoder>,
+) -> Result<Vec<u8>, String> {
+    compile_bytes_with_input(
+        source,
+        CompileOptionsInput::Safe(options),
+        parse_options,
+        encoder,
+    )
+}
+
+pub(crate) fn compile_bytes_raw(
+    source: &[u8],
+    options: &CompileOptions,
+    parse_options: &ParseOptions,
+    encoder: Option<&mut dyn BytecodeEncoder>,
+) -> Result<Vec<u8>, String> {
+    compile_bytes_with_input(
+        source,
+        CompileOptionsInput::Raw(options),
+        parse_options,
+        encoder,
+    )
 }
 
 /// Legacy raw-pointer encoder bridge used by [`compile`] and [`compile_bytes`].
@@ -70,6 +98,15 @@ impl BytecodeEncoder for LazyRawEncoder {
     }
 }
 
+/// Legacy raw-pointer entrypoint matching C++ `Luau::compile`.
+///
+/// Retained for legacy/FFI callers (such as benchmark/conformance harnesses).
+/// Every non-null C-string pointer and NULL-terminated pointer array in
+/// `options` that is active for the effective compilation levels (after
+/// parsing) must remain valid for reads for the duration of compilation, and
+/// `encoder` must be null or exclusively accessible. Prefer [`compile_source`]
+/// / [`compile_source_bytes`] / [`compile_source_bytes_checked`] in new Rust
+/// code.
 pub fn compile(
     source: &String,
     options: &CompileOptions,
@@ -84,7 +121,10 @@ pub fn compile(
 /// string literals (Latin-1 conformance scripts do).
 ///
 /// Retained for legacy raw-pointer callers (such as benchmark/conformance
-/// harnesses). Prefer [`compile_source`] / [`compile_source_bytes`] /
+/// harnesses). Raw C-string pointers in `options` are only read after parsing
+/// succeeds and only when active for the effective compilation levels; any
+/// active pointer must remain valid for reads for the duration of compilation.
+/// Prefer [`compile_source`] / [`compile_source_bytes`] /
 /// [`compile_source_bytes_checked`] in new Rust code.
 pub fn compile_bytes(
     source: &[u8],
@@ -144,54 +184,6 @@ impl Default for SafeCompileOptions {
     }
 }
 
-fn to_optional_cstring(
-    field: &str,
-    value: Option<&str>,
-) -> Result<Option<alloc::ffi::CString>, String> {
-    match value {
-        Some(s) => alloc::ffi::CString::new(s).map(Some).map_err(|_| {
-            alloc::format!("invalid compile option `{field}`: contains interior NUL byte")
-        }),
-        None => Ok(None),
-    }
-}
-
-struct NullTerminatedCStrings {
-    _storage: Vec<alloc::ffi::CString>,
-    ptrs: Vec<*const core::ffi::c_char>,
-}
-
-impl NullTerminatedCStrings {
-    fn build(field: &str, values: &[String]) -> Result<Option<Self>, String> {
-        if values.is_empty() {
-            return Ok(None);
-        }
-        let mut storage = Vec::with_capacity(values.len());
-        for value in values {
-            let cstr = alloc::ffi::CString::new(value.as_str()).map_err(|_| {
-                alloc::format!("invalid compile option `{field}`: contains interior NUL byte")
-            })?;
-            storage.push(cstr);
-        }
-        let mut ptrs = Vec::with_capacity(storage.len().saturating_add(1));
-        for cstr in &storage {
-            ptrs.push(cstr.as_ptr());
-        }
-        ptrs.push(core::ptr::null());
-        Ok(Some(Self {
-            _storage: storage,
-            ptrs,
-        }))
-    }
-
-    fn as_ptr(list: Option<&Self>) -> *const *const core::ffi::c_char {
-        match list {
-            Some(inner) => inner.ptrs.as_ptr(),
-            None => core::ptr::null(),
-        }
-    }
-}
-
 /// Structured error returned by [`compile_source_bytes_checked`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileSourceError {
@@ -221,54 +213,12 @@ pub fn compile_source_bytes_checked(
     source: &[u8],
     options: &SafeCompileOptions,
 ) -> Result<Vec<u8>, CompileSourceError> {
-    let vector_lib = to_optional_cstring("vector_lib", options.vector_lib.as_deref())
-        .map_err(CompileSourceError::Diagnostic)?;
-    let vector_ctor = to_optional_cstring("vector_ctor", options.vector_ctor.as_deref())
-        .map_err(CompileSourceError::Diagnostic)?;
-    let vector_type = to_optional_cstring("vector_type", options.vector_type.as_deref())
-        .map_err(CompileSourceError::Diagnostic)?;
-    let mutable_globals =
-        NullTerminatedCStrings::build("mutable_globals", &options.mutable_globals)
-            .map_err(CompileSourceError::Diagnostic)?;
-    let userdata_types = NullTerminatedCStrings::build("userdata_types", &options.userdata_types)
-        .map_err(CompileSourceError::Diagnostic)?;
-    let libraries_with_known_members = NullTerminatedCStrings::build(
-        "libraries_with_known_members",
-        &options.libraries_with_known_members,
-    )
-    .map_err(CompileSourceError::Diagnostic)?;
-    let disabled_builtins =
-        NullTerminatedCStrings::build("disabled_builtins", &options.disabled_builtins)
-            .map_err(CompileSourceError::Diagnostic)?;
-
-    let raw_options = CompileOptions {
-        optimization_level: options.optimization_level as core::ffi::c_int,
-        debug_level: options.debug_level as core::ffi::c_int,
-        type_info_level: options.type_info_level as core::ffi::c_int,
-        coverage_level: options.coverage_level as core::ffi::c_int,
-        vector_lib: vector_lib
-            .as_ref()
-            .map_or(core::ptr::null(), |s| s.as_ptr()),
-        vector_ctor: vector_ctor
-            .as_ref()
-            .map_or(core::ptr::null(), |s| s.as_ptr()),
-        vector_type: vector_type
-            .as_ref()
-            .map_or(core::ptr::null(), |s| s.as_ptr()),
-        vector_precision: options.vector_precision as core::ffi::c_int,
-        mutable_globals: NullTerminatedCStrings::as_ptr(mutable_globals.as_ref()),
-        userdata_types: NullTerminatedCStrings::as_ptr(userdata_types.as_ref()),
-        libraries_with_known_members: NullTerminatedCStrings::as_ptr(
-            libraries_with_known_members.as_ref(),
-        ),
-        library_member_type_cb: None,
-        library_member_constant_cb: None,
-        disabled_builtins: NullTerminatedCStrings::as_ptr(disabled_builtins.as_ref()),
-    };
+    let resolved =
+        ResolvedCompileOptions::from_safe(options).map_err(CompileSourceError::Diagnostic)?;
 
     #[cfg(panic = "unwind")]
     let bytes = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_bytes_raw(source, &raw_options, &ParseOptions::default(), None)
+        compile_bytes_resolved(source, &resolved, &ParseOptions::default(), None)
     })) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(message)) => return Err(CompileSourceError::Diagnostic(message)),
@@ -276,7 +226,7 @@ pub fn compile_source_bytes_checked(
     };
 
     #[cfg(not(panic = "unwind"))]
-    let bytes = compile_bytes_raw(source, &raw_options, &ParseOptions::default(), None)
+    let bytes = compile_bytes_resolved(source, &resolved, &ParseOptions::default(), None)
         .map_err(CompileSourceError::Diagnostic)?;
 
     match bytes.split_first() {
@@ -724,5 +674,351 @@ mod tests {
             1,
             "constant folding must stop invoking callbacks after a fatal error"
         );
+    }
+
+    #[test]
+    fn reg_scope_restores_across_early_returns_without_leaking_registers() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        // Repeat every early-exit RegScope path >200 times inside one function.
+        // If any path fails to restore `reg_top`, register allocation will fail
+        // with "Exceeded local register limit".
+        let mut src =
+            String::from("local function test(a: number, t: any, f: any, ...)\n  local out = 0\n");
+        for _ in 0..220 {
+            src.push_str("  out = (true and f())\n");
+            src.push_str("  out = (f() and a)\n");
+            src.push_str("  out = (f() or 42)\n");
+            src.push_str("  out = (1 - f())\n");
+            src.push_str("  out = (1 + a)\n");
+            src.push_str("  out = math.abs(f())\n");
+            src.push_str("  out = bit32.extract(f(), 1, 2)\n");
+            src.push_str("  out = select(1, ...)\n");
+            src.push_str("  t.k = f()\n");
+            src.push_str("  for i = 1, 2 do out = i end\n");
+        }
+        src.push_str("  return out\nend\nreturn test\n");
+
+        let opts = SafeCompileOptions {
+            optimization_level: 2,
+            ..SafeCompileOptions::default()
+        };
+        let bc = compile_source(&src, &opts)
+            .expect("repeated early-exit RegScope paths must not leak registers");
+        assert!(bc.first().is_some_and(|&ver| ver >= 3));
+    }
+
+    #[test]
+    fn safe_compile_options_match_raw_compile_options_and_apply_vector_and_disabled_builtins() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        let src = concat!(
+            "local function f(v: Vec, u: MyUD): number\n",
+            "  local a = v + v\n",
+            "  local b = Vec.new(1, 2, 3)\n",
+            "  local c = math.abs(-5)\n",
+            "  local d = type(123)\n",
+            "  return a.x + b.x + c + #d + g\n",
+            "end\n",
+            "return f\n",
+        );
+
+        let safe_opts = SafeCompileOptions {
+            optimization_level: 2,
+            debug_level: 1,
+            type_info_level: 1,
+            coverage_level: 0,
+            vector_lib: Some(String::from("Vec")),
+            vector_ctor: Some(String::from("new")),
+            vector_type: Some(String::from("Vec")),
+            vector_precision: 0,
+            mutable_globals: vec![String::from("g")],
+            userdata_types: vec![String::from("MyUD")],
+            libraries_with_known_members: vec![String::from("custom")],
+            disabled_builtins: vec![
+                String::from("math.abs"),
+                String::from("type"),
+                String::new(),
+                String::from(".abs"),
+                String::from("math."),
+            ],
+        };
+        let safe_bc =
+            compile_source(src, &safe_opts).expect("safe options with all fields should compile");
+
+        let mut_globals = [c"g".as_ptr(), core::ptr::null()];
+        let ud_types = [c"MyUD".as_ptr(), core::ptr::null()];
+        let libs = [c"custom".as_ptr(), core::ptr::null()];
+        let disabled = [
+            c"math.abs".as_ptr(),
+            c"type".as_ptr(),
+            c"".as_ptr(),
+            c".abs".as_ptr(),
+            c"math.".as_ptr(),
+            core::ptr::null(),
+        ];
+        let raw_opts = CompileOptions {
+            optimization_level: 2,
+            debug_level: 1,
+            type_info_level: 1,
+            coverage_level: 0,
+            vector_lib: c"Vec".as_ptr(),
+            vector_ctor: c"new".as_ptr(),
+            vector_type: c"Vec".as_ptr(),
+            vector_precision: 0,
+            mutable_globals: mut_globals.as_ptr(),
+            userdata_types: ud_types.as_ptr(),
+            libraries_with_known_members: libs.as_ptr(),
+            library_member_type_cb: None,
+            library_member_constant_cb: None,
+            disabled_builtins: disabled.as_ptr(),
+        };
+        let raw_bc = compile_bytes_raw(src.as_bytes(), &raw_opts, &ParseOptions::default(), None)
+            .expect("raw options should compile");
+        assert_eq!(safe_bc, raw_bc);
+
+        // Verify disabled_builtins actually prevented folding `math.abs(-5)` and `type(123)`.
+        let enabled_opts = SafeCompileOptions {
+            disabled_builtins: Vec::new(),
+            ..safe_opts.clone()
+        };
+        let enabled_bc = compile_source(src, &enabled_opts).expect("enabled builtins compile");
+        assert_ne!(
+            safe_bc, enabled_bc,
+            "disabling math.abs and type must change generated bytecode"
+        );
+
+        // Verify vector_type affects emitted type info.
+        let no_vec_type_opts = SafeCompileOptions {
+            vector_type: None,
+            ..safe_opts
+        };
+        let no_vec_type_bc =
+            compile_source(src, &no_vec_type_opts).expect("compile without vector_type");
+        assert_ne!(
+            safe_bc, no_vec_type_bc,
+            "vector_type must affect emitted function type info"
+        );
+
+        // Verify interior NUL rejection across all string option fields.
+        for bad in [
+            SafeCompileOptions {
+                vector_lib: Some(String::from("a\0b")),
+                ..SafeCompileOptions::default()
+            },
+            SafeCompileOptions {
+                vector_ctor: Some(String::from("a\0b")),
+                ..SafeCompileOptions::default()
+            },
+            SafeCompileOptions {
+                vector_type: Some(String::from("a\0b")),
+                ..SafeCompileOptions::default()
+            },
+            SafeCompileOptions {
+                userdata_types: vec![String::from("a\0b")],
+                ..SafeCompileOptions::default()
+            },
+            SafeCompileOptions {
+                libraries_with_known_members: vec![String::from("a\0b")],
+                ..SafeCompileOptions::default()
+            },
+            SafeCompileOptions {
+                disabled_builtins: vec![String::from("a\0b")],
+                ..SafeCompileOptions::default()
+            },
+        ] {
+            let err = compile_source("return 1", &bad).expect_err("interior NUL must fail");
+            assert!(err.contains("interior NUL"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn library_member_constant_cb_copies_stack_string_with_embedded_nuls() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        extern "C" fn string_cb(
+            _library: *const core::ffi::c_char,
+            member: *const core::ffi::c_char,
+            constant: *mut crate::type_aliases::compile_constant::CompileConstant,
+        ) {
+            let raw = constant as crate::type_aliases::compile_constant::CompileConstant;
+            let member_name = nux_luau_ast::records::ast_name::AstName { value: member };
+            if member_name.operator_eq_c_char(c"empty".as_ptr()) {
+                crate::functions::set_compile_constant_string::set_compile_constant_string(
+                    raw,
+                    core::ptr::null(),
+                    0,
+                );
+                return;
+            }
+            let mut stack_buf = *b"hi\0there";
+            crate::functions::set_compile_constant_string::set_compile_constant_string(
+                raw,
+                stack_buf.as_ptr().cast::<core::ffi::c_char>(),
+                stack_buf.len(),
+            );
+            // Overwrite the caller buffer immediately to prove ConstStringPool copied it.
+            stack_buf.fill(b'Z');
+            core::hint::black_box(&stack_buf);
+        }
+
+        let libs = [c"custom".as_ptr(), core::ptr::null()];
+        let opts = CompileOptions {
+            optimization_level: 2,
+            libraries_with_known_members: libs.as_ptr(),
+            library_member_constant_cb: Some(string_cb),
+            ..CompileOptions::default()
+        };
+
+        let bc = compile_bytes_raw(
+            b"return custom.msg .. custom.empty, #custom.msg\n",
+            &opts,
+            &ParseOptions::default(),
+            None,
+        )
+        .expect("custom string constant callback should compile");
+        assert!(
+            bc.windows(b"hi\0there".len()).any(|w| w == b"hi\0there"),
+            "folded bytecode must preserve copied bytes including embedded NUL"
+        );
+        assert!(
+            !bc.windows(8).any(|w| w == b"ZZZZZZZZ"),
+            "folded bytecode must not observe overwritten stack buffer"
+        );
+    }
+
+    #[test]
+    fn compile_bytes_skips_raw_option_reads_on_syntax_error_and_unused_levels() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        struct DummyEncoder;
+        impl BytecodeEncoder for DummyEncoder {
+            fn encode(&mut self, _data: &mut [u32]) {}
+        }
+        let null_encoder: *mut dyn BytecodeEncoder = core::ptr::null_mut::<DummyEncoder>();
+
+        let dangling_cstr = core::ptr::NonNull::<core::ffi::c_char>::dangling().as_ptr();
+        let dangling_list = core::ptr::NonNull::<*const core::ffi::c_char>::dangling().as_ptr();
+
+        // 1. Syntax error must never dereference any raw C-string option pointers.
+        let bad_syntax_opts = CompileOptions {
+            optimization_level: 2,
+            type_info_level: 1,
+            vector_lib: dangling_cstr,
+            vector_ctor: dangling_cstr,
+            vector_type: dangling_cstr,
+            mutable_globals: dangling_list,
+            userdata_types: dangling_list,
+            libraries_with_known_members: dangling_list,
+            disabled_builtins: dangling_list,
+            ..CompileOptions::default()
+        };
+        let err_bc = compile_bytes(
+            b"local =",
+            &bad_syntax_opts,
+            &ParseOptions::default(),
+            null_encoder,
+        );
+        assert_eq!(err_bc.first(), Some(&0));
+
+        // 2. At optimization_level=0 and type_info_level=0, disabled_builtins,
+        // vector_*, and libraries_with_known_members are unused and must not be read.
+        let o0_opts = CompileOptions {
+            optimization_level: 0,
+            type_info_level: 0,
+            vector_lib: dangling_cstr,
+            vector_ctor: dangling_cstr,
+            vector_type: dangling_cstr,
+            libraries_with_known_members: dangling_list,
+            disabled_builtins: dangling_list,
+            ..CompileOptions::default()
+        };
+        let o0_bc = compile_bytes(
+            b"local x = 1 + 2\nreturn x\n",
+            &o0_opts,
+            &ParseOptions::default(),
+            null_encoder,
+        );
+        assert!(o0_bc.first().is_some_and(|&ver| ver >= 3));
+
+        // 3. When vector_ctor is null, vector_lib must not be read even at -O2.
+        let no_ctor_opts = CompileOptions {
+            optimization_level: 2,
+            vector_lib: dangling_cstr,
+            vector_ctor: core::ptr::null(),
+            ..CompileOptions::default()
+        };
+        let o2_bc = compile_bytes(
+            b"return math.abs(-3)\n",
+            &no_ctor_opts,
+            &ParseOptions::default(),
+            null_encoder,
+        );
+        assert!(o2_bc.first().is_some_and(|&ver| ver >= 3));
+    }
+
+    #[test]
+    fn host_vector_type_matches_builtin_spelling_on_inferred_and_annotated_locals() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        let src = "local function f(x: number)\n  local y = 1\n  return x + y\nend\nreturn f\n";
+        let default_opts = SafeCompileOptions {
+            optimization_level: 2,
+            type_info_level: 1,
+            ..SafeCompileOptions::default()
+        };
+        let number_vec_opts = SafeCompileOptions {
+            vector_type: Some(String::from("number")),
+            ..default_opts.clone()
+        };
+        let default_bc = compile_source(src, &default_opts).expect("default compile");
+        let number_vec_bc = compile_source(src, &number_vec_opts).expect("vector_type=number");
+        assert_ne!(
+            default_bc, number_vec_bc,
+            "vector_type='number' must re-tag both annotated and inferred numeric types"
+        );
+
+        // Also verify inferred-only script (where 'number' does NOT appear in source text
+        // and therefore is not interned in AstNameTable; `math.abs(a)` is inferred from
+        // static `BuiltinAstTypes::number_type` and cannot be constant-folded away).
+        let inferred_only =
+            "local function g(a)\n  local y = math.abs(a)\n  return y + a\nend\nreturn g\n";
+        let default_inferred =
+            compile_source(inferred_only, &default_opts).expect("inferred default compile");
+        let number_vec_inferred = compile_source(inferred_only, &number_vec_opts)
+            .expect("inferred vector_type=number compile");
+        assert_ne!(
+            default_inferred, number_vec_inferred,
+            "vector_type='number' must match static BuiltinAstTypes::number_type by spelling"
+        );
+        let raw_number_vec_opts = CompileOptions {
+            optimization_level: 2,
+            type_info_level: 1,
+            vector_type: c"number".as_ptr(),
+            ..CompileOptions::default()
+        };
+        let raw_inferred = compile_bytes_raw(
+            inferred_only.as_bytes(),
+            &raw_number_vec_opts,
+            &ParseOptions::default(),
+            None,
+        )
+        .expect("raw inferred vector_type=number compile");
+        assert_eq!(number_vec_inferred, raw_inferred);
     }
 }

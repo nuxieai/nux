@@ -43,7 +43,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 self.build_export_table_shape()?;
             }
 
-            let mut rs = self.reg_scope_compiler();
+            let saved_reg_top = self.reg_top;
             let self_: usize = if !func_ref.self_.is_null() { 1 } else { 0 };
             let fid = self.bytecode.begin_function(
                 self_.saturating_add(func_ref.args.size) as u8,
@@ -176,8 +176,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 *protoflags |= 8; // LPF_INLINABLE = 1 << 3
                 cost_model = model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
                     func_ref.body as *mut AstNode,
-                    func_ref.args.data as *const _,
-                    func_ref.args.size,
+                    func_ref.args.as_slice(),
                     &self.builtins,
                     &self.constants,
                 );
@@ -205,8 +204,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 let cost_model = if cost_model == 0 {
                     model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
                         func_ref.body as *mut AstNode,
-                        func_ref.args.data as *const _,
-                        func_ref.args.size,
+                        func_ref.args.as_slice(),
                         &self.builtins,
                         &self.constants,
                     )
@@ -240,6 +238,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             self.has_loops = false;
             self.has_multi_ret = false;
             self.current_function = core::ptr::null_mut();
+            self.reg_top = saved_reg_top;
             fid
         })
     }

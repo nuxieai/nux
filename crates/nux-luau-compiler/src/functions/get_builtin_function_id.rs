@@ -1,8 +1,11 @@
 use crate::records::builtin::Builtin;
-use crate::records::compile_options::CompileOptions;
+use crate::records::compile_options::ResolvedCompileOptions;
 use nux_luau_common::FFlag;
 
-pub fn get_builtin_function_id(builtin: &Builtin, options: &CompileOptions) -> i32 {
+pub(crate) fn get_builtin_function_id(
+    builtin: &Builtin,
+    options: &ResolvedCompileOptions<'_>,
+) -> i32 {
     use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction::*;
 
     if builtin.is_global("assert") {
@@ -487,19 +490,13 @@ pub fn get_builtin_function_id(builtin: &Builtin, options: &CompileOptions) -> i
         }
     }
 
-    if !options.vector_ctor.is_null() {
-        let vector_ctor =
-            unsafe { core::ffi::CStr::from_ptr(options.vector_ctor).to_string_lossy() };
-        if !options.vector_lib.is_null() {
-            let vector_lib =
-                unsafe { core::ffi::CStr::from_ptr(options.vector_lib).to_string_lossy() };
-            if builtin.is_method(&vector_lib, &vector_ctor) {
+    if let Some(vector_ctor) = options.vector_ctor.as_deref() {
+        if let Some(vector_lib) = options.vector_lib.as_deref() {
+            if builtin.is_method(vector_lib, vector_ctor) {
                 return LBF_VECTOR as i32;
             }
-        } else {
-            if builtin.is_global(&vector_ctor) {
-                return LBF_VECTOR as i32;
-            }
+        } else if builtin.is_global(vector_ctor) {
+            return LBF_VECTOR as i32;
         }
     }
 

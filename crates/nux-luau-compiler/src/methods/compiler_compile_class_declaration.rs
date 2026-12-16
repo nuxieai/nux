@@ -26,7 +26,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
         // C++ `RegScope _(this)` after pushLocal: reclaims the transient `temp` register on
         // scope exit so it doesn't leak past the declaration (the port had dropped this).
-        let _rs = self.reg_scope_compiler();
+        let saved_reg_top = self.reg_top;
         unsafe {
             if !(*decl).super_.is_null() {
                 let super_reg = self.get_expr_local_reg((*decl).super_);
@@ -88,6 +88,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             self.bytecode.patch_aux(aux_offset, class_const);
         }
 
+        self.reg_top = saved_reg_top;
         Ok(())
     }
 }

@@ -1,5 +1,4 @@
 use crate::enums::type_constant_folding::Type;
-use crate::functions::sref_compiler_alt_c::with_ast_array_bytes;
 use crate::records::compiler::Compiler;
 use crate::records::constant::Constant;
 use nux_luau_ast::records::ast_expr::AstExpr;
@@ -78,10 +77,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 self.emit_load_k(target, cid);
             }
             Type::Type_String => {
-                let s = cv.get_string();
-                let cid = unsafe {
-                    with_ast_array_bytes(s, |bytes| self.bytecode.add_constant_string_bytes(bytes))
-                };
+                let bytes = self.const_strings.get(cv.as_const_str());
+                let cid = self.bytecode.add_constant_string_bytes(bytes);
                 if cid < 0 {
                     return Err(self.abort_compile(
                         location,

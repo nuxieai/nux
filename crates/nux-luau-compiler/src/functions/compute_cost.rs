@@ -1,4 +1,4 @@
-pub fn compute_cost(model: u64, vars_const: *const bool, var_count: usize) -> i32 {
+pub fn compute_cost(model: u64, vars_const: &[bool]) -> i32 {
     let mut cost = (model & 0x7f) as i32;
 
     // don't apply discounts to what is likely a saturated sum
@@ -6,11 +6,9 @@ pub fn compute_cost(model: u64, vars_const: *const bool, var_count: usize) -> i3
         return cost;
     }
 
-    let limit = var_count.min(7);
-    for i in 0..limit {
+    for (i, &is_const) in vars_const.iter().take(7).enumerate() {
         let shift = i.wrapping_mul(8).wrapping_add(8);
         let discount = ((model >> shift) & 0x7f) as i32;
-        let is_const = unsafe { *vars_const.add(i) };
         cost = cost.saturating_sub(discount.saturating_mul(i32::from(is_const)));
     }
 

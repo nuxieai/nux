@@ -1,9 +1,9 @@
 use crate::enums::type_constant_folding::Type;
-use crate::records::constant::Constant;
+use crate::records::constant::{ConstStringPool, Constant};
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::FFlag::LuauIntegerType2;
 
-pub fn constants_equal(la: &Constant, ra: &Constant) -> bool {
+pub fn constants_equal(la: &Constant, ra: &Constant, const_strings: &ConstStringPool<'_>) -> bool {
     LUAU_ASSERT!(la.r#type != Type::Type_Unknown && ra.r#type != Type::Type_Unknown);
 
     match la.r#type {
@@ -21,17 +21,13 @@ pub fn constants_equal(la: &Constant, ra: &Constant) -> bool {
             ra.r#type == Type::Type_Vectord && la.data.as_vectord() == ra.data.as_vectord()
         }
         Type::Type_String => {
-            ra.r#type == Type::Type_String
-                && la.string_length == ra.string_length
-                && unsafe {
-                    std::slice::from_raw_parts(
-                        la.data.as_string() as *const u8,
-                        la.string_length as usize,
-                    ) == std::slice::from_raw_parts(
-                        ra.data.as_string() as *const u8,
-                        ra.string_length as usize,
-                    )
-                }
+            if ra.r#type != Type::Type_String {
+                return false;
+            }
+            let la_id = la.as_const_str();
+            let ra_id = ra.as_const_str();
+            la_id == ra_id
+                || (la_id.len == ra_id.len && const_strings.get(la_id) == const_strings.get(ra_id))
         }
         Type::Type_Table => {
             ra.r#type == Type::Type_Table && la.data.as_table() == ra.data.as_table()

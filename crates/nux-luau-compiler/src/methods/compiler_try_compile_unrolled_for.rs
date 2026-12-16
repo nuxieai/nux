@@ -18,7 +18,6 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         let one = Constant {
             r#type: Type::Type_Number,
-            string_length: 0,
             data: crate::records::constant::ConstantData::Number(1.0),
         };
 
@@ -72,19 +71,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
         }
 
-        let mut var = stat_ref.var;
         let cost_model = model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
             stat_ref.body as *mut nux_luau_ast::records::ast_node::AstNode,
-            &var,
-            1,
+            &[stat_ref.var],
             &self.builtins,
             &self.constants,
         );
 
-        let varc = true;
-        let unrolled_cost =
-            compute_cost(cost_model, &varc as *const bool, 1).saturating_mul(trip_count);
-        let baseline_cost = compute_cost(cost_model, core::ptr::null(), 0)
+        let unrolled_cost = compute_cost(cost_model, &[true]).saturating_mul(trip_count);
+        let baseline_cost = compute_cost(cost_model, &[])
             .saturating_add(1)
             .saturating_mul(trip_count);
         let unroll_profit = if unrolled_cost == 0 {

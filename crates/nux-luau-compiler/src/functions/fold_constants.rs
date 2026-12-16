@@ -1,6 +1,6 @@
 use crate::enums::table_constant_kind::TableConstantKind;
 use crate::records::compile_error::CompileError;
-use crate::records::constant::Constant;
+use crate::records::constant::{ConstStringPool, Constant};
 use crate::records::constant_visitor::ConstantVisitor;
 use crate::records::variable::Variable;
 use crate::type_aliases::expr_constant_change_log::ExprConstantChangeLog;
@@ -14,10 +14,11 @@ use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 #[allow(clippy::too_many_arguments)]
-pub fn fold_constants(
+pub(crate) fn fold_constants(
     constants: &mut DenseHashMap<*mut AstExpr, Constant>,
     variables: &mut DenseHashMap<*mut AstLocal, Variable>,
     locals: &mut DenseHashMap<*mut AstLocal, Constant>,
+    const_strings: &mut ConstStringPool<'_>,
     builtins: Option<&DenseHashMap<*mut AstExprCall, i32>>,
     fold_library_k: bool,
     vector_double_precision: bool,
@@ -32,6 +33,7 @@ pub fn fold_constants(
         constants,
         variables,
         locals,
+        const_strings,
         builtins,
         fold_library_k,
         vector_double_precision,

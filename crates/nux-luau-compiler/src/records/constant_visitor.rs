@@ -3,7 +3,7 @@
 use crate::enums::table_constant_kind::TableConstantKind;
 use crate::enums::type_constant_folding::Type;
 use crate::records::compile_error::CompileError;
-use crate::records::constant::{Constant, ConstantData};
+use crate::records::constant::{CompileConstantSlot, ConstStringPool, Constant, ConstantData};
 use crate::records::variable::Variable;
 use crate::type_aliases::expr_constant_change_log::ExprConstantChangeLog;
 use crate::type_aliases::library_member_constant_callback::LibraryMemberConstantCallback;
@@ -21,10 +21,11 @@ use nux_luau_ast::records::location::Location;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 #[derive(Debug)]
-pub struct ConstantVisitor<'a> {
+pub(crate) struct ConstantVisitor<'a, 'pool> {
     pub(crate) constants: &'a mut DenseHashMap<*mut AstExpr, Constant>,
     pub(crate) variables: &'a mut DenseHashMap<*mut AstLocal, Variable>,
     pub(crate) locals: &'a mut DenseHashMap<*mut AstLocal, Constant>,
+    pub(crate) const_strings: &'a mut ConstStringPool<'pool>,
     pub(crate) builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
     pub(crate) fold_library_k: bool,
     pub(crate) vector_double_precision: bool,
@@ -40,13 +41,14 @@ pub struct ConstantVisitor<'a> {
     pub(crate) error: Option<CompileError>,
 }
 
-impl<'a> ConstantVisitor<'a> {
+impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::self_named_constructors)]
-    pub fn constant_visitor(
+    pub(crate) fn constant_visitor(
         constants: &'a mut DenseHashMap<*mut AstExpr, Constant>,
         variables: &'a mut DenseHashMap<*mut AstLocal, Variable>,
         locals: &'a mut DenseHashMap<*mut AstLocal, Constant>,
+        const_strings: &'a mut ConstStringPool<'pool>,
         builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
         fold_library_k: bool,
         vector_double_precision: bool,
@@ -64,6 +66,7 @@ impl<'a> ConstantVisitor<'a> {
             constants,
             variables,
             locals,
+            const_strings,
             builtins,
             fold_library_k,
             vector_double_precision,
@@ -123,15 +126,38 @@ impl<'a> ConstantVisitor<'a> {
         } {
             result.r#type = Type::Type_Integer;
             result.data = ConstantData::Integer64(expr.value);
-        } else if let Some(expr) = unsafe {
+        } else if let Some(bytes) = unsafe {
+            // SAFETY: `ConstantVisitor` and `fold_constants` are crate-private
+            // and only invoked during `compile_or_throw_inner`, where the
+            // parser's AST arena outlives `Compiler::const_strings` (`'pool`).
             nux_luau_ast::rtti::ast_node_as::<
                 nux_luau_ast::records::ast_expr_constant_string::AstExprConstantString,
             >(ast_node)
             .as_ref()
+            .map(|expr| {
+                if expr.value.is_empty() || expr.value.data.is_null() {
+                    &[][..]
+                } else {
+                    core::slice::from_raw_parts::<'pool, u8>(
+                        expr.value.data.cast::<u8>(),
+                        expr.value.size,
+                    )
+                }
+            })
         } {
-            result.r#type = Type::Type_String;
-            result.data = ConstantData::String(expr.value.data as *const core::ffi::c_char);
-            result.string_length = expr.value.size as u32;
+            // Reuse the existing entry when re-folding an unrolled loop or
+            // inlined body instead of appending a duplicate borrowed slice.
+            if let Some(&existing) = self.constants.find(&node) {
+                if existing.r#type == Type::Type_String {
+                    result = existing;
+                }
+            }
+            if result.r#type == Type::Type_Unknown {
+                if let Some(id) = self.const_strings.push_borrowed(bytes) {
+                    result.r#type = Type::Type_String;
+                    result.data = ConstantData::String(id);
+                }
+            }
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_local::AstExprLocal>(
                 ast_node,
@@ -182,10 +208,9 @@ impl<'a> ConstantVisitor<'a> {
                     );
                     if let Some(arg_slice) = self.builtin_args.get(offset..) {
                         result = crate::functions::fold_builtin::fold_builtin(
-                            self.string_table,
+                            self.const_strings,
                             bfid_val,
-                            arg_slice.as_ptr(),
-                            args.len(),
+                            arg_slice,
                             self.vector_double_precision,
                         );
                     }
@@ -214,15 +239,19 @@ impl<'a> ConstantVisitor<'a> {
                 }
             } else if value.r#type == Type::Type_Vectorf {
                 let [vx, vy, vz, _] = value.data.as_vectorf();
-                let index_str =
-                    unsafe { core::ffi::CStr::from_ptr(expr.index.value).to_string_lossy() };
-                if index_str == "x" || index_str == "X" {
+                if expr.index.operator_eq_c_char(c"x".as_ptr())
+                    || expr.index.operator_eq_c_char(c"X".as_ptr())
+                {
                     result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vx as f64);
-                } else if index_str == "y" || index_str == "Y" {
+                } else if expr.index.operator_eq_c_char(c"y".as_ptr())
+                    || expr.index.operator_eq_c_char(c"Y".as_ptr())
+                {
                     result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vy as f64);
-                } else if index_str == "z" || index_str == "Z" {
+                } else if expr.index.operator_eq_c_char(c"z".as_ptr())
+                    || expr.index.operator_eq_c_char(c"Z".as_ptr())
+                {
                     result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vz as f64);
                 }
@@ -231,15 +260,19 @@ impl<'a> ConstantVisitor<'a> {
                 // In 3-wide, access to 'w' will call unspecified metamethod or fail
             } else if value.r#type == Type::Type_Vectord {
                 let [vx, vy, vz, _] = value.data.as_vectord();
-                let index_str =
-                    unsafe { core::ffi::CStr::from_ptr(expr.index.value).to_string_lossy() };
-                if index_str == "x" || index_str == "X" {
+                if expr.index.operator_eq_c_char(c"x".as_ptr())
+                    || expr.index.operator_eq_c_char(c"X".as_ptr())
+                {
                     result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vx);
-                } else if index_str == "y" || index_str == "Y" {
+                } else if expr.index.operator_eq_c_char(c"y".as_ptr())
+                    || expr.index.operator_eq_c_char(c"Y".as_ptr())
+                {
                     result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vy);
-                } else if index_str == "z" || index_str == "Z" {
+                } else if expr.index.operator_eq_c_char(c"z".as_ptr())
+                    || expr.index.operator_eq_c_char(c"Z".as_ptr())
+                {
                     result.r#type = Type::Type_Number;
                     result.data = ConstantData::Number(vz);
                 }
@@ -253,19 +286,20 @@ impl<'a> ConstantVisitor<'a> {
                     >(expr.expr as *mut AstNode)
                     .as_ref()
                 } {
-                    let eg_name =
-                        unsafe { core::ffi::CStr::from_ptr(eg.name.value).to_string_lossy() };
-                    if eg_name == "math" {
+                    if eg.name.operator_eq_c_char(c"math".as_ptr()) {
                         result = crate::functions::fold_builtin_math::fold_builtin_math(expr.index);
                     }
 
                     if let Some(cb) = self.library_member_constant_cb {
                         if result.r#type == Type::Type_Unknown {
-                            // C++ passes reinterpret_cast<CompileConstant*>(&result): the
-                            // pointer VALUE handed to the callback must be &result itself.
-                            let constant_ptr = &mut result as *mut Constant
-                                as *mut crate::type_aliases::compile_constant::CompileConstant;
+                            let mut slot = CompileConstantSlot {
+                                constant: result,
+                                const_strings: self.const_strings,
+                            };
+                            let constant_ptr = (&mut slot as *mut CompileConstantSlot<'_, 'pool>)
+                                .cast::<crate::type_aliases::compile_constant::CompileConstant>();
                             unsafe { cb(eg.name.value, expr.index.value, constant_ptr) };
+                            result = slot.constant;
 
                             if matches!(result.data, ConstantData::StringLengthOverflow) {
                                 self.error.get_or_insert_with(|| {
@@ -310,11 +344,12 @@ impl<'a> ConstantVisitor<'a> {
             if table_val.r#type == Type::Type_Table && index_val.r#type == Type::Type_String {
                 let table_index = table_val.data.as_table();
                 nux_luau_common::LUAU_ASSERT!(table_index < self.constant_tables.len());
-                if index_val.string_length != 0 {
+                let index_bytes = self.const_strings.get(index_val.as_const_str());
+                if !index_bytes.is_empty() {
                     if let Some(props) = self.constant_tables.get(table_index) {
                         let index_name = self.string_table.get_or_add(
-                            index_val.data.as_string(),
-                            index_val.string_length as usize,
+                            index_bytes.as_ptr().cast::<core::ffi::c_char>(),
+                            index_bytes.len(),
                         );
                         if let Some(prop) = props.find(&index_name) {
                             result = *prop;
@@ -357,12 +392,15 @@ impl<'a> ConstantVisitor<'a> {
                     if key_val.r#type == Type::Type_String
                         && value_val.r#type != Type::Type_Unknown
                         && value_val.r#type != Type::Type_Table
-                        && key_val.string_length != 0
                     {
-                        let const_key = self
-                            .string_table
-                            .get_or_add(key_val.data.as_string(), key_val.string_length as usize);
-                        props.try_insert(const_key, value_val);
+                        let key_bytes = self.const_strings.get(key_val.as_const_str());
+                        if !key_bytes.is_empty() {
+                            let const_key = self.string_table.get_or_add(
+                                key_bytes.as_ptr().cast::<core::ffi::c_char>(),
+                                key_bytes.len(),
+                            );
+                            props.try_insert(const_key, value_val);
+                        }
                     }
                 }
             }
@@ -401,7 +439,7 @@ impl<'a> ConstantVisitor<'a> {
                     expr.op,
                     &la,
                     &ra,
-                    self.string_table,
+                    self.const_strings,
                 );
             }
         } else if let Some(expr) = unsafe {
@@ -458,7 +496,7 @@ impl<'a> ConstantVisitor<'a> {
                     &mut result,
                     expr,
                     self.constants,
-                    self.string_table,
+                    self.const_strings,
                 );
             }
         } else if let Some(expr) = unsafe {
@@ -600,7 +638,6 @@ impl<'a> ConstantVisitor<'a> {
                 for &local in vars.get(values.len()..).unwrap_or(&[]) {
                     let nil = Constant {
                         r#type: Type::Type_Nil,
-                        string_length: 0,
                         data: Default::default(),
                     };
                     self.record_value(local, nil);
@@ -619,7 +656,7 @@ impl<'a> ConstantVisitor<'a> {
     }
 }
 
-impl<'a> AstVisitor for ConstantVisitor<'a> {
+impl AstVisitor for ConstantVisitor<'_, '_> {
     fn visit_node(&mut self, _node: *mut core::ffi::c_void) -> bool {
         self.error.is_none()
     }

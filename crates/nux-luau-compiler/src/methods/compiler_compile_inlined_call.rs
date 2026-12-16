@@ -26,7 +26,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         target: u8,
         target_count: u8,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let mut _rs = self.reg_scope_compiler();
+        let saved_reg_top = self.reg_top;
         let old_locals = self.local_stack.len();
         let (func_args, func_body) = unsafe { ((*func).args.as_slice(), (*func).body) };
         let expr_args = unsafe { (*expr).args.as_slice() };
@@ -73,7 +73,6 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         reg: reg.wrapping_add(offset as u8),
                         value: Constant {
                             r#type: Type::Type_Unknown,
-                            string_length: 0,
                             data: ConstantData::None,
                         },
                         allocpc,
@@ -94,7 +93,6 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     reg,
                     value: Constant {
                         r#type: Type::Type_Unknown,
-                        string_length: 0,
                         data: ConstantData::None,
                     },
                     allocpc,
@@ -106,7 +104,6 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     reg: K_INVALID_REG,
                     value: Constant {
                         r#type: Type::Type_Nil,
-                        string_length: 0,
                         data: ConstantData::None,
                     },
                     allocpc: K_DEFAULT_ALLOC_PC,
@@ -151,7 +148,6 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         reg: reg as u8,
                         value: Constant {
                             r#type: Type::Type_Unknown,
-                            string_length: 0,
                             data: ConstantData::None,
                         },
                         allocpc: K_DEFAULT_ALLOC_PC,
@@ -166,7 +162,6 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         reg: temp,
                         value: Constant {
                             r#type: Type::Type_Unknown,
-                            string_length: 0,
                             data: ConstantData::None,
                         },
                         allocpc,
@@ -207,7 +202,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             &mut self.inline_builtins,
             &self.globals,
             &self.variables,
-            &self.options,
+            self.options,
             func_body as *mut AstNode,
             self.names,
         );
@@ -232,6 +227,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             &mut self.constants,
             &mut self.variables,
             &mut self.locstants,
+            &mut self.const_strings,
             self.builtins_fold.then_some(&self.builtins),
             self.builtins_fold_library_k,
             self.options.vector_precision == 1,
@@ -310,6 +306,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             &self.local_changes,
         );
 
+        self.reg_top = saved_reg_top;
         Ok(())
     }
 }

@@ -7,14 +7,14 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 use crate::enums::global::Global;
 use crate::records::builtin_visitor::BuiltinVisitor;
-use crate::records::compile_options::CompileOptions;
+use crate::records::compile_options::ResolvedCompileOptions;
 use crate::records::variable::Variable;
 
-pub fn analyze_builtins(
+pub(crate) fn analyze_builtins(
     result: &mut DenseHashMap<*mut AstExprCall, i32>,
     globals: &DenseHashMap<AstName, Global>,
     variables: &DenseHashMap<*mut AstLocal, Variable>,
-    options: &CompileOptions,
+    options: &ResolvedCompileOptions<'_>,
     root: *mut AstNode,
     names: &AstNameTable,
 ) {

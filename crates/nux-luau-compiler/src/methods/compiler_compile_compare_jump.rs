@@ -1,5 +1,4 @@
 use crate::enums::type_constant_folding::Type;
-use crate::functions::sref_compiler::sref_ast_name;
 use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
 use crate::records::constant::Constant;
@@ -34,10 +33,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 operand_is_constant = false;
             }
 
-            let mut rs = self.reg_scope_compiler();
-            let rl = self.compile_expr_auto(left, &mut rs)?;
+            let saved_reg_top = self.reg_top;
+            let rl = self.compile_expr_auto(left)?;
 
-            if is_eq && operand_is_constant {
+            let jump_label = if is_eq && operand_is_constant {
                 let cv = self.get_constant(right);
                 LUAU_ASSERT!(cv.r#type != Type::Type_Unknown);
 
@@ -76,7 +75,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 jump_label
             } else {
                 let opc = self.get_jump_op_compare(expr_ref.op, not_);
-                let rr = self.compile_expr_auto(right, &mut rs)?;
+                let rr = self.compile_expr_auto(right)?;
                 let jump_label = self.bytecode.emit_label();
 
                 if expr_ref.op == AstExprBinaryOp::CompareGt
@@ -89,7 +88,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     self.bytecode.emit_aux(rr as u32);
                 }
                 jump_label
-            }
+            };
+            self.reg_top = saved_reg_top;
+            jump_label
         })
     }
 }

@@ -1,7 +1,6 @@
 use crate::enums::kind::Kind;
 use crate::records::compiler::Compiler;
 use crate::records::l_value::{LValue, LValueName};
-use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_ast::records::ast_expr_index_expr::AstExprIndexExpr;
@@ -14,7 +13,6 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_l_value(
         &mut self,
         node: *mut AstExpr,
-        rs: &mut RegScope<'_, '_>,
     ) -> Result<LValue, crate::records::compiler::CompileAbort> {
         self.set_debug_line_ast_node(node as *mut _);
         Ok(unsafe {
@@ -84,7 +82,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     if !expr.is_null() {
                         LValue {
                             kind: Kind::Kind_IndexName,
-                            reg: self.compile_expr_auto((*expr).expr, rs)?,
+                            reg: self.compile_expr_auto((*expr).expr)?,
                             upval: 0,
                             index: 0,
                             number: 0,
@@ -94,8 +92,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     } else {
                         let expr = rtti::ast_node_as::<AstExprIndexExpr>(node as *mut _);
                         if !expr.is_null() {
-                            let reg = self.compile_expr_auto((*expr).expr, rs)?;
-                            self.compile_l_value_index(reg, (*expr).index, rs)?
+                            let reg = self.compile_expr_auto((*expr).expr)?;
+                            self.compile_l_value_index(reg, (*expr).index)?
                         } else {
                             LUAU_ASSERT!(false);
                             LValue {

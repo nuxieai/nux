@@ -35,7 +35,6 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             for iv in 0..trip_count {
                 *self.locstants.get_or_insert(stat_ref.var) = Constant {
                     r#type: Type::Type_Number,
-                    string_length: 0,
                     data: ConstantData::Number(from + f64::from(iv) * step),
                 };
 
@@ -43,6 +42,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     &mut self.constants,
                     &mut self.variables,
                     &mut self.locstants,
+                    &mut self.const_strings,
                     self.builtins_fold.then_some(&self.builtins),
                     self.builtins_fold_library_k,
                     self.options.vector_precision == 1,

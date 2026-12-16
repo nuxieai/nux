@@ -41,7 +41,6 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 if arg.is_null() {
                     *self.locstants.get_or_insert(var) = Constant {
                         r#type: Type::Type_Nil,
-                        string_length: 0,
                         data: ConstantData::default(),
                     };
                 } else if let Some(cv) = self.constants.find(&arg) {
@@ -58,6 +57,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 &mut self.constants,
                 &mut self.variables,
                 &mut self.locstants,
+                &mut self.const_strings,
                 self.builtins_fold.then_some(&self.builtins),
                 self.builtins_fold_library_k,
                 self.options.vector_precision == 1,
@@ -72,8 +72,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             let cost = model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
                 func_ref.body as *mut AstNode,
-                func_ref.args.data as *const _,
-                func_ref.args.size,
+                func_ref.args.as_slice(),
                 &self.builtins,
                 &self.constants,
             );
