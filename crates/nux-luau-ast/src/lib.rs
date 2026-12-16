@@ -46,6 +46,7 @@ pub mod records;
 pub mod rtti;
 #[cfg(test)]
 mod rung9_tests;
+pub(crate) mod scratch;
 pub mod testdata;
 pub mod type_aliases;
 pub mod visit;

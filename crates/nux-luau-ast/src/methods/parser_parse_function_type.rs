@@ -3,6 +3,7 @@ use crate::records::ast_attr::AstAttr;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
+use crate::scratch::{ScratchOptArgName, ScratchPosition, ScratchPosition2, ScratchType};
 
 impl Parser {
     #[inline(never)]
@@ -25,7 +26,6 @@ impl Parser {
         use crate::records::lexeme::Type;
         use crate::records::match_lexeme::MatchLexeme;
         use crate::records::position::Position;
-        use crate::records::temp_vector::TempVector;
 
         let mut force_function_type = self.lexer.current().r#type == Type('<' as i32);
 
@@ -34,14 +34,19 @@ impl Parser {
         let mut generics_open_position = Position::missing();
         let mut generics_close_position = Position::missing();
 
-        let mut local_generics_comma_positions = TempVector::new(&mut self.scratch_position);
-        let (generics, generic_packs) = self.parse_generic_type_list(
-            false,
-            Some(&mut generics_open_position),
-            Some(&mut local_generics_comma_positions),
-            Some(&mut generics_close_position),
-        )?;
-        let generics_comma_positions = self.copy_temp_vector_t(&local_generics_comma_positions);
+        let (generics, generic_packs, generics_comma_positions) = {
+            let mut guard = self.scratch_guard::<ScratchPosition>();
+            let local_generics_comma_positions = guard.mark();
+            let p = guard.parser();
+            let (generics, generic_packs) = p.parse_generic_type_list(
+                false,
+                Some(&mut generics_open_position),
+                Some(local_generics_comma_positions),
+                Some(&mut generics_close_position),
+            )?;
+            let generics_comma_positions = p.copy_scratch(local_generics_comma_positions);
+            (generics, generic_packs, generics_comma_positions)
+        };
 
         let parameter_start = *self.lexer.current();
 
@@ -50,43 +55,43 @@ impl Parser {
 
         self.push_match_recovery_stop(Type::SkinnyArrow.0 as usize);
 
-        let mut params = TempVector::new(&mut self.scratch_type);
-        let mut names = TempVector::new(&mut self.scratch_opt_arg_name);
-        let mut name_colon_positions = TempVector::new(&mut self.scratch_position);
-        let mut arg_comma_positions = TempVector::new(&mut self.scratch_position_2);
+        let mut guard = self
+            .scratch_guard4::<ScratchType, ScratchOptArgName, ScratchPosition, ScratchPosition2>();
+        let (params, names, arg_comma_positions, name_colon_positions) = guard.marks();
+        let p = guard.parser();
         let mut vararg_annotation = core::ptr::null_mut();
 
-        if self.lexer.current().r#type != Type(')' as i32) {
-            vararg_annotation = self.parse_type_list(
-                &mut params,
-                &mut names,
-                &mut arg_comma_positions,
-                &mut name_colon_positions,
+        if p.lexer.current().r#type != Type(')' as i32) {
+            vararg_annotation = p.parse_type_list(
+                params,
+                names,
+                Some(arg_comma_positions),
+                Some(name_colon_positions),
             )?;
         }
 
-        let close_args_location = self.lexer.current().location;
+        let close_args_location = p.lexer.current().location;
         let close_args_found =
-            self.expect_match_and_consume(')', &MatchLexeme::new(&parameter_start), true)?;
+            p.expect_match_and_consume(')', &MatchLexeme::new(&parameter_start), true)?;
 
-        self.pop_match_recovery_stop(Type::SkinnyArrow.0 as usize);
+        p.pop_match_recovery_stop(Type::SkinnyArrow.0 as usize);
 
-        let param_types = self.copy_temp_vector_t(&params);
+        let param_types = p.copy_scratch(params);
 
-        if !names.empty() {
+        if !p.scratch_is_empty(names) {
             force_function_type = true;
         }
 
-        let return_type_introducer = self.lexer.current().r#type == Type::SkinnyArrow
-            || self.lexer.current().r#type == Type(':' as i32);
+        let return_type_introducer = p.lexer.current().r#type == Type::SkinnyArrow
+            || p.lexer.current().r#type == Type(':' as i32);
 
-        if params.size() == 1
+        if p.scratch_len(params) == 1
             && vararg_annotation.is_null()
             && !force_function_type
             && !return_type_introducer
         {
             if allow_pack {
-                let node = self.alloc(AstTypePackExplicit::new(
+                let node = p.alloc(AstTypePackExplicit::new(
                     begin.location,
                     AstTypeList {
                         types: param_types,
@@ -103,32 +108,36 @@ impl Parser {
                 } else {
                     Position::missing()
                 };
-                let comma_positions_array = self.copy_temp_vector_t(&arg_comma_positions);
-                let cst_node = self.alloc(
+                let comma_positions_array = p.copy_scratch(arg_comma_positions);
+                let cst_node = p.alloc(
                     CstTypePackExplicit::cst_type_pack_explicit_position_position_ast_array_position(
                         open_pos,
                         close_pos,
                         comma_positions_array,
                     ),
                 );
-                self.cst_node_map
+                p.cst_node_map
                     .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
                 return Ok(AstTypeOrPack {
                     r#type: core::ptr::null_mut(),
                     type_pack: node as *mut AstTypePack,
                 });
             } else {
-                let node = self.alloc(AstTypeGroup::new(
+                let first_param = p
+                    .scratch_first(params)
+                    .copied()
+                    .unwrap_or(core::ptr::null_mut());
+                let node = p.alloc(AstTypeGroup::new(
                     Location::new(parameter_start.location.begin, close_args_location.end),
-                    params[0],
+                    first_param,
                 ));
                 let close_pos = if close_args_found {
                     close_args_location.begin
                 } else {
                     Position::missing()
                 };
-                let cst_node = self.alloc(CstTypeGroup::new(close_pos));
-                self.cst_node_map
+                let cst_node = p.alloc(CstTypeGroup::new(close_pos));
+                p.cst_node_map
                     .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
                 return Ok(AstTypeOrPack {
                     r#type: node as *mut AstType,
@@ -138,7 +147,7 @@ impl Parser {
         }
 
         if !force_function_type && !return_type_introducer && allow_pack {
-            let node = self.alloc(AstTypePackExplicit::new(
+            let node = p.alloc(AstTypePackExplicit::new(
                 begin.location,
                 AstTypeList {
                     types: param_types,
@@ -155,15 +164,15 @@ impl Parser {
             } else {
                 Position::missing()
             };
-            let comma_positions_array = self.copy_temp_vector_t(&arg_comma_positions);
-            let cst_node = self.alloc(
+            let comma_positions_array = p.copy_scratch(arg_comma_positions);
+            let cst_node = p.alloc(
                 CstTypePackExplicit::cst_type_pack_explicit_position_position_ast_array_position(
                     open_pos,
                     close_pos,
                     comma_positions_array,
                 ),
             );
-            self.cst_node_map
+            p.cst_node_map
                 .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
             return Ok(AstTypeOrPack {
                 r#type: core::ptr::null_mut(),
@@ -171,9 +180,9 @@ impl Parser {
             });
         }
 
-        let param_names = self.copy_temp_vector_t(&names);
-        let return_arrow_position = self.lexer.current().location.begin;
-        let node = self.parse_function_type_tail(
+        let param_names = p.copy_scratch(names);
+        let return_arrow_position = p.lexer.current().location.begin;
+        let node = p.parse_function_type_tail(
             &begin,
             *attributes,
             generics,
@@ -184,8 +193,8 @@ impl Parser {
         )?;
 
         if !node.is_null() && unsafe { crate::rtti::ast_node_is::<AstTypeFunction>(&*node) } {
-            let names_colon_array = self.copy_temp_vector_t(&name_colon_positions);
-            let args_comma_array = self.copy_temp_vector_t(&arg_comma_positions);
+            let names_colon_array = p.copy_scratch(name_colon_positions);
+            let args_comma_array = p.copy_scratch(arg_comma_positions);
             let open_args_pos = if open_args_found {
                 parameter_start.location.begin
             } else {
@@ -196,7 +205,7 @@ impl Parser {
             } else {
                 Position::missing()
             };
-            let cst_node = self.alloc(CstTypeFunction::new(
+            let cst_node = p.alloc(CstTypeFunction::new(
                 generics_open_position,
                 generics_comma_positions,
                 generics_close_position,
@@ -206,7 +215,7 @@ impl Parser {
                 close_args_pos,
                 return_arrow_position,
             ));
-            self.cst_node_map
+            p.cst_node_map
                 .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
         }
 
@@ -228,7 +237,6 @@ impl Parser {
         use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
         use crate::records::lexeme::Type;
         use crate::records::match_lexeme::MatchLexeme;
-        use crate::records::temp_vector::TempVector;
 
         self.increment_recursion_counter("type annotation")?;
 
@@ -250,40 +258,36 @@ impl Parser {
 
         self.push_match_recovery_stop(Type::SkinnyArrow.0 as usize);
 
-        let mut params = TempVector::new(&mut self.scratch_type);
-        let mut names = TempVector::new(&mut self.scratch_opt_arg_name);
+        let mut guard = self.scratch_guard2::<ScratchType, ScratchOptArgName>();
+        let (params, names) = guard.marks();
+        let p = guard.parser();
         let mut vararg_annotation = core::ptr::null_mut();
 
-        if self.lexer.current().r#type != Type(')' as i32) {
-            vararg_annotation = self.parse_type_list(
-                &mut params,
-                &mut names,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            )?;
+        if p.lexer.current().r#type != Type(')' as i32) {
+            vararg_annotation = p.parse_type_list(params, names, None, None)?;
         }
 
-        let close_args_location = self.lexer.current().location;
-        self.expect_match_and_consume(')', &MatchLexeme::new(&parameter_start), true)?;
+        let close_args_location = p.lexer.current().location;
+        p.expect_match_and_consume(')', &MatchLexeme::new(&parameter_start), true)?;
 
-        self.pop_match_recovery_stop(Type::SkinnyArrow.0 as usize);
+        p.pop_match_recovery_stop(Type::SkinnyArrow.0 as usize);
 
-        let param_types = self.copy_temp_vector_t(&params);
+        let param_types = p.copy_scratch(params);
 
-        if !names.empty() {
+        if !p.scratch_is_empty(names) {
             force_function_type = true;
         }
 
-        let return_type_introducer = self.lexer.current().r#type == Type::SkinnyArrow
-            || self.lexer.current().r#type == Type(':' as i32);
+        let return_type_introducer = p.lexer.current().r#type == Type::SkinnyArrow
+            || p.lexer.current().r#type == Type(':' as i32);
 
-        if params.size() == 1
+        if p.scratch_len(params) == 1
             && vararg_annotation.is_null()
             && !force_function_type
             && !return_type_introducer
         {
             if allow_pack {
-                let node = self.alloc(AstTypePackExplicit::new(
+                let node = p.alloc(AstTypePackExplicit::new(
                     begin.location,
                     AstTypeList {
                         types: param_types,
@@ -295,9 +299,13 @@ impl Parser {
                     type_pack: node as *mut AstTypePack,
                 });
             } else {
-                let node = self.alloc(AstTypeGroup::new(
+                let first_param = p
+                    .scratch_first(params)
+                    .copied()
+                    .unwrap_or(core::ptr::null_mut());
+                let node = p.alloc(AstTypeGroup::new(
                     Location::new(parameter_start.location.begin, close_args_location.end),
-                    params[0],
+                    first_param,
                 ));
                 return Ok(AstTypeOrPack {
                     r#type: node as *mut AstType,
@@ -307,7 +315,7 @@ impl Parser {
         }
 
         if !force_function_type && !return_type_introducer && allow_pack {
-            let node = self.alloc(AstTypePackExplicit::new(
+            let node = p.alloc(AstTypePackExplicit::new(
                 begin.location,
                 AstTypeList {
                     types: param_types,
@@ -320,8 +328,8 @@ impl Parser {
             });
         }
 
-        let param_names = self.copy_temp_vector_t(&names);
-        let node = self.parse_function_type_tail(
+        let param_names = p.copy_scratch(names);
+        let node = p.parse_function_type_tail(
             &begin,
             *attributes,
             generics,

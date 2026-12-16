@@ -1,22 +1,23 @@
 use crate::records::ast_array::AstArray;
-use crate::records::binding::Binding;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ScratchBinding, ScratchMark, ScratchPosition};
 
 impl Parser {
     pub(crate) fn extract_annotation_colon_positions(
         &mut self,
-        bindings: &TempVector<'_, Binding>,
+        bindings: ScratchMark<ScratchBinding>,
     ) -> AstArray<Position> {
-        // C++ uses `TempVector<Position>(scratch_position)`; a local Vec yields the
-        // same `copy` and avoids borrowing `self.scratch_position` across the
-        // `&mut self` copy call (scratch reuse is a non-observable optimization).
-        let mut annotationColonPositions: alloc::vec::Vec<Position> = alloc::vec::Vec::new();
-        for i in 0..bindings.size() {
-            annotationColonPositions.push(bindings[i].colon_position);
+        let mut guard = self.scratch_guard::<ScratchPosition>();
+        let positions = guard.mark();
+        let p = guard.parser();
+        let bindings_len = p.scratch_len(bindings);
+        for i in 0..bindings_len {
+            if let Some(colon_position) = p.scratch_get(bindings, i).map(|b| b.colon_position) {
+                p.scratch_push(positions, colon_position);
+            }
         }
 
-        self.copy_initializer_list_t(&annotationColonPositions)
+        p.copy_scratch(positions)
     }
 }

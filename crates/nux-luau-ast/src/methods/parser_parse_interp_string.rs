@@ -5,26 +5,23 @@ use crate::records::cst_expr_interp_string::CstExprInterpString;
 use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
-use crate::records::position::Position;
-use core::ffi::c_char;
+use crate::scratch::{ScratchExpr, ScratchPosition, ScratchString, ScratchString2};
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl Parser {
     pub fn parse_interp_string(
         &mut self,
     ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
-        let mut strings = crate::records::temp_vector::TempVector::new(&mut self.scratch_string);
-        let mut source_strings =
-            crate::records::temp_vector::TempVector::new(&mut self.scratch_string_2);
-        let mut string_positions =
-            crate::records::temp_vector::TempVector::new(&mut self.scratch_position);
-        let mut expressions = crate::records::temp_vector::TempVector::new(&mut self.scratch_expr);
+        let mut guard =
+            self.scratch_guard4::<ScratchString, ScratchString2, ScratchPosition, ScratchExpr>();
+        let (strings, source_strings, string_positions, expressions) = guard.marks();
+        let p = guard.parser();
 
-        let start_location = self.lexer.current().location;
+        let start_location = p.lexer.current().location;
         let mut end_location = start_location;
 
         loop {
-            let current_lexeme = *self.lexer.current();
+            let current_lexeme = *p.lexer.current();
             LUAU_ASSERT!(
                 current_lexeme.r#type == crate::records::lexeme::Type::InterpStringBegin
                     || current_lexeme.r#type == crate::records::lexeme::Type::InterpStringMid
@@ -38,16 +35,16 @@ impl Parser {
             let data_ptr = current_lexeme.data.as_data();
             let bytes = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, length) };
 
-            if self.options.store_cst_data {
-                let source_string = self.copy_bytes(bytes);
-                source_strings.push_back(source_string);
-                string_positions.push_back(current_lexeme.location.begin);
+            if p.options.store_cst_data {
+                let source_string = p.copy_bytes(bytes);
+                p.scratch_push(source_strings, source_string);
+                p.scratch_push(string_positions, current_lexeme.location.begin);
             }
 
             let mut data = bytes.to_vec();
             if !Lexer::fixup_quoted_bytes(&mut data) {
-                self.next_lexeme();
-                return Ok(self.report_expr_error(
+                p.next_lexeme();
+                return Ok(p.report_expr_error(
                     Location::new(start_location.begin, end_location.end),
                     AstArray {
                         data: core::ptr::null_mut(),
@@ -57,9 +54,9 @@ impl Parser {
                 )? as *mut AstExpr);
             }
 
-            let chars = self.copy_bytes(&data);
-            self.next_lexeme();
-            strings.push_back(chars);
+            let chars = p.copy_bytes(&data);
+            p.next_lexeme();
+            p.scratch_push(strings, chars);
 
             if current_lexeme.r#type == crate::records::lexeme::Type::InterpStringEnd
                 || current_lexeme.r#type == crate::records::lexeme::Type::InterpStringSimple
@@ -69,12 +66,12 @@ impl Parser {
 
             let mut error_while_checking = false;
 
-            match self.lexer.current().r#type {
+            match p.lexer.current().r#type {
                 crate::records::lexeme::Type::InterpStringMid
                 | crate::records::lexeme::Type::InterpStringEnd => {
                     error_while_checking = true;
-                    self.next_lexeme();
-                    expressions.push_back(self.report_expr_error(
+                    p.next_lexeme();
+                    let err = p.report_expr_error(
                         end_location,
                         AstArray {
                             data: core::ptr::null_mut(),
@@ -83,22 +80,25 @@ impl Parser {
                         format_args!(
                             "Malformed interpolated string, expected expression inside '{{}}'"
                         ),
-                    )? as *mut AstExpr);
+                    )? as *mut AstExpr;
+                    p.scratch_push(expressions, err);
                 }
                 crate::records::lexeme::Type::BrokenString => {
                     error_while_checking = true;
-                    self.next_lexeme();
-                    expressions.push_back(self.report_expr_error(
+                    p.next_lexeme();
+                    let err = p.report_expr_error(
                         end_location,
                         AstArray {
                             data: core::ptr::null_mut(),
                             size: 0,
                         },
                         format_args!("Malformed interpolated string; did you forget to add a '`'?"),
-                    )? as *mut AstExpr);
+                    )? as *mut AstExpr;
+                    p.scratch_push(expressions, err);
                 }
                 _ => {
-                    expressions.push_back(self.parse_expr_i32(0)?);
+                    let expr = p.parse_expr_i32(0)?;
+                    p.scratch_push(expressions, expr);
                 }
             }
 
@@ -106,13 +106,13 @@ impl Parser {
                 break;
             }
 
-            match self.lexer.current().r#type {
+            match p.lexer.current().r#type {
                 crate::records::lexeme::Type::InterpStringBegin
                 | crate::records::lexeme::Type::InterpStringMid
                 | crate::records::lexeme::Type::InterpStringEnd => {}
                 crate::records::lexeme::Type::BrokenInterpDoubleBrace => {
-                    self.next_lexeme();
-                    return Ok(self.report_expr_error(
+                    p.next_lexeme();
+                    return Ok(p.report_expr_error(
                         end_location,
                         AstArray {
                             data: core::ptr::null_mut(),
@@ -122,45 +122,45 @@ impl Parser {
                     )? as *mut AstExpr);
                 }
                 crate::records::lexeme::Type::BrokenString | crate::records::lexeme::Type::Eof => {
-                    if self.lexer.current().r#type == crate::records::lexeme::Type::BrokenString {
-                        self.next_lexeme();
+                    if p.lexer.current().r#type == crate::records::lexeme::Type::BrokenString {
+                        p.next_lexeme();
                     }
-                    let strings_array = self.copy_temp_vector_t(&strings);
-                    let expressions_array = self.copy_temp_vector_t(&expressions);
-                    let node = {
-                        let __alloc_val = AstExprInterpString::new(
-                            Location::new(start_location.begin, self.lexer.previous_location().end),
-                            strings_array,
-                            expressions_array,
-                        );
-                        self.alloc(__alloc_val)
-                    };
+                    let strings_array = p.copy_scratch(strings);
+                    let expressions_array = p.copy_scratch(expressions);
+                    let prev_end = p.lexer.previous_location().end;
+                    let node = p.alloc(AstExprInterpString::new(
+                        Location::new(start_location.begin, prev_end),
+                        strings_array,
+                        expressions_array,
+                    ));
 
-                    if self.options.store_cst_data {
-                        let source_strings_array = self.copy_temp_vector_t(&source_strings);
-                        let string_positions_array = self.copy_temp_vector_t(&string_positions);
-                        let cst_node = self.alloc(CstExprInterpString::new(
+                    if p.options.store_cst_data {
+                        let source_strings_array = p.copy_scratch(source_strings);
+                        let string_positions_array = p.copy_scratch(string_positions);
+                        let cst_node = p.alloc(CstExprInterpString::new(
                             source_strings_array,
                             string_positions_array,
                         ));
-                        self.cst_node_map.try_insert(
+                        p.cst_node_map.try_insert(
                             node as *mut crate::records::ast_node::AstNode,
                             cst_node as *mut crate::records::cst_node::CstNode,
                         );
                     }
 
-                    if let Some(top) = self.lexer.peek_brace_stack_top() {
+                    if let Some(top) = p.lexer.peek_brace_stack_top() {
                         if top == crate::enums::brace_type::BraceType::InterpolatedString {
-                            self.report_location_c_char_item(
-                                *self.lexer.previous_location(),
+                            let prev_loc = *p.lexer.previous_location();
+                            p.report_location_c_char_item(
+                                prev_loc,
                                 format_args!(
                                     "Malformed interpolated string; did you forget to add a '}}'?"
                                 ),
                             )?;
                         }
                     } else {
-                        self.report_location_c_char_item(
-                            *self.lexer.previous_location(),
+                        let prev_loc = *p.lexer.previous_location();
+                        p.report_location_c_char_item(
+                            prev_loc,
                             format_args!(
                                 "Malformed interpolated string; did you forget to add a '`'?"
                             ),
@@ -170,37 +170,35 @@ impl Parser {
                     return Ok(node as *mut AstExpr);
                 }
                 _ => {
-                    return Ok(self.report_expr_error(
+                    let current_str = p.lexer.current().to_string();
+                    return Ok(p.report_expr_error(
                         end_location,
                         AstArray {
                             data: core::ptr::null_mut(),
                             size: 0,
                         },
-                        format_args!(
-                            "Malformed interpolated string, got {}",
-                            self.lexer.current().to_string()
-                        ),
+                        format_args!("Malformed interpolated string, got {}", current_str),
                     )? as *mut AstExpr);
                 }
             }
         }
 
-        let strings_array = self.copy_temp_vector_t(&strings);
-        let expressions_array = self.copy_temp_vector_t(&expressions);
-        let node = self.alloc(AstExprInterpString::new(
+        let strings_array = p.copy_scratch(strings);
+        let expressions_array = p.copy_scratch(expressions);
+        let node = p.alloc(AstExprInterpString::new(
             Location::new(start_location.begin, end_location.end),
             strings_array,
             expressions_array,
         ));
 
-        if self.options.store_cst_data {
-            let source_strings_array = self.copy_temp_vector_t(&source_strings);
-            let string_positions_array = self.copy_temp_vector_t(&string_positions);
-            let cst_node = self.alloc(CstExprInterpString::new(
+        if p.options.store_cst_data {
+            let source_strings_array = p.copy_scratch(source_strings);
+            let string_positions_array = p.copy_scratch(string_positions);
+            let cst_node = p.alloc(CstExprInterpString::new(
                 source_strings_array,
                 string_positions_array,
             ));
-            self.cst_node_map.try_insert(
+            p.cst_node_map.try_insert(
                 node as *mut crate::records::ast_node::AstNode,
                 cst_node as *mut crate::records::cst_node::CstNode,
             );

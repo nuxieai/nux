@@ -1,3 +1,4 @@
+use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_call::AstExprCall;
 use crate::records::ast_expr_index_name::AstExprIndexName;
@@ -11,6 +12,30 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 
 impl Parser {
+    #[inline(never)]
+    fn parse_method_call_type_arguments(
+        &mut self,
+    ) -> Result<
+        (AstArray<AstTypeOrPack>, *mut CstTypeInstantiation),
+        crate::records::parser::ParseAbort,
+    > {
+        if self.options.store_cst_data {
+            let mut instantiation = CstTypeInstantiation::default();
+            let type_arguments =
+                self.parse_type_instantiation_expr(Some(&mut instantiation), None)?;
+            let cst_type_arguments = self.alloc(instantiation);
+            Ok((type_arguments, cst_type_arguments))
+        } else {
+            let type_arguments = self.parse_type_instantiation_expr(None, None)?;
+            Ok((type_arguments, core::ptr::null_mut()))
+        }
+    }
+
+    #[inline(never)]
+    fn alloc_default_cst_type_instantiation(&mut self) -> *mut CstTypeInstantiation {
+        self.alloc(CstTypeInstantiation::default())
+    }
+
     pub fn parse_method_call(
         &mut self,
         start: Position,
@@ -30,23 +55,19 @@ impl Parser {
             ':' as core::ffi::c_char,
         ));
 
-        let mut type_arguments: crate::records::ast_array::AstArray<AstTypeOrPack> =
-            crate::records::ast_array::AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            };
-
-        let mut cst_type_arguments: *mut CstTypeInstantiation = if self.options.store_cst_data {
-            self.alloc(CstTypeInstantiation::default())
-        } else {
-            core::ptr::null_mut()
-        };
-
-        if self.lexer.current().r#type == Type('<' as i32)
+        let (type_arguments, cst_type_arguments) = if self.lexer.current().r#type
+            == Type('<' as i32)
             && self.lexer.lookahead().r#type == Type('<' as i32)
         {
-            type_arguments = self.parse_type_instantiation_expr(cst_type_arguments, None)?;
-        }
+            self.parse_method_call_type_arguments()?
+        } else if self.options.store_cst_data {
+            (
+                AstArray::default(),
+                self.alloc_default_cst_type_instantiation(),
+            )
+        } else {
+            (AstArray::default(), core::ptr::null_mut())
+        };
 
         expr = self.parse_function_args(func as *mut AstExpr, true)?;
 

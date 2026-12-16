@@ -42,7 +42,7 @@ impl Parser {
                     size: 0,
                 },
                 false,
-                core::ptr::null_mut(),
+                None,
             )?
             .0;
 

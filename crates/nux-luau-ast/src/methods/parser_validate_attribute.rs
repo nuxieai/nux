@@ -11,7 +11,7 @@ use crate::records::ast_attr::{AstAttr, AstAttrType};
 use crate::records::ast_expr::AstExpr;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ScratchAttr, ScratchMark};
 
 impl Parser {
     #[allow(non_snake_case)]
@@ -19,7 +19,7 @@ impl Parser {
         &mut self,
         loc: Location,
         attribute_name: &str,
-        attributes: &TempVector<'_, *mut AstAttr>,
+        attributes: ScratchMark<ScratchAttr>,
         args: &AstArray<*mut AstExpr>,
     ) -> Result<Option<AstAttrType>, crate::records::parser::ParseAbort> {
         // kAttributeEntries (Parser.cpp): name -> (type, optional args validator).
@@ -47,19 +47,16 @@ impl Parser {
 
         if let Some(attr_type) = r#type {
             // check that attribute is not duplicated
-            for i in 0..attributes.size_ {
-                let attr_ptr = unsafe {
-                    *(*attributes.storage)
-                        .as_ptr()
-                        .add(attributes.offset.saturating_add(i))
+            let attrs_len = self.scratch_len(attributes);
+            for i in 0..attrs_len {
+                let Some(&attr_ptr) = self.scratch_get(attributes, i) else {
+                    continue;
                 };
-                unsafe {
-                    if (*attr_ptr).r#type == attr_type {
-                        self.report(
-                            loc,
-                            format_args!("Cannot duplicate attribute '@{}'", attribute_name),
-                        )?;
-                    }
+                if unsafe { (*attr_ptr).r#type } == attr_type {
+                    self.report(
+                        loc,
+                        format_args!("Cannot duplicate attribute '@{}'", attribute_name),
+                    )?;
                 }
             }
 
@@ -84,11 +81,11 @@ impl Parser {
 
 // Free-function node surface delegating to the method.
 #[allow(non_snake_case)]
-pub fn parser_validate_attribute(
+pub(crate) fn parser_validate_attribute(
     parser: &mut Parser,
     loc: Location,
     attribute_name: &str,
-    attributes: &TempVector<'_, *mut AstAttr>,
+    attributes: ScratchMark<ScratchAttr>,
     args: &AstArray<*mut AstExpr>,
 ) -> Result<Option<AstAttrType>, crate::records::parser::ParseAbort> {
     parser.validate_attribute(loc, attribute_name, attributes, args)

@@ -1,14 +1,11 @@
 use crate::records::ast_expr::AstExpr;
 use crate::records::parser::Parser;
+use crate::scratch::{ScratchCstItem, ScratchItem, ScratchMark};
 
 impl Parser {
     #[inline(never)]
     fn push_cst_table_constructor_item(
         &mut self,
-        cst_items: &mut crate::records::temp_vector::TempVector<
-            '_,
-            crate::records::cst_expr_table::CstExprTableItem,
-        >,
         indexer_open_position: crate::records::position::Position,
         indexer_close_position: crate::records::position::Position,
         equals_position: crate::records::position::Position,
@@ -27,34 +24,26 @@ impl Parser {
                 crate::records::cst_expr_table::CstExprTableSeparator::Missing
             }
         };
-        cst_items.push_back(crate::records::cst_expr_table::CstExprTableItem {
-            indexer_open_position,
-            indexer_close_position,
-            equals_position,
-            separator,
-            separator_position: if separator
-                == crate::records::cst_expr_table::CstExprTableSeparator::Missing
-            {
+        let separator_position =
+            if separator == crate::records::cst_expr_table::CstExprTableSeparator::Missing {
                 Position::missing()
             } else {
                 self.lexer.current().location.begin
-            },
-        });
+            };
+        self.scratch_cst_item
+            .push(crate::records::cst_expr_table::CstExprTableItem {
+                indexer_open_position,
+                indexer_close_position,
+                equals_position,
+                separator,
+                separator_position,
+            });
     }
 
     #[inline(never)]
     fn parse_table_constructor_record_item(
         &mut self,
-        items: &mut crate::records::temp_vector::TempVector<
-            '_,
-            crate::records::ast_expr_table::Item,
-        >,
-        cst_items: Option<
-            &mut crate::records::temp_vector::TempVector<
-                '_,
-                crate::records::cst_expr_table::CstExprTableItem,
-            >,
-        >,
+        store_cst: bool,
     ) -> Result<(), crate::records::parser::ParseAbort> {
         use crate::records::ast_array::AstArray;
         use crate::records::position::Position;
@@ -90,15 +79,15 @@ impl Parser {
             }
         }
 
-        items.push_back(crate::records::ast_expr_table::Item {
-            kind: crate::records::ast_expr_table::ItemKind::Record,
-            key,
-            value,
-        });
+        self.scratch_item
+            .push(crate::records::ast_expr_table::Item {
+                kind: crate::records::ast_expr_table::ItemKind::Record,
+                key,
+                value,
+            });
 
-        if let Some(cst_items) = cst_items {
+        if store_cst {
             self.push_cst_table_constructor_item(
-                cst_items,
                 Position::missing(),
                 Position::missing(),
                 equals_position,
@@ -110,16 +99,7 @@ impl Parser {
     #[inline(never)]
     fn parse_table_constructor_general_item(
         &mut self,
-        items: &mut crate::records::temp_vector::TempVector<
-            '_,
-            crate::records::ast_expr_table::Item,
-        >,
-        cst_items: Option<
-            &mut crate::records::temp_vector::TempVector<
-                '_,
-                crate::records::cst_expr_table::CstExprTableItem,
-            >,
-        >,
+        store_cst: bool,
     ) -> Result<(), crate::records::parser::ParseAbort> {
         use crate::records::match_lexeme::MatchLexeme;
         use crate::records::position::Position;
@@ -147,15 +127,15 @@ impl Parser {
 
         let value = self.parse_expr_i32(0)?;
 
-        items.push_back(crate::records::ast_expr_table::Item {
-            kind: crate::records::ast_expr_table::ItemKind::General,
-            key,
-            value,
-        });
+        self.scratch_item
+            .push(crate::records::ast_expr_table::Item {
+                kind: crate::records::ast_expr_table::ItemKind::General,
+                key,
+                value,
+            });
 
-        if let Some(cst_items) = cst_items {
+        if store_cst {
             self.push_cst_table_constructor_item(
-                cst_items,
                 indexer_open_position,
                 indexer_close_position,
                 equals_position,
@@ -182,67 +162,69 @@ impl Parser {
         use crate::records::location::Location;
         use crate::records::match_lexeme::MatchLexeme;
         use crate::records::position::Position;
-        use crate::records::temp_vector::TempVector;
 
-        let mut items = TempVector::new(&mut self.scratch_item);
-        let mut cst_items = TempVector::new(&mut self.scratch_cst_item);
+        let mut guard = self.scratch_guard2::<ScratchItem, ScratchCstItem>();
+        let (items, cst_items) = guard.marks();
+        let p = guard.parser();
 
-        let start = self.lexer.current().location;
-        let match_brace = MatchLexeme::new(self.lexer.current());
-        self.expect_and_consume_char('{', "table literal")?;
+        let start = p.lexer.current().location;
+        let match_brace = MatchLexeme::new(p.lexer.current());
+        p.expect_and_consume_char('{', "table literal")?;
 
-        while self.lexer.current().r#type != Type(b'}' as i32) {
-            if self.lexer.current().r#type == Type(b'[' as i32) {
-                self.parse_table_constructor_general_item(&mut items, Some(&mut cst_items))?;
-            } else if self.lexer.current().r#type == Type::Name
-                && self.lexer.lookahead().r#type == Type(b'=' as i32)
+        while p.lexer.current().r#type != Type(b'}' as i32) {
+            if p.lexer.current().r#type == Type(b'[' as i32) {
+                p.parse_table_constructor_general_item(true)?;
+            } else if p.lexer.current().r#type == Type::Name
+                && p.lexer.lookahead().r#type == Type(b'=' as i32)
             {
-                self.parse_table_constructor_record_item(&mut items, Some(&mut cst_items))?;
+                p.parse_table_constructor_record_item(true)?;
             } else {
-                let expr = self.parse_expr_i32(0)?;
-                items.push_back(crate::records::ast_expr_table::Item {
-                    kind: crate::records::ast_expr_table::ItemKind::List,
-                    key: core::ptr::null_mut(),
-                    value: expr,
-                });
-                self.push_cst_table_constructor_item(
-                    &mut cst_items,
+                let expr = p.parse_expr_i32(0)?;
+                p.scratch_push(
+                    items,
+                    crate::records::ast_expr_table::Item {
+                        kind: crate::records::ast_expr_table::ItemKind::List,
+                        key: core::ptr::null_mut(),
+                        value: expr,
+                    },
+                );
+                p.push_cst_table_constructor_item(
                     Position::missing(),
                     Position::missing(),
                     Position::missing(),
                 );
             }
 
-            let current_type = self.lexer.current().r#type;
+            let current_type = p.lexer.current().r#type;
             if current_type == Type(b',' as i32) || current_type == Type(b';' as i32) {
-                self.next_lexeme();
+                p.next_lexeme();
             } else if current_type == Type(b'[' as i32) || current_type == Type::Name {
-                self.report_expected_comma_after_table_element()?;
+                p.report_expected_comma_after_table_element()?;
             } else if current_type != Type(b'}' as i32) {
                 break;
             }
         }
 
-        let mut end = self.lexer.current().location;
-        if !self.expect_match_and_consume('}', &match_brace, false)? {
-            end = *self.lexer.previous_location();
+        let mut end = p.lexer.current().location;
+        if !p.expect_match_and_consume('}', &match_brace, false)? {
+            end = *p.lexer.previous_location();
         }
 
-        let items_array = self.copy_temp_vector_t(&items);
-        let node = self.alloc(
+        let items_array = p.copy_scratch(items);
+        let node = p.alloc(
             crate::methods::ast_expr_table_ast_expr_table::ast_expr_table_ast_expr_table(
                 Location::new(start.begin, end.end),
                 items_array,
             ),
         );
 
-        let cst_items_array = self.copy_temp_vector_t(&cst_items);
-        let cst_node = self.alloc(
+        let cst_items_array = p.copy_scratch(cst_items);
+        let cst_node = p.alloc(
             crate::methods::cst_expr_table_cst_expr_table::cst_expr_table_cst_expr_table(
                 cst_items_array,
             ),
         );
-        self.cst_node_map.try_insert(
+        p.cst_node_map.try_insert(
             node as *mut crate::records::ast_node::AstNode,
             cst_node as *mut crate::records::cst_node::CstNode,
         );
@@ -255,7 +237,7 @@ impl Parser {
         &mut self,
         start: crate::records::location::Location,
         match_brace: crate::records::match_lexeme::MatchLexeme,
-        items: &crate::records::temp_vector::TempVector<'_, crate::records::ast_expr_table::Item>,
+        items: ScratchMark<ScratchItem>,
     ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
         use crate::records::location::Location;
 
@@ -264,7 +246,7 @@ impl Parser {
             end = *self.lexer.previous_location();
         }
 
-        let items_array = self.copy_temp_vector_t(items);
+        let items_array = self.copy_scratch(items);
         let node = self.alloc(
             crate::methods::ast_expr_table_ast_expr_table::ast_expr_table_ast_expr_table(
                 Location::new(start.begin, end.end),
@@ -280,43 +262,47 @@ impl Parser {
     ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
         use crate::records::lexeme::Type;
         use crate::records::match_lexeme::MatchLexeme;
-        use crate::records::temp_vector::TempVector;
 
         if self.options.store_cst_data {
             return self.parse_table_constructor_cst();
         }
 
-        let mut items = TempVector::new(&mut self.scratch_item);
-        let start = self.lexer.current().location;
-        let match_brace = MatchLexeme::new(self.lexer.current());
-        self.expect_and_consume_char('{', "table literal")?;
+        let mut guard = self.scratch_guard::<ScratchItem>();
+        let items = guard.mark();
+        let p = guard.parser();
+        let start = p.lexer.current().location;
+        let match_brace = MatchLexeme::new(p.lexer.current());
+        p.expect_and_consume_char('{', "table literal")?;
 
-        while self.lexer.current().r#type != Type(b'}' as i32) {
-            if self.lexer.current().r#type == Type(b'[' as i32) {
-                self.parse_table_constructor_general_item(&mut items, None)?;
-            } else if self.lexer.current().r#type == Type::Name
-                && self.lexer.lookahead().r#type == Type(b'=' as i32)
+        while p.lexer.current().r#type != Type(b'}' as i32) {
+            if p.lexer.current().r#type == Type(b'[' as i32) {
+                p.parse_table_constructor_general_item(false)?;
+            } else if p.lexer.current().r#type == Type::Name
+                && p.lexer.lookahead().r#type == Type(b'=' as i32)
             {
-                self.parse_table_constructor_record_item(&mut items, None)?;
+                p.parse_table_constructor_record_item(false)?;
             } else {
-                let expr = self.parse_expr_i32(0)?;
-                items.push_back(crate::records::ast_expr_table::Item {
-                    kind: crate::records::ast_expr_table::ItemKind::List,
-                    key: core::ptr::null_mut(),
-                    value: expr,
-                });
+                let expr = p.parse_expr_i32(0)?;
+                p.scratch_push(
+                    items,
+                    crate::records::ast_expr_table::Item {
+                        kind: crate::records::ast_expr_table::ItemKind::List,
+                        key: core::ptr::null_mut(),
+                        value: expr,
+                    },
+                );
             }
 
-            let current_type = self.lexer.current().r#type;
+            let current_type = p.lexer.current().r#type;
             if current_type == Type(b',' as i32) || current_type == Type(b';' as i32) {
-                self.next_lexeme();
+                p.next_lexeme();
             } else if current_type == Type(b'[' as i32) || current_type == Type::Name {
-                self.report_expected_comma_after_table_element()?;
+                p.report_expected_comma_after_table_element()?;
             } else if current_type != Type(b'}' as i32) {
                 break;
             }
         }
 
-        self.finish_table_constructor(start, match_brace, &items)
+        p.finish_table_constructor(start, match_brace, items)
     }
 }

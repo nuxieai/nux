@@ -11,7 +11,7 @@ use crate::records::lexeme::Type;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ScratchMark, ScratchPosition};
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::FFlag;
 
@@ -89,10 +89,10 @@ impl Parser {
         }
     }
 
-    pub fn parse_type_params(
+    pub(crate) fn parse_type_params(
         &mut self,
         opening_position: Option<&mut Position>,
-        mut comma_positions: Option<&mut TempVector<'_, Position>>,
+        comma_positions: Option<ScratchMark<ScratchPosition>>,
         closing_position: Option<&mut Position>,
     ) -> Result<AstArray<AstTypeOrPack>, crate::records::parser::ParseAbort> {
         let mut parameters: Vec<AstTypeOrPack> = Vec::new();
@@ -123,8 +123,9 @@ impl Parser {
                 }
 
                 if self.lexer.current().r#type == Type::Char_COMMA {
-                    if let Some(vec) = comma_positions.as_deref_mut() {
-                        vec.push_back(self.lexer.current().location.begin);
+                    if let Some(commas) = comma_positions {
+                        let pos = self.lexer.current().location.begin;
+                        self.scratch_push(commas, pos);
                     }
                     self.next_lexeme();
                 } else {

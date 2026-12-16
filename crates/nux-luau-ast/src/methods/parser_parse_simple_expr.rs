@@ -45,7 +45,7 @@ impl Parser {
                     None,
                     &AstArray::default(),
                     false,
-                    core::ptr::null_mut(),
+                    None,
                 )?
                 .0 as *mut AstExpr);
         }

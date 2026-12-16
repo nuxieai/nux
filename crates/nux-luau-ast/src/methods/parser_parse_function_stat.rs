@@ -2,22 +2,18 @@ use crate::enums::type_lexer::Type;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat_function::AstStatFunction;
-use crate::records::cst_attr_list::CstAttrList;
 use crate::records::cst_stat_function::CstStatFunction;
-use crate::records::lexeme::Lexeme;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
-use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ScratchCstAttrList, ScratchMark};
 
 impl Parser {
-    pub fn parse_function_stat(
+    pub(crate) fn parse_function_stat(
         &mut self,
         attributes: &AstArray<*mut AstAttr>,
-        cst_attr_lists: *mut TempVector<'_, *mut CstAttrList>,
+        cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
     ) -> Result<*mut AstStatFunction, crate::records::parser::ParseAbort> {
         let start = self.get_attribute_start_location(
             attributes,
@@ -54,7 +50,7 @@ impl Parser {
             None,
             attributes,
             false,
-            core::ptr::null_mut(),
+            None,
         )?;
 
         self.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
@@ -67,15 +63,14 @@ impl Parser {
         ));
 
         if self.options.store_cst_data {
-            let cst_node = unsafe {
-                if !cst_attr_lists.is_null() {
-                    (*self.allocator).alloc(CstStatFunction::new_with_attr_lists(
-                        self.copy_temp_vector_t(&*cst_attr_lists),
-                        match_function.location.begin,
-                    ))
-                } else {
-                    (*self.allocator).alloc(CstStatFunction::new(match_function.location.begin))
-                }
+            let cst_node = if let Some(attr_lists) = cst_attr_lists {
+                let copied = self.copy_scratch(attr_lists);
+                self.alloc(CstStatFunction::new_with_attr_lists(
+                    copied,
+                    match_function.location.begin,
+                ))
+            } else {
+                self.alloc(CstStatFunction::new(match_function.location.begin))
             };
             self.cst_node_map.try_insert(
                 node as *mut crate::records::ast_node::AstNode,

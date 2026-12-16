@@ -150,4 +150,3 @@ pub mod parse_result;
 pub mod parser;
 pub mod position;
 pub mod table_indexer_result;
-pub mod temp_vector;

@@ -16,7 +16,7 @@ use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ExprScratch, PositionScratch, ScratchExpr, ScratchExprAux, ScratchPosition};
 
 impl Parser {
     pub fn parse_assignment(
@@ -36,24 +36,26 @@ impl Parser {
             };
         }
 
-        let mut vars = TempVector::new(&mut self.scratch_expr);
-        let mut vars_comma_positions = TempVector::new(&mut self.scratch_position);
-        vars.push_back(initial);
+        let mut lhs_guard = self.scratch_guard2::<ScratchExpr, ScratchPosition>();
+        let (vars, vars_comma_positions) = lhs_guard.marks();
+        let p = lhs_guard.parser();
+        p.scratch_push(vars, initial);
 
-        while self.lexer.current().r#type == Type(b',' as i32) {
-            if self.options.store_cst_data {
-                vars_comma_positions.push_back(self.lexer.current().location.begin);
+        while p.lexer.current().r#type == Type(b',' as i32) {
+            if p.options.store_cst_data {
+                let pos = p.lexer.current().location.begin;
+                p.scratch_push(vars_comma_positions, pos);
             }
-            self.next_lexeme();
+            p.next_lexeme();
 
-            let mut expr = self.parse_primary_expr(true)?;
+            let mut expr = p.parse_primary_expr(true)?;
 
-            if !self.is_expr_l_value(expr) {
+            if !p.is_expr_l_value(expr) {
                 expr = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                    self.report_l_value_error(expr)? as *mut AstExpr
+                    p.report_l_value_error(expr)? as *mut AstExpr
                 } else {
-                    let expressions = self.copy_initializer_list_t(&[expr]);
-                    self.report_expr_error(
+                    let expressions = p.copy_initializer_list_t(&[expr]);
+                    p.report_expr_error(
                         unsafe { (*expr).base.location },
                         expressions,
                         format_args!("Assigned expression must be a variable or a field"),
@@ -61,50 +63,48 @@ impl Parser {
                 };
             }
 
-            vars.push_back(expr);
+            p.scratch_push(vars, expr);
         }
 
-        let equals_found = self.expect_and_consume_char('=', "assignment")?;
+        let vars_comma_range = p.scratch_range(vars_comma_positions);
+
+        let equals_found = p.expect_and_consume_char('=', "assignment")?;
         let equals_position = if equals_found {
-            self.lexer.previous_location().begin
+            p.lexer.previous_location().begin
         } else {
             Position::missing()
         };
 
-        let mut values = TempVector::new(&mut self.scratch_expr_aux);
-        let mut values_comma_positions = TempVector::new(&mut self.scratch_position);
-        self.parse_expr_list(
-            &mut values,
-            if self.options.store_cst_data {
-                Some(&mut values_comma_positions)
-            } else {
-                None
-            },
-        )?;
-
-        let vars_array = self.copy_temp_vector_t(&vars);
-        let values_array = self.copy_temp_vector_t(&values);
-
-        let node = unsafe {
-            (*self.allocator).alloc(AstStatAssign::new(
-                Location::new(
-                    (*initial).base.location.begin,
-                    (**values.back()).base.location.end,
-                ),
-                vars_array,
-                values_array,
-            ))
+        let mut rhs_guard = p.scratch_guard2::<ScratchExprAux, ScratchPosition>();
+        let (values, values_comma_positions) = rhs_guard.marks();
+        let p = rhs_guard.parser();
+        let comma_slot = if p.options.store_cst_data {
+            Some(PositionScratch::Primary)
+        } else {
+            None
         };
+        p.parse_expr_list(ExprScratch::Aux, comma_slot)?;
 
-        if self.options.store_cst_data {
-            let vars_comma = self.copy_temp_vector_t(&vars_comma_positions);
-            let values_comma = self.copy_temp_vector_t(&values_comma_positions);
-            let cst_node = self.alloc(CstStatAssign::new(
+        let vars_array = p.copy_scratch(vars);
+        let values_array = p.copy_scratch(values);
+        let last_value = p.scratch_last(values).copied();
+
+        let location = unsafe {
+            let begin = (*initial).base.location.begin;
+            let end = last_value.map_or(Position::default(), |expr| (*expr).base.location.end);
+            Location::new(begin, end)
+        };
+        let node = p.alloc(AstStatAssign::new(location, vars_array, values_array));
+
+        if p.options.store_cst_data {
+            let vars_comma = p.copy_scratch_range(vars_comma_range);
+            let values_comma = p.copy_scratch(values_comma_positions);
+            let cst_node = p.alloc(CstStatAssign::new(
                 vars_comma,
                 equals_position,
                 values_comma,
             ));
-            self.cst_node_map
+            p.cst_node_map
                 .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
         }
 

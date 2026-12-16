@@ -1,20 +1,20 @@
-use crate::records::ast_expr::AstExpr;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
-use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
+use crate::scratch::{ExprScratch, PositionScratch};
 
 impl Parser {
-    pub fn parse_expr_list(
+    pub(crate) fn parse_expr_list(
         &mut self,
-        result: &mut TempVector<'_, *mut AstExpr>,
-        mut comma_positions: Option<&mut TempVector<'_, Position>>,
+        result: ExprScratch,
+        comma_positions: Option<PositionScratch>,
     ) -> Result<(), crate::records::parser::ParseAbort> {
-        result.push_back(self.parse_expr_i32(0)?);
+        let expr = self.parse_expr_i32(0)?;
+        self.push_expr_scratch(result, expr);
 
         while self.lexer.current().r#type == Type(',' as i32) {
-            if let Some(ref mut positions) = comma_positions {
-                positions.push_back(self.lexer.current().location.begin);
+            if let Some(slot) = comma_positions {
+                let pos = self.lexer.current().location.begin;
+                self.push_position_scratch(slot, pos);
             }
 
             self.next_lexeme();
@@ -27,7 +27,8 @@ impl Parser {
                 break;
             }
 
-            result.push_back(self.parse_expr_i32(0)?);
+            let expr = self.parse_expr_i32(0)?;
+            self.push_expr_scratch(result, expr);
         }
         Ok(())
     }

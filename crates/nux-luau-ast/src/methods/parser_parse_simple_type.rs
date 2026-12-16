@@ -28,8 +28,8 @@ use crate::records::location::Location;
 use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::records::temp_vector::TempVector;
 use crate::rtti::AstNodeClass;
+use crate::scratch::ScratchPosition;
 
 impl Parser {
     #[inline(never)]
@@ -91,21 +91,23 @@ impl Parser {
             size: 0,
         };
         let mut parameters_opening_position = Position::missing();
-        let mut parameters_comma_positions = TempVector::new(&mut self.scratch_position);
+        let mut guard = self.scratch_guard::<ScratchPosition>();
+        let parameters_comma_positions = guard.mark();
+        let p = guard.parser();
         let mut parameters_closing_position = Position::missing();
 
-        if self.lexer.current().r#type == Type::Less {
+        if p.lexer.current().r#type == Type::Less {
             has_parameters = true;
-            parameters = self.parse_type_params(
+            parameters = p.parse_type_params(
                 Some(&mut parameters_opening_position),
-                Some(&mut parameters_comma_positions),
+                Some(parameters_comma_positions),
                 Some(&mut parameters_closing_position),
             )?;
         }
 
-        let end = *self.lexer.previous_location();
+        let end = *p.lexer.previous_location();
 
-        let node = self.alloc(AstTypeReference::new(
+        let node = p.alloc(AstTypeReference::new(
             Location::new(start.begin, end.end),
             prefix,
             name.name,
@@ -115,16 +117,14 @@ impl Parser {
             parameters,
             prefix_local,
         )) as *mut AstType;
-        let cst_node = {
-            let __alloc_val = CstTypeReference::new(
-                prefix_point_position,
-                parameters_opening_position,
-                self.copy_temp_vector_t(&parameters_comma_positions),
-                parameters_closing_position,
-            );
-            self.alloc(__alloc_val)
-        };
-        self.cst_node_map
+        let copied_commas = p.copy_scratch(parameters_comma_positions);
+        let cst_node = p.alloc(CstTypeReference::new(
+            prefix_point_position,
+            parameters_opening_position,
+            copied_commas,
+            parameters_closing_position,
+        ));
+        p.cst_node_map
             .try_insert(node as *mut AstNode, cst_node as *mut CstNode);
         Ok(AstTypeOrPack {
             r#type: node,
@@ -245,7 +245,7 @@ impl Parser {
                     type_pack: core::ptr::null_mut(),
                 });
             } else {
-                let attributes = Parser::parse_attributes(self, core::ptr::null_mut())?;
+                let attributes = Parser::parse_attributes(self, false)?;
                 return self.parse_function_type(allow_pack, &attributes);
             }
         } else if ty == Type::ReservedNil {
