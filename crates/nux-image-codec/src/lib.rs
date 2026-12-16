@@ -63,6 +63,7 @@ impl ImageAdmissionPolicy {
         max_decoded_bytes: MAX_DECODED_IMAGE_BYTES,
     };
 
+    #[cfg(any(not(target_vendor = "apple"), feature = "admission"))]
     fn admits_dimensions(self, dimensions: DecodedImageDimensions) -> bool {
         dimensions.width <= self.max_dimension
             && dimensions.height <= self.max_dimension
@@ -504,6 +505,7 @@ pub fn validate_encoded_image_with_policy(
 
 #[cfg(all(target_vendor = "apple", feature = "admission"))]
 fn validate_strict_stream_apple(data: &[u8], expected: DecodedImageDimensions) -> Option<()> {
+    const MAX_ADMISSION_ANIMATION_FRAMES: u32 = 1_024;
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         let decoder = png_decoder(data);
         let mut reader = decoder.read_info().ok()?;
@@ -518,12 +520,33 @@ fn validate_strict_stream_apple(data: &[u8], expected: DecodedImageDimensions) -
         if output_buffer_size > MAX_DECODED_IMAGE_BYTES {
             return None;
         }
-        let mut rows = 0u32;
-        while reader.next_interlaced_row().ok()?.is_some() {
-            rows = rows.checked_add(1)?;
-        }
-        if !interlaced && rows != height {
-            return None;
+        let mut frame_index = 0u32;
+        loop {
+            let expected_rows = if frame_index == 0 {
+                height
+            } else {
+                reader.info().frame_control.as_ref()?.height
+            };
+            let mut rows = 0u32;
+            while reader.next_interlaced_row().ok()?.is_some() {
+                rows = rows.checked_add(1)?;
+            }
+            if !interlaced && rows != expected_rows {
+                return None;
+            }
+            if reader.info().animation_control().is_none() {
+                break;
+            }
+            match reader.next_frame_info() {
+                Ok(_) => {
+                    frame_index = frame_index.checked_add(1)?;
+                    if frame_index >= MAX_ADMISSION_ANIMATION_FRAMES {
+                        return None;
+                    }
+                }
+                Err(png::DecodingError::Parameter(_)) => break,
+                Err(_) => return None,
+            }
         }
         reader.finish().ok()?;
         Some(())
@@ -549,7 +572,17 @@ fn validate_strict_stream_apple(data: &[u8], expected: DecodedImageDimensions) -
             return None;
         }
         let mut decoded = zeroed_buffer(output_buffer_size)?;
-        decoder.read_image(&mut decoded).ok()?;
+        if decoder.is_animated() {
+            let num_frames = decoder.num_frames();
+            if num_frames == 0 || num_frames > MAX_ADMISSION_ANIMATION_FRAMES {
+                return None;
+            }
+            for _ in 0..num_frames {
+                decoder.read_frame(&mut decoded).ok()?;
+            }
+        } else {
+            decoder.read_image(&mut decoded).ok()?;
+        }
         Some(())
     } else {
         None
@@ -1802,5 +1835,101 @@ mod tests {
         ];
         let decoded = super::decode_apple_bitmap(GIF_1X1).expect("GIF decodes via ImageIO");
         assert_eq!((decoded.width, decoded.height), (1, 1));
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_admission_rejects_corrupt_subsequent_animation_frames() {
+        fn png_chunk(chunk_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut crc = 0xffff_ffff_u32;
+            for &byte in chunk_type.iter().chain(payload.iter()) {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = 0u32.wrapping_sub(crc & 1);
+                    crc = (crc >> 1) ^ (0xedb8_8320_u32 & mask);
+                }
+            }
+            let crc = !crc;
+            let mut out = Vec::with_capacity(12 + payload.len());
+            out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(chunk_type);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&crc.to_be_bytes());
+            out
+        }
+
+        // Two-frame APNG: valid 1x1 frame 0 + second frame with valid chunk CRC but corrupt zlib fdAT.
+        let mut base_png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut base_png, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .expect("PNG header")
+            .write_image_data(&[255, 0, 0, 255])
+            .expect("PNG data");
+        // Extract IHDR (bytes 8..33) and IDAT (bytes 33..len-12).
+        let ihdr = &base_png[8..33];
+        let idat = &base_png[33..base_png.len() - 12];
+        let mut apng = Vec::new();
+        apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        apng.extend_from_slice(ihdr);
+        // acTL: num_frames=2, num_plays=0
+        apng.extend_from_slice(&png_chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]));
+        // fcTL for frame 0 (seq=0, 1x1 at 0,0)
+        let mut fctl0 = [0u8; 26];
+        fctl0[4..8].copy_from_slice(&1u32.to_be_bytes());
+        fctl0[8..12].copy_from_slice(&1u32.to_be_bytes());
+        apng.extend_from_slice(&png_chunk(b"fcTL", &fctl0));
+        apng.extend_from_slice(idat);
+        // fcTL for frame 1 (seq=1, 1x1 at 0,0)
+        let mut fctl1 = fctl0;
+        fctl1[0..4].copy_from_slice(&1u32.to_be_bytes());
+        apng.extend_from_slice(&png_chunk(b"fcTL", &fctl1));
+        // fdAT for frame 1 (seq=2 + corrupt zlib stream, valid chunk CRC)
+        apng.extend_from_slice(&png_chunk(b"fdAT", &[0, 0, 0, 2, 0xde, 0xad, 0xbe, 0xef]));
+        apng.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert_eq!(validate_encoded_image(&apng), None);
+
+        // Two-frame animated WebP: valid 1x1 lossless frame 0 + invalid second VP8L frame.
+        let mut single_webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut single_webp)
+            .encode(&[255, 0, 0, 255], 1, 1, image_webp::ColorType::Rgba8)
+            .expect("WebP encodes");
+        let valid_vp8l_chunk = &single_webp[12..];
+        let mut anmf0 = Vec::new();
+        anmf0.extend_from_slice(&[0u8; 16]); // x=0,y=0,w-1=0,h-1=0,dur=0,flags=0
+        anmf0.extend_from_slice(valid_vp8l_chunk);
+        let mut anmf1 = Vec::new();
+        anmf1.extend_from_slice(&[0u8; 16]);
+        anmf1.extend_from_slice(b"VP8L");
+        anmf1.extend_from_slice(&5u32.to_le_bytes());
+        anmf1.extend_from_slice(&[0x2f, 0, 0, 0, 0, 0]); // header-only invalid VP8L
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.extend_from_slice(&[0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // alpha + animation, 1x1
+        body.extend_from_slice(b"ANIM");
+        body.extend_from_slice(&6u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 6]);
+        body.extend_from_slice(b"ANMF");
+        body.extend_from_slice(&u32::try_from(anmf0.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(&anmf0);
+        if anmf0.len() % 2 == 1 {
+            body.push(0);
+        }
+        body.extend_from_slice(b"ANMF");
+        body.extend_from_slice(&u32::try_from(anmf1.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(&anmf1);
+        if anmf1.len() % 2 == 1 {
+            body.push(0);
+        }
+        let mut anim_webp = Vec::new();
+        anim_webp.extend_from_slice(b"RIFF");
+        anim_webp.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+        anim_webp.extend_from_slice(&body);
+        assert_eq!(validate_encoded_image(&anim_webp), None);
     }
 }
