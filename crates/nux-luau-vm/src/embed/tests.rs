@@ -3037,3 +3037,271 @@ fn fast_native_calls_enforce_max_stack_slots_and_protected_results() -> TestResu
 
     Ok(())
 }
+
+#[test]
+fn safepoint_runs_after_protected_and_coroutine_returns() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+    let insn_ad = |o: u8, a: u8, d: i16| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(d as u16) << 16)
+    };
+
+    // Pure-Lua recursion (`maxstack = 16`, 0 heap allocations) that grows the
+    // running thread's stack across `n` frames so external stack bytes cross
+    // GC memory pressure without hitting any allocating opcode's safepoint.
+    // fn recurse(self_fn, n):
+    //   if n <= 0 then return 1 end
+    //   return self_fn(self_fn, n - 1)
+    let mut rec_k = vec![crate::bytecode::tag::CONSTANT_NUMBER];
+    rec_k.extend_from_slice(&0.0f64.to_le_bytes());
+    rec_k.push(crate::bytecode::tag::CONSTANT_NUMBER);
+    rec_k.extend_from_slice(&1.0f64.to_le_bytes());
+    let recurse_bc = v3_chunk(
+        &[],
+        16,
+        2,
+        &[
+            insn_ad(op::LOADK, 2, 0),      // r2 = 0
+            insn_ad(op::JUMPIFLE, 1, 5),   // if r1 <= r2 goto base_case (pc + 1 + 5 = 7)
+            2,                             // aux: r2
+            insn_abc(op::MOVE, 3, 0, 0),   // r3 = self_fn
+            insn_abc(op::MOVE, 4, 0, 0),   // r4 = self_fn
+            insn_abc(op::SUBK, 5, 1, 1),   // r5 = n - 1
+            insn_abc(op::CALL, 3, 3, 2),   // r3 = self_fn(self_fn, n - 1)
+            insn_abc(op::RETURN, 3, 2, 0), // return r3
+            insn_ad(op::LOADK, 2, 1),      // base_case (pc 8): r2 = 1
+            insn_abc(op::RETURN, 2, 2, 0),
+        ],
+        &rec_k,
+        2,
+    );
+    let handler_bc = v3_chunk(&[], 2, 1, &[insn_abc(op::RETURN, 0, 2, 0)], &[], 0);
+
+    // 1. `pcall(recurse, recurse, 100)` followed immediately by a 64 KiB `NEWTABLE`.
+    {
+        let mut vm = Vm::new()?;
+        let pcall_fn: Function = vm.globals()?.get(&mut vm, "pcall")?;
+        let recurse = vm.load(b"rec_pcall", &recurse_bc)?;
+        // driver(pcall_fn, recurse):
+        //   pcall_fn(recurse, recurse, 100)
+        //   local t = NEWTABLE(4096, 0) -- 64 KiB
+        //   return 1
+        let driver = vm.load(
+            b"drv_pcall",
+            &v3_chunk(
+                &[],
+                8,
+                2,
+                &[
+                    insn_abc(op::MOVE, 2, 0, 0),
+                    insn_abc(op::MOVE, 3, 1, 0),
+                    insn_abc(op::MOVE, 4, 1, 0),
+                    insn_ad(op::LOADN, 5, 100),
+                    insn_abc(op::CALL, 2, 4, 2),
+                    insn_abc(op::NEWTABLE, 6, 0, 0),
+                    4096, // aux: 4096 array slots = 64 KiB
+                    insn_ad(op::LOADN, 7, 1),
+                    insn_abc(op::RETURN, 7, 2, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let _ = vm.full_gc();
+        let live = vm.used_memory();
+        // Drop a 48 KiB garbage table (below 64 KiB pressure threshold for
+        // `live + 128 KiB` limit; stack growth inside `pcall` pushes `used`
+        // over pressure, and the safepoint on `pcall` return collects it).
+        check(
+            vm.core.heap.new_table(3072, 0).is_ok(),
+            "allocate 48 KiB temporary garbage table",
+        )?;
+        vm.set_memory_limit(Some(live.saturating_add(128 * 1024)));
+        let res: f64 = driver.call(&mut vm, (&pcall_fn, &recurse))?;
+        check(
+            res == 1.0,
+            "safepoint after pcall must collect garbage before next allocation",
+        )?;
+    }
+
+    // 2. `xpcall(recurse, handler, recurse, 100)` followed by a 64 KiB `NEWTABLE`.
+    {
+        let mut vm = Vm::new()?;
+        let xpcall_fn: Function = vm.globals()?.get(&mut vm, "xpcall")?;
+        let recurse = vm.load(b"rec_xpcall", &recurse_bc)?;
+        let handler = vm.load(b"hdl_xpcall", &handler_bc)?;
+        let driver = vm.load(
+            b"drv_xpcall",
+            &v3_chunk(
+                &[],
+                10,
+                3,
+                &[
+                    insn_abc(op::MOVE, 3, 0, 0), // xpcall
+                    insn_abc(op::MOVE, 4, 1, 0), // recurse
+                    insn_abc(op::MOVE, 5, 2, 0), // handler
+                    insn_abc(op::MOVE, 6, 1, 0), // recurse
+                    insn_ad(op::LOADN, 7, 100),  // 100
+                    insn_abc(op::CALL, 3, 5, 2),
+                    insn_abc(op::NEWTABLE, 8, 0, 0),
+                    4096, // 64 KiB
+                    insn_ad(op::LOADN, 9, 1),
+                    insn_abc(op::RETURN, 9, 2, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let _ = vm.full_gc();
+        let live = vm.used_memory();
+        check(
+            vm.core.heap.new_table(3072, 0).is_ok(),
+            "allocate 48 KiB temporary garbage table",
+        )?;
+        vm.set_memory_limit(Some(live.saturating_add(128 * 1024)));
+        let res: f64 = driver.call(&mut vm, (&xpcall_fn, &recurse, &handler))?;
+        check(
+            res == 1.0,
+            "safepoint after xpcall must collect garbage before next allocation",
+        )?;
+    }
+
+    // 3. Fast `coroutine.yield` (`enter_co_yield`) after stack growth inside
+    //    the coroutine, followed by a 64 KiB `NEWTABLE` on the resumer.
+    {
+        let mut vm = Vm::new()?;
+        let co_lib: Table = vm.globals()?.get(&mut vm, "coroutine")?;
+        let co_create: Function = co_lib.get(&mut vm, "create")?;
+        let co_resume: Function = co_lib.get(&mut vm, "resume")?;
+        let co_yield: Function = co_lib.get(&mut vm, "yield")?;
+        let recurse = vm.load(b"rec_yield", &recurse_bc)?;
+        // co_body(recurse, yield_fn):
+        //   recurse(recurse, 100)
+        //   yield_fn(1)
+        let co_body = vm.load(
+            b"co_yield_body",
+            &v3_chunk(
+                &[],
+                8,
+                2,
+                &[
+                    insn_abc(op::MOVE, 2, 0, 0),
+                    insn_abc(op::MOVE, 3, 0, 0),
+                    insn_ad(op::LOADN, 4, 100),
+                    insn_abc(op::CALL, 2, 3, 2),
+                    insn_abc(op::MOVE, 2, 1, 0),
+                    insn_ad(op::LOADN, 3, 1),
+                    insn_abc(op::CALL, 2, 2, 1),
+                    insn_abc(op::RETURN, 0, 1, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let co: Value = co_create.call(&mut vm, &co_body)?;
+        // driver(resume_fn, co, recurse, yield_fn):
+        //   resume_fn(co, recurse, yield_fn)
+        //   local t = NEWTABLE(4096, 0) -- 64 KiB
+        //   return 1
+        let driver = vm.load(
+            b"drv_yield",
+            &v3_chunk(
+                &[],
+                10,
+                4,
+                &[
+                    insn_abc(op::MOVE, 4, 0, 0),
+                    insn_abc(op::MOVE, 5, 1, 0),
+                    insn_abc(op::MOVE, 6, 2, 0),
+                    insn_abc(op::MOVE, 7, 3, 0),
+                    insn_abc(op::CALL, 4, 4, 2),
+                    insn_abc(op::NEWTABLE, 8, 0, 0),
+                    4096, // 64 KiB
+                    insn_ad(op::LOADN, 9, 1),
+                    insn_abc(op::RETURN, 9, 2, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let _ = vm.full_gc();
+        let live = vm.used_memory();
+        check(
+            vm.core.heap.new_table(3072, 0).is_ok(),
+            "allocate 48 KiB temporary garbage table",
+        )?;
+        vm.set_memory_limit(Some(live.saturating_add(128 * 1024)));
+        let res: f64 = driver.call(&mut vm, (&co_resume, &co, &recurse, &co_yield))?;
+        check(
+            res == 1.0,
+            "safepoint after fast coroutine.yield must collect garbage before next allocation",
+        )?;
+    }
+
+    // 4. Coroutine finish (`finish_thread_step`) returning to `coroutine.resume`,
+    //    followed immediately by a 64 KiB `NEWTABLE` on the resumer.
+    {
+        let mut vm = Vm::new()?;
+        let co_lib: Table = vm.globals()?.get(&mut vm, "coroutine")?;
+        let co_create: Function = co_lib.get(&mut vm, "create")?;
+        let co_resume: Function = co_lib.get(&mut vm, "resume")?;
+        let recurse = vm.load(b"rec_finish", &recurse_bc)?;
+        let co_body = vm.load(
+            b"co_finish_body",
+            &v3_chunk(
+                &[],
+                6,
+                1,
+                &[
+                    insn_abc(op::MOVE, 1, 0, 0),
+                    insn_abc(op::MOVE, 2, 0, 0),
+                    insn_ad(op::LOADN, 3, 20),
+                    insn_abc(op::CALL, 1, 3, 2),
+                    insn_abc(op::RETURN, 1, 2, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let co: Value = co_create.call(&mut vm, &co_body)?;
+        let driver = vm.load(
+            b"drv_finish",
+            &v3_chunk(
+                &[],
+                8,
+                3,
+                &[
+                    insn_abc(op::MOVE, 3, 0, 0),
+                    insn_abc(op::MOVE, 4, 1, 0),
+                    insn_abc(op::MOVE, 5, 2, 0),
+                    insn_abc(op::CALL, 3, 3, 2),
+                    insn_abc(op::NEWTABLE, 6, 0, 0),
+                    4096, // 64 KiB
+                    insn_ad(op::LOADN, 7, 1),
+                    insn_abc(op::RETURN, 7, 2, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let _ = vm.full_gc();
+        let live = vm.used_memory();
+        // 56 KiB garbage table crosses pressure (`56 > 50`) for a `live + 100 KiB`
+        // limit; `finish_thread_step` must run its safepoint so the 64 KiB
+        // allocation fits (`64 <= 100`) instead of overflowing (`56 + 64 > 100`).
+        check(
+            vm.core.heap.new_table(3584, 0).is_ok(),
+            "allocate 56 KiB temporary garbage table",
+        )?;
+        vm.set_memory_limit(Some(live.saturating_add(100 * 1024)));
+        let res: f64 = driver.call(&mut vm, (&co_resume, &co, &recurse))?;
+        check(
+            res == 1.0,
+            "safepoint after coroutine finish must collect garbage before next allocation",
+        )?;
+    }
+
+    Ok(())
+}

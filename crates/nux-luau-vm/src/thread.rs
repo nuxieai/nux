@@ -930,6 +930,7 @@ impl Core {
         mem::swap(&mut co_thread.exec, exec);
         mem::swap(exec, &mut resumer_thread.exec);
         *current = resumer;
+        self.safepoint();
         Some((resumer_lua, resumer_lua.savedpc()))
     }
 
@@ -999,6 +1000,7 @@ impl Core {
             } else {
                 self.finish_true_results(res_func, at, count, done.nresults())?;
             }
+            self.safepoint();
             return Ok(ThreadFinish::Popped(done, pending));
         }
         self.ready_requester(Outcome::Ok).map(ThreadFinish::Flow)
