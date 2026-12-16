@@ -20,7 +20,9 @@ impl ValueVisitor {
             // C++ `variables[lv->local].written = true`: operator[] creates the entry
             // if it doesn't exist, so use get_or_insert (find_mut would miss new keys,
             // e.g. a numeric for-loop variable assigned inside its body).
-            self.variables.get_or_insert(local_ptr).written = true;
+            if let Some(var) = self.variables.get_or_insert(local_ptr) {
+                var.written = true;
+            }
             return;
         }
 
@@ -29,7 +31,7 @@ impl ValueVisitor {
             let name = unsafe { (*global).name };
             // C++ `globals[gv->name] = Global::Written`: operator[] overwrites; try_insert
             // would leave an existing Default entry unchanged.
-            *self.globals.get_or_insert(name) = Global::Written;
+            self.globals.set(name, Global::Written);
             return;
         }
 

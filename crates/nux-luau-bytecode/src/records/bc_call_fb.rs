@@ -29,7 +29,7 @@ impl<'a, T> BcCallFB<'a, T> {
         self.base.slice_inputs(Self::K_PARAM_START_INPUT)
     }
 
-    pub fn param_count(&mut self) -> i32 {
+    pub fn param_count(&mut self) -> Option<i32> {
         self.base.int_imm_input(0)
     }
 
@@ -37,7 +37,7 @@ impl<'a, T> BcCallFB<'a, T> {
         self.base.set_imm_input(0, value as i32);
     }
 
-    pub fn return_count(&mut self) -> i32 {
+    pub fn return_count(&mut self) -> Option<i32> {
         self.base.int_imm_input(1)
     }
 
@@ -45,7 +45,7 @@ impl<'a, T> BcCallFB<'a, T> {
         self.base.set_imm_input(1, value as i32);
     }
 
-    pub fn fb_slot(&mut self) -> i32 {
+    pub fn fb_slot(&mut self) -> Option<i32> {
         self.base.int_imm_input(2)
     }
 

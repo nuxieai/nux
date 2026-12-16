@@ -15,7 +15,9 @@ impl ValueVisitor {
             for i in 0..args.size {
                 let arg = *args.data.add(i);
                 if !arg.is_null() {
-                    self.variables.get_or_insert(arg).init = core::ptr::null_mut();
+                    if let Some(var) = self.variables.get_or_insert(arg) {
+                        var.init = core::ptr::null_mut();
+                    }
                 }
             }
         }

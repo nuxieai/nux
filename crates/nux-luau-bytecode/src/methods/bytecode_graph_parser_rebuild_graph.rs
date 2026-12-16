@@ -142,15 +142,17 @@ impl<'a> BytecodeGraphParser<'a> {
                 0
             };
             let node_op = self.func.add_inst();
-            self.func
-                .block_op(self.current_block)
-                .append_instruction(node_op);
-            let node = node_op;
-            self.func.inst_op(node_op).block = self.current_block;
-            if let Some(&line) = lines.get(i as usize) {
-                self.func.inst_op(node_op).line = line;
+            if let Some(block) = self.func.block_op(self.current_block) {
+                block.append_instruction(node_op);
             }
-            self.func.inst_op(node_op).op = op;
+            let node = node_op;
+            if let Some(inst) = self.func.inst_op(node_op) {
+                inst.block = self.current_block;
+                if let Some(&line) = lines.get(i as usize) {
+                    inst.line = line;
+                }
+                inst.op = op;
+            }
 
             if let Some(pc_slot) = pcs.get_mut(i as usize) {
                 *pc_slot = node_op.index;
@@ -163,7 +165,9 @@ impl<'a> BytecodeGraphParser<'a> {
                               aux: u32,
                               node_op: BcOp| {
                 let node = node_op;
-                parser.func.inst_op(node_op).op = op;
+                if let Some(inst) = parser.func.inst_op(node_op) {
+                    inst.op = op;
+                }
                 match op {
                     LuauOpcode::LOP_JUMPXEQKNIL => {
                         parser.add_vm_reg_input(node, LUAU_INSN_A(insn) as u8);

@@ -13,14 +13,14 @@ use crate::records::dense_hash_map::DenseHashMap;
 fn overwriting_an_existing_field_when_full_shouldnt_rehash() {
     let mut m: DenseHashMap<i32, i32> = DenseHashMap::new(-1);
     for i in 0..12 {
-        *m.get_or_insert(i) = i;
+        m.set(i, i);
     }
     assert_eq!(m.size(), 12);
 
     let keys: Vec<i32> = m.iter().map(|(k, _)| *k).collect();
     for k in keys {
         let a = *m.find(&k).expect("key present");
-        *m.get_or_insert(k) = a + 1;
+        m.set(k, a + 1);
     }
 
     for i in 0..m.size() as i32 {
@@ -33,12 +33,12 @@ fn overwriting_an_existing_field_when_full_shouldnt_rehash() {
 fn merging_another_map_and_resolve_conflicts_that_also_just_so_happens_to_rehash_while_iterating() {
     let mut m1: DenseHashMap<i32, i32> = DenseHashMap::new(-1);
     for i in 0..12 {
-        *m1.get_or_insert(i) = i;
+        m1.set(i, i);
     }
 
     let mut m2: DenseHashMap<i32, i32> = DenseHashMap::new(-1);
     for i in 8..24 {
-        *m2.get_or_insert(i) = i;
+        m2.set(i, i);
     }
 
     assert_eq!(m1.size(), 12);
@@ -49,7 +49,7 @@ fn merging_another_map_and_resolve_conflicts_that_also_just_so_happens_to_rehash
     for k in m1_keys {
         if let Some(b) = m2.find(&k).copied() {
             let a = *m1.find(&k).expect("key present");
-            *m1.get_or_insert(k) = a + b;
+            m1.set(k, a + b);
         }
     }
 
@@ -58,7 +58,7 @@ fn merging_another_map_and_resolve_conflicts_that_also_just_so_happens_to_rehash
     for k in m2_keys {
         if m1.find(&k).is_none() {
             let a = *m2.find(&k).expect("key present");
-            *m1.get_or_insert(k) = a;
+            m1.set(k, a);
         }
     }
 

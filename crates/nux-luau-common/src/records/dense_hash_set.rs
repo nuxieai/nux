@@ -48,10 +48,10 @@ where
 
     /// `insert` — inserts `key` if absent and returns a reference to the stored
     /// key. Reference: `DenseHash.h:492-496`.
-    pub fn insert(&mut self, key: K) -> &K {
+    pub fn insert(&mut self, key: K) -> Option<&K> {
         self.impl_.rehash_if_full(&key);
-        let idx = self.impl_.insert_unsafe(key);
-        self.impl_.data.get(idx).expect("inserted slot in bounds")
+        let idx = self.impl_.insert_unsafe(key)?;
+        self.impl_.data.get(idx)
     }
 
     /// `const Key* find(const Key&) const`. Reference: `DenseHash.h:498-501`.
@@ -74,13 +74,10 @@ where
     /// the hash/eq are unchanged so the slot stays valid). This exposes that
     /// mutation soundly. Not a separate C++ method; the mutable access is the
     /// faithful Rust spelling of the `const_cast` idiom.
-    pub fn insert_mut(&mut self, key: K) -> &mut K {
+    pub fn insert_mut(&mut self, key: K) -> Option<&mut K> {
         self.impl_.rehash_if_full(&key);
-        let idx = self.impl_.insert_unsafe(key);
-        self.impl_
-            .data
-            .get_mut(idx)
-            .expect("inserted slot in bounds")
+        let idx = self.impl_.insert_unsafe(key)?;
+        self.impl_.data.get_mut(idx)
     }
 
     /// Mutable analogue of `find`.

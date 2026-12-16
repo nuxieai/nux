@@ -13,7 +13,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     ) -> LuauBytecodeType {
         let ty_resolved = self.resolve_aliases_deprecated(ty);
 
-        *self.resolved_locals.get_or_insert(local) = ty_resolved;
+        self.resolved_locals.set(local, ty_resolved);
 
         let mut seen_aliases = DenseHashSet::new(AstName::new());
         let bty = crate::functions::get_type::get_type(
@@ -27,7 +27,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
         );
 
         if bty != LBC_TYPE_ANY {
-            *self.local_types.get_or_insert(local) = bty;
+            self.local_types.set(local, bty);
         }
 
         bty

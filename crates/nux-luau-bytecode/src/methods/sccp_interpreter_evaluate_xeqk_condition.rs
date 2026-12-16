@@ -43,10 +43,14 @@ impl<'a> SccpInterpreter<'a> {
                     let Some(vm) = val_const.vm_const else {
                         return ConditionState::Unknown;
                     };
-                    if self.impl_.falsey(func, &vm) && self.impl_.kind_equals(func, &vm, &nil) {
-                        return ConditionState::AlwaysTrue;
-                    }
-                    if !self.impl_.kind_equals(func, &vm, &nil) {
+                    let Some(is_nil_kind) = self.impl_.kind_equals(func, &vm, &nil) else {
+                        return ConditionState::Unknown;
+                    };
+                    if is_nil_kind {
+                        if self.impl_.falsey(func, &vm) == Some(true) {
+                            return ConditionState::AlwaysTrue;
+                        }
+                    } else {
                         return ConditionState::AlwaysFalse;
                     }
                 } else if val_const.kind == Constness::ImmConstant {

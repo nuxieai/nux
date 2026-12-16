@@ -204,7 +204,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     // to the local as an upvalue), but that means the local's debugpc is
                     // an instruction before its value is established; fix it up afterwards.
                     let debugpc = self.bytecode.get_debug_pc();
-                    self.locals.get_or_insert((*stat).name).debugpc = debugpc;
+                    if let Some(local) = self.locals.get_or_insert((*stat).name) {
+                        local.debugpc = debugpc;
+                    }
                 }
                 return Ok(());
             }

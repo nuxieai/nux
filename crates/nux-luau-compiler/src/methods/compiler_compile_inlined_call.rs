@@ -186,7 +186,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     }
                 }
             } else {
-                *self.locstants.get_or_insert(arg.local) = arg.value;
+                self.locstants.set(arg.local, arg.value);
             }
         }
 
@@ -211,10 +211,14 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             let entries: Vec<(*mut AstExprCall, i32)> =
                 self.inline_builtins.iter().map(|(k, v)| (*k, *v)).collect();
             for (call_expr, bfid) in entries {
-                let builtin = *self.builtins.get_or_insert(call_expr);
+                let builtin = self
+                    .builtins
+                    .get_or_insert(call_expr)
+                    .copied()
+                    .unwrap_or_default();
                 if bfid != builtin {
-                    *self.inline_builtins_backup.get_or_insert(call_expr) = builtin;
-                    *self.builtins.get_or_insert(call_expr) = bfid;
+                    self.inline_builtins_backup.set(call_expr, builtin);
+                    self.builtins.set(call_expr, bfid);
                 }
             }
             self.inline_builtins.clear();
@@ -292,7 +296,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 .map(|(k, v)| (*k, *v))
                 .collect();
             for (call_expr, bfid) in entries {
-                *self.builtins.get_or_insert(call_expr) = bfid;
+                self.builtins.set(call_expr, bfid);
             }
             self.inline_builtins_backup.clear();
         }

@@ -111,9 +111,10 @@ impl<'a> CallInliner<'a> {
                 .is_some_and(|inst| inst.op == LuauOpcode::LOP_CALLFB)
             {
                 let mut fb_call = BcCallFB::<VmConst>::from(self.caller, caller_insn_op);
-                let fb_slot = fb_call.fb_slot();
-                if fb_slot != -1 {
-                    fb_call.set_fb_slot((fb_slot as u32).wrapping_add(self.caller_fb_vec_size));
+                if let Some(fb_slot) = fb_call.fb_slot() {
+                    if fb_slot != -1 {
+                        fb_call.set_fb_slot((fb_slot as u32).wrapping_add(self.caller_fb_vec_size));
+                    }
                 }
             }
         }

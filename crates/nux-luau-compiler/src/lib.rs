@@ -1,3 +1,15 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
 #![allow(
     clippy::approx_constant,
     clippy::not_unsafe_ptr_arg_deref,

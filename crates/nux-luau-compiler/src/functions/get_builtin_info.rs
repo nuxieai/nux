@@ -1,13 +1,18 @@
 use crate::records::builtin_info::BuiltinInfo;
 use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction;
-use nux_luau_common::macros::luau_unreachable::LUAU_UNREACHABLE;
+use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 pub(crate) fn get_builtin_info(bfid: i32) -> BuiltinInfo {
     let Some(builtin) = u8::try_from(bfid)
         .ok()
         .and_then(LuauBuiltinFunction::from_u8)
     else {
-        LUAU_UNREACHABLE!();
+        LUAU_ASSERT!(false, "invalid builtin function id");
+        return BuiltinInfo {
+            params: -1,
+            results: -1,
+            flags: 0,
+        };
     };
     #[allow(non_upper_case_globals)]
     match builtin {
@@ -486,7 +491,12 @@ pub(crate) fn get_builtin_info(bfid: i32) -> BuiltinInfo {
         },
 
         _ => {
-            LUAU_UNREACHABLE!();
+            LUAU_ASSERT!(false, "unhandled builtin function id");
+            BuiltinInfo {
+                params: -1,
+                results: -1,
+                flags: 0,
+            }
         }
     }
 }

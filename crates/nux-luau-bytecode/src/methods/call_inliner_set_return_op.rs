@@ -26,7 +26,11 @@ impl<'a> CallInliner<'a> {
                 *slot = phi_op;
             }
         } else {
-            let exists = self.caller.phi(existing).operator_deref().ops.contains(&op);
+            let exists = self
+                .caller
+                .phi(existing)
+                .operator_deref()
+                .is_some_and(|phi| phi.ops.contains(&op));
             if !exists {
                 self.caller.add_use_phi(existing, op);
             }

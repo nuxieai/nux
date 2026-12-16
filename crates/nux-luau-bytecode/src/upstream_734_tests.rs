@@ -87,7 +87,10 @@ fn sccp_incompatible_immediate_comparison_matches_upstream_zero() {
         kind: BcImmKind::Int,
         value: BcImmValue::Int(1),
     };
-    assert_eq!(implementation.cmp_bc_imm(&graph, &value, &immediate), 0);
+    assert_eq!(
+        implementation.cmp_bc_imm(&graph, &value, &immediate),
+        Some(0)
+    );
 }
 
 #[test]

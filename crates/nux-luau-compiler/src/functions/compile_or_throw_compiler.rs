@@ -216,8 +216,8 @@ fn compile_or_throw_inner(
         for ud_name in options.userdata_types.iter() {
             let name = lookup_ast_name(compiler.names, ud_name);
             if !name.value.is_null() {
-                *compiler.userdata_types.get_or_insert(name) =
-                    compiler.bytecode.add_userdata_type(ud_name) as u8;
+                let tag = compiler.bytecode.add_userdata_type(ud_name) as u8;
+                compiler.userdata_types.set(name, tag);
             }
         }
 

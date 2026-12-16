@@ -48,8 +48,8 @@ fn forward_queue_test_no_initial_capacity() {
     assert_eq!(queue.size(), 10);
     assert!(queue.capacity() >= 10);
     for j in 0..10 {
-        assert_eq!(*queue.front(), j);
-        assert_eq!(*queue.back(), 9);
+        assert_eq!(*queue.front().expect("non-empty"), j);
+        assert_eq!(*queue.back().expect("non-empty"), 9);
         assert!(!queue.empty());
         queue.pop_front();
     }
@@ -66,8 +66,8 @@ fn forward_queue_test() {
     assert_eq!(queue.size(), 10);
     assert!(queue.capacity() >= 10);
     for j in 0..10 {
-        assert_eq!(*queue.front(), j);
-        assert_eq!(*queue.back(), 9);
+        assert_eq!(*queue.front().expect("non-empty"), j);
+        assert_eq!(*queue.back().expect("non-empty"), 9);
         queue.pop_front();
     }
 }
@@ -79,8 +79,8 @@ fn forward_queue_test_initializer_list() {
     assert_eq!(queue.size(), 10);
     assert!(queue.capacity() >= 10);
     for j in 0..10 {
-        assert_eq!(*queue.front(), j);
-        assert_eq!(*queue.back(), 9);
+        assert_eq!(*queue.front().expect("non-empty"), j);
+        assert_eq!(*queue.back().expect("non-empty"), 9);
         queue.pop_front();
     }
 }
@@ -95,8 +95,8 @@ fn reverse_queue_test() {
     assert_eq!(queue.size(), 10);
     assert!(queue.capacity() >= 10);
     for j in 0..10 {
-        assert_eq!(*queue.front(), 9);
-        assert_eq!(*queue.back(), j);
+        assert_eq!(*queue.front().expect("non-empty"), 9);
+        assert_eq!(*queue.back().expect("non-empty"), j);
         queue.pop_back();
     }
 }
@@ -110,8 +110,8 @@ fn random_access_queue_test() {
     }
     assert_eq!(queue.size(), 10);
     for j in 0..10usize {
-        assert_eq!(*queue.at(j), j as i32);
-        assert_eq!(*queue.operator_index(j), j as i32);
+        assert_eq!(*queue.at(j).expect("in bounds"), j as i32);
+        assert_eq!(*queue.operator_index(j).expect("in bounds"), j as i32);
     }
 }
 
@@ -124,7 +124,7 @@ fn clear_works_on_queue() {
     }
     assert_eq!(queue.size(), 10);
     for j in 0..10usize {
-        assert_eq!(*queue.operator_index(j), j as i32);
+        assert_eq!(*queue.operator_index(j).expect("in bounds"), j as i32);
     }
     queue.clear();
     assert!(queue.empty());
@@ -141,8 +141,8 @@ fn pop_front_at_end() {
     }
     assert_eq!(queue.size(), 10);
     for j in 0..10 {
-        assert_eq!(*queue.front(), j);
-        assert_eq!(*queue.back(), 9);
+        assert_eq!(*queue.front().expect("non-empty"), j);
+        assert_eq!(*queue.back().expect("non-empty"), 9);
         queue.pop_front();
     }
 }
@@ -157,8 +157,8 @@ fn pop_back_at_front() {
     }
     assert_eq!(queue.size(), 10);
     for j in 0..10 {
-        assert_eq!(*queue.front(), 9);
-        assert_eq!(*queue.back(), j);
+        assert_eq!(*queue.front().expect("non-empty"), 9);
+        assert_eq!(*queue.back().expect("non-empty"), j);
         queue.pop_back();
     }
 }
@@ -187,7 +187,7 @@ fn queue_is_not_contiguous() {
     assert!(queue.capacity() >= 10);
     assert!(!queue.is_contiguous());
     for j in 0..10usize {
-        assert_eq!(*queue.operator_index(j), j as i32);
+        assert_eq!(*queue.operator_index(j).expect("in bounds"), j as i32);
     }
 }
 
@@ -204,13 +204,13 @@ fn shrink_to_fit_works() {
     assert!(queue.capacity() >= 10);
     assert!(!queue.is_contiguous());
     for j in 0..10usize {
-        assert_eq!(*queue.operator_index(j), j as i32);
+        assert_eq!(*queue.operator_index(j).expect("in bounds"), j as i32);
     }
     queue.shrink_to_fit();
     assert!(queue.is_contiguous());
     assert!(queue.capacity() >= queue.size());
     for j in 0..10usize {
-        assert_eq!(*queue.operator_index(j), j as i32);
+        assert_eq!(*queue.operator_index(j).expect("in bounds"), j as i32);
     }
 }
 
@@ -226,8 +226,8 @@ fn string_queue_test_no_initial_capacity() {
         assert_eq!(queue.size(), 10);
         assert!(queue.capacity() >= 10);
         for j in 0..10 {
-            assert_eq!(*queue.front(), ts[j]);
-            assert_eq!(*queue.back(), ts[9]);
+            assert_eq!(*queue.front().expect("non-empty"), ts[j]);
+            assert_eq!(*queue.back().expect("non-empty"), ts[9]);
             queue.pop_front();
         }
     }
@@ -244,8 +244,8 @@ fn string_queue_test() {
         assert_eq!(queue.size(), 10);
         assert!(queue.capacity() >= 10);
         for j in 0..10 {
-            assert_eq!(*queue.front(), ts[j]);
-            assert_eq!(*queue.back(), ts[9]);
+            assert_eq!(*queue.front().expect("non-empty"), ts[j]);
+            assert_eq!(*queue.back().expect("non-empty"), ts[9]);
             queue.pop_front();
         }
     }
@@ -258,8 +258,8 @@ fn string_queue_test_initializer_list() {
         assert_eq!(queue.size(), 10);
         assert!(queue.capacity() >= 10);
         for j in 0..10 {
-            assert_eq!(*queue.front(), ts[j]);
-            assert_eq!(*queue.back(), ts[9]);
+            assert_eq!(*queue.front().expect("non-empty"), ts[j]);
+            assert_eq!(*queue.back().expect("non-empty"), ts[9]);
             queue.pop_front();
         }
     }
@@ -276,8 +276,8 @@ fn reverse_string_queue_test() {
         assert_eq!(queue.size(), 10);
         assert!(queue.capacity() >= 10);
         for j in 0..10 {
-            assert_eq!(*queue.front(), ts[9]);
-            assert_eq!(*queue.back(), ts[j]);
+            assert_eq!(*queue.front().expect("non-empty"), ts[9]);
+            assert_eq!(*queue.back().expect("non-empty"), ts[j]);
             queue.pop_back();
         }
     }
@@ -292,8 +292,8 @@ fn random_access_string_queue_test() {
             queue.push_back(ts[i].clone());
         }
         for j in 0..10usize {
-            assert_eq!(*queue.at(j), ts[j]);
-            assert_eq!(*queue.operator_index(j), ts[j]);
+            assert_eq!(*queue.at(j).expect("in bounds"), ts[j]);
+            assert_eq!(*queue.operator_index(j).expect("in bounds"), ts[j]);
         }
     }
 }
@@ -307,7 +307,7 @@ fn clear_works_on_string_queue() {
             queue.push_back(ts[i].clone());
         }
         for j in 0..10usize {
-            assert_eq!(*queue.operator_index(j), ts[j]);
+            assert_eq!(*queue.operator_index(j).expect("in bounds"), ts[j]);
         }
         queue.clear();
         assert!(queue.empty());
@@ -326,8 +326,8 @@ fn pop_front_string_at_end() {
         }
         assert_eq!(queue.size(), 10);
         for j in 0..10 {
-            assert_eq!(*queue.front(), ts[j]);
-            assert_eq!(*queue.back(), ts[9]);
+            assert_eq!(*queue.front().expect("non-empty"), ts[j]);
+            assert_eq!(*queue.back().expect("non-empty"), ts[9]);
             queue.pop_front();
         }
     }
@@ -344,8 +344,8 @@ fn pop_back_string_at_front() {
         }
         assert_eq!(queue.size(), 10);
         for j in 0..10 {
-            assert_eq!(*queue.front(), ts[9]);
-            assert_eq!(*queue.back(), ts[j]);
+            assert_eq!(*queue.front().expect("non-empty"), ts[9]);
+            assert_eq!(*queue.back().expect("non-empty"), ts[j]);
             queue.pop_back();
         }
     }
@@ -362,7 +362,7 @@ fn string_queue_is_contiguous() {
         assert!(queue.capacity() >= 10);
         assert!(queue.is_contiguous());
         for j in 0..10usize {
-            assert_eq!(*queue.operator_index(j), ts[j]);
+            assert_eq!(*queue.operator_index(j).expect("in bounds"), ts[j]);
         }
 
         let queue2 = queue.clone();
@@ -370,7 +370,7 @@ fn string_queue_is_contiguous() {
         assert!(queue2.capacity() >= 10);
         assert!(queue2.is_contiguous());
         for j in 0..10usize {
-            assert_eq!(*queue2.operator_index(j), ts[j]);
+            assert_eq!(*queue2.operator_index(j).expect("in bounds"), ts[j]);
         }
 
         let queue4 = queue2;
@@ -378,7 +378,7 @@ fn string_queue_is_contiguous() {
         assert!(queue4.capacity() >= 10);
         assert!(queue4.is_contiguous());
         for j in 0..10usize {
-            assert_eq!(*queue4.operator_index(j), ts[j]);
+            assert_eq!(*queue4.operator_index(j).expect("in bounds"), ts[j]);
         }
     }
 }
@@ -397,13 +397,13 @@ fn string_queue_is_not_contiguous() {
         assert!(queue.capacity() >= 10);
         assert!(!queue.is_contiguous());
         for j in 0..10usize {
-            assert_eq!(*queue.operator_index(j), ts[j]);
+            assert_eq!(*queue.operator_index(j).expect("in bounds"), ts[j]);
         }
 
         let queue2 = queue.clone();
         assert_eq!(queue2.size(), 10);
         for j in 0..10usize {
-            assert_eq!(*queue2.operator_index(j), ts[j]);
+            assert_eq!(*queue2.operator_index(j).expect("in bounds"), ts[j]);
         }
 
         // Move from discontiguous, then grow — must stay correct.
@@ -412,16 +412,16 @@ fn string_queue_is_not_contiguous() {
         queue4.push_back(String::from("zero"));
         queue4.push_back(String::from("?"));
         for j in 0..10usize {
-            assert_eq!(*queue4.operator_index(j), ts[j]);
+            assert_eq!(*queue4.operator_index(j).expect("in bounds"), ts[j]);
         }
-        assert_eq!(*queue4.operator_index(10), "zero");
-        assert_eq!(*queue4.operator_index(11), "?");
+        assert_eq!(*queue4.operator_index(10).expect("in bounds"), "zero");
+        assert_eq!(*queue4.operator_index(11).expect("in bounds"), "?");
 
         // Reserve from discontiguous — must stay correct.
         let mut queue5 = queue2;
         queue5.reserve(20);
         for j in 0..10usize {
-            assert_eq!(*queue5.operator_index(j), ts[j]);
+            assert_eq!(*queue5.operator_index(j).expect("in bounds"), ts[j]);
         }
     }
 }
@@ -440,13 +440,13 @@ fn shrink_to_fit_works_with_strings() {
         assert!(queue.capacity() >= 10);
         assert!(!queue.is_contiguous());
         for j in 0..10usize {
-            assert_eq!(*queue.operator_index(j), ts[j]);
+            assert_eq!(*queue.operator_index(j).expect("in bounds"), ts[j]);
         }
         queue.shrink_to_fit();
         assert!(queue.is_contiguous());
         assert!(queue.capacity() >= queue.size());
         for j in 0..10usize {
-            assert_eq!(*queue.operator_index(j), ts[j]);
+            assert_eq!(*queue.operator_index(j).expect("in bounds"), ts[j]);
         }
     }
 }
@@ -473,8 +473,26 @@ fn push_front_elements_are_destroyed_correctly() {
 #[test]
 fn emplace_back_and_front_return_mut_ref() {
     let mut queue = VecDeque::new();
-    *queue.emplace_back(3) = 4;
-    assert_eq!(*queue.back(), 4);
-    *queue.emplace_front(1) = 2;
-    assert_eq!(*queue.front(), 2);
+    *queue.emplace_back(3).expect("inserted") = 4;
+    assert_eq!(*queue.back().expect("non-empty"), 4);
+    *queue.emplace_front(1).expect("inserted") = 2;
+    assert_eq!(*queue.front().expect("non-empty"), 2);
+}
+
+#[test]
+fn empty_and_oob_accessors_return_none_without_panicking() {
+    let mut queue: VecDeque<i32> = VecDeque::new();
+    assert_eq!(queue.front(), None);
+    assert_eq!(queue.front_mut(), None);
+    assert_eq!(queue.back(), None);
+    assert_eq!(queue.back_mut(), None);
+    assert_eq!(queue.at(0), None);
+    assert_eq!(queue.at_mut(0), None);
+    assert_eq!(queue.operator_index(0), None);
+    assert_eq!(queue.operator_index_mut(0), None);
+
+    queue.push_back(42);
+    assert_eq!(queue.at(0), Some(&42));
+    assert_eq!(queue.at(1), None);
+    assert_eq!(queue.operator_index(1), None);
 }

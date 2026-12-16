@@ -106,7 +106,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         continue;
                     }
                 }
-                *last_key_val.get_or_default(key_cid) = value_cid;
+                if let Some(slot) = last_key_val.get_or_default(key_cid) {
+                    *slot = value_cid;
+                }
             }
 
             for &(key_cid, value_cid) in last_key_val.iter() {

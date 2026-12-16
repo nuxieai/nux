@@ -376,7 +376,7 @@ runtime-abort-gate:
 # Library targets only (src/); deliberately NOT tests and NOT tools/.
 # NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing flags
 # leak to dependency crates; the per-crate lints tables scope correctly.
-LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-apple-product-extension nux-project-data nux-riv-convert nux-sriv nux-video-host nux-runtime nux-capi nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
+LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-apple-product-extension nux-project-data nux-riv-convert nux-sriv nux-video-host nux-runtime nux-capi nux-luau-common nux-luau-bytecode nux-luau-ast nux-luau-compiler nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
 LINT_GATE_WARN_CRATES = nux-engine nux-model3d nux-binary nux-render-api nux-kernels nux-ore-metal nux-renderer
 
 .PHONY: lint-gate lint-gate-android

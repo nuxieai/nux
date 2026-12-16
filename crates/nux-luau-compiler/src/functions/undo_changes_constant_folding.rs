@@ -14,7 +14,7 @@ pub fn undo_changes_dense_hash_map_ast_expr_constant_expr_constant_change_log(
             }
         } else {
             let old = it.old_value;
-            *constants.get_or_insert(it.key) = old;
+            constants.set(it.key, old);
         }
     }
 }

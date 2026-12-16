@@ -523,14 +523,14 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
             // Table constants are recorded in a separate map
         } else if value.r#type != Type::Type_Unknown {
             self.log_expr_change(key, None);
-            *self.constants.get_or_insert(key) = value;
+            self.constants.set(key, value);
         } else if self.was_empty {
             // No need to clear out entries if we started with empty maps
         } else if let Some(old) = self.constants.find(&key).copied() {
             self.log_expr_change(key, Some(old));
             // C++ `old->type = Type_Unknown`: clear the STALE entry. try_insert is a no-op
             // when the key exists, so the stale constant survived across inline re-folds.
-            *self.constants.get_or_insert(key) = Constant::default();
+            self.constants.set(key, Constant::default());
         }
     }
 
@@ -539,12 +539,12 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
             // Table constants are recorded in a separate map
         } else if value.r#type != Type::Type_Unknown {
             self.log_local_change(key, None);
-            *self.locals.get_or_insert(key) = value;
+            self.locals.set(key, value);
         } else if self.was_empty {
             // No need to clear out entries if we started with empty maps
         } else if let Some(old) = self.locals.find(&key).copied() {
             self.log_local_change(key, Some(old));
-            *self.locals.get_or_insert(key) = Constant::default();
+            self.locals.set(key, Constant::default());
         }
     }
 

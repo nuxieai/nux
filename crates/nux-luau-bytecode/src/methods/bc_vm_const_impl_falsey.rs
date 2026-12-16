@@ -6,17 +6,18 @@ use crate::records::bc_op::BcOp;
 use crate::records::bc_vm_const_impl::BcVmConstImpl;
 
 impl BcVmConstImpl {
-    pub fn falsey(&self, func: &BcFunction, falsey_op: &BcOp) -> bool {
+    pub fn falsey(&self, func: &BcFunction, falsey_op: &BcOp) -> Option<bool> {
         if falsey_op.kind == BcOpKind::VmConst {
-            let vm_const = func.const_op_ref(*falsey_op);
-            return vm_const.kind == BcVmConstKind::Nil
-                || (vm_const.kind == BcVmConstKind::Boolean && !vm_const.value.as_bool());
+            let vm_const = func.const_op_ref(*falsey_op)?;
+            return Some(
+                vm_const.kind == BcVmConstKind::Nil
+                    || (vm_const.kind == BcVmConstKind::Boolean && !vm_const.value.as_bool()),
+            );
         }
         if falsey_op.kind == BcOpKind::Imm {
-            if let Some(imm) = func.immediates.get(falsey_op.index as usize) {
-                return imm.kind == BcImmKind::Boolean && !imm.value.as_bool();
-            }
+            let imm = func.immediates.get(falsey_op.index as usize)?;
+            return Some(imm.kind == BcImmKind::Boolean && !imm.value.as_bool());
         }
-        false
+        None
     }
 }

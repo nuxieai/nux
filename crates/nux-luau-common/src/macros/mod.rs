@@ -1,7 +1,6 @@
 pub mod luau_assert;
 pub mod luau_assertenabled;
 pub mod luau_big_endian;
-pub mod luau_debugbreak;
 pub mod luau_dynamic_fastflag;
 pub mod luau_dynamic_fastflagvariable;
 pub mod luau_dynamic_fastint;
@@ -35,6 +34,5 @@ pub mod luau_timetrace_argument;
 pub mod luau_timetrace_optional_tail_scope;
 pub mod luau_timetrace_scope;
 pub mod luau_unlikely;
-pub mod luau_unreachable;
 pub mod nominmax;
 pub mod win_32_lean_and_mean;

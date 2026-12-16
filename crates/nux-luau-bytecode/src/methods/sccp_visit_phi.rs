@@ -16,10 +16,15 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
             let lattice = self.state.operand_lattice(op);
             fold = lattice.merge(&fold);
         }
-        let previous = *self.state.op_constness.get_or_insert(phi_op);
+        let previous = self
+            .state
+            .op_constness
+            .get_or_insert(phi_op)
+            .copied()
+            .unwrap_or_default();
         if fold != previous {
             self.ssa_worklist.extend(uses);
         }
-        *self.state.op_constness.get_or_insert(phi_op) = fold;
+        self.state.op_constness.set(phi_op, fold);
     }
 }

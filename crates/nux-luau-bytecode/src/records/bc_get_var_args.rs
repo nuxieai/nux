@@ -25,7 +25,7 @@ impl<'a, T> BcGetVarArgs<'a, T> {
         }
     }
 
-    pub fn values_count(&mut self) -> i32 {
+    pub fn values_count(&mut self) -> Option<i32> {
         self.base.int_imm_input(1)
     }
 
@@ -36,8 +36,7 @@ impl<'a, T> BcGetVarArgs<'a, T> {
     pub fn start_reg(&self) -> Reg {
         self.base
             .operator_deref()
-            .ops
-            .get(Self::K_START_REG_INPUT as usize)
+            .and_then(|inst| inst.ops.get(Self::K_START_REG_INPUT as usize))
             .map_or(0, |op| op.index as Reg)
     }
 }

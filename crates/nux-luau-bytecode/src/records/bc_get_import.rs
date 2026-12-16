@@ -30,7 +30,7 @@ impl<'a, T> BcGetImport<'a, T> {
         self.base.get_vm_const(0)
     }
 
-    pub fn path_length(&mut self) -> i32 {
+    pub fn path_length(&mut self) -> Option<i32> {
         self.base.int_imm_input(1)
     }
 

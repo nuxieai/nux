@@ -27,7 +27,7 @@ impl<'a, T> BcReturn<'a, T> {
         }
     }
 
-    pub fn return_count(&mut self) -> i32 {
+    pub fn return_count(&mut self) -> Option<i32> {
         self.base.int_imm_input(0)
     }
 
@@ -36,7 +36,7 @@ impl<'a, T> BcReturn<'a, T> {
     }
 
     pub fn values(&mut self) -> Vec<BcOp> {
-        if self.return_count() == 0 {
+        if self.return_count() == Some(0) {
             Vec::new()
         } else {
             self.base.slice_inputs(Self::K_VALUES_START_INPUT)

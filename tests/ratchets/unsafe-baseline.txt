@@ -8,4 +8,4 @@ crates/nux-luau-compiler 304
 crates/nux-luau-vm 0
 crates/nux-project-data-scripting 0
 crates/nux-script-signature 4
-crates/nux-scripting 18
+crates/nux-scripting 12

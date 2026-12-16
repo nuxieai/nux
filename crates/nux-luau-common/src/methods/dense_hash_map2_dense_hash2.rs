@@ -29,16 +29,21 @@ where
         self.impl_.clear(threshold_to_destroy);
     }
 
-    pub fn get_or_insert(&mut self, key: K) -> &mut V {
+    pub fn get_or_insert(&mut self, key: K) -> Option<&mut V> {
         self.impl_.rehash_if_full(&key);
-        let bucket = self.impl_.insert_unsafe(key);
-        let slot = self
-            .impl_
+        let bucket = self.impl_.insert_unsafe(key)?;
+        self.impl_
             .data
             .get_mut(bucket)
             .and_then(Option::as_mut)
-            .expect("occupied bucket");
-        &mut slot.1
+            .map(|slot| &mut slot.1)
+    }
+
+    /// Inserts or overwrites the value for `key`.
+    pub fn set(&mut self, key: K, value: V) {
+        if let Some(slot) = self.get_or_insert(key) {
+            *slot = value;
+        }
     }
 
     pub fn find(&self, key: &K) -> Option<&V> {
@@ -64,46 +69,36 @@ where
     }
 
     /// C++ `try_insert(const Value&)`: copy only when the key is fresh.
-    pub fn try_insert(&mut self, key: K, value: &V) -> (&mut V, bool)
+    pub fn try_insert(&mut self, key: K, value: &V) -> Option<(&mut V, bool)>
     where
         V: Clone,
     {
         self.impl_.rehash_if_full(&key);
         let before = self.impl_.size();
-        let bucket = self.impl_.insert_unsafe(key);
+        let bucket = self.impl_.insert_unsafe(key)?;
         let fresh = self.impl_.size() > before;
 
-        let slot = self
-            .impl_
-            .data
-            .get_mut(bucket)
-            .and_then(Option::as_mut)
-            .expect("occupied bucket");
+        let slot = self.impl_.data.get_mut(bucket).and_then(Option::as_mut)?;
         if fresh {
             slot.1 = value.clone();
         }
 
-        (&mut slot.1, fresh)
+        Some((&mut slot.1, fresh))
     }
 
     /// C++ `try_insert(Value&&)`: move only when the key is fresh.
-    pub fn try_insert_move(&mut self, key: K, value: &mut V) -> (&mut V, bool) {
+    pub fn try_insert_move(&mut self, key: K, value: &mut V) -> Option<(&mut V, bool)> {
         self.impl_.rehash_if_full(&key);
         let before = self.impl_.size();
-        let bucket = self.impl_.insert_unsafe(key);
+        let bucket = self.impl_.insert_unsafe(key)?;
         let fresh = self.impl_.size() > before;
 
-        let slot = self
-            .impl_
-            .data
-            .get_mut(bucket)
-            .and_then(Option::as_mut)
-            .expect("occupied bucket");
+        let slot = self.impl_.data.get_mut(bucket).and_then(Option::as_mut)?;
         if fresh {
             slot.1 = mem::replace(value, V::dense_default());
         }
 
-        (&mut slot.1, fresh)
+        Some((&mut slot.1, fresh))
     }
 
     pub fn size(&self) -> usize {

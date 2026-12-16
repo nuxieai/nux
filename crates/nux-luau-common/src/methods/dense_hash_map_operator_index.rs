@@ -16,7 +16,7 @@ where
 pub fn dense_hash_map_operator_index<K, V, H, E>(
     map: &mut DenseHashMap<K, V, H, E>,
     key: K,
-) -> &mut V
+) -> Option<&mut V>
 where
     K: Clone,
     V: DenseDefault,

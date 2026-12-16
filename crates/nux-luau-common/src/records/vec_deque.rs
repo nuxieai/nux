@@ -60,7 +60,7 @@ impl<T> VecDeque<T> {
         self.inner.push_back(value);
     }
 
-    pub fn emplace_back(&mut self, value: T) -> &mut T {
+    pub fn emplace_back(&mut self, value: T) -> Option<&mut T> {
         self.inner.push_back(value);
         self.back_mut()
     }
@@ -73,7 +73,7 @@ impl<T> VecDeque<T> {
         self.inner.push_front(value);
     }
 
-    pub fn emplace_front(&mut self, value: T) -> &mut T {
+    pub fn emplace_front(&mut self, value: T) -> Option<&mut T> {
         self.inner.push_front(value);
         self.front_mut()
     }
@@ -96,38 +96,36 @@ impl<T> VecDeque<T> {
         self.inner.shrink_to_fit();
     }
 
-    pub fn at(&self, pos: usize) -> &T {
-        &self.inner[pos]
+    pub fn at(&self, pos: usize) -> Option<&T> {
+        self.inner.get(pos)
     }
 
-    pub fn at_mut(&mut self, pos: usize) -> &mut T {
-        &mut self.inner[pos]
+    pub fn at_mut(&mut self, pos: usize) -> Option<&mut T> {
+        self.inner.get_mut(pos)
     }
 
-    pub fn operator_index(&self, pos: usize) -> &T {
+    pub fn operator_index(&self, pos: usize) -> Option<&T> {
         self.at(pos)
     }
 
-    pub fn operator_index_mut(&mut self, pos: usize) -> &mut T {
+    pub fn operator_index_mut(&mut self, pos: usize) -> Option<&mut T> {
         self.at_mut(pos)
     }
 
-    pub fn front(&self) -> &T {
-        &self.inner[0]
+    pub fn front(&self) -> Option<&T> {
+        self.inner.front()
     }
 
-    pub fn front_mut(&mut self) -> &mut T {
-        &mut self.inner[0]
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.inner.front_mut()
     }
 
-    pub fn back(&self) -> &T {
-        let last = self.inner.len().saturating_sub(1);
-        &self.inner[last]
+    pub fn back(&self) -> Option<&T> {
+        self.inner.back()
     }
 
-    pub fn back_mut(&mut self) -> &mut T {
-        let last = self.inner.len().saturating_sub(1);
-        &mut self.inner[last]
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        self.inner.back_mut()
     }
 
     pub fn operator_assign(&mut self, other: &VecDeque<T>) -> &mut Self

@@ -2,11 +2,12 @@ use crate::enums::bc_op_kind::BcOpKind;
 use crate::records::bc_block::BcBlock;
 use crate::records::bc_function::BcFunction;
 use crate::records::bc_op::BcOp;
-use nux_luau_common::LUAU_ASSERT;
 
 impl BcFunction {
-    pub fn block_op(&mut self, op: BcOp) -> &mut BcBlock {
-        LUAU_ASSERT!(op.kind == BcOpKind::Block);
-        &mut self.blocks[op.index as usize]
+    pub fn block_op(&mut self, op: BcOp) -> Option<&mut BcBlock> {
+        if op.kind != BcOpKind::Block {
+            return None;
+        }
+        self.blocks.get_mut(op.index as usize)
     }
 }

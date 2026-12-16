@@ -11,6 +11,7 @@ impl<'a> CallInliner<'a> {
             return false;
         }
         let inst: BcRef<BcInst> = self.target.inst(target_op);
-        inst.operator_deref().op == LuauOpcode::LOP_GETVARARGS
+        inst.operator_deref()
+            .is_some_and(|i| i.op == LuauOpcode::LOP_GETVARARGS)
     }
 }

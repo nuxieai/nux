@@ -97,7 +97,10 @@ impl<'a> SccpInterpreter<'a> {
                 if condition == ConditionState::Unknown {
                     return ConstnessLattice::from_kind(state.unknown_condition_constness([op0]));
                 }
-                let negated = !self.impl_.falsey(func, &op1);
+                let Some(is_falsey) = self.impl_.falsey(func, &op1) else {
+                    return ConstnessLattice::from_kind(state.unknown_condition_constness([op0]));
+                };
+                let negated = !is_falsey;
                 let takes_jump = (condition == ConditionState::AlwaysTrue) != negated;
                 ConstnessLattice::from_imm_const(
                     Constness::ImmConstant,

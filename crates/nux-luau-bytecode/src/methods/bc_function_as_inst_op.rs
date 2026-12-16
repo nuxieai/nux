@@ -6,11 +6,11 @@ use crate::records::bc_op::BcOp;
 impl BcFunction {
     pub fn as_inst_op(&self, op: BcOp) -> *mut BcInst {
         if op.kind == BcOpKind::Inst {
-            if (op.index as usize) < self.instructions.len() {
-                &self.instructions[op.index as usize] as *const BcInst as *mut BcInst
-            } else {
-                core::ptr::null_mut()
-            }
+            self.instructions
+                .get(op.index as usize)
+                .map_or(core::ptr::null_mut(), |inst| {
+                    inst as *const BcInst as *mut BcInst
+                })
         } else {
             core::ptr::null_mut()
         }

@@ -6,7 +6,6 @@ use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
 use nux_luau_common::enums::luau_capture_type::LuauCaptureType;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
-use nux_luau_common::macros::luau_unreachable::LUAU_UNREACHABLE;
 
 impl BytecodeGraphSerializer<'_, '_> {
     pub fn emit_instruction(&mut self, insn_op: BcOp) {
@@ -574,7 +573,7 @@ impl BytecodeGraphSerializer<'_, '_> {
                 self.bcb.emit_aux(vm_const_input_aux);
             }
             LuauOpcode::LOP__COUNT => {
-                LUAU_UNREACHABLE!();
+                self.error = true;
             }
         }
     }

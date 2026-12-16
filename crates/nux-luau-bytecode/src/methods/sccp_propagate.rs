@@ -7,8 +7,12 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
     pub fn propagate(&mut self) {
         let entry = self.func().entry_block;
         let exit = self.func().exit_block;
-        self.block_uses.get_or_insert(entry.index).insert(entry);
-        self.block_uses.get_or_insert(exit.index).insert(exit);
+        if let Some(uses) = self.block_uses.get_or_insert(entry.index) {
+            uses.insert(entry);
+        }
+        if let Some(uses) = self.block_uses.get_or_insert(exit.index) {
+            uses.insert(exit);
+        }
         self.flow_worklist.push_back(entry);
 
         while !self.flow_worklist.is_empty() || !self.ssa_worklist.is_empty() {
@@ -47,13 +51,13 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
                             && !self
                                 .block_uses
                                 .get_or_insert(successor_index)
-                                .contains(&block_op)
+                                .is_some_and(|uses| uses.contains(&block_op))
                         {
                             continue;
                         }
-                        self.block_uses
-                            .get_or_insert(successor_index)
-                            .insert(block_op);
+                        if let Some(uses) = self.block_uses.get_or_insert(successor_index) {
+                            uses.insert(block_op);
+                        }
                         if !self.flow_worklist_set.contains(&successor.target) {
                             self.flow_worklist.push_back(successor.target);
                         }

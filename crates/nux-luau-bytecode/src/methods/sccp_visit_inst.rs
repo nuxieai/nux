@@ -26,12 +26,18 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
                     if capture.kind == BcImmKind::Int
                         && capture.value.as_int() == LuauCaptureType::LCT_REF as i32
                     {
-                        let previous = *self.state.op_constness.get_or_insert(source);
+                        let previous = self
+                            .state
+                            .op_constness
+                            .get_or_insert(source)
+                            .copied()
+                            .unwrap_or_default();
                         if previous.kind != Constness::NotAConstant
                             && matches!(source.kind, BcOpKind::Inst | BcOpKind::Phi)
                         {
-                            *self.state.op_constness.get_or_insert(source) =
-                                ConstnessLattice::from_kind(Constness::NotAConstant);
+                            self.state
+                                .op_constness
+                                .set(source, ConstnessLattice::from_kind(Constness::NotAConstant));
                             let source_uses = if source.kind == BcOpKind::Inst {
                                 self.func
                                     .instructions
@@ -55,7 +61,12 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
         let lattice = self
             .interpreter
             .evaluate(&mut self.state, opcode, self.func, inst_op);
-        let previous = *self.state.op_constness.get_or_insert(inst_op);
+        let previous = self
+            .state
+            .op_constness
+            .get_or_insert(inst_op)
+            .copied()
+            .unwrap_or_default();
         let new_value = lattice.merge(&previous);
         if new_value != previous {
             self.ssa_worklist.extend(uses);
@@ -64,12 +75,14 @@ impl<'func, 'ops> Sccp<'func, 'ops> {
         for target in self.jump_targets(inst_op) {
             let block_index = target.block_op.index;
             if !target.dead {
-                self.block_uses.get_or_insert(block_index).insert(block);
+                if let Some(uses) = self.block_uses.get_or_insert(block_index) {
+                    uses.insert(block);
+                }
                 if !self.flow_worklist_set.contains(&target.block_op) {
                     self.flow_worklist.push_back(target.block_op);
                 }
             }
         }
-        *self.state.op_constness.get_or_insert(inst_op) = new_value;
+        self.state.op_constness.set(inst_op, new_value);
     }
 }

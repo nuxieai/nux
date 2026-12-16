@@ -18,7 +18,7 @@ pub fn model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dens
 
     for (i, &var_ptr) in vars.iter().take(7).enumerate() {
         let shift = i.wrapping_mul(8).wrapping_add(8);
-        *visitor.vars.get_or_insert(var_ptr) = 0xffu64 << shift;
+        visitor.vars.set(var_ptr, 0xffu64 << shift);
     }
 
     unsafe {

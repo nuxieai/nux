@@ -14,7 +14,9 @@ impl BcFunction {
         T: BcInstType + for<'a> From<(&'a BcFunction, BcRef<'a, BcInst>)>,
     {
         let insn = self.inst(op);
-        LUAU_ASSERT!(insn.operator_deref().op as i32 == T::OPCODE);
+        LUAU_ASSERT!(insn
+            .operator_deref()
+            .is_some_and(|inst| inst.op as i32 == T::OPCODE));
 
         T::from((self, insn))
     }

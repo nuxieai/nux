@@ -13,7 +13,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
         {
             let ty = self.resolve_aliases_deprecated(ty);
 
-            *self.resolved_exprs.get_or_insert(expr) = ty;
+            self.resolved_exprs.set(expr, ty);
 
             let mut seen_aliases: DenseHashSet<nux_luau_ast::records::ast_name::AstName> =
                 DenseHashSet::new(nux_luau_ast::records::ast_name::AstName::new());
@@ -28,7 +28,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
                 &mut seen_aliases,
             );
 
-            *self.expr_types.get_or_insert(expr) = bty;
+            self.expr_types.set(expr, bty);
             bty
         }
     }

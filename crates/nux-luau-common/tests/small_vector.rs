@@ -69,10 +69,13 @@ fn differential_against_vec_crossing_sbo_boundary() {
             assert_eq!(sv.as_slice(), model.as_slice());
             assert!(sv.capacity() as usize >= model.len());
             if !model.is_empty() {
-                assert_eq!(sv.front(), &model[0]);
-                assert_eq!(sv.back(), model.last().unwrap());
+                assert_eq!(sv.front(), Some(&model[0]));
+                assert_eq!(sv.back(), model.last());
                 let i = rng.below(model.len() as u64) as usize;
                 assert_eq!(&sv[i], &model[i]); // Index via Deref<[T]>
+            } else {
+                assert_eq!(sv.front(), None);
+                assert_eq!(sv.back(), None);
             }
         }
 
@@ -142,4 +145,17 @@ fn keeps_short_lists_inline_without_spilling() {
     sv.push_back(4);
     assert!(sv.is_spilled(), "5th element must spill to heap");
     assert_eq!(sv.as_slice(), &[0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn empty_accessors_return_none_without_panicking() {
+    let mut sv: SmallVector<u32, 4> = SmallVector::new();
+    assert_eq!(sv.front(), None);
+    assert_eq!(sv.front_mut(), None);
+    assert_eq!(sv.back(), None);
+    assert_eq!(sv.back_mut(), None);
+
+    *sv.emplace_back(7).expect("inserted") = 9;
+    assert_eq!(sv.front(), Some(&9));
+    assert_eq!(sv.back(), Some(&9));
 }

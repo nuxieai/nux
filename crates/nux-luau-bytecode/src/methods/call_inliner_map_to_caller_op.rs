@@ -17,7 +17,9 @@ impl<'a> CallInliner<'a> {
             BcOpKind::Inst => self.map_inst_op(target_op),
             BcOpKind::Block => self.map_block_op(target_op),
             BcOpKind::Imm => {
-                let imm = *self.target.imm_op(target_op);
+                let Some(imm) = self.target.imm_op(target_op).copied() else {
+                    return BcOp::default();
+                };
                 self.caller.immediates.push(imm);
                 BcOp::bc_op_bc_op_kind_u32(
                     BcOpKind::Imm,
@@ -35,10 +37,8 @@ impl<'a> CallInliner<'a> {
                     .target
                     .phi(target_op)
                     .operator_deref()
-                    .ops
-                    .iter()
-                    .copied()
-                    .collect();
+                    .map(|phi| phi.ops.iter().copied().collect())
+                    .unwrap_or_default();
 
                 for target_phi_op in target_phi_ops {
                     let mapped = self.map_to_caller_op(target_phi_op);
@@ -48,16 +48,19 @@ impl<'a> CallInliner<'a> {
             }
             BcOpKind::Proj => {
                 let proj_ref = self.target.proj(target_op);
-                let proj = *proj_ref.operator_deref();
+                let Some(&proj) = proj_ref.operator_deref() else {
+                    return BcOp::default();
+                };
                 if self.target.is_vararg {
                     let inst_ref = self.target.inst(proj.op);
-                    let inst = inst_ref.operator_deref();
-                    if inst.op == LuauOpcode::LOP_GETVARARGS {
-                        // BcGetVarArgs is a helper struct wrapping a BcInst reference.
-                        // Since we don't have the full BcGetVarArgs definition here,
-                        // we use the underlying inst and proj.index directly.
-                        LUAU_ASSERT!(inst.ops.len() > 1);
-                        return self.get_var_arg_param(proj.op, proj.index);
+                    if let Some(inst) = inst_ref.operator_deref() {
+                        if inst.op == LuauOpcode::LOP_GETVARARGS {
+                            // BcGetVarArgs is a helper struct wrapping a BcInst reference.
+                            // Since we don't have the full BcGetVarArgs definition here,
+                            // we use the underlying inst and proj.index directly.
+                            LUAU_ASSERT!(inst.ops.len() > 1);
+                            return self.get_var_arg_param(proj.op, proj.index);
+                        }
                     }
                 }
                 let mapped_op = self.map_to_caller_op(proj.op);
