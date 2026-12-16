@@ -104,8 +104,8 @@ fn run(args: &[String]) -> Result<bool, String> {
         ],
         &["full-precision", "strict-reports"],
     )?;
-    let full_precision = flags.has("full-precision");
     let strict_reports = flags.has("strict-reports");
+    let full_precision = flags.has("full-precision") || strict_reports;
     let scripts_dir = PathBuf::from(flags.required("scripts")?);
     let vm_name = flags.one("vm").unwrap_or("nuxie");
     let vm = vm::by_name(vm_name).ok_or_else(|| {

@@ -166,7 +166,7 @@ def run_external_script(
     timeout: float,
     env: dict[str, str],
 ) -> tuple[list[str] | None, str | None]:
-    cmd = [str(external_bin), *extra_args, str(script_path)]
+    cmd = [str(external_bin), *extra_args, str(script_path.resolve())]
     try:
         proc = subprocess.run(
             cmd,
@@ -554,13 +554,13 @@ def run_nuxie_live(
         str(resolved_bin),
         "run",
         "--scripts",
-        str(scripts_dir),
+        str(scripts_dir.resolve()),
         "--vm",
         "nuxie",
         "--runs",
         str(runs),
         "--json",
-        str(stage_out),
+        str(stage_out.resolve()),
         "--meta",
         "clock=wall",
         "--full-precision",

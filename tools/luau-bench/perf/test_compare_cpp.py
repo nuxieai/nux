@@ -1856,6 +1856,40 @@ sys.exit(1)
             self.assertEqual(rc_cpp_err, 1)
             self.assertIn("case: exit 1: syntax boom", stderr17.getvalue())
 
+            # 16. Relative `--scripts` directory starting with `-` (e.g. `./-benches`)
+            #     passes an absolute script path to the external CLI so it is not parsed
+            #     as a CLI option.
+            dash_dir = root / "-benches"
+            dash_dir.mkdir()
+            (dash_dir / "-case.lua").write_text("-- dash\n", encoding="utf-8")
+            no_flag_cpp = _write_executable(
+                root / "no_flag_cpp",
+                f"""#!{sys.executable}
+import sys
+arg = sys.argv[-1]
+assert not arg.startswith("-"), f"script path parsed as flag: {{arg}}"
+print("|><|dash|><|1.0||_||")
+""",
+            )
+            old_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                stdout7 = io.StringIO()
+                with contextlib.redirect_stdout(stdout7):
+                    rc_dash = compare_cpp.main(
+                        [
+                            "--external-bin",
+                            str(no_flag_cpp),
+                            "--scripts",
+                            "./-benches",
+                            "--cpp-only",
+                        ]
+                    )
+                self.assertEqual(rc_dash, 0)
+                self.assertIn("1 benches, 1 ok", stdout7.getvalue())
+            finally:
+                os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()
