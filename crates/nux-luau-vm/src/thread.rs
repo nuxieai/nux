@@ -997,9 +997,7 @@ impl Core {
             if wrap {
                 self.move_results(res_func, at, count, done.nresults())?;
             } else {
-                self.copy_slots(at, res_func.saturating_add(1), count);
-                self.set(res_func, Value::Boolean(true));
-                self.finish_results_in_place(res_func, count.saturating_add(1), done.nresults())?;
+                self.finish_true_results(res_func, at, count, done.nresults())?;
             }
             return Ok(ThreadFinish::Popped(done, pending));
         }

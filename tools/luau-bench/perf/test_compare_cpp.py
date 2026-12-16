@@ -250,6 +250,174 @@ json_path.write_text(json.dumps(doc), encoding="utf-8")
             self.assertEqual(rc_missing, 2)
             self.assertIn("does not exist", stderr.getvalue())
 
+    def test_relative_bin_clock_mismatch_stale_json_and_partial_pass_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "micro_tests__test_Factorial.lua").write_text(
+                "-- stub\n", encoding="utf-8"
+            )
+            _write_executable(
+                root / "luau",
+                f"""#!{sys.executable}
+print("|><|Factorial|><|2.0||_||")
+""",
+            )
+            failing_nuxie = _write_executable(
+                root / "failing_nuxie",
+                f"""#!{sys.executable}
+import sys
+sys.exit(2)
+""",
+            )
+            flaky_cpp = _write_executable(
+                root / "flaky_cpp",
+                f"""#!{sys.executable}
+import sys
+from pathlib import Path
+marker = Path({str(root / "pass1_done")!r})
+if not marker.exists():
+    marker.write_text("1", encoding="utf-8")
+    print("|><|case a|><|1.0||_||")
+    print("|><|case b|><|2.0||_||")
+else:
+    sys.stderr.write("boom on pass 2\\n")
+    sys.exit(1)
+""",
+            )
+
+            # 1. Relative `--external-bin ./luau` resolves and runs cleanly.
+            old_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc_rel = compare_cpp.main(
+                        [
+                            "--external-bin",
+                            "./luau",
+                            "--scripts",
+                            "scripts",
+                            "--cpp-only",
+                        ]
+                    )
+                self.assertEqual(rc_rel, 0)
+                self.assertIn("1 benches, 1 ok", stdout.getvalue())
+            finally:
+                os.chdir(old_cwd)
+
+            # 2. `--nuxie-json-in` with `meta.clock = "instructions"` is rejected.
+            instr_json = root / "instr.json"
+            instr_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "meta": {"clock": "instructions"},
+                        "benches": {
+                            "micro_tests__test_Factorial": {
+                                "status": "ok",
+                                "median_ms": 1200.0,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_clock = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(root / "luau"),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(instr_json),
+                    ]
+                )
+            self.assertEqual(rc_clock, 2)
+            self.assertIn("instructions", stderr.getvalue())
+
+            # 3. Failed `--nuxie-bin` never silently reuses a pre-existing `--nuxie-json`.
+            stale_out = root / "stale_nuxie.json"
+            stale_out.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "meta": {"clock": "wall"},
+                        "benches": {
+                            "micro_tests__test_Factorial": {
+                                "status": "ok",
+                                "median_ms": 12.0,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_stale = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(root / "luau"),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-bin",
+                        str(failing_nuxie),
+                        "--nuxie-json",
+                        str(stale_out),
+                    ]
+                )
+            self.assertEqual(rc_stale, 2)
+            self.assertIn("without writing JSON", stderr.getvalue())
+
+            # 4. Multi-bench script failing on pass 2 marks pass-1 benches as error.
+            flaky_json = root / "flaky.json"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc_flaky = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(flaky_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--runs",
+                        "2",
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(flaky_json),
+                    ]
+                )
+            self.assertEqual(rc_flaky, 1)
+            flaky_doc = json.loads(flaky_json.read_text(encoding="utf-8"))
+            self.assertEqual(flaky_doc["summary"]["ok"], 0)
+            self.assertEqual(
+                flaky_doc["benches"]["micro_tests__test_Factorial/case a"]["status"],
+                "error",
+            )
+            self.assertEqual(
+                flaky_doc["benches"]["micro_tests__test_Factorial/case b"]["status"],
+                "error",
+            )
+
+            # 5. Non-positive `--timeout` fails cleanly with exit code 2.
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_timeout = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(root / "luau"),
+                        "--timeout",
+                        "0",
+                    ]
+                )
+            self.assertEqual(rc_timeout, 2)
+            self.assertIn("--timeout", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

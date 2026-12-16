@@ -2749,3 +2749,134 @@ fn review_regressions_sort_nil_swap_format_memory_and_stack_limit() -> TestResul
 
     Ok(())
 }
+
+#[test]
+fn fast_native_calls_enforce_max_stack_slots_and_protected_results() -> TestResult {
+    use crate::bytecode::op;
+    let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {
+        u32::from(o) | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
+    };
+
+    // Calling `table.find(t, 1)` or `math.random()` at register `r8` requires
+    // `callee + 1 + nargs + MIN_STACK` (> 28) stack slots; under a tight
+    // `max_stack_slots = 24`, the inline fast paths must not bypass the stack
+    // overflow check enforced by `push_native`.
+    let call_find_at_r8 = v3_chunk(
+        &[],
+        12,
+        3,
+        &[
+            insn_abc(op::MOVE, 8, 0, 0),
+            insn_abc(op::MOVE, 9, 1, 0),
+            insn_abc(op::MOVE, 10, 2, 0),
+            insn_abc(op::CALL, 8, 3, 2),
+            insn_abc(op::RETURN, 8, 2, 0),
+        ],
+        &[],
+        0,
+    );
+    let call_rand_at_r8 = v3_chunk(
+        &[],
+        12,
+        1,
+        &[
+            insn_abc(op::MOVE, 8, 0, 0),
+            insn_abc(op::CALL, 8, 1, 2),
+            insn_abc(op::RETURN, 8, 2, 0),
+        ],
+        &[],
+        0,
+    );
+    {
+        let mut vm = Vm::with_limits(Limits {
+            max_stack_slots: 24,
+            ..Limits::default()
+        })?;
+        let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+        let find_fn: Function = table_lib.get(&mut vm, "find")?;
+        let math_lib: Table = vm.globals()?.get(&mut vm, "math")?;
+        let rand_fn: Function = math_lib.get(&mut vm, "random")?;
+        let arr = vm.create_table()?;
+        arr.set(&mut vm, 1i64, 42.0f64)?;
+
+        let call_find = vm.load(b"tight_find", &call_find_at_r8)?;
+        let err_find = call_find.call::<_, Value>(&mut vm, (&find_fn, &arr, 42.0f64));
+        check(
+            err_find.is_err(),
+            "table.find fast path must enforce max_stack_slots",
+        )?;
+
+        let call_rand = vm.load(b"tight_rand", &call_rand_at_r8)?;
+        let err_rand = call_rand.call::<_, Value>(&mut vm, &rand_fn);
+        check(
+            err_rand.is_err(),
+            "math.random fast path must enforce max_stack_slots",
+        )?;
+    }
+
+    // `pcall` and `xpcall` with fixed result counts `0`, `1`, and `4` (padding
+    // missing slots with `nil` while preserving `true` + callee return value).
+    {
+        let mut vm = Vm::new()?;
+        let pcall_fn: Function = vm.globals()?.get(&mut vm, "pcall")?;
+        let xpcall_fn: Function = vm.globals()?.get(&mut vm, "xpcall")?;
+        let ret_two = vm.load(
+            b"ret_two",
+            &v3_chunk(&[], 4, 2, &[insn_abc(op::RETURN, 0, 3, 0)], &[], 0),
+        )?;
+        let handler = vm.load(
+            b"err_handler",
+            &v3_chunk(&[], 2, 1, &[insn_abc(op::RETURN, 0, 2, 0)], &[], 0),
+        )?;
+
+        // c=1 (0 results): `pcall(ret_two, 7, 8)` returns nothing cleanly.
+        let run0 = vm.load(
+            b"pcall_0res",
+            &v3_chunk(
+                &[],
+                6,
+                4,
+                &[insn_abc(op::CALL, 0, 4, 1), insn_abc(op::RETURN, 0, 1, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        run0.call::<_, ()>(&mut vm, (&pcall_fn, &ret_two, 7.0f64, 8.0f64))?;
+
+        // c=2 (1 result): `local ok = xpcall(ret_two, handler, 7, 8)` -> `true`.
+        let run1 = vm.load(
+            b"xpcall_1res",
+            &v3_chunk(
+                &[],
+                6,
+                5,
+                &[insn_abc(op::CALL, 0, 5, 2), insn_abc(op::RETURN, 0, 2, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        let ok: bool = run1.call(&mut vm, (&xpcall_fn, &ret_two, &handler, 7.0f64, 8.0f64))?;
+        check(ok, "xpcall with nresults=1 returns true")?;
+
+        // c=5 (4 results): `true, 7, 8, nil` (1 padded nil).
+        let run4 = vm.load(
+            b"xpcall_4res",
+            &v3_chunk(
+                &[],
+                8,
+                5,
+                &[insn_abc(op::CALL, 0, 5, 5), insn_abc(op::RETURN, 0, 5, 0)],
+                &[],
+                0,
+            ),
+        )?;
+        let (ok4, a, b, c): (bool, f64, f64, Option<f64>) =
+            run4.call(&mut vm, (&xpcall_fn, &ret_two, &handler, 7.0f64, 8.0f64))?;
+        check(
+            ok4 && a == 7.0 && b == 8.0 && c.is_none(),
+            "xpcall with nresults=4 returns true, 7, 8, nil",
+        )?;
+    }
+
+    Ok(())
+}
