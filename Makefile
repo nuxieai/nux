@@ -326,9 +326,22 @@ luau-abort-gate:
 
 # --- Panic-free runtime suites under -Cpanic=abort (UNIV-8682) ----------------
 # Builds and executes the promoted runtime crates' unit and integration test
-# suites under NUX_RUNTIME_PANIC=abort (minus the two explicit unwind-boundary
-# containment tests in nux-capi that deliberately test catch_unwind, and the
-# pre-existing stale UNIV-8447 integration tests in nux-runtime/nux-video-host).
+# suites under NUX_RUNTIME_PANIC=abort (excluding explicit unwind-boundary
+# panic-injection tests in nux-capi that deliberately test catch_unwind, the
+# pre-existing stale UNIV-8447 integration tests in nux-runtime/nux-video-host,
+# and the pre-existing stale UNIV-8696 Android view-model integration tests).
+NUX_CAPI_ABORT_SKIP_TESTS = \
+	--skip asset_hooks::tests::retained_bytes_balance_success_zero_limit_and_panic_paths \
+	--skip executor::tests::worker_failure_releases_abandoned_jobs_once_before_termination \
+	--skip executor::tests::worker_failure_drains_nested_observers_and_notifies_waiters \
+	--skip firewall_tests::platform_callback_reentry_fails_before_outputs_and_recovers_after_panic \
+	--skip firewall_tests::ffi_guard_converts_panic_to_error_status \
+	--skip firewall_tests::ffi_guard_converts_panic_for_void_return \
+	--skip firewall_tests::panic_poisoned_handle_rejects_later_calls_but_can_be_freed \
+	--skip firewall_tests::typed_result_firewall_reclaims_partially_published_handle \
+	--skip firewall_tests::player_step_firewall_reclaims_a_result_published_before_panic \
+	--skip firewall_tests::player_step_publication_guard_reclaims_a_box_before_registration
+
 runtime-abort-gate:
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-image-codec -p nux-model3d -p nux-project-data \
@@ -338,9 +351,14 @@ runtime-abort-gate:
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-runtime --lib --test work_pool --test work_task
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
+		-p nux-capi --lib -- $(NUX_CAPI_ABORT_SKIP_TESTS)
+	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-capi --test capi --test lifecycle --test layout_size --test player_step \
-		--test video_reclaim_position --test android_project_data_import \
-		--test univ_2781_converted_font
+		--test video_reclaim_position
+	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
+		-p nux-capi --no-default-features \
+		--features android-vulkan,scripting \
+		--lib -- android_vulkan::tests
 
 # --- Clippy lint gate (panic-freedom discipline) ------------------------------
 # The runtime crates opt into the 7 panic-freedom clippy lints
@@ -362,13 +380,22 @@ LINT_GATE_WARN_CRATES = nux-engine nux-model3d nux-binary nux-render-api nux-ker
 .PHONY: lint-gate
 lint-gate:
 	@set -e; \
+	tmp=$$(mktemp); \
+	trap 'rm -f "$$tmp"' EXIT; \
 	for crate in $(LINT_GATE_DENY_CRATES); do \
 		echo "== lint-gate (deny): $$crate =="; \
 		$(RUST_BUILD) clippy -p $$crate --lib --quiet; \
 	done; \
+	echo "== lint-gate (deny, features): nux-runtime --features threading =="; \
+	$(RUST_BUILD) clippy -p nux-runtime --features threading --lib --quiet; \
+	echo "== lint-gate (deny, features): nux-capi Android Vulkan =="; \
+	$(RUST_BUILD) clippy -p nux-capi --no-default-features --features android-vulkan,scripting,android-authored-wgsl --lib --quiet; \
 	for crate in $(LINT_GATE_WARN_CRATES); do \
-		count=$$($(RUST_BUILD) clippy -p $$crate --lib --quiet 2>&1 \
-			| grep -c -- "--> crates/$$crate/src" || true); \
+		if ! $(RUST_BUILD) clippy -p $$crate --lib --quiet >"$$tmp" 2>&1; then \
+			cat "$$tmp" >&2; \
+			exit 1; \
+		fi; \
+		count=$$(grep -c -- "--> crates/$$crate/src" "$$tmp" || true); \
 		echo "== lint-gate (warn): $$crate -- $$count own-src warning sites =="; \
 	done
 
@@ -414,6 +441,9 @@ feature-compile-gate-apple:
 		"nux --features renderer-metal" "$(RUST_BUILD) check --locked -p nux --no-default-features --features renderer-metal --lib" \
 		"nux-renderer --features renderer-metal" "$(RUST_BUILD) check --locked -p nux-renderer --no-default-features --features renderer-metal --lib" \
 		"nux-capi --features apple-metal" "$(RUST_BUILD) check --locked -p nux-capi --no-default-features --features apple-metal" \
+		"nux-capi --features apple-metal clippy" "$(RUST_BUILD) clippy --locked -p nux-capi --no-default-features --features apple-metal --lib --quiet" \
+		"nux-apple-product-extension --features apple-runtime clippy" "$(RUST_BUILD) clippy --locked -p nux-apple-product-extension --no-default-features --features apple-runtime --lib --quiet" \
+		"nux-video-host (apple) clippy" "$(RUST_BUILD) clippy --locked -p nux-video-host --lib --target $$(uname -m | sed 's/arm64/aarch64/')-apple-darwin --quiet" \
 		"Darwin renderer measurement seam" "$(MAKE) --no-print-directory crate-seams-apple-check"
 
 feature-compile-gate:

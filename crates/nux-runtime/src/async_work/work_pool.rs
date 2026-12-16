@@ -1,7 +1,7 @@
 use super::work_task::{DynWorkTask, WorkStatus, WorkStatusHandle};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, WaitTimeoutResult};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -19,23 +19,41 @@ fn get_mut_unpoisoned<T>(mutex: &mut Mutex<T>) -> &mut T {
 #[cfg(feature = "threading")]
 fn wait_while_unpoisoned<'a, T>(
     condvar: &Condvar,
-    guard: MutexGuard<'a, T>,
-    condition: impl FnMut(&mut T) -> bool,
+    mut guard: MutexGuard<'a, T>,
+    mut condition: impl FnMut(&mut T) -> bool,
 ) -> MutexGuard<'a, T> {
-    condvar
-        .wait_while(guard, condition)
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    while condition(&mut *guard) {
+        guard = condvar
+            .wait(guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    guard
 }
 
 fn wait_timeout_while_unpoisoned<'a, T>(
     condvar: &Condvar,
-    guard: MutexGuard<'a, T>,
+    mut guard: MutexGuard<'a, T>,
     dur: std::time::Duration,
-    condition: impl FnMut(&mut T) -> bool,
-) -> (MutexGuard<'a, T>, WaitTimeoutResult) {
-    condvar
-        .wait_timeout_while(guard, dur, condition)
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    mut condition: impl FnMut(&mut T) -> bool,
+) -> MutexGuard<'a, T> {
+    let mut start: Option<std::time::Instant> = None;
+    while condition(&mut *guard) {
+        let elapsed = start.get_or_insert_with(std::time::Instant::now).elapsed();
+        let Some(remaining) = dur.checked_sub(elapsed) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let (next_guard, wait_result) = condvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = next_guard;
+        if wait_result.timed_out() {
+            break;
+        }
+    }
+    guard
 }
 
 #[cfg(feature = "threading")]
@@ -137,7 +155,7 @@ impl WorkPool {
             self.notify_delivery();
         }
         let queue = lock_unpoisoned(&self.queue);
-        let (_queue, _) = wait_timeout_while_unpoisoned(&self.completed, queue, timeout, |_| {
+        let _queue = wait_timeout_while_unpoisoned(&self.completed, queue, timeout, |_| {
             !status.is_delivered()
         });
         status.is_delivered()
@@ -389,7 +407,7 @@ impl WorkPool {
             task
         } else {
             let completed = lock_unpoisoned(&self.state.completed_queue);
-            let (mut completed, _) =
+            let mut completed =
                 wait_timeout_while_unpoisoned(&self.state.completed, completed, timeout, |tasks| {
                     !tasks
                         .iter()
@@ -606,4 +624,45 @@ pub fn rive_has_pending_async_work() -> bool {
         }
     }
     false
+}
+
+#[cfg(all(test, panic = "unwind"))]
+mod tests {
+    use super::{lock_unpoisoned, wait_timeout_while_unpoisoned};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn wait_timeout_while_unpoisoned_rechecks_predicate_after_spurious_wakeup_on_poisoned_mutex() {
+        let state = Arc::new((Mutex::new(0u32), Condvar::new()));
+        // Poison the mutex cleanly under unwind.
+        let poison_state = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_state.0.lock().expect("initial lock");
+            panic!("deliberate poison");
+        })
+        .join();
+        assert!(state.0.is_poisoned());
+
+        let notifier = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            // Wake the waiter before the target condition is met (unrelated completion).
+            std::thread::sleep(Duration::from_millis(20));
+            *lock_unpoisoned(&notifier.0) = 1;
+            notifier.1.notify_all();
+            // Satisfy the target condition shortly after.
+            std::thread::sleep(Duration::from_millis(60));
+            *lock_unpoisoned(&notifier.0) = 2;
+            notifier.1.notify_all();
+        });
+
+        let guard = lock_unpoisoned(&state.0);
+        let guard =
+            wait_timeout_while_unpoisoned(&state.1, guard, Duration::from_secs(2), |value| {
+                *value < 2
+            });
+        assert_eq!(*guard, 2);
+        drop(guard);
+        handle.join().expect("notifier thread");
+    }
 }

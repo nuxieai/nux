@@ -9228,12 +9228,18 @@ mod tests {
 
         nux_luau_common::set_all_flags(true);
         let mut encoder = NoopEncoder;
-        compile_bytes(
+        let bytes = compile_bytes(
             source.as_bytes(),
             &CompileOptions::default(),
             &ParseOptions::default(),
             &mut encoder as *mut dyn BytecodeEncoder,
-        )
+        );
+        assert!(
+            bytes.first().copied().is_some_and(|version| version != 0),
+            "Scene3D test Luau compilation failed: {}",
+            String::from_utf8_lossy(bytes.get(1..).unwrap_or(&[]))
+        );
+        bytes
     }
 
     fn build_scene3d_box_batch(script_asset_id: u32, with_number_input: bool) -> Vec<u8> {
