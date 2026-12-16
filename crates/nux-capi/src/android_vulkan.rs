@@ -1658,7 +1658,11 @@ fn import_hardware_buffer(
     let (width, height) = geometry
         .display_size(buffer_size)
         .ok_or(NuxStatus::InvalidArgument)?;
-    if u64::from(width) * u64::from(height) * 4 > 64 * 1024 * 1024 {
+    let byte_len = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(NuxStatus::LimitExceeded)?;
+    if byte_len > 64 * 1024 * 1024 {
         return Err(NuxStatus::LimitExceeded);
     }
     let mut textures = occurrence.video_frame_textures.borrow_mut();
