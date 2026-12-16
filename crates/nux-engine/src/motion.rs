@@ -920,6 +920,74 @@ impl MotionTable {
             .is_some_and(|m| m.alive)
     }
 
+    /// Collect the final destination numeric values `(property_key, end_value)`
+    /// targeted at `target` by any active one-shot `LinearAnimation` (excluding
+    /// follow and exit animations) or running `PropertyTransition`.
+    ///
+    /// Used when a newly started Layout-mode `BeginFlights` probes the true
+    /// resting destination geometry of a carried element whose CSS size
+    /// properties are simultaneously eased from the departure value by
+    /// `carry_easing`.
+    pub fn collect_one_shot_end_numbers(&self, target: NodeIdx, out: &mut Vec<(u16, f32)>) {
+        let mut upsert = |prop: u16, val: f32| {
+            if !val.is_finite() {
+                return;
+            }
+            if let Some(existing) = out.iter_mut().find(|(p, _)| *p == prop) {
+                existing.1 = val;
+            } else {
+                out.push((prop, val));
+            }
+        };
+        for rt in &self.running_prop_transitions {
+            if rt.target == target
+                && let TransitionValue::Number(end_val) = rt.end
+            {
+                upsert(rt.property, end_val);
+            }
+        }
+        for pm in &self.playing {
+            if !pm.alive || pm.asleep {
+                continue;
+            }
+            let PlayingKind::Animation {
+                def_idx,
+                direction,
+                finished,
+                exit_element,
+                ..
+            } = pm.kind
+            else {
+                continue;
+            };
+            if finished || exit_element.is_some() {
+                continue;
+            }
+            let Some(anim) = self.animations.get(def_idx) else {
+                continue;
+            };
+            if !anim.compiled || anim.loop_mode != LoopMode::OneShot || anim.follow.is_some() {
+                continue;
+            }
+            for track in &anim.tracks {
+                if track.kind != TrackKind::Number || track.range.start >= track.range.end {
+                    continue;
+                }
+                if pm.targets.get(track.slot as usize) != Some(&Some(target)) {
+                    continue;
+                }
+                let end_idx = if direction < 0.0 {
+                    track.range.start as usize
+                } else {
+                    track.range.end.saturating_sub(1) as usize
+                };
+                if let Some(&end_val) = anim.kf_f32.get(end_idx) {
+                    upsert(track.property_key, end_val);
+                }
+            }
+        }
+    }
+
     #[inline]
     pub fn has_active_time_motions(&self) -> bool {
         !self.transitions.is_empty()

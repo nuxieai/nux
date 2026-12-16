@@ -5835,40 +5835,120 @@ impl Scene {
         // If a newly started Layout-mode (`size_mode == 1`) flight just resolved
         // its initial endpoint rects after the first layout pass, apply its size
         // barrier and re-solve once so takeoff lays out at the interpolated size.
-        if self.flights.has_active()
-            && self.flights.capture_pending_layout_endpoints(
+        // When a carried target subtree simultaneously plays a one-shot CSS
+        // animation (e.g. `nux-machine` `carry_easing` animating `width=size` /
+        // `height=size` from the departure value), temporarily probe its final
+        // destination CSS numbers so Taffy resolves the true resting destination
+        // `(x, y, width, height)`, then restore the pre-probe CSS values before
+        // running the takeoff size barrier.
+        if self.flights.has_active() {
+            let mut saved_css: Vec<(BoxId, u16, f32)> = Vec::new();
+            if self.motions.has_active_time_motions() {
+                let mut pending_to = Vec::new();
+                self.flights.pending_layout_to_nodes(&mut pending_to);
+                if !pending_to.is_empty() {
+                    let mut stack = Vec::new();
+                    let mut end_nums = Vec::new();
+                    for root in pending_to {
+                        if !self.tree.is_idx_alive(root) {
+                            continue;
+                        }
+                        stack.push(root);
+                        while let Some(node) = stack.pop() {
+                            if !self.tree.is_idx_alive(node) {
+                                continue;
+                            }
+                            if self.tree.kind(node) == NodeKind::CssStyle {
+                                let parent = self.tree.parent(node);
+                                if parent.is_some() && self.tree.kind(parent).is_layout_box() {
+                                    let box_id = BoxId(self.tree.payload(parent));
+                                    end_nums.clear();
+                                    self.motions
+                                        .collect_one_shot_end_numbers(node, &mut end_nums);
+                                    for &(prop, end_val) in &end_nums {
+                                        if let Some(cur) = self.layout.read_css_number(box_id, prop)
+                                            && cur.to_bits() != end_val.to_bits()
+                                        {
+                                            if !saved_css
+                                                .iter()
+                                                .any(|&(b, p, _)| b == box_id && p == prop)
+                                            {
+                                                saved_css.push((box_id, prop, cur));
+                                            }
+                                            self.layout.set_css_property(
+                                                box_id,
+                                                prop,
+                                                BorrowedValue::Number(end_val),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            let mut child = self.tree.first_child(node);
+                            while child.is_some() {
+                                stack.push(child);
+                                child = self.tree.next_sibling(child);
+                            }
+                        }
+                    }
+                }
+            }
+            let probed_css = !saved_css.is_empty();
+            if probed_css {
+                let _ = self.layout.solve(
+                    &mut self.tree,
+                    &mut self.transforms,
+                    &mut self.texts,
+                    &mut self.media,
+                    &mut self.videos,
+                    &mut self.scripts,
+                    &self.input,
+                );
+                transforms_updated = transforms_updated.saturating_add(
+                    self.transforms
+                        .update_dirty(&mut self.tree, &mut self.walk_scratch),
+                );
+            }
+            let needs_layout_pass = self.flights.capture_pending_layout_endpoints(
                 &self.tree,
                 &self.layout,
                 &self.transforms,
-            )
-        {
-            self.flights
-                .apply_size_barrier(&self.tree, &mut self.layout);
-            let layout_takeoff = self.layout.solve(
-                &mut self.tree,
-                &mut self.transforms,
-                &mut self.texts,
-                &mut self.media,
-                &mut self.videos,
-                &mut self.scripts,
-                &self.input,
             );
-            if layout_takeoff.taffy_ran {
-                layout.styles_synced = layout
-                    .styles_synced
-                    .saturating_add(layout_takeoff.styles_synced);
-                layout.children_synced = layout
-                    .children_synced
-                    .saturating_add(layout_takeoff.children_synced);
-                layout.rects_changed = layout
-                    .rects_changed
-                    .saturating_add(layout_takeoff.rects_changed);
-                layout.taffy_ran = true;
+            if probed_css {
+                for (box_id, prop, prev_val) in saved_css {
+                    self.layout
+                        .set_css_property(box_id, prop, BorrowedValue::Number(prev_val));
+                }
             }
-            transforms_updated = transforms_updated.saturating_add(
-                self.transforms
-                    .update_dirty(&mut self.tree, &mut self.walk_scratch),
-            );
+            if needs_layout_pass || probed_css {
+                self.flights
+                    .apply_size_barrier(&self.tree, &mut self.layout);
+                let layout_takeoff = self.layout.solve(
+                    &mut self.tree,
+                    &mut self.transforms,
+                    &mut self.texts,
+                    &mut self.media,
+                    &mut self.videos,
+                    &mut self.scripts,
+                    &self.input,
+                );
+                if layout_takeoff.taffy_ran {
+                    layout.styles_synced = layout
+                        .styles_synced
+                        .saturating_add(layout_takeoff.styles_synced);
+                    layout.children_synced = layout
+                        .children_synced
+                        .saturating_add(layout_takeoff.children_synced);
+                    layout.rects_changed = layout
+                        .rects_changed
+                        .saturating_add(layout_takeoff.rects_changed);
+                    layout.taffy_ran = true;
+                }
+                transforms_updated = transforms_updated.saturating_add(
+                    self.transforms
+                        .update_dirty(&mut self.tree, &mut self.walk_scratch),
+                );
+            }
         }
         // Synchronize Scene3D logical dimensions after the final layout solve
         // (post-motions and LiveFlight size barriers) so `scene.width`/`height`,
@@ -11440,6 +11520,161 @@ mod tests {
             (r_rev.width - 175.0).abs() < 0.5,
             "interrupted back width={}, expected 175",
             r_rev.width
+        );
+    }
+
+    #[test]
+    fn univ_8705_layout_flight_probes_one_shot_animation_end_size_for_destination() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+            PROP_KEYFRAME_INTERP_TYPE, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        // Row A (1): centered 400x400 flex column with placeholder hero_a (3) = 240x240 -> resting x=80.
+        // Row B (10): centered 400x400 flex column with carried hero_b (12) currently at 240x240,
+        //   while a OneShot `carry_easing` LinearAnimation eases hero_b's width & height from 240 -> 120!
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::ALIGN_ITEMS, 8)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 240.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 240.0)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::ALIGN_ITEMS, 8)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 240.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 240.0)
+            // OneShot animation (30) easing style (13) width & height 240 -> 120 over 24 frames.
+            .create(30, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_DURATION, 24)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_LOOP, 0)
+            .create(31, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(31), PROP_KEYED_OBJECT_ID, 0)
+            .create(32, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(
+                ObjectRef::Id(32),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(css_keys::WIDTH_KIND + 1),
+            )
+            .create(33, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(33), PROP_KEYFRAME_DOUBLE_VALUE, 240.0)
+            .create(34, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_FRAME, 24)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(34), PROP_KEYFRAME_DOUBLE_VALUE, 120.0)
+            .create(35, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(
+                ObjectRef::Id(35),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(css_keys::HEIGHT_KIND + 1),
+            )
+            .create(36, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(35)), None)
+            .set_unsigned(ObjectRef::Id(36), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(36), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(36), PROP_KEYFRAME_DOUBLE_VALUE, 240.0)
+            .create(37, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(35)), None)
+            .set_unsigned(ObjectRef::Id(37), PROP_KEYFRAME_FRAME, 24)
+            .set_unsigned(ObjectRef::Id(37), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(37), PROP_KEYFRAME_DOUBLE_VALUE, 120.0)
+            .play(40, ObjectRef::Id(30), &[Some(ObjectRef::Id(13))])
+            // Layout-mode flight on hero_b (12) from hero_a (3) -> hero_b (12).
+            .create(50, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(50), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(50), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(50), PROP_LIVE_FLIGHT_PROGRESS, 0.0)
+            .set_number(ObjectRef::Id(50), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(50),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(3),
+                to: ObjectRef::Id(12),
+                anchor: ObjectRef::Id(12),
+                from_row_root: Some(ObjectRef::Id(1)),
+                to_row_root: Some(ObjectRef::Id(10)),
+            }]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.0);
+
+        let idx12 = scene.resolve_ref(ObjectRef::Id(12)).expect("hero_b");
+        let w0 = scene.transforms.world(idx12);
+        let r0 = scene.layout.solved_rect(BoxId(scene.tree.payload(idx12)));
+        assert!(
+            (w0[4] - 80.0).abs() < 0.5 && (r0.width - 240.0).abs() < 0.5,
+            "takeoff at p=0.0 must be x=80, w=240, got x={}, w={}",
+            w0[4],
+            r0.width
+        );
+
+        // Advance to p=0.5: must be x=lerp(80, 140, 0.5)=110 and w=lerp(240, 120, 0.5)=180 (centered at 200)!
+        let mut mid = NxcbBuilder::new();
+        mid.set_number(ObjectRef::Id(50), PROP_LIVE_FLIGHT_PROGRESS, 0.5);
+        scene.apply_command_buffer(&mid.finish()).expect("mid");
+        scene.advance(0.2);
+
+        let wm = scene.transforms.world(idx12);
+        let rm = scene.layout.solved_rect(BoxId(scene.tree.payload(idx12)));
+        assert!(
+            (wm[4] - 110.0).abs() < 0.5,
+            "mid tx={}, expected 110 (probed final resting x=140 from carry_easing)",
+            wm[4]
+        );
+        assert!(
+            (rm.width - 180.0).abs() < 0.5,
+            "mid width={}, expected 180",
+            rm.width
+        );
+        assert!(
+            (rm.height - 180.0).abs() < 0.5,
+            "mid height={}, expected 180",
+            rm.height
         );
     }
 
