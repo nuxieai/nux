@@ -3474,5 +3474,84 @@ fn safepoint_runs_after_protected_and_coroutine_returns() -> TestResult {
         "Finish, HostCont, and Pending must remain compact and inline",
     )?;
 
+    // 8. Successful `xpcall` with 0 or 1 requested results (and multret with
+    //    0 callee results) must release its unused handler slot (`func + 1`)
+    //    before the return safepoint so a weakly referenced handler is collected
+    //    under GC pressure.
+    let recurse_void_bc = v3_chunk(
+        &[],
+        8,
+        1,
+        &[
+            insn_abc(op::MOVE, 1, 0, 0),
+            insn_abc(op::MOVE, 2, 0, 0),
+            insn_ad(op::LOADN, 3, 100),
+            insn_abc(op::CALL, 1, 3, 2),
+            insn_abc(op::RETURN, 0, 1, 0),
+        ],
+        &[],
+        0,
+    );
+    for (nres_byte, multret_void) in [(1u8, false), (2u8, false), (0u8, true)] {
+        let mut vm = Vm::new()?;
+        let xpcall_fn: Function = vm.globals()?.get(&mut vm, "xpcall")?;
+        let recurse = vm.load(b"rec_xpcall_weak", &recurse_bc)?;
+        let body = if multret_void {
+            vm.load(b"rec_xpcall_void", &recurse_void_bc)?
+        } else {
+            vm.load(b"rec_xpcall_body", &recurse_bc)?
+        };
+        let weak = vm.create_table()?;
+        let weak_mt = vm.create_table()?;
+        weak_mt.set(&mut vm, "__mode", "v")?;
+        weak.set_metatable(&mut vm, Some(&weak_mt))?;
+        let box_t = vm.create_table()?;
+        {
+            let handler_fn = vm.load(b"tmp_handler", &handler_bc)?;
+            weak.set(&mut vm, 1i64, &handler_fn)?;
+            box_t.set(&mut vm, 1i64, &handler_fn)?;
+        }
+        let call_args: u8 = if multret_void { 4 } else { 5 };
+        let driver = vm.load(
+            b"drv_xpcall_weak_handler",
+            &v3_chunk(
+                &[],
+                10,
+                5,
+                &[
+                    // r0=xpcall, r1=body, r2=recurse, r3=box_t, r4=weak
+                    insn_abc(op::MOVE, 5, 0, 0),      // r5 = xpcall
+                    insn_abc(op::MOVE, 6, 1, 0),      // r6 = body
+                    insn_abc(op::GETTABLEN, 7, 3, 0), // r7 = box_t[1] (handler)
+                    insn_abc(op::LOADNIL, 8, 0, 0),   // r8 = nil
+                    insn_abc(op::SETTABLEN, 8, 3, 0), // box_t[1] = nil
+                    insn_abc(op::MOVE, 8, 2, 0),      // r8 = recurse
+                    insn_ad(op::LOADN, 9, 100),       // r9 = 100 (used when !multret_void)
+                    insn_abc(op::CALL, 5, call_args, nres_byte),
+                    insn_abc(op::GETTABLEN, 8, 4, 0), // r8 = weak[1]
+                    insn_abc(op::RETURN, 8, 2, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let _ = vm.full_gc();
+        let live = vm.used_memory();
+        // 56 KiB garbage table stays below the 64 KiB pressure threshold for
+        // `live + 128 KiB`; stack growth inside `xpcall` pushes `used` past
+        // pressure so `pcall_returned`'s safepoint runs a full collection.
+        check(
+            vm.core.heap.new_table(3584, 0).is_ok(),
+            "allocate 56 KiB temporary garbage table",
+        )?;
+        vm.set_memory_limit(Some(live.saturating_add(128 * 1024)));
+        let remaining: Value =
+            driver.call(&mut vm, (&xpcall_fn, &body, &recurse, &box_t, &weak))?;
+        check(
+            remaining.is_nil() && vm.used_memory() < live.saturating_add(48 * 1024),
+            "unused xpcall handler slot must be cleared before return safepoint",
+        )?;
+    }
+
     Ok(())
 }

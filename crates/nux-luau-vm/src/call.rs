@@ -1438,7 +1438,15 @@ impl Core {
         let Some((done, pending)) = self.exec.frames.pop() else {
             return Ok(None);
         };
-        self.finish_true_results(done.func(), callee, n, done.nresults())?;
+        let func = done.func();
+        let first = func.saturating_add(1);
+        self.finish_true_results(func, callee, n, done.nresults())?;
+        // For `xpcall` (`callee > func + 1`), slot `func + 1` held the handler;
+        // clear it when no callee result overwrote it so the following
+        // safepoint does not retain the handler as a live caller register.
+        if callee > first && self.exec.top <= first {
+            self.set(first, Value::Nil);
+        }
         self.safepoint();
         Ok(Some((done, pending)))
     }

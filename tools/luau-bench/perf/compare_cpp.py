@@ -466,11 +466,22 @@ def format_comparison(
 
 
 def _validate_passes_field(doc: dict[str, Any], label: str) -> str | None:
-    passes = doc.get("passes")
-    if passes is None:
+    if "passes" not in doc:
         return None
+    passes = doc["passes"]
     if not isinstance(passes, list):
         return f"{label} has invalid 'passes' field"
+    expected_runs: int | None = None
+    if "runs" in doc:
+        raw_runs = doc["runs"]
+        if not isinstance(raw_runs, bool) and isinstance(raw_runs, int) and raw_runs >= 1:
+            expected_runs = raw_runs
+    if expected_runs is not None and len(passes) != expected_runs:
+        return (
+            f"{label} records {len(passes)} pass(es) in 'passes', "
+            f"expected {expected_runs} to match 'runs'"
+        )
+    seen_passes: set[int] = set()
     for p in passes:
         if not isinstance(p, dict):
             return f"{label} has invalid entry in 'passes'"
@@ -479,6 +490,18 @@ def _validate_passes_field(doc: dict[str, Any], label: str) -> str | None:
                 f"{label} contains a pass flagged over_max_load "
                 "(ran on a loaded host; unsuitable as a baseline)"
             )
+        if expected_runs is not None or "pass" in p:
+            pass_num = p.get("pass")
+            if (
+                isinstance(pass_num, bool)
+                or not isinstance(pass_num, int)
+                or pass_num < 1
+                or (expected_runs is not None and pass_num > expected_runs)
+            ):
+                return f"{label} has invalid pass number {pass_num!r} in 'passes'"
+            if pass_num in seen_passes:
+                return f"{label} has duplicate pass number {pass_num} in 'passes'"
+            seen_passes.add(pass_num)
     return None
 
 
@@ -674,6 +697,37 @@ def main(argv: list[str] | None = None) -> int:
     external_bin = args.external_bin.resolve()
     if err := _validate_executable(external_bin, "--external-bin"):
         print(f"compare_cpp: {err}", file=sys.stderr)
+        return 2
+    resolved_cpp_json = args.cpp_json.resolve() if args.cpp_json is not None else None
+    resolved_nuxie_in = (
+        args.nuxie_json_in.resolve()
+        if (not args.cpp_only and args.nuxie_json_in is not None)
+        else None
+    )
+    resolved_nuxie_out = (
+        args.nuxie_json.resolve()
+        if (not args.cpp_only and args.nuxie_json_in is None and args.nuxie_json is not None)
+        else None
+    )
+    if (
+        resolved_cpp_json is not None
+        and resolved_nuxie_in is not None
+        and resolved_cpp_json == resolved_nuxie_in
+    ):
+        print(
+            f"compare_cpp: --cpp-json must not alias --nuxie-json-in ({resolved_cpp_json})",
+            file=sys.stderr,
+        )
+        return 2
+    if (
+        resolved_cpp_json is not None
+        and resolved_nuxie_out is not None
+        and resolved_cpp_json == resolved_nuxie_out
+    ):
+        print(
+            f"compare_cpp: --cpp-json must not alias --nuxie-json ({resolved_cpp_json})",
+            file=sys.stderr,
+        )
         return 2
     nuxie_bin = args.nuxie_bin.resolve()
     preloaded_nuxie_doc: dict[str, Any] | None = None

@@ -95,7 +95,10 @@ else:
                 "vm": "nuxie",
                 "runs": 2,
                 "meta": {"clock": "wall"},
-                "passes": [],
+                "passes": [
+                    {"pass": 1, "over_max_load": False},
+                    {"pass": 2, "over_max_load": False},
+                ],
                 "summary": {"benches": 3, "ok": 3, "geomean_ms": 15.0},
                 "benches": {
                     "tests__sieve": {
@@ -207,7 +210,7 @@ doc = {{
     "vm": "nuxie",
     "runs": 1,
     "meta": {{"clock": "wall"}},
-    "passes": [],
+    "passes": [{{"pass": 1, "over_max_load": False}}],
     "summary": {{"benches": 1, "ok": 1, "geomean_ms": 15.0}},
     "benches": {{
         "tests__sieve": {{"status": "ok", "median_ms": 15.0, "pass_medians_ms": [15.0]}}
@@ -861,7 +864,7 @@ doc = {{
     "vm": "nuxie",
     "runs": 1,
     "meta": {{"clock": "wall"}},
-    "passes": [],
+    "passes": [{{"pass": 1, "over_max_load": False}}],
     "summary": {{"benches": 1, "ok": 1, "geomean_ms": 0.0008}},
     "benches": {{
         "tests__fast": {{
@@ -1428,6 +1431,84 @@ sys.exit(1)
                 )
             self.assertEqual(rc_bad_exec, 2)
             self.assertIn("failed to launch nuxie runner", stderr4.getvalue())
+
+            # 7. Output path aliasing (`--cpp-json` == `--nuxie-json-in` or `--nuxie-json`)
+            #    fails cleanly with exit 2 without overwriting the saved baseline.
+            before_bytes = three_pass_nuxie.read_text(encoding="utf-8")
+            stderr5 = io.StringIO()
+            with contextlib.redirect_stderr(stderr5):
+                rc_alias_in = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(three_pass_nuxie),
+                        "--cpp-json",
+                        str(three_pass_nuxie),
+                    ]
+                )
+            self.assertEqual(rc_alias_in, 2)
+            self.assertIn("must not alias --nuxie-json-in", stderr5.getvalue())
+            self.assertEqual(three_pass_nuxie.read_text(encoding="utf-8"), before_bytes)
+
+            shared_out = root / "shared.json"
+            stderr6 = io.StringIO()
+            with contextlib.redirect_stderr(stderr6):
+                rc_alias_out = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--nuxie-bin",
+                        str(loaded_nuxie),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--cpp-json",
+                        str(shared_out),
+                        "--nuxie-json",
+                        str(shared_out),
+                    ]
+                )
+            self.assertEqual(rc_alias_out, 2)
+            self.assertIn("must not alias --nuxie-json", stderr6.getvalue())
+
+            # 8. Saved `passes` metadata contradicting `runs` (e.g. `runs: 3` with
+            #    only 1 pass recorded, or duplicate pass numbers) fails with exit 2.
+            short_passes_json = root / "short_passes.json"
+            short_passes_json.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "runs": 3,
+                        "meta": {"clock": "wall"},
+                        "passes": [{"pass": 1, "over_max_load": False}],
+                        "benches": {
+                            "case": {
+                                "status": "ok",
+                                "median_ms": 2.0,
+                                "pass_medians_ms": [1.0, 2.0, 2.0],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr7 = io.StringIO()
+            with contextlib.redirect_stderr(stderr7):
+                rc_short_passes = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(short_passes_json),
+                    ]
+                )
+            self.assertEqual(rc_short_passes, 2)
+            self.assertIn("expected 3 to match 'runs'", stderr7.getvalue())
 
 
 if __name__ == "__main__":

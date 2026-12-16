@@ -7,8 +7,8 @@
 
 use luau_bench::vm;
 use luau_bench::{
-    BenchResult, Verdict, compare, parse_result_file, results_csv, results_json_with_precision,
-    script_benches, script_benches_strict,
+    BenchResult, Verdict, compare, parse_result_file, results_csv_with_precision,
+    results_json_with_precision, script_benches, script_benches_strict,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -299,7 +299,10 @@ fn run(args: &[String]) -> Result<bool, String> {
         eprintln!("luau-bench: wrote {path}");
     }
     if let Some(path) = flags.one("csv") {
-        write(Path::new(path), &results_csv(&benches))?;
+        write(
+            Path::new(path),
+            &results_csv_with_precision(&benches, full_precision),
+        )?;
         eprintln!("luau-bench: wrote {path}");
     }
     let failed = benches
