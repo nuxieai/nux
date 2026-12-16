@@ -137,6 +137,9 @@ pub struct BenchResult {
     pub pass_medians_ms: Vec<f64>,
     /// Error text from passes where the script failed.
     pub errors: Vec<String>,
+    /// Optional raw report description (emitted in `--strict-reports` mode so
+    /// cross-VM comparators can verify single-report scripts matched workloads).
+    pub description: Option<String>,
 }
 
 impl BenchResult {
@@ -180,11 +183,25 @@ pub fn results_json_with_precision(
     let mut bench_map = Map::new();
     for (id, result) in benches {
         let entry = match result.median_ms() {
-            Some(median_ms) => json!({
-                "status": "ok",
-                "median_ms": fmt_ms(median_ms),
-                "pass_medians_ms": result.pass_medians_ms.iter().map(|value| fmt_ms(*value)).collect::<Vec<_>>(),
-            }),
+            Some(median_ms) => {
+                let mut obj = Map::new();
+                obj.insert("status".into(), json!("ok"));
+                obj.insert("median_ms".into(), json!(fmt_ms(median_ms)));
+                obj.insert(
+                    "pass_medians_ms".into(),
+                    json!(
+                        result
+                            .pass_medians_ms
+                            .iter()
+                            .map(|value| fmt_ms(*value))
+                            .collect::<Vec<_>>()
+                    ),
+                );
+                if let Some(description) = &result.description {
+                    obj.insert("description".into(), json!(description));
+                }
+                Value::Object(obj)
+            }
             None => json!({ "status": "error", "errors": result.errors }),
         };
         bench_map.insert(id.clone(), entry);
@@ -501,6 +518,7 @@ mod tests {
             BenchResult {
                 pass_medians_ms: vec![0.0004],
                 errors: Vec::new(),
+                description: Some("fast case".to_string()),
             },
         );
         let rounded = results_json("nuxie", 1, &Map::new(), &[], &benches);
@@ -508,6 +526,10 @@ mod tests {
         assert_eq!(
             rounded["benches"]["tests__fast"]["pass_medians_ms"],
             json!([0.0])
+        );
+        assert_eq!(
+            rounded["benches"]["tests__fast"]["description"],
+            json!("fast case")
         );
         assert_eq!(rounded["summary"]["geomean_ms"], json!(0.0));
 

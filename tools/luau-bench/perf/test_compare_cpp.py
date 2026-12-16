@@ -1664,6 +1664,91 @@ else:
             self.assertEqual(drift_doc["benches"]["case"]["status"], "error")
             self.assertIn("bench set mismatch", drift_doc["benches"]["case"]["errors"][0])
 
+            # 12. Single-report descriptions differing across VMs (`nuxie-workload`
+            #     vs `cpp-workload`) are rejected as failed/invalid.
+            other_desc_nuxie = _write_executable(
+                root / "other_desc_nuxie",
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+json_path = Path(args[args.index("--json") + 1])
+doc = {{
+    "schema": 1,
+    "vm": "nuxie",
+    "runs": 1,
+    "meta": {{"clock": "wall"}},
+    "passes": [{{"pass": 1, "over_max_load": False}}],
+    "benches": {{
+        "case": {{
+            "status": "ok",
+            "median_ms": 2.0,
+            "pass_medians_ms": [2.0],
+            "description": "nuxie-workload",
+        }}
+    }},
+}}
+json_path.write_text(json.dumps(doc), encoding="utf-8")
+""",
+            )
+            cpp_other_desc = _write_executable(
+                root / "cpp_other_desc",
+                f"""#!{sys.executable}
+print("|><|cpp-workload|><|1.0||_||")
+""",
+            )
+            stdout5 = io.StringIO()
+            with contextlib.redirect_stdout(stdout5):
+                rc_desc_mismatch = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(cpp_other_desc),
+                        "--nuxie-bin",
+                        str(other_desc_nuxie),
+                        "--scripts",
+                        str(scripts_dir),
+                    ]
+                )
+            self.assertEqual(rc_desc_mismatch, 1)
+            self.assertIn("failed/invalid benches: ['case']", stdout5.getvalue())
+
+            # 13. Output path aliasing a selected `.lua` script or runner binary is
+            #     rejected with exit 2 before executing or overwriting the input.
+            script_path = scripts_dir / "case.lua"
+            orig_script = script_path.read_text(encoding="utf-8")
+            stderr12 = io.StringIO()
+            with contextlib.redirect_stderr(stderr12):
+                rc_script_alias = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(script_path),
+                    ]
+                )
+            self.assertEqual(rc_script_alias, 2)
+            self.assertIn("must not alias script case", stderr12.getvalue())
+            self.assertEqual(script_path.read_text(encoding="utf-8"), orig_script)
+
+            stderr13 = io.StringIO()
+            with contextlib.redirect_stderr(stderr13):
+                rc_bin_alias = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(stub_cpp),
+                    ]
+                )
+            self.assertEqual(rc_bin_alias, 2)
+            self.assertIn("must not alias --external-bin", stderr13.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
