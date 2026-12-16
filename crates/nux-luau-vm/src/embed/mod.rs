@@ -1345,12 +1345,12 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         } else {
             CallMode::Counted
         };
-        let cont = Cont::Host(Box::new(HostCont {
+        let cont = Cont::Host(HostCont {
             k: self.cont,
             data: self.data,
             catch: None,
-            results_from: func,
-        }));
+            results_from: u32::try_from(func).unwrap_or(u32::MAX),
+        });
         self.vm.request.set_by_host(Request::Call {
             func,
             nargs,
@@ -1373,16 +1373,17 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         } else {
             CallMode::CountedYieldable
         };
-        let cont = Cont::Host(Box::new(HostCont {
+        let func_u32 = u32::try_from(func).unwrap_or(u32::MAX);
+        let cont = Cont::Host(HostCont {
             k: self.cont,
             data: self.data,
             catch: Some(Catch {
-                callee: func,
+                callee: func_u32,
                 handler: None,
                 saved,
             }),
-            results_from: func,
-        }));
+            results_from: func_u32,
+        });
         self.vm.request.set_by_host(Request::Call {
             func,
             nargs,
@@ -1411,12 +1412,12 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         }
         let data = self.data;
         let cont = self.cont.map(|k| {
-            Cont::Host(Box::new(HostCont {
+            Cont::Host(HostCont {
                 k: Some(k),
                 data,
                 catch: None,
                 results_from: 0,
-            }))
+            })
         });
         self.vm.request.set_by_host(Request::Yield { n, cont });
         Ok(0)

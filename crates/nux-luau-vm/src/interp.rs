@@ -30,17 +30,25 @@ use crate::table::TM_FLAG_NAMECALL;
 use crate::value::{FnId, LU_TAG_ITERATOR, StrId, TableId, UdId, Value};
 use crate::vm::{Core, Frame, MIN_STACK, Tm, WINDOW};
 
+/// Narrow a stack slot or bytecode PC to `u32` (matching `Frame::narrow`).
+#[inline]
+fn narrow_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 /// The rest of an instruction that waits on a metamethod call: where its
-/// frame continues and what it does with the result.
+/// frame continues and what it does with the result. Stored inline in
+/// [`Wait::Op`] with `u32` slot/PC indices so metamethod dispatch never
+/// heap-allocates.
 pub(crate) struct Finish {
     pub(crate) kind: FinishKind,
     /// Applied to the call's first result first.
     pub(crate) post: Post,
     /// The instruction after this one.
-    pub(crate) pc: usize,
+    pub(crate) pc: u32,
     /// Caller's `exec.top` before the metamethod call (preserves narrowed
     /// multiret `top` across `NAMECALL`/`GETTABLE*` before `CALL B=0`).
-    pub(crate) saved_top: usize,
+    pub(crate) saved_top: u32,
 }
 
 pub(crate) enum FinishKind {
@@ -49,14 +57,14 @@ pub(crate) enum FinishKind {
     /// `__newindex`: no result.
     Discard,
     /// A conditional jump: to `target` when the result's truth is `want`.
-    Branch { want: bool, target: usize },
+    Branch { want: bool, target: u32 },
     /// `CONCAT`: the result goes to `slot`, then the rest of the operands.
     Concat {
         a: u8,
         b: u8,
-        slot: usize,
-        total: usize,
-        last: usize,
+        slot: u32,
+        total: u32,
+        last: u32,
     },
     /// `NAMECALL` through `__index`: the method goes to `a`; nil is an error
     /// naming the constant `key`.
@@ -66,7 +74,7 @@ pub(crate) enum FinishKind {
     /// `FORGPREP` after `__iter`.
     IterPrep { a: u8 },
     /// `FORGLOOP` after the iterator call: to `target` unless it ended.
-    ForGLoop { a: u8, target: usize },
+    ForGLoop { a: u8, target: u32 },
 }
 
 /// The constant index of `GETIMPORT`'s `i`th name.
@@ -306,8 +314,8 @@ impl Core {
             Finish {
                 kind,
                 post: call.post,
-                pc,
-                saved_top,
+                pc: narrow_u32(pc),
+                saved_top: narrow_u32(saved_top),
             },
             at,
             nargs,
@@ -328,7 +336,7 @@ impl Core {
         mode: CallMode,
     ) -> VmResult<()> {
         if let Some(pending) = self.exec.frames.top_pending_or_insert() {
-            pending.wait = Wait::Op(Box::new(finish));
+            pending.wait = Wait::Op(finish);
         }
         self.push_call(func, nargs, nresults, mode)
     }
@@ -367,18 +375,18 @@ impl Core {
         let proto_id = frame.proto();
         let protos = std::sync::Arc::clone(self.heap.proto_table());
         let proto = proto_id.map(|id| protos.get(id));
-        self.exec.top = finish.saved_top;
+        self.exec.top = finish.saved_top as usize;
         // Errors below name the waiting instruction.
         self.exec.pc = savedpc;
         let v = self.apply_post(finish.post, result)?;
         let reg = |r: u8| base.saturating_add(usize::from(r));
-        let mut next = finish.pc;
+        let mut next = finish.pc as usize;
         match finish.kind {
             FinishKind::Store(a) => self.set(reg(a), v),
             FinishKind::Discard => {}
             FinishKind::Branch { want, target } => {
                 if v.truthy() == want {
-                    next = target;
+                    next = target as usize;
                 }
             }
             FinishKind::Concat {
@@ -388,8 +396,8 @@ impl Core {
                 total,
                 last,
             } => {
-                self.set(slot, v);
-                match self.concat_step(total, last)? {
+                self.set(slot as usize, v);
+                match self.concat_step(total as usize, last as usize)? {
                     ConcatStep::Done => {
                         self.set(reg(a), self.get(reg(b)));
                         self.safepoint();
@@ -403,11 +411,11 @@ impl Core {
                         let kind = FinishKind::Concat {
                             a,
                             b,
-                            slot,
-                            total,
-                            last,
+                            slot: narrow_u32(slot),
+                            total: narrow_u32(total),
+                            last: narrow_u32(last),
                         };
-                        self.push_meta(call, kind, finish.pc)?;
+                        self.push_meta(call, kind, finish.pc as usize)?;
                         return Ok(Flow::Continue);
                     }
                 }
@@ -428,7 +436,11 @@ impl Core {
                 match self.import_steps(k, aux, done, v)? {
                     Ok(v) => self.set(reg(a), v),
                     Err((call, done)) => {
-                        self.push_meta(call, FinishKind::Import { a, aux, done }, finish.pc)?;
+                        self.push_meta(
+                            call,
+                            FinishKind::Import { a, aux, done },
+                            finish.pc as usize,
+                        )?;
                         return Ok(Flow::Continue);
                     }
                 }
@@ -442,7 +454,7 @@ impl Core {
                 let first = self.get(reg(a).saturating_add(3));
                 self.set(reg(a).saturating_add(2), first);
                 if !first.is_nil() {
-                    next = target;
+                    next = target as usize;
                 }
             }
         }
@@ -548,7 +560,14 @@ impl Core {
         match step {
             Meta::Done(v) => Ok(Some(branch(v.truthy()))),
             Meta::Call(call) => {
-                self.push_meta(call, FinishKind::Branch { want, target }, next)?;
+                self.push_meta(
+                    call,
+                    FinishKind::Branch {
+                        want,
+                        target: narrow_u32(target),
+                    },
+                    next,
+                )?;
                 Ok(None)
             }
         }
@@ -1320,9 +1339,9 @@ impl Core {
                 let kind = FinishKind::Concat {
                     a,
                     b,
-                    slot,
-                    total,
-                    last,
+                    slot: narrow_u32(slot),
+                    total: narrow_u32(total),
+                    last: narrow_u32(last),
                 };
                 self.push_meta(call, kind, pc)?;
                 return Ok(false);
@@ -1444,8 +1463,8 @@ impl Core {
                 let finish = Finish {
                     kind: FinishKind::IterPrep { a },
                     post: Post::Value,
-                    pc: jump(pc, insn_d(insn)),
-                    saved_top: frame_top,
+                    pc: narrow_u32(jump(pc, insn_d(insn))),
+                    saved_top: narrow_u32(frame_top),
                 };
                 self.wait_then_call(finish, slot, 1, 3, CallMode::Counted)?;
                 return Ok(None);
@@ -1495,11 +1514,11 @@ impl Core {
         let finish = Finish {
             kind: FinishKind::ForGLoop {
                 a,
-                target: jump(pc, insn_d(insn)),
+                target: narrow_u32(jump(pc, insn_d(insn))),
             },
             post: Post::Value,
-            pc: pc.wrapping_add(1),
-            saved_top: frame_top,
+            pc: narrow_u32(pc.wrapping_add(1)),
+            saved_top: narrow_u32(frame_top),
         };
         let nresults = (aux & 0xff) as i32;
         self.wait_then_call(finish, call, 2, nresults, CallMode::CountedYieldable)

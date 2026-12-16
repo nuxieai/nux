@@ -761,8 +761,8 @@ impl Protected {
 
     pub(crate) fn catch(&self) -> Option<Catch> {
         Some(Catch {
-            callee: self.callee as usize,
-            handler: self.handler.map(|h| h as usize),
+            callee: self.callee,
+            handler: self.handler,
             saved: self.saved,
         })
     }

@@ -581,7 +581,7 @@ impl<H: Host> HostedVm<H> {
             return Ok(());
         };
         if let Some(slot) = catcher.catch.handler {
-            catcher.throw = self.run_error_handler(slot, catcher.throw, loan);
+            catcher.throw = self.run_error_handler(slot as usize, catcher.throw, loan);
         }
         self.core.finish_catch(catcher);
         Ok(())

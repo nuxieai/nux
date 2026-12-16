@@ -81,9 +81,9 @@ pub(crate) struct Saved {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Catch {
     /// The callee's function slot: upvalues at or above it close on error.
-    pub(crate) callee: usize,
+    pub(crate) callee: u32,
     /// `xpcall`'s handler slot.
-    pub(crate) handler: Option<usize>,
+    pub(crate) handler: Option<u32>,
     /// The counters at the protected call (C++ `luaD_pcall`'s
     /// `oldnCcalls`).
     pub(crate) saved: Saved,
@@ -189,14 +189,14 @@ pub(crate) struct HostCont {
     /// For a protected call: what it protects.
     pub(crate) catch: Option<Catch>,
     /// The requested call's function slot, where its results land.
-    pub(crate) results_from: usize,
+    pub(crate) results_from: u32,
 }
 
 /// The rest of a native after what it requested: a builtin's continuation
 /// (code in the core) or a host function's (an entry the driver runs).
 pub(crate) enum Cont {
     Lib(LibCont),
-    Host(Box<HostCont>),
+    Host(HostCont),
 }
 
 impl Cont {
@@ -216,7 +216,7 @@ pub(crate) enum Wait {
     #[default]
     Idle,
     /// A Lua frame whose instruction waits on a metamethod.
-    Op(Box<crate::interp::Finish>),
+    Op(crate::interp::Finish),
     /// A native waiting on the callee it requested.
     Native(Cont),
     /// A native whose callee finished; its continuation runs next.
@@ -1094,7 +1094,7 @@ impl Core {
                     Outcome::Err(throw) => {
                         // C++ `luaD_pcall`'s `seterrorobj` at the function's
                         // slot.
-                        let func = cont.catch.map_or(self.exec.top, |c| c.callee);
+                        let func = cont.catch.map_or(self.exec.top, |c| c.callee as usize);
                         self.ensure_stack(func.saturating_add(1))?;
                         self.set(func, throw.value);
                         self.exec.top = func.saturating_add(1);
@@ -1114,7 +1114,7 @@ impl Core {
                     // none): the function returns the call's results, which
                     // start at the callee's slot (the error value after a
                     // failed protected call), whatever the arguments were.
-                    None => Ok(self.exec.top.saturating_sub(cont.results_from)),
+                    None => Ok(self.exec.top.saturating_sub(cont.results_from as usize)),
                 }
             }
             other => {
@@ -1279,7 +1279,7 @@ impl Core {
                 }
                 Ok(Flow::Inline)
             }
-            Wait::Op(finish) => self.finish_op(*finish, done.func()),
+            Wait::Op(finish) => self.finish_op(finish, done.func()),
             Wait::Native(cont) => {
                 if let Some(pending) = self.exec.frames.top_pending() {
                     pending.wait = Wait::Ready(cont, Outcome::Ok);
@@ -1508,7 +1508,7 @@ impl Core {
             catch,
             throw,
         } = catcher;
-        self.close_upvals(catch.callee);
+        self.close_upvals(catch.callee as usize);
         self.exec.frames.truncate(index.saturating_add(1));
         self.restore_call_limit();
         self.restore_calls(catch.saved);

@@ -37,6 +37,7 @@ import time
 from typing import Any
 
 SCHEMA = 1
+MAX_TIMEOUT_SECONDS = 86_400.0
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_MERGE_SCRIPT = REPO_ROOT / "tests" / "luau-bench" / "merge.py"
 DEFAULT_NUXIE_BIN = REPO_ROOT / "target" / "release" / "luau-bench__bin"
@@ -168,7 +169,7 @@ def run_external_script(
         )
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout:.0f}s"
-    except OSError as exc:
+    except (OSError, OverflowError, ValueError) as exc:
         return None, str(exc)
 
     stdout_text = proc.stdout.decode("utf-8", errors="replace")
@@ -605,6 +606,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow --nuxie-json-in files that omit meta.clock (legacy wall-clock JSON).",
     )
     ap.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Allow comparisons to exit 0 when some selected benches exist in only one result file.",
+    )
+    ap.add_argument(
         "--markdown",
         action="store_true",
         help="Format the comparison table as GitHub-flavored Markdown.",
@@ -617,8 +623,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.runs < 1:
         print("compare_cpp: --runs must be at least 1", file=sys.stderr)
         return 2
-    if not math.isfinite(args.timeout) or args.timeout <= 0.0:
-        print("compare_cpp: --timeout must be a positive finite number", file=sys.stderr)
+    if (
+        not math.isfinite(args.timeout)
+        or args.timeout <= 0.0
+        or args.timeout > MAX_TIMEOUT_SECONDS
+    ):
+        print(
+            f"compare_cpp: --timeout must be a positive finite number <= {int(MAX_TIMEOUT_SECONDS)}s",
+            file=sys.stderr,
+        )
         return 2
     external_bin = args.external_bin.resolve()
     if err := _validate_executable(external_bin, "--external-bin"):
@@ -682,6 +695,28 @@ def main(argv: list[str] | None = None) -> int:
                         file=sys.stderr,
                     )
                 return 2
+            passes = loaded.get("passes")
+            if passes is not None:
+                if not isinstance(passes, list):
+                    print(
+                        f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} has invalid 'passes' field",
+                        file=sys.stderr,
+                    )
+                    return 2
+                for p in passes:
+                    if not isinstance(p, dict):
+                        print(
+                            f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} has invalid entry in 'passes'",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    if p.get("over_max_load") not in (None, False):
+                        print(
+                            f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} contains a pass flagged "
+                            "over_max_load (ran on a loaded host; unsuitable as a baseline)",
+                            file=sys.stderr,
+                        )
+                        return 2
             preloaded_nuxie_doc = loaded
         elif err := _validate_executable(nuxie_bin, "--nuxie-bin"):
             print(
@@ -768,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
 
         rows, only, failed = compare_docs(nuxie_doc, cpp_doc)
         print(format_comparison(rows, only, failed=failed, markdown=args.markdown))
-        return 0 if (rows and not failed) else 1
+        return 0 if (rows and not failed and (args.allow_partial or not only)) else 1
 
 
 if __name__ == "__main__":
