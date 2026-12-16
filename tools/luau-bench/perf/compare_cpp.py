@@ -129,7 +129,6 @@ def run_external_script(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             timeout=timeout,
             env=env,
             check=False,
@@ -139,11 +138,13 @@ def run_external_script(
     except OSError as exc:
         return None, str(exc)
 
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        detail = (stderr_text or stdout_text).strip().splitlines()
         msg = detail[0] if detail else f"exit status {proc.returncode}"
         return None, f"exit {proc.returncode}: {msg}"
-    return proc.stdout.splitlines(), None
+    return stdout_text.splitlines(), None
 
 
 def run_external_suite(
@@ -159,6 +160,7 @@ def run_external_suite(
     extra = list(extra_args or [])
     env = _wall_env()
     benches: dict[str, dict[str, Any]] = {}
+    script_expected_ids: dict[str, set[str]] = {}
     script_bench_ids: dict[str, set[str]] = {}
     script_errors: dict[str, list[str]] = {}
     passes: list[dict[str, Any]] = []
@@ -178,9 +180,23 @@ def run_external_suite(
             if not parsed:
                 script_errors.setdefault(stem, []).append("no report line printed")
                 continue
+            pass_ids = [bench_id for bench_id, _ in parsed]
+            pass_id_set = set(pass_ids)
             seen = script_bench_ids.setdefault(stem, set())
+            seen.update(pass_id_set)
+            if len(pass_id_set) != len(pass_ids):
+                script_errors.setdefault(stem, []).append(
+                    f"pass {pass_num}: duplicate bench report id"
+                )
+                continue
+            expected = script_expected_ids.setdefault(stem, pass_id_set)
+            if pass_id_set != expected:
+                script_errors.setdefault(stem, []).append(
+                    f"pass {pass_num}: bench set mismatch "
+                    f"(expected {sorted(expected)}, got {sorted(pass_id_set)})"
+                )
+                continue
             for bench_id, times_ms in parsed:
-                seen.add(bench_id)
                 entry = benches.setdefault(
                     bench_id, {"pass_medians_ms": [], "errors": []}
                 )
@@ -238,7 +254,7 @@ def build_results_doc(
         entry = raw_benches[bench_id]
         errors = entry.get("errors") or []
         pass_medians = entry.get("pass_medians_ms") or []
-        if not errors and pass_medians:
+        if not errors and len(pass_medians) == runs:
             med = statistics.median(pass_medians)
             ok_medians.append(med)
             bench_map[bench_id] = {
@@ -247,7 +263,10 @@ def build_results_doc(
                 "pass_medians_ms": [round3(v) for v in pass_medians],
             }
         else:
-            bench_map[bench_id] = {"status": "error", "errors": list(errors)}
+            errs = list(errors)
+            if not errs:
+                errs.append(f"incomplete passes: got {len(pass_medians)} of {runs}")
+            bench_map[bench_id] = {"status": "error", "errors": errs}
     gm = geomean(ok_medians)
     return {
         "schema": SCHEMA,
@@ -499,7 +518,32 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            clock = (loaded.get("meta") or {}).get("clock")
+            if loaded.get("schema") != SCHEMA:
+                print(
+                    f"compare_cpp: --nuxie-json-in has schema={loaded.get('schema')!r}, expected {SCHEMA}",
+                    file=sys.stderr,
+                )
+                return 2
+            if loaded.get("vm") != "nuxie":
+                print(
+                    f"compare_cpp: --nuxie-json-in has vm={loaded.get('vm')!r}, expected 'nuxie'",
+                    file=sys.stderr,
+                )
+                return 2
+            if not isinstance(loaded.get("benches"), dict):
+                print(
+                    f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} is missing a 'benches' object",
+                    file=sys.stderr,
+                )
+                return 2
+            meta = loaded.get("meta")
+            if meta is not None and not isinstance(meta, dict):
+                print(
+                    f"compare_cpp: --nuxie-json-in {args.nuxie_json_in} has invalid 'meta' field",
+                    file=sys.stderr,
+                )
+                return 2
+            clock = (meta or {}).get("clock")
             if clock not in (None, "wall"):
                 print(
                     f"compare_cpp: --nuxie-json-in has meta.clock={clock!r}, expected 'wall' "

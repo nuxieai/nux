@@ -233,6 +233,11 @@ fn concat_array(
     first_k: i32,
 ) -> VmResult<usize> {
     let mut stack_buf = [0u8; 2048];
+    let buf_cap = if vm.heap.check_alloc(stack_buf.len()).is_ok() {
+        stack_buf.len().min(vm.heap.string_limit)
+    } else {
+        0
+    };
     let mut pos = 0usize;
     let mut overflow_at: Option<usize> = None;
     let mut bad: Option<(i32, Value)> = None;
@@ -241,6 +246,12 @@ fn concat_array(
         let sep = sep_id.map_or(&b""[..], |id| vm.heap.str_bytes(id));
         let slice = vm.heap.table(t).array().get(start..end).unwrap_or(&[]);
         for (idx, &v) in slice.iter().enumerate() {
+            let add_sep = if idx > 0 { sep.len() } else { 0 };
+            let after_sep = pos.saturating_add(add_sep);
+            if after_sep > buf_cap {
+                overflow_at = Some(idx);
+                break;
+            }
             let piece: &[u8] = match v {
                 Value::String(id) => vm.heap.str_bytes(id),
                 Value::Number(n) => crate::num::format_num_bytes(n, &mut num_buf),
@@ -249,17 +260,16 @@ fn concat_array(
                     break;
                 }
             };
-            let add_sep = if idx > 0 { sep.len() } else { 0 };
-            let next_pos = pos.saturating_add(add_sep).saturating_add(piece.len());
-            if next_pos > stack_buf.len() {
+            let next_pos = after_sep.saturating_add(piece.len());
+            if next_pos > buf_cap {
                 overflow_at = Some(idx);
                 break;
             }
             if add_sep > 0 {
-                if let Some(dst) = stack_buf.get_mut(pos..pos.saturating_add(add_sep)) {
+                if let Some(dst) = stack_buf.get_mut(pos..after_sep) {
                     dst.copy_from_slice(sep);
                 }
-                pos = pos.saturating_add(add_sep);
+                pos = after_sep;
             }
             if let Some(dst) = stack_buf.get_mut(pos..next_pos) {
                 dst.copy_from_slice(piece);
