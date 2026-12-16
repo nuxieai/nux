@@ -486,6 +486,7 @@ def run_nuxie_live(
         str(stage_out),
         "--meta",
         "clock=wall",
+        "--full-precision",
     ]
     if filter_substring:
         cmd.extend(["--filter", filter_substring])

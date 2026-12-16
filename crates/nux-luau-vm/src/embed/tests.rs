@@ -3355,5 +3355,116 @@ fn safepoint_runs_after_protected_and_coroutine_returns() -> TestResult {
         )?;
     }
 
+    // 6. Fast inline `FASTCALL2K` `table.insert(arr, 17)` into spare array
+    //    capacity after Lua stack growth pushes `used` past GC pressure,
+    //    followed immediately by a 64 KiB `NEWTABLE`.
+    {
+        let mut vm = Vm::new()?;
+        vm.sandbox()?;
+        let arr = vm.create_table()?;
+        // Grow `arr` to 4 array slots with 3 live entries so slot index 3 is
+        // spare capacity (`len() == 3 < array().len() == 4`).
+        arr.set(&mut vm, 1i64, 10.0f64)?;
+        arr.set(&mut vm, 2i64, 20.0f64)?;
+        arr.set(&mut vm, 3i64, 30.0f64)?;
+        let recurse = vm.load(b"rec_insert", &recurse_bc)?;
+        let mut ins_k = vec![crate::bytecode::tag::CONSTANT_NUMBER];
+        ins_k.extend_from_slice(&17.0f64.to_le_bytes());
+        // driver(recurse, arr):
+        //   recurse(recurse, 100)
+        //   FASTCALL2K 52 (table.insert), b=r1 (arr), c=1, aux=k0 (17)
+        //   CALL r2 (nil, skipped by fastcall), 2 args, 0 results
+        //   local t = NEWTABLE(4096, 0) -- 64 KiB
+        //   return 1
+        let driver = vm.load(
+            b"drv_insert",
+            &v3_chunk(
+                &[],
+                8,
+                2,
+                &[
+                    insn_abc(op::MOVE, 2, 0, 0),
+                    insn_abc(op::MOVE, 3, 0, 0),
+                    insn_ad(op::LOADN, 4, 100),
+                    insn_abc(op::CALL, 2, 3, 2),
+                    insn_abc(op::LOADNIL, 2, 0, 0),
+                    insn_abc(op::FASTCALL2K, 52, 1, 1),
+                    0, // aux: constant 0 (17.0)
+                    insn_abc(op::CALL, 2, 3, 1),
+                    insn_abc(op::NEWTABLE, 5, 0, 0),
+                    4096, // 64 KiB
+                    insn_ad(op::LOADN, 6, 1),
+                    insn_abc(op::RETURN, 6, 2, 0),
+                ],
+                &ins_k,
+                1,
+            ),
+        )?;
+        let _ = vm.full_gc();
+        let live = vm.used_memory();
+        check(
+            vm.core.heap.new_table(3072, 0).is_ok(),
+            "allocate 48 KiB temporary garbage table",
+        )?;
+        vm.set_memory_limit(Some(live.saturating_add(128 * 1024)));
+        let res: f64 = driver.call(&mut vm, (&recurse, &arr))?;
+        let fourth: Option<f64> = arr.get(&mut vm, 4i64)?;
+        let fifth: Option<f64> = arr.get(&mut vm, 5i64)?;
+        check(
+            res == 1.0 && fourth == Some(17.0) && fifth.is_none(),
+            "safepoint after inline FASTCALL2K table.insert must collect garbage and insert once",
+        )?;
+    }
+
+    // 7. Fast inline `FASTCALL1` `tostring(true)` after Lua stack growth pushes
+    //    `used` past GC pressure, followed immediately by a 64 KiB `NEWTABLE`.
+    {
+        let mut vm = Vm::new()?;
+        vm.sandbox()?;
+        let recurse = vm.load(b"rec_tostring", &recurse_bc)?;
+        // driver(recurse):
+        //   recurse(recurse, 100)
+        //   r1 = true
+        //   FASTCALL1 63 (tostring), b=r1, c=0
+        //   CALL r2 (nil, skipped by fastcall), 1 arg, 1 result
+        //   local t = NEWTABLE(4096, 0) -- 64 KiB
+        //   return r2
+        let driver = vm.load(
+            b"drv_tostring",
+            &v3_chunk(
+                &[],
+                8,
+                1,
+                &[
+                    insn_abc(op::MOVE, 2, 0, 0),
+                    insn_abc(op::MOVE, 3, 0, 0),
+                    insn_ad(op::LOADN, 4, 100),
+                    insn_abc(op::CALL, 2, 3, 2),
+                    insn_abc(op::LOADB, 1, 1, 0),
+                    insn_abc(op::LOADNIL, 2, 0, 0),
+                    insn_abc(op::FASTCALL1, 63, 1, 0),
+                    insn_abc(op::CALL, 2, 2, 2),
+                    insn_abc(op::NEWTABLE, 5, 0, 0),
+                    4096, // 64 KiB
+                    insn_abc(op::RETURN, 2, 2, 0),
+                ],
+                &[],
+                0,
+            ),
+        )?;
+        let _ = vm.full_gc();
+        let live = vm.used_memory();
+        check(
+            vm.core.heap.new_table(3072, 0).is_ok(),
+            "allocate 48 KiB temporary garbage table",
+        )?;
+        vm.set_memory_limit(Some(live.saturating_add(128 * 1024)));
+        let res: crate::LuaString = driver.call(&mut vm, &recurse)?;
+        check(
+            res.as_bytes(&vm)? == b"true",
+            "safepoint after inline FASTCALL1 tostring must collect garbage before next allocation",
+        )?;
+    }
+
     Ok(())
 }
