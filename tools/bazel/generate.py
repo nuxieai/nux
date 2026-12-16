@@ -30,11 +30,8 @@ def main():
     patch_names = {name: next(package.name for package in packages.values() if package.directory == directory) for name, directory in patches.items()}
     workspace_names = {package.name for package in packages.values() if package.directory.relative_to(ROOT).parts[0] != "vendor"}
     defaults = {name: ["default"] for name in workspace_names}
-    # The AudioWorklet kernel (tools/luau-audio-web) builds on the publisher
-    # graph and its probe on the browser graphs; both run beside the browser
-    # audio host, so these graphs link its imports.
     authoring = {
-        "nux": ["scripting"], "nux-scripting": ["luau", "browser-audio-host"],
+        "nux": ["scripting"], "nux-scripting": ["luau"],
         "nux-binary": ["test-support"], "nux-ore-metal": ["with-rive-tools"],
         "nux-renderer": [], "nux-render-stream": [], "nux-sriv": [],
         "nux-project-data": [], "nux-project-data-scripting": [],
@@ -42,7 +39,7 @@ def main():
         "nux-luau-bytecode": ["default"], "nux-luau-common": ["default"],
     }
     browser = {
-        "nux": ["scripting"], "nux-scripting": ["luau", "js-host-seed", "browser-audio-host"],
+        "nux": ["scripting"], "nux-scripting": ["luau", "js-host-seed"],
         "nux-binary": ["test-support"], "nux-render-stream": [],
         "nux-project-data": [], "nux-project-data-scripting": [],
         "nux-video-host": [],

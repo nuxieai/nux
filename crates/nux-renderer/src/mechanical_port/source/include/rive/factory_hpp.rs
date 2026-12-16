@@ -114,7 +114,7 @@
 use std::sync::Arc;
 
 use nux_render_api::{
-    Aabb, AudioDecodeError, AudioSource, ColorInt, DecodedFont, FillRule, FontDecodeError, RawPath,
+    Aabb, ColorInt, DecodedFont, FillRule, FontDecodeError, RawPath,
 };
 
 use super::refcnt_hpp::{RefCnt, RefCntTarget, rcp};
@@ -268,10 +268,6 @@ pub trait FactoryContract: FactoryAccess {
 /// below preserve nullable intrusive ownership.
 pub fn decodeFont(encoded: &[u8]) -> Result<DecodedFont, FontDecodeError> {
     nux_render_api::decode_font_bytes(encoded)
-}
-
-pub fn decodeAudio(encoded: &[u8]) -> Result<Arc<AudioSource>, AudioDecodeError> {
-    nux_render_api::decode_audio_bytes(encoded)
 }
 
 pub fn makeRenderPathFromAABB<F: FactoryContract + ?Sized>(

@@ -802,10 +802,6 @@ PORTABLE_ABI_FACADE_TEST_ONLY_FILE_ASSOCIATED_ITEMS = {
 # vendor/ prefix would let first-party helpers hide from the protected scan.
 AUDITED_UNSCANNED_THIRD_PARTY_PATHS = {
     "vendor/jpeg-decoder-0.3.2-rive-v9f",
-    "vendor/symphonia-bundle-flac-0.5.5",
-    "vendor/symphonia-bundle-mp3-0.5.5",
-    "vendor/symphonia-format-riff-0.5.5",
-    "vendor/symphonia-utils-xiph-0.5.5",
     "vendor/taffy-0.15.0-nuxie-css",
     "vendor/vk-mem-0.5.0",
 }

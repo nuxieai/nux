@@ -1,7 +1,6 @@
 """Optional native tool cuts resolved separately from shipping dependencies."""
 
 NATIVE_TOOLS_ROOTS = {
-    "nux-audio": ["audio-device"],
     "renderer-replay": ["native-metal", "native-ore-metal"],
 }
 

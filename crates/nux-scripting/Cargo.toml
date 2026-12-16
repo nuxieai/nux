@@ -30,10 +30,6 @@ compiler = [
 js-host-seed = ["nux-runtime/js-host-seed"]
 apple-authored-msl = ["luau"]
 android-authored-wgsl = ["luau"]
-# Link the browser AudioWorklet host's `nux_audio` imports into wasm32
-# builds. Without it, wasm32 audio requests fail and the module imports
-# nothing, so server-side wasm stays self-contained.
-browser-audio-host = []
 # The scripting host on the safe VM behind the `crate::luau` facade. This is
 # what every other crate's feature graph selects.
 luau = ["luau-host", "dep:nux-luau-vm"]

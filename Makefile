@@ -337,7 +337,7 @@ luau-abort-gate:
 # nux-scripting. NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing
 # flags leak to dependency crates; the per-crate lints tables scope correctly.
 LINT_GATE_DENY_CRATES = nux nux-schema nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
-LINT_GATE_WARN_CRATES = nux-audio nux-runtime nux-binary nux-ore-metal nux-capi
+LINT_GATE_WARN_CRATES = nux-runtime nux-binary nux-ore-metal nux-capi
 
 .PHONY: lint-gate
 lint-gate:
@@ -390,7 +390,6 @@ feature-compile-gate-portable:
 
 feature-compile-gate-apple:
 	@tools/report-all.sh "feature-compile-gate (apple)" \
-		"nux-audio --features audio-device" "$(RUST_BUILD) check -p nux-audio --features audio-device --all-targets" \
 		"nux --features renderer-metal" "$(RUST_BUILD) check --locked -p nux --no-default-features --features renderer-metal --lib" \
 		"nux-renderer --features renderer-metal" "$(RUST_BUILD) check --locked -p nux-renderer --no-default-features --features renderer-metal --lib" \
 		"nux-capi --features apple-metal" "$(RUST_BUILD) check --locked -p nux-capi --no-default-features --features apple-metal" \

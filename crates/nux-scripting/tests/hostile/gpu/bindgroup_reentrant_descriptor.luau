@@ -18,7 +18,7 @@ co = nil
 assert(not pcall(GPUBindGroup.new, setmetatable({}, {__index = function() error("descriptor trap") end})))
 -- non-layout values in `layout`
 -- table.pack keeps the nil that ipairs would stop at.
-local args1 = table.pack(nil, 1, "x", {}, Audio.Ring.create(8), Path.new(), buffer.create(4))
+local args1 = table.pack(nil, 1, "x", {}, Paint.new(), Path.new(), buffer.create(4))
 for i1 = 1, args1.n do local layout = args1[i1]
   assert(not pcall(GPUBindGroup.new, {layout = layout, ubos = {{slot = 2 ^ 32, buffer = layout}}, textures = {}, samplers = {}}))
 end

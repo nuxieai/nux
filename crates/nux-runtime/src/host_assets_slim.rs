@@ -64,31 +64,6 @@ impl RuntimeFontAssetOwners {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct RuntimeAudioAssetOwners {
-    assets: BTreeMap<u32, Arc<nux_audio::AudioSource>>,
-}
-
-impl std::fmt::Debug for RuntimeAudioAssetOwners {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RuntimeAudioAssetOwners")
-            .field("count", &self.assets.len())
-            .finish()
-    }
-}
-
-impl RuntimeAudioAssetOwners {
-    pub fn get(&self, id: u32) -> Option<Arc<nux_audio::AudioSource>> {
-        self.assets.get(&id).cloned()
-    }
-
-    pub fn insert(&self, _id: u32, _source: Arc<nux_audio::AudioSource>) {}
-
-    pub fn decode(&self, _id: u32, _bytes: &[u8], _factory: &mut dyn Factory) -> bool {
-        false
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeBlobAsset {
     name: String,

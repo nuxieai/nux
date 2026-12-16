@@ -2,7 +2,7 @@
 //! `legacy-runtime` is disabled in shipping `nux-capi` builds).
 //! Preserves 100% of GPU Canvas Ore (`gpuCanvas`, `shader`, `gpuTarget`,
 //! `features`, `pixelRatio`), 2D `canvas`, `image`, `blob`, `decodeImage`,
-//! `audio`, and `markNeedsUpdate`.
+//! and `markNeedsUpdate`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -35,7 +35,6 @@ fn ensure_context_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
             ("image", context_image),
             ("blob", context_blob),
             ("decodeImage", context_decode_image),
-            ("audio", context_audio),
             ("canvas", context_canvas),
             ("gpuCanvas", context_gpu_canvas),
             ("pixelRatio", context_pixel_ratio),
@@ -55,14 +54,10 @@ pub(super) fn create_scripted_context(lua: &Lua, context: ScriptedContext) -> Re
 }
 
 #[derive(Clone, Default)]
-pub(super) struct ScriptedPropertyListenerOwner {
-    pub(super) audio_processors: super::lua_audio_processors::ProcessorOwner,
-}
+pub(super) struct ScriptedPropertyListenerOwner;
 
 impl ScriptedPropertyListenerOwner {
-    pub(super) fn dispose(&self) {
-        self.audio_processors.dispose();
-    }
+    pub(super) fn dispose(&self) {}
 }
 
 #[derive(Clone, Default)]
@@ -103,15 +98,6 @@ impl ScriptViewModelFrameContext {
             current_owner: Rc::clone(&self.current_owner),
             previous,
         }
-    }
-
-    pub(super) fn audio_processor_owner(
-        &self,
-    ) -> Option<super::lua_audio_processors::ProcessorOwner> {
-        self.current_owner
-            .try_borrow()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|owner| owner.audio_processors.clone()))
     }
 }
 
@@ -234,7 +220,6 @@ fn context_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         b"image" => context_image(ctx),
         b"blob" => context_blob(ctx),
         b"decodeImage" => context_decode_image(ctx),
-        b"audio" => context_audio(ctx),
         b"canvas" => context_canvas(ctx),
         b"gpuCanvas" => context_gpu_canvas(ctx),
         b"pixelRatio" => context_pixel_ratio(ctx),
@@ -331,20 +316,6 @@ fn context_decode_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
         let buffer = crate::luau::Buffer::wrap(lua, encoded);
         let promise = super::lua_image_decode::start(lua, buffer)?;
         Ok(promise.raw().clone())
-    })?;
-    ctx.push(result)?;
-    Ok(1)
-}
-
-fn context_audio(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_context(ctx)?;
-    let name = get_string_arg(ctx, 2)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("audio")
-        .map_err(Error::into_host)?;
-    let result = with_lent_lua_result(ctx, |lua| {
-        let val = super::lua_audio::ScriptedAudioAssets::lookup(lua, &name)?;
-        lua.to_vm_value(&val)
     })?;
     ctx.push(result)?;
     Ok(1)

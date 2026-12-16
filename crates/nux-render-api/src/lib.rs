@@ -48,7 +48,6 @@ pub use model3d_runner::{
     Model3dImageData, Model3dMeshPrimitiveData, Model3dPassDraw, Model3dPassParams,
     Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData, SharedModel3dAssetCache,
 };
-pub use nux_audio::{AudioDecodeError, AudioSource};
 pub use nux_ore_metal::context::FrameDescriptor as OreFrameDescriptor;
 pub use nxif::{
     MAX_NXIF_PASS_READS, MAX_NXIF_PASSES, Material3dFlags, MultiPassPlan, NUX_INTERFACE_SECTION,
@@ -2823,11 +2822,6 @@ pub fn decode_font_owned_bytes(data: Vec<u8>) -> Result<DecodedFont, FontDecodeE
     factory::decode_font_owned(data)
 }
 
-/// Backend-independent implementation of pinned `Factory::decodeAudio`.
-pub fn decode_audio_bytes(data: &[u8]) -> Result<Arc<AudioSource>, AudioDecodeError> {
-    factory::decode_audio(data)
-}
-
 pub trait RenderPaint: Any {
     fn as_any(&self) -> &dyn Any;
     fn style(&mut self, style: RenderPaintStyle);
@@ -3411,14 +3405,6 @@ pub trait Factory {
         factory::decode_font_owned(data)
     }
 
-    /// Validate and take ownership of encoded audio bytes.
-    ///
-    /// This is the Rust counterpart of C++ `Factory::decodeAudio`: a
-    /// non-renderer-specific helper on the Factory seam, not a backend hook.
-    fn decode_audio(&mut self, data: &[u8]) -> Result<Arc<AudioSource>, AudioDecodeError> {
-        factory::decode_audio(data)
-    }
-
     fn gpu_canvas_shader_profile(&self) -> GpuCanvasShaderProfile {
         GpuCanvasShaderProfile::WebGpu
     }
@@ -3612,9 +3598,6 @@ impl Factory for PersistentFactoryContext {
     }
     fn decode_font_owned(&mut self, data: Vec<u8>) -> Result<DecodedFont, FontDecodeError> {
         self.with_factory(|factory| factory.decode_font_owned(data))
-    }
-    fn decode_audio(&mut self, data: &[u8]) -> Result<Arc<AudioSource>, AudioDecodeError> {
-        self.with_factory(|factory| factory.decode_audio(data))
     }
     fn make_render_canvas(
         &mut self,

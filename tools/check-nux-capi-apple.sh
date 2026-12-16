@@ -13,8 +13,8 @@ check_apple_dependency_tree() {
         echo "retired product/runtime package leaked into authored-data distribution for $target" >&2
         return 4
     fi
-    if grep -Eq '(^| )(symphonia-metadata|encoding_rs) v' <<< "$tree_output"; then
-        echo "unused audio metadata/charset tables leaked into Apple runtime for $target" >&2
+    if grep -Eq '(^| )(nux-audio|symphonia-[A-Za-z0-9_-]+|encoding_rs) v' <<< "$tree_output"; then
+        echo "retired audio decoder or charset crate leaked into Apple runtime for $target" >&2
         return 4
     fi
     if grep -Eq '(^| )(nux-luau-ast|nux-luau-bytecode|nux-luau-compiler) v' <<< "$tree_output"; then

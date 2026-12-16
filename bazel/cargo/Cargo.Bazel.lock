@@ -1,5 +1,5 @@
 {
-  "checksum": "81f90183aa1fd2ae065a242f9cd0388c6a0c25bf7019f5bef35e2db2eb201727",
+  "checksum": "28c81723bbfe402fc315449506d96ac0d2eb3ff4f36aa29257ebf5d2c661e24d",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -562,39 +562,6 @@
       ],
       "version": "1.0.103"
     },
-    "arrayvec 0.7.8": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "std"
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "arrayvec",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "arrayvec",
-      "package_url": "https://github.com/bluss/arrayvec",
-      "repository": {
-        "Http": {
-          "sha256": "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56",
-          "url": "https://static.crates.io/crates/arrayvec/0.7.8/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "arrayvec",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.7.8"
-    },
     "ash 0.38.0+1.3.281": {
       "build_script_attrs": {},
       "common_attrs": {
@@ -936,38 +903,6 @@
         }
       ],
       "version": "0.71.1"
-    },
-    "bitflags 1.3.2": {
-      "common_attrs": {
-        "crate_features": [
-          "default"
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "bitflags",
-      "license": "MIT/Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "bitflags",
-      "package_url": "https://github.com/bitflags/bitflags",
-      "repository": {
-        "Http": {
-          "sha256": "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a",
-          "url": "https://static.crates.io/crates/bitflags/1.3.2/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "bitflags",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "1.3.2"
     },
     "bitflags 2.13.0": {
       "common_attrs": {
@@ -2420,34 +2355,6 @@
       ],
       "version": "0.3.14"
     },
-    "extended 0.1.0": {
-      "common_attrs": {
-        "edition": "2021"
-      },
-      "library_target_name": "extended",
-      "license": "MIT",
-      "license_file": "LICENSE.txt",
-      "license_ids": [
-        "MIT"
-      ],
-      "name": "extended",
-      "package_url": "https://github.com/depp/extended-rs",
-      "repository": {
-        "Http": {
-          "sha256": "af9673d8203fcb076b19dfd17e38b3d4ae9f44959416ea532ce72415a6020365",
-          "url": "https://static.crates.io/crates/extended/0.1.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "extended",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
     "fastrand 2.4.1": {
       "common_attrs": {
         "crate_features": [
@@ -3566,35 +3473,6 @@
       ],
       "version": "0.3.103"
     },
-    "lazy_static 1.5.0": {
-      "common_attrs": {
-        "edition": "2015"
-      },
-      "library_target_name": "lazy_static",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "lazy_static",
-      "package_url": "https://github.com/rust-lang-nursery/lazy-static.rs",
-      "repository": {
-        "Http": {
-          "sha256": "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe",
-          "url": "https://static.crates.io/crates/lazy_static/1.5.0/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "lazy_static",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "1.5.0"
-    },
     "libc 0.2.186": {
       "build_script_attrs": {},
       "common_attrs": {
@@ -4281,33 +4159,6 @@
           "BuildScript": {
             "crate_name": "build_script_build",
             "crate_root": "build.rs"
-          }
-        }
-      ],
-      "version": "0.11.0"
-    },
-    "nux-audio 0.11.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "symphonia-codec-pcm 0.5.5",
-            "target": "symphonia_codec_pcm"
-          },
-          {
-            "id": "symphonia-core 0.5.5",
-            "target": "symphonia_core"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nux_audio",
-      "name": "nux-audio",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nux_audio",
-            "crate_root": "lib.rs"
           }
         }
       ],
@@ -5434,7 +5285,6 @@
         "crate_features": [
           "android-authored-wgsl",
           "apple-authored-msl",
-          "browser-audio-host",
           "compiler",
           "default",
           "js-host-seed",
@@ -7739,221 +7589,6 @@
         }
       ],
       "version": "2.6.1"
-    },
-    "symphonia-bundle-flac 0.5.5": {
-      "common_attrs": {
-        "crate_features": [
-          "default"
-        ],
-        "deps": [
-          {
-            "id": "log 0.4.33",
-            "target": "log"
-          },
-          {
-            "id": "symphonia-core 0.5.5",
-            "target": "symphonia_core"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "symphonia_bundle_flac",
-      "name": "symphonia-bundle-flac",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "symphonia_bundle_flac",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.5.5"
-    },
-    "symphonia-bundle-mp3 0.5.5": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "mp3"
-        ],
-        "deps": [
-          {
-            "id": "lazy_static 1.5.0",
-            "target": "lazy_static"
-          },
-          {
-            "id": "log 0.4.33",
-            "target": "log"
-          },
-          {
-            "id": "symphonia-core 0.5.5",
-            "target": "symphonia_core"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "symphonia_bundle_mp3",
-      "name": "symphonia-bundle-mp3",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "symphonia_bundle_mp3",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.5.5"
-    },
-    "symphonia-codec-pcm 0.5.5": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "log 0.4.33",
-            "target": "log"
-          },
-          {
-            "id": "symphonia-core 0.5.5",
-            "target": "symphonia_core"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "symphonia_codec_pcm",
-      "license": "MPL-2.0",
-      "license_ids": [
-        "MPL-2.0"
-      ],
-      "name": "symphonia-codec-pcm",
-      "package_url": "https://github.com/pdeljanov/Symphonia",
-      "repository": {
-        "Http": {
-          "sha256": "4e89d716c01541ad3ebe7c91ce4c8d38a7cf266a3f7b2f090b108fb0cb031d95",
-          "url": "https://static.crates.io/crates/symphonia-codec-pcm/0.5.5/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "symphonia_codec_pcm",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.5.5"
-    },
-    "symphonia-core 0.5.5": {
-      "common_attrs": {
-        "crate_features": [
-          "default"
-        ],
-        "deps": [
-          {
-            "id": "arrayvec 0.7.8",
-            "target": "arrayvec"
-          },
-          {
-            "id": "bitflags 1.3.2",
-            "target": "bitflags"
-          },
-          {
-            "id": "bytemuck 1.25.0",
-            "target": "bytemuck"
-          },
-          {
-            "id": "lazy_static 1.5.0",
-            "target": "lazy_static"
-          },
-          {
-            "id": "log 0.4.33",
-            "target": "log"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "symphonia_core",
-      "license": "MPL-2.0",
-      "license_ids": [
-        "MPL-2.0"
-      ],
-      "name": "symphonia-core",
-      "package_url": "https://github.com/pdeljanov/Symphonia",
-      "repository": {
-        "Http": {
-          "sha256": "ea00cc4f79b7f6bb7ff87eddc065a1066f3a43fe1875979056672c9ef948c2af",
-          "url": "https://static.crates.io/crates/symphonia-core/0.5.5/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "symphonia_core",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.5.5"
-    },
-    "symphonia-format-riff 0.5.5": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "wav"
-        ],
-        "deps": [
-          {
-            "id": "extended 0.1.0",
-            "target": "extended"
-          },
-          {
-            "id": "log 0.4.33",
-            "target": "log"
-          },
-          {
-            "id": "symphonia-core 0.5.5",
-            "target": "symphonia_core"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "symphonia_format_riff",
-      "name": "symphonia-format-riff",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "symphonia_format_riff",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.5.5"
-    },
-    "symphonia-utils-xiph 0.5.5": {
-      "common_attrs": {
-        "crate_features": [
-          "default"
-        ],
-        "deps": [
-          {
-            "id": "symphonia-core 0.5.5",
-            "target": "symphonia_core"
-          }
-        ],
-        "edition": "2018"
-      },
-      "library_target_name": "symphonia_utils_xiph",
-      "name": "symphonia-utils-xiph",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "symphonia_utils_xiph",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.5.5"
     },
     "syn 2.0.118": {
       "common_attrs": {
@@ -10432,14 +10067,11 @@
     "cbindgen 0.29.2",
     "cc 1.2.65",
     "dispatch2 0.3.1",
-    "extended 0.1.0",
     "harfrust 0.12.0",
     "image-webp 0.2.4",
     "jni 0.21.1",
     "js-sys 0.3.103",
-    "lazy_static 1.5.0",
     "libc 0.2.186",
-    "log 0.4.33",
     "moxcms 0.8.1",
     "objc2 0.6.4",
     "objc2-foundation 0.3.2",
@@ -10454,8 +10086,6 @@
     "sha2 0.10.9",
     "slotmap 1.1.1",
     "smallvec 1.15.2",
-    "symphonia-codec-pcm 0.5.5",
-    "symphonia-core 0.5.5",
     "toml 0.9.12+spec-1.1.0",
     "unicode-bidi 0.3.18",
     "unicode-properties 0.1.4",
@@ -10478,7 +10108,6 @@
     "luau-vm-diff 0.11.0": "bazel/cargo/luau-vm-diff",
     "nux 0.11.0": "bazel/cargo/nux",
     "nux-apple-product-extension 0.11.0": "bazel/cargo/nux-apple-product-extension",
-    "nux-audio 0.11.0": "bazel/cargo/nux-audio",
     "nux-binary 0.11.0": "bazel/cargo/nux-binary",
     "nux-capi 0.11.0": "bazel/cargo/nux-capi",
     "nux-codegen 0.11.0": "bazel/cargo/nux-codegen",
@@ -10510,10 +10139,6 @@
     "renderer-replay 0.11.0": "bazel/cargo/renderer-replay",
     "runtime-test-support 0.11.0": "bazel/cargo/runtime-test-support",
     "skrifa 0.45.1": "bazel/cargo/skrifa",
-    "symphonia-bundle-flac 0.5.5": "bazel/cargo/symphonia-bundle-flac",
-    "symphonia-bundle-mp3 0.5.5": "bazel/cargo/symphonia-bundle-mp3",
-    "symphonia-format-riff 0.5.5": "bazel/cargo/symphonia-format-riff",
-    "symphonia-utils-xiph 0.5.5": "bazel/cargo/symphonia-utils-xiph",
     "taffy 0.15.0": "bazel/cargo/taffy",
     "vk-mem 0.5.0": "bazel/cargo/vk-mem",
     "webgl2-renderer-replay 0.11.0": "bazel/cargo/webgl2-renderer-replay",

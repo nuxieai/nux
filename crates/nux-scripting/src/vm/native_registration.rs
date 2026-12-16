@@ -363,11 +363,6 @@ fn attempt(
             let value: Value = vm.execute_module(script.name, chunk)?;
             if !script.is_protocol {
                 vm.cache_registered_module(script.name, value.clone())?;
-                lua_audio_processors::register_module(
-                    &vm.lua,
-                    script.name,
-                    Arc::from(script.bytecode),
-                )?;
             }
             value
         } else {
