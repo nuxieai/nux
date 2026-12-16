@@ -1183,7 +1183,7 @@ impl DrawOrder {
         if flights.has_active() {
             let lifted = flights.active_surface_lifted_nodes();
             for node in lifted {
-                if !tree.is_idx_alive(node) {
+                if !tree.is_idx_alive(node) || transforms.render_opacity(node) <= 0.0 {
                     continue;
                 }
                 let mut ops = Vec::new();

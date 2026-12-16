@@ -233,6 +233,15 @@ pub struct FlightTable {
     active_keyed: Vec<KeyedSpringFlight>,
     completed_keyed: Vec<NodeIdx>,
     render_overrides: HashMap<NodeIdx, FlightRenderOverride>,
+    /// Pre-move resting world rectangles captured right before `CommandRecord::Move`
+    /// reparents a live node (used when a carried `transferable` component flies
+    /// back from a vacated leaving row via `BeginFlights` with `from == to`).
+    recently_moved: HashMap<NodeIdx, WorldRect>,
+    /// Live lifted poses preserved when `on_node_dropped` prunes an active flight
+    /// whose sibling endpoint or row root was dropped in the same frame before an
+    /// interrupting `BeginFlights` replaces the lift (so `f.element` keeps its
+    /// exact mid-flight departure pose regardless of Drop/Move command order).
+    interrupted_by_drop: HashMap<NodeIdx, WorldRect>,
 }
 
 impl FlightTable {
@@ -248,6 +257,8 @@ impl FlightTable {
             active_keyed: Vec::new(),
             completed_keyed: Vec::new(),
             render_overrides: HashMap::new(),
+            recently_moved: HashMap::new(),
+            interrupted_by_drop: HashMap::new(),
         }
     }
 
@@ -633,6 +644,58 @@ impl FlightTable {
             .filter(move |u| u.alive && u.step_node == step_node)
     }
 
+    /// Snapshot a node's pre-move world rect immediately before `CommandRecord::Move`
+    /// reparents it so a subsequent `BeginFlights` with `from == to` can fly the
+    /// carried node smoothly from its departed geometry without a placeholder copy.
+    pub fn note_node_moved(
+        &mut self,
+        node: NodeIdx,
+        tree: &TreeTable,
+        layout: &LayoutTable,
+        transforms: &TransformTable,
+    ) {
+        if !tree.is_idx_alive(node) {
+            return;
+        }
+        if let Some(live) = self
+            .active_surface
+            .iter()
+            .find(|f| f.currently_lifted && f.element == node)
+            .and_then(|f| f.live_end)
+            .or_else(|| self.interrupted_by_drop.get(&node).copied())
+        {
+            self.recently_moved.entry(node).or_insert(live);
+            return;
+        }
+        // Exclude the owning page row root (direct child of `NodeIdx::ROOT`)
+        // from ancestor opacity so row fade opacity never double-multiplies into
+        // `LiveFlight::fade`.
+        let mut cursor = node;
+        let mut row_root = None;
+        while cursor.is_some() && cursor != NodeIdx::ROOT {
+            let parent = tree.parent(cursor);
+            if parent == NodeIdx::ROOT {
+                if cursor != node {
+                    row_root = Some(cursor);
+                }
+                break;
+            }
+            cursor = parent;
+        }
+        if let Some(rect) =
+            sample_world_rect_stopping_before(node, row_root, tree, layout, transforms)
+            && (rect.width > 0.0 || rect.height > 0.0)
+        {
+            self.recently_moved.entry(node).or_insert(rect);
+        }
+    }
+
+    /// Clear unconsumed `CommandRecord::Move` / drop-interrupted departure snapshots at frame end.
+    pub fn clear_recently_moved(&mut self) {
+        self.recently_moved.clear();
+        self.interrupted_by_drop.clear();
+    }
+
     /// Begin a batch of native in-place surface flights (`CommandRecord::BeginFlights`).
     pub fn begin_surface_flights(
         &mut self,
@@ -641,7 +704,7 @@ impl FlightTable {
         layout: &mut LayoutTable,
         transforms: &TransformTable,
     ) {
-        let mut interrupted_live: HashMap<NodeIdx, WorldRect> = HashMap::new();
+        let mut interrupted_live = core::mem::take(&mut self.interrupted_by_drop);
         for prev in &self.active_surface {
             if prev.currently_lifted
                 && let Some(live) = prev.live_end
@@ -649,12 +712,18 @@ impl FlightTable {
                 interrupted_live.insert(prev.element, live);
             }
         }
+        let recently_moved = core::mem::take(&mut self.recently_moved);
         self.end_surface_flights(tree, layout);
         let _ = transforms;
         for &f in flights {
             let from_override = interrupted_live
                 .get(&f.element)
                 .or_else(|| interrupted_live.get(&f.from))
+                .or_else(|| {
+                    (f.from == f.to)
+                        .then(|| recently_moved.get(&f.element))
+                        .flatten()
+                })
                 .copied();
             // Defer non-interrupted endpoint capture until after layout + transform
             // settle so newly created or newly woken rows never seed stale/0x0 rects.
@@ -704,6 +773,12 @@ impl FlightTable {
                 || f.from_row_root == Some(node)
                 || f.to_row_root == Some(node)
             {
+                if f.element != node
+                    && f.currently_lifted
+                    && let Some(live) = f.live_end
+                {
+                    self.interrupted_by_drop.entry(f.element).or_insert(live);
+                }
                 if tree.is_idx_alive(f.element) && tree.kind(f.element).is_layout_box() {
                     layout.clear_flight_overrides(BoxId(tree.payload(f.element)));
                 }
@@ -715,6 +790,8 @@ impl FlightTable {
         }
         self.active_keyed.retain(|k| k.node != node);
         self.completed_keyed.retain(|&n| n != node);
+        self.recently_moved.remove(&node);
+        self.interrupted_by_drop.remove(&node);
     }
 
     /// Snapshot current world rectangles for all live boxes with a nonzero `flightKey` (61108).
@@ -904,20 +981,26 @@ impl FlightTable {
         }
 
         // 1. In-place surface flights (`BeginFlights`).
-        let mut lifted_nodes: Vec<NodeIdx> = Vec::new();
-        let mut lift_set_changed = false;
+        // Pass 3a: sample all resting endpoint rects BEFORE mutating any
+        // `transforms.world[f.element]`, so multi-copy flights sharing an
+        // endpoint (`copy 0: element = from`, `copy 1: element = to, from = copy0`)
+        // read identical resting departure/destination rects instead of
+        // double-interpolating copy 1 off copy 0's already-lifted transform.
         for f in &mut self.active_surface {
-            let Some(rec) = self.records.get(f.record_slot as usize).filter(|r| r.alive) else {
+            if self
+                .records
+                .get(f.record_slot as usize)
+                .is_none_or(|r| !r.alive)
+            {
                 continue;
-            };
+            }
             if !tree.is_idx_alive(f.element) {
                 continue;
             }
-            let was_lifted = f.currently_lifted;
-            let from_has_size_hold = rec.size_mode == 1
+            let from_has_size_hold = tree.is_idx_alive(f.from)
                 && tree.kind(f.from).is_layout_box()
                 && layout.has_flight_size_override(BoxId(tree.payload(f.from)));
-            let to_has_size_hold = rec.size_mode == 1
+            let to_has_size_hold = tree.is_idx_alive(f.to)
                 && tree.kind(f.to).is_layout_box()
                 && layout.has_flight_size_override(BoxId(tree.payload(f.to)));
             let from_asleep = f
@@ -928,7 +1011,7 @@ impl FlightTable {
                 f.last_from = over;
                 f.has_from = true;
             } else if !from_asleep
-                && let Some(mut rect) = sample_world_rect_stopping_before(
+                && let Some(rect) = sample_world_rect_stopping_before(
                     f.from,
                     f.from_row_root,
                     tree,
@@ -937,27 +1020,40 @@ impl FlightTable {
                 )
             {
                 if from_has_size_hold && f.has_from {
-                    rect.width = f.last_from.width;
-                    rect.height = f.last_from.height;
+                    f.last_from.opacity = rect.opacity;
+                } else {
+                    f.last_from = rect;
+                    f.has_from = true;
                 }
-                f.last_from = rect;
-                f.has_from = true;
             }
             let to_asleep = f
                 .to_row_root
                 .is_some_and(|r| tree.flags(r).intersects(NodeFlags::ASLEEP))
                 || tree.flags(f.to).intersects(NodeFlags::ASLEEP);
             if !to_asleep
-                && let Some(mut rect) =
+                && let Some(rect) =
                     sample_world_rect_stopping_before(f.to, f.to_row_root, tree, layout, transforms)
             {
                 if to_has_size_hold && f.has_to {
-                    rect.width = f.last_to.width;
-                    rect.height = f.last_to.height;
+                    f.last_to.opacity = rect.opacity;
+                } else {
+                    f.last_to = rect;
+                    f.has_to = true;
                 }
-                f.last_to = rect;
-                f.has_to = true;
             }
+        }
+
+        // Pass 3b: write lifted transforms and render overrides from the sampled endpoints.
+        let mut lifted_nodes: Vec<NodeIdx> = Vec::new();
+        let mut lift_set_changed = false;
+        for f in &mut self.active_surface {
+            let Some(rec) = self.records.get(f.record_slot as usize).filter(|r| r.alive) else {
+                continue;
+            };
+            if !tree.is_idx_alive(f.element) {
+                continue;
+            }
+            let was_lifted = f.currently_lifted;
             if !f.has_from || !f.has_to {
                 f.currently_lifted = false;
                 if was_lifted {

@@ -5909,6 +5909,7 @@ impl Scene {
             }
             self.drain_flight_reports_ordered(bound_pending_reports);
         }
+        self.flights.clear_recently_moved();
         let mut rig = if self.rigs.is_empty() {
             RigSolveStats::default()
         } else {
@@ -7293,6 +7294,8 @@ impl Scene {
                     let old_parent = self.tree.parent(idx);
                     let old_ctx = self.tree.stacking_ctx(idx);
                     let new_ctx = self.tree.stacking_ctx(parent_idx);
+                    self.flights
+                        .note_node_moved(idx, &self.tree, &self.layout, &self.transforms);
                     if self.tree.move_node(idx, parent_idx, after_idx) {
                         if let Some(slot) = self.tree.stacking_ctx.get_mut(idx.as_usize()) {
                             *slot = new_ctx;
@@ -10925,6 +10928,519 @@ mod tests {
         );
         scene.advance(0.5);
         assert_eq!(scene.flights.active_keyed_count(), 0);
+    }
+
+    #[test]
+    fn univ_8705_multi_copy_begin_flights_samples_resting_endpoints_in_lockstep() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        let mut scene = Scene::with_size(400.0, 200.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Copy 0 box (1) at (0, 0, 100x40), Copy 1 box (10) at (200, 100, 200x80).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_top_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_left_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_top_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 80.0)
+            // Two LiveFlight records for the lower and upper copies at progress=0.5.
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 0.5)
+            .create(21, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_LIVE_FLIGHT_KEY, 2)
+            .set_unsigned(ObjectRef::Id(21), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(21), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(21), PROP_LIVE_FLIGHT_FADE, 0.5)
+            .begin_flights(&[
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(20),
+                    element: ObjectRef::Id(1),
+                    from: ObjectRef::Id(1),
+                    to: ObjectRef::Id(10),
+                    anchor: ObjectRef::Id(10),
+                    from_row_root: None,
+                    to_row_root: None,
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(21),
+                    element: ObjectRef::Id(10),
+                    from: ObjectRef::Id(1),
+                    to: ObjectRef::Id(10),
+                    anchor: ObjectRef::Id(10),
+                    from_row_root: None,
+                    to_row_root: None,
+                },
+            ]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.016);
+
+        let idx1 = scene.resolve_ref(ObjectRef::Id(1)).expect("box 1");
+        let idx10 = scene.resolve_ref(ObjectRef::Id(10)).expect("box 10");
+        let w1 = scene.transforms.world(idx1);
+        let w10 = scene.transforms.world(idx10);
+        // Both copies must share the exact same midpoint (100, 50) without double-lerping copy 1!
+        assert!(
+            (w1[4] - 100.0).abs() < 0.5,
+            "copy 0 tx={}, expected 100",
+            w1[4]
+        );
+        assert!(
+            (w1[5] - 50.0).abs() < 0.5,
+            "copy 0 ty={}, expected 50",
+            w1[5]
+        );
+        assert!(
+            (w10[4] - 100.0).abs() < 0.5,
+            "copy 1 tx={}, expected 100",
+            w10[4]
+        );
+        assert!(
+            (w10[5] - 50.0).abs() < 0.5,
+            "copy 1 ty={}, expected 50",
+            w10[5]
+        );
+        // Rendered width/height for both must be 150x60 (box1: 100*1.5, box10: 200*0.75).
+        assert!(
+            (w1[0] * 100.0 - 150.0).abs() < 0.5,
+            "copy 0 width={}",
+            w1[0] * 100.0
+        );
+        assert!(
+            (w10[0] * 200.0 - 150.0).abs() < 0.5,
+            "copy 1 width={}",
+            w10[0] * 200.0
+        );
+    }
+
+    #[test]
+    fn univ_8705_centered_layout_mode_flight_preserves_resting_target_position() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Row A (1): 400x400 centered column holding hero_a (3) = 240x240 -> centered x = 80.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_top_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1) // Flex
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::ALIGN_ITEMS, 8) // Center
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 240.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 240.0)
+            // Row B (10): 400x400 centered column holding hero_b (12) = 120x120 -> centered x = 140.
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_left_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(11), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_top_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1) // Flex
+            .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::ALIGN_ITEMS, 8) // Center
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 120.0)
+            // Layout-mode flight on hero_b (12) from hero_a (3) -> hero_b (12), starting at p=0.0.
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(3),
+                to: ObjectRef::Id(12),
+                anchor: ObjectRef::Id(12),
+                from_row_root: Some(ObjectRef::Id(1)),
+                to_row_root: Some(ObjectRef::Id(10)),
+            }]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.0);
+
+        let idx12 = scene.resolve_ref(ObjectRef::Id(12)).expect("hero_b");
+        let w0 = scene.transforms.world(idx12);
+        let r0 = scene.layout.solved_rect(BoxId(scene.tree.payload(idx12)));
+        assert!(
+            (w0[4] - 80.0).abs() < 0.5,
+            "p=0.0 tx={}, expected 80",
+            w0[4]
+        );
+        assert!(
+            (r0.width - 240.0).abs() < 0.5,
+            "p=0.0 width={}, expected 240",
+            r0.width
+        );
+
+        // Advance to p=0.5: x must be lerp(80, 140, 0.5) = 110 and width = 180!
+        let mut step = NxcbBuilder::new();
+        step.set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5);
+        scene.apply_command_buffer(&step.finish()).expect("step");
+        scene.advance(0.016);
+        let w_mid = scene.transforms.world(idx12);
+        let r_mid = scene.layout.solved_rect(BoxId(scene.tree.payload(idx12)));
+        assert!(
+            (w_mid[4] - 110.0).abs() < 0.5,
+            "p=0.5 tx={}, expected 110 (resting centered target must not drift under size hold)",
+            w_mid[4]
+        );
+        assert!(
+            (r_mid.width - 180.0).abs() < 0.5,
+            "p=0.5 width={}, expected 180",
+            r_mid.width
+        );
+    }
+
+    #[test]
+    fn univ_8705_moved_carried_node_flies_from_pre_move_rect_with_zero_placeholder() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Row A (1) and Row B (10), both full-screen 400x400.
+        // Carried hero (30) starts inside Row B at (200, 100, 120x120).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(31), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(31), inset_left_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(31), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(31), inset_top_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 120.0);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.0);
+
+        // Back-carry: Move (30) from Row B into Row A, change its target rect to (40, 20, 240x240),
+        // and begin a single-copy flight with from == to == element == 30 at progress=0.5!
+        let mut back = NxcbBuilder::new();
+        back.move_element(ObjectRef::Id(30), ObjectRef::Id(1), None)
+            .set_number(ObjectRef::Id(31), inset_left_kind + 1, 40.0)
+            .set_number(ObjectRef::Id(31), inset_top_kind + 1, 20.0)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 240.0)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 240.0)
+            .create(40, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(40),
+                element: ObjectRef::Id(30),
+                from: ObjectRef::Id(30),
+                to: ObjectRef::Id(30),
+                anchor: ObjectRef::Id(30),
+                from_row_root: Some(ObjectRef::Id(10)),
+                to_row_root: Some(ObjectRef::Id(1)),
+            }]);
+        scene
+            .apply_command_buffer(&back.finish())
+            .expect("back carry");
+        scene.advance(0.016);
+
+        let idx30 = scene.resolve_ref(ObjectRef::Id(30)).expect("carried hero");
+        let w = scene.transforms.world(idx30);
+        let r = scene.layout.solved_rect(BoxId(scene.tree.payload(idx30)));
+        // Midpoint between (200, 100, 120x120) and (40, 20, 240x240) must be (120, 60, 180x180)!
+        assert!((w[4] - 120.0).abs() < 0.5, "tx={}, expected 120", w[4]);
+        assert!((w[5] - 60.0).abs() < 0.5, "ty={}, expected 60", w[5]);
+        assert!(
+            (r.width - 180.0).abs() < 0.5,
+            "width={}, expected 180",
+            r.width
+        );
+        assert!(
+            (r.height - 180.0).abs() < 0.5,
+            "height={}, expected 180",
+            r.height
+        );
+        assert!((scene.transforms.render_opacity(idx30) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn univ_8705_hidden_lifted_placeholder_skips_draw_and_drop_before_move_preserves_mid_flight_pose()
+     {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{
+            PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_RECTANGLE,
+            TYPE_SHAPE, TYPE_SOLID_COLOR,
+        };
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Row A (1) has placeholder hero_a (3) at x=0, w=200 with a drawable shape.
+        // Row B (10) has living carried hero_b (12) at x=200, w=100 with a drawable shape.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(4), inset_left_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(5, TYPE_SHAPE, Some(ObjectRef::Id(3)), None)
+            .create(6, TYPE_RECTANGLE, Some(ObjectRef::Id(5)), None)
+            .set_number(ObjectRef::Id(6), PROP_PATH_WIDTH, 200.0)
+            .set_number(ObjectRef::Id(6), PROP_PATH_HEIGHT, 200.0)
+            .create(7, TYPE_FILL, Some(ObjectRef::Id(5)), None)
+            .create(8, TYPE_SOLID_COLOR, Some(ObjectRef::Id(7)), None)
+            .set_color(ObjectRef::Id(8), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(13), inset_left_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(14, TYPE_SHAPE, Some(ObjectRef::Id(12)), None)
+            .create(15, TYPE_RECTANGLE, Some(ObjectRef::Id(14)), None)
+            .set_number(ObjectRef::Id(15), PROP_PATH_WIDTH, 100.0)
+            .set_number(ObjectRef::Id(15), PROP_PATH_HEIGHT, 100.0)
+            .create(16, TYPE_FILL, Some(ObjectRef::Id(14)), None)
+            .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
+            .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00)
+            // Forward 2-copy flight: placeholder (3) hidden at fade=0.0, living (12) visible at fade=1.0, p=0.5.
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 0.0)
+            .create(21, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_LIVE_FLIGHT_KEY, 2)
+            .set_unsigned(ObjectRef::Id(21), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(21), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(21), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(20),
+                    element: ObjectRef::Id(3),
+                    from: ObjectRef::Id(3),
+                    to: ObjectRef::Id(12),
+                    anchor: ObjectRef::Id(12),
+                    from_row_root: Some(ObjectRef::Id(1)),
+                    to_row_root: Some(ObjectRef::Id(10)),
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(21),
+                    element: ObjectRef::Id(12),
+                    from: ObjectRef::Id(3),
+                    to: ObjectRef::Id(12),
+                    anchor: ObjectRef::Id(12),
+                    from_row_root: Some(ObjectRef::Id(1)),
+                    to_row_root: Some(ObjectRef::Id(10)),
+                },
+            ]);
+        scene.apply_command_buffer(&b.finish()).expect("forward");
+        scene.advance(0.016);
+
+        // Draw must emit ONLY 1 shape (living 12), skipping hidden placeholder (3)!
+        let mut factory = nux_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw_stats = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            draw_stats.draw.shapes_drawn, 1,
+            "hidden fade=0.0 lifted placeholder must not draw (zero ghosting)"
+        );
+
+        let idx12 = scene.resolve_ref(ObjectRef::Id(12)).expect("hero_b");
+        let w_mid = scene.transforms.world(idx12);
+        assert!(
+            (w_mid[4] - 100.0).abs() < 0.5,
+            "mid tx={}, expected 100",
+            w_mid[4]
+        );
+
+        // Mid-flight back interruption: Drop placeholder (3) BEFORE Move(12) + BeginFlights(from=12, to=12).
+        // Living (12) must reverse smoothly from its exact mid-flight pose (x=100, w=150) back toward (x=0, w=200)!
+        let mut interrupt = NxcbBuilder::new();
+        interrupt
+            .drop_element(ObjectRef::Id(3))
+            .move_element(ObjectRef::Id(12), ObjectRef::Id(1), None)
+            .set_number(ObjectRef::Id(13), inset_left_kind + 1, 0.0)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(22, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(22), PROP_LIVE_FLIGHT_KEY, 3)
+            .set_unsigned(ObjectRef::Id(22), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(22), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(22), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(22),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(12),
+                to: ObjectRef::Id(12),
+                anchor: ObjectRef::Id(12),
+                from_row_root: Some(ObjectRef::Id(10)),
+                to_row_root: Some(ObjectRef::Id(1)),
+            }]);
+        scene
+            .apply_command_buffer(&interrupt.finish())
+            .expect("interrupt back");
+        scene.advance(0.016);
+
+        let w_rev = scene.transforms.world(idx12);
+        let r_rev = scene.layout.solved_rect(BoxId(scene.tree.payload(idx12)));
+        // Halfway from mid-flight (x=100, w=150) back to Home (x=0, w=200) -> (x=50, w=175)!
+        assert!(
+            (w_rev[4] - 50.0).abs() < 0.5,
+            "interrupted back tx={}, expected 50",
+            w_rev[4]
+        );
+        assert!(
+            (r_rev.width - 175.0).abs() < 0.5,
+            "interrupted back width={}, expected 175",
+            r_rev.width
+        );
     }
 
     #[test]
