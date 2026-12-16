@@ -398,7 +398,7 @@ def classify_benches(doc: dict[str, Any]) -> tuple[dict[str, float], list[str]]:
             if any(v is None for v in parsed):
                 failed.append(bench_id)
                 continue
-            ok[bench_id] = min(v for v in parsed if v is not None)
+            ok[bench_id] = safe_median([v for v in parsed if v is not None])
         else:
             med = _valid_positive_float(entry.get("median_ms"))
             if med is None:
@@ -510,12 +510,20 @@ def run_nuxie_live(
     ]
     if filter_substring:
         cmd.extend(["--filter", filter_substring])
-    proc = subprocess.run(cmd, env=_wall_env(), check=False)
+    try:
+        proc = subprocess.run(cmd, env=_wall_env(), check=False)
+    except OSError as exc:
+        raise RuntimeError(
+            f"failed to launch nuxie runner {resolved_bin}: {exc}"
+        ) from exc
     if not stage_out.exists():
         raise RuntimeError(
             f"nuxie runner exited with status {proc.returncode} without writing JSON output"
         )
-    text = stage_out.read_text(encoding="utf-8")
+    try:
+        text = stage_out.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"failed to read nuxie JSON output {stage_out}: {exc}") from exc
     try:
         doc = json.loads(text)
     except ValueError as exc:
@@ -532,8 +540,11 @@ def run_nuxie_live(
             f"nuxie runner exited with status {proc.returncode} and wrote unexpected JSON shape"
         )
     if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(text, encoding="utf-8")
+        try:
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            json_out.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            raise RuntimeError(f"failed to write --nuxie-json {json_out}: {exc}") from exc
     return doc, proc.returncode
 
 
@@ -579,8 +590,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--runs",
         type=int,
-        default=1,
-        help="Number of whole-suite passes per VM (default: 1).",
+        default=None,
+        help="Number of whole-suite passes per VM (default: saved --nuxie-json-in runs if provided, else 1).",
     )
     ap.add_argument(
         "--filter",
@@ -647,7 +658,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.runs < 1:
+    if args.runs is not None and args.runs < 1:
         print("compare_cpp: --runs must be at least 1", file=sys.stderr)
         return 2
     if (
@@ -737,6 +748,18 @@ def main(argv: list[str] | None = None) -> int:
             if err := _validate_passes_field(loaded, f"--nuxie-json-in {args.nuxie_json_in}"):
                 print(f"compare_cpp: {err}", file=sys.stderr)
                 return 2
+            saved_runs = loaded.get("runs")
+            if (
+                saved_runs is not None
+                and args.runs is not None
+                and args.runs != saved_runs
+            ):
+                print(
+                    f"compare_cpp: --runs {args.runs} does not match --nuxie-json-in "
+                    f"runs={saved_runs} (omit --runs to reuse the saved pass count)",
+                    file=sys.stderr,
+                )
+                return 2
             preloaded_nuxie_doc = loaded
         elif err := _validate_executable(nuxie_bin, "--nuxie-bin"):
             print(
@@ -745,6 +768,16 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+
+    effective_runs = (
+        args.runs
+        if args.runs is not None
+        else (
+            preloaded_nuxie_doc["runs"]
+            if preloaded_nuxie_doc is not None and "runs" in preloaded_nuxie_doc
+            else 1
+        )
+    )
 
     with tempfile.TemporaryDirectory(prefix="luau_bench_cpp_") as tmp:
         tmp_dir = Path(tmp)
@@ -758,10 +791,14 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
         else:
             scripts_dir = tmp_dir / "scripts"
-            merge = subprocess.run(
-                [sys.executable, str(DEFAULT_MERGE_SCRIPT), "--out", str(scripts_dir)],
-                check=False,
-            )
+            try:
+                merge = subprocess.run(
+                    [sys.executable, str(DEFAULT_MERGE_SCRIPT), "--out", str(scripts_dir)],
+                    check=False,
+                )
+            except OSError as exc:
+                print(f"compare_cpp: failed to launch merge.py: {exc}", file=sys.stderr)
+                return 2
             if merge.returncode != 0:
                 print("compare_cpp: merge.py failed", file=sys.stderr)
                 return 2
@@ -781,15 +818,23 @@ def main(argv: list[str] | None = None) -> int:
         cpp_doc = run_external_suite(
             external_bin,
             scripts,
-            runs=args.runs,
+            runs=effective_runs,
             extra_args=args.external_args,
             timeout=args.timeout,
         )
         if args.cpp_json is not None:
-            args.cpp_json.parent.mkdir(parents=True, exist_ok=True)
-            args.cpp_json.write_text(
-                json.dumps(cpp_doc, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-            )
+            try:
+                args.cpp_json.parent.mkdir(parents=True, exist_ok=True)
+                args.cpp_json.write_text(
+                    json.dumps(cpp_doc, indent=2, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                print(
+                    f"compare_cpp: failed to write --cpp-json {args.cpp_json}: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
             print(f"compare_cpp: wrote {args.cpp_json}", file=sys.stderr)
 
         if args.cpp_only:
@@ -814,7 +859,7 @@ def main(argv: list[str] | None = None) -> int:
                 nuxie_doc, nuxie_rc = run_nuxie_live(
                     nuxie_bin,
                     nuxie_scripts_dir,
-                    runs=args.runs,
+                    runs=effective_runs,
                     filter_substring=None,
                     stage_out=stage_out,
                     json_out=args.nuxie_json,
