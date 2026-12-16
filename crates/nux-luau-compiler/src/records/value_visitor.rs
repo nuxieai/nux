@@ -96,52 +96,31 @@ impl ValueVisitor {
         unsafe { nux_luau_ast::visit::ast_expr_visit(var, self) };
     }
 
-    pub fn visit_ast_stat_local(&mut self, node: *mut AstStatLocal) -> bool {
-        if node.is_null() {
-            return false;
+    pub fn visit_ast_stat_local(&mut self, node: &AstStatLocal) -> bool {
+        let vars = node.vars.as_slice();
+        let values = node.values.as_slice();
+
+        // C++ `variables[vars[i]].init = values[i]`: operator[] creates the entry if
+        // absent (default written/constant), but only overwrites `.init` if it exists.
+        for (&var_ptr, &init_ptr) in vars.iter().zip(values.iter()) {
+            if let Some(var) = self.variables.get_or_insert(var_ptr) {
+                var.init = init_ptr;
+            }
         }
 
-        unsafe {
-            let node_ref = &*node;
-
-            let vars_len = node_ref.vars.len();
-            let values_len = node_ref.values.len();
-
-            // C++ `variables[vars[i]].init = values[i]`: operator[] creates the entry if
-            // absent (default written/constant), but only overwrites `.init` if it exists.
-            for i in 0..vars_len.min(values_len) {
-                let var_ptr = *node_ref
-                    .vars
-                    .as_slice()
-                    .get(i)
-                    .unwrap_or(&core::ptr::null_mut());
-                let init_ptr = *node_ref
-                    .values
-                    .as_slice()
-                    .get(i)
-                    .unwrap_or(&core::ptr::null_mut());
-                if let Some(var) = self.variables.get_or_insert(var_ptr) {
-                    var.init = init_ptr;
-                }
+        for &var_ptr in vars.get(values.len()..).unwrap_or(&[]) {
+            if let Some(var) = self.variables.get_or_insert(var_ptr) {
+                var.init = core::ptr::null_mut();
             }
+        }
 
-            for i in values_len..vars_len {
-                let var_ptr = *node_ref
-                    .vars
-                    .as_slice()
-                    .get(i)
-                    .unwrap_or(&core::ptr::null_mut());
-                if let Some(var) = self.variables.get_or_insert(var_ptr) {
-                    var.init = core::ptr::null_mut();
-                }
-            }
-
-            if nux_luau_common::FFlag::LuauOptimizeExportTable.get()
-                && !self.exported_variables.is_null()
-            {
-                for local in node_ref.vars.as_slice() {
-                    if (**local).is_exported {
-                        (*self.exported_variables).push(*local);
+        if nux_luau_common::FFlag::LuauOptimizeExportTable.get()
+            && !self.exported_variables.is_null()
+        {
+            unsafe {
+                for &local in vars {
+                    if (*local).is_exported {
+                        (*self.exported_variables).push(local);
                     }
                 }
             }
@@ -154,15 +133,12 @@ impl ValueVisitor {
     /// then recurse into the value expressions (so nested assignments like
     /// `t[function() t = nil end] = 5` are tracked). Returns false: traversal of the
     /// children is performed here, not by the generic walker.
-    pub fn visit_ast_stat_assign(&mut self, node: *mut AstStatAssign) -> bool {
-        unsafe {
-            let node = &*node;
-            for i in 0..node.vars.size {
-                self.assign(*node.vars.data.add(i));
-            }
-            for i in 0..node.values.size {
-                nux_luau_ast::visit::ast_expr_visit(*node.values.data.add(i), self);
-            }
+    pub fn visit_ast_stat_assign(&mut self, node: &AstStatAssign) -> bool {
+        for &var in node.vars.as_slice() {
+            self.assign(var);
+        }
+        for &value in node.values.as_slice() {
+            unsafe { nux_luau_ast::visit::ast_expr_visit(value, self) };
         }
 
         false
@@ -171,64 +147,25 @@ impl ValueVisitor {
     /// `ValueVisitor::visit(AstStatCompoundAssign*)` — mark the compound-assignment
     /// target written, then recurse into the value expression. Returns false: the
     /// children are traversed here, not by the generic walker.
-    pub fn visit_ast_stat_compound_assign(&mut self, node: *mut AstStatCompoundAssign) -> bool {
-        unsafe {
-            let node = &*node;
-            self.assign(node.var);
-            nux_luau_ast::visit::ast_expr_visit(node.value, self);
-        }
+    pub fn visit_ast_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
+        self.assign(node.var);
+        unsafe { nux_luau_ast::visit::ast_expr_visit(node.value, self) };
 
         false
     }
 
-    pub fn visit_ast_stat_local_function(&mut self, node: *mut AstStatLocalFunction) -> bool {
-        unsafe {
-            let node_ref = &*node;
-            if let Some(var) = self.variables.get_or_insert(node_ref.name as *mut _) {
-                var.init = node_ref.func as *mut _;
-            }
-
-            if nux_luau_common::FFlag::LuauOptimizeExportTable.get()
-                && !self.exported_functions.is_null()
-                && (*node_ref.name).is_exported
-            {
-                (*self.exported_functions).insert(node_ref.name);
-                (*self.exported_variables).push(node_ref.name);
-            }
+    pub fn visit_ast_stat_local_function(&mut self, node: &AstStatLocalFunction) -> bool {
+        if let Some(var) = self.variables.get_or_insert(node.name as *mut _) {
+            var.init = node.func as *mut _;
         }
 
-        true
-    }
-
-    pub fn visit_ast_stat_function(&mut self, node: *mut AstStatFunction) -> bool {
-        unsafe {
-            let node = &*node;
-            self.assign(node.name);
-            // C++ `node->func->visit(this)` is the AST node's dispatch — it runs the
-            // visit_expr_function callback (registers args) AND recurses into the
-            // function body. Calling the bare callback skipped the body, so no local
-            // declared inside the function was ever tracked (recordValue then panicked).
-            nux_luau_ast::visit::ast_expr_visit(node.func as *mut AstExpr, self);
-        }
-        false
-    }
-
-    pub fn visit_ast_expr_function(&mut self, node: *mut AstExprFunction) -> bool {
-        if node.is_null() {
-            return false;
-        }
-
-        unsafe {
-            let node_ref = &*node;
-            let args = &node_ref.args;
-            // C++ `variables[arg].init = nullptr`: operator[] overwrites `.init` for an
-            // existing entry (try_insert would leave it unchanged).
-            for i in 0..args.size {
-                let arg = *args.data.add(i);
-                if !arg.is_null() {
-                    if let Some(var) = self.variables.get_or_insert(arg) {
-                        var.init = core::ptr::null_mut();
-                    }
+        if nux_luau_common::FFlag::LuauOptimizeExportTable.get()
+            && !self.exported_functions.is_null()
+        {
+            unsafe {
+                if (*node.name).is_exported {
+                    (*self.exported_functions).insert(node.name);
+                    (*self.exported_variables).push(node.name);
                 }
             }
         }
@@ -236,17 +173,40 @@ impl ValueVisitor {
         true
     }
 
-    pub fn visit_ast_stat_class(&mut self, decl: *mut AstStatClass) -> bool {
+    pub fn visit_ast_stat_function(&mut self, node: &AstStatFunction) -> bool {
+        self.assign(node.name);
+        // C++ `node->func->visit(this)` is the AST node's dispatch — it runs the
+        // visit_expr_function callback (registers args) AND recurses into the
+        // function body. Calling the bare callback skipped the body, so no local
+        // declared inside the function was ever tracked (recordValue then panicked).
+        unsafe { nux_luau_ast::visit::ast_expr_visit(node.func as *mut AstExpr, self) };
+        false
+    }
+
+    pub fn visit_ast_expr_function(&mut self, node: &AstExprFunction) -> bool {
+        // C++ `variables[arg].init = nullptr`: operator[] overwrites `.init` for an
+        // existing entry (try_insert would leave it unchanged).
+        for &arg in node.args.as_slice() {
+            if !arg.is_null() {
+                if let Some(var) = self.variables.get_or_insert(arg) {
+                    var.init = core::ptr::null_mut();
+                }
+            }
+        }
+
+        true
+    }
+
+    pub fn visit_ast_stat_class(&mut self, decl: &AstStatClass) -> bool {
         if !nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get() {
             return false;
         }
 
-        unsafe {
-            let local = (*decl).name;
-            self.class_locals.set((*local).name, local);
-            if let Some(var) = self.variables.get_or_insert(local) {
-                var.written = true;
-            }
+        let local = decl.name;
+        let local_name = unsafe { (*local).name };
+        self.class_locals.set(local_name, local);
+        if let Some(var) = self.variables.get_or_insert(local) {
+            var.written = true;
         }
 
         true
@@ -258,31 +218,31 @@ impl ValueVisitor {
 // the C++ `ValueVisitor` overrides are listed; everything else uses the trait's
 // default (recurse) behavior.
 impl nux_luau_ast::records::ast_visitor::AstVisitor for ValueVisitor {
-    fn visit_stat_local(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_stat_local(node as *mut AstStatLocal)
+    fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
+        self.visit_ast_stat_local(node)
     }
 
-    fn visit_stat_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_stat_assign(node as *mut AstStatAssign)
+    fn visit_stat_assign(&mut self, node: &AstStatAssign) -> bool {
+        self.visit_ast_stat_assign(node)
     }
 
-    fn visit_stat_compound_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_stat_compound_assign(node as *mut AstStatCompoundAssign)
+    fn visit_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
+        self.visit_ast_stat_compound_assign(node)
     }
 
-    fn visit_stat_local_function(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_stat_local_function(node as *mut AstStatLocalFunction)
+    fn visit_stat_local_function(&mut self, node: &AstStatLocalFunction) -> bool {
+        self.visit_ast_stat_local_function(node)
     }
 
-    fn visit_stat_function(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_stat_function(node as *mut AstStatFunction)
+    fn visit_stat_function(&mut self, node: &AstStatFunction) -> bool {
+        self.visit_ast_stat_function(node)
     }
 
-    fn visit_stat_class(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_stat_class(node as *mut AstStatClass)
+    fn visit_stat_class(&mut self, node: &AstStatClass) -> bool {
+        self.visit_ast_stat_class(node)
     }
 
-    fn visit_expr_function(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_expr_function(node as *mut AstExprFunction)
+    fn visit_expr_function(&mut self, node: &AstExprFunction) -> bool {
+        self.visit_ast_expr_function(node)
     }
 }

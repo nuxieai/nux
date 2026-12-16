@@ -597,16 +597,13 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
 
     fn visit_stat_local(
         &mut self,
-        node: *mut nux_luau_ast::records::ast_stat_local::AstStatLocal,
+        node: &nux_luau_ast::records::ast_stat_local::AstStatLocal,
     ) -> bool {
         if self.error.is_some() {
             return false;
         }
-        let Some(node_ref) = (unsafe { node.as_ref() }) else {
-            return false;
-        };
-        let vars = node_ref.vars.as_slice();
-        let values = node_ref.values.as_slice();
+        let vars = node.vars.as_slice();
+        let values = node.values.as_slice();
 
         for (&local, &rhs) in vars.iter().zip(values.iter()) {
             let arg = self.analyze(rhs);
@@ -656,18 +653,54 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
     }
 }
 
+macro_rules! constant_visitor_expr_hooks {
+    ($($method:ident => $ty:path),* $(,)?) => {
+        $(
+            fn $method(&mut self, node: &$ty) -> bool {
+                // Concrete-node reference retains provenance over the full concrete
+                // `AstExpr*` struct (unlike `&node.base` in `visit_expr`), so
+                // `analyze`'s read-only RTTI downcasts stay within provenance bounds.
+                self.analyze(core::ptr::from_ref(node) as *mut AstExpr);
+                false
+            }
+        )*
+    };
+}
+
 impl AstVisitor for ConstantVisitor<'_, '_> {
-    fn visit_node(&mut self, _node: *mut core::ffi::c_void) -> bool {
+    fn visit_node(&mut self, _node: &AstNode) -> bool {
         self.error.is_none()
     }
 
-    fn visit_expr(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.analyze(node as *mut AstExpr);
-        false
-    }
+    constant_visitor_expr_hooks!(
+        visit_expr_group => nux_luau_ast::records::ast_expr_group::AstExprGroup,
+        visit_expr_constant_nil => nux_luau_ast::records::ast_expr_constant_nil::AstExprConstantNil,
+        visit_expr_constant_bool => nux_luau_ast::records::ast_expr_constant_bool::AstExprConstantBool,
+        visit_expr_constant_number => nux_luau_ast::records::ast_expr_constant_number::AstExprConstantNumber,
+        visit_expr_constant_integer => nux_luau_ast::records::ast_expr_constant_integer::AstExprConstantInteger,
+        visit_expr_constant_string => nux_luau_ast::records::ast_expr_constant_string::AstExprConstantString,
+        visit_expr_local => nux_luau_ast::records::ast_expr_local::AstExprLocal,
+        visit_expr_global => nux_luau_ast::records::ast_expr_global::AstExprGlobal,
+        visit_expr_varargs => nux_luau_ast::records::ast_expr_varargs::AstExprVarargs,
+        visit_expr_call => AstExprCall,
+        visit_expr_index_name => nux_luau_ast::records::ast_expr_index_name::AstExprIndexName,
+        visit_expr_index_expr => nux_luau_ast::records::ast_expr_index_expr::AstExprIndexExpr,
+        visit_expr_function => nux_luau_ast::records::ast_expr_function::AstExprFunction,
+        visit_expr_table => nux_luau_ast::records::ast_expr_table::AstExprTable,
+        visit_expr_unary => nux_luau_ast::records::ast_expr_unary::AstExprUnary,
+        visit_expr_binary => nux_luau_ast::records::ast_expr_binary::AstExprBinary,
+        visit_expr_type_assertion => nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion,
+        visit_expr_if_else => nux_luau_ast::records::ast_expr_if_else::AstExprIfElse,
+        visit_expr_interp_string => nux_luau_ast::records::ast_expr_interp_string::AstExprInterpString,
+        visit_expr_instantiate => nux_luau_ast::records::ast_expr_instantiate::AstExprInstantiate,
+        visit_expr_error => nux_luau_ast::records::ast_expr_error::AstExprError,
+    );
 
-    fn visit_stat_local(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_stat_local(node as *mut nux_luau_ast::records::ast_stat_local::AstStatLocal);
+    fn visit_stat_local(
+        &mut self,
+        node: &nux_luau_ast::records::ast_stat_local::AstStatLocal,
+    ) -> bool {
+        self.visit_stat_local(node);
         false
     }
 }

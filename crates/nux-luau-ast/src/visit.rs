@@ -361,13 +361,13 @@ pub unsafe fn dispatch_node(
 
 impl AstVisitable for AstAttr {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_attr(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_attr(self);
     }
 }
 
 impl AstVisitable for AstExprBinary {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_binary(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_binary(self) {
             unsafe {
                 ast_expr_visit(self.left, visitor);
                 ast_expr_visit(self.right, visitor);
@@ -378,7 +378,7 @@ impl AstVisitable for AstExprBinary {
 
 impl AstVisitable for AstExprCall {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_call(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_call(self) {
             unsafe {
                 ast_expr_visit(self.func, visitor);
 
@@ -392,37 +392,37 @@ impl AstVisitable for AstExprCall {
 
 impl AstVisitable for AstExprConstantBool {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_bool(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_expr_constant_bool(self);
     }
 }
 
 impl AstVisitable for AstExprConstantInteger {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_integer(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_expr_constant_integer(self);
     }
 }
 
 impl AstVisitable for AstExprConstantNil {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_nil(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_expr_constant_nil(self);
     }
 }
 
 impl AstVisitable for AstExprConstantNumber {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_number(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_expr_constant_number(self);
     }
 }
 
 impl AstVisitable for AstExprConstantString {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_string(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_expr_constant_string(self);
     }
 }
 
 impl AstVisitable for AstExprError {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_error(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_error(self) {
             for i in 0..self.expressions.size {
                 unsafe {
                     let expression = *self.expressions.data.add(i);
@@ -435,7 +435,7 @@ impl AstVisitable for AstExprError {
 
 impl AstVisitable for AstExprFunction {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_function(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_function(self) {
             for arg_ptr in self.args.iter() {
                 unsafe {
                     let arg = &**arg_ptr;
@@ -466,7 +466,7 @@ impl AstVisitable for AstExprFunction {
 
 impl AstVisitable for AstExprGlobal {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_global(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_global(self) {
             // AstExprGlobal has no children to recurse into (it only contains an AstName which is a value type).
         }
     }
@@ -474,7 +474,7 @@ impl AstVisitable for AstExprGlobal {
 
 impl AstVisitable for AstExprGroup {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_group(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_group(self) {
             unsafe {
                 ast_expr_visit(self.expr, visitor);
             }
@@ -484,7 +484,7 @@ impl AstVisitable for AstExprGroup {
 
 impl AstVisitable for AstExprIfElse {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_if_else(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_if_else(self) {
             unsafe {
                 ast_expr_visit(self.condition, visitor);
                 ast_expr_visit(self.true_expr, visitor);
@@ -496,7 +496,7 @@ impl AstVisitable for AstExprIfElse {
 
 impl AstVisitable for AstExprIndexExpr {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_index_expr(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_index_expr(self) {
             unsafe {
                 ast_expr_visit(self.expr, visitor);
                 ast_expr_visit(self.index, visitor);
@@ -507,7 +507,7 @@ impl AstVisitable for AstExprIndexExpr {
 
 impl AstVisitable for AstExprIndexName {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_index_name(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_index_name(self) {
             unsafe {
                 ast_expr_visit(self.expr, visitor);
             }
@@ -517,7 +517,7 @@ impl AstVisitable for AstExprIndexName {
 
 impl AstVisitable for AstExprInstantiate {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_instantiate(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_instantiate(self) {
             unsafe {
                 ast_expr_visit(self.expr, visitor);
             }
@@ -531,7 +531,7 @@ impl AstVisitable for AstExprInstantiate {
 
 impl AstVisitable for AstExprInterpString {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_interp_string(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_interp_string(self) {
             for &expr in self.expressions.iter() {
                 unsafe {
                     ast_expr_visit(expr, visitor);
@@ -543,13 +543,13 @@ impl AstVisitable for AstExprInterpString {
 
 impl AstVisitable for AstExprLocal {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_local(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_expr_local(self);
     }
 }
 
 impl AstVisitable for AstExprTable {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_table(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_table(self) {
             for item in self.items.iter() {
                 if !item.key.is_null() {
                     unsafe {
@@ -567,7 +567,7 @@ impl AstVisitable for AstExprTable {
 
 impl AstVisitable for AstExprTypeAssertion {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_type_assertion(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_type_assertion(self) {
             unsafe {
                 ast_expr_visit(self.expr, visitor);
                 ast_type_visit(self.annotation, visitor);
@@ -578,7 +578,7 @@ impl AstVisitable for AstExprTypeAssertion {
 
 impl AstVisitable for AstExprUnary {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_unary(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_expr_unary(self) {
             unsafe {
                 ast_expr_visit(self.expr, visitor);
             }
@@ -588,15 +588,13 @@ impl AstVisitable for AstExprUnary {
 
 impl AstVisitable for AstExprVarargs {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_varargs(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_expr_varargs(self);
     }
 }
 
 impl AstVisitable for AstGenericTypePack {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_generic_type_pack(self as *const Self as *mut core::ffi::c_void)
-            && !self.default_value.is_null()
-        {
+        if visitor.visit_generic_type_pack(self) && !self.default_value.is_null() {
             unsafe {
                 ast_type_pack_visit(self.default_value, visitor);
             }
@@ -606,9 +604,7 @@ impl AstVisitable for AstGenericTypePack {
 
 impl AstVisitable for AstGenericType {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_generic_type(self as *const Self as *mut core::ffi::c_void)
-            && !self.default_value.is_null()
-        {
+        if visitor.visit_generic_type(self) && !self.default_value.is_null() {
             unsafe {
                 ast_type_visit(self.default_value, visitor);
             }
@@ -618,7 +614,7 @@ impl AstVisitable for AstGenericType {
 
 impl AstVisitable for AstStatAssign {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_assign(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_assign(self) {
             for &lvalue in self.vars.iter() {
                 unsafe {
                     ast_expr_visit(lvalue, visitor);
@@ -636,7 +632,7 @@ impl AstVisitable for AstStatAssign {
 
 impl AstVisitable for AstStatBlock {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_block(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_block(self) {
             for stat_ptr in self.body.iter() {
                 unsafe {
                     ast_stat_visit(*stat_ptr, visitor);
@@ -648,7 +644,7 @@ impl AstVisitable for AstStatBlock {
 
 impl AstVisitable for AstStatBreak {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_stat_break(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_stat_break(self);
     }
 }
 
@@ -656,7 +652,7 @@ impl AstVisitable for AstStatClass {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
         nux_luau_common::LUAU_ASSERT!(nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get());
 
-        if visitor.visit_stat_class(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_class(self) {
             if !self.super_.is_null() {
                 unsafe {
                     ast_expr_visit(self.super_, visitor);
@@ -687,7 +683,7 @@ impl AstVisitable for AstStatClass {
 
 impl AstVisitable for AstStatCompoundAssign {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_compound_assign(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_compound_assign(self) {
             unsafe {
                 ast_expr_visit(self.var, visitor);
                 ast_expr_visit(self.value, visitor);
@@ -698,13 +694,13 @@ impl AstVisitable for AstStatCompoundAssign {
 
 impl AstVisitable for AstStatContinue {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_stat_continue(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_stat_continue(self);
     }
 }
 
 impl AstVisitable for AstStatDeclareExternType {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_declare_extern_type(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_declare_extern_type(self) {
             for prop in self.props.iter() {
                 unsafe {
                     ast_type_visit(prop.ty, visitor);
@@ -716,7 +712,7 @@ impl AstVisitable for AstStatDeclareExternType {
 
 impl AstVisitable for AstStatDeclareFunction {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_declare_function(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_declare_function(self) {
             unsafe {
                 crate::functions::visit_type_list::visit_type_list(visitor, &self.params);
 
@@ -730,7 +726,7 @@ impl AstVisitable for AstStatDeclareFunction {
 
 impl AstVisitable for AstStatDeclareGlobal {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_declare_global(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_declare_global(self) {
             unsafe {
                 ast_type_visit(self.type_, visitor);
             }
@@ -740,7 +736,7 @@ impl AstVisitable for AstStatDeclareGlobal {
 
 impl AstVisitable for AstStatError {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_error(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_error(self) {
             for &expression in self.expressions.iter() {
                 unsafe {
                     ast_expr_visit(expression, visitor);
@@ -758,7 +754,7 @@ impl AstVisitable for AstStatError {
 
 impl AstVisitable for AstStatExpr {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_expr(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_expr(self) {
             unsafe {
                 ast_expr_visit(self.expr, visitor);
             }
@@ -768,7 +764,7 @@ impl AstVisitable for AstStatExpr {
 
 impl AstVisitable for AstStatForIn {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_for_in(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_for_in(self) {
             for i in 0..self.vars.size {
                 unsafe {
                     let var = *self.vars.data.add(i);
@@ -794,7 +790,7 @@ impl AstVisitable for AstStatForIn {
 
 impl AstVisitable for AstStatFor {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_for(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_for(self) {
             unsafe {
                 if !(*self.var).annotation.is_null() {
                     ast_type_visit((*self.var).annotation, visitor);
@@ -815,7 +811,7 @@ impl AstVisitable for AstStatFor {
 
 impl AstVisitable for AstStatFunction {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_function(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_function(self) {
             unsafe {
                 ast_expr_visit(self.name, visitor);
                 ast_expr_visit(self.func as *mut crate::records::ast_expr::AstExpr, visitor);
@@ -826,7 +822,7 @@ impl AstVisitable for AstStatFunction {
 
 impl AstVisitable for AstStatIf {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_if(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_if(self) {
             unsafe {
                 ast_expr_visit(self.condition, visitor);
                 ast_stat_visit(self.thenbody as *mut _, visitor);
@@ -841,7 +837,7 @@ impl AstVisitable for AstStatIf {
 
 impl AstVisitable for AstStatLocalFunction {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_local_function(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_local_function(self) {
             unsafe {
                 ast_expr_visit(self.func as *mut crate::records::ast_expr::AstExpr, visitor);
             }
@@ -851,7 +847,7 @@ impl AstVisitable for AstStatLocalFunction {
 
 impl AstVisitable for AstStatLocal {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_local(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_local(self) {
             for var_ptr in self.vars.iter() {
                 let var = unsafe { &**var_ptr };
                 if !var.annotation.is_null() {
@@ -872,7 +868,7 @@ impl AstVisitable for AstStatLocal {
 
 impl AstVisitable for AstStatRepeat {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_repeat(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_repeat(self) {
             unsafe {
                 ast_stat_visit(self.body as *mut _, visitor);
                 ast_expr_visit(self.condition, visitor);
@@ -883,7 +879,7 @@ impl AstVisitable for AstStatRepeat {
 
 impl AstVisitable for AstStatReturn {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_return(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_return(self) {
             for &expr in self.list.iter() {
                 unsafe {
                     ast_expr_visit(expr, visitor);
@@ -895,7 +891,7 @@ impl AstVisitable for AstStatReturn {
 
 impl AstVisitable for AstStatTypeAlias {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_type_alias(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_type_alias(self) {
             for &el in self.generics.iter() {
                 unsafe {
                     ast_node_visit(el as *mut crate::records::ast_node::AstNode, visitor);
@@ -917,7 +913,7 @@ impl AstVisitable for AstStatTypeAlias {
 
 impl AstVisitable for AstStatTypeFunction {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_type_function(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_type_function(self) {
             unsafe {
                 ast_expr_visit(self.body as *mut crate::records::ast_expr::AstExpr, visitor);
             }
@@ -927,7 +923,7 @@ impl AstVisitable for AstStatTypeFunction {
 
 impl AstVisitable for AstStatWhile {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_stat_while(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_stat_while(self) {
             unsafe {
                 ast_expr_visit(self.condition, visitor);
                 ast_stat_visit(self.body as *mut _, visitor);
@@ -938,7 +934,7 @@ impl AstVisitable for AstStatWhile {
 
 impl AstVisitable for AstTypeError {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_error(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_error(self) {
             for type_ptr in self.types.iter() {
                 unsafe {
                     ast_type_visit(*type_ptr, visitor);
@@ -950,7 +946,7 @@ impl AstVisitable for AstTypeError {
 
 impl AstVisitable for AstTypeFunction {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_function(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_function(self) {
             unsafe {
                 crate::functions::visit_type_list::visit_type_list(visitor, &self.arg_types);
 
@@ -964,7 +960,7 @@ impl AstVisitable for AstTypeFunction {
 
 impl AstVisitable for AstTypeGroup {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_group(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_group(self) {
             unsafe {
                 ast_type_visit(self.type_, visitor);
             }
@@ -974,7 +970,7 @@ impl AstVisitable for AstTypeGroup {
 
 impl AstVisitable for AstTypeIntersection {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_intersection(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_intersection(self) {
             for &type_ptr in self.types.iter() {
                 unsafe {
                     ast_type_visit(type_ptr, visitor);
@@ -986,7 +982,7 @@ impl AstVisitable for AstTypeIntersection {
 
 impl AstVisitable for AstTypeOptional {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_optional(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_optional(self) {
             unsafe {
                 ast_type_visit(self.type_, visitor);
             }
@@ -996,7 +992,7 @@ impl AstVisitable for AstTypeOptional {
 
 impl AstVisitable for AstTypePackExplicit {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_pack_explicit(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_pack_explicit(self) {
             for &type_ptr in self.type_list.types.iter() {
                 unsafe {
                     ast_type_visit(type_ptr, visitor);
@@ -1014,13 +1010,13 @@ impl AstVisitable for AstTypePackExplicit {
 
 impl AstVisitable for AstTypePackGeneric {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_type_pack_generic(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_type_pack_generic(self);
     }
 }
 
 impl AstVisitable for AstTypePackVariadic {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_pack_variadic(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_pack_variadic(self) {
             unsafe {
                 ast_type_visit(self.variadic_type, visitor);
             }
@@ -1030,7 +1026,7 @@ impl AstVisitable for AstTypePackVariadic {
 
 impl AstVisitable for AstTypeReference {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_reference(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_reference(self) {
             visit_type_or_pack_array(visitor, self.parameters);
         }
     }
@@ -1038,19 +1034,19 @@ impl AstVisitable for AstTypeReference {
 
 impl AstVisitable for AstTypeSingletonBool {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_type_singleton_bool(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_type_singleton_bool(self);
     }
 }
 
 impl AstVisitable for AstTypeSingletonString {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        visitor.visit_type_singleton_string(self as *const Self as *mut core::ffi::c_void);
+        visitor.visit_type_singleton_string(self);
     }
 }
 
 impl AstVisitable for AstTypeTable {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_table(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_table(self) {
             for prop in self.props.iter() {
                 unsafe {
                     ast_type_visit(prop.r#type, visitor);
@@ -1070,7 +1066,7 @@ impl AstVisitable for AstTypeTable {
 
 impl AstVisitable for AstTypeTypeof {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_typeof(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_typeof(self) {
             unsafe {
                 ast_expr_visit(self.expr, visitor);
             }
@@ -1080,7 +1076,7 @@ impl AstVisitable for AstTypeTypeof {
 
 impl AstVisitable for AstTypeUnion {
     fn visit(&self, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_union(self as *const Self as *mut core::ffi::c_void) {
+        if visitor.visit_type_union(self) {
             for &type_ptr in self.types.iter() {
                 unsafe {
                     ast_type_visit(type_ptr, visitor);

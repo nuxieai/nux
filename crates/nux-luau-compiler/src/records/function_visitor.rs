@@ -1,4 +1,5 @@
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
+use nux_luau_ast::records::ast_stat_type_function::AstStatTypeFunction;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 
 #[derive(Debug)]
@@ -20,34 +21,32 @@ impl<'a> FunctionVisitor<'a> {
 }
 
 impl<'a> AstVisitor for FunctionVisitor<'a> {
-    fn visit_expr_function(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = node as *mut AstExprFunction;
-        let node_ref = unsafe { &*node };
-
+    fn visit_expr_function(&mut self, node: &AstExprFunction) -> bool {
         unsafe {
             nux_luau_ast::visit::ast_stat_visit(
-                node_ref.body as *mut nux_luau_ast::records::ast_stat::AstStat,
+                node.body as *mut nux_luau_ast::records::ast_stat::AstStat,
                 self,
             );
         }
 
-        for arg_ptr in node_ref.args.iter() {
+        for arg_ptr in node.args.iter() {
             let arg = unsafe { &**arg_ptr };
             self.has_types |= !arg.annotation.is_null();
         }
 
         // this makes sure all functions that are used when compiling this one have been already added to the vector
-        nux_luau_common::LUAU_ASSERT!(self.functions.iter().all(|&f| f != node));
-        self.functions.push(node);
+        let node_ptr = core::ptr::from_ref(node) as *mut AstExprFunction;
+        nux_luau_common::LUAU_ASSERT!(self.functions.iter().all(|&f| f != node_ptr));
+        self.functions.push(node_ptr);
 
-        if !self.has_native_function && node_ref.has_native_attribute() {
+        if !self.has_native_function && node.has_native_attribute() {
             self.has_native_function = true;
         }
 
         false
     }
 
-    fn visit_stat_type_function(&mut self, _node: *mut core::ffi::c_void) -> bool {
+    fn visit_stat_type_function(&mut self, _node: &AstStatTypeFunction) -> bool {
         false
     }
 }

@@ -19,8 +19,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 }
 
 impl Visitor<'_, '_, '_> {
-    pub fn visit_ast_expr_local(&mut self, node: *mut AstExprLocal) -> bool {
-        let reg = self.self_.get_local_reg(unsafe { (*node).local });
+    pub fn visit_ast_expr_local(&mut self, node: &AstExprLocal) -> bool {
+        let reg = self.self_.get_local_reg(node.local);
         if reg >= 0 {
             let idx = (reg as usize) >> 6;
             let bit = 1u64 << ((reg as u32) & 63);
@@ -35,7 +35,7 @@ impl Visitor<'_, '_, '_> {
 }
 
 impl nux_luau_ast::records::ast_visitor::AstVisitor for Visitor<'_, '_, '_> {
-    fn visit_expr_local(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_expr_local(node.cast())
+    fn visit_expr_local(&mut self, node: &AstExprLocal) -> bool {
+        self.visit_ast_expr_local(node)
     }
 }

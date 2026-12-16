@@ -52,25 +52,23 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 }
 
 impl ReturnVisitor<'_, '_, '_> {
-    pub fn visit_ast_expr(&mut self, _expr: *mut AstExpr) -> bool {
+    pub fn visit_ast_expr(&mut self, _expr: &AstExpr) -> bool {
         false
     }
 
-    pub fn visit_ast_stat_return(&mut self, stat: *mut AstStatReturn) -> bool {
-        unsafe {
-            self.returns_one &=
-                (*stat).list.size == 1 && !self.self_.is_expr_mult_ret(*(*stat).list.data.add(0));
-        }
+    pub fn visit_ast_stat_return(&mut self, stat: &AstStatReturn) -> bool {
+        self.returns_one &=
+            matches!(stat.list.as_slice(), [expr] if !self.self_.is_expr_mult_ret(*expr));
         false
     }
 }
 
 impl AstVisitor for ReturnVisitor<'_, '_, '_> {
-    fn visit_expr(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_expr(node.cast())
+    fn visit_expr(&mut self, node: &AstExpr) -> bool {
+        self.visit_ast_expr(node)
     }
 
-    fn visit_stat_return(&mut self, node: *mut core::ffi::c_void) -> bool {
-        self.visit_ast_stat_return(node.cast())
+    fn visit_stat_return(&mut self, node: &AstStatReturn) -> bool {
+        self.visit_ast_stat_return(node)
     }
 }

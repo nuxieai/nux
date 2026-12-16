@@ -106,9 +106,7 @@ impl<'a> ShapeVisitor<'a> {
 }
 
 impl<'a> AstVisitor for ShapeVisitor<'a> {
-    fn visit_stat_local(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = unsafe { &*(node as *const AstStatLocal) };
-
+    fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
         if let ([var], [value]) = (node.vars.as_slice(), node.values.as_slice()) {
             let table = crate::functions::get_table_hint::get_table_hint(*value);
             if let Some(table_ref) = unsafe { table.as_ref() } {
@@ -121,9 +119,7 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
         true
     }
 
-    fn visit_stat_assign(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = unsafe { &*(node as *const AstStatAssign) };
-
+    fn visit_stat_assign(&mut self, node: &AstStatAssign) -> bool {
         for &var in node.vars.as_slice() {
             self.assign(var);
         }
@@ -135,9 +131,7 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
         false
     }
 
-    fn visit_stat_function(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = unsafe { &*(node as *const AstStatFunction) };
-
+    fn visit_stat_function(&mut self, node: &AstStatFunction) -> bool {
         self.assign(node.name);
 
         unsafe {
@@ -150,9 +144,7 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
         false
     }
 
-    fn visit_stat_for(&mut self, node: *mut core::ffi::c_void) -> bool {
-        let node = unsafe { &*(node as *const AstStatFor) };
-
+    fn visit_stat_for(&mut self, node: &AstStatFor) -> bool {
         let from = unsafe {
             nux_luau_ast::rtti::ast_node_as::<AstExprConstantNumber>(node.from as *mut AstNode)
                 .as_ref()
