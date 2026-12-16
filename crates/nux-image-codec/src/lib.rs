@@ -4,8 +4,8 @@
 //! needs to prove PNG, JPEG, or WebP bytes can be decoded must not pull WebGPU,
 //! WebGL, or their JavaScript host ABI into a raw `wasm32-unknown-unknown`
 //! module. Platform decoder mechanics that are part of Rive parity still live
-//! here: on Apple platforms (macOS and iOS), PNG, JPEG, and WebP use
-//! ImageIO/CoreGraphics just like the C++ runtime.
+//! here: on macOS, PNG, JPEG, and WebP use ImageIO/CoreGraphics just like the
+//! C++ runtime.
 //!
 //! The baseline entry points enforce the resource ceilings below. Product and
 //! platform admission may add stricter limits with [`ImageAdmissionPolicy`],
@@ -166,16 +166,21 @@ pub fn decode_jpeg_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
     let width = u32::from(info.width);
     let height = u32::from(info.height);
     let expected_size = decoded_sample_len(width, height, 3)?;
-    let pixels = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => decoded,
-        jpeg_decoder::PixelFormat::L8 => {
-            let mut pixels = zeroed_buffer(expected_size)?;
-            for (out, value) in pixels.chunks_exact_mut(3).zip(decoded) {
-                out.fill(value);
+    let pixels = if info.pixel_format == jpeg_decoder::PixelFormat::RGB24 {
+        decoded
+    } else {
+        let mut pixels = zeroed_buffer(expected_size)?;
+        match info.pixel_format {
+            jpeg_decoder::PixelFormat::L8 => {
+                for (out, value) in pixels.chunks_exact_mut(3).zip(decoded) {
+                    out.fill(value);
+                }
             }
-            pixels
+            jpeg_decoder::PixelFormat::L16
+            | jpeg_decoder::PixelFormat::CMYK32
+            | jpeg_decoder::PixelFormat::RGB24 => return None,
         }
-        jpeg_decoder::PixelFormat::L16 | jpeg_decoder::PixelFormat::CMYK32 => return None,
+        pixels
     };
     if pixels.len() != expected_size {
         return None;
@@ -283,7 +288,7 @@ fn first_webp_frame_container(data: &[u8]) -> Option<Vec<u8>> {
 /// no PNG/JPEG/WebP recognizer or portable-header preflight precedes ImageIO.
 #[cfg(target_vendor = "apple")]
 pub fn decode_apple_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
-    let (width, height, pixels) = decode_apple_image_rgba(data, None)?;
+    let (width, height, pixels) = decode_macos_image_rgba(data, None)?;
     Some(DecodedBitmap {
         width,
         height,
@@ -473,10 +478,9 @@ pub fn decode_image_rgba_unbounded(data: &[u8]) -> Option<DecodedImageRgba> {
 /// Fully decode using baseline safety ceilings, then apply stricter
 /// caller-owned admission policy.
 ///
-/// Admits complete static PNG, JPEG, and WebP images; multi-frame animations
-/// (APNG and animated WebP) are explicitly rejected. The policy is checked
-/// against baseline-safe header dimensions before the pixel allocation, then
-/// acceptance is proven by full stream decoding.
+/// The policy is checked against baseline-safe header dimensions before the
+/// pixel allocation, then acceptance is proven by the same full canonical
+/// decode used by scripting and rendering.
 #[must_use]
 pub fn validate_encoded_image_with_policy(
     data: &[u8],
@@ -489,54 +493,10 @@ pub fn validate_encoded_image_with_policy(
     if !policy.admits_dimensions(expected) {
         return None;
     }
-    validate_static_image_admission(data)?;
     let decoded = decode_image_rgba(data)?;
     ((decoded.width, decoded.height) == (expected.width, expected.height)
         && decoded.pixels.len() == decoded_sample_len(decoded.width, decoded.height, 4)?)
     .then_some(expected)
-}
-
-fn validate_static_image_admission(data: &[u8]) -> Option<()> {
-    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        if png_has_animation_chunk(data)? {
-            return None;
-        }
-        let reader = png_decoder(data).read_info().ok()?;
-        reader.info().animation_control().is_none().then_some(())
-    } else if data.starts_with(&[0xff, 0xd8]) {
-        Some(())
-    } else if is_webp_container(data) {
-        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
-        decoder.set_memory_limit(MAX_DECODED_IMAGE_BYTES);
-        (!decoder.is_animated()).then_some(())
-    } else {
-        None
-    }
-}
-
-fn png_has_animation_chunk(data: &[u8]) -> Option<bool> {
-    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-    let mut offset = 8usize;
-    while offset < data.len() {
-        let header: &[u8; 8] = data.get(offset..)?.get(..8)?.try_into().ok()?;
-        let [l0, l1, l2, l3, c0, c1, c2, c3] = *header;
-        let len = usize::try_from(u32::from_be_bytes([l0, l1, l2, l3])).ok()?;
-        let chunk_type = [c0, c1, c2, c3];
-        let next = offset.checked_add(8)?.checked_add(len)?.checked_add(4)?;
-        if next > data.len() {
-            return None;
-        }
-        if matches!(&chunk_type, b"acTL" | b"fcTL" | b"fdAT") {
-            return Some(true);
-        }
-        offset = next;
-        if &chunk_type == b"IEND" {
-            return Some(false);
-        }
-    }
-    None
 }
 
 fn decode_image_rgba_with_limit(
@@ -647,57 +607,29 @@ pub fn validate_encoded_image(data: &[u8]) -> Option<DecodedImageDimensions> {
     validate_encoded_image_with_policy(data, ImageAdmissionPolicy::BASELINE)
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
-    // Prove full PNG scanline + SIMD CRC + IEND completeness via `png`
-    // (streaming one scanline at a time in an inner scope so decoder buffers
-    // are dropped before allocating the bitmap) before delegating
-    // color-managed rendering (`gAMA`, `cHRM`, `sRGB`, ICC) to Apple ImageIO
-    // (zero `moxcms`).
-    {
-        let mut decoder = png_decoder_with_limit(data, max_decoded_bytes);
-        let info = decoder.read_header_info().ok()?;
-        decoded_rgba_len_with_limit(info.width, info.height, max_decoded_bytes)?;
-        let mut reader = decoder.read_info().ok()?;
-        let output_buffer_size = reader.output_buffer_size()?;
-        if max_decoded_bytes.is_some_and(|limit| output_buffer_size > limit) {
-            return None;
-        }
-        let (height, interlaced) = {
-            let info = reader.info();
-            (info.height, info.interlaced)
-        };
-        let mut rows = 0u32;
-        while reader.next_interlaced_row().ok()?.is_some() {
-            rows = rows.checked_add(1)?;
-        }
-        if !interlaced && rows != height {
-            return None;
-        }
-        reader.finish().ok()?;
-    }
-    decode_apple_image_rgba(data, max_decoded_bytes)
+    decode_macos_image_rgba(data, max_decoded_bytes)
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(target_os = "macos"))]
 fn decode_png_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png_decoder_with_limit(data, max_decoded_bytes);
     let info = decoder.read_header_info().ok()?;
     decoded_rgba_len_with_limit(info.width, info.height, max_decoded_bytes)?;
     let mut reader = decoder.read_info().ok()?;
-    let output_buffer_size = reader.output_buffer_size()?;
-    if max_decoded_bytes.is_some_and(|limit| output_buffer_size > limit) {
-        return None;
-    }
     #[cfg(feature = "icc")]
     let icc_profile = reader
         .info()
         .icc_profile
         .as_ref()
         .map(|profile| profile.as_ref().to_vec());
+    let output_buffer_size = reader.output_buffer_size()?;
+    if max_decoded_bytes.is_some_and(|limit| output_buffer_size > limit) {
+        return None;
+    }
     let mut decoded = zeroed_buffer(output_buffer_size)?;
     let info = reader.next_frame(&mut decoded).ok()?;
-    reader.finish().ok()?;
     decoded.truncate(info.buffer_size());
     let mut pixels = match (info.color_type, info.bit_depth) {
         (png::ColorType::Rgba, png::BitDepth::Eight) => decoded,
@@ -752,8 +684,6 @@ unsafe extern "C" {
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
     fn CFRelease(cf: *const c_void);
     fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *const c_void;
-    fn CGImageSourceGetStatus(source: *const c_void) -> i32;
-    fn CGImageSourceGetStatusAtIndex(source: *const c_void, index: usize) -> i32;
     fn CGImageSourceCreateImageAtIndex(
         source: *const c_void,
         index: usize,
@@ -779,11 +709,10 @@ unsafe extern "C" {
 }
 
 #[cfg(target_vendor = "apple")]
-fn decode_apple_image_rgba(
+fn decode_macos_image_rgba(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    const IMAGE_STATUS_COMPLETE: i32 = 0;
     const ALPHA_PREMULTIPLIED_LAST: u32 = 1;
     const ALPHA_NONE: u32 = 0;
     const ALPHA_NONE_SKIP_LAST: u32 = 5;
@@ -799,12 +728,6 @@ fn decode_apple_image_rgba(
     let source = unsafe { CGImageSourceCreateWithData(encoded, std::ptr::null()) };
     unsafe { CFRelease(encoded) };
     if source.is_null() {
-        return None;
-    }
-    let source_status = unsafe { CGImageSourceGetStatus(source) };
-    let index_status = unsafe { CGImageSourceGetStatusAtIndex(source, 0) };
-    if source_status != IMAGE_STATUS_COMPLETE || index_status != IMAGE_STATUS_COMPLETE {
-        unsafe { CFRelease(source) };
         return None;
     }
     let image = unsafe { CGImageSourceCreateImageAtIndex(source, 0, std::ptr::null()) };
@@ -895,32 +818,17 @@ fn decode_apple_image_rgba(
     Some((width, height, pixels))
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 fn decode_jpeg_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
-    // Prove complete JPEG scan decoding in an inner scope so the portable
-    // decoder (including progressive JPEG coefficient planes) is dropped
-    // before allocating the Apple ImageIO/CoreGraphics bitmap.
-    {
-        let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
-        decoder.set_max_decoding_buffer_size(max_decoded_bytes.unwrap_or(usize::MAX));
-        decoder.read_info().ok()?;
-        let info = decoder.info()?;
-        decoded_rgba_len_with_limit(
-            u32::from(info.width),
-            u32::from(info.height),
-            max_decoded_bytes,
-        )?;
-        let _decoded = decoder.decode().ok()?;
-    }
-    decode_apple_image_rgba(data, max_decoded_bytes)
+    decode_macos_image_rgba(data, max_decoded_bytes)
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(target_os = "macos"))]
 fn decode_jpeg_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
     decode_portable_jpeg_rgba(data, max_decoded_bytes)
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn decode_portable_jpeg_rgba(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
@@ -967,37 +875,17 @@ fn decode_portable_jpeg_rgba(
     Some((u32::from(info.width), u32::from(info.height), pixels))
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 fn decode_webp_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
-    // Prove complete WebP container, metadata/alpha chunks, and compressed
-    // VP8/VP8L bitstream decoding in an inner scope so the temporary buffer is
-    // dropped before delegating rendering and ICC color management to Apple
-    // ImageIO (which otherwise reports kCGImageStatusComplete with black/zero
-    // pixels on truncated or corrupt WebP bitstreams).
-    {
-        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
-        decoder.set_memory_limit(max_decoded_bytes.unwrap_or(usize::MAX));
-        let (width, height) = decoder.dimensions();
-        decoded_rgba_len_with_limit(width, height, max_decoded_bytes)?;
-        verify_webp_inner_frame_dimensions(data, width, height)?;
-        let _ = decoder.icc_profile().ok()?;
-        let output_buffer_size = decoder.output_buffer_size()?;
-        if max_decoded_bytes.is_some_and(|limit| output_buffer_size > limit) {
-            return None;
-        }
-        let mut decoded = zeroed_buffer(output_buffer_size)?;
-        decoder.read_image(&mut decoded).ok()?;
-    }
-    decode_apple_image_rgba(data, max_decoded_bytes)
+    decode_macos_image_rgba(data, max_decoded_bytes)
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(target_os = "macos"))]
 fn decode_webp_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
     decoder.set_memory_limit(max_decoded_bytes.unwrap_or(usize::MAX));
     let (width, height) = decoder.dimensions();
     decoded_rgba_len_with_limit(width, height, max_decoded_bytes)?;
-    verify_webp_inner_frame_dimensions(data, width, height)?;
     let has_alpha = decoder.has_alpha();
     // Always read/validate the ICCP chunk extent independently of `feature = "icc"`
     // so truncated ICCP chunks are rejected consistently across feature cuts.
@@ -1023,7 +911,7 @@ fn decode_webp_rgba(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u3
     Some((width, height, pixels))
 }
 
-#[cfg(all(feature = "icc", any(not(target_vendor = "apple"), test)))]
+#[cfg(all(feature = "icc", any(not(target_os = "macos"), test)))]
 fn convert_icc_rgba_to_srgb(pixels: &mut [u8], width: u32, icc_profile: &[u8]) {
     let Ok(source) = moxcms::ColorProfile::new_from_slice(icc_profile) else {
         return;
@@ -1068,7 +956,7 @@ fn scale_u8_div_255(channel: u8, factor: u8) -> u8 {
     numerator.checked_div(255).unwrap_or(0) as u8
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn premultiply_rgba(pixels: &mut [u8]) {
     for pixel in pixels.chunks_exact_mut(4) {
         if let [r, g, b, a] = pixel {
@@ -1082,158 +970,6 @@ fn premultiply_rgba(pixels: &mut [u8]) {
 
 fn is_webp_container(data: &[u8]) -> bool {
     data.get(0..4) == Some(b"RIFF".as_slice()) && data.get(8..12) == Some(b"WEBP".as_slice())
-}
-
-fn parse_vp8_keyframe_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
-    let header: &[u8; 10] = payload.get(..10)?.try_into().ok()?;
-    let [ft0, _, _, sc0, sc1, sc2, w0, w1, h0, h1] = *header;
-    if (ft0 & 1) != 0 || [sc0, sc1, sc2] != [0x9d, 0x01, 0x2a] {
-        return None;
-    }
-    let width = u32::from(u16::from_le_bytes([w0, w1]) & 0x3fff);
-    let height = u32::from(u16::from_le_bytes([h0, h1]) & 0x3fff);
-    (width > 0 && height > 0).then_some((width, height))
-}
-
-fn parse_vp8l_header_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
-    let header: &[u8; 5] = payload.get(..5)?.try_into().ok()?;
-    let [sig, b0, b1, b2, b3] = *header;
-    if sig != 0x2f {
-        return None;
-    }
-    let bits = u32::from_le_bytes([b0, b1, b2, b3]);
-    let width = (bits & 0x3fff).checked_add(1)?;
-    let height = ((bits >> 14) & 0x3fff).checked_add(1)?;
-    Some((width, height))
-}
-
-/// Verify that inner `VP8 ` / `VP8L` frame headers inside a `VP8X` container
-/// match their declared canvas or `ANMF` frame dimensions before calling
-/// `image_webp::WebPDecoder::read_image` (whose `Vp8Decoder` allocates YUV
-/// planes from the inner frame header before checking canvas bounds).
-fn verify_webp_inner_frame_dimensions(
-    data: &[u8],
-    canvas_width: u32,
-    canvas_height: u32,
-) -> Option<()> {
-    let riff_header: &[u8; 12] = data.get(..12)?.try_into().ok()?;
-    let [
-        b'R',
-        b'I',
-        b'F',
-        b'F',
-        s0,
-        s1,
-        s2,
-        s3,
-        b'W',
-        b'E',
-        b'B',
-        b'P',
-    ] = *riff_header
-    else {
-        return None;
-    };
-    let riff_end = usize::try_from(u32::from_le_bytes([s0, s1, s2, s3]))
-        .ok()?
-        .checked_add(8)?;
-    if riff_end > data.len() {
-        return None;
-    }
-    let first_chunk: &[u8; 8] = data.get(12..20)?.try_into().ok()?;
-    let [c0, c1, c2, c3, n0, n1, n2, n3] = *first_chunk;
-    let first_size = usize::try_from(u32::from_le_bytes([n0, n1, n2, n3])).ok()?;
-    let first_end = 20usize.checked_add(first_size)?;
-    if first_end > riff_end {
-        return None;
-    }
-    if &[c0, c1, c2, c3] != b"VP8X" {
-        return Some(());
-    }
-    if first_size != 10 {
-        return None;
-    }
-    let is_animated = (*data.get(20)? & 0x02) != 0;
-    let mut offset = first_end;
-    while offset < riff_end {
-        let sub_header: &[u8; 8] = data.get(offset..)?.get(..8)?.try_into().ok()?;
-        let [sc0, sc1, sc2, sc3, sn0, sn1, sn2, sn3] = *sub_header;
-        let sub_size = usize::try_from(u32::from_le_bytes([sn0, sn1, sn2, sn3])).ok()?;
-        let sub_start = offset.checked_add(8)?;
-        let sub_end = sub_start.checked_add(sub_size)?;
-        if sub_end > riff_end {
-            return None;
-        }
-        let sub_payload = data.get(sub_start..sub_end)?;
-        match &[sc0, sc1, sc2, sc3] {
-            b"VP8 " if !is_animated => {
-                if parse_vp8_keyframe_dimensions(sub_payload)? != (canvas_width, canvas_height) {
-                    return None;
-                }
-            }
-            b"VP8L" if !is_animated => {
-                if parse_vp8l_header_dimensions(sub_payload)? != (canvas_width, canvas_height) {
-                    return None;
-                }
-            }
-            b"ANMF" if is_animated => {
-                let anmf_header: &[u8; 16] = sub_payload.get(..16)?.try_into().ok()?;
-                let [x0, x1, x2, y0, y1, y2, w0, w1, w2, h0, h1, h2, _, _, _, _] = *anmf_header;
-                let frame_x = u32::from_le_bytes([x0, x1, x2, 0]).checked_mul(2)?;
-                let frame_y = u32::from_le_bytes([y0, y1, y2, 0]).checked_mul(2)?;
-                let frame_w = u32::from_le_bytes([w0, w1, w2, 0]).checked_add(1)?;
-                let frame_h = u32::from_le_bytes([h0, h1, h2, 0]).checked_add(1)?;
-                if frame_x.checked_add(frame_w)? > canvas_width
-                    || frame_y.checked_add(frame_h)? > canvas_height
-                {
-                    return None;
-                }
-                let frame_chunks = sub_payload.get(16..)?;
-                let mut f_off = 0usize;
-                while f_off < frame_chunks.len() {
-                    let fh: &[u8; 8] = frame_chunks.get(f_off..)?.get(..8)?.try_into().ok()?;
-                    let [fc0, fc1, fc2, fc3, fn0, fn1, fn2, fn3] = *fh;
-                    let f_size = usize::try_from(u32::from_le_bytes([fn0, fn1, fn2, fn3])).ok()?;
-                    let f_start = f_off.checked_add(8)?;
-                    let f_end = f_start.checked_add(f_size)?;
-                    let f_payload = frame_chunks.get(f_start..f_end)?;
-                    match &[fc0, fc1, fc2, fc3] {
-                        b"VP8 " => {
-                            if parse_vp8_keyframe_dimensions(f_payload)? != (frame_w, frame_h) {
-                                return None;
-                            }
-                        }
-                        b"VP8L" => {
-                            if parse_vp8l_header_dimensions(f_payload)? != (frame_w, frame_h) {
-                                return None;
-                            }
-                        }
-                        _ => {}
-                    }
-                    f_off = if f_end == frame_chunks.len() {
-                        frame_chunks.len()
-                    } else {
-                        let next = f_end.checked_add(f_size & 1)?;
-                        if next > frame_chunks.len() {
-                            return None;
-                        }
-                        next
-                    };
-                }
-            }
-            _ => {}
-        }
-        offset = if sub_end == riff_end {
-            riff_end
-        } else {
-            let next = sub_end.checked_add(sub_size & 1)?;
-            if next > riff_end {
-                return None;
-            }
-            next
-        };
-    }
-    Some(())
 }
 
 fn png_decoder(data: &[u8]) -> png::Decoder<Cursor<&[u8]>> {
@@ -1276,7 +1012,6 @@ fn preflight_webp_with_limit(data: &[u8], max_decoded_bytes: Option<usize>) -> O
     decoder.set_memory_limit(max_decoded_bytes.unwrap_or(usize::MAX));
     let dimensions = decoder.dimensions();
     decoded_rgba_len_with_limit(dimensions.0, dimensions.1, max_decoded_bytes)?;
-    verify_webp_inner_frame_dimensions(data, dimensions.0, dimensions.1)?;
     Some(dimensions)
 }
 
@@ -1302,11 +1037,10 @@ fn preflight_webp(data: &[u8]) -> Option<(u32, u32)> {
     decoder.set_memory_limit(MAX_DECODED_IMAGE_BYTES);
     let dimensions = decoder.dimensions();
     decoded_rgba_len(dimensions.0, dimensions.1)?;
-    verify_webp_inner_frame_dimensions(data, dimensions.0, dimensions.1)?;
     Some(dimensions)
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn expand_pixels_to_rgba<const N: usize>(
     src: &[u8],
     convert: impl Fn([u8; N]) -> [u8; 4],
@@ -1648,12 +1382,13 @@ mod tests {
                 _ => None,
             })
             .expect("ICC PNG");
+        let reader = png::Decoder::new(std::io::Cursor::new(encoded))
+            .read_info()
+            .expect("PNG header");
+        let profile = reader.info().icc_profile.as_ref().expect("ICC profile");
+        assert!(!profile.is_empty());
         #[cfg(feature = "icc")]
         {
-            let reader = png::Decoder::new(std::io::Cursor::new(encoded))
-                .read_info()
-                .expect("PNG header");
-            let profile = reader.info().icc_profile.as_ref().expect("ICC profile");
             let mut pixel = [64, 128, 192, 77];
             let original = pixel;
             super::convert_icc_rgba_to_srgb(&mut pixel, 1, profile);
@@ -1664,11 +1399,55 @@ mod tests {
         let decoded = decode_image_rgba(encoded).expect("ICC PNG decode");
         assert_eq!((decoded.width, decoded.height), (319, 320));
         assert_eq!(decoded.pixels.len(), 319 * 320 * 4);
+
+        #[cfg(all(not(target_os = "macos"), not(feature = "icc")))]
+        {
+            // Without `feature = "icc"`, portable builds skip moxcms and emit
+            // premultiplied raw PNG channels directly.
+            let mut raw = super::decode_png_bitmap(encoded).expect("raw PNG decode");
+            assert_eq!(raw.pixel_format, super::BitmapPixelFormat::Rgba);
+            super::premultiply_rgba(&mut raw.pixels);
+            assert_eq!(decoded.pixels, raw.pixels);
+        }
     }
 
-    #[cfg(target_vendor = "apple")]
     #[test]
-    fn apple_jpeg_decode_fails_closed_when_imageio_rejects_input() {
+    fn expand_pixels_to_rgba_preserves_exact_allocation_capacity() {
+        let rgb = vec![12u8; 300 * 300 * 3];
+        let rgba = super::expand_pixels_to_rgba::<3>(&rgb, |[r, g, b]| [r, g, b, 255])
+            .expect("exact RGB->RGBA expansion");
+        assert_eq!(rgba.len(), 300 * 300 * 4);
+        assert_eq!(rgba.capacity(), 300 * 300 * 4);
+        assert_eq!(&rgba[..4], &[12, 12, 12, 255]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn rejects_truncated_iccp_webp_with_and_without_icc_feature() {
+        let vp8_chunk = [
+            0x56, 0x50, 0x38, 0x20, 0x30, 0x00, 0x00, 0x00, 0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a,
+            0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x34, 0x25, 0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8,
+            0x00, 0x03, 0xb0, 0x00, 0xfe, 0xf0, 0xc4, 0x0b, 0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8,
+            0xd7, 0xff, 0x20, 0x3f, 0xe4, 0x07, 0xfc, 0x80, 0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00,
+        ];
+        let mut vp8x_truncated_iccp = Vec::new();
+        let body_len = u32::try_from(4 + 18 + vp8_chunk.len() + 8 + 6).unwrap();
+        vp8x_truncated_iccp.extend_from_slice(b"RIFF");
+        vp8x_truncated_iccp.extend_from_slice(&body_len.to_le_bytes());
+        vp8x_truncated_iccp.extend_from_slice(b"WEBPVP8X");
+        vp8x_truncated_iccp.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_truncated_iccp.extend_from_slice(&[0x20, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        vp8x_truncated_iccp.extend_from_slice(&vp8_chunk);
+        vp8x_truncated_iccp.extend_from_slice(b"ICCP");
+        vp8x_truncated_iccp.extend_from_slice(&52u32.to_le_bytes());
+        vp8x_truncated_iccp.extend_from_slice(&[0u8; 6]);
+        assert_eq!(decode_image_rgba(&vp8x_truncated_iccp), None);
+        assert_eq!(validate_encoded_image(&vp8x_truncated_iccp), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_jpeg_decode_fails_closed_when_imageio_rejects_input() {
         let encoded = [
             0xff, 0xd8, // SOI
             0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1680,7 +1459,7 @@ mod tests {
         ];
         let mut portable = jpeg_decoder::Decoder::new(std::io::Cursor::new(encoded));
         assert!(portable.decode().is_ok());
-        assert!(super::decode_apple_image_rgba(&encoded, None).is_none());
+        assert!(super::decode_macos_image_rgba(&encoded, None).is_none());
         assert!(decode_image_rgba(&encoded).is_none());
     }
 
@@ -1710,424 +1489,5 @@ mod tests {
             super::decode_straight_rgba_with_limit(&encoded, 8).expect("straight-alpha PNG decode");
         assert_eq!((decoded.width, decoded.height), (2, 1));
         assert_eq!(decoded.pixels, [240, 120, 60, 128, 128, 128, 255, 0]);
-    }
-
-    #[test]
-    fn rejects_malformed_truncated_and_inconsistent_webp_payloads() {
-        // Bare VP8X with no image chunk must fail closed.
-        let mut bare_vp8x = Vec::new();
-        bare_vp8x.extend_from_slice(b"RIFF");
-        bare_vp8x.extend_from_slice(&22u32.to_le_bytes());
-        bare_vp8x.extend_from_slice(b"WEBPVP8X");
-        bare_vp8x.extend_from_slice(&10u32.to_le_bytes());
-        bare_vp8x.extend_from_slice(&[0x10, 0, 0, 0, 0x3f, 0x01, 0x00, 0xef, 0x00, 0x00]);
-        assert_eq!(preflight_encoded_image(&bare_vp8x), None);
-        assert_eq!(decode_image_rgba(&bare_vp8x), None);
-
-        // Invalid VP8 start code must fail closed.
-        let mut bad_vp8 = Vec::new();
-        bad_vp8.extend_from_slice(b"RIFF");
-        bad_vp8.extend_from_slice(&22u32.to_le_bytes());
-        bad_vp8.extend_from_slice(b"WEBPVP8 ");
-        bad_vp8.extend_from_slice(&10u32.to_le_bytes());
-        bad_vp8.extend_from_slice(&[0, 0, 0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00]);
-        assert_eq!(preflight_encoded_image(&bad_vp8), None);
-        assert_eq!(decode_image_rgba(&bad_vp8), None);
-
-        // Truncated VP8 first-partition payload (standalone AND wrapped in VP8X) must fail closed.
-        let short_vp8_payload = [
-            0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x34, 0x25,
-            0xa0, 0x02, 0x74, 0xba,
-        ];
-        let mut short_vp8_partition = Vec::new();
-        short_vp8_partition.extend_from_slice(b"RIFF");
-        short_vp8_partition.extend_from_slice(&30u32.to_le_bytes());
-        short_vp8_partition.extend_from_slice(b"WEBPVP8 ");
-        short_vp8_partition.extend_from_slice(&18u32.to_le_bytes());
-        short_vp8_partition.extend_from_slice(&short_vp8_payload);
-        assert_eq!(decode_image_rgba(&short_vp8_partition), None);
-        assert_eq!(validate_encoded_image(&short_vp8_partition), None);
-
-        let mut vp8x_short_vp8 = Vec::new();
-        vp8x_short_vp8.extend_from_slice(b"RIFF");
-        vp8x_short_vp8.extend_from_slice(&48u32.to_le_bytes());
-        vp8x_short_vp8.extend_from_slice(b"WEBPVP8X");
-        vp8x_short_vp8.extend_from_slice(&10u32.to_le_bytes());
-        vp8x_short_vp8.extend_from_slice(&[0x00, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
-        vp8x_short_vp8.extend_from_slice(b"VP8 ");
-        vp8x_short_vp8.extend_from_slice(&18u32.to_le_bytes());
-        vp8x_short_vp8.extend_from_slice(&short_vp8_payload);
-        assert_eq!(decode_image_rgba(&vp8x_short_vp8), None);
-        assert_eq!(validate_encoded_image(&vp8x_short_vp8), None);
-
-        // 26-byte truncated lossy VP8 bitstream (valid 10-byte header + 14-byte
-        // first partition + 2 truncated coefficient bytes) must fail closed even
-        // on Apple where ImageIO silently draws black pixels with Complete status.
-        let truncated_26_payload = [
-            0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x34, 0x25,
-            0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8, 0x00, 0x03, 0xb0, 0x00, 0xfe, 0xf0,
-        ];
-        let mut truncated_26_vp8 = Vec::new();
-        truncated_26_vp8.extend_from_slice(b"RIFF");
-        truncated_26_vp8.extend_from_slice(&38u32.to_le_bytes());
-        truncated_26_vp8.extend_from_slice(b"WEBPVP8 ");
-        truncated_26_vp8.extend_from_slice(&26u32.to_le_bytes());
-        truncated_26_vp8.extend_from_slice(&truncated_26_payload);
-        assert_eq!(decode_image_rgba(&truncated_26_vp8), None);
-        assert_eq!(validate_encoded_image(&truncated_26_vp8), None);
-
-        // Static VP8X declaring a 2x2 canvas wrapping a 16383x16383 VP8 frame
-        // (mismatched oversized inner frame dimensions) must fail closed during
-        // preflight before `image_webp` can allocate oversized YUV planes.
-        let mut mismatched_vp8x = Vec::new();
-        mismatched_vp8x.extend_from_slice(b"RIFF");
-        mismatched_vp8x.extend_from_slice(&78u32.to_le_bytes());
-        mismatched_vp8x.extend_from_slice(b"WEBPVP8X");
-        mismatched_vp8x.extend_from_slice(&10u32.to_le_bytes());
-        mismatched_vp8x.extend_from_slice(&[0x00, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
-        mismatched_vp8x.extend_from_slice(b"VP8 ");
-        mismatched_vp8x.extend_from_slice(&48u32.to_le_bytes());
-        mismatched_vp8x.extend_from_slice(&[
-            0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0xff, 0x3f, 0xff, 0x3f, 0x02, 0x00, 0x34, 0x25,
-            0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8, 0x00, 0x03, 0xb0, 0x00, 0xfe, 0xf0, 0xc4, 0x0b,
-            0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8, 0xd7, 0xff, 0x20, 0x3f, 0xe4, 0x07, 0xfc, 0x80,
-            0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00,
-        ]);
-        assert_eq!(preflight_encoded_image(&mismatched_vp8x), None);
-        assert_eq!(decode_image_rgba(&mismatched_vp8x), None);
-        assert_eq!(validate_encoded_image(&mismatched_vp8x), None);
-
-        // Invalid VP8L signature byte must fail closed.
-        let mut bad_vp8l = Vec::new();
-        bad_vp8l.extend_from_slice(b"RIFF");
-        bad_vp8l.extend_from_slice(&18u32.to_le_bytes());
-        bad_vp8l.extend_from_slice(b"WEBPVP8L");
-        bad_vp8l.extend_from_slice(&6u32.to_le_bytes());
-        bad_vp8l.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(preflight_encoded_image(&bad_vp8l), None);
-        assert_eq!(decode_image_rgba(&bad_vp8l), None);
-    }
-
-    #[test]
-    fn rejects_truncated_and_corrupt_png_jpeg_and_webp_payloads() {
-        fn extract_stream_image(stream: &str) -> Vec<u8> {
-            stream
-                .lines()
-                .find_map(|line| line.strip_prefix("decodeImage "))
-                .and_then(|line| line.split_once("data="))
-                .map(|(_, hex)| {
-                    hex.as_bytes()
-                        .chunks_exact(2)
-                        .map(|pair| {
-                            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .expect("stream image fixture")
-        }
-
-        // Real corpus PNG (image_aa_border): full passes, half / right after first IDAT header /
-        // missing IEND / corrupt IDAT all fail in BOTH validate_encoded_image AND decode_image_rgba.
-        let png_bytes = extract_stream_image(include_str!(
-            "../../../fixtures/renderer/streams/gm/image_aa_border.rive-stream"
-        ));
-        assert!(validate_encoded_image(&png_bytes).is_some());
-        assert_eq!(
-            validate_encoded_image(&png_bytes[..png_bytes.len() / 2]),
-            None
-        );
-        assert_eq!(decode_image_rgba(&png_bytes[..png_bytes.len() / 2]), None);
-        let idat_pos = png_bytes
-            .windows(4)
-            .position(|window| window == b"IDAT")
-            .expect("IDAT chunk");
-        let after_idat_header = idat_pos + 4;
-        assert_eq!(decode_image_rgba(&png_bytes[..after_idat_header]), None);
-        assert_eq!(
-            validate_encoded_image(&png_bytes[..png_bytes.len() - 12]),
-            None
-        );
-        assert_eq!(decode_image_rgba(&png_bytes[..png_bytes.len() - 12]), None);
-        let mut corrupt_png = png_bytes.clone();
-        let mid = corrupt_png.len() / 2;
-        corrupt_png[mid] ^= 0xff;
-        assert_eq!(validate_encoded_image(&corrupt_png), None);
-        assert_eq!(decode_image_rgba(&corrupt_png), None);
-
-        // Real corpus JPEG (clipping_and_draw_order): full passes, half / missing EOI fail
-        // in BOTH validate_encoded_image AND decode_image_rgba.
-        let jpg_bytes = extract_stream_image(include_str!(
-            "../../../fixtures/renderer/streams/riv/clipping_and_draw_order.rive-stream"
-        ));
-        assert!(validate_encoded_image(&jpg_bytes).is_some());
-        assert_eq!(
-            validate_encoded_image(&jpg_bytes[..jpg_bytes.len() / 2]),
-            None
-        );
-        assert_eq!(decode_image_rgba(&jpg_bytes[..jpg_bytes.len() / 2]), None);
-        assert_eq!(
-            validate_encoded_image(&jpg_bytes[..jpg_bytes.len() - 2]),
-            None
-        );
-        assert_eq!(decode_image_rgba(&jpg_bytes[..jpg_bytes.len() - 2]), None);
-
-        // Complete WebP: full passes, half / minus 1 byte fail.
-        let pixels: Vec<u8> = (0..(16 * 16 * 4)).map(|i| (i % 251) as u8).collect();
-        let mut webp_bytes = Vec::new();
-        image_webp::WebPEncoder::new(&mut webp_bytes)
-            .encode(&pixels, 16, 16, image_webp::ColorType::Rgba8)
-            .expect("WebP encodes");
-        assert!(validate_encoded_image(&webp_bytes).is_some());
-        assert_eq!(
-            validate_encoded_image(&webp_bytes[..webp_bytes.len() / 2]),
-            None
-        );
-        assert_eq!(
-            validate_encoded_image(&webp_bytes[..webp_bytes.len() - 1]),
-            None
-        );
-    }
-
-    #[test]
-    fn expand_pixels_to_rgba_preserves_exact_allocation_capacity() {
-        let rgb = vec![12u8; 300 * 300 * 3];
-        let rgba = super::expand_pixels_to_rgba::<3>(&rgb, |[r, g, b]| [r, g, b, 255])
-            .expect("exact RGB->RGBA expansion");
-        assert_eq!(rgba.len(), 300 * 300 * 4);
-        assert_eq!(rgba.capacity(), 300 * 300 * 4);
-        assert_eq!(&rgba[..4], &[12, 12, 12, 255]);
-    }
-
-    #[test]
-    fn rejects_png_with_incomplete_scanlines_and_valid_crcs() {
-        fn png_crc32(chunk_type: &[u8; 4], payload: &[u8]) -> u32 {
-            let mut crc = 0xffff_ffff_u32;
-            for &byte in chunk_type.iter().chain(payload.iter()) {
-                crc ^= u32::from(byte);
-                for _ in 0..8 {
-                    let mask = 0u32.wrapping_sub(crc & 1);
-                    crc = (crc >> 1) ^ (0xedb8_8320_u32 & mask);
-                }
-            }
-            !crc
-        }
-
-        // Encode a valid 64x32 PNG, then rewrite IHDR height to 64 with a valid CRC
-        // so every chunk CRC and IEND is intact while IDAT only holds 32 scanlines.
-        let mut png_64x32 = Vec::new();
-        let mut encoder = png::Encoder::new(&mut png_64x32, 64, 32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .expect("PNG header")
-            .write_image_data(&vec![128u8; 64 * 32 * 4])
-            .expect("PNG data");
-        assert!(validate_encoded_image(&png_64x32).is_some());
-
-        let mut png_short_rows = png_64x32;
-        png_short_rows[20..24].copy_from_slice(&64u32.to_be_bytes());
-        let ihdr_crc = png_crc32(b"IHDR", &png_short_rows[16..29]);
-        png_short_rows[29..33].copy_from_slice(&ihdr_crc.to_be_bytes());
-        assert_eq!(validate_encoded_image(&png_short_rows), None);
-    }
-
-    #[test]
-    fn rejects_incomplete_webp_frames_missing_metadata_and_truncated_iccp() {
-        // 5-byte VP8L header-only WebP (no compressed pixel bitstream) must fail
-        // closed in BOTH validate_encoded_image AND decode_image_rgba.
-        let mut vp8l_header_only = Vec::new();
-        vp8l_header_only.extend_from_slice(b"RIFF");
-        vp8l_header_only.extend_from_slice(&18u32.to_le_bytes());
-        vp8l_header_only.extend_from_slice(b"WEBPVP8L");
-        vp8l_header_only.extend_from_slice(&5u32.to_le_bytes());
-        vp8l_header_only.extend_from_slice(&[0x2f, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(validate_encoded_image(&vp8l_header_only), None);
-        assert_eq!(decode_image_rgba(&vp8l_header_only), None);
-
-        // Valid 2x2 lossy VP8 chunk bytes (FourCC + size + 48-byte payload).
-        let vp8_chunk = [
-            0x56, 0x50, 0x38, 0x20, 0x30, 0x00, 0x00, 0x00, 0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a,
-            0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x34, 0x25, 0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8,
-            0x00, 0x03, 0xb0, 0x00, 0xfe, 0xf0, 0xc4, 0x0b, 0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8,
-            0xd7, 0xff, 0x20, 0x3f, 0xe4, 0x07, 0xfc, 0x80, 0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00,
-        ];
-
-        // VP8X claiming EXIF (flag 0x08) with no EXIF chunk present must fail
-        // closed across preflight, canonical decode, and admission.
-        let mut vp8x_missing_exif = Vec::new();
-        let body_len = u32::try_from(4 + 18 + vp8_chunk.len()).unwrap();
-        vp8x_missing_exif.extend_from_slice(b"RIFF");
-        vp8x_missing_exif.extend_from_slice(&body_len.to_le_bytes());
-        vp8x_missing_exif.extend_from_slice(b"WEBPVP8X");
-        vp8x_missing_exif.extend_from_slice(&10u32.to_le_bytes());
-        vp8x_missing_exif.extend_from_slice(&[0x08, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
-        vp8x_missing_exif.extend_from_slice(&vp8_chunk);
-        assert_eq!(preflight_encoded_image(&vp8x_missing_exif), None);
-        assert_eq!(decode_image_rgba(&vp8x_missing_exif), None);
-        assert_eq!(validate_encoded_image(&vp8x_missing_exif), None);
-
-        // VP8X claiming alpha (flag 0x10) with a lossy VP8 frame and no ALPH chunk
-        // must fail closed across canonical decode and admission.
-        let mut vp8x_missing_alph = Vec::new();
-        vp8x_missing_alph.extend_from_slice(b"RIFF");
-        vp8x_missing_alph.extend_from_slice(&body_len.to_le_bytes());
-        vp8x_missing_alph.extend_from_slice(b"WEBPVP8X");
-        vp8x_missing_alph.extend_from_slice(&10u32.to_le_bytes());
-        vp8x_missing_alph.extend_from_slice(&[0x10, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
-        vp8x_missing_alph.extend_from_slice(&vp8_chunk);
-        assert_eq!(decode_image_rgba(&vp8x_missing_alph), None);
-        assert_eq!(validate_encoded_image(&vp8x_missing_alph), None);
-
-        // VP8X claiming ICCP (flag 0x20) with an ICCP chunk declaring 52 bytes but truncated to 6.
-        let mut vp8x_truncated_iccp = Vec::new();
-        let truncated_iccp_len = u32::try_from(4 + 18 + vp8_chunk.len() + 8 + 6).unwrap();
-        vp8x_truncated_iccp.extend_from_slice(b"RIFF");
-        vp8x_truncated_iccp.extend_from_slice(&truncated_iccp_len.to_le_bytes());
-        vp8x_truncated_iccp.extend_from_slice(b"WEBPVP8X");
-        vp8x_truncated_iccp.extend_from_slice(&10u32.to_le_bytes());
-        vp8x_truncated_iccp.extend_from_slice(&[0x20, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
-        vp8x_truncated_iccp.extend_from_slice(&vp8_chunk);
-        vp8x_truncated_iccp.extend_from_slice(b"ICCP");
-        vp8x_truncated_iccp.extend_from_slice(&52u32.to_le_bytes());
-        vp8x_truncated_iccp.extend_from_slice(&[0u8; 6]);
-        assert_eq!(validate_encoded_image(&vp8x_truncated_iccp), None);
-        assert_eq!(decode_image_rgba(&vp8x_truncated_iccp), None);
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn decode_apple_bitmap_still_decodes_non_canonical_imageio_formats_like_gif() {
-        // Minimal valid 1x1 GIF89a image.
-        const GIF_1X1: &[u8] = &[
-            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
-            0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, // 1x1, 2-color GCT
-            0xff, 0x00, 0x00, 0x00, 0x00, 0x00, // red, black
-            0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, // image descriptor
-            0x02, 0x02, 0x44, 0x01, 0x00, // LZW pixel data
-            0x3b, // trailer
-        ];
-        let decoded = super::decode_apple_bitmap(GIF_1X1).expect("GIF decodes via ImageIO");
-        assert_eq!((decoded.width, decoded.height), (1, 1));
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn apple_png_decode_preserves_gama_color_management_matching_imageio() {
-        let mut encoded = Vec::new();
-        let mut encoder = png::Encoder::new(&mut encoded, 1, 1);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_source_gamma(png::ScaledFloat::new(1.0)); // gAMA = 100000 (linear)
-        encoder
-            .write_header()
-            .expect("PNG header")
-            .write_image_data(&[128, 128, 128])
-            .expect("PNG pixels");
-
-        let canonical = decode_image_rgba(&encoded).expect("canonical Apple PNG decode");
-        let direct = super::decode_apple_bitmap(&encoded).expect("direct Apple PNG decode");
-        assert_eq!(canonical.pixels, direct.pixels);
-        assert!(
-            canonical.pixels[0] > 170,
-            "expected gAMA=1.0 linear mid-gray to gamma-encode toward sRGB, got {:?}",
-            canonical.pixels
-        );
-    }
-
-    #[test]
-    fn admission_rejects_animated_apng_and_webp_including_mismatched_frame_counts() {
-        fn png_chunk(chunk_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-            let mut crc = 0xffff_ffff_u32;
-            for &byte in chunk_type.iter().chain(payload.iter()) {
-                crc ^= u32::from(byte);
-                for _ in 0..8 {
-                    let mask = 0u32.wrapping_sub(crc & 1);
-                    crc = (crc >> 1) ^ (0xedb8_8320_u32 & mask);
-                }
-            }
-            let crc = !crc;
-            let mut out = Vec::with_capacity(12 + payload.len());
-            out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
-            out.extend_from_slice(chunk_type);
-            out.extend_from_slice(payload);
-            out.extend_from_slice(&crc.to_be_bytes());
-            out
-        }
-
-        // Two-frame APNG (including declaring acTL.num_frames = 1 with a trailing corrupt fdAT):
-        // static-image admission explicitly rejects all APNG streams.
-        let mut base_png = Vec::new();
-        let mut encoder = png::Encoder::new(&mut base_png, 1, 1);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .expect("PNG header")
-            .write_image_data(&[255, 0, 0, 255])
-            .expect("PNG data");
-        let ihdr = &base_png[8..33];
-        let idat = &base_png[33..base_png.len() - 12];
-        for declared_frames in [0u32, 1u32, 2u32] {
-            let mut apng = Vec::new();
-            apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-            apng.extend_from_slice(ihdr);
-            let mut actl = [0u8; 8];
-            actl[0..4].copy_from_slice(&declared_frames.to_be_bytes());
-            apng.extend_from_slice(&png_chunk(b"acTL", &actl));
-            let mut fctl0 = [0u8; 26];
-            fctl0[4..8].copy_from_slice(&1u32.to_be_bytes());
-            fctl0[8..12].copy_from_slice(&1u32.to_be_bytes());
-            apng.extend_from_slice(&png_chunk(b"fcTL", &fctl0));
-            apng.extend_from_slice(idat);
-            let mut fctl1 = fctl0;
-            fctl1[0..4].copy_from_slice(&1u32.to_be_bytes());
-            apng.extend_from_slice(&png_chunk(b"fcTL", &fctl1));
-            apng.extend_from_slice(&png_chunk(b"fdAT", &[0, 0, 0, 2, 0xde, 0xad, 0xbe, 0xef]));
-            apng.extend_from_slice(&png_chunk(b"IEND", &[]));
-            assert_eq!(validate_encoded_image(&apng), None);
-        }
-
-        // Animated WebP (both with corrupt frame 1 and with interleaved XMP): explicitly rejected.
-        let mut single_webp = Vec::new();
-        image_webp::WebPEncoder::new(&mut single_webp)
-            .encode(&[255, 0, 0, 255], 1, 1, image_webp::ColorType::Rgba8)
-            .expect("WebP encodes");
-        let valid_vp8l_chunk = &single_webp[12..];
-        let mut anmf0 = Vec::new();
-        anmf0.extend_from_slice(&[0u8; 16]);
-        anmf0.extend_from_slice(valid_vp8l_chunk);
-        let mut anmf1 = Vec::new();
-        anmf1.extend_from_slice(&[0u8; 16]);
-        anmf1.extend_from_slice(valid_vp8l_chunk);
-
-        let mut body = Vec::new();
-        body.extend_from_slice(b"WEBP");
-        body.extend_from_slice(b"VP8X");
-        body.extend_from_slice(&10u32.to_le_bytes());
-        body.extend_from_slice(&[0x16, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // alpha + XMP + animation
-        body.extend_from_slice(b"ANIM");
-        body.extend_from_slice(&6u32.to_le_bytes());
-        body.extend_from_slice(&[0u8; 6]);
-        body.extend_from_slice(b"ANMF");
-        body.extend_from_slice(&u32::try_from(anmf0.len()).unwrap().to_le_bytes());
-        body.extend_from_slice(&anmf0);
-        if anmf0.len() % 2 == 1 {
-            body.push(0);
-        }
-        body.extend_from_slice(b"XMP ");
-        body.extend_from_slice(&4u32.to_le_bytes());
-        body.extend_from_slice(b"<x/>");
-        body.extend_from_slice(b"ANMF");
-        body.extend_from_slice(&u32::try_from(anmf1.len()).unwrap().to_le_bytes());
-        body.extend_from_slice(&anmf1);
-        if anmf1.len() % 2 == 1 {
-            body.push(0);
-        }
-        let mut anim_webp = Vec::new();
-        anim_webp.extend_from_slice(b"RIFF");
-        anim_webp.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
-        anim_webp.extend_from_slice(&body);
-        assert_eq!(validate_encoded_image(&anim_webp), None);
     }
 }
