@@ -200,6 +200,7 @@ from pathlib import Path
 assert "LUAU_BENCH_CLOCK" not in os.environ
 args = sys.argv[1:]
 assert "--full-precision" in args, f"expected --full-precision in {{args}}"
+assert "--strict-reports" in args, f"expected --strict-reports in {{args}}"
 json_path = Path(args[args.index("--json") + 1])
 doc = {{
     "schema": 1,
@@ -850,6 +851,7 @@ import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 assert "--full-precision" in args, f"expected --full-precision in {{args}}"
+assert "--strict-reports" in args, f"expected --strict-reports in {{args}}"
 sdir = Path(args[args.index("--scripts") + 1])
 stems = sorted(p.stem for p in sdir.glob("*.lua"))
 assert stems == ["tests__fast"], f"unexpected staged scripts: {{stems}}"

@@ -40,6 +40,18 @@ pub fn parse_report(line: &str) -> Option<Report> {
     })
 }
 
+pub fn parse_report_strict(line: &str) -> Option<Report> {
+    let report = parse_report(line)?;
+    if report
+        .times_ms
+        .iter()
+        .any(|value| !value.is_finite() || *value <= 0.0)
+    {
+        return None;
+    }
+    Some(report)
+}
+
 /// Bench ids and their reports for one script's printed output.
 pub fn script_benches(script: &str, lines: &[String]) -> Vec<(String, Report)> {
     let reports: Vec<Report> = lines
@@ -58,6 +70,39 @@ pub fn script_benches(script: &str, lines: &[String]) -> Vec<(String, Report)> {
         .collect()
 }
 
+/// Strict version of [`script_benches`]: rejects any candidate report line
+/// (containing `|><|`) that is truncated, malformed, or includes non-finite or
+/// non-positive samples, and errors when no report line was printed.
+pub fn script_benches_strict(
+    script: &str,
+    lines: &[String],
+) -> Result<Vec<(String, Report)>, String> {
+    let mut reports = Vec::new();
+    for line in lines {
+        let trimmed = line.trim_end();
+        if !trimmed.contains("|><|") {
+            continue;
+        }
+        let Some(report) = parse_report_strict(trimmed) else {
+            return Err(format!("invalid report line: {trimmed:?}"));
+        };
+        reports.push(report);
+    }
+    if reports.is_empty() {
+        return Err("no report line printed".into());
+    }
+    if reports.len() == 1 {
+        return Ok(reports
+            .into_iter()
+            .map(|report| (script.to_string(), report))
+            .collect());
+    }
+    Ok(reports
+        .into_iter()
+        .map(|report| (format!("{script}/{}", report.description), report))
+        .collect())
+}
+
 pub fn median(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -68,7 +113,13 @@ pub fn median(values: &[f64]) -> Option<f64> {
     Some(if sorted.len() % 2 == 1 {
         sorted[mid]
     } else {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
+        let lo = sorted[mid - 1];
+        let hi = sorted[mid];
+        if lo.signum() == hi.signum() {
+            lo + (hi - lo) * 0.5
+        } else {
+            (lo + hi) * 0.5
+        }
     })
 }
 
@@ -454,5 +505,37 @@ mod tests {
         );
         let gm = full["summary"]["geomean_ms"].as_f64().unwrap();
         assert!((gm - 0.0004).abs() < 1e-12);
+    }
+
+    #[test]
+    fn strict_reports_reject_non_positive_non_finite_and_truncated_samples() {
+        assert!(parse_report_strict("|><|ok|><|0.0004|><|1.5||_||").is_some());
+        assert!(parse_report_strict("|><|neg|><|1|><|-1|><|2||_||").is_none());
+        assert!(parse_report_strict("|><|zero|><|1|><|0|><|2||_||").is_none());
+        assert!(parse_report_strict("|><|nan|><|1|><|NaN|><|2||_||").is_none());
+        assert!(parse_report_strict("|><|inf|><|1|><|inf|><|2||_||").is_none());
+        assert!(parse_report_strict("|><|trunc|><|1.0").is_none());
+
+        let mixed = vec![
+            "|><|ok|><|1.0||_||".to_string(),
+            "|><|bad|><|1|><|-1|><|2||_||".to_string(),
+        ];
+        assert!(script_benches_strict("tests__mixed", &mixed).is_err());
+
+        let truncated = vec![
+            "|><|ok|><|1.0||_||".to_string(),
+            "|><|cut|><|2.0".to_string(),
+        ];
+        assert!(script_benches_strict("tests__trunc", &truncated).is_err());
+
+        let valid = vec!["noise".to_string(), "|><|fast|><|0.0004||_||".to_string()];
+        let parsed = script_benches_strict("tests__fast", &valid).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "tests__fast");
+        assert_eq!(parsed[0].1.times_ms, vec![0.0004]);
+
+        // Overflow-safe median for huge finite values.
+        assert_eq!(median(&[1e308, 1e308]), Some(1e308));
+        assert_eq!(median(&[-1e308, 1e308]), Some(0.0));
     }
 }
