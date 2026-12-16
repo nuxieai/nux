@@ -11,6 +11,7 @@ CONDITIONS = {
     'cfg(all(target_arch = "wasm32", target_os = "unknown"))': "wasm",
     'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))': "native",
     'cfg(target_vendor = "apple")': "apple",
+    'cfg(not(target_vendor = "apple"))': "non_apple",
     'cfg(any(target_os = "ios", target_os = "macos"))': "apple",
     'cfg(any(target_os = "macos", target_os = "ios"))': "apple",
     'cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos", target_os = "visionos"))': "apple",
