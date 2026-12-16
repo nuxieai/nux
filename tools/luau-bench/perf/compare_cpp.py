@@ -635,6 +635,29 @@ def _check_output_conflicts(
     return None
 
 
+def _collect_source_inputs(scripts_arg: Path | None) -> list[tuple[str, Path]]:
+    inputs: list[tuple[str, Path]] = []
+    if scripts_arg is not None:
+        inputs.append(("--scripts", scripts_arg))
+        if scripts_arg.is_dir():
+            for entry in sorted(scripts_arg.iterdir()):
+                if entry.suffix == ".lua" and entry.is_file():
+                    inputs.append((f"script {entry.stem}", entry))
+        return inputs
+    bench_root = DEFAULT_MERGE_SCRIPT.parent
+    inputs.append(("merge.py", DEFAULT_MERGE_SCRIPT))
+    for subdir_name in ("upstream", "nuxie"):
+        subdir = bench_root / subdir_name
+        if not subdir.is_dir():
+            continue
+        inputs.append((f"benchmark source dir {subdir_name}", subdir))
+        for entry in sorted(subdir.rglob("*")):
+            if entry.is_file():
+                rel = entry.relative_to(bench_root)
+                inputs.append((f"benchmark source {rel}", entry))
+    return inputs
+
+
 def _validate_executable(path: Path, label: str) -> str | None:
     if not path.exists():
         return f"{label} does not exist: {path}"
@@ -768,13 +791,15 @@ def main(argv: list[str] | None = None) -> int:
         outputs.append(("--cpp-json", args.cpp_json))
     if not args.cpp_only and args.nuxie_json_in is None and args.nuxie_json is not None:
         outputs.append(("--nuxie-json", args.nuxie_json))
-    static_inputs: list[tuple[str, Path]] = [("--external-bin", external_bin)]
+    static_inputs: list[tuple[str, Path]] = [
+        ("compare_cpp.py", Path(__file__)),
+        ("--external-bin", external_bin),
+    ]
     if not args.cpp_only and args.nuxie_json_in is not None:
         static_inputs.append(("--nuxie-json-in", args.nuxie_json_in))
     elif not args.cpp_only:
         static_inputs.append(("--nuxie-bin", nuxie_bin))
-    if args.scripts is None:
-        static_inputs.append(("merge.py", DEFAULT_MERGE_SCRIPT))
+    static_inputs.extend(_collect_source_inputs(args.scripts))
     if err := _check_output_conflicts(outputs, static_inputs):
         print(f"compare_cpp: {err}", file=sys.stderr)
         return 2
@@ -915,13 +940,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"compare_cpp: no matching .lua scripts in {scripts_dir}",
                 file=sys.stderr,
             )
-            return 2
-        script_inputs: list[tuple[str, Path]] = [
-            ("--scripts", scripts_dir),
-            *((f"script {stem}", path) for stem, path in scripts),
-        ]
-        if err := _check_output_conflicts(outputs, script_inputs):
-            print(f"compare_cpp: {err}", file=sys.stderr)
             return 2
 
         cpp_doc = run_external_suite(

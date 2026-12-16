@@ -1749,6 +1749,59 @@ print("|><|cpp-workload|><|1.0||_||")
             self.assertEqual(rc_bin_alias, 2)
             self.assertIn("must not alias --external-bin", stderr13.getvalue())
 
+            # 14. Output path aliasing an excluded `.lua` file (under `--filter` or
+            #     `nuxie__*`) or an original upstream benchmark source file in default
+            #     mode is rejected with exit 2 before merging, filtering, or running.
+            excluded_script = scripts_dir / "excluded_other.lua"
+            excluded_script.write_text("-- keep me\n", encoding="utf-8")
+            stderr14 = io.StringIO()
+            with contextlib.redirect_stderr(stderr14):
+                rc_excl_alias = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--filter",
+                        "case",
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(excluded_script),
+                    ]
+                )
+            self.assertEqual(rc_excl_alias, 2)
+            self.assertIn("must not alias script excluded_other", stderr14.getvalue())
+            self.assertEqual(
+                excluded_script.read_text(encoding="utf-8"), "-- keep me\n"
+            )
+
+            bench_support = (
+                compare_cpp.DEFAULT_MERGE_SCRIPT.parent
+                / "upstream"
+                / "bench_support.lua"
+            )
+            if bench_support.is_file():
+                orig_support = bench_support.read_text(encoding="utf-8")
+                stderr15 = io.StringIO()
+                with contextlib.redirect_stderr(stderr15):
+                    rc_upstream_alias = compare_cpp.main(
+                        [
+                            "--external-bin",
+                            str(stub_cpp),
+                            "--cpp-only",
+                            "--cpp-json",
+                            str(bench_support),
+                        ]
+                    )
+                self.assertEqual(rc_upstream_alias, 2)
+                self.assertIn(
+                    "must not alias benchmark source upstream/bench_support.lua",
+                    stderr15.getvalue(),
+                )
+                self.assertEqual(
+                    bench_support.read_text(encoding="utf-8"), orig_support
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
