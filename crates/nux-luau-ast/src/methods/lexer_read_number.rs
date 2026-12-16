@@ -9,7 +9,7 @@ use crate::records::location::Location;
 use crate::records::position::Position;
 use nux_luau_common::LUAU_ASSERT;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_number(&mut self, start: &Position, start_offset: u32) -> Lexeme {
         LUAU_ASSERT!(is_digit(self.peekch()));
 
@@ -38,8 +38,8 @@ impl Lexer {
         Lexeme::with_data(
             Location::new(*start, self.position()),
             Type::Number,
-            unsafe { self.buffer.add(start_offset as usize) },
-            self.offset.saturating_sub(start_offset) as usize,
+            start_offset,
+            self.offset.saturating_sub(start_offset),
         )
     }
 }

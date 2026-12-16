@@ -6,7 +6,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use nux_luau_common::macros::luau_noinline::LUAU_NOINLINE;
 
-impl Parser {
+impl Parser<'_, '_> {
     LUAU_NOINLINE! {
         pub(crate) fn expect_match_end_and_consume_fail_with_lookahead(
             &mut self,
@@ -19,7 +19,7 @@ impl Parser {
                         Location::new(Position::new(0, 0), Position::new(0, 0)),
                         end_mismatch_suspect.type_,
                     )
-                    .to_string();
+                    .to_string(&[]);
 
                     let suggestion = format!(
                         "; did you forget to close {} at line {}?",

@@ -5,7 +5,7 @@ use crate::records::location::Location;
 use crate::records::parser::{ParseAbort, Parser};
 use crate::records::position::Position;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_primary_expr_suffix(
         &mut self,

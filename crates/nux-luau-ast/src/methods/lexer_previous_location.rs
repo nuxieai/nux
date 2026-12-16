@@ -3,7 +3,7 @@
 use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub fn previous_location(&self) -> &Location {
         &self.prev_location
     }

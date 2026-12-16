@@ -4,7 +4,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_optional_return_type(
         &mut self,
         mut return_specifier_position: Option<&mut Position>,

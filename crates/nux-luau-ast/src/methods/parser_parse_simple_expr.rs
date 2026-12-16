@@ -7,7 +7,7 @@ use crate::records::ast_name::AstName;
 use crate::records::lexeme::Type;
 use crate::records::parser::{ParseAbort, Parser};
 
-impl Parser {
+impl Parser<'_, '_> {
     /// Cold/non-primary arms of `parse_simple_expr`, kept out-of-line so the
     /// recursive expression path (`parse_expr_i32 -> parse_assertion_expr ->
     /// parse_simple_expr -> parse_primary_expr -> parse_prefix_expr`) stays

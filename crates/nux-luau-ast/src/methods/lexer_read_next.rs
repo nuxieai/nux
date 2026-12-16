@@ -7,7 +7,7 @@ use crate::records::lexeme::{Lexeme, Type};
 use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_next(&mut self) -> Lexeme {
         let start = self.position();
 

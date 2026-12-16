@@ -4,7 +4,7 @@ use crate::records::lexeme::{Lexeme, LexemeData, Type};
 use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_utf_8_error(&mut self) -> Lexeme {
         let start = self.position();
         let mut codepoint: u32 = 0;

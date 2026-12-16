@@ -2,7 +2,7 @@ use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_simple_type_or_pack(
         &mut self,
     ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {

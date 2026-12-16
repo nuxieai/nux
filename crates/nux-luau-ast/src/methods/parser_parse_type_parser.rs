@@ -6,7 +6,7 @@ use crate::records::parse_options::ParseOptions;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 
-impl Parser {
+impl Parser<'static, 'static> {
     #[allow(non_snake_case)]
     pub fn parse_type_c_char_usize_ast_name_table_allocator_parse_options(
         buffer: &str,

@@ -10,7 +10,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchCstAttrList;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_attribute_stat(
         &mut self,
     ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
@@ -118,8 +118,10 @@ impl Parser {
         &mut self,
         _attributes: &crate::records::ast_array::AstArray<*mut AstAttr>,
     ) -> Result<*mut AstStatError, crate::records::parser::ParseAbort> {
+        let source = self.lexer.source();
         let current = self.lexer.current();
         let loc = current.location;
+        let current_str = current.to_string(source);
 
         self.report_stat_error(
             loc,
@@ -133,7 +135,7 @@ impl Parser {
             },
             format_args!(
                 "Expected 'function', 'local function', 'const function', 'declare function' or a function type declaration after attribute, but got {} instead",
-                current.to_string()
+                current_str
             ),
         )
     }

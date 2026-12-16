@@ -11,7 +11,7 @@ use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_method_call_type_arguments(
         &mut self,

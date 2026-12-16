@@ -3,7 +3,7 @@ use crate::records::ast_expr_error::AstExprError;
 use crate::records::ast_expr_local::AstExprLocal;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn report_l_value_error(
         &mut self,
         expr: *mut AstExpr,

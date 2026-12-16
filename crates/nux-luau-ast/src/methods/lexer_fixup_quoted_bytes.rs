@@ -7,7 +7,7 @@ use crate::records::lexer::Lexer;
 use alloc::vec::Vec;
 use nux_luau_common::LUAU_ASSERT;
 
-impl Lexer {
+impl Lexer<'static, 'static> {
     #[allow(non_snake_case)]
     pub fn fixup_quoted_bytes(data: &mut Vec<u8>) -> bool {
         if data.is_empty() || !data.contains(&b'\\') {

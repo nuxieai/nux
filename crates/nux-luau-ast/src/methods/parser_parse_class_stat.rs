@@ -39,7 +39,7 @@ const ALLOWED_METAMETHODS: &[&str] = &[
 const EXPLICITLY_DISALLOWED_METAMETHODS: &[&str] =
     &["__index", "__newindex", "__mode", "__metatable", "__type"];
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_class_stat(
         &mut self,
         start: &Location,

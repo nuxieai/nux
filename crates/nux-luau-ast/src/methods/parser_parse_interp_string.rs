@@ -2,13 +2,12 @@ use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_interp_string::AstExprInterpString;
 use crate::records::cst_expr_interp_string::CstExprInterpString;
-use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchExpr, ScratchPosition, ScratchString, ScratchString2};
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_interp_string(
         &mut self,
     ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
@@ -31,9 +30,7 @@ impl Parser {
 
             end_location = current_lexeme.location;
 
-            let length = current_lexeme.get_length() as usize;
-            let data_ptr = current_lexeme.data.as_data();
-            let bytes = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, length) };
+            let bytes = current_lexeme.data_bytes(p.lexer.source()).unwrap_or(&[]);
 
             if p.options.store_cst_data {
                 let source_string = p.copy_bytes(bytes);
@@ -41,8 +38,7 @@ impl Parser {
                 p.scratch_push(string_positions, current_lexeme.location.begin);
             }
 
-            let mut data = bytes.to_vec();
-            if !Lexer::fixup_quoted_bytes(&mut data) {
+            let Some(chars) = p.copy_fixed_string_bytes(bytes, true) else {
                 p.next_lexeme();
                 return Ok(p.report_expr_error(
                     Location::new(start_location.begin, end_location.end),
@@ -52,9 +48,7 @@ impl Parser {
                     },
                     format_args!("Interpolated string literal contains malformed escape sequence"),
                 )? as *mut AstExpr);
-            }
-
-            let chars = p.copy_bytes(&data);
+            };
             p.next_lexeme();
             p.scratch_push(strings, chars);
 
@@ -170,7 +164,7 @@ impl Parser {
                     return Ok(node as *mut AstExpr);
                 }
                 _ => {
-                    let current_str = p.lexer.current().to_string();
+                    let current_str = p.lexer.current().to_string(p.lexer.source());
                     return Ok(p.report_expr_error(
                         end_location,
                         AstArray {

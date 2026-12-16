@@ -1,16 +1,21 @@
 use crate::records::confusable::Confusable;
 
-/// Port of `findConfusable` (Ast/src/Confusables.cpp). Returns a NUL-terminated
-/// ASCII "skeleton" for a confusable Unicode codepoint, or null if none. The
+/// Port of `findConfusable` (Ast/src/Confusables.cpp). Returns an ASCII
+/// "skeleton" for a confusable Unicode codepoint, or `None` if none. The
 /// table is sorted ascending by codepoint (binary search relies on that).
 #[allow(non_snake_case)]
-pub fn find_confusable(codepoint: u32) -> *const core::ffi::c_char {
-    match K_CONFUSABLES.binary_search_by(|probe| probe.codepoint.cmp(&codepoint)) {
-        Ok(index) => K_CONFUSABLES
-            .get(index)
-            .map_or(core::ptr::null(), |c| c.text.as_ptr()),
-        Err(_) => core::ptr::null(),
-    }
+pub fn find_confusable(codepoint: u32) -> Option<&'static str> {
+    let index = K_CONFUSABLES
+        .binary_search_by(|probe| probe.codepoint.cmp(&codepoint))
+        .ok()?;
+    let entry = K_CONFUSABLES.get(index)?;
+    let len = entry
+        .text
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(entry.text.len());
+    let bytes = entry.text.get(..len)?;
+    core::str::from_utf8(bytes).ok()
 }
 
 /// Derived from http://www.unicode.org/Public/security/10.0.0/confusables.txt;
@@ -7161,3 +7166,25 @@ const K_CONFUSABLES: &[Confusable] = &[
         text: [86, 66, 0, 0, 0],
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::{find_confusable, K_CONFUSABLES};
+
+    #[test]
+    fn table_is_sorted_and_every_entry_is_valid_ascii() {
+        for window in K_CONFUSABLES.windows(2) {
+            assert!(
+                window[0].codepoint < window[1].codepoint,
+                "K_CONFUSABLES must be strictly sorted by codepoint"
+            );
+        }
+
+        for entry in K_CONFUSABLES {
+            let text = find_confusable(entry.codepoint)
+                .expect("every entry in K_CONFUSABLES must resolve to Some(&str)");
+            assert!(!text.is_empty());
+            assert!(text.is_ascii());
+        }
+    }
+}

@@ -3,10 +3,9 @@ use crate::records::ast_name_table::AstNameTable;
 use crate::records::lexeme::Lexeme;
 use crate::records::location::Location;
 
-#[derive(Debug, Clone)]
-pub struct Lexer {
-    pub(crate) buffer: *const core::ffi::c_char,
-    pub(crate) buffer_size: usize,
+#[derive(Debug)]
+pub struct Lexer<'src, 'names> {
+    pub(crate) buffer: &'src [u8],
 
     pub(crate) offset: u32,
 
@@ -17,7 +16,7 @@ pub struct Lexer {
 
     pub(crate) prev_location: Location,
 
-    pub(crate) names: *mut AstNameTable,
+    pub(crate) names: &'names mut AstNameTable,
 
     pub(crate) skip_comments: bool,
     pub(crate) read_names: bool,
@@ -25,10 +24,13 @@ pub struct Lexer {
     pub(crate) brace_stack: alloc::vec::Vec<BraceType>,
 }
 
-impl Lexer {
+impl<'src, 'names> Lexer<'src, 'names> {
     pub const BRACE_TYPE_INTERPOLATED_STRING: BraceType = BraceType::InterpolatedString;
     pub const BRACE_TYPE_NORMAL: BraceType = BraceType::Normal;
-}
 
-unsafe impl Send for Lexer {}
-unsafe impl Sync for Lexer {}
+    /// Returns the source byte slice being tokenized.
+    #[inline]
+    pub fn source(&self) -> &'src [u8] {
+        self.buffer
+    }
+}

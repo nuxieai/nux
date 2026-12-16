@@ -40,20 +40,9 @@ fn hex(bytes: &[u8]) -> String {
 /// Tokenize `fixture` and produce the same `<type>|<bL>|<bC>|<eL>|<eC>|<hex>`
 /// dump the C++ oracle emits.
 fn dump(fixture: &[u8]) -> String {
-    // Mirror std::string semantics: NUL terminator present at [size] but not
-    // counted in buffer_size.
-    let mut buf = fixture.to_vec();
-    buf.push(0);
-    let size = fixture.len();
-
     let mut allocator = Allocator::allocator();
     let mut names = AstNameTable::new(&mut allocator);
-    let mut lexer = Lexer::new(
-        buf.as_ptr() as *const core::ffi::c_char,
-        size,
-        &mut names,
-        Position { line: 0, column: 0 },
-    );
+    let mut lexer = Lexer::new(fixture, &mut names, Position { line: 0, column: 0 });
 
     let mut out = String::new();
     loop {
@@ -69,9 +58,9 @@ fn dump(fixture: &[u8]) -> String {
         ));
 
         if is_data_type(t) {
-            let ptr = lex.data.as_data() as *const u8;
-            let len = lex.get_length() as usize;
-            let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+            let bytes = lex
+                .data_bytes(lexer.source())
+                .expect("data lexeme must have in-bounds byte slice");
             out.push_str(&hex(bytes));
         } else if is_name_type(t) {
             let ptr = lex.data.as_name();

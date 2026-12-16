@@ -3,7 +3,7 @@ use crate::records::parse_error::ParseError;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_noinline::LUAU_NOINLINE;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub(crate) fn expect_and_consume_fail_with_lookahead(
         &mut self,
@@ -12,7 +12,7 @@ impl Parser {
     ) -> Result<bool, crate::records::parser::ParseAbort> {
         LUAU_NOINLINE! {
             fn inner(
-                parser: &mut Parser,
+                parser: &mut Parser<'_, '_>,
                 type_: Type,
                 context: &str,
             ) -> Result<bool, crate::records::parser::ParseAbort> {

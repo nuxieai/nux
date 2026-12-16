@@ -1,12 +1,14 @@
 use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
+use crate::records::location::Location;
+use crate::records::parse_error::ParseError;
 use crate::records::parse_options::ParseOptions;
 use crate::records::parse_result::ParseResult;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
-impl Parser {
+impl Parser<'static, 'static> {
     pub fn parse(
         buffer: &str,
         buffer_size: usize,
@@ -27,6 +29,16 @@ impl Parser {
         options: ParseOptions,
     ) -> ParseResult {
         LUAU_TIMETRACE_SCOPE!("Parser::parse", "Parser");
+
+        if u32::try_from(buffer.len()).is_err() {
+            return ParseResult {
+                errors: alloc::vec![ParseError::new(
+                    Location::default(),
+                    alloc::string::String::from("Source size exceeds maximum supported length"),
+                )],
+                ..ParseResult::default()
+            };
+        }
 
         let mut p = Parser::new_bytes(buffer, names, allocator as *mut Allocator, options);
 

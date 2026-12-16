@@ -4,7 +4,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchStat;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_block_no_scope(
         &mut self,
     ) -> Result<*mut AstStatBlock, crate::records::parser::ParseAbort> {

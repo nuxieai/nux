@@ -2,5 +2,5 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Confusable {
     pub(crate) codepoint: u32,
-    pub(crate) text: [core::ffi::c_char; 5],
+    pub(crate) text: [u8; 5],
 }

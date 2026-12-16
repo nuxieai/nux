@@ -7,16 +7,17 @@ use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 use crate::records::position::Position;
 
-impl Lexer {
+impl<'src, 'names> Lexer<'src, 'names> {
     pub fn new(
-        buffer: *const core::ffi::c_char,
-        buffer_size: usize,
-        names: &mut AstNameTable,
+        buffer: &'src [u8],
+        names: &'names mut AstNameTable,
         start_position: Position,
-    ) -> Lexer {
+    ) -> Lexer<'src, 'names> {
+        // Cap the slice to `u32::MAX` bytes so `self.offset: u32` and
+        // `Lexeme` byte offsets/lengths can never saturate or overflow.
+        let buffer = buffer.get(..u32::MAX as usize).unwrap_or(buffer);
         Lexer {
             buffer,
-            buffer_size,
             offset: 0,
             line: start_position.line,
             // `lineOffset(0u - startPosition.column)` — wrapping so that
@@ -33,7 +34,7 @@ impl Lexer {
                 Type::Eof,
             ),
             prev_location: Location::default(),
-            names: names as *mut AstNameTable,
+            names,
             skip_comments: false,
             read_names: true,
             brace_stack: alloc::vec::Vec::new(),

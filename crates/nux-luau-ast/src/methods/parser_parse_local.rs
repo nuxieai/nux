@@ -15,7 +15,7 @@ use crate::scratch::{
     ScratchMark, ScratchPosition,
 };
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_local(
         &mut self,
         start: Location,
@@ -96,8 +96,10 @@ impl Parser {
             return Ok(node as *mut AstStat);
         } else {
             if attributes.size != 0 {
+                let loc = self.lexer.current().location;
+                let current_str = self.lexer.current().to_string(self.lexer.source());
                 return Ok(self.report_stat_error(
-                    self.lexer.current().location,
+                    loc,
                     AstArray {
                         data: core::ptr::null_mut(),
                         size: 0,
@@ -108,7 +110,7 @@ impl Parser {
                     },
                     format_args!(
                         "Expected 'function' after local declaration with attribute, but got {} instead",
-                        self.lexer.current().to_string()
+                        current_str
                     ),
                 )? as *mut AstStat);
             }

@@ -2,7 +2,7 @@ use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_chunk(&mut self) -> Result<*mut AstStatBlock, crate::records::parser::ParseAbort> {
         let result = self.parse_block()?;
 

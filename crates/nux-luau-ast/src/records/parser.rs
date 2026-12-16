@@ -50,9 +50,9 @@ pub struct ParseAbort;
 
 #[allow(non_snake_case)]
 #[derive(Debug)]
-pub struct Parser {
+pub struct Parser<'src, 'names> {
     pub(crate) options: ParseOptions,
-    pub(crate) lexer: Lexer,
+    pub(crate) lexer: Lexer<'src, 'names>,
     pub(crate) allocator: *mut Allocator,
     pub(crate) comment_locations: Vec<Comment>,
     pub(crate) hotcomments: Vec<HotComment>,
@@ -99,7 +99,7 @@ pub struct Parser {
     pub(crate) scratch_position: Vec<Position>,
     pub(crate) scratch_position_2: Vec<Position>,
     pub(crate) scratch_cst_attr_list: Vec<*mut CstAttrList>,
-    pub(crate) scratch_data: String,
+    pub(crate) scratch_data: Vec<u8>,
     pub(crate) cst_node_map: CstNodeMap,
 }
 
@@ -119,7 +119,7 @@ impl Default for Local {
     }
 }
 
-impl Parser {
+impl Parser<'_, '_> {
     #[cold]
     pub(crate) fn abort_parse(&mut self, location: Location, message: String) -> ParseAbort {
         self.parse_errors.push(ParseError::new(location, message));

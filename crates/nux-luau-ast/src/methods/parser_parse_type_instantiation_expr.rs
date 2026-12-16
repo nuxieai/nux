@@ -8,7 +8,7 @@ use crate::records::parser::Parser;
 use crate::scratch::ScratchPosition;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_type_instantiation_expr(
         &mut self,
         mut cst_node_out: Option<&mut CstTypeInstantiation>,

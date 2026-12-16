@@ -17,7 +17,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchCstTableTypeProps, ScratchTableTypeProps};
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_table_type_access(&mut self) -> (AstTableAccess, Option<Location>) {
         if self.lexer.current().r#type == Type::Name

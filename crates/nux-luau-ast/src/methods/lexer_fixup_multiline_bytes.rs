@@ -1,7 +1,7 @@
 use crate::records::lexer::Lexer;
 use alloc::vec::Vec;
 
-impl Lexer {
+impl Lexer<'static, 'static> {
     pub fn fixup_multiline_bytes(data: &mut Vec<u8>) {
         if data.is_empty() {
             return;

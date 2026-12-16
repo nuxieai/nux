@@ -18,7 +18,7 @@ use crate::scratch::{
     ScratchMark, ScratchOptArgName, ScratchPosition, ScratchPosition2, ScratchType,
 };
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_return_type_unparenthesized(
         &mut self,

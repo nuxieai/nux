@@ -6,7 +6,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ExprScratch, PositionScratch, ScratchExpr, ScratchPosition};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_return(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
         self.next_lexeme();

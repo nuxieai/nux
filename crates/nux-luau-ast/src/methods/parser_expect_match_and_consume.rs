@@ -2,7 +2,7 @@ use crate::records::lexeme::Type;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn expect_match_and_consume(
         &mut self,
         value: char,

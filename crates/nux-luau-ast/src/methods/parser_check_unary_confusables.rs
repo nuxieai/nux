@@ -2,7 +2,7 @@ use crate::records::ast_expr_unary::AstExprUnaryOp;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn check_unary_confusables(
         &mut self,
     ) -> Result<Option<AstExprUnaryOp>, crate::records::parser::ParseAbort> {
@@ -29,7 +29,7 @@ impl Parser {
 }
 
 pub fn parser_check_unary_confusables(
-    this: &mut Parser,
+    this: &mut Parser<'_, '_>,
 ) -> Result<Option<AstExprUnaryOp>, crate::records::parser::ParseAbort> {
     this.check_unary_confusables()
 }

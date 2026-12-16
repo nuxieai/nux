@@ -4,7 +4,7 @@ use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchAttr;
 
-impl Parser {
+impl Parser<'_, '_> {
     // attributes ::= {attribute}
     pub(crate) fn parse_attributes(
         &mut self,

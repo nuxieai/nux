@@ -7,7 +7,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_if_else_expr(
         &mut self,
     ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {

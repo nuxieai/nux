@@ -3,7 +3,7 @@ use crate::records::lexeme::Type;
 use crate::records::name::Name;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_name_opt(
         &mut self,
         context: &str,

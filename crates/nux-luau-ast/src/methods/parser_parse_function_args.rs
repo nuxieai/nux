@@ -18,7 +18,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ExprScratch, PositionScratch, ScratchExpr, ScratchPosition};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_function_args(
         &mut self,
         func: *mut AstExpr,

@@ -1,6 +1,6 @@
 use crate::records::parser::{ParseAbort, Parser};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn increment_recursion_counter(&mut self, context: &str) -> Result<(), ParseAbort> {
         self.recursion_counter = self.recursion_counter.saturating_add(1);
 
@@ -23,7 +23,7 @@ impl Parser {
 
 #[allow(non_snake_case)]
 pub fn parser_increment_recursion_counter(
-    parser: &mut Parser,
+    parser: &mut Parser<'_, '_>,
     context: &str,
 ) -> Result<(), ParseAbort> {
     parser.increment_recursion_counter(context)

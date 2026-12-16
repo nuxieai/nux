@@ -2,7 +2,7 @@ use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 use crate::scratch::{ExprScratch, PositionScratch};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_expr_list(
         &mut self,
         result: ExprScratch,

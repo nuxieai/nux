@@ -11,7 +11,7 @@ use crate::records::position::Position;
 use crate::scratch::{ScratchMark, ScratchPosition, ScratchType};
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn report_unexpected_dot3_after_type(
         &mut self,

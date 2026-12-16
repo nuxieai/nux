@@ -18,7 +18,7 @@ use crate::scratch::{ScratchArgName, ScratchBinding, ScratchDeclaredClassProps, 
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 use nux_luau_common::FFlag;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_declaration(
         &mut self,
         start: &Location,
@@ -27,13 +27,15 @@ impl Parser {
         // `declare` token is already parsed at this point
 
         if (attributes.size != 0) && (self.lexer.current().r#type != Type::ReservedFunction) {
+            let loc = self.lexer.current().location;
+            let current_str = self.lexer.current().to_string(self.lexer.source());
             return Ok(self.report_stat_error(
-                self.lexer.current().location,
+                loc,
                 AstArray::default(),
                 AstArray::default(),
                 format_args!(
                     "Expected a function type declaration after attribute, but got {} instead",
-                    self.lexer.current().to_string()
+                    current_str
                 ),
             )? as *mut AstStat);
         }
@@ -223,7 +225,7 @@ impl Parser {
 
                     if p.lexer.current().r#type != Type::ReservedFunction {
                         let loc = p.lexer.current().location;
-                        let current_str = p.lexer.current().to_string();
+                        let current_str = p.lexer.current().to_string(p.lexer.source());
                         return Ok(p.report_stat_error(
                             loc,
                             AstArray::default(),

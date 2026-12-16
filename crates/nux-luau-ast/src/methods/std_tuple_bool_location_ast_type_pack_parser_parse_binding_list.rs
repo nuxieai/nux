@@ -5,7 +5,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchBinding, ScratchMark, ScratchPosition};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_binding_list(
         &mut self,
         result: ScratchMark<ScratchBinding>,

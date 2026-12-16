@@ -17,7 +17,7 @@ use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::rtti::ast_node_as;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_if_tail(
         &mut self,

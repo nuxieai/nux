@@ -7,7 +7,7 @@ use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_function_name(
         &mut self,
         hasself: &mut bool,

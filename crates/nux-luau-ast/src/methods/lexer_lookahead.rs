@@ -5,7 +5,7 @@ use crate::enums::brace_type::BraceType;
 use crate::records::lexeme::Lexeme;
 use crate::records::lexer::Lexer;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub fn lookahead(&mut self) -> Lexeme {
         let current_offset = self.offset;
         let current_line = self.line;

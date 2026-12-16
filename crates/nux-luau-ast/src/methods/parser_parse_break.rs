@@ -5,7 +5,7 @@ use crate::records::function::Function;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parser_parse_break(
         &mut self,
     ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {

@@ -5,7 +5,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ExprScratch, PositionScratch, ScratchExpr};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_call_list(
         &mut self,
         comma_positions: Option<PositionScratch>,

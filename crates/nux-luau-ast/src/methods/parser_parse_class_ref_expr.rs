@@ -5,7 +5,7 @@ use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     // classrefexp -> NAME { `.' NAME | `[' exp `]' }
     pub fn parse_class_ref_expr(
         &mut self,

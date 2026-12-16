@@ -9,7 +9,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchCstAttrList, ScratchMark};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn parse_function_stat(
         &mut self,
         attributes: &AstArray<*mut AstAttr>,

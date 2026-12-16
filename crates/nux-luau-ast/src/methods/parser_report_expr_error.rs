@@ -4,7 +4,7 @@ use crate::records::ast_expr_error::AstExprError;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn report_expr_error(
         &mut self,
         location: Location,

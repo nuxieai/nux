@@ -5,7 +5,7 @@ use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 use nux_luau_common::LUAU_ASSERT;
 
-impl Lexer {
+impl Lexer<'_, '_> {
     pub(crate) fn read_quoted_string(&mut self) -> Lexeme {
         let start = self.position();
 
@@ -30,8 +30,8 @@ impl Lexer {
         Lexeme::with_data(
             Location::new(start, self.position()),
             Type::QuotedString,
-            unsafe { self.buffer.add(start_offset as usize) },
-            self.offset.saturating_sub(start_offset).saturating_sub(1) as usize,
+            start_offset,
+            self.offset.saturating_sub(start_offset).saturating_sub(1),
         )
     }
 }

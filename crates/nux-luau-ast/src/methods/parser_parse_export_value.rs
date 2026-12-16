@@ -13,7 +13,7 @@ use crate::records::position::Position;
 use crate::scratch::{ScratchCstAttrList, ScratchMark};
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     fn check_duplicate_export_value(&mut self, name: AstName, location: Location) -> bool {
         if self.declared_export_bindings.find(&name).is_some() {
             return false;
@@ -91,11 +91,13 @@ impl Parser {
         }
 
         if attributes.size != 0 && self.lexer.current().r#type != Type::ReservedFunction {
+            let loc = self.lexer.current().location;
+            let current_str = self.lexer.current().to_string(self.lexer.source());
             self.report_location_c_char_item(
-                self.lexer.current().location,
+                loc,
                 format_args!(
                     "Expected 'function' after export declaration with attribute, but got {} instead",
-                    self.lexer.current().to_string()
+                    current_str
                 ),
             )?;
         }

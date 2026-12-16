@@ -3,7 +3,7 @@ use crate::records::ast_stat_continue::AstStatContinue;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub fn parser_parse_continue(
         &mut self,

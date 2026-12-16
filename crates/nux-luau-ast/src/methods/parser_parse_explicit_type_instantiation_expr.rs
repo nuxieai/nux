@@ -6,7 +6,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_explicit_type_instantiation_expr(
         &mut self,
         start: Position,

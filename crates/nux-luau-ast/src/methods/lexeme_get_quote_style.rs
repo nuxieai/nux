@@ -2,17 +2,20 @@ use crate::records::lexeme::Lexeme;
 use nux_luau_common::LUAU_ASSERT;
 
 impl Lexeme {
-    pub fn get_quote_style(&self) -> crate::records::lexeme::QuoteStyle {
+    pub fn get_quote_style(&self, source: &[u8]) -> crate::records::lexeme::QuoteStyle {
         LUAU_ASSERT!(self.r#type == crate::records::lexeme::Type::QuotedString);
 
         // If we have a well-formed string, we are guaranteed to see a closing delimiter after the string
-        let data_ptr = self.data.as_data();
-        LUAU_ASSERT!(!data_ptr.is_null());
+        let Some(offset) = self.data.as_data_offset() else {
+            LUAU_ASSERT!(false);
+            return crate::records::lexeme::QuoteStyle::Double;
+        };
 
-        let quote = unsafe { *data_ptr.add(self.length as usize) as u8 as char };
-        if quote == '\'' {
+        let closing_idx = (offset as usize).saturating_add(self.length as usize);
+        let quote = source.get(closing_idx).copied().unwrap_or(0);
+        if quote == b'\'' {
             return crate::records::lexeme::QuoteStyle::Single;
-        } else if quote == '"' {
+        } else if quote == b'"' {
             return crate::records::lexeme::QuoteStyle::Double;
         }
 

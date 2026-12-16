@@ -2,7 +2,7 @@ use crate::records::ast_expr::AstExpr;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchCstItem, ScratchItem, ScratchMark};
 
-impl Parser {
+impl Parser<'_, '_> {
     #[inline(never)]
     fn push_cst_table_constructor_item(
         &mut self,

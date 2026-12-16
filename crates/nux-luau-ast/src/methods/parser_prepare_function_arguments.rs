@@ -5,7 +5,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchBinding, ScratchLocal, ScratchMark};
 
-impl Parser {
+impl Parser<'_, '_> {
     #[allow(non_snake_case)]
     pub(crate) fn prepare_function_arguments(
         &mut self,

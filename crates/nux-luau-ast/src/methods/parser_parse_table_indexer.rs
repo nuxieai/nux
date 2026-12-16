@@ -6,7 +6,7 @@ use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::records::table_indexer_result::TableIndexerResult;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_table_indexer(
         &mut self,
         access: AstTableAccess,

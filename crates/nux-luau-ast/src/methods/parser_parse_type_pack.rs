@@ -7,7 +7,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
-impl Parser {
+impl Parser<'_, '_> {
     pub fn parse_type_pack(
         &mut self,
     ) -> Result<*mut AstTypePack, crate::records::parser::ParseAbort> {

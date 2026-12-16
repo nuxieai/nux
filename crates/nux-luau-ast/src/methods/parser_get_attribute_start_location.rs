@@ -4,7 +4,7 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchCstAttrList, ScratchMark};
 
-impl Parser {
+impl Parser<'_, '_> {
     pub(crate) fn get_attribute_start_location(
         &self,
         attributes: &AstArray<*mut AstAttr>,
