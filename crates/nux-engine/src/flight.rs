@@ -919,6 +919,23 @@ impl FlightTable {
         }
     }
 
+    /// Collect distinct `to` endpoint nodes for active Layout-mode
+    /// (`size_mode == 1`) flights that have not yet captured their resting
+    /// destination rect (`!f.has_to`).
+    pub fn pending_layout_to_nodes(&self, out: &mut Vec<NodeIdx>) {
+        for f in &self.active_surface {
+            if f.has_to {
+                continue;
+            }
+            let Some(rec) = self.records.get(f.record_slot as usize).filter(|r| r.alive) else {
+                continue;
+            };
+            if rec.size_mode == 1 && !out.contains(&f.to) {
+                out.push(f.to);
+            }
+        }
+    }
+
     /// Capture any newly laid-out endpoints for active surface flights whose
     /// `has_from` or `has_to` was still `false` at `BeginFlights` time (e.g.
     /// when `Detail` was created in the same batch as `BeginFlights`).
