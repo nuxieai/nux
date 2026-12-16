@@ -224,7 +224,9 @@ fn run(args: &[String]) -> Result<bool, String> {
                         }
                         for (id, report) in found {
                             let median = luau_bench::median(&report.times_ms).unwrap_or(f64::NAN);
-                            benches.entry(id).or_default().pass_medians_ms.push(median);
+                            let entry = benches.entry(id).or_default();
+                            entry.description = Some(report.description);
+                            entry.pass_medians_ms.push(median);
                         }
                     }
                     Err(error) => {

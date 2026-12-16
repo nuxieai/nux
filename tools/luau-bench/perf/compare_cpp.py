@@ -240,10 +240,12 @@ def run_external_suite(
                     f"(expected {sorted(expected)}, got {sorted(pass_report_set)})"
                 )
                 continue
-            for bench_id, _, times_ms in parsed:
+            for bench_id, desc, times_ms in parsed:
                 entry = benches.setdefault(
-                    bench_id, {"pass_medians_ms": [], "errors": []}
+                    bench_id,
+                    {"pass_medians_ms": [], "errors": [], "description": desc},
                 )
+                entry["description"] = desc
                 entry["pass_medians_ms"].append(safe_median(times_ms))
         seconds = round(time.monotonic() - started, 1)
         load_after = _load_average()
@@ -304,11 +306,14 @@ def build_results_doc(
                 math.isfinite(v) and v > 0.0 for v in pass_medians
             ):
                 ok_medians.append(med)
-                bench_map[bench_id] = {
+                ok_entry: dict[str, Any] = {
                     "status": "ok",
                     "median_ms": med,
                     "pass_medians_ms": list(pass_medians),
                 }
+                if isinstance(entry.get("description"), str):
+                    ok_entry["description"] = entry["description"]
+                bench_map[bench_id] = ok_entry
             else:
                 bench_map[bench_id] = {
                     "status": "error",
@@ -396,6 +401,9 @@ def classify_benches(doc: dict[str, Any]) -> tuple[dict[str, float], list[str]]:
         if "median_ms" in entry and _valid_positive_float(entry["median_ms"]) is None:
             failed.append(bench_id)
             continue
+        if "description" in entry and not isinstance(entry["description"], str):
+            failed.append(bench_id)
+            continue
         if "pass_medians_ms" in entry:
             passes = entry["pass_medians_ms"]
             if not isinstance(passes, list) or not passes:
@@ -427,9 +435,18 @@ def compare_docs(
 ) -> tuple[list[tuple[float, str, float, float]], list[str], list[str]]:
     nuxie_ok, nuxie_failed = classify_benches(nuxie_doc)
     cpp_ok, cpp_failed = classify_benches(cpp_doc)
+    nuxie_benches = nuxie_doc.get("benches") if isinstance(nuxie_doc.get("benches"), dict) else {}
+    cpp_benches = cpp_doc.get("benches") if isinstance(cpp_doc.get("benches"), dict) else {}
     failed_set = set(nuxie_failed) | set(cpp_failed)
     rows: list[tuple[float, str, float, float]] = []
     for bench_id in sorted(set(nuxie_ok) & set(cpp_ok)):
+        nux_entry = nuxie_benches.get(bench_id)
+        cpp_entry = cpp_benches.get(bench_id)
+        nux_desc = nux_entry.get("description") if isinstance(nux_entry, dict) else None
+        cpp_desc = cpp_entry.get("description") if isinstance(cpp_entry, dict) else None
+        if nux_desc is not None and cpp_desc is not None and nux_desc != cpp_desc:
+            failed_set.add(bench_id)
+            continue
         cpp_ms = cpp_ok[bench_id]
         nux_ms = nuxie_ok[bench_id]
         ratio = nux_ms / cpp_ms
@@ -601,6 +618,23 @@ def _paths_alias(a: Path, b: Path) -> bool:
         return False
 
 
+def _check_output_conflicts(
+    outputs: list[tuple[str, Path]], inputs: list[tuple[str, Path]]
+) -> str | None:
+    for out_flag, out_path in outputs:
+        if out_path.exists() and out_path.is_dir():
+            return f"{out_flag} points to a directory: {out_path}"
+    for i, (flag_a, path_a) in enumerate(outputs):
+        for flag_b, path_b in outputs[i + 1 :]:
+            if _paths_alias(path_a, path_b):
+                return f"{flag_a} must not alias {flag_b} ({path_a})"
+    for out_flag, out_path in outputs:
+        for in_label, in_path in inputs:
+            if _paths_alias(out_path, in_path):
+                return f"{out_flag} must not alias {in_label} ({out_path})"
+    return None
+
+
 def _validate_executable(path: Path, label: str) -> str | None:
     if not path.exists():
         return f"{label} does not exist: {path}"
@@ -728,30 +762,22 @@ def main(argv: list[str] | None = None) -> int:
     if err := _validate_executable(external_bin, "--external-bin"):
         print(f"compare_cpp: {err}", file=sys.stderr)
         return 2
-    if (
-        args.cpp_json is not None
-        and not args.cpp_only
-        and args.nuxie_json_in is not None
-        and _paths_alias(args.cpp_json, args.nuxie_json_in)
-    ):
-        print(
-            f"compare_cpp: --cpp-json must not alias --nuxie-json-in ({args.cpp_json})",
-            file=sys.stderr,
-        )
-        return 2
-    if (
-        args.cpp_json is not None
-        and not args.cpp_only
-        and args.nuxie_json_in is None
-        and args.nuxie_json is not None
-        and _paths_alias(args.cpp_json, args.nuxie_json)
-    ):
-        print(
-            f"compare_cpp: --cpp-json must not alias --nuxie-json ({args.cpp_json})",
-            file=sys.stderr,
-        )
-        return 2
     nuxie_bin = args.nuxie_bin.resolve()
+    outputs: list[tuple[str, Path]] = []
+    if args.cpp_json is not None:
+        outputs.append(("--cpp-json", args.cpp_json))
+    if not args.cpp_only and args.nuxie_json_in is None and args.nuxie_json is not None:
+        outputs.append(("--nuxie-json", args.nuxie_json))
+    static_inputs: list[tuple[str, Path]] = [("--external-bin", external_bin)]
+    if not args.cpp_only and args.nuxie_json_in is not None:
+        static_inputs.append(("--nuxie-json-in", args.nuxie_json_in))
+    elif not args.cpp_only:
+        static_inputs.append(("--nuxie-bin", nuxie_bin))
+    if args.scripts is None:
+        static_inputs.append(("merge.py", DEFAULT_MERGE_SCRIPT))
+    if err := _check_output_conflicts(outputs, static_inputs):
+        print(f"compare_cpp: {err}", file=sys.stderr)
+        return 2
     preloaded_nuxie_doc: dict[str, Any] | None = None
     if not args.cpp_only:
         if args.nuxie_json_in is not None:
@@ -889,6 +915,13 @@ def main(argv: list[str] | None = None) -> int:
                 f"compare_cpp: no matching .lua scripts in {scripts_dir}",
                 file=sys.stderr,
             )
+            return 2
+        script_inputs: list[tuple[str, Path]] = [
+            ("--scripts", scripts_dir),
+            *((f"script {stem}", path) for stem, path in scripts),
+        ]
+        if err := _check_output_conflicts(outputs, script_inputs):
+            print(f"compare_cpp: {err}", file=sys.stderr)
             return 2
 
         cpp_doc = run_external_suite(
