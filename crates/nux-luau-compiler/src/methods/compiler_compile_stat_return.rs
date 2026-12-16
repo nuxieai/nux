@@ -16,7 +16,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             ));
         }
 
-        let mut _rs = self.reg_scope_compiler();
+        let saved_reg_top = self.reg_top;
         let mut temp = 0u8;
         let mut consecutive = false;
         let mut mult_ret = false;
@@ -65,6 +65,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             0,
         );
 
+        self.reg_top = saved_reg_top;
         Ok(())
     }
 }

@@ -3,12 +3,9 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::ffi::c_char;
 
-#[allow(non_snake_case)]
-pub(crate) fn escapeAndAppend(buffer: &mut Vec<u8>, r#str: *const c_char, len: usize) {
-    let s = unsafe { core::slice::from_raw_parts(r#str as *const u8, len) };
-
-    if s.contains(&b'%') {
-        for &character in s {
+pub(crate) fn escape_and_append_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.contains(&b'%') {
+        for &character in bytes {
             buffer.push(character);
 
             if character == b'%' {
@@ -16,6 +13,16 @@ pub(crate) fn escapeAndAppend(buffer: &mut Vec<u8>, r#str: *const c_char, len: u
             }
         }
     } else {
-        buffer.extend_from_slice(s);
+        buffer.extend_from_slice(bytes);
+    }
+}
+
+pub(crate) fn escape_and_append_c_chars(buffer: &mut Vec<u8>, chars: &[c_char]) {
+    for &character in chars {
+        let byte = character as u8;
+        buffer.push(byte);
+        if byte == b'%' {
+            buffer.push(b'%');
+        }
     }
 }

@@ -28,7 +28,7 @@ pub fn fold_unary(result: &mut Constant, op: AstExprUnaryOp, arg: &Constant) {
         AstExprUnaryOp::Len => {
             if arg.r#type == Type::Type_String {
                 result.r#type = Type::Type_Number;
-                result.data = ConstantData::Number(arg.string_length as f64);
+                result.data = ConstantData::Number(f64::from(arg.string_len()));
             }
         }
         _ => {

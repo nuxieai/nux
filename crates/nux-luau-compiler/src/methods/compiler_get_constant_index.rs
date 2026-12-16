@@ -1,5 +1,4 @@
 use crate::enums::type_constant_folding::Type;
-use crate::functions::sref_compiler_alt_c::with_ast_array_bytes;
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
@@ -32,12 +31,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 self.bytecode.add_constant_vectord(v[0], v[1], v[2], v[3])
             }
             Type::Type_String => {
-                let string_data = constant.get_string();
-                unsafe {
-                    with_ast_array_bytes(string_data, |bytes| {
-                        self.bytecode.add_constant_string_bytes(bytes)
-                    })
-                }
+                let bytes = self.const_strings.get(constant.as_const_str());
+                self.bytecode.add_constant_string_bytes(bytes)
             }
             _ => {
                 LUAU_ASSERT!(false);

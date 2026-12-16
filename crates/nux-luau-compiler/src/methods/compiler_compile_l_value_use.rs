@@ -42,7 +42,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     }
                 }
                 Kind::Kind_Global => {
-                    let (cid, hash) = lv.name.with_bytes(|bytes| {
+                    let (cid, hash) = lv.name.with_bytes(&self.const_strings, |bytes| {
                         (
                             self.bytecode.add_constant_string_bytes(bytes),
                             bytecode_builder_get_string_hash_bytes(bytes) as u8,
@@ -65,7 +65,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     self.bytecode.emit_aux(cid as u32);
                 }
                 Kind::Kind_IndexName => {
-                    let (cid, hash) = lv.name.with_bytes(|bytes| {
+                    let (cid, hash) = lv.name.with_bytes(&self.const_strings, |bytes| {
                         (
                             self.bytecode.add_constant_string_bytes(bytes),
                             bytecode_builder_get_string_hash_bytes(bytes) as u8,

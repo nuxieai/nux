@@ -14,7 +14,7 @@ impl Assignment {
 impl Default for Assignment {
     fn default() -> Self {
         Self {
-            lvalue: unsafe { core::mem::zeroed() },
+            lvalue: LValue::default(),
             conflict_reg: Self::kInvalidReg,
             value_reg: Self::kInvalidReg,
         }

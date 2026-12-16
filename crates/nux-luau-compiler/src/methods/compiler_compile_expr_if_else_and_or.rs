@@ -24,8 +24,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     cid as u8,
                 );
             } else {
-                let mut rs = self.reg_scope_compiler();
-                let oreg = self.compile_expr_auto(other, &mut rs)?;
+                let saved_reg_top = self.reg_top;
+                let oreg = self.compile_expr_auto(other)?;
                 self.bytecode.emit_abc(
                     if and_ {
                         LuauOpcode::LOP_AND
@@ -36,6 +36,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     creg,
                     oreg,
                 );
+                self.reg_top = saved_reg_top;
             }
         }
 

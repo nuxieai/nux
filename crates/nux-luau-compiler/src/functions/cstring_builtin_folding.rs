@@ -1,13 +1,22 @@
-use crate::functions::cstring_builtin_folding_alt_b::cstring_c_char_usize;
-use crate::records::constant::Constant;
-use core::ffi::c_char;
+use crate::enums::type_constant_folding::Type;
+use crate::functions::cvar::cvar;
+use crate::records::constant::{ConstStrId, ConstStringPool, Constant, ConstantData};
 
-#[allow(non_snake_case)]
-pub fn cstring_c_char(v: *const c_char) -> Constant {
-    let len = if v.is_null() {
-        0
-    } else {
-        unsafe { core::ffi::CStr::from_ptr(v).to_bytes().len() }
-    };
-    cstring_c_char_usize(v, len)
+#[inline]
+pub(crate) fn cstring_empty() -> Constant {
+    Constant {
+        r#type: Type::Type_String,
+        data: ConstantData::String(ConstStrId::EMPTY),
+    }
+}
+
+#[inline]
+pub(crate) fn cstring_bytes(const_strings: &mut ConstStringPool<'_>, bytes: &[u8]) -> Constant {
+    match const_strings.intern_bytes(bytes) {
+        Some(id) => Constant {
+            r#type: Type::Type_String,
+            data: ConstantData::String(id),
+        },
+        None => cvar(),
+    }
 }

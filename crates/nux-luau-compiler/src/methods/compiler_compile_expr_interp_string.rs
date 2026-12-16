@@ -1,5 +1,5 @@
 use crate::enums::type_constant_folding::Type;
-use crate::functions::escape_and_append::escapeAndAppend;
+use crate::functions::escape_and_append::{escape_and_append_bytes, escape_and_append_c_chars};
 use crate::records::compiler::Compiler;
 use alloc::vec::Vec;
 use core::ffi::c_char;
@@ -30,13 +30,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         for &sub_expr in expressions {
             if let Some(c) = self.constants.find(&sub_expr) {
                 if c.r#type == Type::Type_String {
-                    let pcts = c
-                        .get_string()
-                        .iter()
-                        .filter(|&&ch| ch == b'%' as c_char)
-                        .count();
+                    let bytes = self.const_strings.get(c.as_const_str());
+                    let pcts = bytes.iter().filter(|&&ch| ch == b'%').count();
                     format_capacity = format_capacity
-                        .saturating_add(c.string_length as usize)
+                        .saturating_add(bytes.len())
                         .saturating_add(pcts);
                     skipped_sub_expr = skipped_sub_expr.saturating_add(1);
                 } else {
@@ -49,14 +46,13 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         let mut format_string = Vec::with_capacity(format_capacity);
         for (i, string) in strings.iter().enumerate() {
-            escapeAndAppend(&mut format_string, string.data, string.size);
+            escape_and_append_c_chars(&mut format_string, string.as_slice());
             if let Some(&sub_expr) = expressions.get(i) {
                 if let Some(c) = self.constants.find(&sub_expr) {
                     if c.r#type == Type::Type_String {
-                        escapeAndAppend(
+                        escape_and_append_bytes(
                             &mut format_string,
-                            c.get_string().data,
-                            c.string_length as usize,
+                            self.const_strings.get(c.as_const_str()),
                         );
                     } else {
                         format_string.extend_from_slice(b"%*");
@@ -76,7 +72,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             ));
         }
 
-        let mut _rs = self.reg_scope_compiler();
+        let saved_reg_top = self.reg_top;
         let reg_count = 2usize
             .saturating_add(expressions.len())
             .saturating_sub(skipped_sub_expr);
@@ -135,6 +131,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 .emit_abc(LuauOpcode::LOP_MOVE, target, base_reg, 0);
         }
 
+        self.reg_top = saved_reg_top;
         Ok(())
     }
 }

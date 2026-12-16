@@ -1,9 +1,9 @@
 use crate::enums::global::Global;
 use crate::records::builtin_ast_types::BuiltinAstTypes;
+use crate::records::compile_options::HostVectorType;
 use crate::records::type_map_visitor::TypeMapVisitor;
 use crate::type_aliases::library_member_type_callback::LibraryMemberTypeCallback;
 use alloc::vec::Vec;
-use core::ffi::c_char;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
@@ -19,7 +19,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
         function_types: &'a mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
         local_types: &'a mut DenseHashMap<*mut AstLocal, LuauBytecodeType>,
         expr_types: &'a mut DenseHashMap<*mut AstExpr, LuauBytecodeType>,
-        host_vector_type: *const c_char,
+        host_vector_type: HostVectorType,
         userdata_types: &'a DenseHashMap<AstName, u8>,
         builtin_types: &'a BuiltinAstTypes,
         builtin_calls: &'a DenseHashMap<*mut AstExprCall, i32>,

@@ -1,5 +1,4 @@
 use crate::records::compiler::Compiler;
-use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_stat_for_in::AstStatForIn;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
@@ -11,7 +10,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
             let stat_ref = &*stat;
-            let mut rs = self.reg_scope_compiler();
+            let saved_reg_top = self.reg_top;
 
             let old_locals = self.local_stack.len();
             let old_jumps = self.loop_jumps.len();
@@ -123,6 +122,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             );
 
             self.loops.pop();
+            self.reg_top = saved_reg_top;
         }
 
         Ok(())

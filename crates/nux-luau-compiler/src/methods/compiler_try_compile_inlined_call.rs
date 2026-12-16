@@ -88,10 +88,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         let inlined_cost = compute_cost(
             call_cost_model,
-            varc.as_ptr(),
-            core::cmp::min(func_args.len(), 8),
+            varc.get(..core::cmp::min(func_args.len(), 8))
+                .unwrap_or(&[]),
         );
-        let baseline_cost = compute_cost(fi_cost_model, core::ptr::null(), 0).saturating_add(3);
+        let baseline_cost = compute_cost(fi_cost_model, &[]).saturating_add(3);
         let inline_profit = if inlined_cost == 0 {
             threshold_max_boost
         } else {

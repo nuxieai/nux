@@ -1,3 +1,4 @@
+use crate::records::compile_options::HostVectorType;
 use nux_luau_ast::records::ast_array::AstArray;
 use nux_luau_ast::records::ast_generic_type::AstGenericType;
 use nux_luau_ast::records::ast_name::AstName;
@@ -26,7 +27,7 @@ pub fn get_type(
     ty: *const AstType,
     generics: AstArray<*mut AstGenericType>,
     type_aliases: &DenseHashMap<AstName, *mut AstStatTypeAlias>,
-    host_vector_type: *const core::ffi::c_char,
+    host_vector_type: HostVectorType,
     userdata_types: &DenseHashMap<AstName, u8>,
     bytecode: &mut BytecodeBuilder<'_>,
     seen_aliases: &mut DenseHashSet<AstName>,
@@ -73,7 +74,7 @@ pub fn get_type(
             return LBC_TYPE_ANY;
         }
 
-        if !host_vector_type.is_null() && ref_node.name.operator_eq_c_char(host_vector_type) {
+        if host_vector_type.matches(ref_node.name) {
             return LBC_TYPE_VECTOR;
         }
 

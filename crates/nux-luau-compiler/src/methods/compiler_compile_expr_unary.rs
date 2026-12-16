@@ -1,6 +1,5 @@
 use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
-use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr_constant_integer::AstExprConstantInteger;
 use nux_luau_ast::records::ast_expr_unary::AstExprUnary;
 use nux_luau_ast::rtti;
@@ -13,7 +12,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
             let expr_ref = &*expr;
-            let mut rs = self.reg_scope_compiler();
+            let saved_reg_top = self.reg_top;
 
             if nux_luau_common::FFlag::LuauIntegerType2.get()
                 && expr_ref.op == nux_luau_ast::records::ast_expr_unary::AstExprUnaryOp::Minus
@@ -35,13 +34,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         ));
                     }
                     self.emit_load_k(target, cid);
+                    self.reg_top = saved_reg_top;
                     return Ok(());
                 }
             }
 
-            let re = self.compile_expr_auto(expr_ref.expr, &mut rs)?;
+            let re = self.compile_expr_auto(expr_ref.expr)?;
             self.bytecode
                 .emit_abc(self.get_unary_op(expr_ref.op), target, re, 0);
+            self.reg_top = saved_reg_top;
         }
 
         Ok(())

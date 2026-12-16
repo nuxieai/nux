@@ -1,6 +1,4 @@
 use crate::records::compiler::Compiler;
-use crate::records::l_value::LValue;
-use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_stat_function::AstStatFunction;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
@@ -21,14 +19,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 }
             }
 
-            let mut rs = self.reg_scope_compiler();
+            let saved_reg_top = self.reg_top;
             let reg = self.alloc_reg(stat as *mut _, 1)?;
             self.compile_expr_temp(
                 stat_ref.func as *mut nux_luau_ast::records::ast_expr::AstExpr,
                 reg,
             )?;
-            let var = self.compile_l_value(stat_ref.name, &mut rs)?;
+            let var = self.compile_l_value(stat_ref.name)?;
             self.compile_assign(&var, reg, stat_ref.name)?;
+            self.reg_top = saved_reg_top;
         }
 
         Ok(())

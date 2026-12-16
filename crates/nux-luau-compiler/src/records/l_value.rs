@@ -1,30 +1,32 @@
-use core::ffi::c_char;
-use nux_luau_ast::records::ast_array::AstArray;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::location::Location;
 
 use crate::enums::kind::Kind;
 use crate::functions::sref_compiler::with_ast_name_bytes;
-use crate::functions::sref_compiler_alt_c::with_ast_array_bytes;
+use crate::records::constant::{ConstStrId, ConstStringPool};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) enum LValueName {
     #[default]
     None,
     AstName(AstName),
-    Bytes(AstArray<c_char>),
+    ConstStr(ConstStrId),
 }
 
 impl LValueName {
     /// # Safety
-    /// Any raw AST name or array pointer stored in `self` must remain live and
-    /// valid for reads for the duration of this call.
+    /// Any raw AST name pointer stored in `self` must remain live and valid
+    /// for reads for the duration of this call.
     #[inline]
-    pub(crate) unsafe fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+    pub(crate) unsafe fn with_bytes<R>(
+        &self,
+        const_strings: &ConstStringPool<'_>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> R {
         match *self {
             Self::None => f(&[]),
             Self::AstName(name) => with_ast_name_bytes(name, f),
-            Self::Bytes(data) => with_ast_array_bytes(data, f),
+            Self::ConstStr(id) => f(const_strings.get(id)),
         }
     }
 }

@@ -27,7 +27,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         stat: *mut AstStatBlock,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
-            let _rs = self.reg_scope_compiler();
+            let saved_reg_top = self.reg_top;
             let old_locals = self.local_stack.len();
             if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
                 self.block_depth = self.block_depth.saturating_add(1);
@@ -44,6 +44,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
             self.close_locals(old_locals);
             self.pop_locals(old_locals);
+            self.reg_top = saved_reg_top;
         }
         Ok(())
     }
@@ -167,7 +168,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
                     self.ensure_export_table(stat as *mut AstNode)?;
 
-                    let _rs = self.reg_scope_compiler();
+                    let saved_reg_top = self.reg_top;
                     let var = self.alloc_reg(stat as *mut AstNode, 1)?;
                     self.compile_expr_function((*stat).func, var)?;
 
@@ -191,6 +192,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     self.bytecode
                         .emit_abc(LuauOpcode::LOP_SETTABLEKS, var, table_reg, hash);
                     self.bytecode.emit_aux(cid as u32);
+                    self.reg_top = saved_reg_top;
                 } else {
                     // kDefaultAllocPc sentinel (push_local treats !0 as "use debugpc").
                     let var = self.alloc_reg(stat as *mut AstNode, 1)?;

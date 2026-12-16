@@ -1,5 +1,4 @@
 use alloc::vec::Vec;
-use core::ffi::c_char;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
@@ -12,11 +11,12 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 use crate::functions::get_type::get_type;
+use crate::records::compile_options::HostVectorType;
 
 pub(crate) fn get_function_type(
     func: *const AstExprFunction,
     type_aliases: &DenseHashMap<AstName, *mut AstStatTypeAlias>,
-    host_vector_type: *const c_char,
+    host_vector_type: HostVectorType,
     userdata_types: &DenseHashMap<AstName, u8>,
     bytecode: &mut BytecodeBuilder<'_>,
 ) -> Vec<u8> {

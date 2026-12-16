@@ -1,8 +1,6 @@
 use crate::enums::type_constant_folding::Type;
 use crate::records::assignment::Assignment;
 use crate::records::compiler::Compiler;
-use crate::records::constant::Constant;
-use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr_binary::AstExprBinaryOp;
 use nux_luau_ast::records::ast_stat_compound_assign::AstStatCompoundAssign;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
@@ -16,8 +14,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
             let stat_ref = &*stat;
-            let mut rs = self.reg_scope_compiler();
-            let var = self.compile_l_value(stat_ref.var, &mut rs)?;
+            let saved_reg_top = self.reg_top;
+            let var = self.compile_l_value(stat_ref.var)?;
             let target = if var.kind == crate::enums::kind::Kind::Kind_Local {
                 var.reg
             } else {
@@ -44,7 +42,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                             rc as u8,
                         );
                     } else {
-                        let rr = self.compile_expr_auto(stat_ref.value, &mut rs)?;
+                        let rr = self.compile_expr_auto(stat_ref.value)?;
                         self.bytecode.emit_abc(
                             self.get_binary_op_arith(stat_ref.op, false),
                             target,
@@ -99,6 +97,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             if var.kind != crate::enums::kind::Kind::Kind_Local {
                 self.compile_assign(&var, target, stat_ref.var)?;
             }
+            self.reg_top = saved_reg_top;
         }
 
         Ok(())

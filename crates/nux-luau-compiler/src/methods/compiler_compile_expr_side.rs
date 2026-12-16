@@ -1,5 +1,4 @@
 use crate::records::compiler::Compiler;
-use crate::records::reg_scope::RegScope;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
@@ -33,8 +32,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     .add_debug_remark(format_args!("expression only compiled for side effects"));
             }
 
-            let mut rsi = self.reg_scope_compiler();
-            self.compile_expr_auto(node, &mut rsi)?;
+            let saved_reg_top = self.reg_top;
+            self.compile_expr_auto(node)?;
+            self.reg_top = saved_reg_top;
         }
 
         Ok(())

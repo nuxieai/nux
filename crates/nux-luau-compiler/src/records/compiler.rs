@@ -2,7 +2,8 @@ use crate::enums::global::Global;
 use crate::enums::table_constant_kind::TableConstantKind;
 use crate::records::builtin_ast_types::BuiltinAstTypes;
 use crate::records::capture::Capture;
-use crate::records::constant::Constant;
+use crate::records::compile_options::ResolvedCompileOptions;
+use crate::records::constant::{ConstStringPool, Constant};
 use crate::records::exports::Exports;
 use crate::records::function::Function;
 use crate::records::inline_frame::InlineFrame;
@@ -36,13 +37,14 @@ pub struct CompileAbort;
 pub struct Compiler<'a, 'enc> {
     pub(crate) error: Option<crate::records::compile_error::CompileError>,
     pub bytecode: &'a mut BytecodeBuilder<'enc>,
-    pub options: crate::records::compile_options::CompileOptions,
+    pub(crate) options: &'a ResolvedCompileOptions<'a>,
     pub functions: DenseHashMap<*mut AstExprFunction, Function>,
     pub locals: DenseHashMap<*mut AstLocal, Local>,
     pub globals: DenseHashMap<AstName, Global>,
     pub variables: DenseHashMap<*mut AstLocal, Variable>,
     pub constants: DenseHashMap<*mut AstExpr, Constant>,
     pub locstants: DenseHashMap<*mut AstLocal, Constant>,
+    pub(crate) const_strings: ConstStringPool<'a>,
     pub table_constants: DenseHashMap<*mut AstLocal, TableConstantKind>,
     pub table_shapes: DenseHashMap<*mut AstExprTable, TableShape>,
     pub builtins: DenseHashMap<*mut AstExprCall, i32>,
@@ -78,6 +80,14 @@ pub struct Compiler<'a, 'enc> {
 }
 
 impl Compiler<'_, '_> {
+    #[inline(always)]
+    pub(crate) fn push_reg_scope_top(&mut self, top: u32) -> u32 {
+        assert!(top <= self.reg_top);
+        let old_top = self.reg_top;
+        self.reg_top = top;
+        old_top
+    }
+
     #[cold]
     pub(crate) fn abort_compile(
         &mut self,

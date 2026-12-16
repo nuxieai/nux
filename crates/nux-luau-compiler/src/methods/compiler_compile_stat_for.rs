@@ -8,7 +8,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         stat: *mut AstStatFor,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         let stat_ref = unsafe { &*stat };
-        let mut _rs = self.reg_scope_compiler();
+        let saved_reg_top = self.reg_top;
 
         if self.options.optimization_level >= 2
             && self.is_constant(stat_ref.to)
@@ -20,6 +20,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 nux_luau_common::FInt::LuauCompileLoopUnrollThresholdMaxBoost.get(),
             )?
         {
+            self.reg_top = saved_reg_top;
             return Ok(());
         }
 
@@ -89,6 +90,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         self.loops.pop();
 
+        self.reg_top = saved_reg_top;
         Ok(())
     }
 }

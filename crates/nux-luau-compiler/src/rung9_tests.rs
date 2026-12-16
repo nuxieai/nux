@@ -2,7 +2,7 @@ use crate::functions::get_builtin_function_id::get_builtin_function_id;
 use crate::functions::get_builtin_info::get_builtin_info;
 use crate::records::builtin::Builtin;
 use crate::records::builtin_info::BuiltinInfo;
-use crate::records::compile_options::CompileOptions;
+use crate::records::compile_options::ResolvedCompileOptions;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction::*;
 
@@ -19,7 +19,7 @@ fn builtin(object: &'static core::ffi::CStr, method: &'static core::ffi::CStr) -
 
 #[test]
 fn rive_builtin_names_have_pinned_ids() {
-    let options = CompileOptions::default();
+    let options = ResolvedCompileOptions::default();
     let cases = [
         (c"math", c"fround", LBF_RIVE_FROUND as i32),
         (c"Vector", c"xy", LBF_VECTOR as i32),
@@ -106,7 +106,7 @@ fn integer_buffer_fastcalls_require_both_dark_flags() {
     let _guard = crate::rung8_tests::FLAG_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let options = CompileOptions::default();
+    let options = ResolvedCompileOptions::default();
 
     nux_luau_common::FFlag::LuauIntegerFastcalls.push_test_override(true);
     nux_luau_common::FFlag::LuauIntegerBufferFastcalls.push_test_override(false);

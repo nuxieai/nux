@@ -62,7 +62,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         let encoded_hash_size = Self::encode_hash_size(hash_size);
-        let _rs = self.reg_scope_compiler();
+        let saved_reg_top = self.reg_top;
         // Optimization: if target is a temp register, compute the result directly into it.
         let reg = if target_temp {
             target
@@ -230,10 +230,11 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             if !key.is_null() {
                 // items with a key are set via SETTABLE/SETTABLEKS/SETTABLEN
-                let mut rsi = self.reg_scope_compiler();
-                let lv = self.compile_l_value_index(reg, key, &mut rsi)?;
-                let rv = self.compile_expr_auto(value, &mut rsi)?;
+                let saved_item_reg_top = self.reg_top;
+                let lv = self.compile_l_value_index(reg, key)?;
+                let rv = self.compile_expr_auto(value)?;
                 self.compile_assign(&lv, rv, core::ptr::null_mut())?;
+                self.reg_top = saved_item_reg_top;
             } else {
                 // items without a key are set via SETLIST to init large arrays quickly
                 let temp = u32::from(array_chunk_reg).wrapping_add(array_chunk_current) as u8;
@@ -265,6 +266,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             self.bytecode.emit_abc(LuauOpcode::LOP_MOVE, target, reg, 0);
         }
 
+        self.reg_top = saved_reg_top;
         Ok(())
     }
 }

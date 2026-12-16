@@ -1,19 +1,16 @@
-use alloc::vec::Vec;
-use core::ffi::c_char;
 use nux_luau_ast::records::ast_expr_binary::AstExprBinaryOp;
-use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 use crate::enums::type_constant_folding::Type;
 use crate::functions::constants_equal::constants_equal;
-use crate::records::constant::{Constant, ConstantData};
+use crate::records::constant::{ConstStringPool, Constant, ConstantData};
 
 pub fn fold_binary(
     result: &mut Constant,
     op: AstExprBinaryOp,
     la: &Constant,
     ra: &Constant,
-    string_table: &mut AstNameTable,
+    const_strings: &mut ConstStringPool<'_>,
 ) {
     const K_CONSTANT_FOLD_STRING_LIMIT: u32 = 4096;
 
@@ -278,45 +275,24 @@ pub fn fold_binary(
         AstExprBinaryOp::Concat => {
             if la.r#type == Type::Type_String
                 && ra.r#type == Type::Type_String
-                && la.string_length.saturating_add(ra.string_length) <= K_CONSTANT_FOLD_STRING_LIMIT
+                && la.string_len().saturating_add(ra.string_len()) <= K_CONSTANT_FOLD_STRING_LIMIT
             {
-                result.r#type = Type::Type_String;
-                result.string_length = la.string_length.saturating_add(ra.string_length);
-                if la.string_length == 0 {
-                    result.data = ConstantData::String(ra.data.as_string());
-                } else if ra.string_length == 0 {
-                    result.data = ConstantData::String(la.data.as_string());
-                } else {
-                    let mut tmp = Vec::with_capacity(result.string_length as usize);
-                    let la_slice = la.get_string();
-                    let ra_slice = ra.get_string();
-                    tmp.extend_from_slice(unsafe {
-                        core::slice::from_raw_parts(
-                            la_slice.as_slice().as_ptr() as *const u8,
-                            la_slice.len(),
-                        )
-                    });
-                    tmp.extend_from_slice(unsafe {
-                        core::slice::from_raw_parts(
-                            ra_slice.as_slice().as_ptr() as *const u8,
-                            ra_slice.len(),
-                        )
-                    });
-                    let name = string_table.get_or_add(tmp.as_ptr() as *const c_char, tmp.len());
-                    result.data = ConstantData::String(name.value);
+                if let Some(id) = const_strings.concat(la.as_const_str(), ra.as_const_str()) {
+                    result.r#type = Type::Type_String;
+                    result.data = ConstantData::String(id);
                 }
             }
         }
         AstExprBinaryOp::CompareNe => {
             if la.r#type != Type::Type_Unknown && ra.r#type != Type::Type_Unknown {
                 result.r#type = Type::Type_Boolean;
-                result.data = ConstantData::Boolean(!constants_equal(la, ra));
+                result.data = ConstantData::Boolean(!constants_equal(la, ra, const_strings));
             }
         }
         AstExprBinaryOp::CompareEq => {
             if la.r#type != Type::Type_Unknown && ra.r#type != Type::Type_Unknown {
                 result.r#type = Type::Type_Boolean;
-                result.data = ConstantData::Boolean(constants_equal(la, ra));
+                result.data = ConstantData::Boolean(constants_equal(la, ra, const_strings));
             }
         }
         AstExprBinaryOp::CompareLt => {

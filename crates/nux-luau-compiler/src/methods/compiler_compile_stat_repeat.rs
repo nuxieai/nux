@@ -28,7 +28,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let body = stat_ref.body;
         let body_stats = unsafe { (*body).body.as_slice() };
 
-        let mut _rs = self.reg_scope_compiler();
+        let saved_reg_top = self.reg_top;
 
         let mut continue_validated = false;
         let mut condition_locals = 0;
@@ -110,6 +110,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         self.loops.pop();
 
+        self.reg_top = saved_reg_top;
         Ok(())
     }
 }
