@@ -283,10 +283,10 @@ impl EngineFileBackend {
         {
             let _ = authorize_native_shader;
             // Validate enveloped RSTB magic: leading version byte 0 + 0x5253_5442u32 LE ("BTSR").
-            if bytes.len() < 11 || bytes.first().copied() != Some(0) {
+            let Some(&[0, m0, m1, m2, m3, ..]) = bytes.get(..11) else {
                 return Err(NuxStatus::ImportError);
-            }
-            let magic = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            };
+            let magic = u32::from_le_bytes([m0, m1, m2, m3]);
             if magic != 0x5253_5442 {
                 return Err(NuxStatus::ImportError);
             }
@@ -560,7 +560,7 @@ impl EngineDriver for EngineCDriver {
             match ev {
                 EnginePlayerEvent::Reported(name) => {
                     let idx = reported_event_idx;
-                    reported_event_idx += 1;
+                    reported_event_idx = reported_event_idx.saturating_add(1);
                     reports.push(NuxPlayerDriverReport {
                         struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
                             .unwrap_or(u32::MAX),
@@ -596,7 +596,7 @@ impl EngineDriver for EngineCDriver {
                 }
                 EnginePlayerEvent::ScriptEvent(sev) => {
                     let idx = reported_event_idx;
-                    reported_event_idx += 1;
+                    reported_event_idx = reported_event_idx.saturating_add(1);
                     let (
                         has_listener_target,
                         listener_target_local_id,

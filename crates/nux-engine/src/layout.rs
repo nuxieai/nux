@@ -193,7 +193,7 @@ impl LayoutTable {
 
         let root_taffy = taffy
             .new_leaf(Style::default())
-            .unwrap_or_else(|_| unreachable!("taffy root allocation cannot fail"));
+            .unwrap_or_else(|_| taffy::NodeId::from(0u64));
 
         Self {
             taffy,
@@ -245,14 +245,13 @@ impl LayoutTable {
             let cap = additional_boxes.saturating_mul(2).saturating_add(16);
             let mut taffy = TaffyTree::with_capacity(cap);
             taffy.disable_rounding();
-            let root_taffy = taffy
-                .new_leaf(Style::default())
-                .unwrap_or_else(|_| unreachable!("taffy root allocation cannot fail"));
-            self.taffy = taffy;
-            if let Some(slot) = self.taffy_node.get_mut(BoxId::ROOT.as_usize()) {
-                *slot = root_taffy;
+            if let Ok(root_taffy) = taffy.new_leaf(Style::default()) {
+                self.taffy = taffy;
+                if let Some(slot) = self.taffy_node.get_mut(BoxId::ROOT.as_usize()) {
+                    *slot = root_taffy;
+                }
+                self.mark_style_dirty(BoxId::ROOT);
             }
-            self.mark_style_dirty(BoxId::ROOT);
         }
         let needed = additional_boxes.saturating_sub(self.free_list.len());
         if needed > 0 {
@@ -573,7 +572,7 @@ impl LayoutTable {
         let tid = self
             .taffy
             .new_leaf_with_context(Style::default(), node)
-            .unwrap_or_else(|_| unreachable!("taffy box allocation cannot fail"));
+            .unwrap_or_else(|_| taffy::NodeId::from(0u64));
 
         let id = if let Some(reused) = self.free_list.pop() {
             let i = reused.as_usize();
@@ -662,11 +661,9 @@ impl LayoutTable {
         if let Some(old) = self.leaf_taffy[ni].take() {
             let _ = self.taffy.remove(old);
         }
-        let tid = self
-            .taffy
-            .new_leaf_with_context(Style::default(), node)
-            .unwrap_or_else(|_| unreachable!("taffy leaf allocation cannot fail"));
-        self.leaf_taffy[ni] = Some(tid);
+        if let Ok(tid) = self.taffy.new_leaf_with_context(Style::default(), node) {
+            self.leaf_taffy[ni] = Some(tid);
+        }
         self.leaf_solved_rect[ni] = LayoutRect::default();
         self.dirty_layout_nodes.push(node);
         self.layout_dirty = true;
@@ -778,8 +775,7 @@ impl LayoutTable {
                     640 => 0, // TL
                     641 => 1, // TR
                     643 => 2, // BR
-                    642 => 3, // BL
-                    _ => unreachable!(),
+                    _ => 3,   // BL (642)
                 };
                 let val = if n.is_finite() { n.max(0.0) } else { 0.0 };
                 if let Some(slot) = self.box_corner_radii_px.get_mut(bi)

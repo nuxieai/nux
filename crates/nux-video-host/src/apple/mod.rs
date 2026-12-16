@@ -86,7 +86,13 @@ impl PixelBuffer {
 
     /// Top-row-first RGBA bytes, the frame's pixels as the byte path reads them.
     pub fn read_rgba(&self) -> Option<Vec<u8>> {
-        let mut rgba = vec![0; self.width as usize * self.height as usize * 4];
+        let len = usize::try_from(self.width)
+            .ok()?
+            .checked_mul(usize::try_from(self.height).ok()?)?
+            .checked_mul(4)?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len).ok()?;
+        rgba.resize(len, 0);
         unsafe {
             nux_video_apple_pixel_buffer_read_rgba(
                 self.buffer.as_ptr(),

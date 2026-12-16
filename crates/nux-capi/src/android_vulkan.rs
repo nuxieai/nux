@@ -670,7 +670,7 @@ fn with_rendered_player<T>(
     recording.restore();
     drop(recording);
     let frame = take_frame(&mut session);
-    let mut sink = AndroidVulkanFrameSink::new(native, clear_color);
+    let mut sink = AndroidVulkanFrameSink::new(native, clear_color)?;
     replayer.borrow_mut().replay_frame(&frame, &mut sink);
     let (output, delivered) = complete(sink, &state)?;
     if matches!(delivered, RenderDelivery::Submitted) {
@@ -949,7 +949,8 @@ pub unsafe extern "C" fn nux_renderer_android_vulkan_render_player(
                                 )
                             })?;
                         let expected_len = usize::try_from(
-                            u64::from(row_stride_bytes) * u64::from(state.pixel_height),
+                            u64::from(row_stride_bytes)
+                                .saturating_mul(u64::from(state.pixel_height)),
                         )
                         .map_err(|_| {
                             ApiFailure::new(NuxStatus::RuntimeError, "frame byte length overflowed")

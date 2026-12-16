@@ -40,27 +40,31 @@ pub fn allocate(requests: &[DecoderRequest], mut budget: DecoderBudget) -> Vec<(
             let allocation = if !r.visible || budget.max_players == 0 {
                 Allocation::Poster
             } else if r.hardware_supported && budget.hardware_players > 0 {
-                budget.hardware_players -= 1;
+                budget.hardware_players = budget.hardware_players.saturating_sub(1);
                 Allocation::Hardware
             } else if r.managed_supported
                 && budget.managed_players > 0
                 && r.pixels_per_second > 0
                 && r.pixels_per_second <= budget.managed_pixels_per_second
             {
-                budget.managed_players -= 1;
-                budget.managed_pixels_per_second -= r.pixels_per_second;
+                budget.managed_players = budget.managed_players.saturating_sub(1);
+                budget.managed_pixels_per_second = budget
+                    .managed_pixels_per_second
+                    .saturating_sub(r.pixels_per_second);
                 Allocation::PlatformManaged
             } else if r.software_supported
                 && r.pixels_per_second > 0
                 && r.pixels_per_second <= budget.software_pixels_per_second
             {
-                budget.software_pixels_per_second -= r.pixels_per_second;
+                budget.software_pixels_per_second = budget
+                    .software_pixels_per_second
+                    .saturating_sub(r.pixels_per_second);
                 Allocation::Software
             } else {
                 Allocation::Poster
             };
             if allocation != Allocation::Poster {
-                budget.max_players -= 1;
+                budget.max_players = budget.max_players.saturating_sub(1);
             }
             (r.id, allocation)
         })

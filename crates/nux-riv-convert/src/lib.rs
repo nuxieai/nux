@@ -11,6 +11,20 @@
 //! `ArtboardComponentList`, `NestedArtboard`, `KeyedRowHost`) are skipped with
 //! explicit [`ConvertDiagnostic`] entries.
 
+#![deny(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_in_result
+    )
+)]
+
 use std::collections::{HashMap, HashSet};
 
 use nux_binary::{FieldValue, RuntimeFile, RuntimeObject};
@@ -841,7 +855,7 @@ fn convert_artboard(
         animations,
         state_machines,
         default_state_machine_index,
-        object_count: emitted_components.len() + 2,
+        object_count: emitted_components.len().saturating_add(2),
         local_slot_to_id,
         layer_mask_parents,
         diagnostics,

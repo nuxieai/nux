@@ -21,7 +21,7 @@ filegroup(name = "example_sources", srcs = _example_sources)
 
 rust_lint_config(
     name = "cargo_lints",
-    clippy = {"arithmetic_side_effects": "warn", "indexing_slicing": "warn", "unwrap_used": "warn"},
+    clippy = {"arithmetic_side_effects": "warn", "expect_used": "warn", "indexing_slicing": "warn", "panic": "warn", "unreachable": "warn", "unwrap_in_result": "warn", "unwrap_used": "warn"},
 )
 
 rust_library(

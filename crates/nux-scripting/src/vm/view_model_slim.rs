@@ -143,7 +143,7 @@ impl ScriptedContext {
             source: Rc::new(RefCell::new(None)),
             mark_needs_update_requested: Rc::new(Cell::new(false)),
             gpu_canvas,
-            listener_owner: ScriptedPropertyListenerOwner::default(),
+            listener_owner: ScriptedPropertyListenerOwner,
         }
     }
 

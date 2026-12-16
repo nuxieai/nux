@@ -19,6 +19,11 @@ filegroup(name = "source_inputs", srcs = _compile_data + [source for source in _
 filegroup(name = "test_sources", srcs = _test_sources)
 filegroup(name = "example_sources", srcs = _example_sources)
 
+rust_lint_config(
+    name = "cargo_lints",
+    clippy = {"arithmetic_side_effects": "warn", "expect_used": "warn", "indexing_slicing": "warn", "panic": "warn", "unreachable": "warn", "unwrap_in_result": "warn", "unwrap_used": "warn"},
+)
+
 rust_library(
     name = "nux-riv-convert",
     crate_name = "nux_riv_convert",
@@ -31,6 +36,7 @@ rust_library(
     deps = ["//crates/nux-binary:nux-binary", "//crates/nux-engine:nux-engine", "//crates/nux-kernels:nux-kernels", "//crates/nux-schema:nux-schema"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_library(
@@ -45,6 +51,7 @@ rust_library(
     deps = ["//crates/nux-binary:nux-binary__test", "//crates/nux-engine:nux-engine__test", "//crates/nux-kernels:nux-kernels__test", "//crates/nux-schema:nux-schema__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_test(
@@ -54,6 +61,7 @@ rust_test(
     deps = ["//crates/nux-render-api:nux-render-api__test"],
     data = _compile_data,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-riv-convert"),
+    lint_config = ":cargo_lints",
 )
 
 rust_library(
@@ -68,6 +76,7 @@ rust_library(
     deps = ["//crates/nux-binary:nux-binary__host", "//crates/nux-engine:nux-engine__host", "//crates/nux-kernels:nux-kernels__host", "//crates/nux-schema:nux-schema__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_library(
@@ -82,6 +91,7 @@ rust_library(
     deps = ["//crates/nux-binary:nux-binary__editor", "//crates/nux-engine:nux-engine__editor", "//crates/nux-kernels:nux-kernels__editor", "//crates/nux-schema:nux-schema__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_library(
@@ -96,6 +106,7 @@ rust_library(
     deps = ["//crates/nux-binary:nux-binary__publisher", "//crates/nux-engine:nux-engine__publisher", "//crates/nux-kernels:nux-kernels__publisher", "//crates/nux-schema:nux-schema__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_library(
@@ -110,6 +121,7 @@ rust_library(
     deps = ["//crates/nux-binary:nux-binary__webgpu", "//crates/nux-engine:nux-engine__webgpu", "//crates/nux-kernels:nux-kernels__webgpu", "//crates/nux-schema:nux-schema__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_library(
@@ -124,6 +136,7 @@ rust_library(
     deps = ["//crates/nux-binary:nux-binary__webgl2", "//crates/nux-engine:nux-engine__webgl2", "//crates/nux-kernels:nux-kernels__webgl2", "//crates/nux-schema:nux-schema__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_library(
@@ -138,6 +151,7 @@ rust_library(
     deps = ["//crates/nux-binary:nux-binary__apple", "//crates/nux-engine:nux-engine__apple", "//crates/nux-kernels:nux-kernels__apple", "//crates/nux-schema:nux-schema__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )
 
 rust_library(
@@ -152,4 +166,5 @@ rust_library(
     deps = ["//crates/nux-binary:nux-binary__android", "//crates/nux-engine:nux-engine__android", "//crates/nux-kernels:nux-kernels__android", "//crates/nux-schema:nux-schema__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-riv-convert"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-riv-convert"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
+    lint_config = ":cargo_lints",
 )

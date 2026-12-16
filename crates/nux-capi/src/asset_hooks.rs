@@ -1155,7 +1155,11 @@ fn validate_decoded_image(
         let end = start
             .checked_add(tight_row_usize)
             .ok_or(DecodedImageError::LimitExceeded)?;
-        packed.extend_from_slice(&pixels.as_slice()[start..end]);
+        let row_slice = pixels
+            .as_slice()
+            .get(start..end)
+            .ok_or(DecodedImageError::InvalidRowBytes)?;
+        packed.extend_from_slice(row_slice);
     }
     Ok(CanonicalImage {
         width: decoded.width,

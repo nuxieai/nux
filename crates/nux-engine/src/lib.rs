@@ -4,6 +4,18 @@
 //! O(1) tree splices, zero-alloc streaming `NXCB` command decoding, and zero
 //! dependency on `mechanical_port`.
 
+#![deny(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::unwrap_in_result
+    )
+)]
+
 pub mod draw_order;
 pub mod flight;
 pub mod id;

@@ -6975,8 +6975,11 @@ impl Scene3dTable {
                                                 };
                                                 entity_skins[skin_idx] = Some((mats, pid_opt));
                                             }
-                                            let (mats, skin_pid_opt) =
-                                                entity_skins[skin_idx].as_ref().unwrap();
+                                            let Some((mats, skin_pid_opt)) =
+                                                entity_skins.get(skin_idx).and_then(Option::as_ref)
+                                            else {
+                                                continue;
+                                            };
                                             let cache_key = skin_pid_opt.map(|skin_pid| {
                                                 (
                                                     asset_id,
@@ -7602,12 +7605,12 @@ impl Scene3dTable {
             if owned_draws.len() >= MAX_SCENE3D_DRAWS_PER_FRAME {
                 break;
             }
-            let Some(prep) = batch_prep[bi].as_ref() else {
+            let Some(prep) = batch_prep.get_mut(bi).and_then(Option::as_mut) else {
                 continue;
             };
             let (lmin, lmax, mat_slot, alpha_source_base) =
                 (prep.lmin, prep.lmax, prep.mat_slot, prep.alpha_source_base);
-            let batch_cache = &mut batch_prep[bi].as_mut().unwrap().cache;
+            let batch_cache = &mut prep.cache;
             let batch_draws_before = owned_draws.len();
             match b.source {
                 EntityGeometrySource::Mesh(mh) if w.mesh_alive(mh) => {
@@ -9213,8 +9216,24 @@ mod tests {
     use nux_kernels::css_layout::keys as css_keys;
 
     fn compile_luau(source: &str) -> Vec<u8> {
-        use nux_luau_compiler::functions::compile::{SafeCompileOptions, compile_source};
-        compile_source(source, &SafeCompileOptions::default()).expect("compile test luau")
+        use nux_luau_ast::records::parse_options::ParseOptions;
+        use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+        use nux_luau_compiler::functions::compile::compile_bytes;
+        use nux_luau_compiler::records::compile_options::CompileOptions;
+
+        struct NoopEncoder;
+        impl BytecodeEncoder for NoopEncoder {
+            fn encode(&mut self, _data: &mut [u32]) {}
+        }
+
+        nux_luau_common::set_all_flags(true);
+        let mut encoder = NoopEncoder;
+        compile_bytes(
+            source.as_bytes(),
+            &CompileOptions::default(),
+            &ParseOptions::default(),
+            &mut encoder as *mut dyn BytecodeEncoder,
+        )
     }
 
     fn build_scene3d_box_batch(script_asset_id: u32, with_number_input: bool) -> Vec<u8> {

@@ -392,10 +392,9 @@ impl<'d, 'a> Accessors<'d, 'a> {
         read: impl Fn(&Layout, &[u8], usize) -> T,
     ) -> Result<Arc<[T]>, ReadError> {
         let key = (index, TypeId::of::<T>());
-        if let Some(decoded) = self.decoded.borrow().get(&key) {
-            let decoded = decoded
-                .downcast_ref::<Arc<[T]>>()
-                .expect("decoded arrays are keyed by their type");
+        if let Some(decoded) = self.decoded.borrow().get(&key)
+            && let Some(decoded) = decoded.downcast_ref::<Arc<[T]>>()
+        {
             return Ok(Arc::clone(decoded));
         }
         let accessor = self.accessor(index)?;
@@ -444,12 +443,13 @@ impl<'d, 'a> Accessors<'d, 'a> {
                 &layout,
                 false,
             )?;
-            let slots = Arc::get_mut(&mut values).expect("the array is not shared yet");
-            for (substitute, target) in targets.into_iter().enumerate() {
-                let start = substitute * stride;
-                let element = &bytes[start..start + layout.element_size];
-                for unit in 0..units {
-                    slots[target * units + unit] = read(&layout, element, unit);
+            if let Some(slots) = Arc::get_mut(&mut values) {
+                for (substitute, target) in targets.into_iter().enumerate() {
+                    let start = substitute * stride;
+                    let element = &bytes[start..start + layout.element_size];
+                    for unit in 0..units {
+                        slots[target * units + unit] = read(&layout, element, unit);
+                    }
                 }
             }
         }

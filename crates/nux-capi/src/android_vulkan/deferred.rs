@@ -257,12 +257,9 @@ impl Renderer for ReplayFrameRenderer {
         sampler: ImageSampler,
         mode: nux::render_api::LayerMaskMode,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .apply_layer_mask(mask, sampler, mode);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().apply_layer_mask(mask, sampler, mode);
+        }
     }
     fn draw_image_mesh_instanced(
         &mut self,
@@ -275,12 +272,8 @@ impl Renderer for ReplayFrameRenderer {
         index_count: u32,
         instances: Option<&nux::render_api::ImageMeshInstancesHandle>,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image_mesh_instanced(
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image_mesh_instanced(
                 image,
                 sampler,
                 vertices,
@@ -290,44 +283,37 @@ impl Renderer for ReplayFrameRenderer {
                 index_count,
                 instances,
             );
+        }
     }
     fn save(&mut self) {
-        self.0.borrow_mut().as_mut().unwrap().renderer().save();
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().save();
+        }
     }
     fn restore(&mut self) {
-        self.0.borrow_mut().as_mut().unwrap().renderer().restore();
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().restore();
+        }
     }
     fn transform(&mut self, transform: Mat2D) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .transform(transform);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().transform(transform);
+        }
     }
     fn draw_path(&mut self, path: &dyn RenderPath, paint: &dyn RenderPaint) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_path(path, paint);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_path(path, paint);
+        }
     }
     fn clip_path(&mut self, path: &dyn RenderPath) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .clip_path(path);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().clip_path(path);
+        }
     }
     fn clip_stroke(&mut self, path: &dyn RenderPath, params: &nux::render_api::StrokeParams) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .clip_stroke(path, params);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().clip_stroke(path, params);
+        }
     }
     fn draw_image(
         &mut self,
@@ -336,12 +322,9 @@ impl Renderer for ReplayFrameRenderer {
         blend: BlendMode,
         opacity: f32,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image(image, sampler, blend, opacity);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image(image, sampler, blend, opacity);
+        }
     }
 
     fn draw_image_with_additiveness(
@@ -352,12 +335,15 @@ impl Renderer for ReplayFrameRenderer {
         opacity: f32,
         additiveness: f32,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image_with_additiveness(image, sampler, blend, opacity, additiveness);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image_with_additiveness(
+                image,
+                sampler,
+                blend,
+                opacity,
+                additiveness,
+            );
+        }
     }
     fn draw_image_mesh(
         &mut self,
@@ -371,12 +357,8 @@ impl Renderer for ReplayFrameRenderer {
         blend: BlendMode,
         opacity: f32,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image_mesh(
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image_mesh(
                 image,
                 sampler,
                 vertices,
@@ -387,6 +369,7 @@ impl Renderer for ReplayFrameRenderer {
                 blend,
                 opacity,
             );
+        }
     }
 
     fn draw_image_mesh_with_additiveness(
@@ -402,12 +385,8 @@ impl Renderer for ReplayFrameRenderer {
         opacity: f32,
         additiveness: f32,
     ) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .draw_image_mesh_with_additiveness(
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().draw_image_mesh_with_additiveness(
                 image,
                 sampler,
                 vertices,
@@ -419,22 +398,17 @@ impl Renderer for ReplayFrameRenderer {
                 opacity,
                 additiveness,
             );
+        }
     }
     fn modulate_opacity(&mut self, opacity: f32) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .modulate_opacity(opacity);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().modulate_opacity(opacity);
+        }
     }
     fn modulate_color(&mut self, color: u32, replace: bool) {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .renderer()
-            .modulate_color(color, replace);
+        if let Some(frame) = self.0.borrow_mut().as_mut() {
+            frame.renderer().modulate_color(color, replace);
+        }
     }
     fn current_transform(&self) -> Option<Mat2D> {
         // A query must never panic on a slot another call is using.
@@ -456,6 +430,7 @@ impl Renderer for ReplayFrameRenderer {
 // Replay GPU and offscreen content before opening the screen readback frame.
 pub(super) struct AndroidVulkanFrameSink {
     native: PersistentFactory<NativeVulkanFactory>,
+    persistent_context: PersistentFactoryContext,
     clear_color: ColorInt,
     screen: Rc<RefCell<Option<ReplayFrame>>>,
     canvas: Rc<RefCell<Option<ReplayFrame>>>,
@@ -466,14 +441,21 @@ impl AndroidVulkanFrameSink {
     pub(super) fn new(
         native: PersistentFactory<NativeVulkanFactory>,
         clear_color: ColorInt,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, ApiFailure> {
+        let persistent_context = native.persistent_context().ok_or_else(|| {
+            ApiFailure::new(
+                NuxStatus::RuntimeError,
+                "native Vulkan factory has no persistent context",
+            )
+        })?;
+        Ok(Self {
             native,
+            persistent_context,
             clear_color,
             screen: Rc::new(RefCell::new(None)),
             canvas: Rc::new(RefCell::new(None)),
             failure: None,
-        }
+        })
     }
 
     fn take_screen(mut self) -> Result<nux_renderer::NativeVulkanFrame, ApiFailure> {
@@ -486,7 +468,10 @@ impl AndroidVulkanFrameSink {
         }
         let frame = self.screen.borrow_mut().take();
         let Some(ReplayFrame::Screen(frame)) = frame else {
-            unreachable!("successful replay opened the screen frame")
+            return Err(ApiFailure::new(
+                NuxStatus::RuntimeError,
+                "replay did not open screen frame",
+            ));
         };
         Ok(frame)
     }
@@ -517,7 +502,7 @@ impl DeferredFrameSink for AndroidVulkanFrameSink {
         RenderMode::Msaa.canvas_frame_mode()
     }
     fn factory(&mut self) -> PersistentFactoryContext {
-        self.native.persistent_context().unwrap()
+        self.persistent_context.clone()
     }
 
     fn render_context(&mut self) -> Option<PersistentFactoryContext> {
