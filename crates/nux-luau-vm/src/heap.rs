@@ -59,7 +59,7 @@ use crate::budget::Budget;
 use crate::bytecode::Proto;
 use crate::error::{ErrorKind, Throw, VmResult};
 use crate::native::{HostFnId, NativeFn};
-use crate::table::{Table, TableError};
+use crate::table::{Node, Table, TableError};
 use crate::thread::{Exec, Thread};
 use crate::userdata::Userdata;
 use crate::value::{BufId, FnId, ProtoId, StrId, TableId, ThreadId, UdId, UpvalId, Value};
@@ -1091,6 +1091,23 @@ pub(crate) const MEMORY_ERROR_TEXT: &[u8] = b"not enough memory";
 const EXEC_POOL_CAP: usize = 64;
 /// Maximum retained capacity (per `Vec`) for pooled `Exec` buffers.
 const EXEC_POOL_MAX_VEC_CAP: usize = 1024;
+/// Power-of-two table hash-node pool buckets: `1, 2, 4, 8, 16, 32`.
+const NODE_POOL_BUCKETS: usize = 6;
+const MAX_POOLED_NODES: usize = 1 << (NODE_POOL_BUCKETS - 1);
+const NODE_POOL_CAP: usize = 512;
+/// Exact small table array-capacity pool buckets: `1..=16`.
+const ARRAY_POOL_BUCKETS: usize = 16;
+const MAX_POOLED_ARRAY: usize = ARRAY_POOL_BUCKETS;
+const ARRAY_POOL_CAP: usize = 512;
+
+/// Bounded pools of swept table hash-node slices (`1, 2, 4, 8, 16, 32`) and
+/// cleared array `Vec`s (`cap = 1..=16`), boxed out of `Heap` to keep `Core`
+/// field offsets compact.
+#[derive(Default)]
+struct TablePools {
+    nodes: [Vec<Box<[Node]>>; NODE_POOL_BUCKETS],
+    arrays: [Vec<Vec<Value>>; ARRAY_POOL_BUCKETS],
+}
 
 fn prepare_exec_for_pool(mut exec: Exec) -> Option<Exec> {
     exec.stack.clear();
@@ -1155,6 +1172,9 @@ pub(crate) struct Heap {
     /// Bounded pool of cleared coroutine `Exec` buffers recycled from swept
     /// or closed threads (drained on `full_gc` and OOM).
     exec_pool: Vec<Exec>,
+    /// Bounded pools of swept table backing buffers for unlimited VMs
+    /// (drained on `full_gc`, OOM, and `set_memory_limit`).
+    table_pools: Box<TablePools>,
 }
 
 impl Heap {
@@ -1200,6 +1220,7 @@ impl Heap {
             freed_natives: Vec::new(),
             freed_userdata: Vec::new(),
             exec_pool: Vec::new(),
+            table_pools: Box::default(),
         }
     }
 
@@ -1255,7 +1276,7 @@ impl Heap {
     /// Charges a VM buffer outside the arenas (budget.rs, rule 4).
     pub(crate) fn charge_external(&mut self, bytes: usize) -> VmResult<()> {
         if self.budget.charge_external(bytes).is_err() {
-            self.exec_pool.clear();
+            self.drain_pools();
             return Err(self.memory_error());
         }
         Ok(())
@@ -1263,7 +1284,7 @@ impl Heap {
 
     fn charge(&mut self, bytes: usize) -> VmResult<()> {
         if self.budget.charge(bytes).is_err() {
-            self.exec_pool.clear();
+            self.drain_pools();
             return Err(self.memory_error());
         }
         Ok(())
@@ -1288,10 +1309,16 @@ impl Heap {
         }
     }
 
-    /// Releases all pooled `Exec` buffers (`full_gc`), keeping the outer
-    /// vector capacity when unlimited so subsequent sweeps never allocate.
-    pub(crate) fn drain_exec_pool(&mut self) {
+    /// Releases all pooled `Exec` and table buffers (`full_gc`, OOM), keeping
+    /// outer vector capacities when unlimited so subsequent sweeps never allocate.
+    pub(crate) fn drain_pools(&mut self) {
         self.exec_pool.clear();
+        for pool in &mut self.table_pools.nodes {
+            pool.clear();
+        }
+        for pool in &mut self.table_pools.arrays {
+            pool.clear();
+        }
     }
 
     /// Reserves capacity for the coroutine `Exec` pool outside GC (called when
@@ -1305,10 +1332,44 @@ impl Heap {
         }
     }
 
-    /// Drops all pooled `Exec` buffers and the outer vector allocation
-    /// (called when installing a memory limit).
-    pub(crate) fn drop_exec_pool(&mut self) {
+    /// Drops all pooled `Exec` and table buffers and their outer vector
+    /// allocations (called when installing a memory limit).
+    pub(crate) fn drop_pools(&mut self) {
         self.exec_pool = Vec::new();
+        *self.table_pools = TablePools::default();
+    }
+
+    #[inline]
+    fn take_pooled_nodes(&mut self, len: usize) -> Option<Box<[Node]>> {
+        if len == 0 || !len.is_power_of_two() || len > MAX_POOLED_NODES {
+            return None;
+        }
+        let pool = self
+            .table_pools
+            .nodes
+            .get_mut(len.trailing_zeros() as usize)?;
+        if let Some(buf) = pool.pop() {
+            return Some(buf);
+        }
+        if !self.budget.has_limit() && pool.capacity() < NODE_POOL_CAP {
+            pool.reserve_exact(NODE_POOL_CAP);
+        }
+        None
+    }
+
+    #[inline]
+    fn take_pooled_array(&mut self, len: usize) -> Option<Vec<Value>> {
+        if len == 0 || len > MAX_POOLED_ARRAY {
+            return None;
+        }
+        let pool = self.table_pools.arrays.get_mut(len.wrapping_sub(1))?;
+        if let Some(buf) = pool.pop() {
+            return Some(buf);
+        }
+        if !self.budget.has_limit() && pool.capacity() < ARRAY_POOL_CAP {
+            pool.reserve_exact(ARRAY_POOL_CAP);
+        }
+        None
     }
 
     /// Trims excess `Exec` buffer capacity on all parked threads so enabling a
@@ -1340,16 +1401,39 @@ impl Heap {
     /// A new empty table with room for `narray` array and `nhash` hash
     /// entries (each clamped to `MAXSIZE`), charged before it is built.
     pub(crate) fn new_table(&mut self, narray: usize, nhash: usize) -> VmResult<TableId> {
+        let arr_len = narray.min(crate::table::MAXSIZE);
+        let nodes_len = Table::node_len_for(nhash);
         let cost = TABLE_BYTES.saturating_add(Table::capacity_for(narray, nhash));
         self.charge(cost)?;
-        self.insert_table(Table::new(narray, nhash), cost)
+        let array = if arr_len == 0 {
+            Vec::new()
+        } else if let Some(mut buf) = self.take_pooled_array(arr_len) {
+            buf.resize(arr_len, Value::Nil);
+            buf
+        } else {
+            vec![Value::Nil; arr_len]
+        };
+        let nodes = if nodes_len == 0 {
+            Box::default()
+        } else if let Some(mut buf) = self.take_pooled_nodes(nodes_len) {
+            buf.fill(Node::default());
+            buf
+        } else {
+            vec![Node::default(); nodes_len].into_boxed_slice()
+        };
+        self.insert_table(Table::from_parts(array, nodes), cost)
     }
 
     /// A copy of `source` (DUPTABLE), charged before it is built.
     pub(crate) fn clone_table(&mut self, source: TableId) -> VmResult<TableId> {
-        let cost = table_cost(self.tables.get(source.0));
+        let (cost, arr_len, nodes_len) = {
+            let tbl = self.tables.get(source.0);
+            (table_cost(tbl), tbl.array().len(), tbl.nodes().len())
+        };
         self.charge(cost)?;
-        let copy = self.tables.get(source.0).clone();
+        let array = self.take_pooled_array(arr_len);
+        let nodes = self.take_pooled_nodes(nodes_len);
+        let copy = self.tables.get(source.0).clone_with_buffers(array, nodes);
         self.insert_table(copy, cost)
     }
 
@@ -2130,8 +2214,29 @@ impl Heap {
         self.close_dead_upvals();
         let mut stats = CollectStats::default();
         let mut freed_bytes = 0usize;
+        let pool_enabled = !self.budget.has_limit();
+        let table_pools = &mut *self.table_pools;
         let (n, bytes) = self.tables.sweep(|_, table| {
             let cost = table_cost(table);
+            if pool_enabled {
+                let (mut array, nodes) = table.take_buffers();
+                let nlen = nodes.len();
+                if nlen.is_power_of_two()
+                    && nlen <= MAX_POOLED_NODES
+                    && let Some(pool) = table_pools.nodes.get_mut(nlen.trailing_zeros() as usize)
+                    && pool.len() < pool.capacity()
+                {
+                    pool.push(nodes);
+                }
+                let acap = array.capacity();
+                if (1..=MAX_POOLED_ARRAY).contains(&acap)
+                    && let Some(pool) = table_pools.arrays.get_mut(acap.wrapping_sub(1))
+                    && pool.len() < pool.capacity()
+                {
+                    array.clear();
+                    pool.push(array);
+                }
+            }
             *table = Table::default();
             cost
         });
@@ -2524,13 +2629,13 @@ impl Heap {
                         marker.mark_value(v);
                     }
                 }
-                if let Some(s) = proto.source {
+                if let Some(s) = proto.source() {
                     marker.mark_string(s);
                 }
-                if let Some(s) = proto.debugname {
+                if let Some(s) = proto.debugname() {
                     marker.mark_string(s);
                 }
-                for &child in &proto.children {
+                for &child in proto.children() {
                     marker.mark_proto(child);
                 }
                 let cost = protos.items.get(id as usize).copied().unwrap_or(0);

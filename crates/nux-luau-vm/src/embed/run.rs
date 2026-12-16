@@ -503,7 +503,7 @@ impl<L: LoanFamily> Vm<L> {
                 skip = op::has_aux(code);
                 ops.push(code);
             }
-            pending.extend(proto.children.iter().copied());
+            pending.extend(proto.children().iter().copied());
         }
         Ok(ops)
     }

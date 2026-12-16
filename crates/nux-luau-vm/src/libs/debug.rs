@@ -120,7 +120,7 @@ impl Core {
             Function::Lua(l) => {
                 let proto = self.heap.proto(l.proto_id);
                 let source = proto
-                    .source
+                    .source()
                     .map(|s| self.heap.str_bytes(s))
                     .unwrap_or_default();
                 chunkid(source)
@@ -137,7 +137,7 @@ impl Core {
         match self.heap.function(info.func) {
             Function::Native(_) => -1,
             Function::Lua(l) => {
-                let line = self.heap.proto(l.proto_id).linedefined;
+                let line = self.heap.proto(l.proto_id).linedefined();
                 i32::try_from(line).unwrap_or(i32::MAX)
             }
         }
@@ -149,7 +149,7 @@ impl Core {
         match self.heap.function(info.func) {
             Function::Native(n) if n.name.is_empty() => None,
             Function::Native(n) => Some(Name::Native(n.name.clone())),
-            Function::Lua(l) => self.heap.proto(l.proto_id).debugname.map(Name::Interned),
+            Function::Lua(l) => self.heap.proto(l.proto_id).debugname().map(Name::Interned),
         }
     }
 

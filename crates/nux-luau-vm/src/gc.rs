@@ -152,7 +152,7 @@ impl Core {
         }
         roots.clear();
         self.gc_root_scratch = roots;
-        self.heap.drain_exec_pool();
+        self.heap.drain_pools();
         let used = self.heap.total_bytes();
         let goal = i64::from(self.heap.gc.goal);
         let stepmul = i64::from(self.heap.gc.stepmul).max(1);

@@ -915,7 +915,7 @@ impl Core {
         let a = insn_a(insn);
         let Some(&child_id) = usize::try_from(insn_d(insn))
             .ok()
-            .and_then(|i| proto.children.get(i))
+            .and_then(|i| proto.children().get(i))
         else {
             return Err(self.runtime_error("invalid child prototype"));
         };
@@ -2669,6 +2669,7 @@ impl Core {
                                         nresults,
                                         pc,
                                         same_env,
+                                        true,
                                     )?
                                 } else {
                                     self.enter_lua_vararg(
@@ -2685,6 +2686,13 @@ impl Core {
                                     base = frame.base();
                                     frame_top = frame.top();
                                     pc = 0;
+                                } else if same_env {
+                                    proto = callee_proto;
+                                    closure = frame.closure;
+                                    base = frame.base();
+                                    frame_top = frame.top();
+                                    pc = 0;
+                                    code = &callee_proto.code;
                                 } else {
                                     switch_to!(frame, callee_proto, callee_env, 0);
                                 }
@@ -2847,11 +2855,12 @@ impl Core {
                         if let Some((done, caller)) = self.exec.frames.pop_plain() {
                             let nresults = done.nresults();
                             if nresults == 1 {
-                                let v = if n >= 1 {
-                                    *self.exec.stack.get(ra).unwrap_or(&NIL)
+                                let src = if n >= 1 {
+                                    self.exec.stack.get(ra).unwrap_or(&NIL)
                                 } else {
-                                    Value::Nil
+                                    &NIL
                                 };
+                                let v = *src;
                                 if let Some(slot) = self.exec.stack.get_mut(done.func()) {
                                     *slot = v;
                                 }

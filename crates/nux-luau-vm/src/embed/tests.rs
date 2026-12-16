@@ -1872,6 +1872,57 @@ fn coroutine_exec_pooling_and_accounting_drift_zero() -> TestResult {
 }
 
 #[test]
+fn table_buffer_pooling_and_accounting_drift_zero() -> TestResult {
+    let mut vm = Vm::new()?;
+    let table_lib: Table = vm.globals()?.get(&mut vm, "table")?;
+    let pack: Function = table_lib.get(&mut vm, "pack")?;
+
+    // Round 1: allocate small array+hash tables (`table.pack`) and hash-only
+    // tables (`create_table`), then sweep them into `Heap::table_pools`.
+    for i in 0..80i64 {
+        let packed: Table = pack.call(&mut vm, (i as f64, (i + 1) as f64, (i + 2) as f64))?;
+        let n: f64 = packed.get(&mut vm, "n")?;
+        check(n == 3.0, "round 1 packed.n == 3")?;
+        let t = vm.create_table()?;
+        t.set(&mut vm, "a", i as f64)?;
+        t.set(&mut vm, "b", (i + 10) as f64)?;
+        let a: f64 = t.get(&mut vm, "a")?;
+        check(a == i as f64, "round 1 hash a")?;
+    }
+    check(vm.accounting_drift() == 0, "drift 0 after round 1")?;
+
+    // Incremental GC sweeps dead tables into `table_pools` without draining.
+    let _ = vm.gc_step(256);
+    check(vm.accounting_drift() == 0, "drift 0 after gc_step")?;
+
+    // Round 2: reuse pooled buffers and confirm zero stale keys/values.
+    for i in 0..80i64 {
+        let packed: Table = pack.call(&mut vm, (i as f64, (i + 5) as f64, (i + 9) as f64))?;
+        let v1: f64 = packed.get(&mut vm, 1)?;
+        let v3: f64 = packed.get(&mut vm, 3)?;
+        let n: f64 = packed.get(&mut vm, "n")?;
+        check(
+            v1 == i as f64 && v3 == (i + 9) as f64 && n == 3.0,
+            "round 2 recycled table values match",
+        )?;
+        let stale: Option<f64> = packed.get(&mut vm, "a")?;
+        check(stale.is_none(), "recycled table has no stale hash key")?;
+    }
+    check(vm.accounting_drift() == 0, "drift 0 after pooled round 2")?;
+
+    // Full GC drains pools; installing a memory limit drops them with 0 drift.
+    let _ = vm.full_gc();
+    check(vm.accounting_drift() == 0, "drift 0 after full_gc")?;
+    let used = vm.used_memory();
+    vm.set_memory_limit(Some(used.saturating_add(64 * 1024)));
+    let _ = vm.full_gc();
+    check(
+        vm.accounting_drift() == 0,
+        "drift 0 after set_memory_limit + full_gc",
+    )
+}
+
+#[test]
 fn coroutine_fast_resume_enforces_max_c_calls_and_iterative_finish() -> TestResult {
     use crate::bytecode::op;
     let insn_abc = |o: u8, a: u8, b: u8, c: u8| -> u32 {

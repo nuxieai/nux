@@ -1000,7 +1000,7 @@ impl<L: LoanFamily> Vm<L> {
                 let savedpc = frames.pc_of(index);
                 Some(StackInfo {
                     source: proto
-                        .source
+                        .source()
                         .map(|s| frames.heap.str_bytes(s).to_vec())
                         .unwrap_or_default(),
                     current_line: proto.line(savedpc.saturating_sub(1)),

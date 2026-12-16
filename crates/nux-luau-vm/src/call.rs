@@ -634,6 +634,7 @@ impl Core {
         nresults: i32,
         savedpc: usize,
         same_env: bool,
+        save_caller_pc: bool,
     ) -> VmResult<Frame> {
         let infos = self.exec.frames.len().saturating_add(1);
         if infos >= self.limits.max_calls {
@@ -661,14 +662,19 @@ impl Core {
         // `enter_lua` nils the missing parameters, every register above the
         // parameters, and any surplus arguments above `top` so ignored
         // arguments do not remain rooted when the caller's `top` is restored.
-        self.fill_nil(base.wrapping_add(nargs.min(numparams)), top.max(argtop));
-        if let Some(caller) = self.exec.frames.last_mut()
-            && caller.has(Frame::LUA)
-        {
-            caller.set_savedpc(savedpc);
+        let nil_from = base.wrapping_add(nargs.min(numparams));
+        let nil_to = top.max(argtop);
+        if let Some(slots) = self.exec.stack.get_mut(nil_from..nil_to) {
+            for slot in slots {
+                *slot = Value::Nil;
+            }
         }
         let frame = Frame::lua_env(func, base, top, nresults, id, proto_id, same_env);
-        self.exec.frames.push(frame);
+        if save_caller_pc {
+            self.exec.frames.push_lua_from_lua(savedpc, frame);
+        } else {
+            self.exec.frames.push(frame);
+        }
         self.exec.top = top;
         Ok(frame)
     }
@@ -770,10 +776,7 @@ impl Core {
             let from = first.saturating_sub(func);
             let copy = n.min(want);
             for i in 0..copy {
-                let v = slots
-                    .get(from.saturating_add(i))
-                    .copied()
-                    .unwrap_or_default();
+                let v = *slots.get(from.saturating_add(i)).unwrap_or(&Value::Nil);
                 if let Some(slot) = slots.get_mut(i) {
                     *slot = v;
                 }
@@ -1361,6 +1364,7 @@ impl Core {
                 callee_nargs,
                 crate::vm::MULTRET,
                 savedpc,
+                false,
                 false,
             )?
         } else {
