@@ -101,17 +101,17 @@ else:
                     "tests__sieve": {
                         "status": "ok",
                         "median_ms": 24.0,
-                        "pass_medians_ms": [24.0, 26.0],
+                        "pass_medians_ms": [22.0, 26.0],
                     },
                     "micro_tests__multi/case a": {
                         "status": "ok",
                         "median_ms": 10.0,
-                        "pass_medians_ms": [10.0, 11.0],
+                        "pass_medians_ms": [9.0, 11.0],
                     },
                     "micro_tests__multi/case b": {
                         "status": "ok",
                         "median_ms": 9.0,
-                        "pass_medians_ms": [9.0, 9.5],
+                        "pass_medians_ms": [8.5, 9.5],
                     },
                 },
             }
@@ -959,7 +959,7 @@ json_path.write_text(json.dumps(doc), encoding="utf-8")
                             "tests__fast/a": {
                                 "status": "ok",
                                 "median_ms": 1.0,
-                                "pass_medians_ms": [1.0, 1.2],
+                                "pass_medians_ms": [0.8, 1.2],
                             },
                             "tests__fast/b": {
                                 "status": "ok",
@@ -1346,6 +1346,88 @@ sys.exit(1)
                 )
             self.assertEqual(rc_bad_runs, 2)
             self.assertIn("invalid 'runs'", stderr2.getvalue())
+
+            # 5. Saved `--nuxie-json-in` with `runs: 3` and pass medians `[1, 2, 2]`
+            #    defaults C++ to 3 passes, aggregates by median (`2.0`), and rejects
+            #    an explicit `--runs 1` mismatch with exit 2.
+            three_pass_nuxie = root / "three_pass.json"
+            three_pass_nuxie.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "vm": "nuxie",
+                        "runs": 3,
+                        "meta": {"clock": "wall"},
+                        "benches": {
+                            "case": {
+                                "status": "ok",
+                                "median_ms": 2.0,
+                                "pass_medians_ms": [1.0, 2.0, 2.0],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cpp_three_json = root / "cpp_three.json"
+            stdout3 = io.StringIO()
+            with contextlib.redirect_stdout(stdout3):
+                rc_default_runs = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(three_pass_nuxie),
+                        "--cpp-json",
+                        str(cpp_three_json),
+                    ]
+                )
+            self.assertEqual(rc_default_runs, 0)
+            self.assertEqual(
+                json.loads(cpp_three_json.read_text(encoding="utf-8"))["runs"], 3
+            )
+            # Nuxie median is 2.0 (not min 1.0), C++ is 1.0 -> 2.00x.
+            self.assertIn("2.00x", stdout3.getvalue())
+
+            stderr3 = io.StringIO()
+            with contextlib.redirect_stderr(stderr3):
+                rc_mismatch = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--runs",
+                        "1",
+                        "--nuxie-json-in",
+                        str(three_pass_nuxie),
+                    ]
+                )
+            self.assertEqual(rc_mismatch, 2)
+            self.assertIn("does not match --nuxie-json-in runs=3", stderr3.getvalue())
+
+            # 6. Executable `--nuxie-bin` that fails to launch with OSError (e.g.
+            #    invalid shebang/wrong arch) returns exit 2 cleanly without traceback.
+            bad_exec_nuxie = _write_executable(
+                root / "bad_exec_nuxie",
+                "#!/nonexistent_interpreter_path_for_test\n",
+            )
+            stderr4 = io.StringIO()
+            with contextlib.redirect_stderr(stderr4):
+                rc_bad_exec = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--nuxie-bin",
+                        str(bad_exec_nuxie),
+                        "--scripts",
+                        str(scripts_dir),
+                    ]
+                )
+            self.assertEqual(rc_bad_exec, 2)
+            self.assertIn("failed to launch nuxie runner", stderr4.getvalue())
 
 
 if __name__ == "__main__":
