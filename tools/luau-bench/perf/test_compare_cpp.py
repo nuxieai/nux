@@ -1510,6 +1510,160 @@ sys.exit(1)
             self.assertEqual(rc_short_passes, 2)
             self.assertIn("expected 3 to match 'runs'", stderr7.getvalue())
 
+            # 9. Hard-linked `--cpp-json` / `--nuxie-json-in` and `--cpp-json` / `--nuxie-json`
+            #    are rejected by inode check before overwriting either file.
+            hardlink_in = root / "three_pass_hardlink.json"
+            os.link(three_pass_nuxie, hardlink_in)
+            stderr8 = io.StringIO()
+            with contextlib.redirect_stderr(stderr8):
+                rc_hl_in = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--nuxie-json-in",
+                        str(three_pass_nuxie),
+                        "--cpp-json",
+                        str(hardlink_in),
+                    ]
+                )
+            self.assertEqual(rc_hl_in, 2)
+            self.assertIn("must not alias --nuxie-json-in", stderr8.getvalue())
+            self.assertEqual(three_pass_nuxie.read_text(encoding="utf-8"), before_bytes)
+
+            hl_out_a = root / "out_a.json"
+            hl_out_b = root / "out_b.json"
+            hl_out_a.write_text("{}", encoding="utf-8")
+            os.link(hl_out_a, hl_out_b)
+            stderr9 = io.StringIO()
+            with contextlib.redirect_stderr(stderr9):
+                rc_hl_out = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--nuxie-bin",
+                        str(loaded_nuxie),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--cpp-json",
+                        str(hl_out_a),
+                        "--nuxie-json",
+                        str(hl_out_b),
+                    ]
+                )
+            self.assertEqual(rc_hl_out, 2)
+            self.assertIn("must not alias --nuxie-json", stderr9.getvalue())
+
+            # 10. Live Nuxie runner returning wrong `runs` or `meta.clock` is rejected
+            #     with exit 2 before exporting `--nuxie-json` or comparing.
+            wrong_meta_nuxie = _write_executable(
+                root / "wrong_meta_nuxie",
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+json_path = Path(args[args.index("--json") + 1])
+doc = {{
+    "schema": 1,
+    "vm": "nuxie",
+    "runs": 1,
+    "meta": {{"clock": "instructions"}},
+    "passes": [{{"pass": 1, "over_max_load": False}}],
+    "benches": {{"case": {{"status": "ok", "median_ms": 4.0, "pass_medians_ms": [4.0]}}}},
+}}
+json_path.write_text(json.dumps(doc), encoding="utf-8")
+""",
+            )
+            rejected_nuxie_out = root / "rejected_nuxie.json"
+            stderr10 = io.StringIO()
+            with contextlib.redirect_stderr(stderr10):
+                rc_wrong_live = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--nuxie-bin",
+                        str(wrong_meta_nuxie),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--runs",
+                        "3",
+                        "--nuxie-json",
+                        str(rejected_nuxie_out),
+                    ]
+                )
+            self.assertEqual(rc_wrong_live, 2)
+            self.assertIn("expected 3", stderr10.getvalue())
+            self.assertFalse(rejected_nuxie_out.exists())
+
+            wrong_clock_nuxie = _write_executable(
+                root / "wrong_clock_nuxie",
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+json_path = Path(args[args.index("--json") + 1])
+doc = {{
+    "schema": 1,
+    "vm": "nuxie",
+    "runs": 1,
+    "meta": {{"clock": "instructions"}},
+    "passes": [{{"pass": 1, "over_max_load": False}}],
+    "benches": {{"case": {{"status": "ok", "median_ms": 4.0, "pass_medians_ms": [4.0]}}}},
+}}
+json_path.write_text(json.dumps(doc), encoding="utf-8")
+""",
+            )
+            stderr11 = io.StringIO()
+            with contextlib.redirect_stderr(stderr11):
+                rc_wrong_clock = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(stub_cpp),
+                        "--nuxie-bin",
+                        str(wrong_clock_nuxie),
+                        "--scripts",
+                        str(scripts_dir),
+                    ]
+                )
+            self.assertEqual(rc_wrong_clock, 2)
+            self.assertIn("meta.clock='instructions'", stderr11.getvalue())
+
+            # 11. Single-report script whose description changes between passes
+            #     (`case A` on pass 1, `case B` on pass 2) is rejected as a mismatch.
+            drifting_desc_cpp = _write_executable(
+                root / "drifting_desc_cpp",
+                f"""#!{sys.executable}
+from pathlib import Path
+marker = Path({str(root / "drift_p1")!r})
+if not marker.exists():
+    marker.write_text("1", encoding="utf-8")
+    print("|><|case A|><|1.0||_||")
+else:
+    print("|><|case B|><|10.0||_||")
+""",
+            )
+            drift_json = root / "drift.json"
+            stdout4 = io.StringIO()
+            with contextlib.redirect_stdout(stdout4):
+                rc_drift = compare_cpp.main(
+                    [
+                        "--external-bin",
+                        str(drifting_desc_cpp),
+                        "--scripts",
+                        str(scripts_dir),
+                        "--runs",
+                        "2",
+                        "--cpp-only",
+                        "--cpp-json",
+                        str(drift_json),
+                    ]
+                )
+            self.assertEqual(rc_drift, 1)
+            drift_doc = json.loads(drift_json.read_text(encoding="utf-8"))
+            self.assertEqual(drift_doc["benches"]["case"]["status"], "error")
+            self.assertIn("bench set mismatch", drift_doc["benches"]["case"]["errors"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

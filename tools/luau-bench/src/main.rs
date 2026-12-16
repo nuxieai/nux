@@ -176,7 +176,7 @@ fn run(args: &[String]) -> Result<bool, String> {
     );
 
     let mut benches: BTreeMap<String, BenchResult> = BTreeMap::new();
-    let mut script_expected_ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut script_expected_reports: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut script_bench_ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut script_errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut passes = Vec::new();
@@ -197,6 +197,10 @@ fn run(args: &[String]) -> Result<bool, String> {
                         let pass_ids: Vec<String> =
                             found.iter().map(|(id, _)| id.clone()).collect();
                         let pass_id_set: BTreeSet<String> = pass_ids.iter().cloned().collect();
+                        let pass_report_set: BTreeSet<(String, String)> = found
+                            .iter()
+                            .map(|(id, report)| (id.clone(), report.description.clone()))
+                            .collect();
                         script_bench_ids
                             .entry(stem.clone())
                             .or_default()
@@ -208,13 +212,13 @@ fn run(args: &[String]) -> Result<bool, String> {
                                 .push(format!("pass {pass}: duplicate bench report id"));
                             continue;
                         }
-                        let expected = script_expected_ids
+                        let expected = script_expected_reports
                             .entry(stem.clone())
-                            .or_insert_with(|| pass_id_set.clone());
-                        if *expected != pass_id_set {
+                            .or_insert_with(|| pass_report_set.clone());
+                        if *expected != pass_report_set {
                             script_errors.entry(stem.clone()).or_default().push(format!(
                                 "pass {pass}: bench set mismatch (expected {:?}, got {:?})",
-                                expected, pass_id_set
+                                expected, pass_report_set
                             ));
                             continue;
                         }
