@@ -70,10 +70,10 @@ def parse_report(line: str) -> tuple[str, list[float]] | None:
     return (description, times_ms)
 
 
-def parse_script_reports(
+def parse_script_reports_with_descriptions(
     script: str, lines: list[str]
-) -> tuple[list[tuple[str, list[float]]], str | None]:
-    """Parse all report lines for `script`, rejecting any malformed/non-positive report."""
+) -> tuple[list[tuple[str, str, list[float]]], str | None]:
+    """Parse all report lines for `script`, retaining each raw description for consistency checks."""
     reports: list[tuple[str, list[float]]] = []
     for line in lines:
         if not _is_report_candidate(line):
@@ -85,8 +85,17 @@ def parse_script_reports(
     if not reports:
         return [], "no report line printed"
     if len(reports) == 1:
-        return [(script, reports[0][1])], None
-    return [(f"{script}/{desc}", times) for desc, times in reports], None
+        desc, times = reports[0]
+        return [(script, desc, times)], None
+    return [(f"{script}/{desc}", desc, times) for desc, times in reports], None
+
+
+def parse_script_reports(
+    script: str, lines: list[str]
+) -> tuple[list[tuple[str, list[float]]], str | None]:
+    """Parse all report lines for `script`, rejecting any malformed/non-positive report."""
+    parsed, err = parse_script_reports_with_descriptions(script, lines)
+    return [(bench_id, times) for bench_id, _, times in parsed], err
 
 
 def script_benches(script: str, lines: list[str]) -> list[tuple[str, list[float]]]:
@@ -194,7 +203,7 @@ def run_external_suite(
     extra = list(extra_args or [])
     env = _wall_env()
     benches: dict[str, dict[str, Any]] = {}
-    script_expected_ids: dict[str, set[str]] = {}
+    script_expected_reports: dict[str, set[tuple[str, str]]] = {}
     script_bench_ids: dict[str, set[str]] = {}
     script_errors: dict[str, list[str]] = {}
     passes: list[dict[str, Any]] = []
@@ -210,12 +219,13 @@ def run_external_suite(
                 script_errors.setdefault(stem, []).append(err)
                 continue
             assert lines is not None
-            parsed, parse_err = parse_script_reports(stem, lines)
+            parsed, parse_err = parse_script_reports_with_descriptions(stem, lines)
             if parse_err is not None:
                 script_errors.setdefault(stem, []).append(parse_err)
                 continue
-            pass_ids = [bench_id for bench_id, _ in parsed]
+            pass_ids = [bench_id for bench_id, _, _ in parsed]
             pass_id_set = set(pass_ids)
+            pass_report_set = {(bench_id, desc) for bench_id, desc, _ in parsed}
             seen = script_bench_ids.setdefault(stem, set())
             seen.update(pass_id_set)
             if len(pass_id_set) != len(pass_ids):
@@ -223,14 +233,14 @@ def run_external_suite(
                     f"pass {pass_num}: duplicate bench report id"
                 )
                 continue
-            expected = script_expected_ids.setdefault(stem, pass_id_set)
-            if pass_id_set != expected:
+            expected = script_expected_reports.setdefault(stem, pass_report_set)
+            if pass_report_set != expected:
                 script_errors.setdefault(stem, []).append(
                     f"pass {pass_num}: bench set mismatch "
-                    f"(expected {sorted(expected)}, got {sorted(pass_id_set)})"
+                    f"(expected {sorted(expected)}, got {sorted(pass_report_set)})"
                 )
                 continue
-            for bench_id, times_ms in parsed:
+            for bench_id, _, times_ms in parsed:
                 entry = benches.setdefault(
                     bench_id, {"pass_medians_ms": [], "errors": []}
                 )
@@ -562,6 +572,17 @@ def run_nuxie_live(
         raise RuntimeError(
             f"nuxie runner exited with status {proc.returncode} and wrote unexpected JSON shape"
         )
+    doc_runs = doc.get("runs")
+    if isinstance(doc_runs, bool) or not isinstance(doc_runs, int) or doc_runs != runs:
+        raise RuntimeError(
+            f"nuxie runner reported runs={doc_runs!r}, expected {runs}"
+        )
+    meta = doc.get("meta")
+    if not isinstance(meta, dict) or meta.get("clock") != "wall":
+        clock = meta.get("clock") if isinstance(meta, dict) else None
+        raise RuntimeError(
+            f"nuxie runner reported meta.clock={clock!r}, expected 'wall'"
+        )
     if json_out is not None:
         try:
             json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -569,6 +590,15 @@ def run_nuxie_live(
         except OSError as exc:
             raise RuntimeError(f"failed to write --nuxie-json {json_out}: {exc}") from exc
     return doc, proc.returncode
+
+
+def _paths_alias(a: Path, b: Path) -> bool:
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        return a.exists() and b.exists() and a.samefile(b)
+    except OSError:
+        return False
 
 
 def _validate_executable(path: Path, label: str) -> str | None:
@@ -698,34 +728,26 @@ def main(argv: list[str] | None = None) -> int:
     if err := _validate_executable(external_bin, "--external-bin"):
         print(f"compare_cpp: {err}", file=sys.stderr)
         return 2
-    resolved_cpp_json = args.cpp_json.resolve() if args.cpp_json is not None else None
-    resolved_nuxie_in = (
-        args.nuxie_json_in.resolve()
-        if (not args.cpp_only and args.nuxie_json_in is not None)
-        else None
-    )
-    resolved_nuxie_out = (
-        args.nuxie_json.resolve()
-        if (not args.cpp_only and args.nuxie_json_in is None and args.nuxie_json is not None)
-        else None
-    )
     if (
-        resolved_cpp_json is not None
-        and resolved_nuxie_in is not None
-        and resolved_cpp_json == resolved_nuxie_in
+        args.cpp_json is not None
+        and not args.cpp_only
+        and args.nuxie_json_in is not None
+        and _paths_alias(args.cpp_json, args.nuxie_json_in)
     ):
         print(
-            f"compare_cpp: --cpp-json must not alias --nuxie-json-in ({resolved_cpp_json})",
+            f"compare_cpp: --cpp-json must not alias --nuxie-json-in ({args.cpp_json})",
             file=sys.stderr,
         )
         return 2
     if (
-        resolved_cpp_json is not None
-        and resolved_nuxie_out is not None
-        and resolved_cpp_json == resolved_nuxie_out
+        args.cpp_json is not None
+        and not args.cpp_only
+        and args.nuxie_json_in is None
+        and args.nuxie_json is not None
+        and _paths_alias(args.cpp_json, args.nuxie_json)
     ):
         print(
-            f"compare_cpp: --cpp-json must not alias --nuxie-json ({resolved_cpp_json})",
+            f"compare_cpp: --cpp-json must not alias --nuxie-json ({args.cpp_json})",
             file=sys.stderr,
         )
         return 2
