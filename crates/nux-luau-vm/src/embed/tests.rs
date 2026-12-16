@@ -1281,8 +1281,8 @@ fn weak_kv_table_string_slot_reuse_compares_full_str_id() -> TestResult {
     }
 
     // Same check when the entry was explicitly cleared to `nil` before GC
-    // (`Table::trace` skips weak-kv tables, so `clear_entries` must still mark
-    // nil-valued nodes dead and lookups must compare full `StrId`).
+    // (`Table::trace` skips weak-kv tables to preserve C++ reusable-node order,
+    // so string lookups must compare full `StrId` rather than arena index alone).
     let t2 = vm.create_table()?;
     t2.set_metatable(&mut vm, Some(&mt))?;
     {
@@ -2925,6 +2925,20 @@ fn fast_native_calls_enforce_max_stack_slots_and_protected_results() -> TestResu
             err.as_ref()
                 .is_err_and(|e| e.to_string().contains("not enough memory")),
             "table.concat must check separator limit before validating next element",
+        )?;
+
+        // Speculative scratch-buffer check must not trip `memory_exhausted()`
+        // when `table.concat({""})` returns an already-interned empty string
+        // under blocked allocations.
+        let t_empty = vm.create_table()?;
+        t_empty.set(&mut vm, 1i64, "")?;
+        vm.clear_memory_exhausted();
+        vm.core.heap.set_blocked(true);
+        let empty_out: crate::LuaString = concat_fn.call(&mut vm, &t_empty)?;
+        vm.core.heap.set_blocked(false);
+        check(
+            empty_out.as_bytes(&vm)?.is_empty() && !vm.memory_exhausted(),
+            "table.concat({\"\"}) under blocked alloc must not trip memory_exhausted",
         )?;
     }
 
