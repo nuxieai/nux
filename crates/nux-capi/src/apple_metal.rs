@@ -1953,11 +1953,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     .filter(|s| s.is_finite() && *s > 0.0)
                     .unwrap_or(1.0);
                 let _ = engine.player.set_pixel_ratio(pixel_ratio);
-                needs_pixel_ratio_step = engine
-                    .player
-                    .scene
-                    .scene3d
-                    .has_pending_pixel_ratio_resize(&engine.player.scene.tree);
+                needs_pixel_ratio_step = engine.player.has_pending_pixel_ratio_resize();
                 session.record_ore_replay_marker();
                 let mut recording = session.make_screen_renderer(0);
                 recording.save();

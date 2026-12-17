@@ -5918,7 +5918,11 @@ impl Scene {
         // Record any Scene3D/canvas events emitted during pointer/wheel/init/resize
         // BEFORE motions advance so ordered reports preserve chronological order.
         self.drain_scene3d_events_ordered();
-        let script = self.scripts.advance(dt, &self.tree);
+        let script = if run_scene3d_advance {
+            self.scripts.advance(dt, &self.tree)
+        } else {
+            self.scripts.settled_advance_stats(&self.tree)
+        };
         self.drain_scene3d_events_ordered();
         let mut shader = self.shaders.advance(dt, self.reduce_motion, &self.tree);
         let mut model3d = self.models.advance(dt, &self.tree);

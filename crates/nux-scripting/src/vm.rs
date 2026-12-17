@@ -1705,6 +1705,7 @@ struct InstantiateScriptOptions<'a> {
     context_source_value: Option<ScriptedContextSource>,
     explicit_context_present: Option<bool>,
     host: Option<&'a mut dyn ScriptHost>,
+    initial_size: (f32, f32),
 }
 
 impl LuaScriptInstance {
@@ -2394,12 +2395,30 @@ impl ScriptVm {
         host: &mut dyn ScriptHost,
         factory: &mut dyn RenderFactory,
     ) -> std::result::Result<Box<dyn ScriptInstance>, ScriptError> {
-        self.instantiate_registered_script_with_factory_and_context(
+        self.instantiate_registered_script_with_factory_and_size(program, host, factory, 0.0, 0.0)
+    }
+
+    /// Invoke a registered protocol generator with initial logical box dimensions
+    /// already populated on `context:size()` before the factory runs.
+    pub fn instantiate_registered_script_with_factory_and_size(
+        &self,
+        program: &ScriptProgram,
+        _host: &mut dyn ScriptHost,
+        factory: &mut dyn RenderFactory,
+        width: f32,
+        height: f32,
+    ) -> std::result::Result<Box<dyn ScriptInstance>, ScriptError> {
+        self.instantiate_registered_script_with_optional_factory_and_context(
             program,
-            host,
-            factory,
-            self.default_context_view_model.clone(),
-            self.default_context_parent_view_models.clone(),
+            InstantiateScriptOptions {
+                factory: Some(factory),
+                context_view_model_value: self.default_context_view_model.clone(),
+                context_parent_view_models: self.default_context_parent_view_models.clone(),
+                context_source_value: None,
+                explicit_context_present: None,
+                host: None,
+                initial_size: (width, height),
+            },
         )
     }
 
@@ -2428,6 +2447,7 @@ impl ScriptVm {
                 context_source_value: None,
                 explicit_context_present: None,
                 host: None,
+                initial_size: (0.0, 0.0),
             },
         )
     }
@@ -2548,6 +2568,7 @@ impl ScriptVm {
                 context_source_value: None,
                 explicit_context_present: None,
                 host: None,
+                initial_size: (0.0, 0.0),
             },
         )
     }
@@ -2569,6 +2590,7 @@ impl ScriptVm {
                 context_source_value: None,
                 explicit_context_present: None,
                 host: None,
+                initial_size: (0.0, 0.0),
             },
         )
     }
@@ -2585,6 +2607,7 @@ impl ScriptVm {
             context_source_value,
             explicit_context_present,
             host,
+            initial_size,
         } = options;
         let bindings = self.renderer_bindings.clone();
         let context_alive = Rc::new(Cell::new(true));
@@ -2616,6 +2639,9 @@ impl ScriptVm {
                 ),
             )
             .map_err(|error| self.script_error(error))?;
+            if let Ok(ctx_ref) = context.borrow::<ScriptedContext>() {
+                ctx_ref.logical_size().set(initial_size);
+            }
             self.reset_execution_budget();
             let _property_owner = ScriptViewModelFrameContext::for_lua(&self.lua).enter_owner(
                 context
@@ -3908,6 +3934,7 @@ impl RuntimeScriptingVm for ScriptVm {
                 context_source_value: context_source,
                 explicit_context_present: Some(context_present),
                 host: Some(host),
+                initial_size: (0.0, 0.0),
             },
         )
     }
