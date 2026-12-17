@@ -71,6 +71,9 @@ fn drive_riv(data: &[u8], pointer_events: &[EnginePointerEvent]) -> Option<()> {
 
 fn apply_pointer_event(scene: &mut nux_engine::Scene, event: EnginePointerEvent) {
     match event {
+        EnginePointerEvent::Modifiers(flags) => {
+            scene.set_pointer_modifiers(flags);
+        }
         EnginePointerEvent::Down { x, y, pointer_id } => {
             let _ = scene.pointer_down_with_id(x, y, pointer_id);
         }

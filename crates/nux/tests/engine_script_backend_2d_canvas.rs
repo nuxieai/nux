@@ -677,6 +677,15 @@ return function(context)
                 .. (ev.meta and "M" or "")
             context:emit("mods", flags .. ":" .. tostring(mask))
         end,
+        pointerWheel = function(self, ev)
+            ev:hit()
+            local mask = ev.modifiers or 0
+            local flags = (ev.shift and "S" or "")
+                .. (ev.ctrl and "C" or "")
+                .. (ev.alt and "A" or "")
+                .. (ev.meta and "M" or "")
+            context:emit("mods", "W:" .. flags .. ":" .. tostring(mask))
+        end,
         draw = function(self, renderer) end,
     }
 end
@@ -819,4 +828,31 @@ end
         })
         .collect();
     assert_eq!(emitted_ctrl, vec![format!("C:{POINTER_MOD_CTRL}")]);
+
+    let wheel_mods = POINTER_MOD_CTRL | POINTER_MOD_SHIFT;
+    let out_wheel = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![
+                EnginePointerEvent::Modifiers(wheel_mods),
+                EnginePointerEvent::Wheel {
+                    x: 40.0,
+                    y: 40.0,
+                    dx: 0.0,
+                    dy: -12.0,
+                },
+            ],
+            ..EngineStepInput::default()
+        })
+        .expect("wheel with modifiers");
+    let emitted_wheel: Vec<String> = out_wheel
+        .script_events
+        .iter()
+        .filter(|e| e.name == "mods")
+        .filter_map(|e| match &e.payload {
+            ScriptEventPayload::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(emitted_wheel, vec![format!("W:SC:{wheel_mods}")]);
 }
