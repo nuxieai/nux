@@ -1144,7 +1144,10 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
     }
 
     fn advance(&mut self, seconds: f32) -> std::result::Result<bool, ScriptError> {
-        Ok(self.scene.borrow_mut().advance(seconds).owes_time)
+        let dpr = self.host.borrow().pixel_ratio();
+        let mut scene = self.scene.borrow_mut();
+        scene.set_pixel_ratio(dpr);
+        Ok(scene.advance(seconds).owes_time)
     }
 
     fn draw(
