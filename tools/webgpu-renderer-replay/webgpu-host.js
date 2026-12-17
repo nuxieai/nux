@@ -13,6 +13,7 @@ let nextPreparedSessionId = 1;
 // release, and destroys the device only when the pool's last session closes.
 const sharedPools = new Map();
 const sharedPoolPending = new Map();
+const surfaceContextOwners = new WeakMap();
 
 async function requestAdapterAndDevice() {
   if (!navigator.gpu) {
@@ -60,11 +61,12 @@ function createSharedPool(poolKey) {
     return pool;
   })();
   sharedPoolPending.set(poolKey, pending);
-  void pending.finally(() => {
+  const clearPending = () => {
     if (sharedPoolPending.get(poolKey) === pending) {
       sharedPoolPending.delete(poolKey);
     }
-  });
+  };
+  pending.then(clearPending, clearPending);
   return pending;
 }
 
@@ -252,10 +254,16 @@ export function releaseWebGpu(sessionId) {
   const pendingIndex = pendingPreparedSessionIds.indexOf(sessionId);
   if (pendingIndex >= 0) pendingPreparedSessionIds.splice(pendingIndex, 1);
   session.surfaceTexture = undefined;
-  try {
-    session.surfaceContext?.unconfigure?.();
-  } catch {
-    // Ignore context teardown errors on detached canvases.
+  if (
+    session.surfaceContext &&
+    surfaceContextOwners.get(session.surfaceContext) === sessionId
+  ) {
+    surfaceContextOwners.delete(session.surfaceContext);
+    try {
+      session.surfaceContext.unconfigure?.();
+    } catch {
+      // Ignore context teardown errors on detached canvases.
+    }
   }
   session.surfaceContext = undefined;
   session.lossWaiters.clear();
@@ -803,6 +811,7 @@ export function createWebGpuImports(getWasm) {
       const context = canvas?.getContext("webgpu");
       if (context && session) {
         session.surfaceContext = context;
+        surfaceContextOwners.set(context, session.id);
       }
       return context ? addObject(context, { canvas, session }) : 0;
     },

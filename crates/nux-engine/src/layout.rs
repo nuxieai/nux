@@ -702,6 +702,32 @@ impl LayoutTable {
         None
     }
 
+    /// Cumulative `:hover` opacity multiplier along `node` and its hovered box ancestors
+    /// (excluding boxes currently in an active press look).
+    pub fn effective_hover_opacity(&self, tree: &TreeTable, node: NodeIdx) -> f32 {
+        if !self.has_hover_looks {
+            return 1.0;
+        }
+        let mut mul = 1.0f32;
+        let mut cur = node;
+        while cur.is_some() {
+            if !tree.is_idx_alive(cur) {
+                break;
+            }
+            if tree.kind(cur).is_layout_box() {
+                let bid = BoxId(tree.payload(cur));
+                if self.is_hovered(bid)
+                    && self.press_amount(bid) == 0.0
+                    && let Some(ho) = self.hover_opacity(bid)
+                {
+                    mul *= ho;
+                }
+            }
+            cur = tree.parent(cur);
+        }
+        mul.clamp(0.0, 1.0)
+    }
+
     /// CSS padding box (`border_box` inset by `solved_border`) in box-local coordinates.
     #[inline]
     pub fn box_padding_box(&self, id: BoxId) -> Aabb {

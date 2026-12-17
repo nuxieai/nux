@@ -88,6 +88,9 @@ fn apply_pointer_event(scene: &mut nux_engine::Scene, event: EnginePointerEvent)
         EnginePointerEvent::Cancel { pointer_id } => {
             let _ = scene.pointer_cancel_with_id(pointer_id);
         }
+        EnginePointerEvent::Leave { pointer_id } => {
+            let _ = scene.pointer_leave_with_id(pointer_id);
+        }
         EnginePointerEvent::UpWithIdle {
             x,
             y,
