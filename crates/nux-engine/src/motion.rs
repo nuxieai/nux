@@ -70,6 +70,7 @@ pub const PROP_TRANSITION_IS_HOLD: u16 = 60023;
 /// Schema property keys for animations & keyframes.
 pub const PROP_KEYED_OBJECT_ID: u16 = 51;
 pub const PROP_KEYED_PROPERTY_KEY: u16 = 53;
+pub const PROP_ANIM_NAME: u16 = 55;
 pub const PROP_ANIM_FPS: u16 = 56;
 pub const PROP_ANIM_DURATION: u16 = 57;
 pub const PROP_ANIM_SPEED: u16 = 58;
@@ -271,6 +272,7 @@ pub struct StateChangeReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveStateMachineState {
     pub motion_id: CommandId,
+    pub machine_name: String,
     pub layer_index: usize,
     pub layer_name: String,
     pub state_index: usize,
@@ -594,6 +596,7 @@ struct SmLayerDef {
 }
 
 struct StateMachineDef {
+    name: String,
     inputs: Vec<SmInputDef>,
     layers: Vec<usize>,
     /// Map from `CommandId` of a child animation definition to `AnimationDef` index.
@@ -1551,9 +1554,14 @@ impl MotionTable {
             if !playing.alive || playing.asleep {
                 continue;
             }
-            let PlayingKind::StateMachine { layers, .. } = &playing.kind else {
+            let PlayingKind::StateMachine { def_idx, layers, .. } = &playing.kind else {
                 continue;
             };
+            let machine_name = self
+                .state_machines
+                .get(*def_idx)
+                .map(|sm| sm.name.clone())
+                .unwrap_or_default();
             for (layer_index, layer_rt) in layers.iter().enumerate() {
                 let Some(cur_sid) = layer_rt.current_state else {
                     continue;
@@ -1587,6 +1595,7 @@ impl MotionTable {
                 };
                 out.push(ActiveStateMachineState {
                     motion_id: playing.motion_id,
+                    machine_name: machine_name.clone(),
                     layer_index,
                     layer_name: layer_def.name.clone(),
                     state_index: cur_sid,
@@ -1784,6 +1793,7 @@ impl MotionTable {
             MotionPart::StateMachine => {
                 let idx = self.state_machines.len();
                 self.state_machines.push(StateMachineDef {
+                    name: String::new(),
                     inputs: Vec::new(),
                     layers: Vec::new(),
                     compiled: false,
@@ -2223,6 +2233,19 @@ impl MotionTable {
                 }
                 true
             }
+            DefHandle::StateMachine(sm_idx) => {
+                let Some(sm) = self.state_machines.get_mut(sm_idx) else {
+                    return false;
+                };
+                match (property, value) {
+                    (PROP_ANIM_NAME | PROP_SM_COMPONENT_NAME, BorrowedValue::Text(s)) => {
+                        sm.name.clear();
+                        sm.name.push_str(s);
+                        true
+                    }
+                    _ => false,
+                }
+            }
             DefHandle::SmInput { sm_idx, input_idx } => {
                 let Some(inp) = self
                     .state_machines
@@ -2572,7 +2595,6 @@ impl MotionTable {
                     _ => false,
                 }
             }
-            _ => false,
         }
     }
 
@@ -5397,6 +5419,11 @@ mod tests {
         assert!(table.create_part(1, MotionPart::Animation, None));
         assert!(table.create_part(2, MotionPart::Animation, None));
         assert!(table.create_part(10, MotionPart::StateMachine, None));
+        assert!(table.set_part_property(
+            10,
+            PROP_ANIM_NAME,
+            BorrowedValue::Text("Card::animator")
+        ));
         assert!(table.create_part(11, MotionPart::SmLayer, Some(10)));
         assert!(table.set_part_property(
             11,
@@ -5430,6 +5457,7 @@ mod tests {
         let active = table.active_state_machine_states();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].motion_id, 100);
+        assert_eq!(active[0].machine_name, "Card::animator");
         assert_eq!(active[0].layer_index, 0);
         assert_eq!(active[0].layer_name, "main");
         assert_eq!(active[0].authored_state_index, Some(1));

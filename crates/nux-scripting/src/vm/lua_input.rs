@@ -36,6 +36,7 @@ fn ensure_scroll_event_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error
             ("y", |e| f64::from(e.position.y)),
             ("dx", |e| f64::from(e.event.delta.x)),
             ("dy", |e| f64::from(e.event.delta.y)),
+            ("modifiers", |e| f64::from(e.modifiers)),
             ("timeStamp", |e| f64::from(e.timestamp)),
         ],
     )?;
@@ -47,6 +48,7 @@ pub(super) struct ScriptedScrollEvent {
     pub id: i32,
     pub position: Vec2D,
     pub event: ScrollEvent,
+    pub modifiers: u8,
     pub timestamp: f32,
     hit_result: ScriptedPointerHitResultHandle,
 }
@@ -58,6 +60,7 @@ pub(super) fn scroll_event_argument(
     y: f32,
     event: ScrollEvent,
     timestamp: f32,
+    modifiers: u8,
 ) -> Result<(AnyUserData, ScriptedPointerHitResultHandle)> {
     lua.with_vm(|vm| ensure_scroll_event_tag(vm).map_err(Error::from))?;
     let hit_result = Rc::new(Cell::new(ScriptedPointerHitResult::None));
@@ -66,6 +69,7 @@ pub(super) fn scroll_event_argument(
             id,
             position: Vec2D::new(x, y),
             event,
+            modifiers,
             timestamp,
             hit_result: hit_result.clone(),
         },
@@ -156,6 +160,36 @@ fn scroll_event_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
             let ts = event.timestamp;
             drop(event);
             ctx.push(f64::from(ts))?;
+            Ok(1)
+        }
+        b"modifiers" => {
+            let mods = event.modifiers;
+            drop(event);
+            ctx.push(f64::from(mods))?;
+            Ok(1)
+        }
+        b"shift" => {
+            let mods = event.modifiers;
+            drop(event);
+            ctx.push((mods & 1) != 0)?;
+            Ok(1)
+        }
+        b"ctrl" => {
+            let mods = event.modifiers;
+            drop(event);
+            ctx.push((mods & 2) != 0)?;
+            Ok(1)
+        }
+        b"alt" => {
+            let mods = event.modifiers;
+            drop(event);
+            ctx.push((mods & 4) != 0)?;
+            Ok(1)
+        }
+        b"meta" => {
+            let mods = event.modifiers;
+            drop(event);
+            ctx.push((mods & 8) != 0)?;
             Ok(1)
         }
         _ => {

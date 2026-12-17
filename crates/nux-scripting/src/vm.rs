@@ -4351,9 +4351,16 @@ impl ScriptInstance for LuaScriptInstance {
             return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
         };
         let lua = table.lua();
-        let (argument, hit_result) =
-            lua_input::scroll_event_argument(&lua, pointer_id, local_x, local_y, event, timestamp)
-                .map_err(|error| self.script_error(error))?;
+        let (argument, hit_result) = lua_input::scroll_event_argument(
+            &lua,
+            pointer_id,
+            local_x,
+            local_y,
+            event,
+            timestamp,
+            self.pointer_modifiers,
+        )
+        .map_err(|error| self.script_error(error))?;
         let _property_owner = self.enter_property_owner(&lua);
         let call_result = function.protected_call::<Value>((table, argument.clone()));
         let mut hit = match hit_result.get() {
