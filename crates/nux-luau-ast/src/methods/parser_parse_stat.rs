@@ -1,6 +1,6 @@
+use crate::arena::AstSlice;
 use crate::functions::get_identifier::get_identifier;
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_binary::AstExprBinaryOp;
 use crate::records::ast_expr_call::AstExprCall;
@@ -34,7 +34,7 @@ impl Parser<'_, '_> {
             return self.parse_compound_assignment(expr, op);
         }
 
-        let ident = get_identifier(expr);
+        let ident = get_identifier(&self.arena, expr);
 
         if self.lexer.names().eq_str(ident, "type") {
             return self.parse_type_alias(&unsafe { (*expr).base.location }, false, unsafe {
@@ -63,10 +63,7 @@ impl Parser<'_, '_> {
                     return self.parse_export_value(
                         &unsafe { (*expr).base.location },
                         unsafe { (*expr).base.location.begin },
-                        &AstArray {
-                            data: core::ptr::null_mut(),
-                            size: 0,
-                        },
+                        AstSlice::EMPTY,
                         None,
                     );
                 } else if current.r#type == Type::Name
@@ -112,23 +109,14 @@ impl Parser<'_, '_> {
             return self.parse_local(
                 unsafe { (*expr).base.location },
                 unsafe { (*expr).base.location.begin },
-                &AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
+                AstSlice::EMPTY,
                 true,
                 None,
             );
         }
 
         if self.options.allow_declaration_syntax && self.lexer.names().eq_str(ident, "declare") {
-            return self.parse_declaration(
-                &unsafe { (*expr).base.location },
-                &AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
-            );
+            return self.parse_declaration(&unsafe { (*expr).base.location }, AstSlice::EMPTY);
         }
 
         if start
@@ -159,25 +147,12 @@ impl Parser<'_, '_> {
             Type::ReservedDo => self.parse_do(),
             Type::ReservedFor => self.parse_for(),
             Type::ReservedRepeat => self.parse_repeat(),
-            Type::ReservedFunction => Ok(self.parse_function_stat(
-                &AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
-                None,
-            )? as *mut AstStat),
+            Type::ReservedFunction => {
+                Ok(self.parse_function_stat(AstSlice::EMPTY, None)? as *mut AstStat)
+            }
             Type::ReservedLocal => {
                 let start = self.lexer.current().location;
-                self.parse_local(
-                    start,
-                    start.begin,
-                    &AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
-                    false,
-                    None,
-                )
+                self.parse_local(start, start.begin, AstSlice::EMPTY, false, None)
             }
             Type::ReservedReturn => self.parse_return(),
             Type::ReservedBreak => self.parser_parse_break(),

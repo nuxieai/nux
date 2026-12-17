@@ -1,6 +1,7 @@
 use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
 use crate::records::undefined_local_visitor::UndefinedLocalVisitor;
+use nux_luau_ast::arena::LocalId;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_stat::AstStat;
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
@@ -16,12 +17,11 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         body: *mut AstStatBlock,
         start: usize,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
+        let arena = self.arena;
         let mut visitor = UndefinedLocalVisitor {
             self_: self,
-            undef: core::ptr::null_mut(),
-            locals: nux_luau_common::records::dense_hash_set::DenseHashSet::new(
-                core::ptr::null_mut(),
-            ),
+            undef: LocalId::NONE,
+            locals: nux_luau_common::records::dense_hash_set::DenseHashSet::new(LocalId::NONE),
         };
 
         unsafe {
@@ -30,7 +30,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 let stat = *body_ref.body.data.add(i);
                 let local_stat = rtti::ast_node_as::<AstStatLocal>(stat as *mut _);
                 if !local_stat.is_null() {
-                    for &var in (*local_stat).vars.iter() {
+                    for &var in arena.locals((*local_stat).vars) {
                         visitor.locals.insert(var);
                     }
                 } else {
@@ -41,10 +41,11 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 }
             }
 
-            nux_luau_ast::visit::ast_expr_visit(condition, &mut visitor);
+            nux_luau_ast::visit::ast_expr_visit(arena, condition, &mut visitor);
 
-            if !visitor.undef.is_null() {
-                let undef_name = (*visitor.undef).name;
+            let undef = visitor.undef;
+            if let Some(undef_local) = self.local(undef) {
+                let undef_name = undef_local.name;
                 let cont_line = (*cont).base.location.begin.line.saturating_add(1);
                 let cond_loc = (*condition).base.location;
                 let undef_str = self.names.as_str_lossy(undef_name).into_owned();

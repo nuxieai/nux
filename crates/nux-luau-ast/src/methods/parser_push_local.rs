@@ -1,10 +1,11 @@
+use crate::arena::LocalId;
 use crate::records::ast_local::AstLocal;
 use crate::records::binding::Binding;
 use crate::records::parser::Parser;
 
 impl Parser<'_, '_> {
     #[allow(non_snake_case)]
-    pub fn push_local(&mut self, binding: &Binding) -> *mut AstLocal {
+    pub fn push_local(&mut self, binding: &Binding) -> LocalId {
         let name = binding.name;
 
         // C++: `AstLocal*& local = local_map[name.name];` — operator[] inserts a
@@ -14,7 +15,7 @@ impl Parser<'_, '_> {
             .local_map
             .get_or_insert(name.name)
             .copied()
-            .unwrap_or(core::ptr::null_mut());
+            .unwrap_or(LocalId::NONE);
 
         let function_depth = self.function_stack.len().saturating_sub(1);
         let loop_depth = self.current_loop_depth() as usize;
@@ -30,8 +31,7 @@ impl Parser<'_, '_> {
             annotation: binding.annotation,
         };
 
-        // Safety: self.allocator is a raw pointer to the arena Allocator.
-        let local = self.alloc(new_local);
+        let local = self.arena.alloc_local(new_local);
 
         self.local_map.set(name.name, local);
         self.local_stack.push(local);

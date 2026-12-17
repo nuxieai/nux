@@ -1,10 +1,10 @@
 # unsafe sites per crate: lines matching `unsafe (fn|\{|impl|extern)` in *.rs files
 # under the crate folder. Checked by tools/ratchets/unsafe-count.sh (make ratchet-unsafe).
 # Counts may only go down; regenerate with tools/ratchets/unsafe-count.sh --update.
-crates/nux-luau-ast 280
+crates/nux-luau-ast 258
 crates/nux-luau-bytecode 0
 crates/nux-luau-common 4
-crates/nux-luau-compiler 245
+crates/nux-luau-compiler 225
 crates/nux-luau-vm 0
 crates/nux-project-data-scripting 0
 crates/nux-script-signature 4

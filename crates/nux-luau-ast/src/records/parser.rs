@@ -1,3 +1,4 @@
+use crate::arena::{AstArena, AttrId, LocalId};
 use crate::cst::{
     CstAttrList, CstExprFunction, CstExprTableItem, CstNodeMap, CstTypeInstantiation,
     CstTypeTableItem,
@@ -56,6 +57,7 @@ pub struct Parser<'src, 'names> {
     pub(crate) options: ParseOptions,
     pub(crate) lexer: Lexer<'src, 'names>,
     pub(crate) allocator: *mut Allocator,
+    pub(crate) arena: AstArena,
     pub(crate) comment_locations: Vec<Comment>,
     pub(crate) hotcomments: Vec<HotComment>,
     pub(crate) lexemes: Vec<Lexeme>,
@@ -68,15 +70,15 @@ pub struct Parser<'src, 'names> {
     pub(crate) end_mismatch_suspect: Option<MatchLexeme>,
     pub(crate) function_stack: Vec<Function>,
     pub(crate) type_function_depth: usize,
-    pub(crate) local_map: DenseHashMap<AstName, *mut AstLocal>,
-    pub(crate) local_stack: Vec<*mut AstLocal>,
+    pub(crate) local_map: DenseHashMap<AstName, LocalId>,
+    pub(crate) local_stack: Vec<LocalId>,
     pub(crate) classes_within_module:
         DenseHashMap<AstName, *mut crate::records::ast_stat_class::AstStatClass>,
     pub(crate) parse_errors: Vec<ParseError>,
     pub(crate) match_recovery_stop_on_token: Vec<u32>,
     pub(crate) declared_export_bindings: DenseHashMap<AstName, Location>,
     pub(crate) has_module_return: bool,
-    pub(crate) scratch_attr: Vec<*mut AstAttr>,
+    pub(crate) scratch_attr: Vec<AttrId>,
     pub(crate) scratch_stat: Vec<*mut AstStat>,
     pub(crate) scratch_string: Vec<AstArray<core::ffi::c_char>>,
     pub(crate) scratch_string_2: Vec<Box<[u8]>>,
@@ -85,7 +87,7 @@ pub struct Parser<'src, 'names> {
     pub(crate) scratch_name: Vec<AstName>,
     pub(crate) scratch_pack_name: Vec<AstName>,
     pub(crate) scratch_binding: Vec<Binding>,
-    pub(crate) scratch_local: Vec<*mut AstLocal>,
+    pub(crate) scratch_local: Vec<LocalId>,
     pub(crate) scratch_table_type_props: Vec<crate::records::ast_table_prop::AstTableProp>,
     pub(crate) scratch_cst_table_type_props: Vec<CstTypeTableItem>,
     pub(crate) scratch_type: Vec<*mut AstType>,
@@ -108,19 +110,10 @@ pub struct Parser<'src, 'names> {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Local {
-    pub(crate) local: *mut AstLocal,
+    pub(crate) local: LocalId,
     pub(crate) offset: u32,
-}
-
-impl Default for Local {
-    fn default() -> Self {
-        Self {
-            local: core::ptr::null_mut(),
-            offset: 0,
-        }
-    }
 }
 
 impl Parser<'_, '_> {

@@ -2,7 +2,7 @@
 #[derive(Debug)]
 pub struct AstStatLocalFunction {
     pub base: crate::records::ast_stat::AstStat,
-    pub name: *mut crate::records::ast_local::AstLocal,
+    pub name: crate::arena::LocalId,
     pub func: *mut crate::records::ast_expr_function::AstExprFunction,
     pub is_const: bool,
     /// Position of the `const` keyword; `Position::missing()` when `is_const` is false.

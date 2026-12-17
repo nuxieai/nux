@@ -1,6 +1,5 @@
+use crate::arena::{AstSlice, AttrId};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_local::AstStatLocal;
@@ -31,15 +30,20 @@ impl Parser<'_, '_> {
             crate::rtti::ast_node_as::<AstStatLocal>(stat as *mut crate::records::ast_node::AstNode)
         };
         if !local_stat.is_null() {
-            unsafe {
+            let vars = unsafe {
                 (*local_stat).is_exported = true;
-            }
-
-            let vars = unsafe { (*local_stat).vars };
-            for i in 0..vars.size {
-                let (local, local_name, local_loc) = unsafe {
-                    let local = *vars.data.add(i);
-                    (local, (*local).name, (*local).location)
+                (*local_stat).vars
+            };
+            for i in 0..vars.len() {
+                let Some(&local_id) = self.arena.locals(vars).get(i) else {
+                    continue;
+                };
+                let Some((local_name, local_loc)) = self
+                    .arena
+                    .local(local_id)
+                    .map(|local| (local.name, local.location))
+                else {
+                    continue;
                 };
                 if !self.check_duplicate_export_value(local_name, local_loc) {
                     let dup_name = self.lexer.names().as_str_lossy(local_name).into_owned();
@@ -50,8 +54,8 @@ impl Parser<'_, '_> {
                     continue;
                 }
 
-                unsafe {
-                    (*local).is_exported = true;
+                if let Some(local) = self.arena.local_mut(local_id) {
+                    local.is_exported = true;
                 }
             }
 
@@ -72,7 +76,7 @@ impl Parser<'_, '_> {
         &mut self,
         start: &Location,
         keyword_position: Position,
-        attributes: &AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
         cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
     ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         if self.function_stack.len() != 1 || self.recursion_counter != 1 {
@@ -89,7 +93,7 @@ impl Parser<'_, '_> {
             )?;
         }
 
-        if attributes.size != 0 && self.lexer.current().r#type != Type::ReservedFunction {
+        if !attributes.is_empty() && self.lexer.current().r#type != Type::ReservedFunction {
             let loc = self.lexer.current().location;
             let current_str = self
                 .lexer
@@ -115,25 +119,13 @@ impl Parser<'_, '_> {
                 return self.parse_local(
                     *start,
                     local_keyword_location.begin,
-                    &AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
+                    AstSlice::EMPTY,
                     true,
                     None,
                 );
             }
 
-            let stat = self.parse_local(
-                *start,
-                keyword_position,
-                &AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
-                false,
-                None,
-            )?;
+            let stat = self.parse_local(*start, keyword_position, AstSlice::EMPTY, false, None)?;
             return self.export_local_stat_value(stat, local_keyword_location);
         } else if self.lexer.current().r#type == Type::ReservedFunction {
             let func_stat =
@@ -145,23 +137,28 @@ impl Parser<'_, '_> {
                 return Ok(func_stat);
             }
 
-            let (name, fn_name, fn_loc) = unsafe {
+            let name = unsafe {
                 let func =
                     func_stat as *mut crate::records::ast_stat_local_function::AstStatLocalFunction;
-                let name = (*func).name;
-                (name, (*name).name, (*name).location)
+                (*func).name
             };
-            if !self.check_duplicate_export_value(fn_name, fn_loc) {
-                let dup_name = self.lexer.names().as_str_lossy(fn_name).into_owned();
-                self.report_location_c_char_item(
-                    fn_loc,
-                    format_args!("Duplicate exported identifier '{}'", dup_name),
-                )?;
+            if let Some((fn_name, fn_loc)) = self
+                .arena
+                .local(name)
+                .map(|local| (local.name, local.location))
+            {
+                if !self.check_duplicate_export_value(fn_name, fn_loc) {
+                    let dup_name = self.lexer.names().as_str_lossy(fn_name).into_owned();
+                    self.report_location_c_char_item(
+                        fn_loc,
+                        format_args!("Duplicate exported identifier '{}'", dup_name),
+                    )?;
+                }
             }
 
-            unsafe {
-                (*name).is_exported = true;
-                (*name).is_const = true;
+            if let Some(local) = self.arena.local_mut(name) {
+                local.is_exported = true;
+                local.is_const = true;
             }
             func_stat
         } else if self.lexer.current().r#type == Type::Name
@@ -181,10 +178,7 @@ impl Parser<'_, '_> {
                 return self.parse_local(
                     *start,
                     const_keyword_location.begin,
-                    &AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
+                    AstSlice::EMPTY,
                     true,
                     None,
                 );
@@ -193,10 +187,7 @@ impl Parser<'_, '_> {
             let stat = self.parse_local(
                 *start,
                 const_keyword_location.begin,
-                &AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
+                AstSlice::EMPTY,
                 true,
                 None,
             )?;
@@ -212,20 +203,23 @@ impl Parser<'_, '_> {
             let stat = self.parse_class_stat(start, true)?;
             let class_stat = stat as *mut crate::records::ast_stat_class::AstStatClass;
             if !class_stat.is_null() {
-                let (name, cls_name, cls_loc) = unsafe {
-                    let name = (*class_stat).name;
-                    (name, (*name).name, (*name).location)
-                };
-                if !self.check_duplicate_export_value(cls_name, cls_loc) {
-                    let dup_name = self.lexer.names().as_str_lossy(cls_name).into_owned();
-                    self.report_location_c_char_item(
-                        cls_loc,
-                        format_args!("Duplicate exported class '{}'", dup_name),
-                    )?;
+                let name = unsafe { (*class_stat).name };
+                if let Some((cls_name, cls_loc)) = self
+                    .arena
+                    .local(name)
+                    .map(|local| (local.name, local.location))
+                {
+                    if !self.check_duplicate_export_value(cls_name, cls_loc) {
+                        let dup_name = self.lexer.names().as_str_lossy(cls_name).into_owned();
+                        self.report_location_c_char_item(
+                            cls_loc,
+                            format_args!("Duplicate exported class '{}'", dup_name),
+                        )?;
+                    }
                 }
 
-                unsafe {
-                    (*name).is_exported = true;
+                if let Some(local) = self.arena.local_mut(name) {
+                    local.is_exported = true;
                 }
             }
             stat

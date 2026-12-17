@@ -46,10 +46,14 @@ impl Parser<'_, '_> {
             // check that attribute is not duplicated
             let attrs_len = self.scratch_len(attributes);
             for i in 0..attrs_len {
-                let Some(&attr_ptr) = self.scratch_get(attributes, i) else {
+                let Some(&attr_id) = self.scratch_get(attributes, i) else {
                     continue;
                 };
-                if unsafe { (*attr_ptr).r#type } == attr_type {
+                if self
+                    .arena
+                    .attr(attr_id)
+                    .is_some_and(|attr| attr.r#type == attr_type)
+                {
                     let attr_str = self.lexer.names().as_str_lossy(attribute_name).into_owned();
                     self.report(
                         loc,

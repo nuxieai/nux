@@ -14,6 +14,7 @@ use crate::records::compile_options::{
 use crate::records::compiler::Compiler;
 use crate::records::fenv_visitor::FenvVisitor;
 use crate::records::function_visitor::FunctionVisitor;
+use nux_luau_ast::arena::{AstSlice, LocalId};
 use nux_luau_ast::records::ast_array::AstArray;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_name::AstName;
@@ -103,12 +104,13 @@ fn compile_or_throw_inner(
 
     let root = parse_result.root;
     let root_node = root as *mut AstNode;
+    let arena = &parse_result.arena;
 
     let mut functions = Vec::<*mut AstExprFunction>::new();
     let root_location = {
-        let mut function_visitor = FunctionVisitor::new(&mut functions);
+        let mut function_visitor = FunctionVisitor::new(arena, &mut functions);
         let loc = unsafe {
-            nux_luau_ast::visit::ast_stat_visit(root as *mut AstStat, &mut function_visitor);
+            nux_luau_ast::visit::ast_stat_visit(arena, root as *mut AstStat, &mut function_visitor);
             (*root).base.base.location
         };
 
@@ -122,7 +124,7 @@ fn compile_or_throw_inner(
     let options = input_options.resolve(optimization_level, type_info_level);
     let host_vector_type = HostVectorType::from_option(names, options.vector_type.as_deref());
 
-    let mut compiler = Compiler::compiler(bytecode, &options, names);
+    let mut compiler = Compiler::compiler(bytecode, &options, arena, names);
 
     assign_mutable(
         &mut compiler.globals,
@@ -131,6 +133,7 @@ fn compile_or_throw_inner(
     );
     if nux_luau_common::FFlag::LuauOptimizeExportTable.get() {
         track_values(
+            arena,
             &mut compiler.globals,
             &mut compiler.variables,
             &mut compiler.class_locals,
@@ -140,6 +143,7 @@ fn compile_or_throw_inner(
         );
     } else {
         track_values_deprecated(
+            arena,
             &mut compiler.globals,
             &mut compiler.variables,
             &mut compiler.class_locals,
@@ -158,7 +162,7 @@ fn compile_or_throw_inner(
                 &mut compiler.setfenv_used,
             );
             unsafe {
-                nux_luau_ast::visit::ast_stat_visit(root as *mut AstStat, &mut fenv_visitor);
+                nux_luau_ast::visit::ast_stat_visit(arena, root as *mut AstStat, &mut fenv_visitor);
             }
         }
     }
@@ -183,6 +187,7 @@ fn compile_or_throw_inner(
 
     if options.optimization_level >= 1 {
         analyze_builtins(
+            arena,
             &mut compiler.builtins,
             &compiler.globals,
             &compiler.variables,
@@ -192,12 +197,14 @@ fn compile_or_throw_inner(
         );
 
         build_table_constant_map(
+            arena,
             &mut compiler.table_constants,
             &compiler.variables,
             root_node,
         );
 
         fold_constants(
+            arena,
             &mut compiler.constants,
             &mut compiler.variables,
             &mut compiler.locstants,
@@ -213,7 +220,7 @@ fn compile_or_throw_inner(
             None,
         )?;
 
-        predict_table_shapes(&mut compiler.table_shapes, root_node, compiler.names);
+        predict_table_shapes(arena, &mut compiler.table_shapes, root_node, compiler.names);
     }
 
     if !options.userdata_types.is_empty() {
@@ -240,6 +247,7 @@ fn compile_or_throw_inner(
 
     if options.type_info_level >= 1 || options.optimization_level >= 2 {
         build_type_map(
+            arena,
             &mut compiler.function_types,
             &mut compiler.local_types,
             &mut compiler.expr_types,
@@ -270,11 +278,11 @@ fn compile_or_throw_inner(
 
     let mut main = AstExprFunction::new(
         root_location,
+        AstSlice::EMPTY,
         AstArray::default(),
         AstArray::default(),
-        AstArray::default(),
-        core::ptr::null_mut(),
-        AstArray::default(),
+        LocalId::NONE,
+        AstSlice::EMPTY,
         true,
         Default::default(),
         root,

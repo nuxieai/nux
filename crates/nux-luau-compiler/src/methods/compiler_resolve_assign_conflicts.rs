@@ -28,6 +28,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         vars: &mut [Assignment],
         values: &AstArray<*mut AstExpr>,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
+        let arena = self.arena;
         let values_slice = values.as_slice();
         let mut visitor = self.visitor_visitor();
 
@@ -36,7 +37,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             if li.kind == Kind::Kind_Local {
                 if let Some(&val) = values_slice.get(i) {
                     unsafe {
-                        ast_expr_visit(val, &mut visitor);
+                        ast_expr_visit(arena, val, &mut visitor);
                     }
                 }
                 set_reg_bit(&mut visitor.assigned, li.reg);
@@ -47,7 +48,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             if var.lvalue.kind != Kind::Kind_Local {
                 if let Some(&val) = values_slice.get(i) {
                     unsafe {
-                        ast_expr_visit(val, &mut visitor);
+                        ast_expr_visit(arena, val, &mut visitor);
                     }
                 }
             }
@@ -55,7 +56,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         for &val in values_slice.get(vars.len()..).unwrap_or(&[]) {
             unsafe {
-                ast_expr_visit(val, &mut visitor);
+                ast_expr_visit(arena, val, &mut visitor);
             }
         }
 

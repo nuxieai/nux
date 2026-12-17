@@ -18,6 +18,7 @@
 
 use core::ffi::c_void;
 
+use crate::arena::{AstArena, AstSlice, LocalId};
 use crate::records::allocator::Allocator;
 use crate::records::ast_name::AstName;
 use crate::records::ast_name_table::AstNameTable;
@@ -69,6 +70,7 @@ use crate::records::lexer::Lexer;
 struct Fixture {
     allocator: Box<Allocator>,
     names: AstNameTable,
+    arena: AstArena,
 }
 
 // Luau 0.734 tests/Parser.test.cpp: type_pack_explicit_with_cst.
@@ -115,7 +117,20 @@ impl Fixture {
     fn new() -> Fixture {
         let allocator = Box::new(Allocator::allocator());
         let names = AstNameTable::new();
-        Fixture { allocator, names }
+        Fixture {
+            allocator,
+            names,
+            arena: AstArena::new(),
+        }
+    }
+
+    fn local_at(
+        &self,
+        vars: AstSlice<LocalId>,
+        idx: usize,
+    ) -> &crate::records::ast_local::AstLocal {
+        let id = self.arena.locals(vars)[idx];
+        self.arena.local(id).expect("expected valid LocalId")
     }
 
     fn parse_result(&mut self, source: &str, options: ParseOptions) -> ParseResult {
@@ -148,6 +163,7 @@ impl Fixture {
             result.errors.len(),
             first_error_message(&result),
         );
+        self.arena = result.arena;
         result.root
     }
 
@@ -397,14 +413,14 @@ fn local_with_annotation() {
         let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
         assert!(!local.is_null());
 
-        assert_eq!((*local).vars.size, 1);
+        assert_eq!((*local).vars.len(), 1);
 
-        let l = at(&(*local).vars, 0);
-        assert!(!(*l).annotation.is_null());
+        let l = f.local_at((*local).vars, 0);
+        assert!(!l.annotation.is_null());
 
         assert_eq!((*local).values.size, 1);
 
-        assert_eq!(string_at_location(code, &(*l).location), "foo");
+        assert_eq!(string_at_location(code, &l.location), "foo");
     }
 }
 
@@ -614,7 +630,8 @@ fn intersection_of_two_function_types_if_no_returns() {
 
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        let annotation = as_node::<AstTypeIntersection>((*at(&(*local).vars, 0)).annotation.cast());
+        let annotation =
+            as_node::<AstTypeIntersection>(f.local_at((*local).vars, 0).annotation.cast());
         assert!(!annotation.is_null());
         assert!(!as_node::<AstTypeFunction>(at(&(*annotation).types, 0).cast()).is_null());
         assert!(!as_node::<AstTypeFunction>(at(&(*annotation).types, 1).cast()).is_null());
@@ -631,7 +648,8 @@ fn intersection_of_two_function_types_if_two_or_more_returns() {
 
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        let annotation = as_node::<AstTypeIntersection>((*at(&(*local).vars, 0)).annotation.cast());
+        let annotation =
+            as_node::<AstTypeIntersection>(f.local_at((*local).vars, 0).annotation.cast());
         assert!(!annotation.is_null());
         assert!(!as_node::<AstTypeFunction>(at(&(*annotation).types, 0).cast()).is_null());
         assert!(!as_node::<AstTypeFunction>(at(&(*annotation).types, 1).cast()).is_null());
@@ -646,7 +664,7 @@ fn return_type_is_an_intersection_type_if_led_with_one_parenthesized_type() {
 
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        let annotation = as_node::<AstTypeFunction>((*at(&(*local).vars, 0)).annotation.cast());
+        let annotation = as_node::<AstTypeFunction>(f.local_at((*local).vars, 0).annotation.cast());
         assert!(!annotation.is_null());
 
         let return_type_pack = as_node::<AstTypePackExplicit>((*annotation).return_types.cast());
@@ -2086,7 +2104,7 @@ fn short_array_types() {
     assert!(!stat.is_null());
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*stat).body, 0).cast());
-        let annotation = as_node::<AstTypeTable>((*at(&(*local).vars, 0)).annotation.cast());
+        let annotation = as_node::<AstTypeTable>(f.local_at((*local).vars, 0).annotation.cast());
         assert!(!annotation.is_null());
         assert_eq!((*annotation).props.size, 0);
         assert!(!(*annotation).indexer.is_null());
@@ -2139,7 +2157,7 @@ fn short_array_types_do_not_break_field_names() {
     assert!(!stat.is_null());
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*stat).body, 0).cast());
-        let annotation = as_node::<AstTypeTable>((*at(&(*local).vars, 0)).annotation.cast());
+        let annotation = as_node::<AstTypeTable>(f.local_at((*local).vars, 0).annotation.cast());
         assert!(!annotation.is_null());
         assert_eq!((*annotation).props.size, 1);
         assert!((*annotation).indexer.is_null());

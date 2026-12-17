@@ -1,5 +1,5 @@
+use crate::arena::LocalId;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_block::AstStatBlock;
@@ -11,7 +11,7 @@ impl AstStatFor {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         location: Location,
-        var: *mut AstLocal,
+        var: LocalId,
         from: *mut AstExpr,
         to: *mut AstExpr,
         step: *mut AstExpr,
@@ -42,7 +42,7 @@ impl AstStatFor {
 #[allow(clippy::too_many_arguments)]
 pub fn ast_stat_for_ast_stat_for(
     location: Location,
-    var: *mut AstLocal,
+    var: LocalId,
     from: *mut AstExpr,
     to: *mut AstExpr,
     step: *mut AstExpr,

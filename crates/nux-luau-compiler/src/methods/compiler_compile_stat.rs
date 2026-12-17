@@ -117,11 +117,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             let stat = rtti::ast_node_as::<AstStatLocal>(node as *mut AstNode);
             if !stat.is_null() {
                 if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                    for i in 0..(*stat).vars.size {
-                        self.check_exported_local(
-                            *(*stat).vars.data.add(i),
-                            &(*stat).base.base.location,
-                        )?;
+                    let stat_vars = self.arena.locals((*stat).vars);
+                    for &var in stat_vars {
+                        self.check_exported_local(var, &(*stat).base.base.location)?;
                     }
                 }
                 self.compile_stat_local(stat)?;
@@ -160,45 +158,51 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             let stat = rtti::ast_node_as::<AstStatLocalFunction>(node as *mut AstNode);
             if !stat.is_null() {
+                let stat_name = (*stat).name;
+                let stat_name_local = self.arena.local(stat_name);
                 if nux_luau_common::FFlag::LuauExportValueSyntax.get()
                     && !nux_luau_common::FFlag::LuauOptimizeExportTable.get()
-                    && (*(*stat).name).is_exported
+                    && stat_name_local.is_some_and(|local| local.is_exported)
                 {
-                    self.check_exported_local((*stat).name, &(*stat).base.base.location)?;
+                    if let Some(local) = stat_name_local {
+                        self.check_exported_local(stat_name, &(*stat).base.base.location)?;
 
-                    self.ensure_export_table(stat as *mut AstNode)?;
+                        self.ensure_export_table(stat as *mut AstNode)?;
 
-                    let saved_reg_top = self.reg_top;
-                    let var = self.alloc_reg(stat as *mut AstNode, 1)?;
-                    self.compile_expr_function((*stat).func, var)?;
+                        let saved_reg_top = self.reg_top;
+                        let var = self.alloc_reg(stat as *mut AstNode, 1)?;
+                        self.compile_expr_function((*stat).func, var)?;
 
-                    let bytes = self.names.as_bytes((*(*stat).name).name);
-                    let cid = self.bytecode.add_constant_string_bytes(bytes);
-                    let hash = nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes(bytes) as u8;
-                    if cid < 0 {
-                        return Err(self.abort_compile(
-                            (*(*stat).name).location,
-                            format_args!("Exceeded constant limit; simplify the code to compile"),
-                        ));
+                        let bytes = self.names.as_bytes(local.name);
+                        let cid = self.bytecode.add_constant_string_bytes(bytes);
+                        let hash = nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes(bytes) as u8;
+                        if cid < 0 {
+                            return Err(self.abort_compile(
+                                local.location,
+                                format_args!(
+                                    "Exceeded constant limit; simplify the code to compile"
+                                ),
+                            ));
+                        }
+
+                        let table_reg = self.get_export_table_reg(stat as *mut AstNode)?;
+                        self.bytecode
+                            .emit_abc(LuauOpcode::LOP_SETTABLEKS, var, table_reg, hash);
+                        self.bytecode.emit_aux(cid as u32);
+                        self.reg_top = saved_reg_top;
                     }
-
-                    let table_reg = self.get_export_table_reg(stat as *mut AstNode)?;
-                    self.bytecode
-                        .emit_abc(LuauOpcode::LOP_SETTABLEKS, var, table_reg, hash);
-                    self.bytecode.emit_aux(cid as u32);
-                    self.reg_top = saved_reg_top;
                 } else {
                     // kDefaultAllocPc sentinel (push_local treats !0 as "use debugpc").
                     let var = self.alloc_reg(stat as *mut AstNode, 1)?;
 
-                    self.push_local((*stat).name, var, !0u32)?;
+                    self.push_local(stat_name, var, !0u32)?;
                     self.compile_expr_function((*stat).func, var)?;
 
                     // We *have* to pushLocal before compiling the function (it may refer
                     // to the local as an upvalue), but that means the local's debugpc is
                     // an instruction before its value is established; fix it up afterwards.
                     let debugpc = self.bytecode.get_debug_pc();
-                    if let Some(local) = self.locals.get_or_insert((*stat).name) {
+                    if let Some(local) = self.locals.get_or_insert(stat_name) {
                         local.debugpc = debugpc;
                     }
                 }

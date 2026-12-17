@@ -1,5 +1,5 @@
+use crate::arena::{AstSlice, AttrId, LocalId};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_type::AstType;
@@ -18,7 +18,7 @@ impl Parser<'_, '_> {
     pub fn parse_function_type_tail(
         &mut self,
         begin: &Lexeme,
-        attributes: AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
         generics: AstArray<*mut AstGenericType>,
         generic_packs: AstArray<*mut AstGenericTypePack>,
         params: AstArray<*mut AstType>,
@@ -53,7 +53,7 @@ impl Parser<'_, '_> {
                         data: core::ptr::null_mut(),
                         size: 0,
                     },
-                    core::ptr::null_mut(),
+                    LocalId::NONE,
                 );
                 self.alloc(__alloc_val) as *mut AstType
             });

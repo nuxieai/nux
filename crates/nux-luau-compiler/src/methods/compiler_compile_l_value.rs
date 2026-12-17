@@ -18,20 +18,24 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         Ok(unsafe {
             let expr = rtti::ast_node_as::<AstExprLocal>(node as *mut _);
             if !expr.is_null() {
+                let expr_local_id = (*expr).local;
+                let expr_local_info = self.arena.local(expr_local_id);
                 if nux_luau_common::FFlag::LuauExportValueSyntax.get()
-                    && (*(*expr).local).is_exported
+                    && expr_local_info.is_some_and(|local| local.is_exported)
                     && (!nux_luau_common::FFlag::LuauOptimizeExportTable.get()
-                        || !self.exports.exported_functions.contains(&(*expr).local))
+                        || !self.exports.exported_functions.contains(&expr_local_id))
                 {
-                    return Ok(LValue {
-                        kind: Kind::Kind_IndexName,
-                        reg: self.get_export_table_reg(node as *mut _)?,
-                        upval: 0,
-                        index: 0,
-                        number: 0,
-                        name: LValueName::AstName((*(*expr).local).name),
-                        location: (*node).base.location,
-                    });
+                    if let Some(local) = expr_local_info {
+                        return Ok(LValue {
+                            kind: Kind::Kind_IndexName,
+                            reg: self.get_export_table_reg(node as *mut _)?,
+                            upval: 0,
+                            index: 0,
+                            number: 0,
+                            name: LValueName::AstName(local.name),
+                            location: (*node).base.location,
+                        });
+                    }
                 }
                 let reg = self.get_expr_local_reg(node);
                 if reg >= 0 {
@@ -60,9 +64,12 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 let expr = rtti::ast_node_as::<AstExprGlobal>(node as *mut _);
                 if !expr.is_null() {
                     if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get() {
-                        if let Some(class_local) = self.class_locals.find(&(*expr).name) {
+                        if let Some(&class_local) = self.class_locals.find(&(*expr).name) {
                             let class_name = self.names.as_str_lossy((*expr).name).into_owned();
-                            let def_line = (**class_local).location.begin.line.saturating_add(1);
+                            let def_line = self
+                                .arena
+                                .local(class_local)
+                                .map_or(0, |local| local.location.begin.line.saturating_add(1));
                             return Err(self.abort_compile(
                                 (*expr).base.base.location,
                                 format_args!(

@@ -1,6 +1,4 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
-use crate::records::ast_expr_function::AstExprFunction;
+use crate::arena::AstSlice;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_type_function::AstStatTypeFunction;
@@ -37,10 +35,7 @@ impl Parser<'_, '_> {
                 &match_fn,
                 &fn_name.name,
                 None,
-                &AstArray {
-                    data: std::ptr::null_mut(),
-                    size: 0,
-                },
+                AstSlice::EMPTY,
                 false,
                 None,
             )?

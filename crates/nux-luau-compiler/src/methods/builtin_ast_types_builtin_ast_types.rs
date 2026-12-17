@@ -1,4 +1,5 @@
 use crate::records::builtin_ast_types::BuiltinAstTypes;
+use nux_luau_ast::arena::LocalId;
 use nux_luau_ast::records::ast_array::AstArray;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_type_reference::AstTypeReference;
@@ -10,16 +11,7 @@ impl BuiltinAstTypes {
         let empty_arr = AstArray::default();
 
         let make_ref = |name: AstName| {
-            AstTypeReference::new(
-                loc,
-                None,
-                name,
-                None,
-                loc,
-                false,
-                empty_arr,
-                core::ptr::null_mut(),
-            )
+            AstTypeReference::new(loc, None, name, None, loc, false, empty_arr, LocalId::NONE)
         };
 
         Self {

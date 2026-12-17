@@ -9,6 +9,7 @@
 //! references parse too. CST positions for reference parameters, `typeof`
 //! parens, and string-quote details are recorded only under `store_cst_data`.
 
+use crate::arena::{AstSlice, LocalId};
 use crate::records::ast_array::AstArray;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
@@ -77,7 +78,7 @@ impl Parser<'_, '_> {
         prefix: Option<AstName>,
         prefix_point_position: Position,
         prefix_location: Option<Location>,
-        prefix_local: *mut crate::records::ast_local::AstLocal,
+        prefix_local: LocalId,
         name: Name,
     ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
         let mut has_parameters = false;
@@ -147,7 +148,7 @@ impl Parser<'_, '_> {
         let mut prefix: Option<AstName> = None;
         let mut prefix_point_position = Position::missing();
         let mut prefix_location: Option<Location> = None;
-        let mut prefix_local = core::ptr::null_mut();
+        let mut prefix_local = LocalId::NONE;
         let mut name = self.parse_name("type name")?;
 
         if self.lexer.current().r#type == Type(b'.' as i32) {
@@ -162,8 +163,8 @@ impl Parser<'_, '_> {
                     .local_map
                     .find(&name.name)
                     .copied()
-                    .filter(|local| !local.is_null())
-                    .unwrap_or(core::ptr::null_mut());
+                    .filter(|local| local.is_some())
+                    .unwrap_or(LocalId::NONE);
             }
 
             name = self.parse_index_name("field name", &prefix_point_position)?;
@@ -239,7 +240,7 @@ impl Parser<'_, '_> {
                 });
             } else {
                 let attributes = Parser::parse_attributes(self, false)?;
-                return self.parse_function_type(allow_pack, &attributes);
+                return self.parse_function_type(allow_pack, attributes);
             }
         } else if ty == Type::ReservedNil {
             self.next_lexeme();
@@ -255,7 +256,7 @@ impl Parser<'_, '_> {
                         data: core::ptr::null_mut(),
                         size: 0,
                     },
-                    core::ptr::null_mut(),
+                    LocalId::NONE,
                 );
                 self.alloc(__alloc_val) as *mut AstType
             };
@@ -394,11 +395,7 @@ impl Parser<'_, '_> {
             });
         }
         if ty == Type('(' as i32) || ty == Type::Less {
-            let empty_attrs = AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            };
-            return self.parse_function_type(allow_pack, &empty_attrs);
+            return self.parse_function_type(allow_pack, AstSlice::EMPTY);
         }
         if ty == Type::Name {
             return self.parse_simple_type_name();

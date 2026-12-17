@@ -21,21 +21,25 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 return false;
             }
 
-            unsafe {
-                if (*uv).function_depth != 0 || (*uv).loop_depth != 0 {
-                    let uf = if !ul.init.is_null() {
+            let Some(local) = self.local(uv) else {
+                return false;
+            };
+
+            if local.function_depth != 0 || local.loop_depth != 0 {
+                let uf = if !ul.init.is_null() {
+                    unsafe {
                         nux_luau_ast::rtti::ast_node_as::<AstExprFunction>(ul.init as *mut AstNode)
-                    } else {
-                        core::ptr::null_mut()
-                    };
-
-                    if uf.is_null() {
-                        return false;
                     }
+                } else {
+                    core::ptr::null_mut()
+                };
 
-                    if uf != func && !self.should_share_closure(uf) {
-                        return false;
-                    }
+                if uf.is_null() {
+                    return false;
+                }
+
+                if uf != func && !self.should_share_closure(uf) {
+                    return false;
                 }
             }
         }

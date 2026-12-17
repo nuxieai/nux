@@ -1,5 +1,5 @@
+use crate::arena::{AstSlice, AttrId};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_node::AstNode;
@@ -15,7 +15,7 @@ use nux_luau_common::LUAU_ASSERT;
 impl AstTypeFunction {
     pub fn ast_type_function_location_ast_array_ast_attr_ast_array_ast_generic_type_ast_array_ast_generic_type_pack_ast_type_list_ast_array_optional_ast_argument_name_ast_type_pack(
         location: Location,
-        attributes: AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
         generics: AstArray<*mut AstGenericType>,
         generic_packs: AstArray<*mut AstGenericTypePack>,
         arg_types: AstTypeList,

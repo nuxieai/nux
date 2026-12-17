@@ -1,5 +1,4 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_local::AstLocal;
+use crate::arena::{AstSlice, LocalId};
 use crate::records::binding::Binding;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -12,8 +11,8 @@ impl Parser<'_, '_> {
         start: &Location,
         hasself: bool,
         args: ScratchMark<ScratchBinding>,
-    ) -> (*mut AstLocal, AstArray<*mut AstLocal>) {
-        let mut self_local: *mut AstLocal = core::ptr::null_mut();
+    ) -> (LocalId, AstSlice<LocalId>) {
+        let mut self_local: LocalId = LocalId::NONE;
 
         if hasself {
             // C++: push_local(Binding(Name(name_self, start), nullptr));
@@ -41,7 +40,7 @@ impl Parser<'_, '_> {
             }
         }
 
-        let copied = p.copy_scratch(vars);
+        let copied = p.copy_scratch_locals(vars);
         (self_local, copied)
     }
 }

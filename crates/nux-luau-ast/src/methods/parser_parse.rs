@@ -60,6 +60,7 @@ impl Parser<'static, 'static> {
                     hotcomments: std::mem::take(&mut p.hotcomments),
                     errors: std::mem::take(&mut p.parse_errors),
                     comment_locations: std::mem::take(&mut p.comment_locations),
+                    arena: core::mem::take(&mut p.arena),
                     cst_node_map: core::mem::take(&mut p.cst_node_map),
                     lexemes: std::mem::take(&mut p.lexemes),
                 }
@@ -70,6 +71,7 @@ impl Parser<'static, 'static> {
                 hotcomments: Vec::new(),
                 errors: std::mem::take(&mut p.parse_errors),
                 comment_locations: Vec::new(),
+                arena: core::mem::take(&mut p.arena),
                 cst_node_map: core::mem::take(&mut p.cst_node_map),
                 lexemes: Vec::new(),
             },

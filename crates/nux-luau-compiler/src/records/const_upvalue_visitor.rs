@@ -34,16 +34,16 @@
 
 use crate::records::compiler::Compiler;
 use alloc::vec::Vec;
+use nux_luau_ast::arena::LocalId;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 
 #[derive(Debug, Clone)]
 pub struct ConstUpvalueVisitor<'b, 'a, 'enc> {
     pub(crate) self_: &'b Compiler<'a, 'enc>,
-    pub(crate) upvals: Vec<*mut AstLocal>,
+    pub(crate) upvals: Vec<LocalId>,
 }
 
 impl<'a, 'enc> Compiler<'a, 'enc> {

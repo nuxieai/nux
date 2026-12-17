@@ -1,11 +1,11 @@
 use crate::enums::type_constant_folding::Type;
 use crate::records::constant::Constant;
 use crate::type_aliases::local_constant_change_log::LocalConstantChangeLog;
-use nux_luau_ast::records::ast_local::AstLocal;
+use nux_luau_ast::arena::LocalId;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 pub fn undo_changes_dense_hash_map_ast_local_constant_local_constant_change_log(
-    locals: &mut DenseHashMap<*mut AstLocal, Constant>,
+    locals: &mut DenseHashMap<LocalId, Constant>,
     changes: &LocalConstantChangeLog,
 ) {
     for it in changes.iter().rev() {

@@ -1,3 +1,4 @@
+use crate::arena::AstArena;
 use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::comment::Comment;
 use crate::records::hot_comment::HotComment;
@@ -13,6 +14,7 @@ pub struct ParseResult {
     pub hotcomments: Vec<HotComment>,
     pub errors: Vec<ParseError>,
     pub comment_locations: Vec<Comment>,
+    pub arena: AstArena,
     pub cst_node_map: CstNodeMap,
     pub lexemes: Vec<Lexeme>,
 }
@@ -25,6 +27,7 @@ impl Default for ParseResult {
             hotcomments: Vec::new(),
             errors: Vec::new(),
             comment_locations: Vec::new(),
+            arena: AstArena::new(),
             cst_node_map: CstNodeMap::new(),
             lexemes: Vec::new(),
         }

@@ -16,16 +16,18 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         let exported_variables = self.exports.exported_variables.clone();
         for exported_local in exported_variables {
+            let Some(local_ref) = self.arena.local(exported_local) else {
+                continue;
+            };
+            let local_name = local_ref.name;
+            let local_loc = local_ref.location;
             let Some(variable) = self.variables.find(&exported_local).copied() else {
-                unsafe {
-                    return Err(self.abort_compile(
-                        (*exported_local).location,
-                        format_args!("Local does not have corresponding variable"),
-                    ));
-                }
+                return Err(self.abort_compile(
+                    local_loc,
+                    format_args!("Local does not have corresponding variable"),
+                ));
             };
 
-            let local_name = unsafe { (*exported_local).name };
             let key_cid = self
                 .bytecode
                 .add_constant_string_bytes(self.names.as_bytes(local_name));

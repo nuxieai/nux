@@ -6,9 +6,9 @@
 //! result is an `AstTypeFunction` wrapped in an `AstDeclaredExternTypeProperty`
 //! (generic method declarations are not yet supported, matching the C++ TODO).
 
+use crate::arena::{AstSlice, AttrId};
 use crate::enums::ast_table_access::AstTableAccess;
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
@@ -26,7 +26,7 @@ use crate::scratch::{ScratchBinding, ScratchOptArgName, ScratchType};
 impl Parser<'_, '_> {
     pub fn parse_declared_extern_type_method(
         &mut self,
-        attributes: &AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
     ) -> Result<AstDeclaredExternTypeProperty, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
 
@@ -145,7 +145,7 @@ impl Parser<'_, '_> {
 
         let fn_type = p.alloc(AstTypeFunction::ast_type_function_location_ast_array_ast_attr_ast_array_ast_generic_type_ast_array_ast_generic_type_pack_ast_type_list_ast_array_optional_ast_argument_name_ast_type_pack(
                 Location::new(start.begin, end.end),
-                *attributes,
+                attributes,
                 generics,
                 generic_packs,
                 arg_types,

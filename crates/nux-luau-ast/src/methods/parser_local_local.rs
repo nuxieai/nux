@@ -1,10 +1,11 @@
+use crate::arena::LocalId;
 use crate::records::local::Local;
 
 #[allow(non_snake_case)]
 impl Local {
     pub fn new() -> Self {
         Self {
-            local: core::ptr::null_mut(),
+            local: LocalId::NONE,
             offset: 0,
         }
     }

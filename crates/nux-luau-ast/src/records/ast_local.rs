@@ -1,13 +1,13 @@
+use crate::arena::LocalId;
 use crate::records::ast_name::AstName;
 use crate::records::ast_type::AstType;
 use crate::records::location::Location;
 
-#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct AstLocal {
     pub name: AstName,
     pub location: Location,
-    pub shadow: *mut AstLocal,
+    pub shadow: LocalId,
     pub function_depth: usize,
     pub loop_depth: usize,
     pub is_const: bool,

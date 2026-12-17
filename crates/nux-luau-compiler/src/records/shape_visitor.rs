@@ -2,13 +2,13 @@
 
 use crate::records::hasher::Hasher;
 use crate::records::table_shape::TableShape;
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_constant_number::AstExprConstantNumber;
 use nux_luau_ast::records::ast_expr_index_expr::AstExprIndexExpr;
 use nux_luau_ast::records::ast_expr_index_name::AstExprIndexName;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::records::ast_expr_table::AstExprTable;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
@@ -23,24 +23,27 @@ use nux_luau_common::records::dense_hash_set::DenseHashSet;
 #[allow(non_camel_case_types)]
 #[derive(Debug)]
 pub struct ShapeVisitor<'a> {
+    pub(crate) arena: &'a AstArena,
     pub(crate) shapes: &'a mut DenseHashMap<*mut AstExprTable, TableShape>,
     pub(crate) names: &'a AstNameTable,
-    pub(crate) tables: DenseHashMap<*mut AstLocal, *mut AstExprTable>,
+    pub(crate) tables: DenseHashMap<LocalId, *mut AstExprTable>,
     pub(crate) fields: DenseHashSet<(*mut AstExprTable, AstName), Hasher>,
-    pub(crate) loops: DenseHashMap<*mut AstLocal, core::ffi::c_uint>,
+    pub(crate) loops: DenseHashMap<LocalId, core::ffi::c_uint>,
 }
 
 impl<'a> ShapeVisitor<'a> {
     pub fn new(
+        arena: &'a AstArena,
         shapes: &'a mut DenseHashMap<*mut AstExprTable, TableShape>,
         names: &'a AstNameTable,
     ) -> Self {
         ShapeVisitor {
+            arena,
             shapes,
             names,
-            tables: DenseHashMap::new(core::ptr::null_mut()),
+            tables: DenseHashMap::new(LocalId::NONE),
             fields: DenseHashSet::new((core::ptr::null_mut(), AstName::new())),
-            loops: DenseHashMap::new(core::ptr::null_mut()),
+            loops: DenseHashMap::new(LocalId::NONE),
         }
     }
 
@@ -113,7 +116,7 @@ impl<'a> ShapeVisitor<'a> {
 
 impl<'a> AstVisitor for ShapeVisitor<'a> {
     fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
-        if let ([var], [value]) = (node.vars.as_slice(), node.values.as_slice()) {
+        if let ([var], [value]) = (self.arena.locals(node.vars), node.values.as_slice()) {
             let table = crate::functions::get_table_hint::get_table_hint(*value, self.names);
             if let Some(table_ref) = unsafe { table.as_ref() } {
                 if table_ref.items.is_empty() {
@@ -130,8 +133,11 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
             self.assign(var);
         }
 
+        let arena = self.arena;
         for &value in node.values.as_slice() {
-            unsafe { nux_luau_ast::visit::ast_expr_visit(value, self as &mut dyn AstVisitor) };
+            unsafe {
+                nux_luau_ast::visit::ast_expr_visit(arena, value, self as &mut dyn AstVisitor)
+            };
         }
 
         false
@@ -140,8 +146,10 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
     fn visit_stat_function(&mut self, node: &AstStatFunction) -> bool {
         self.assign(node.name);
 
+        let arena = self.arena;
         unsafe {
             nux_luau_ast::visit::ast_expr_visit(
+                arena,
                 node.func as *mut AstExpr,
                 self as &mut dyn AstVisitor,
             )

@@ -96,41 +96,48 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             let expr_local = nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(node as *mut AstNode);
             if !expr_local.is_null() {
+                let expr_local_id = (*expr_local).local;
+                let expr_local_info = self.arena.local(expr_local_id);
                 if nux_luau_common::FFlag::LuauExportValueSyntax.get()
-                    && (*(*expr_local).local).is_exported
-                    && !self.exports.exported_classes.contains(&(*expr_local).local)
+                    && expr_local_info.is_some_and(|local| local.is_exported)
+                    && !self.exports.exported_classes.contains(&expr_local_id)
                     && (!nux_luau_common::FFlag::LuauOptimizeExportTable.get()
-                        || !self
-                            .exports
-                            .exported_functions
-                            .contains(&(*expr_local).local))
+                        || !self.exports.exported_functions.contains(&expr_local_id))
                 {
-                    let bytes = self.names.as_bytes((*(*expr_local).local).name);
-                    let cid = self.bytecode.add_constant_string_bytes(bytes);
-                    let hash = nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes(bytes) as u8;
-                    if cid < 0 {
-                        return Err(self.abort_compile(
-                            (*expr_local).base.base.location,
-                            format_args!("Exceeded constant limit; simplify the code to compile"),
-                        ));
-                    }
-                    let export_local = &mut self.exports.export_table_local as *mut _;
-                    let table_reg = self.get_local_reg(export_local);
-                    if table_reg >= 0 {
-                        self.bytecode.emit_abc(
-                            LuauOpcode::LOP_GETTABLEKS,
-                            target,
-                            table_reg as u8,
-                            hash,
-                        );
-                        self.bytecode.emit_aux(cid as u32);
-                    } else {
-                        let upval = self.get_upval(export_local)?;
-                        self.bytecode
-                            .emit_abc(LuauOpcode::LOP_GETUPVAL, target, upval, 0);
-                        self.bytecode
-                            .emit_abc(LuauOpcode::LOP_GETTABLEKS, target, target, hash);
-                        self.bytecode.emit_aux(cid as u32);
+                    if let Some(local) = expr_local_info {
+                        let bytes = self.names.as_bytes(local.name);
+                        let cid = self.bytecode.add_constant_string_bytes(bytes);
+                        let hash = nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes(bytes) as u8;
+                        if cid < 0 {
+                            return Err(self.abort_compile(
+                                (*expr_local).base.base.location,
+                                format_args!(
+                                    "Exceeded constant limit; simplify the code to compile"
+                                ),
+                            ));
+                        }
+                        let export_local = self.exports.export_table_local_id;
+                        let table_reg = self.get_local_reg(export_local);
+                        if table_reg >= 0 {
+                            self.bytecode.emit_abc(
+                                LuauOpcode::LOP_GETTABLEKS,
+                                target,
+                                table_reg as u8,
+                                hash,
+                            );
+                            self.bytecode.emit_aux(cid as u32);
+                        } else {
+                            let upval = self.get_upval(export_local)?;
+                            self.bytecode
+                                .emit_abc(LuauOpcode::LOP_GETUPVAL, target, upval, 0);
+                            self.bytecode.emit_abc(
+                                LuauOpcode::LOP_GETTABLEKS,
+                                target,
+                                target,
+                                hash,
+                            );
+                            self.bytecode.emit_aux(cid as u32);
+                        }
                     }
                 } else {
                     let reg = self.get_expr_local_reg(node);
@@ -141,7 +148,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         }
                     } else {
                         LUAU_ASSERT!((*expr_local).upvalue);
-                        let uid = self.get_upval((*expr_local).local)?;
+                        let uid = self.get_upval(expr_local_id)?;
                         self.bytecode
                             .emit_abc(LuauOpcode::LOP_GETUPVAL, target, uid, 0);
                     }

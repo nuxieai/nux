@@ -15,7 +15,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         self.ensure_export_table(self.current_function as *mut _)?;
 
-        let export_local = &mut self.exports.export_table_local as *mut _;
+        let export_local = self.exports.export_table_local_id;
         let loc_node = self.current_function;
         let loc = unsafe { (*loc_node).base.base.location };
         let table_reg = self.get_local_reg(export_local);
@@ -25,7 +25,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get() {
             let exported_classes = self.exports.exported_classes.clone();
             for (&class_local, &class_reg) in exported_classes.iter() {
-                let class_name = unsafe { (*class_local).name };
+                let Some(class_name) = self.arena.local(class_local).map(|l| l.name) else {
+                    continue;
+                };
                 let bytes = self.names.as_bytes(class_name);
                 let class_name_cid = self.bytecode.add_constant_string_bytes(bytes);
                 let hash = bytecode_builder_get_string_hash_bytes(bytes) as u8;
@@ -45,7 +47,11 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         if nux_luau_common::FFlag::LuauOptimizeExportTable.get() {
             let exported_functions = self.exports.exported_functions.clone();
             for &func_local in exported_functions.iter() {
-                let (func_name, func_loc) = unsafe { ((*func_local).name, (*func_local).location) };
+                let Some((func_name, func_loc)) =
+                    self.arena.local(func_local).map(|l| (l.name, l.location))
+                else {
+                    continue;
+                };
                 let bytes = self.names.as_bytes(func_name);
                 let cid = self.bytecode.add_constant_string_bytes(bytes);
                 let hash = bytecode_builder_get_string_hash_bytes(bytes) as u8;

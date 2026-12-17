@@ -10,18 +10,21 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         &mut self,
         decl: *mut AstStatClass,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let Some(&class_local) = self.class_locals.find(&unsafe { (*(*decl).name).name }) else {
+        let (decl_name_id, decl_exported) = unsafe { ((*decl).name, (*decl).exported) };
+        let Some(decl_name_local) = self.arena.local(decl_name_id) else {
+            LUAU_ASSERT!(false, "class missing local");
+            return Ok(());
+        };
+        let Some(&class_local) = self.class_locals.find(&decl_name_local.name) else {
             LUAU_ASSERT!(false, "class missing from class_locals");
             return Ok(());
         };
         let dest_reg = self.get_local_reg(class_local);
         LUAU_ASSERT!(dest_reg >= 0);
         let dest = dest_reg as u8;
-        if nux_luau_common::FFlag::LuauExportValueSyntax.get() && unsafe { (*decl).exported } {
+        if nux_luau_common::FFlag::LuauExportValueSyntax.get() && decl_exported {
             self.ensure_export_table(decl as *mut _)?;
-            self.exports
-                .exported_classes
-                .set(unsafe { (*decl).name }, dest);
+            self.exports.exported_classes.set(decl_name_id, dest);
         }
         // C++ `RegScope _(this)` after pushLocal: reclaims the transient `temp` register on
         // scope exit so it doesn't leak past the declaration (the port had dropped this).
@@ -50,11 +53,11 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             // collected names into throwaway vecs and stored an empty default shape, so every
             // class constant dumped `(props: 0, methods: 0)`.
             let mut shape = nux_luau_bytecode::records::class_shape::ClassShape::default();
-            let class_name = (*(*decl).name).name;
+            let class_name = decl_name_local.name;
             let class_name_cid = self
                 .bytecode
                 .add_constant_string_bytes(self.names.as_bytes(class_name));
-            self.check_constant(class_name_cid, &(*(*decl).name).location)?;
+            self.check_constant(class_name_cid, &decl_name_local.location)?;
             shape.className = class_name_cid;
             let temp = self.alloc_reg(decl as *mut _, 1)?;
             for member in (*decl).members.as_slice() {

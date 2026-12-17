@@ -1,11 +1,7 @@
+use crate::arena::{AstSlice, AttrId};
 use crate::enums::type_lexer::Type;
-use crate::records::ast_attr::AstAttr;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_error::AstStatError;
-use crate::records::ast_stat_function::AstStatFunction;
-use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchCstAttrList;
 
@@ -22,11 +18,11 @@ impl Parser<'_, '_> {
 
         Ok(match current_type {
             Type::ReservedFunction => {
-                p.parse_function_stat(&attributes, Some(cst_attr_lists))? as *mut AstStat
+                p.parse_function_stat(attributes, Some(cst_attr_lists))? as *mut AstStat
             }
             Type::ReservedLocal => {
                 let attr_loc = p.get_attribute_start_location(
-                    &attributes,
+                    attributes,
                     Some(cst_attr_lists),
                     start_location,
                 );
@@ -35,7 +31,7 @@ impl Parser<'_, '_> {
                 p.parse_local(
                     attr_loc,
                     keyword_begin,
-                    &attributes,
+                    attributes,
                     false,
                     Some(cst_attr_lists),
                 )?
@@ -51,7 +47,7 @@ impl Parser<'_, '_> {
                     p.next_lexeme();
 
                     let attr_loc = p.get_attribute_start_location(
-                        &attributes,
+                        attributes,
                         Some(cst_attr_lists),
                         start_location,
                     );
@@ -59,7 +55,7 @@ impl Parser<'_, '_> {
                     p.parse_export_value(
                         &attr_loc,
                         keyword_loc.begin,
-                        &attributes,
+                        attributes,
                         Some(cst_attr_lists),
                     )?
                 } else if p.lexer.names().eq_str(current_name, "const") {
@@ -67,7 +63,7 @@ impl Parser<'_, '_> {
                     p.next_lexeme();
 
                     let attr_loc = p.get_attribute_start_location(
-                        &attributes,
+                        attributes,
                         Some(cst_attr_lists),
                         start_location,
                     );
@@ -75,7 +71,7 @@ impl Parser<'_, '_> {
                     p.parse_local(
                         attr_loc,
                         keyword_loc.begin,
-                        &attributes,
+                        attributes,
                         true,
                         Some(cst_attr_lists),
                     )?
@@ -83,18 +79,18 @@ impl Parser<'_, '_> {
                     && p.lexer.names().eq_str(current_name, "declare")
                 {
                     let expr = p.parse_primary_expr(true)?;
-                    p.parse_declaration(&unsafe { (*expr).base.location }, &attributes)?
+                    p.parse_declaration(&unsafe { (*expr).base.location }, attributes)?
                 } else {
-                    p.parse_attribute_stat_fallthrough_to_error(&attributes)? as *mut AstStat
+                    p.parse_attribute_stat_fallthrough_to_error(attributes)? as *mut AstStat
                 }
             }
-            _ => p.parse_attribute_stat_fallthrough_to_error(&attributes)? as *mut AstStat,
+            _ => p.parse_attribute_stat_fallthrough_to_error(attributes)? as *mut AstStat,
         })
     }
 
     fn parse_attribute_stat_fallthrough_to_error(
         &mut self,
-        _attributes: &crate::records::ast_array::AstArray<*mut AstAttr>,
+        _attributes: AstSlice<AttrId>,
     ) -> Result<*mut AstStatError, crate::records::parser::ParseAbort> {
         let source = self.lexer.source();
         let current = self.lexer.current();

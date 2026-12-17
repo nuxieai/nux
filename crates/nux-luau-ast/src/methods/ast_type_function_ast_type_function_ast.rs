@@ -1,3 +1,4 @@
+use crate::arena::AstSlice;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
@@ -29,7 +30,7 @@ impl AstTypeFunction {
                     location,
                 },
             },
-            attributes: AstArray::default(),
+            attributes: AstSlice::EMPTY,
             generics,
             generic_packs,
             arg_types,

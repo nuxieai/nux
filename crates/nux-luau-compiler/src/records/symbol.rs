@@ -1,21 +1,21 @@
-use nux_luau_ast::records::ast_local::AstLocal;
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_name::AstName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Symbol {
-    pub local: *mut AstLocal,
+    pub local: LocalId,
     pub global: AstName,
 }
 
 impl Symbol {
     pub fn new() -> Self {
         Self {
-            local: core::ptr::null_mut(),
+            local: LocalId::NONE,
             global: AstName::new(),
         }
     }
 
-    pub fn from_local(local: *mut AstLocal) -> Self {
+    pub fn from_local(local: LocalId) -> Self {
         Self {
             local,
             global: AstName::new(),
@@ -24,14 +24,14 @@ impl Symbol {
 
     pub fn from_global(global: AstName) -> Self {
         Self {
-            local: core::ptr::null_mut(),
+            local: LocalId::NONE,
             global,
         }
     }
 
-    pub fn ast_name(&self) -> AstName {
-        if !self.local.is_null() {
-            unsafe { (*self.local).name }
+    pub fn ast_name(&self, arena: &AstArena) -> AstName {
+        if let Some(local) = arena.local(self.local) {
+            local.name
         } else {
             nux_luau_common::LUAU_ASSERT!(!self.global.is_empty());
             self.global

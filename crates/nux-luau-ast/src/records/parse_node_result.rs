@@ -1,3 +1,4 @@
+use crate::arena::AstArena;
 use crate::records::ast_node::AstNode;
 use crate::records::comment::Comment;
 use crate::records::hot_comment::HotComment;
@@ -13,5 +14,6 @@ pub struct ParseNodeResult<Node = AstNode> {
     pub hotcomments: Vec<HotComment>,
     pub errors: Vec<ParseError>,
     pub comment_locations: Vec<Comment>,
+    pub arena: AstArena,
     pub cst_node_map: CstNodeMap,
 }

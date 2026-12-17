@@ -3,8 +3,6 @@ use crate::functions::is_literal_table::is_literal_table;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_name::AstName;
-use crate::records::ast_node::AstNode;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
@@ -72,7 +70,7 @@ impl Parser<'_, '_> {
                     }
 
                     let ty = p.validate_attribute(name_loc, attr_name, attributes, &args)?;
-                    let node = p.alloc(
+                    let attr_id = p.arena.alloc_attr(
                         AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                             Location::new(name_loc.begin, args_location.end),
                             ty.unwrap_or(AstAttrType::Unknown),
@@ -82,16 +80,16 @@ impl Parser<'_, '_> {
                     );
                     if p.options.store_cst_data {
                         p.record_cst_parametrized_attr(
-                            node as *mut AstNode,
+                            attr_id,
                             open_paren_position,
                             close_paren_position,
                             arg_comma_positions,
                         );
                     }
-                    p.scratch_push(attributes, node);
+                    p.scratch_push(attributes, attr_id);
                 } else {
                     let ty = p.validate_attribute(name_loc, attr_name, attributes, &empty)?;
-                    let node = p.alloc(
+                    let attr_id = p.arena.alloc_attr(
                         AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                             name_loc,
                             ty.unwrap_or(AstAttrType::Unknown),
@@ -100,9 +98,9 @@ impl Parser<'_, '_> {
                         ),
                     );
                     if p.options.store_cst_data {
-                        p.record_cst_attr(node as *mut AstNode, false);
+                        p.record_cst_attr(attr_id, false);
                     }
-                    p.scratch_push(attributes, node);
+                    p.scratch_push(attributes, attr_id);
                 }
 
                 if p.lexer.current().r#type == Type(',' as i32) {
@@ -122,7 +120,7 @@ impl Parser<'_, '_> {
                 format_args!("Attribute list cannot be empty"),
             )?;
             let name_error = p.name_error;
-            let node = p.alloc(
+            let attr_id = p.arena.alloc_attr(
                 AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                     Location::new(open.location.begin, end_loc.end),
                     AstAttrType::Unknown,
@@ -131,9 +129,9 @@ impl Parser<'_, '_> {
                 ),
             );
             if p.options.store_cst_data {
-                p.record_cst_attr(node as *mut AstNode, false);
+                p.record_cst_attr(attr_id, false);
             }
-            p.scratch_push(attributes, node);
+            p.scratch_push(attributes, attr_id);
         }
 
         let closing_bracket_found =

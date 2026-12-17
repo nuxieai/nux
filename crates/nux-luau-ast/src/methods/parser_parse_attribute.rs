@@ -1,8 +1,6 @@
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_name::AstName;
-use crate::records::ast_node::AstNode;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchAttr, ScratchMark};
@@ -21,7 +19,7 @@ impl Parser<'_, '_> {
 
         self.next_lexeme();
 
-        let node = self.alloc(
+        let attr_id = self.arena.alloc_attr(
             AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                 loc,
                 ty.unwrap_or(AstAttrType::Unknown),
@@ -29,10 +27,10 @@ impl Parser<'_, '_> {
                 name,
             ),
         );
-        self.scratch_push(attributes, node);
+        self.scratch_push(attributes, attr_id);
 
         if self.options.store_cst_data {
-            self.record_cst_attr(node as *mut AstNode, true);
+            self.record_cst_attr(attr_id, true);
         }
         Ok(())
     }

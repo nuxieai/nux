@@ -1,12 +1,12 @@
+use crate::arena::LocalId;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_local::AstLocal;
 use crate::rtti::AstNodeClass;
 
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct AstExprLocal {
     pub base: AstExpr,
-    pub local: *mut AstLocal,
+    pub local: LocalId,
     pub upvalue: bool,
 }
 

@@ -1,12 +1,11 @@
+use crate::arena::{AstSlice, AttrId, LocalId};
 use crate::cst::{CstAttrList, CstExprTableItem, CstTypeTableItem};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_table;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_table_prop::AstTableProp;
 use crate::records::ast_type::AstType;
@@ -48,14 +47,14 @@ macro_rules! define_scratch_slot {
     };
 }
 
-define_scratch_slot!(ScratchAttr, scratch_attr, *mut AstAttr);
+define_scratch_slot!(ScratchAttr, scratch_attr, AttrId);
 define_scratch_slot!(ScratchStat, scratch_stat, *mut AstStat);
 define_scratch_slot!(ScratchString, scratch_string, AstArray<core::ffi::c_char>);
 define_scratch_slot!(ScratchString2, scratch_string_2, Box<[u8]>);
 define_scratch_slot!(ScratchExpr, scratch_expr, *mut AstExpr);
 define_scratch_slot!(ScratchExprAux, scratch_expr_aux, *mut AstExpr);
 define_scratch_slot!(ScratchBinding, scratch_binding, Binding);
-define_scratch_slot!(ScratchLocal, scratch_local, *mut AstLocal);
+define_scratch_slot!(ScratchLocal, scratch_local, LocalId);
 define_scratch_slot!(
     ScratchTableTypeProps,
     scratch_table_type_props,
@@ -458,6 +457,24 @@ impl<'src, 'names> Parser<'src, 'names> {
         let allocator = self.allocator;
         let data = S::vec(self).get(mark.start..).unwrap_or(&[]);
         crate::methods::parser_copy_parser::copy_slice_with_allocator(allocator, data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_attrs(
+        &mut self,
+        mark: ScratchMark<ScratchAttr>,
+    ) -> AstSlice<AttrId> {
+        let data = self.scratch_attr.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_attr_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_locals(
+        &mut self,
+        mark: ScratchMark<ScratchLocal>,
+    ) -> AstSlice<LocalId> {
+        let data = self.scratch_local.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_local_slice(data)
     }
 
     #[inline]

@@ -264,7 +264,7 @@ impl Parser<'_, '_> {
         let param_names_copy = p.copy_scratch(result_names);
         let tail = p.parse_function_type_tail(
             &begin,
-            AstArray::default(),
+            crate::arena::AstSlice::EMPTY,
             AstArray::default(),
             AstArray::default(),
             params_copy,

@@ -60,17 +60,13 @@ impl Parser<'_, '_> {
 
         let locals_begin = self.save_locals();
 
-        unsafe {
-            self.inc_loop_depth();
-        }
+        self.inc_loop_depth();
 
         let var = self.push_local(&varname);
 
         let body = self.parse_block()?;
 
-        unsafe {
-            self.dec_loop_depth();
-        }
+        self.dec_loop_depth();
 
         self.restore_locals(locals_begin);
 
@@ -152,9 +148,7 @@ impl Parser<'_, '_> {
 
         let locals_begin = p.save_locals();
 
-        unsafe {
-            p.inc_loop_depth();
-        }
+        p.inc_loop_depth();
 
         let names_len = p.scratch_len(names);
         for i in 0..names_len {
@@ -166,9 +160,7 @@ impl Parser<'_, '_> {
 
         let body = p.parse_block()?;
 
-        unsafe {
-            p.dec_loop_depth();
-        }
+        p.dec_loop_depth();
 
         p.restore_locals(locals_begin);
 
@@ -180,7 +172,7 @@ impl Parser<'_, '_> {
             (*body).has_end = has_end;
         }
 
-        let vars_array = p.copy_scratch(vars);
+        let vars_array = p.copy_scratch_locals(vars);
         let values_array = p.copy_scratch(values);
 
         let node = p.alloc(AstStatForIn::new(

@@ -7,6 +7,7 @@ use crate::functions::is_constant_false::is_constant_false;
 use crate::functions::is_constant_true::is_constant_true;
 use crate::records::constant::Constant;
 use crate::records::cost::Cost;
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_binary::AstExprBinary;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
@@ -29,7 +30,6 @@ use nux_luau_ast::records::ast_expr_table::AstExprTable;
 use nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion;
 use nux_luau_ast::records::ast_expr_unary::AstExprUnary;
 use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_stat::AstStat;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
@@ -49,22 +49,25 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 #[derive(Debug)]
 pub struct CostVisitor<'a> {
+    pub(crate) arena: &'a AstArena,
     pub(crate) builtins: &'a DenseHashMap<*mut AstExprCall, i32>,
     pub(crate) constants: &'a DenseHashMap<*mut AstExpr, Constant>,
-    pub(crate) vars: DenseHashMap<*mut AstLocal, u64>,
+    pub(crate) vars: DenseHashMap<LocalId, u64>,
     pub(crate) result: Cost,
 }
 
 impl<'a> CostVisitor<'a> {
     #[allow(clippy::self_named_constructors)]
     pub fn cost_visitor(
+        arena: &'a AstArena,
         builtins: &'a DenseHashMap<*mut AstExprCall, i32>,
         constants: &'a DenseHashMap<*mut AstExpr, Constant>,
     ) -> Self {
         Self {
+            arena,
             builtins,
             constants,
-            vars: DenseHashMap::new(core::ptr::null_mut()),
+            vars: DenseHashMap::new(LocalId::NONE),
             result: Cost::default(),
         }
     }
@@ -72,27 +75,26 @@ impl<'a> CostVisitor<'a> {
 
 impl CostVisitor<'_> {
     pub(crate) fn assign(&mut self, expr: *mut AstExpr) {
-        unsafe {
-            if expr.is_null() {
-                return;
-            }
+        if expr.is_null() {
+            return;
+        }
 
+        let local = unsafe {
             let expr_local = nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(
                 expr as *mut nux_luau_ast::records::ast_node::AstNode,
             );
             if expr_local.is_null() {
                 return;
             }
+            (*expr_local).local
+        };
 
-            let local = (*expr_local).local;
-            if local.is_null() {
-                return;
-            }
+        if local.is_none() {
+            return;
+        }
 
-            let key = &local;
-            if let Some(found) = self.vars.find_mut(key) {
-                *found = 0;
-            }
+        if let Some(found) = self.vars.find_mut(&local) {
+            *found = 0;
         }
     }
 
@@ -340,7 +342,8 @@ impl CostVisitor<'_> {
         };
         if let Some(branch) = taken_branch {
             if !branch.is_null() {
-                unsafe { ast_stat_visit(branch, self) };
+                let arena = self.arena;
+                unsafe { ast_stat_visit(arena, branch, self) };
             }
             return false;
         }
@@ -364,13 +367,13 @@ impl CostVisitor<'_> {
     }
 
     pub fn visit_ast_stat_local(&mut self, node: &AstStatLocal) -> bool {
-        let vars = node.vars.as_slice();
+        let vars = self.arena.locals(node.vars);
         for (i, &expr_ptr) in node.values.as_slice().iter().enumerate() {
             let arg = self.model(expr_ptr);
 
             if arg.constant != 0 {
-                if let Some(&var_ptr) = vars.get(i) {
-                    self.vars.try_insert(var_ptr, arg.constant);
+                if let Some(&var_id) = vars.get(i) {
+                    self.vars.try_insert(var_id, arg.constant);
                 }
             }
 
@@ -435,8 +438,9 @@ impl CostVisitor<'_> {
     }
 
     pub fn visit_ast_stat_block(&mut self, block: &AstStatBlock) -> bool {
+        let arena = self.arena;
         for &stat in block.body.as_slice() {
-            unsafe { ast_stat_visit(stat, self) };
+            unsafe { ast_stat_visit(arena, stat, self) };
 
             // C++ stops modelling a block once a statement unconditionally terminates
             // (return/break/continue, or an if whose branches all terminate); the rest

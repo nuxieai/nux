@@ -23,15 +23,10 @@ pub enum AstAttrType {
     Unknown,
 }
 
-#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct AstAttr {
     pub base: AstNode,
     pub r#type: AstAttrType,
     pub args: AstArray<*mut AstExpr>,
     pub name: AstName,
-}
-
-impl crate::rtti::AstNodeClass for AstAttr {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstAttr");
 }

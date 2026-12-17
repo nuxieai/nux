@@ -1,3 +1,4 @@
+use crate::arena::LocalId;
 use crate::cst::{
     CstExprConstantString, CstExprTableSeparator, CstTypeTableItem, CstTypeTableItemKind,
 };
@@ -57,7 +58,7 @@ impl Parser<'_, '_> {
                 null_type_location,
                 false,
                 AstArray::default(),
-                core::ptr::null_mut(),
+                LocalId::NONE,
             );
             self.alloc(__alloc_val)
         } as *mut AstType;

@@ -7,13 +7,13 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         &mut self,
         node: *mut AstNode,
     ) -> Result<u8, crate::records::compiler::CompileAbort> {
-        let local_ptr = &mut self.exports.export_table_local as *mut _;
-        let reg = self.get_local_reg(local_ptr);
+        let export_local = self.exports.export_table_local_id;
+        let reg = self.get_local_reg(export_local);
         if reg >= 0 {
             return Ok(reg as u8);
         }
 
-        let upval = self.get_upval(local_ptr)?;
+        let upval = self.get_upval(export_local)?;
         let reg = self.alloc_reg(node, 1)?;
         {
             self.bytecode

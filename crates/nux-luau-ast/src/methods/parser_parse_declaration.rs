@@ -1,6 +1,6 @@
+use crate::arena::{AstSlice, AttrId};
 use crate::enums::ast_table_access::AstTableAccess;
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
@@ -22,11 +22,11 @@ impl Parser<'_, '_> {
     pub fn parse_declaration(
         &mut self,
         start: &Location,
-        attributes: &AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
     ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
         // `declare` token is already parsed at this point
 
-        if (attributes.size != 0) && (self.lexer.current().r#type != Type::ReservedFunction) {
+        if !attributes.is_empty() && (self.lexer.current().r#type != Type::ReservedFunction) {
             let loc = self.lexer.current().location;
             let current_str = self
                 .lexer
@@ -120,7 +120,7 @@ impl Parser<'_, '_> {
                     <AstStatDeclareFunction as crate::rtti::AstNodeClass>::CLASS_INDEX,
                     Location::new(start.begin, end.end),
                 ),
-                attributes: *attributes,
+                attributes,
                 name: global_name.name,
                 name_location: global_name.location,
                 generics,
@@ -224,7 +224,7 @@ impl Parser<'_, '_> {
                 core::ptr::null_mut();
 
             while p.lexer.current().r#type != Type::ReservedEnd {
-                let mut attributes = AstArray::<*mut AstAttr>::default();
+                let mut attributes = AstSlice::<AttrId>::EMPTY;
 
                 if p.lexer.current().r#type == Type::Attribute
                     || p.lexer.current().r#type == Type::AttributeOpen
@@ -251,7 +251,7 @@ impl Parser<'_, '_> {
 
                 // There are two possibilities: Either it's a property or a function.
                 if p.lexer.current().r#type == Type::ReservedFunction {
-                    let method = p.parse_declared_extern_type_method(&attributes)?;
+                    let method = p.parse_declared_extern_type_method(attributes)?;
                     p.scratch_push(props, method);
                 } else if p.lexer.current().r#type == Type('[' as i32) {
                     let begin = *p.lexer.current();

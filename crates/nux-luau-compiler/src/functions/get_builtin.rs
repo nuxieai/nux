@@ -1,9 +1,9 @@
+use nux_luau_ast::arena::LocalId;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_binary::{AstExprBinary, AstExprBinary_Op};
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_ast::records::ast_expr_index_name::AstExprIndexName;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::rtti;
@@ -17,7 +17,7 @@ use crate::records::variable::Variable;
 pub fn get_builtin(
     node: *mut AstExpr,
     globals: &DenseHashMap<AstName, Global>,
-    variables: &DenseHashMap<*mut AstLocal, Variable>,
+    variables: &DenseHashMap<LocalId, Variable>,
 ) -> Builtin {
     if node.is_null() {
         return Builtin::default();

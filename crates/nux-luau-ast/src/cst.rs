@@ -8,6 +8,7 @@
 //! parser methods (`parse_expr`, `parse_stat`, `parse_type`, `parse_function_body`)
 //! never spill [`CstNode`] enum temporaries onto their debug stack frames.
 
+use crate::arena::AttrId;
 pub use crate::enums::quote_style_cst::QuoteStyle;
 use crate::records::ast_node::AstNode;
 use crate::records::parser::Parser;
@@ -146,14 +147,27 @@ impl CstArena {
     }
 }
 
-/// Safe mapping from parsed AST node pointers to their owning [`CstNode`]s.
+/// Key identifying a mapped CST entry in [`CstNodeMap`].
 ///
-/// Owns all CST payloads in an internal [`CstArena`] and indexes them by
-/// `*mut AstNode` via `DenseHashMap`, with zero raw CST pointers or RTTI casts.
+/// Legacy raw-pointer AST nodes use [`CstNodeKey::Node`], while arena-backed
+/// attributes use [`CstNodeKey::Attr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CstNodeKey {
+    Node(*mut AstNode),
+    Attr(AttrId),
+}
+
+/// Safe mapping from parsed AST node pointers / arena handles to their owning
+/// [`CstNode`]s.
+///
+/// Owns all CST payloads in an internal [`CstArena`] and indexes legacy nodes by
+/// `*mut AstNode` and arena-allocated attributes by [`AttrId`] via `DenseHashMap`,
+/// with zero raw CST pointers or RTTI casts.
 #[derive(Debug, Clone)]
 pub struct CstNodeMap {
     arena: CstArena,
     index: DenseHashMap<*mut AstNode, CstSlot>,
+    attr_index: DenseHashMap<AttrId, CstSlot>,
 }
 
 impl Default for CstNodeMap {
@@ -167,6 +181,7 @@ impl CstNodeMap {
         Self {
             arena: CstArena::new(),
             index: DenseHashMap::new(core::ptr::null_mut()),
+            attr_index: DenseHashMap::new(AttrId::NONE),
         }
     }
 
@@ -193,12 +208,39 @@ impl CstNodeMap {
             .map(|existing| (existing, false))
     }
 
+    /// Inserts `node` for `key` if `key` is valid (`AttrId::is_some`) and not
+    /// already mapped, using a single hash-table probe.
+    #[inline(never)]
+    pub fn try_insert_attr(&mut self, key: AttrId, node: CstNode) -> Option<(&mut CstNode, bool)> {
+        if key.is_none() {
+            return None;
+        }
+        let next_id = CstId::from_index(self.arena.len())?;
+        let (slot, fresh) = self.attr_index.try_insert(key, CstSlot(Some(next_id)))?;
+        if fresh {
+            self.arena.nodes.push(node);
+            return self.arena.get_mut(next_id).map(|inserted| (inserted, true));
+        }
+        let existing_id = slot.0?;
+        self.arena
+            .get_mut(existing_id)
+            .map(|existing| (existing, false))
+    }
+
     #[inline]
     fn find_id(&self, key: *mut AstNode) -> Option<CstId> {
         if key.is_null() {
             return None;
         }
         self.index.find(&key).and_then(|slot| slot.0)
+    }
+
+    #[inline]
+    fn find_attr_id(&self, key: AttrId) -> Option<CstId> {
+        if key.is_none() {
+            return None;
+        }
+        self.attr_index.find(&key).and_then(|slot| slot.0)
     }
 
     #[inline]
@@ -224,6 +266,18 @@ impl CstNodeMap {
     }
 
     #[inline]
+    pub fn find_attr(&self, key: AttrId) -> Option<&CstNode> {
+        let id = self.find_attr_id(key)?;
+        self.arena.get(id)
+    }
+
+    #[inline]
+    pub fn find_attr_mut(&mut self, key: AttrId) -> Option<&mut CstNode> {
+        let id = self.find_attr_id(key)?;
+        self.arena.get_mut(id)
+    }
+
+    #[inline]
     pub fn contains(&self, key: *mut AstNode) -> bool {
         self.find_id(key).is_some()
     }
@@ -234,28 +288,34 @@ impl CstNodeMap {
     }
 
     #[inline]
+    pub fn contains_attr(&self, key: AttrId) -> bool {
+        self.find_attr_id(key).is_some()
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
-        self.index.size()
+        self.index.size().saturating_add(self.attr_index.size())
     }
 
     #[inline]
     pub fn size(&self) -> usize {
-        self.index.size()
+        self.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.index.is_empty() && self.attr_index.is_empty()
     }
 
     #[inline]
     pub fn empty(&self) -> bool {
-        self.index.empty()
+        self.is_empty()
     }
 
     #[inline]
     pub fn clear(&mut self) {
         self.index.clear();
+        self.attr_index.clear();
         self.arena.clear();
     }
 
@@ -269,8 +329,27 @@ impl CstNodeMap {
         self.arena.as_slice()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (*mut AstNode, &CstNode)> {
+    /// Iterates over every mapped CST entry (both legacy pointer-keyed nodes
+    /// and arena-backed attribute entries), matching [`Self::len`].
+    pub fn iter(&self) -> impl Iterator<Item = (CstNodeKey, &CstNode)> {
+        self.iter_nodes()
+            .map(|(key, node)| (CstNodeKey::Node(key), node))
+            .chain(
+                self.iter_attrs()
+                    .map(|(key, node)| (CstNodeKey::Attr(key), node)),
+            )
+    }
+
+    pub fn iter_nodes(&self) -> impl Iterator<Item = (*mut AstNode, &CstNode)> {
         self.index.iter().filter_map(|(&key, slot)| {
+            let id = slot.0?;
+            let node = self.arena.get(id)?;
+            Some((key, node))
+        })
+    }
+
+    pub fn iter_attrs(&self) -> impl Iterator<Item = (AttrId, &CstNode)> {
+        self.attr_index.iter().filter_map(|(&key, slot)| {
             let id = slot.0?;
             let node = self.arena.get(id)?;
             Some((key, node))
@@ -1095,22 +1174,22 @@ impl CstTypePackGeneric {
 
 impl Parser<'_, '_> {
     #[inline(never)]
-    pub(crate) fn record_cst_attr(&mut self, node: *mut AstNode, has_at: bool) {
+    pub(crate) fn record_cst_attr(&mut self, attr: AttrId, has_at: bool) {
         self.cst_node_map
-            .try_insert(node, CstNode::Attr(CstAttr::new(has_at)));
+            .try_insert_attr(attr, CstNode::Attr(CstAttr::new(has_at)));
     }
 
     #[inline(never)]
     pub(crate) fn record_cst_parametrized_attr(
         &mut self,
-        node: *mut AstNode,
+        attr: AttrId,
         open_paren_position: Position,
         close_paren_position: Position,
         arg_comma_positions: ScratchMark<ScratchPosition2>,
     ) {
         let copied_arg_commas = self.copy_scratch_boxed(arg_comma_positions);
-        self.cst_node_map.try_insert(
-            node,
+        self.cst_node_map.try_insert_attr(
+            attr,
             CstNode::ParametrizedAttr(CstParametrizedAttr::new(
                 open_paren_position,
                 close_paren_position,
@@ -2009,6 +2088,44 @@ type function Tf(a) return a end
         };
 
         let nodes = cst_map.arena().as_slice();
+        assert_eq!(cst_map.len(), nodes.len());
+        assert_eq!(cst_map.iter().count(), nodes.len());
+        assert_eq!(
+            cst_map.iter_nodes().count() + cst_map.iter_attrs().count(),
+            nodes.len()
+        );
+        assert!(cst_map.iter().any(|(key, n)| matches!(
+            (key, n),
+            (CstNodeKey::Attr(id), CstNode::Attr(_)) if id.is_some()
+        )));
+        assert!(cst_map.iter_attrs().any(|(id, n)| id.is_some()
+            && cst_map.find_attr(id) == Some(n)
+            && matches!(n, CstNode::Attr(a) if a.has_at)));
+
+        // Regression check: `@native function f() end` produces 3 CST entries
+        // (2 pointer-keyed nodes + 1 attribute) and `iter()` yields all 3.
+        let mut allocator = Allocator::allocator();
+        let mut names = AstNameTable::new();
+        let attr_src = "@native function f() end";
+        let attr_res = Parser::parse(
+            attr_src,
+            attr_src.len(),
+            &mut names,
+            &mut allocator,
+            ParseOptions {
+                store_cst_data: true,
+                ..Default::default()
+            },
+        );
+        assert!(attr_res.errors.is_empty());
+        assert_eq!(attr_res.cst_node_map.len(), 3);
+        assert_eq!(attr_res.cst_node_map.nodes().len(), 3);
+        assert_eq!(attr_res.cst_node_map.iter().count(), 3);
+        assert_eq!(attr_res.cst_node_map.iter_nodes().count(), 2);
+        assert_eq!(attr_res.cst_node_map.iter_attrs().count(), 1);
+        assert!(attr_res.cst_node_map.iter().any(|(key, node)| {
+            matches!((key, node), (CstNodeKey::Attr(id), CstNode::Attr(_)) if id.is_some())
+        }));
         assert!(nodes
             .iter()
             .any(|n| matches!(n, CstNode::Attr(a) if a.has_at)));

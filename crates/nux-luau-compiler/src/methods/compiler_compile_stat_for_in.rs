@@ -10,6 +10,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         unsafe {
             let stat_ref = &*stat;
+            let stat_vars = self.arena.locals(stat_ref.vars);
             let saved_reg_top = self.reg_top;
 
             let old_locals = self.local_stack.len();
@@ -26,14 +27,13 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             self.compile_expr_list_temp(&stat_ref.values, regs, 3, true)?;
 
-            let vars =
-                self.alloc_reg(stat as *mut _, core::cmp::max(stat_ref.vars.size as u32, 2))?;
+            let vars = self.alloc_reg(stat as *mut _, core::cmp::max(stat_vars.len() as u32, 2))?;
             LUAU_ASSERT!(vars == regs.wrapping_add(3));
             let vars_alloc_pc = self.bytecode.get_debug_pc();
 
             let mut skip_op = LuauOpcode::LOP_FORGPREP;
 
-            if self.options.optimization_level >= 1 && stat_ref.vars.size <= 2 {
+            if self.options.optimization_level >= 1 && stat_vars.len() <= 2 {
                 if stat_ref.values.size == 1
                     && nux_luau_ast::rtti::ast_node_is::<
                         nux_luau_ast::records::ast_expr_call::AstExprCall,
@@ -80,12 +80,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             let loop_label = self.bytecode.emit_label();
 
-            for i in 0..stat_ref.vars.size {
-                self.push_local(
-                    *stat_ref.vars.data.add(i),
-                    vars.wrapping_add(i as u8),
-                    vars_alloc_pc,
-                )?;
+            for (i, &var_id) in stat_vars.iter().enumerate() {
+                self.push_local(var_id, vars.wrapping_add(i as u8), vars_alloc_pc)?;
             }
 
             self.compile_stat(stat_ref.body as *mut _)?;
@@ -104,7 +100,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     0x80000000
                 } else {
                     0
-                } | stat_ref.vars.size as u32,
+                } | stat_vars.len() as u32,
             );
 
             let end_label = self.bytecode.emit_label();

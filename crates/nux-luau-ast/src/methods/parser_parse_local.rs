@@ -1,7 +1,7 @@
+use crate::arena::{AstSlice, AttrId};
 use crate::enums::type_lexer::Type;
 use crate::functions::is_enough_values::is_enough_values;
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_local::AstStatLocal;
@@ -20,7 +20,7 @@ impl Parser<'_, '_> {
         &mut self,
         start: Location,
         keyword_position: Position,
-        attributes: &AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
         is_const: bool,
         cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
     ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
@@ -84,7 +84,7 @@ impl Parser<'_, '_> {
 
             return Ok(node as *mut AstStat);
         } else {
-            if attributes.size != 0 {
+            if !attributes.is_empty() {
                 let loc = self.lexer.current().location;
                 let current_str = self
                     .lexer
@@ -157,7 +157,7 @@ impl Parser<'_, '_> {
                 Some(last) => unsafe { (*last).base.location },
             };
 
-            let vars_array = p.copy_scratch(vars);
+            let vars_array = p.copy_scratch_locals(vars);
             let values_array = p.copy_scratch(values);
             let node = p.alloc(AstStatLocal::new(
                 Location::new(start.begin, end.end),

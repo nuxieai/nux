@@ -54,7 +54,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             return Ok(false);
         }
 
-        let func_args = unsafe { (*func).args.as_slice() };
+        let func_args = self.arena.locals(unsafe { (*func).args });
         let (expr_args, expr_func) = unsafe { ((*expr).args.as_slice(), (*expr).func) };
 
         let mut varc = [false; 8];

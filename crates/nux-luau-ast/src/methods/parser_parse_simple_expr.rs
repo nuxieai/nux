@@ -1,3 +1,4 @@
+use crate::arena::AstSlice;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_constant_bool::AstExprConstantBool;
@@ -43,7 +44,7 @@ impl Parser<'_, '_> {
                     &match_function,
                     &AstName::new(),
                     None,
-                    &AstArray::default(),
+                    AstSlice::EMPTY,
                     false,
                     None,
                 )?

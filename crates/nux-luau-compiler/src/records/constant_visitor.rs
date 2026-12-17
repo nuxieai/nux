@@ -11,9 +11,9 @@ use crate::type_aliases::library_member_constant_callback::LibraryMemberConstant
 use crate::type_aliases::local_constant_change_log::LocalConstantChangeLog;
 use alloc::string::String;
 use alloc::vec::Vec;
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
@@ -24,9 +24,10 @@ use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 #[derive(Debug)]
 pub(crate) struct ConstantVisitor<'a, 'pool> {
+    pub(crate) arena: &'a AstArena,
     pub(crate) constants: &'a mut DenseHashMap<*mut AstExpr, Constant>,
-    pub(crate) variables: &'a mut DenseHashMap<*mut AstLocal, Variable>,
-    pub(crate) locals: &'a mut DenseHashMap<*mut AstLocal, Constant>,
+    pub(crate) variables: &'a mut DenseHashMap<LocalId, Variable>,
+    pub(crate) locals: &'a mut DenseHashMap<LocalId, Constant>,
     pub(crate) const_strings: &'a mut ConstStringPool<'pool>,
     pub(crate) builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
     pub(crate) fold_library_k: &'a DenseHashSet<AstName>,
@@ -36,8 +37,8 @@ pub(crate) struct ConstantVisitor<'a, 'pool> {
     pub(crate) constant_tables: Vec<DenseHashMap<AstName, Constant>>,
     pub(crate) was_empty: bool,
     pub(crate) builtin_args: Vec<Constant>,
-    pub(crate) constant_table_locals: &'a DenseHashMap<*mut AstLocal, TableConstantKind>,
-    pub(crate) table_locals: DenseHashMap<*mut AstLocal, Constant>,
+    pub(crate) constant_table_locals: &'a DenseHashMap<LocalId, TableConstantKind>,
+    pub(crate) table_locals: DenseHashMap<LocalId, Constant>,
     pub(crate) expr_change_log: Option<&'a mut ExprConstantChangeLog>,
     pub(crate) local_change_log: Option<&'a mut LocalConstantChangeLog>,
     pub(crate) error: Option<CompileError>,
@@ -47,24 +48,26 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::self_named_constructors)]
     pub(crate) fn constant_visitor(
+        arena: &'a AstArena,
         constants: &'a mut DenseHashMap<*mut AstExpr, Constant>,
-        variables: &'a mut DenseHashMap<*mut AstLocal, Variable>,
-        locals: &'a mut DenseHashMap<*mut AstLocal, Constant>,
+        variables: &'a mut DenseHashMap<LocalId, Variable>,
+        locals: &'a mut DenseHashMap<LocalId, Constant>,
         const_strings: &'a mut ConstStringPool<'pool>,
         builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
         fold_library_k: &'a DenseHashSet<AstName>,
         vector_double_precision: bool,
         library_member_constant_cb: LibraryMemberConstantCallback,
         string_table: &'a mut AstNameTable,
-        constant_table_locals: &'a DenseHashMap<*mut AstLocal, TableConstantKind>,
+        constant_table_locals: &'a DenseHashMap<LocalId, TableConstantKind>,
         expr_change_log: Option<&'a mut ExprConstantChangeLog>,
         local_change_log: Option<&'a mut LocalConstantChangeLog>,
     ) -> Self {
         let constant_tables = Vec::with_capacity(16);
-        let table_locals = DenseHashMap::new(core::ptr::null_mut());
+        let table_locals = DenseHashMap::new(LocalId::NONE);
         let was_empty = constants.empty() && locals.empty();
 
         Self {
+            arena,
             constants,
             variables,
             locals,
@@ -372,8 +375,10 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
             >(ast_node)
             .as_ref()
         } {
+            let arena = self.arena;
             unsafe {
                 nux_luau_ast::visit::ast_stat_visit(
+                    arena,
                     expr.body as *mut nux_luau_ast::records::ast_stat::AstStat,
                     self as &mut dyn AstVisitor,
                 );
@@ -540,7 +545,7 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
         }
     }
 
-    fn record_local_constant(&mut self, key: *mut AstLocal, value: Constant) {
+    fn record_local_constant(&mut self, key: LocalId, value: Constant) {
         if value.r#type == Type::Type_Table {
             // Table constants are recorded in a separate map
         } else if value.r#type != Type::Type_Unknown {
@@ -569,7 +574,7 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
         }
     }
 
-    fn log_local_change(&mut self, key: *mut AstLocal, existing: Option<Constant>) {
+    fn log_local_change(&mut self, key: LocalId, existing: Option<Constant>) {
         if let Some(log) = self.local_change_log.as_deref_mut() {
             let old = existing
                 .or_else(|| self.locals.find(&key).copied())
@@ -584,7 +589,7 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
         }
     }
 
-    fn record_value(&mut self, local: *mut AstLocal, value: Constant) {
+    fn record_value(&mut self, local: LocalId, value: Constant) {
         let Some(v) = self.variables.find_mut(&local) else {
             nux_luau_common::LUAU_ASSERT!(false, "local missing from variables map");
             return;
@@ -608,7 +613,7 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
         if self.error.is_some() {
             return false;
         }
-        let vars = node.vars.as_slice();
+        let vars = self.arena.locals(node.vars);
         let values = node.values.as_slice();
 
         for (&local, &rhs) in vars.iter().zip(values.iter()) {
