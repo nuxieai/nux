@@ -9934,6 +9934,7 @@ mod tests {
         use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
 
         let mut scene = Scene::with_size(300.0, 300.0);
+        scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
         let mut b = NxcbBuilder::new();
         // Scrollable viewport 300x100 with 4 vertical rows of 100px -> max_scroll_y = 300.
         b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
@@ -11706,6 +11707,7 @@ mod tests {
         };
 
         let mut scene = Scene::with_size(200.0, 200.0);
+        scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
         let mut b = NxcbBuilder::new();
         // 200x100 viewport with 3 children of height 100 each (y=0, 100, 200; max_scroll_y=200),
         // ElasticScrollPhysics + snap = true.
@@ -11790,6 +11792,7 @@ mod tests {
         use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
 
         let mut scene = Scene::with_size(200.0, 200.0);
+        scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
         let mut b = NxcbBuilder::new();
         // Outer vertical scroller (200x100, content 300 -> max_y=200) containing:
         // - Inner vertical scroller (200x100, content 150 -> max_y=50)
