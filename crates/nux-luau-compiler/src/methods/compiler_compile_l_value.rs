@@ -26,14 +26,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         || !self.exports.exported_functions.contains(&expr_local_id))
                 {
                     if let Some(local) = expr_local_info {
+                        let node_loc = (*node).base.location;
                         return Ok(LValue {
                             kind: Kind::Kind_IndexName,
-                            reg: self.get_export_table_reg(node as *mut _)?,
+                            reg: self.get_export_table_reg(node_loc)?,
                             upval: 0,
                             index: 0,
                             number: 0,
                             name: LValueName::AstName(local.name),
-                            location: (*node).base.location,
+                            location: node_loc,
                         });
                     }
                 }

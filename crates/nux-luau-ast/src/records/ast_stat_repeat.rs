@@ -1,16 +1,10 @@
+use crate::arena::BlockId;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_block::AstStatBlock;
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstStatRepeat {
-    pub base: AstStat,
     pub condition: *mut AstExpr,
-    pub body: *mut AstStatBlock,
+    pub body: BlockId,
+    #[allow(non_snake_case)]
     pub DEPRECATED_hasUntil: bool,
-}
-
-impl crate::rtti::AstNodeClass for AstStatRepeat {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstStatRepeat");
 }

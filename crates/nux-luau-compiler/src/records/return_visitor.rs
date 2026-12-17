@@ -33,6 +33,7 @@
 
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::records::ast_stat::AstStatNode;
 use nux_luau_ast::records::ast_stat_return::AstStatReturn;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 
@@ -68,7 +69,7 @@ impl AstVisitor for ReturnVisitor<'_, '_, '_> {
         self.visit_ast_expr(node)
     }
 
-    fn visit_stat_return(&mut self, node: &AstStatReturn) -> bool {
-        self.visit_ast_stat_return(node)
+    fn visit_stat_return(&mut self, _node: &AstStatNode, stat: &AstStatReturn) -> bool {
+        self.visit_ast_stat_return(stat)
     }
 }

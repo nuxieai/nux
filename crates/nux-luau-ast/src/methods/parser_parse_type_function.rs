@@ -1,7 +1,4 @@
-use crate::arena::AstSlice;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_type_function::AstStatTypeFunction;
+use crate::arena::{AstSlice, StatId};
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::name::Name;
@@ -14,7 +11,7 @@ impl Parser<'_, '_> {
         start: &Location,
         exported: bool,
         type_keyword_position: Position,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         let match_fn = *self.lexer.current();
         self.next_lexeme();
 
@@ -48,23 +45,23 @@ impl Parser<'_, '_> {
         let has_errors = self.parse_errors.len() > errors_at_start;
 
         let body_end = unsafe { (*body).base.base.location.end };
-        let node = self.alloc(AstStatTypeFunction::new(
+        let node = self.arena.alloc_stat_type_function(
             Location::new(start.begin, body_end),
             fn_name.name,
             fn_name.location,
             body,
             exported,
             has_errors,
-        ));
+        );
 
         if self.options.store_cst_data {
             self.record_cst_stat_type_function(
-                node as *mut AstNode,
+                node,
                 type_keyword_position,
                 match_fn.location.begin,
             );
         }
 
-        Ok(node as *mut AstStat)
+        Ok(node)
     }
 }

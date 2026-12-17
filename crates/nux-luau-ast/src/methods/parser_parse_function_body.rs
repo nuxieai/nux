@@ -154,8 +154,8 @@ impl Parser<'_, '_> {
 
         let has_end =
             p.expect_match_end_and_consume(Type::ReservedEnd, &MatchLexeme::new(match_function))?;
-        unsafe {
-            (*body).has_end = has_end;
+        if let Some(block) = p.arena.block_mut(body) {
+            block.has_end = has_end;
         }
 
         let function_depth = p.function_stack.len();

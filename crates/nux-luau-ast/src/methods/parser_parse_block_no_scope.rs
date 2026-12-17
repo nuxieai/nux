@@ -1,13 +1,12 @@
+use crate::arena::BlockId;
 use crate::functions::is_stat_last::is_stat_last;
-use crate::records::ast_stat_block::AstStatBlock;
+use crate::records::ast_stat::AstStatKind;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchStat;
 
 impl Parser<'_, '_> {
-    pub fn parse_block_no_scope(
-        &mut self,
-    ) -> Result<*mut AstStatBlock, crate::records::parser::ParseAbort> {
+    pub fn parse_block_no_scope(&mut self) -> Result<BlockId, crate::records::parser::ParseAbort> {
         let mut guard = self.scratch_guard::<ScratchStat>();
         let body = guard.mark();
         let p = guard.parser();
@@ -26,24 +25,32 @@ impl Parser<'_, '_> {
             if p.lexer.current().r#type == crate::records::lexeme::Type::Semicolon {
                 p.next_lexeme();
                 let end = p.lexer.previous_location().end;
-                unsafe {
-                    (*stat).has_semicolon = true;
+                let mut block_to_sync = None;
+                if let Some(stat_node) = p.arena.stat_mut(stat) {
+                    stat_node.has_semicolon = true;
+                    stat_node.location.end = end;
+                    if let AstStatKind::Block(block_id) = stat_node.kind {
+                        block_to_sync = Some(block_id);
+                    }
                 }
-                unsafe {
-                    (*stat).base.location.end = end;
+                if let Some(block_id) = block_to_sync {
+                    if let Some(block) = p.arena.block_mut(block_id) {
+                        block.has_semicolon = true;
+                        block.location.end = end;
+                    }
                 }
             }
 
             p.scratch_push(body, stat);
 
-            if is_stat_last(stat) {
+            if is_stat_last(&p.arena, stat) {
                 break;
             }
         }
 
         let location = Location::new(prev_position, p.lexer.current().location.begin);
-        let body_array = p.copy_scratch(body);
-        let node = p.alloc(AstStatBlock::new(location, body_array, true));
+        let body_slice = p.copy_scratch_stats(body);
+        let node = p.arena.alloc_block(location, body_slice, true);
 
         // C++ parseBlockNoScope creates NO CstNode for a block (there is no
         // CstStatBlock in the Luau parser at all). The port invented one, which gave

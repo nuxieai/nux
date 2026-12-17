@@ -9,9 +9,8 @@
 use crate::enums::global::Global;
 use crate::records::value_visitor::ValueVisitor;
 use crate::records::variable::Variable;
-use nux_luau_ast::arena::{AstArena, LocalId};
+use nux_luau_ast::arena::{AstArena, BlockId, LocalId};
 use nux_luau_ast::records::ast_name::AstName;
-use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
@@ -22,7 +21,7 @@ pub fn track_values(
     class_locals: &mut DenseHashMap<AstName, LocalId>,
     exported_functions: &mut DenseHashSet<LocalId>,
     exported_variables: &mut alloc::vec::Vec<LocalId>,
-    root: *mut AstNode,
+    root: BlockId,
 ) {
     let mut visitor = ValueVisitor::value_visitor_with_exports(
         arena,
@@ -33,9 +32,7 @@ pub fn track_values(
         exported_variables,
     );
 
-    unsafe {
-        nux_luau_ast::visit::dispatch_node(arena, root, &mut visitor);
-    }
+    nux_luau_ast::visit::ast_stat_block_visit(arena, root, &mut visitor);
 
     *globals = visitor.globals;
     *variables = visitor.variables;
@@ -47,13 +44,11 @@ pub fn track_values_deprecated(
     globals: &mut DenseHashMap<AstName, Global>,
     variables: &mut DenseHashMap<LocalId, Variable>,
     class_locals: &mut DenseHashMap<AstName, LocalId>,
-    root: *mut AstNode,
+    root: BlockId,
 ) {
     let mut visitor = ValueVisitor::value_visitor(arena, globals, variables, class_locals);
 
-    unsafe {
-        nux_luau_ast::visit::dispatch_node(arena, root, &mut visitor);
-    }
+    nux_luau_ast::visit::ast_stat_block_visit(arena, root, &mut visitor);
 
     *globals = visitor.globals;
     *variables = visitor.variables;

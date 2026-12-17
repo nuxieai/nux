@@ -1,19 +1,12 @@
-use crate::arena::LocalId;
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstSlice, LocalId};
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_stat::AstStat;
 use crate::type_aliases::ast_class_member::AstClassMember;
 
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstStatClass {
-    pub base: AstStat,
     pub name: LocalId,
     pub super_: *mut AstExpr,
-    pub members: AstArray<AstClassMember>,
+    pub members: AstSlice<AstClassMember>,
     pub exported: bool,
-}
-
-impl crate::rtti::AstNodeClass for AstStatClass {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstStatClass");
 }

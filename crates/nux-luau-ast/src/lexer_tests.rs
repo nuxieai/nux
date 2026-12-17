@@ -457,7 +457,7 @@ fn parse_bytes_preserves_non_utf8_string_and_interp_escapes() {
         "unexpected errors: {:?}",
         result.errors
     );
-    assert!(!result.root.is_null());
+    assert!(result.root.is_some());
     // Verify recorded lexemes resolve safely against the source slice.
     let quoted_lex = result
         .lexemes
@@ -505,7 +505,7 @@ fn lexeme_offset_zero_and_confusable_lookup_are_safe() {
         Parser::parse_chunk,
     );
     assert!(parsed.errors.is_empty());
-    assert!(!parsed.root.is_null());
+    assert!(parsed.root.is_some());
 }
 
 #[test]

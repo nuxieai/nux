@@ -1,31 +1,18 @@
-use crate::arena::LocalId;
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstSlice, LocalId};
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_class::AstStatClass;
-use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 use crate::type_aliases::ast_class_member::AstClassMember;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl AstStatClass {
     pub fn new(
-        location: Location,
         name: LocalId,
         super_: *mut AstExpr,
-        members: AstArray<AstClassMember>,
+        members: AstSlice<AstClassMember>,
         exported: bool,
     ) -> Self {
         LUAU_ASSERT!(nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get());
         Self {
-            base: AstStat {
-                base: AstNode {
-                    class_index: <Self as AstNodeClass>::CLASS_INDEX,
-                    location,
-                },
-                has_semicolon: false,
-            },
             name,
             super_,
             members,
@@ -36,11 +23,10 @@ impl AstStatClass {
 
 #[export_name = "luaur_ast_stat_class_ast_stat_class"]
 pub extern "C" fn ast_stat_class_ast_stat_class(
-    location: Location,
     name: LocalId,
     super_: *mut AstExpr,
-    members: AstArray<AstClassMember>,
+    members: AstSlice<AstClassMember>,
     exported: bool,
 ) -> AstStatClass {
-    AstStatClass::new(location, name, super_, members, exported)
+    AstStatClass::new(name, super_, members, exported)
 }

@@ -1,13 +1,11 @@
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_return::AstStatReturn;
+use crate::arena::StatId;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ExprScratch, PositionScratch, ScratchExpr, ScratchPosition};
 
 impl Parser<'_, '_> {
-    pub fn parse_return(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    pub fn parse_return(&mut self) -> Result<StatId, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
         self.next_lexeme();
 
@@ -30,19 +28,17 @@ impl Parser<'_, '_> {
         };
 
         let list_array = p.copy_scratch(list);
-        let node = p.alloc(AstStatReturn::new(
-            Location::new(start.begin, end.end),
-            list_array,
-        ));
+        let location = Location::new(start.begin, end.end);
+        let node = p.arena.alloc_stat_return(location, list_array);
 
         if p.options.store_cst_data {
-            p.record_cst_stat_return(node as *mut AstNode, comma_positions);
+            p.record_cst_stat_return(node, comma_positions);
         }
 
         if nux_luau_common::FFlag::LuauExportValueSyntax.get() && p.function_stack.len() == 1 {
             if !p.declared_export_bindings.is_empty() {
                 p.report_location_c_char_item(
-                    unsafe { (*node).base.base.location },
+                    location,
                     format_args!("Exporting values is not compatible with top-level return (export/return conflict)"),
                 )?;
             }
@@ -50,6 +46,6 @@ impl Parser<'_, '_> {
             p.has_module_return = true;
         }
 
-        Ok(node as *mut AstStat)
+        Ok(node)
     }
 }

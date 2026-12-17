@@ -1,45 +1,49 @@
 //! Inline port of `luau/tests/AstVisitor.test.cpp` (`TEST_SUITE("AstVisitorTest")`).
 //! Verifies the parser + AST visitor traversal end to end: a tracking visitor
 //! records every node it's offered, and the tests assert the exact node
-//! sequence (and RTTI class) for parsed snippets.
+//! sequence for parsed snippets.
 //!
 //! Two visitor variants mirror the C++ fixtures:
-//! - `Tracking` overrides only the base node hook, so it never descends into
-//!   type annotations (the trait's `visit_type` defaults to `false`).
+//! - `Tracking` overrides `visit_node` and `visit_stat`, so it never descends
+//!   into type annotations (the trait's `visit_type` defaults to `false`).
 //! - `TrackingWiths` also records/descends types (C++ `AstTypeVisitorTrackingWiths`).
 
 #![cfg(test)]
 
-use crate::arena::AstArena;
+use crate::arena::{AstArena, BlockId};
 use crate::records::allocator::Allocator;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_constant_number::AstExprConstantNumber;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_block::AstStatBlock;
-use crate::records::ast_stat_local::AstStatLocal;
+use crate::records::ast_stat::{AstStatKind, AstStatNode};
 use crate::records::ast_type::{AstTypeKind, AstTypeNode};
 use crate::records::ast_type_pack::AstTypePackNode;
 use crate::records::ast_visitor::AstVisitor;
 use crate::records::parse_options::ParseOptions;
 use crate::records::parser::Parser;
 use crate::rtti::AstNodeClass;
-use crate::visit::AstVisitable;
+use crate::visit::ast_stat_block_visit;
 
 enum VisitedEntry {
     Node(AstNode),
+    Stat(AstStatNode),
     Type(AstTypeNode),
 }
 
 #[derive(Default)]
 struct Tracking {
-    nodes: Vec<AstNode>,
+    nodes: Vec<VisitedEntry>,
 }
 
 impl AstVisitor for Tracking {
     fn visit_node(&mut self, node: &AstNode) -> bool {
-        self.nodes.push(node.clone());
+        self.nodes.push(VisitedEntry::Node(node.clone()));
+        true
+    }
+
+    fn visit_stat(&mut self, node: &AstStatNode) -> bool {
+        self.nodes.push(VisitedEntry::Stat(*node));
         true
     }
 }
@@ -55,18 +59,33 @@ impl AstVisitor for TrackingWiths {
         true
     }
 
+    fn visit_stat(&mut self, node: &AstStatNode) -> bool {
+        self.nodes.push(VisitedEntry::Stat(*node));
+        true
+    }
+
     fn visit_type(&mut self, node: &AstTypeNode) -> bool {
         self.nodes.push(VisitedEntry::Type(*node));
         true
     }
 }
 
-fn is<T: AstNodeClass>(node: &AstNode) -> bool {
-    node.is::<T>()
+fn entry_is_node<T: AstNodeClass>(entry: &VisitedEntry) -> bool {
+    matches!(entry, VisitedEntry::Node(node) if node.is::<T>())
 }
 
-fn entry_is<T: AstNodeClass>(entry: &VisitedEntry) -> bool {
-    matches!(entry, VisitedEntry::Node(node) if node.is::<T>())
+fn entry_is_stat_block(entry: &VisitedEntry) -> bool {
+    matches!(
+        entry,
+        VisitedEntry::Stat(node) if matches!(node.kind, AstStatKind::Block(_))
+    )
+}
+
+fn entry_is_stat_local(entry: &VisitedEntry) -> bool {
+    matches!(
+        entry,
+        VisitedEntry::Stat(node) if matches!(node.kind, AstStatKind::Local(_))
+    )
 }
 
 fn entry_is_type_ref(entry: &VisitedEntry) -> bool {
@@ -82,7 +101,7 @@ fn with_block_in_names(
     src: &str,
     names: &mut AstNameTable,
     options: ParseOptions,
-    f: impl FnOnce(&AstArena, &AstStatBlock, &AstNameTable),
+    f: impl FnOnce(&AstArena, BlockId, &AstNameTable),
 ) {
     let mut allocator = Allocator::allocator();
     let result = Parser::parse(src, src.len(), names, &mut allocator, options);
@@ -91,9 +110,8 @@ fn with_block_in_names(
         "unexpected parse errors: {}",
         result.errors.len()
     );
-    assert!(!result.root.is_null(), "expected non-null parse root");
-    let block = unsafe { &*result.root };
-    f(&result.arena, block, names);
+    assert!(result.root.is_some(), "expected valid parse root");
+    f(&result.arena, result.root, names);
 }
 
 /// Parse `src` with `options` (requiring no errors) and hand the root block,
@@ -101,14 +119,14 @@ fn with_block_in_names(
 fn with_block_opts(
     src: &str,
     options: ParseOptions,
-    f: impl FnOnce(&AstArena, &AstStatBlock, &AstNameTable),
+    f: impl FnOnce(&AstArena, BlockId, &AstNameTable),
 ) {
     let mut names = AstNameTable::new();
     with_block_in_names(src, &mut names, options, f);
 }
 
 /// Parse `src` (requiring no errors) and hand the arena and root block to `f`.
-fn with_block(src: &str, f: impl FnOnce(&AstArena, &AstStatBlock)) {
+fn with_block(src: &str, f: impl FnOnce(&AstArena, BlockId)) {
     with_block_opts(src, ParseOptions::default(), |arena, block, _| {
         f(arena, block)
     });
@@ -118,11 +136,11 @@ fn with_block(src: &str, f: impl FnOnce(&AstArena, &AstStatBlock)) {
 fn type_annotations_are_not_visited() {
     with_block("local a: A<number>\n", |arena, block| {
         let mut v = Tracking::default();
-        block.visit(arena, &mut v);
+        ast_stat_block_visit(arena, block, &mut v);
         // Only the block and the local — the annotation and its type argument
         // are NOT visited (visit_type defaults to false).
-        assert!(is::<AstStatBlock>(&v.nodes[0]));
-        assert!(is::<AstStatLocal>(&v.nodes[1]));
+        assert!(entry_is_stat_block(&v.nodes[0]));
+        assert!(entry_is_stat_local(&v.nodes[1]));
         assert_eq!(v.nodes.len(), 2);
     });
 }
@@ -131,9 +149,9 @@ fn type_annotations_are_not_visited() {
 fn local_two_bindings() {
     with_block("local a, b\n", |arena, block| {
         let mut v = Tracking::default();
-        block.visit(arena, &mut v);
-        assert!(is::<AstStatBlock>(&v.nodes[0]));
-        assert!(is::<AstStatLocal>(&v.nodes[1]));
+        ast_stat_block_visit(arena, block, &mut v);
+        assert!(entry_is_stat_block(&v.nodes[0]));
+        assert!(entry_is_stat_local(&v.nodes[1]));
         assert_eq!(v.nodes.len(), 2);
     });
 }
@@ -142,9 +160,9 @@ fn local_two_bindings() {
 fn local_two_annotated_bindings() {
     with_block("local a: A, b: B<number>\n", |arena, block| {
         let mut v = TrackingWiths::default();
-        block.visit(arena, &mut v);
-        assert!(entry_is::<AstStatBlock>(&v.nodes[0]));
-        assert!(entry_is::<AstStatLocal>(&v.nodes[1]));
+        ast_stat_block_visit(arena, block, &mut v);
+        assert!(entry_is_stat_block(&v.nodes[0]));
+        assert!(entry_is_stat_local(&v.nodes[1]));
         assert!(entry_is_type_ref(&v.nodes[2]));
         assert!(entry_is_type_ref(&v.nodes[3]));
         assert!(entry_is_type_ref(&v.nodes[4]));
@@ -155,14 +173,14 @@ fn local_two_annotated_bindings() {
 fn local_two_annotated_bindings_with_two_values() {
     with_block("local a: A, b: B<number> = 1, 2\n", |arena, block| {
         let mut v = TrackingWiths::default();
-        block.visit(arena, &mut v);
-        assert!(entry_is::<AstStatBlock>(&v.nodes[0]));
-        assert!(entry_is::<AstStatLocal>(&v.nodes[1]));
+        ast_stat_block_visit(arena, block, &mut v);
+        assert!(entry_is_stat_block(&v.nodes[0]));
+        assert!(entry_is_stat_local(&v.nodes[1]));
         assert!(entry_is_type_ref(&v.nodes[2]));
         assert!(entry_is_type_ref(&v.nodes[3]));
         assert!(entry_is_type_ref(&v.nodes[4]));
-        assert!(entry_is::<AstExprConstantNumber>(&v.nodes[5]));
-        assert!(entry_is::<AstExprConstantNumber>(&v.nodes[6]));
+        assert!(entry_is_node::<AstExprConstantNumber>(&v.nodes[5]));
+        assert!(entry_is_node::<AstExprConstantNumber>(&v.nodes[6]));
     });
 }
 
@@ -178,7 +196,7 @@ fn typed_fallback_chains_reach_category_hooks() {
     }
 
     impl AstVisitor for CategoryCounter {
-        fn visit_stat(&mut self, _node: &AstStat) -> bool {
+        fn visit_stat(&mut self, _node: &AstStatNode) -> bool {
             self.stats += 1;
             true
         }
@@ -208,7 +226,7 @@ fn typed_fallback_chains_reach_category_hooks() {
         "local function f(x: number): (string, ...boolean)\n  return x + 42\nend\n",
         |arena, block| {
             let mut v = CategoryCounter::default();
-            block.visit(arena, &mut v);
+            ast_stat_block_visit(arena, block, &mut v);
             assert!(v.stats >= 3); // block, local function, body block, return
             assert!(v.exprs >= 4); // function, binary, local x, number 42
             assert!(v.types >= 3); // number, string, boolean
@@ -238,8 +256,12 @@ fn quoted_empty_string_property_names_intern_as_nonzero_ast_names() {
             false
         }
 
-        fn visit_stat_declare_extern_type(&mut self, node: &AstStatDeclareExternType) -> bool {
-            for prop in node.props.as_slice() {
+        fn visit_stat_declare_extern_type(
+            &mut self,
+            _node: &AstStatNode,
+            stat: &AstStatDeclareExternType,
+        ) -> bool {
+            for prop in self.arena.declared_extern_type_props(stat.props) {
                 self.extern_props.push(prop.name);
             }
             false
@@ -259,7 +281,7 @@ fn quoted_empty_string_property_names_intern_as_nonzero_ast_names() {
                 table_props: Vec::new(),
                 extern_props: Vec::new(),
             };
-            block.visit(arena, &mut v);
+            ast_stat_block_visit(arena, block, &mut v);
             assert_eq!(v.table_props.len(), 1);
             assert_eq!(v.extern_props.len(), 1);
             let table_name = v.table_props[0];
@@ -335,7 +357,7 @@ fn fragment_resume_preserves_inherited_locals_without_id_collision() {
         },
         |arena, block, names| {
             let mut collector = NameRefCollector::default();
-            block.visit(arena, &mut collector);
+            ast_stat_block_visit(arena, block, &mut collector);
             assert!(collector.globals.is_empty(), "outer resolved as global");
             assert_eq!(collector.locals, vec![outer_id]);
             let resolved = arena.local(collector.locals[0]).expect("resolved outer");
@@ -353,7 +375,7 @@ fn fragment_resume_preserves_inherited_locals_without_id_collision() {
         },
         |arena, block, names| {
             let mut collector = NameRefCollector::default();
-            block.visit(arena, &mut collector);
+            ast_stat_block_visit(arena, block, &mut collector);
             assert!(collector.globals.is_empty(), "outer resolved as global");
             assert_eq!(collector.locals.len(), 2);
             assert_eq!(collector.locals[0], outer_id);
@@ -424,7 +446,7 @@ fn arena_type_visitor_covers_generics_singleton_strings_and_parse_type_entrypoin
                 type_nodes: 0,
                 type_packs: 0,
             };
-            block.visit(arena, &mut collector);
+            ast_stat_block_visit(arena, block, &mut collector);
             assert_eq!(collector.generic_types, 1);
             assert_eq!(collector.generic_type_packs, 1);
             assert_eq!(

@@ -1,16 +1,13 @@
-use crate::arena::{AstSlice, LocalId, TypeId};
+use crate::arena::{AstSlice, LocalId, StatId, TypeId};
 use crate::records::ast_class_method::AstClassMethod;
 use crate::records::ast_class_property::AstClassProperty;
 use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_class::AstStatClass;
-use crate::records::lexeme::{Lexeme, Type};
+use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchClassDeclarations;
-use crate::type_aliases::ast_class_member::AstClassMember;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 use nux_luau_common::records::variant::Variant2;
 use nux_luau_common::FFlag;
@@ -42,7 +39,7 @@ impl Parser<'_, '_> {
         &mut self,
         start: &Location,
         exported: bool,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         nux_luau_common::LUAU_ASSERT!(FFlag::DebugLuauUserDefinedClasses.get());
         let name_opt = self.parse_name_opt("type name")?;
 
@@ -262,20 +259,16 @@ impl Parser<'_, '_> {
             )?;
         }
 
-        let copied_declarations = p.copy_scratch(declarations);
-        let cls: *mut AstStatClass = p.alloc(AstStatClass::new(
-            location,
-            name_local,
-            super_,
-            copied_declarations,
-            exported,
-        ));
+        let copied_declarations = p.copy_scratch_class_members(declarations);
+        let cls =
+            p.arena
+                .alloc_stat_class(location, name_local, super_, copied_declarations, exported);
 
         if p.classes_within_module.contains(&name_local_name) {
             let expressions = p.copy_initializer_list_t(&[]);
-            let statements = p.copy_initializer_list_t(&[cls as *mut AstStat]);
+            let statements = p.arena.alloc_stat_slice(&[cls]);
             let cls_name = p.lexer.names().as_str_lossy(name_local_name).into_owned();
-            return Ok(p.report_stat_error(
+            return p.report_stat_error(
                 name_local_loc,
                 expressions,
                 statements,
@@ -283,9 +276,9 @@ impl Parser<'_, '_> {
                     "A class named '{}' has already been declared in this module",
                     cls_name
                 ),
-            )? as *mut AstStat);
+            );
         }
         p.classes_within_module.set(name_local_name, cls);
-        Ok(cls as *mut AstStat)
+        Ok(cls)
     }
 }

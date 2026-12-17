@@ -1,11 +1,7 @@
-use crate::arena::{AstSlice, AttrId};
+use crate::arena::{AstSlice, AttrId, StatId};
 use crate::enums::type_lexer::Type;
 use crate::functions::is_enough_values::is_enough_values;
 use crate::records::ast_array::AstArray;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_local::AstStatLocal;
-use crate::records::ast_stat_local_function::AstStatLocalFunction;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
@@ -23,12 +19,12 @@ impl Parser<'_, '_> {
         attributes: AstSlice<AttrId>,
         is_const: bool,
         cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         if !is_const {
             self.next_lexeme();
         }
 
-        Ok(if self.lexer.current().r#type == Type::ReservedFunction {
+        if self.lexer.current().r#type == Type::ReservedFunction {
             let mut match_function = *self.lexer.current();
             self.next_lexeme();
 
@@ -61,7 +57,7 @@ impl Parser<'_, '_> {
 
             let location = Location::new(start.begin, unsafe { (*body).base.base.location.end });
 
-            let node = self.alloc(AstStatLocalFunction::new(
+            let node = self.arena.alloc_stat_local_function(
                 location,
                 var,
                 body,
@@ -71,18 +67,18 @@ impl Parser<'_, '_> {
                 } else {
                     Position::missing()
                 },
-            ));
+            );
 
             if self.options.store_cst_data {
                 self.record_cst_stat_local_function(
-                    node as *mut AstNode,
+                    node,
                     cst_attr_lists,
                     keyword_position,
                     function_keyword_position,
                 );
             }
 
-            return Ok(node as *mut AstStat);
+            Ok(node)
         } else {
             if !attributes.is_empty() {
                 let loc = self.lexer.current().location;
@@ -90,21 +86,15 @@ impl Parser<'_, '_> {
                     .lexer
                     .current()
                     .to_string(self.lexer.source(), self.lexer.names());
-                return Ok(self.report_stat_error(
+                return self.report_stat_error(
                     loc,
-                    AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
-                    AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
+                    AstArray::default(),
+                    AstSlice::EMPTY,
                     format_args!(
                         "Expected 'function' after local declaration with attribute, but got {} instead",
                         current_str
                     ),
-                )? as *mut AstStat);
+                );
             }
 
             self.push_match_recovery_stop(Type::Operator.0 as usize);
@@ -159,31 +149,29 @@ impl Parser<'_, '_> {
 
             let vars_array = p.copy_scratch_locals(vars);
             let values_array = p.copy_scratch(values);
-            let node = p.alloc(AstStatLocal::new(
-                Location::new(start.begin, end.end),
+            let location = Location::new(start.begin, end.end);
+            let node = p.arena.alloc_stat_local(
+                location,
                 vars_array,
                 values_array,
                 equals_sign_location,
                 is_const,
-            ));
+                false,
+                None,
+            );
 
             if p.options.store_cst_data {
-                p.record_cst_stat_local(
-                    node as *mut AstNode,
-                    names,
-                    vars_comma_positions,
-                    values_comma_positions,
-                );
+                p.record_cst_stat_local(node, names, vars_comma_positions, values_comma_positions);
             }
 
             if is_const && !is_enough_values(p.scratch_slice(values), p.scratch_len(vars)) {
                 p.report(
-                    unsafe { (*node).base.base.location },
+                    location,
                     format_args!("Missing initializer in const declaration"),
                 )?;
             }
 
-            return Ok(node as *mut AstStat);
-        })
+            Ok(node)
+        }
     }
 }

@@ -46,7 +46,7 @@ fn parser_parse_fatal_result_defaults_lexemes_empty() {
         ParseOptions::default(),
     );
 
-    assert!(result.root.is_null());
+    assert!(result.root.is_none());
     assert!(!result.errors.is_empty());
     assert!(result.lexemes.is_empty());
 }

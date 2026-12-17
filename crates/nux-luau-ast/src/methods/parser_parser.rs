@@ -85,13 +85,22 @@ impl<'src, 'names> Parser<'src, 'names> {
         buffer: &'src [u8],
         names: &'names mut AstNameTable,
         allocator: *mut Allocator,
-        options: ParseOptions,
+        mut options: ParseOptions,
     ) -> Self {
-        let resume_position = options
-            .parse_fragment
-            .as_ref()
-            .map(|f| f.resume_position)
-            .unwrap_or(Position { line: 0, column: 0 });
+        let (resume_position, arena, local_map, local_stack) = match options.parse_fragment.take() {
+            Some(fragment) => (
+                fragment.resume_position,
+                fragment.arena,
+                fragment.local_map,
+                fragment.local_stack,
+            ),
+            None => (
+                Position { line: 0, column: 0 },
+                AstArena::new(),
+                DenseHashMap::new(AstName::default()),
+                alloc::vec::Vec::with_capacity(16),
+            ),
+        };
 
         let name_self = names.get_or_add_str("self");
         let name_number = names.get_or_add_str("number");
@@ -99,10 +108,10 @@ impl<'src, 'names> Parser<'src, 'names> {
         let name_nil = names.get_or_add_str("nil");
 
         let mut parser = Parser {
-            options: options.clone(),
+            options,
             lexer: Lexer::new(buffer, names, resume_position),
             allocator,
-            arena: AstArena::new(),
+            arena,
             comment_locations: alloc::vec::Vec::new(),
             hotcomments: alloc::vec::Vec::new(),
             lexemes: alloc::vec::Vec::new(),
@@ -115,8 +124,8 @@ impl<'src, 'names> Parser<'src, 'names> {
             end_mismatch_suspect: None,
             function_stack: alloc::vec::Vec::with_capacity(8),
             type_function_depth: 0,
-            local_map: DenseHashMap::new(AstName::default()),
-            local_stack: alloc::vec::Vec::with_capacity(16),
+            local_map,
+            local_stack,
             classes_within_module: DenseHashMap::new(AstName::default()),
             parse_errors: alloc::vec::Vec::new(),
             // C++ sizes this `[unsigned(Lexeme::Type::Reserved_END)]`; 256 only
@@ -181,12 +190,6 @@ impl<'src, 'names> Parser<'src, 'names> {
         parser.next_lexeme();
 
         parser.hotcomment_header = false;
-
-        if let Some(fragment) = &options.parse_fragment {
-            parser.arena = fragment.arena.clone();
-            parser.local_map = fragment.local_map.clone();
-            parser.local_stack = fragment.local_stack.clone();
-        }
 
         parser
     }

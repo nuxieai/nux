@@ -7,6 +7,7 @@ use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::records::ast_stat::AstStatNode;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_ast::records::ast_stat_class::AstStatClass;
 use nux_luau_ast::records::ast_stat_compound_assign::AstStatCompoundAssign;
@@ -225,28 +226,36 @@ impl<'a> ValueVisitor<'a> {
 // the C++ `ValueVisitor` overrides are listed; everything else uses the trait's
 // default (recurse) behavior.
 impl nux_luau_ast::records::ast_visitor::AstVisitor for ValueVisitor<'_> {
-    fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
-        self.visit_ast_stat_local(node)
+    fn visit_stat_local(&mut self, _node: &AstStatNode, stat: &AstStatLocal) -> bool {
+        self.visit_ast_stat_local(stat)
     }
 
-    fn visit_stat_assign(&mut self, node: &AstStatAssign) -> bool {
-        self.visit_ast_stat_assign(node)
+    fn visit_stat_assign(&mut self, _node: &AstStatNode, stat: &AstStatAssign) -> bool {
+        self.visit_ast_stat_assign(stat)
     }
 
-    fn visit_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
-        self.visit_ast_stat_compound_assign(node)
+    fn visit_stat_compound_assign(
+        &mut self,
+        _node: &AstStatNode,
+        stat: &AstStatCompoundAssign,
+    ) -> bool {
+        self.visit_ast_stat_compound_assign(stat)
     }
 
-    fn visit_stat_local_function(&mut self, node: &AstStatLocalFunction) -> bool {
-        self.visit_ast_stat_local_function(node)
+    fn visit_stat_local_function(
+        &mut self,
+        _node: &AstStatNode,
+        stat: &AstStatLocalFunction,
+    ) -> bool {
+        self.visit_ast_stat_local_function(stat)
     }
 
-    fn visit_stat_function(&mut self, node: &AstStatFunction) -> bool {
-        self.visit_ast_stat_function(node)
+    fn visit_stat_function(&mut self, _node: &AstStatNode, stat: &AstStatFunction) -> bool {
+        self.visit_ast_stat_function(stat)
     }
 
-    fn visit_stat_class(&mut self, node: &AstStatClass) -> bool {
-        self.visit_ast_stat_class(node)
+    fn visit_stat_class(&mut self, _node: &AstStatNode, stat: &AstStatClass) -> bool {
+        self.visit_ast_stat_class(stat)
     }
 
     fn visit_expr_function(&mut self, node: &AstExprFunction) -> bool {

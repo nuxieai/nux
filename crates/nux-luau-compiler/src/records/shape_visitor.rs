@@ -12,6 +12,7 @@ use nux_luau_ast::records::ast_expr_table::AstExprTable;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::records::ast_stat::AstStatNode;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
 use nux_luau_ast::records::ast_stat_function::AstStatFunction;
@@ -115,7 +116,7 @@ impl<'a> ShapeVisitor<'a> {
 }
 
 impl<'a> AstVisitor for ShapeVisitor<'a> {
-    fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
+    fn visit_stat_local(&mut self, _node: &AstStatNode, node: &AstStatLocal) -> bool {
         if let ([var], [value]) = (self.arena.locals(node.vars), node.values.as_slice()) {
             let table = crate::functions::get_table_hint::get_table_hint(*value, self.names);
             if let Some(table_ref) = unsafe { table.as_ref() } {
@@ -128,7 +129,7 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
         true
     }
 
-    fn visit_stat_assign(&mut self, node: &AstStatAssign) -> bool {
+    fn visit_stat_assign(&mut self, _node: &AstStatNode, node: &AstStatAssign) -> bool {
         for &var in node.vars.as_slice() {
             self.assign(var);
         }
@@ -143,7 +144,7 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
         false
     }
 
-    fn visit_stat_function(&mut self, node: &AstStatFunction) -> bool {
+    fn visit_stat_function(&mut self, _node: &AstStatNode, node: &AstStatFunction) -> bool {
         self.assign(node.name);
 
         let arena = self.arena;
@@ -158,7 +159,7 @@ impl<'a> AstVisitor for ShapeVisitor<'a> {
         false
     }
 
-    fn visit_stat_for(&mut self, node: &AstStatFor) -> bool {
+    fn visit_stat_for(&mut self, _node: &AstStatNode, node: &AstStatFor) -> bool {
         let from = unsafe {
             nux_luau_ast::rtti::ast_node_as::<AstExprConstantNumber>(node.from as *mut AstNode)
                 .as_ref()

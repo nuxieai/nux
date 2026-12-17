@@ -8,7 +8,7 @@
 //! parser methods (`parse_expr`, `parse_stat`, `parse_type`, `parse_function_body`)
 //! never spill [`CstNode`] enum temporaries onto their debug stack frames.
 
-use crate::arena::{AttrId, GenericTypeId, GenericTypePackId, TypeId, TypePackId};
+use crate::arena::{AttrId, BlockId, GenericTypeId, GenericTypePackId, StatId, TypeId, TypePackId};
 pub use crate::enums::quote_style_cst::QuoteStyle;
 use crate::records::ast_node::AstNode;
 use crate::records::parser::Parser;
@@ -155,6 +155,8 @@ impl CstArena {
 pub enum CstNodeKey {
     Node(*mut AstNode),
     Attr(AttrId),
+    Stat(StatId),
+    Block(BlockId),
     Type(TypeId),
     TypePack(TypePackId),
     GenericType(GenericTypeId),
@@ -165,13 +167,16 @@ pub enum CstNodeKey {
 /// [`CstNode`]s.
 ///
 /// Owns all CST payloads in an internal [`CstArena`] and indexes legacy nodes by
-/// `*mut AstNode` and arena-allocated attributes/types by their typed handles via
-/// `DenseHashMap`, with zero raw CST pointers or RTTI casts.
+/// `*mut AstNode` and arena-allocated attributes/statements/blocks/types by
+/// their typed handles via `DenseHashMap`, with zero raw CST pointers or RTTI
+/// casts.
 #[derive(Debug, Clone)]
 pub struct CstNodeMap {
     arena: CstArena,
     index: DenseHashMap<*mut AstNode, CstSlot>,
     attr_index: DenseHashMap<AttrId, CstSlot>,
+    stat_index: DenseHashMap<StatId, CstSlot>,
+    block_index: DenseHashMap<BlockId, CstSlot>,
     type_index: DenseHashMap<TypeId, CstSlot>,
     type_pack_index: DenseHashMap<TypePackId, CstSlot>,
     generic_type_index: DenseHashMap<GenericTypeId, CstSlot>,
@@ -190,6 +195,8 @@ impl CstNodeMap {
             arena: CstArena::new(),
             index: DenseHashMap::new(core::ptr::null_mut()),
             attr_index: DenseHashMap::new(AttrId::NONE),
+            stat_index: DenseHashMap::new(StatId::NONE),
+            block_index: DenseHashMap::new(BlockId::NONE),
             type_index: DenseHashMap::new(TypeId::NONE),
             type_pack_index: DenseHashMap::new(TypePackId::NONE),
             generic_type_index: DenseHashMap::new(GenericTypeId::NONE),
@@ -236,6 +243,30 @@ impl CstNodeMap {
             return None;
         }
         Self::try_insert_in_map(&mut self.arena, &mut self.attr_index, key, node)
+    }
+
+    /// Inserts `node` for `key` if `key` is valid (`StatId::is_some`) and not
+    /// already mapped, using a single hash-table probe.
+    #[inline(never)]
+    pub fn try_insert_stat(&mut self, key: StatId, node: CstNode) -> Option<(&mut CstNode, bool)> {
+        if key.is_none() {
+            return None;
+        }
+        Self::try_insert_in_map(&mut self.arena, &mut self.stat_index, key, node)
+    }
+
+    /// Inserts `node` for `key` if `key` is valid (`BlockId::is_some`) and not
+    /// already mapped, using a single hash-table probe.
+    #[inline(never)]
+    pub fn try_insert_block(
+        &mut self,
+        key: BlockId,
+        node: CstNode,
+    ) -> Option<(&mut CstNode, bool)> {
+        if key.is_none() {
+            return None;
+        }
+        Self::try_insert_in_map(&mut self.arena, &mut self.block_index, key, node)
     }
 
     /// Inserts `node` for `key` if `key` is valid (`TypeId::is_some`) and not
@@ -312,6 +343,22 @@ impl CstNodeMap {
     }
 
     #[inline]
+    fn find_stat_id(&self, key: StatId) -> Option<CstId> {
+        if key.is_none() {
+            return None;
+        }
+        self.stat_index.find(&key).and_then(|slot| slot.0)
+    }
+
+    #[inline]
+    fn find_block_id(&self, key: BlockId) -> Option<CstId> {
+        if key.is_none() {
+            return None;
+        }
+        self.block_index.find(&key).and_then(|slot| slot.0)
+    }
+
+    #[inline]
     fn find_type_id(&self, key: TypeId) -> Option<CstId> {
         if key.is_none() {
             return None;
@@ -380,6 +427,30 @@ impl CstNodeMap {
     }
 
     #[inline]
+    pub fn find_stat(&self, key: StatId) -> Option<&CstNode> {
+        let id = self.find_stat_id(key)?;
+        self.arena.get(id)
+    }
+
+    #[inline]
+    pub fn find_stat_mut(&mut self, key: StatId) -> Option<&mut CstNode> {
+        let id = self.find_stat_id(key)?;
+        self.arena.get_mut(id)
+    }
+
+    #[inline]
+    pub fn find_block(&self, key: BlockId) -> Option<&CstNode> {
+        let id = self.find_block_id(key)?;
+        self.arena.get(id)
+    }
+
+    #[inline]
+    pub fn find_block_mut(&mut self, key: BlockId) -> Option<&mut CstNode> {
+        let id = self.find_block_id(key)?;
+        self.arena.get_mut(id)
+    }
+
+    #[inline]
     pub fn find_type(&self, key: TypeId) -> Option<&CstNode> {
         let id = self.find_type_id(key)?;
         self.arena.get(id)
@@ -443,6 +514,16 @@ impl CstNodeMap {
     }
 
     #[inline]
+    pub fn contains_stat(&self, key: StatId) -> bool {
+        self.find_stat_id(key).is_some()
+    }
+
+    #[inline]
+    pub fn contains_block(&self, key: BlockId) -> bool {
+        self.find_block_id(key).is_some()
+    }
+
+    #[inline]
     pub fn contains_type(&self, key: TypeId) -> bool {
         self.find_type_id(key).is_some()
     }
@@ -467,6 +548,8 @@ impl CstNodeMap {
         self.index
             .size()
             .saturating_add(self.attr_index.size())
+            .saturating_add(self.stat_index.size())
+            .saturating_add(self.block_index.size())
             .saturating_add(self.type_index.size())
             .saturating_add(self.type_pack_index.size())
             .saturating_add(self.generic_type_index.size())
@@ -482,6 +565,8 @@ impl CstNodeMap {
     pub fn is_empty(&self) -> bool {
         self.index.is_empty()
             && self.attr_index.is_empty()
+            && self.stat_index.is_empty()
+            && self.block_index.is_empty()
             && self.type_index.is_empty()
             && self.type_pack_index.is_empty()
             && self.generic_type_index.is_empty()
@@ -497,6 +582,8 @@ impl CstNodeMap {
     pub fn clear(&mut self) {
         self.index.clear();
         self.attr_index.clear();
+        self.stat_index.clear();
+        self.block_index.clear();
         self.type_index.clear();
         self.type_pack_index.clear();
         self.generic_type_index.clear();
@@ -522,6 +609,14 @@ impl CstNodeMap {
             .chain(
                 self.iter_attrs()
                     .map(|(key, node)| (CstNodeKey::Attr(key), node)),
+            )
+            .chain(
+                self.iter_stats()
+                    .map(|(key, node)| (CstNodeKey::Stat(key), node)),
+            )
+            .chain(
+                self.iter_blocks()
+                    .map(|(key, node)| (CstNodeKey::Block(key), node)),
             )
             .chain(
                 self.iter_types()
@@ -551,6 +646,22 @@ impl CstNodeMap {
 
     pub fn iter_attrs(&self) -> impl Iterator<Item = (AttrId, &CstNode)> {
         self.attr_index.iter().filter_map(|(&key, slot)| {
+            let id = slot.0?;
+            let node = self.arena.get(id)?;
+            Some((key, node))
+        })
+    }
+
+    pub fn iter_stats(&self) -> impl Iterator<Item = (StatId, &CstNode)> {
+        self.stat_index.iter().filter_map(|(&key, slot)| {
+            let id = slot.0?;
+            let node = self.arena.get(id)?;
+            Some((key, node))
+        })
+    }
+
+    pub fn iter_blocks(&self) -> impl Iterator<Item = (BlockId, &CstNode)> {
+        self.block_index.iter().filter_map(|(&key, slot)| {
             let id = slot.0?;
             let node = self.arena.get(id)?;
             Some((key, node))
@@ -1744,19 +1855,19 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_stat_do(
         &mut self,
-        node: *mut AstNode,
+        node: BlockId,
         stats_start_position: Position,
         end_position: Position,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_block(
             node,
             CstNode::StatDo(CstStatDo::new(stats_start_position, end_position)),
         );
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_stat_repeat(&mut self, node: *mut AstNode, until_position: Position) {
-        self.cst_node_map.try_insert(
+    pub(crate) fn record_cst_stat_repeat(&mut self, node: StatId, until_position: Position) {
+        self.cst_node_map.try_insert_stat(
             node,
             CstNode::StatRepeat(CstStatRepeat::new(until_position)),
         );
@@ -1765,25 +1876,25 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_stat_return(
         &mut self,
-        node: *mut AstNode,
+        node: StatId,
         comma_positions: ScratchMark<ScratchPosition>,
     ) {
         let copied_commas = self.copy_scratch_boxed(comma_positions);
         self.cst_node_map
-            .try_insert(node, CstNode::StatReturn(CstStatReturn::new(copied_commas)));
+            .try_insert_stat(node, CstNode::StatReturn(CstStatReturn::new(copied_commas)));
     }
 
     #[inline(never)]
     pub(crate) fn record_cst_stat_local(
         &mut self,
-        node: *mut AstNode,
+        node: StatId,
         names: ScratchMark<ScratchBinding>,
         vars_comma_positions: Box<[Position]>,
         values_comma_positions: ScratchMark<ScratchPosition>,
     ) {
         let annotation_colons = self.extract_annotation_colon_positions(names);
         let values_commas = self.copy_scratch_boxed(values_comma_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_stat(
             node,
             CstNode::StatLocal(CstStatLocal::new(
                 annotation_colons,
@@ -1796,13 +1907,13 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_stat_for(
         &mut self,
-        node: *mut AstNode,
+        node: StatId,
         annotation_colon_position: Position,
         equals_position: Position,
         end_comma_position: Position,
         step_comma_position: Position,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_stat(
             node,
             CstNode::StatFor(CstStatFor::new(
                 annotation_colon_position,
@@ -1816,14 +1927,14 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_stat_for_in(
         &mut self,
-        node: *mut AstNode,
+        node: StatId,
         names: ScratchMark<ScratchBinding>,
         vars_comma_positions: Box<[Position]>,
         values_comma_positions: ScratchMark<ScratchPosition>,
     ) {
         let annotation = self.extract_annotation_colon_positions(names);
         let values_comma = self.copy_scratch_boxed(values_comma_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_stat(
             node,
             CstNode::StatForIn(CstStatForIn::new(
                 annotation,
@@ -1836,14 +1947,14 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_stat_assign(
         &mut self,
-        node: *mut AstNode,
+        node: StatId,
         vars_comma_range: ScratchRange<ScratchPosition>,
         equals_position: Position,
         values_comma_positions: ScratchMark<ScratchPosition>,
     ) {
         let vars_comma = self.copy_scratch_range_boxed(vars_comma_range);
         let values_comma = self.copy_scratch_boxed(values_comma_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_stat(
             node,
             CstNode::StatAssign(CstStatAssign::new(
                 vars_comma,
@@ -1854,12 +1965,8 @@ impl Parser<'_, '_> {
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_stat_compound_assign(
-        &mut self,
-        node: *mut AstNode,
-        op_position: Position,
-    ) {
-        self.cst_node_map.try_insert(
+    pub(crate) fn record_cst_stat_compound_assign(&mut self, node: StatId, op_position: Position) {
+        self.cst_node_map.try_insert_stat(
             node,
             CstNode::StatCompoundAssign(CstStatCompoundAssign::new(op_position)),
         );
@@ -1868,7 +1975,7 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_stat_function(
         &mut self,
-        node: *mut AstNode,
+        node: StatId,
         attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
         function_keyword_position: Position,
     ) {
@@ -1879,13 +1986,13 @@ impl Parser<'_, '_> {
             CstStatFunction::new(function_keyword_position)
         };
         self.cst_node_map
-            .try_insert(node, CstNode::StatFunction(cst_stat));
+            .try_insert_stat(node, CstNode::StatFunction(cst_stat));
     }
 
     #[inline(never)]
     pub(crate) fn record_cst_stat_local_function(
         &mut self,
-        node: *mut AstNode,
+        node: StatId,
         attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
         local_keyword_position: Position,
         function_keyword_position: Position,
@@ -1901,7 +2008,7 @@ impl Parser<'_, '_> {
             CstStatLocalFunction::new(local_keyword_position, function_keyword_position)
         };
         self.cst_node_map
-            .try_insert(node, CstNode::StatLocalFunction(cst_stat));
+            .try_insert_stat(node, CstNode::StatLocalFunction(cst_stat));
     }
 
     #[inline(never)]
@@ -1936,7 +2043,7 @@ impl Parser<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_cst_stat_type_alias(
         &mut self,
-        node: *mut AstNode,
+        node: StatId,
         type_keyword_position: Position,
         generics_open_position: Position,
         generics_comma_positions: ScratchMark<ScratchPosition>,
@@ -1944,7 +2051,7 @@ impl Parser<'_, '_> {
         equals_position: Position,
     ) {
         let generics_comma = self.copy_scratch_boxed(generics_comma_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_stat(
             node,
             CstNode::StatTypeAlias(CstStatTypeAlias::new(
                 type_keyword_position,
@@ -1959,11 +2066,11 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_stat_type_function(
         &mut self,
-        node: *mut AstNode,
+        node: StatId,
         type_keyword_position: Position,
         function_keyword_position: Position,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_stat(
             node,
             CstNode::StatTypeFunction(CstStatTypeFunction::new(
                 type_keyword_position,
@@ -2330,6 +2437,8 @@ type function Tf(a) return a end
         assert_eq!(
             cst_map.iter_nodes().count()
                 + cst_map.iter_attrs().count()
+                + cst_map.iter_stats().count()
+                + cst_map.iter_blocks().count()
                 + cst_map.iter_types().count()
                 + cst_map.iter_type_packs().count()
                 + cst_map.iter_generic_types().count()
@@ -2340,6 +2449,12 @@ type function Tf(a) return a end
             (key, n),
             (CstNodeKey::Attr(id), CstNode::Attr(_)) if id.is_some()
         )));
+        assert!(cst_map.iter_stats().any(|(id, n)| id.is_some()
+            && cst_map.find_stat(id) == Some(n)
+            && matches!(n, CstNode::StatLocal(_))));
+        assert!(cst_map.iter_blocks().any(|(id, n)| id.is_some()
+            && cst_map.find_block(id) == Some(n)
+            && matches!(n, CstNode::StatDo(_))));
         assert!(cst_map.iter_types().any(|(id, n)| id.is_some()
             && cst_map.find_type(id) == Some(n)
             && matches!(n, CstNode::TypeReference(_))));
@@ -2357,7 +2472,7 @@ type function Tf(a) return a end
             && matches!(n, CstNode::Attr(a) if a.has_at)));
 
         // Regression check: `@native function f() end` produces 3 CST entries
-        // (2 pointer-keyed nodes + 1 attribute) and `iter()` yields all 3.
+        // (1 pointer-keyed ExprFunction + 1 StatFunction + 1 Attr) and `iter()` yields all 3.
         let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
         let attr_src = "@native function f() end";
@@ -2375,10 +2490,14 @@ type function Tf(a) return a end
         assert_eq!(attr_res.cst_node_map.len(), 3);
         assert_eq!(attr_res.cst_node_map.nodes().len(), 3);
         assert_eq!(attr_res.cst_node_map.iter().count(), 3);
-        assert_eq!(attr_res.cst_node_map.iter_nodes().count(), 2);
+        assert_eq!(attr_res.cst_node_map.iter_nodes().count(), 1);
+        assert_eq!(attr_res.cst_node_map.iter_stats().count(), 1);
         assert_eq!(attr_res.cst_node_map.iter_attrs().count(), 1);
         assert!(attr_res.cst_node_map.iter().any(|(key, node)| {
             matches!((key, node), (CstNodeKey::Attr(id), CstNode::Attr(_)) if id.is_some())
+        }));
+        assert!(attr_res.cst_node_map.iter().any(|(key, node)| {
+            matches!((key, node), (CstNodeKey::Stat(id), CstNode::StatFunction(_)) if id.is_some())
         }));
         assert!(nodes
             .iter()
@@ -2541,7 +2660,7 @@ type function Tf(a) return a end
                 ..Default::default()
             },
         );
-        assert!(result.root.is_null(), "expected fatal parse abort");
+        assert!(result.root.is_none(), "expected fatal parse abort");
         assert!(!result.errors.is_empty());
         assert_eq!(result.cst_node_map.len(), result.cst_node_map.nodes().len());
         assert_eq!(

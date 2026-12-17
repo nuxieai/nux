@@ -2,23 +2,52 @@
 //!
 //! Replaces legacy raw-pointer bump allocations for migrated AST node families
 //! (`AstAttr`, `AstLocal`, `AstType*`, `AstTypePack*`, `AstGenericType*`,
-//! `AstTableIndexer`, and subsequent slices) with safe, owned `Vec`-backed
-//! storage carried directly on [`crate::records::parse_result::ParseResult`].
+//! `AstTableIndexer`, `AstStat*`, `AstStatBlock`, and subsequent slices) with
+//! safe, owned `Vec`-backed storage carried directly on
+//! [`crate::records::parse_result::ParseResult`].
 //!
 //! - [`AttrId`], [`LocalId`], [`TypeId`], [`TypePackId`], [`GenericTypeId`],
-//!   [`GenericTypePackId`], and [`TableIndexerId`] are 4-byte `Copy` handles
-//!   (`0` = empty sentinel, 1-based indexing into the owning [`AstArena`]).
+//!   [`GenericTypePackId`], [`TableIndexerId`], [`StatId`], [`BlockId`], and
+//!   side-pool handles are 4-byte `Copy` handles (`0` = empty sentinel, 1-based
+//!   indexing into the owning [`AstArena`]).
 //! - [`AstSlice<T>`] is an 8-byte `Copy`, `Drop`-free `(start, len)` span into
 //!   the corresponding flat list vector on [`AstArena`].
 //! - Allocation helpers are marked `#[inline(never)]` so recursive parser
 //!   frames stay small on 2 MiB debug/WASM worker stacks.
 
+use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
+use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_expr::AstExpr;
+use crate::records::ast_expr_binary::AstExprBinary_Op;
+use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
+use crate::records::ast_stat::{AstStatKind, AstStatNode};
+use crate::records::ast_stat_assign::AstStatAssign;
+use crate::records::ast_stat_block::AstStatBlock;
+use crate::records::ast_stat_break::AstStatBreak;
+use crate::records::ast_stat_class::AstStatClass;
+use crate::records::ast_stat_compound_assign::AstStatCompoundAssign;
+use crate::records::ast_stat_continue::AstStatContinue;
+use crate::records::ast_stat_declare_extern_type::AstStatDeclareExternType;
+use crate::records::ast_stat_declare_function::AstStatDeclareFunction;
+use crate::records::ast_stat_declare_global::AstStatDeclareGlobal;
+use crate::records::ast_stat_error::AstStatError;
+use crate::records::ast_stat_expr::AstStatExpr;
+use crate::records::ast_stat_for::AstStatFor;
+use crate::records::ast_stat_for_in::AstStatForIn;
+use crate::records::ast_stat_function::AstStatFunction;
+use crate::records::ast_stat_if::AstStatIf;
+use crate::records::ast_stat_local::AstStatLocal;
+use crate::records::ast_stat_local_function::AstStatLocalFunction;
+use crate::records::ast_stat_repeat::AstStatRepeat;
+use crate::records::ast_stat_return::AstStatReturn;
+use crate::records::ast_stat_type_alias::AstStatTypeAlias;
+use crate::records::ast_stat_type_function::AstStatTypeFunction;
+use crate::records::ast_stat_while::AstStatWhile;
 use crate::records::ast_table_indexer::AstTableIndexer;
 use crate::records::ast_table_prop::AstTableProp;
 use crate::records::ast_type::{AstTypeKind, AstTypeNode};
@@ -40,7 +69,9 @@ use crate::records::ast_type_table::AstTypeTable;
 use crate::records::ast_type_typeof::AstTypeTypeof;
 use crate::records::ast_type_union::AstTypeUnion;
 use crate::records::location::Location;
+use crate::records::position::Position;
 use crate::type_aliases::ast_argument_name::AstArgumentName;
+use crate::type_aliases::ast_class_member::AstClassMember;
 use alloc::vec::Vec;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -158,6 +189,97 @@ define_arena_id!(
     /// `TableIndexerId::NONE` (`0`) is the empty/absent sentinel. Valid entries
     /// use 1-based indices (`1..=u32::MAX`) into [`AstArena`].
     TableIndexerId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatNode`] inside an [`AstArena`].
+    ///
+    /// `StatId::NONE` (`0`) is the empty/absent sentinel. Valid entries use
+    /// 1-based indices (`1..=u32::MAX`) into [`AstArena`].
+    StatId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatBlock`] inside an [`AstArena`].
+    ///
+    /// `BlockId::NONE` (`0`) is the empty/absent sentinel. Valid entries use
+    /// 1-based indices (`1..=u32::MAX`) into [`AstArena`].
+    BlockId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatIf`] payload inside an [`AstArena`].
+    StatIfId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatWhile`] payload inside an [`AstArena`].
+    StatWhileId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatLocal`] payload inside an [`AstArena`].
+    StatLocalId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatFor`] payload inside an [`AstArena`].
+    StatForId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatForIn`] payload inside an [`AstArena`].
+    StatForInId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatAssign`] payload inside an [`AstArena`].
+    StatAssignId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatCompoundAssign`] payload inside an [`AstArena`].
+    StatCompoundAssignId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatLocalFunction`] payload inside an [`AstArena`].
+    StatLocalFunctionId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatTypeAlias`] payload inside an [`AstArena`].
+    StatTypeAliasId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatTypeFunction`] payload inside an [`AstArena`].
+    StatTypeFunctionId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatDeclareGlobal`] payload inside an [`AstArena`].
+    StatDeclareGlobalId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatDeclareFunction`] payload inside an [`AstArena`].
+    StatDeclareFunctionId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatDeclareExternType`] payload inside an [`AstArena`].
+    StatDeclareExternTypeId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatClass`] payload inside an [`AstArena`].
+    StatClassId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstStatError`] payload inside an [`AstArena`].
+    StatErrorId
 );
 
 /// Compact 4-byte handle identifying an [`AstLocal`] inside an [`AstArena`].
@@ -314,6 +436,26 @@ fn push_slice<T: Copy>(storage: &mut Vec<T>, items: &[T]) -> AstSlice<T> {
 }
 
 #[inline]
+fn push_slice_clone<T: Clone>(storage: &mut Vec<T>, items: &[T]) -> AstSlice<T> {
+    if items.is_empty() {
+        return AstSlice::EMPTY;
+    }
+    let start_usize = storage.len();
+    let Some(end_usize) = start_usize.checked_add(items.len()) else {
+        return AstSlice::EMPTY;
+    };
+    let (Ok(start), Ok(len), Ok(_end)) = (
+        u32::try_from(start_usize),
+        u32::try_from(items.len()),
+        u32::try_from(end_usize),
+    ) else {
+        return AstSlice::EMPTY;
+    };
+    storage.extend_from_slice(items);
+    AstSlice::new(start, len)
+}
+
+#[inline]
 fn get_slice<T>(storage: &[T], slice: AstSlice<T>) -> &[T] {
     if slice.len == 0 {
         return &[];
@@ -347,6 +489,26 @@ pub struct AstArena {
     opt_arg_names: Vec<Option<AstArgumentName>>,
     arg_names: Vec<AstArgumentName>,
     bytes: Vec<u8>,
+    stats: Vec<AstStatNode>,
+    stat_lists: Vec<StatId>,
+    blocks: Vec<AstStatBlock>,
+    stat_ifs: Vec<AstStatIf>,
+    stat_whiles: Vec<AstStatWhile>,
+    stat_locals: Vec<AstStatLocal>,
+    stat_fors: Vec<AstStatFor>,
+    stat_for_ins: Vec<AstStatForIn>,
+    stat_assigns: Vec<AstStatAssign>,
+    stat_compound_assigns: Vec<AstStatCompoundAssign>,
+    stat_local_functions: Vec<AstStatLocalFunction>,
+    stat_type_aliases: Vec<AstStatTypeAlias>,
+    stat_type_functions: Vec<AstStatTypeFunction>,
+    stat_declare_globals: Vec<AstStatDeclareGlobal>,
+    stat_declare_functions: Vec<AstStatDeclareFunction>,
+    stat_declare_extern_types: Vec<AstStatDeclareExternType>,
+    stat_classes: Vec<AstStatClass>,
+    stat_errors: Vec<AstStatError>,
+    declared_extern_type_props: Vec<AstDeclaredExternTypeProperty>,
+    class_members: Vec<AstClassMember>,
 }
 
 impl AstArena {
@@ -842,6 +1004,682 @@ impl AstArena {
     pub fn bytes(&self, slice: AstSlice<u8>) -> &[u8] {
         get_slice(&self.bytes, slice)
     }
+
+    // ---- Statements & blocks ----
+
+    #[inline(never)]
+    pub fn alloc_block(
+        &mut self,
+        location: Location,
+        body: AstSlice<StatId>,
+        has_end: bool,
+    ) -> BlockId {
+        let Some(id) = BlockId::from_index(self.blocks.len()) else {
+            return BlockId::NONE;
+        };
+        self.blocks.push(AstStatBlock::new(location, body, has_end));
+        id
+    }
+
+    #[inline]
+    pub fn block(&self, id: BlockId) -> Option<&AstStatBlock> {
+        self.blocks.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn block_mut(&mut self, id: BlockId) -> Option<&mut AstStatBlock> {
+        self.blocks.get_mut(id.index()?)
+    }
+
+    #[inline]
+    pub fn block_location(&self, id: BlockId) -> Location {
+        self.block(id)
+            .map_or(Location::default(), |block| block.location)
+    }
+
+    #[inline]
+    pub fn blocks_len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat(&mut self, node: AstStatNode) -> StatId {
+        let Some(id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        self.stats.push(node);
+        id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_block(&mut self, location: Location, block: BlockId) -> StatId {
+        self.alloc_stat(AstStatNode::new(location, AstStatKind::Block(block)))
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_break(&mut self, location: Location) -> StatId {
+        self.alloc_stat(AstStatNode::new(
+            location,
+            AstStatKind::Break(AstStatBreak::new()),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_continue(&mut self, location: Location) -> StatId {
+        self.alloc_stat(AstStatNode::new(
+            location,
+            AstStatKind::Continue(AstStatContinue::new()),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_expr(&mut self, location: Location, expr: *mut AstExpr) -> StatId {
+        self.alloc_stat(AstStatNode::new(
+            location,
+            AstStatKind::Expr(AstStatExpr::new(expr)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_return(
+        &mut self,
+        location: Location,
+        list: AstArray<*mut AstExpr>,
+    ) -> StatId {
+        self.alloc_stat(AstStatNode::new(
+            location,
+            AstStatKind::Return(AstStatReturn::new(list)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_function(
+        &mut self,
+        location: Location,
+        name: *mut AstExpr,
+        func: *mut AstExprFunction,
+    ) -> StatId {
+        self.alloc_stat(AstStatNode::new(
+            location,
+            AstStatKind::Function(AstStatFunction::new(name, func)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_repeat(
+        &mut self,
+        location: Location,
+        condition: *mut AstExpr,
+        body: BlockId,
+        has_until: bool,
+    ) -> StatId {
+        self.alloc_stat(AstStatNode::new(
+            location,
+            AstStatKind::Repeat(AstStatRepeat::new(condition, body, has_until)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_if(
+        &mut self,
+        location: Location,
+        condition: *mut AstExpr,
+        thenbody: BlockId,
+        elsebody: StatId,
+        then_location: Option<Location>,
+        else_location: Option<Location>,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(if_id) = StatIfId::from_index(self.stat_ifs.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_ifs.push(AstStatIf::new(
+            condition,
+            thenbody,
+            elsebody,
+            then_location,
+            else_location,
+        ));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::If(if_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_while(
+        &mut self,
+        location: Location,
+        condition: *mut AstExpr,
+        body: BlockId,
+        has_do: bool,
+        do_location: Location,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(while_id) = StatWhileId::from_index(self.stat_whiles.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_whiles
+            .push(AstStatWhile::new(condition, body, has_do, do_location));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::While(while_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_stat_local(
+        &mut self,
+        location: Location,
+        vars: AstSlice<LocalId>,
+        values: AstArray<*mut AstExpr>,
+        equals_sign_location: Option<Location>,
+        is_const: bool,
+        is_exported: bool,
+        keyword_location: Option<Location>,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(local_id) = StatLocalId::from_index(self.stat_locals.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_locals.push(AstStatLocal::new(
+            vars,
+            values,
+            equals_sign_location,
+            is_const,
+            is_exported,
+            keyword_location,
+        ));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::Local(local_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_stat_for(
+        &mut self,
+        location: Location,
+        var: LocalId,
+        from: *mut AstExpr,
+        to: *mut AstExpr,
+        step: *mut AstExpr,
+        body: BlockId,
+        has_do: bool,
+        do_location: Location,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(for_id) = StatForId::from_index(self.stat_fors.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_fors.push(AstStatFor::new(
+            var,
+            from,
+            to,
+            step,
+            body,
+            has_do,
+            do_location,
+        ));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::For(for_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_stat_for_in(
+        &mut self,
+        location: Location,
+        vars: AstSlice<LocalId>,
+        values: AstArray<*mut AstExpr>,
+        body: BlockId,
+        has_in: bool,
+        in_location: Location,
+        has_do: bool,
+        do_location: Location,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(for_in_id) = StatForInId::from_index(self.stat_for_ins.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_for_ins.push(AstStatForIn::new(
+            vars,
+            values,
+            body,
+            has_in,
+            in_location,
+            has_do,
+            do_location,
+        ));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::ForIn(for_in_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_assign(
+        &mut self,
+        location: Location,
+        vars: AstArray<*mut AstExpr>,
+        values: AstArray<*mut AstExpr>,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(assign_id) = StatAssignId::from_index(self.stat_assigns.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_assigns.push(AstStatAssign::new(vars, values));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::Assign(assign_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_compound_assign(
+        &mut self,
+        location: Location,
+        op: AstExprBinary_Op,
+        var: *mut AstExpr,
+        value: *mut AstExpr,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(assign_id) = StatCompoundAssignId::from_index(self.stat_compound_assigns.len())
+        else {
+            return StatId::NONE;
+        };
+        self.stat_compound_assigns
+            .push(AstStatCompoundAssign::new(op, var, value));
+        self.stats.push(AstStatNode::new(
+            location,
+            AstStatKind::CompoundAssign(assign_id),
+        ));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_local_function(
+        &mut self,
+        location: Location,
+        name: LocalId,
+        func: *mut AstExprFunction,
+        is_const: bool,
+        const_keyword_begin: Position,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(fn_id) = StatLocalFunctionId::from_index(self.stat_local_functions.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_local_functions.push(AstStatLocalFunction::new(
+            name,
+            func,
+            is_const,
+            const_keyword_begin,
+        ));
+        self.stats.push(AstStatNode::new(
+            location,
+            AstStatKind::LocalFunction(fn_id),
+        ));
+        stat_id
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_stat_type_alias(
+        &mut self,
+        location: Location,
+        name: AstName,
+        name_location: Location,
+        generics: AstSlice<GenericTypeId>,
+        generic_packs: AstSlice<GenericTypePackId>,
+        type_: TypeId,
+        exported: bool,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(alias_id) = StatTypeAliasId::from_index(self.stat_type_aliases.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_type_aliases.push(AstStatTypeAlias::new_simple(
+            name,
+            name_location,
+            generics,
+            generic_packs,
+            type_,
+            exported,
+        ));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::TypeAlias(alias_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_type_function(
+        &mut self,
+        location: Location,
+        name: AstName,
+        name_location: Location,
+        body: *mut AstExprFunction,
+        exported: bool,
+        has_errors: bool,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(fn_id) = StatTypeFunctionId::from_index(self.stat_type_functions.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_type_functions.push(AstStatTypeFunction::new(
+            name,
+            name_location,
+            body,
+            exported,
+            has_errors,
+        ));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::TypeFunction(fn_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_declare_global(
+        &mut self,
+        location: Location,
+        name: AstName,
+        name_location: Location,
+        type_: TypeId,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(decl_id) = StatDeclareGlobalId::from_index(self.stat_declare_globals.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_declare_globals
+            .push(AstStatDeclareGlobal::new(name, name_location, type_));
+        self.stats.push(AstStatNode::new(
+            location,
+            AstStatKind::DeclareGlobal(decl_id),
+        ));
+        stat_id
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_stat_declare_function(
+        &mut self,
+        location: Location,
+        attributes: AstSlice<AttrId>,
+        name: AstName,
+        name_location: Location,
+        generics: AstSlice<GenericTypeId>,
+        generic_packs: AstSlice<GenericTypePackId>,
+        params: AstTypeList,
+        param_names: AstSlice<AstArgumentName>,
+        vararg: bool,
+        vararg_location: Location,
+        ret_types: TypePackId,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(decl_id) = StatDeclareFunctionId::from_index(self.stat_declare_functions.len())
+        else {
+            return StatId::NONE;
+        };
+        self.stat_declare_functions
+            .push(AstStatDeclareFunction::new(
+                attributes,
+                name,
+                name_location,
+                generics,
+                generic_packs,
+                params,
+                param_names,
+                vararg,
+                vararg_location,
+                ret_types,
+            ));
+        self.stats.push(AstStatNode::new(
+            location,
+            AstStatKind::DeclareFunction(decl_id),
+        ));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_declare_extern_type(
+        &mut self,
+        location: Location,
+        name: AstName,
+        super_name: Option<AstName>,
+        props: AstSlice<AstDeclaredExternTypeProperty>,
+        indexer: TableIndexerId,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(decl_id) =
+            StatDeclareExternTypeId::from_index(self.stat_declare_extern_types.len())
+        else {
+            return StatId::NONE;
+        };
+        self.stat_declare_extern_types
+            .push(AstStatDeclareExternType::new(
+                name, super_name, props, indexer,
+            ));
+        self.stats.push(AstStatNode::new(
+            location,
+            AstStatKind::DeclareExternType(decl_id),
+        ));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_class(
+        &mut self,
+        location: Location,
+        name: LocalId,
+        super_: *mut AstExpr,
+        members: AstSlice<AstClassMember>,
+        exported: bool,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(class_id) = StatClassId::from_index(self.stat_classes.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_classes
+            .push(AstStatClass::new(name, super_, members, exported));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::Class(class_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_error(
+        &mut self,
+        location: Location,
+        expressions: AstArray<*mut AstExpr>,
+        statements: AstSlice<StatId>,
+        message_index: u32,
+    ) -> StatId {
+        let Some(stat_id) = StatId::from_index(self.stats.len()) else {
+            return StatId::NONE;
+        };
+        let Some(err_id) = StatErrorId::from_index(self.stat_errors.len()) else {
+            return StatId::NONE;
+        };
+        self.stat_errors
+            .push(AstStatError::new(expressions, statements, message_index));
+        self.stats
+            .push(AstStatNode::new(location, AstStatKind::Error(err_id)));
+        stat_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_stat_slice(&mut self, items: &[StatId]) -> AstSlice<StatId> {
+        push_slice(&mut self.stat_lists, items)
+    }
+
+    #[inline]
+    pub fn stat(&self, id: StatId) -> Option<&AstStatNode> {
+        self.stats.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_mut(&mut self, id: StatId) -> Option<&mut AstStatNode> {
+        self.stats.get_mut(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_location(&self, id: StatId) -> Location {
+        self.stat(id)
+            .map_or(Location::default(), |node| node.location)
+    }
+
+    #[inline]
+    pub fn stats(&self, slice: AstSlice<StatId>) -> &[StatId] {
+        get_slice(&self.stat_lists, slice)
+    }
+
+    #[inline]
+    pub fn stats_len(&self) -> usize {
+        self.stats.len()
+    }
+
+    #[inline]
+    pub fn stat_if(&self, id: StatIfId) -> Option<&AstStatIf> {
+        self.stat_ifs.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_while(&self, id: StatWhileId) -> Option<&AstStatWhile> {
+        self.stat_whiles.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_local(&self, id: StatLocalId) -> Option<&AstStatLocal> {
+        self.stat_locals.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_local_mut(&mut self, id: StatLocalId) -> Option<&mut AstStatLocal> {
+        self.stat_locals.get_mut(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_for(&self, id: StatForId) -> Option<&AstStatFor> {
+        self.stat_fors.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_for_in(&self, id: StatForInId) -> Option<&AstStatForIn> {
+        self.stat_for_ins.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_assign(&self, id: StatAssignId) -> Option<&AstStatAssign> {
+        self.stat_assigns.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_compound_assign(&self, id: StatCompoundAssignId) -> Option<&AstStatCompoundAssign> {
+        self.stat_compound_assigns.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_local_function(&self, id: StatLocalFunctionId) -> Option<&AstStatLocalFunction> {
+        self.stat_local_functions.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_type_alias(&self, id: StatTypeAliasId) -> Option<&AstStatTypeAlias> {
+        self.stat_type_aliases.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_type_function(&self, id: StatTypeFunctionId) -> Option<&AstStatTypeFunction> {
+        self.stat_type_functions.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_declare_global(&self, id: StatDeclareGlobalId) -> Option<&AstStatDeclareGlobal> {
+        self.stat_declare_globals.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_declare_function(
+        &self,
+        id: StatDeclareFunctionId,
+    ) -> Option<&AstStatDeclareFunction> {
+        self.stat_declare_functions.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_declare_extern_type(
+        &self,
+        id: StatDeclareExternTypeId,
+    ) -> Option<&AstStatDeclareExternType> {
+        self.stat_declare_extern_types.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_class(&self, id: StatClassId) -> Option<&AstStatClass> {
+        self.stat_classes.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn stat_error(&self, id: StatErrorId) -> Option<&AstStatError> {
+        self.stat_errors.get(id.index()?)
+    }
+
+    // ---- Declared extern type properties & class members ----
+
+    #[inline(never)]
+    pub fn alloc_declared_extern_type_prop_slice(
+        &mut self,
+        items: &[AstDeclaredExternTypeProperty],
+    ) -> AstSlice<AstDeclaredExternTypeProperty> {
+        push_slice(&mut self.declared_extern_type_props, items)
+    }
+
+    #[inline]
+    pub fn declared_extern_type_props(
+        &self,
+        slice: AstSlice<AstDeclaredExternTypeProperty>,
+    ) -> &[AstDeclaredExternTypeProperty] {
+        get_slice(&self.declared_extern_type_props, slice)
+    }
+
+    #[inline(never)]
+    pub fn alloc_class_member_slice(
+        &mut self,
+        items: &[AstClassMember],
+    ) -> AstSlice<AstClassMember> {
+        push_slice_clone(&mut self.class_members, items)
+    }
+
+    #[inline]
+    pub fn class_members(&self, slice: AstSlice<AstClassMember>) -> &[AstClassMember] {
+        get_slice(&self.class_members, slice)
+    }
 }
 
 #[cfg(test)]
@@ -866,11 +1704,16 @@ mod tests {
         assert_eq!(core::mem::size_of::<GenericTypeId>(), 4);
         assert_eq!(core::mem::size_of::<GenericTypePackId>(), 4);
         assert_eq!(core::mem::size_of::<TableIndexerId>(), 4);
+        assert_eq!(core::mem::size_of::<StatId>(), 4);
+        assert_eq!(core::mem::size_of::<BlockId>(), 4);
         assert!(!core::mem::needs_drop::<AstTypeNode>());
         assert!(!core::mem::needs_drop::<AstTypePackNode>());
+        assert!(!core::mem::needs_drop::<AstStatNode>());
+        assert!(!core::mem::needs_drop::<AstStatBlock>());
         assert_eq!(core::mem::size_of::<AstSlice<AttrId>>(), 8);
         assert_eq!(core::mem::size_of::<AstSlice<LocalId>>(), 8);
         assert_eq!(core::mem::size_of::<AstSlice<TypeId>>(), 8);
+        assert_eq!(core::mem::size_of::<AstSlice<StatId>>(), 8);
         assert_eq!(core::mem::size_of::<AstTypeOrPack>(), 8);
         assert_eq!(core::mem::size_of::<AstTypeList>(), 12);
         assert!(
@@ -882,6 +1725,16 @@ mod tests {
             core::mem::size_of::<AstTypePackNode>() <= 32,
             "AstTypePackNode grew unexpectedly: {} bytes",
             core::mem::size_of::<AstTypePackNode>()
+        );
+        assert!(
+            core::mem::size_of::<AstStatNode>() <= 48,
+            "AstStatNode grew unexpectedly: {} bytes",
+            core::mem::size_of::<AstStatNode>()
+        );
+        assert!(
+            core::mem::size_of::<AstStatBlock>() <= 32,
+            "AstStatBlock grew unexpectedly: {} bytes",
+            core::mem::size_of::<AstStatBlock>()
         );
 
         assert!(AttrId::NONE.is_none());
@@ -909,6 +1762,12 @@ mod tests {
         assert!(GenericTypeId::NONE.is_none());
         assert!(GenericTypePackId::NONE.is_none());
         assert!(TableIndexerId::NONE.is_none());
+        assert!(StatId::NONE.is_none());
+        assert_eq!(StatId::default(), StatId::NONE);
+        assert_eq!(StatId::dense_default(), StatId::NONE);
+        assert!(BlockId::NONE.is_none());
+        assert_eq!(BlockId::default(), BlockId::NONE);
+        assert_eq!(BlockId::dense_default(), BlockId::NONE);
     }
 
     #[test]
@@ -1070,5 +1929,27 @@ mod tests {
         let mut type_map: DenseHashMap<TypeId, u32> = DenseHashMap::new(TypeId::NONE);
         type_map.set(t1, 7);
         assert_eq!(type_map.find(&t1), Some(&7));
+
+        assert!(arena.stat(StatId::NONE).is_none());
+        assert!(arena.block(BlockId::NONE).is_none());
+        assert!(arena.stats(AstSlice::EMPTY).is_empty());
+        assert!(arena.stats(AstSlice::new(u32::MAX, 2)).is_empty());
+
+        let s_break = arena.alloc_stat_break(loc1);
+        let s_cont = arena.alloc_stat_continue(loc1);
+        let body_slice = arena.alloc_stat_slice(&[s_break, s_cont]);
+        let blk = arena.alloc_block(loc1, body_slice, true);
+        let s_blk = arena.alloc_stat_block(loc1, blk);
+        assert!(s_break.is_some());
+        assert!(blk.is_some());
+        assert_eq!(arena.stat_location(s_break), loc1);
+        assert_eq!(arena.block_location(blk), loc1);
+        assert_eq!(arena.stats(body_slice), &[s_break, s_cont]);
+        assert!(matches!(
+            arena.stat(s_blk).map(|s| s.kind),
+            Some(AstStatKind::Block(id)) if id == blk
+        ));
+        assert_eq!(arena.stats_len(), 3);
+        assert_eq!(arena.blocks_len(), 1);
     }
 }

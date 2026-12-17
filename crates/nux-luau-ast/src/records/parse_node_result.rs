@@ -1,4 +1,4 @@
-use crate::arena::{AstArena, TypeId};
+use crate::arena::{AstArena, BlockId, StatId, TypeId};
 use crate::records::ast_node::AstNode;
 use crate::records::comment::Comment;
 use crate::records::hot_comment::HotComment;
@@ -22,6 +22,20 @@ impl ParseRoot for TypeId {
     #[inline]
     fn empty() -> Self {
         TypeId::NONE
+    }
+}
+
+impl ParseRoot for StatId {
+    #[inline]
+    fn empty() -> Self {
+        StatId::NONE
+    }
+}
+
+impl ParseRoot for BlockId {
+    #[inline]
+    fn empty() -> Self {
+        BlockId::NONE
     }
 }
 

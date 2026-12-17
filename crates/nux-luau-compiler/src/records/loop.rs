@@ -1,8 +1,8 @@
-use nux_luau_ast::records::ast_stat_continue::AstStatContinue;
+use nux_luau_ast::arena::StatId;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Loop {
     pub(crate) local_offset: usize,
     pub(crate) local_offset_continue: usize,
-    pub(crate) continue_used: *mut AstStatContinue,
+    pub(crate) continue_used: StatId,
 }

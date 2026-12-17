@@ -376,13 +376,11 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
             .as_ref()
         } {
             let arena = self.arena;
-            unsafe {
-                nux_luau_ast::visit::ast_stat_visit(
-                    arena,
-                    expr.body as *mut nux_luau_ast::records::ast_stat::AstStat,
-                    self as &mut dyn AstVisitor,
-                );
-            }
+            nux_luau_ast::visit::ast_stat_block_visit(
+                arena,
+                expr.body,
+                self as &mut dyn AstVisitor,
+            );
         } else if let Some(expr) = unsafe {
             nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_table::AstExprTable>(
                 ast_node,
@@ -683,6 +681,10 @@ impl AstVisitor for ConstantVisitor<'_, '_> {
         self.error.is_none()
     }
 
+    fn visit_stat(&mut self, _node: &nux_luau_ast::records::ast_stat::AstStatNode) -> bool {
+        self.error.is_none()
+    }
+
     constant_visitor_expr_hooks!(
         visit_expr_group => nux_luau_ast::records::ast_expr_group::AstExprGroup,
         visit_expr_constant_nil => nux_luau_ast::records::ast_expr_constant_nil::AstExprConstantNil,
@@ -709,9 +711,10 @@ impl AstVisitor for ConstantVisitor<'_, '_> {
 
     fn visit_stat_local(
         &mut self,
-        node: &nux_luau_ast::records::ast_stat_local::AstStatLocal,
+        _node: &nux_luau_ast::records::ast_stat::AstStatNode,
+        stat: &nux_luau_ast::records::ast_stat_local::AstStatLocal,
     ) -> bool {
-        self.visit_stat_local(node);
+        self.visit_stat_local(stat);
         false
     }
 }

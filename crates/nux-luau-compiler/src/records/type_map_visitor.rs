@@ -31,7 +31,7 @@ use nux_luau_ast::records::ast_expr_unary::{AstExprUnary, AstExprUnaryOp};
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
-use nux_luau_ast::records::ast_stat::AstStat;
+use nux_luau_ast::records::ast_stat::{AstStatKind, AstStatNode};
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
 use nux_luau_ast::records::ast_stat_for_in::AstStatForIn;
@@ -116,10 +116,12 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     pub fn push_type_aliases(&mut self, block: &AstStatBlock) -> usize {
         let alias_stack_top = self.type_alias_stack.len();
 
-        for &stat_ptr in block.body.as_slice() {
-            let Some(alias_ref) =
-                (unsafe { ast_node_as::<AstStatTypeAlias>(stat_ptr as *mut AstNode).as_ref() })
+        for &stat_id in self.arena.stats(block.body) {
+            let Some(AstStatKind::TypeAlias(alias_id)) = self.arena.stat(stat_id).map(|n| n.kind)
             else {
+                continue;
+            };
+            let Some(alias_ref) = self.arena.stat_type_alias(alias_id) else {
                 continue;
             };
 
@@ -258,8 +260,8 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
         let alias_stack_top = self.push_type_aliases(block);
         let arena = self.arena;
 
-        for &stat_ptr in block.body.as_slice() {
-            unsafe { visit::ast_stat_visit(arena, stat_ptr, self) };
+        for &stat_id in arena.stats(block.body) {
+            visit::ast_stat_visit(arena, stat_id, self);
         }
 
         self.pop_type_aliases(alias_stack_top);
@@ -269,20 +271,18 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
 
     pub fn visit_ast_stat_repeat(&mut self, repeat: &AstStatRepeat) -> bool {
         let arena = self.arena;
-        unsafe {
-            if let Some(body) = repeat.body.as_ref() {
-                let alias_stack_top = self.push_type_aliases(body);
+        if let Some(&body) = arena.block(repeat.body) {
+            let alias_stack_top = self.push_type_aliases(&body);
 
-                for &stat_ptr in body.body.as_slice() {
-                    visit::ast_stat_visit(arena, stat_ptr, self);
-                }
-
-                if !repeat.condition.is_null() {
-                    visit::ast_expr_visit(arena, repeat.condition, self);
-                }
-
-                self.pop_type_aliases(alias_stack_top);
+            for &stat_id in arena.stats(body.body) {
+                visit::ast_stat_visit(arena, stat_id, self);
             }
+
+            if !repeat.condition.is_null() {
+                unsafe { visit::ast_expr_visit(arena, repeat.condition, self) };
+            }
+
+            self.pop_type_aliases(alias_stack_top);
         }
 
         false
@@ -368,10 +368,8 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             }
         }
 
-        if !node.body.is_null() {
-            unsafe {
-                visit::ast_stat_visit(arena, node.body as *mut AstStat, self);
-            }
+        if node.body.is_some() {
+            visit::ast_stat_block_visit(arena, node.body, self);
         }
 
         false
@@ -1004,24 +1002,28 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
 }
 
 impl<'a, 'enc> AstVisitor for TypeMapVisitor<'a, 'enc> {
-    fn visit_stat_block(&mut self, node: &AstStatBlock) -> bool {
-        self.visit_ast_stat_block(node)
+    fn visit_stat_block(&mut self, _node: &AstStatNode, stat: &AstStatBlock) -> bool {
+        self.visit_ast_stat_block(stat)
     }
 
-    fn visit_stat_repeat(&mut self, node: &AstStatRepeat) -> bool {
-        self.visit_ast_stat_repeat(node)
+    fn visit_stat_repeat(&mut self, _node: &AstStatNode, stat: &AstStatRepeat) -> bool {
+        self.visit_ast_stat_repeat(stat)
     }
 
-    fn visit_stat_for(&mut self, node: &AstStatFor) -> bool {
-        self.visit_ast_stat_for(node)
+    fn visit_stat_for(&mut self, _node: &AstStatNode, stat: &AstStatFor) -> bool {
+        self.visit_ast_stat_for(stat)
     }
 
-    fn visit_stat_for_in(&mut self, node: &AstStatForIn) -> bool {
-        self.visit_ast_stat_for_in(node)
+    fn visit_stat_for_in(&mut self, _node: &AstStatNode, stat: &AstStatForIn) -> bool {
+        self.visit_ast_stat_for_in(stat)
     }
 
-    fn visit_stat_local_function(&mut self, node: &AstStatLocalFunction) -> bool {
-        self.visit_ast_stat_local_function(node)
+    fn visit_stat_local_function(
+        &mut self,
+        _node: &AstStatNode,
+        stat: &AstStatLocalFunction,
+    ) -> bool {
+        self.visit_ast_stat_local_function(stat)
     }
 
     fn visit_expr_function(&mut self, node: &AstExprFunction) -> bool {
@@ -1032,8 +1034,8 @@ impl<'a, 'enc> AstVisitor for TypeMapVisitor<'a, 'enc> {
         self.visit_ast_expr_local(node)
     }
 
-    fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
-        self.visit_ast_stat_local(node)
+    fn visit_stat_local(&mut self, _node: &AstStatNode, stat: &AstStatLocal) -> bool {
+        self.visit_ast_stat_local(stat)
     }
 
     fn visit_expr_index_expr(&mut self, node: &AstExprIndexExpr) -> bool {

@@ -4,15 +4,11 @@
 //! and generic `for a, b in exprs do` loops. The first binding is parsed before
 //! the `=`/`in` is known; numeric loops push the single control variable, while
 //! generic loops parse a binding list and an expression list, copying both into
-//! arena `AstArray`s for `AstStatForIn`. CST positions (commas / `=` / colon
+//! arena slices/arrays for `AstStatForIn`. CST positions (commas / `=` / colon
 //! annotations) are recorded only under `store_cst_data`.
 
-use crate::records::ast_array::AstArray;
+use crate::arena::StatId;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_for::AstStatFor;
-use crate::records::ast_stat_for_in::AstStatForIn;
 use crate::records::binding::Binding;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
@@ -30,7 +26,7 @@ impl Parser<'_, '_> {
         &mut self,
         start: Location,
         varname: Binding,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         let equals_position = self.lexer.current().location.begin;
         self.next_lexeme();
 
@@ -74,11 +70,11 @@ impl Parser<'_, '_> {
 
         let has_end =
             self.expect_match_end_and_consume(Type::ReservedEnd, &MatchLexeme::new(&match_do))?;
-        unsafe {
-            (*body).has_end = has_end;
+        if let Some(block) = self.arena.block_mut(body) {
+            block.has_end = has_end;
         }
 
-        let node = self.alloc(AstStatFor::new(
+        let node = self.arena.alloc_stat_for(
             Location::new(start.begin, end.end),
             var,
             from,
@@ -87,11 +83,11 @@ impl Parser<'_, '_> {
             body,
             has_do,
             match_do.location,
-        ));
+        );
 
         if self.options.store_cst_data {
             self.record_cst_stat_for(
-                node as *mut AstNode,
+                node,
                 varname.colon_position,
                 equals_position,
                 end_comma_position,
@@ -99,7 +95,7 @@ impl Parser<'_, '_> {
             );
         }
 
-        Ok(node as *mut AstStat)
+        Ok(node)
     }
 
     #[inline(never)]
@@ -107,7 +103,7 @@ impl Parser<'_, '_> {
         &mut self,
         start: Location,
         varname: Binding,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         let mut guard =
             self.scratch_guard4::<ScratchBinding, ScratchExpr, ScratchPosition, ScratchLocal>();
         let (names, values, values_comma_positions, vars) = guard.marks();
@@ -168,14 +164,14 @@ impl Parser<'_, '_> {
 
         let has_end =
             p.expect_match_end_and_consume(Type::ReservedEnd, &MatchLexeme::new(&match_do))?;
-        unsafe {
-            (*body).has_end = has_end;
+        if let Some(block) = p.arena.block_mut(body) {
+            block.has_end = has_end;
         }
 
         let vars_array = p.copy_scratch_locals(vars);
         let values_array = p.copy_scratch(values);
 
-        let node = p.alloc(AstStatForIn::new(
+        let node = p.arena.alloc_stat_for_in(
             Location::new(start.begin, end.end),
             vars_array,
             values_array,
@@ -184,21 +180,16 @@ impl Parser<'_, '_> {
             in_location,
             has_do,
             match_do.location,
-        ));
+        );
 
         if p.options.store_cst_data {
-            p.record_cst_stat_for_in(
-                node as *mut AstNode,
-                names,
-                vars_comma_position,
-                values_comma_positions,
-            );
+            p.record_cst_stat_for_in(node, names, vars_comma_position, values_comma_positions);
         }
 
-        Ok(node as *mut AstStat)
+        Ok(node)
     }
 
-    pub fn parse_for(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    pub fn parse_for(&mut self) -> Result<StatId, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
 
         self.next_lexeme(); // for

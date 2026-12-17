@@ -1,17 +1,18 @@
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_stat_return::AstStatReturn;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_stat_return(
         &mut self,
-        stat: *mut AstStatReturn,
+        location: Location,
+        stat_ref: &AstStatReturn,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let stat_ref = unsafe { &*stat };
         let list = stat_ref.list.as_slice();
         if list.len() >= 255 {
             return Err(self.abort_compile(
-                stat_ref.base.base.location,
+                location,
                 format_args!("Exceeded return count limit; simplify the code to compile"),
             ));
         }
@@ -39,7 +40,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         if !consecutive && !list.is_empty() {
-            temp = self.alloc_reg(stat as *mut _, list.len() as u32)?;
+            temp = self.alloc_reg_loc(location, list.len() as u32)?;
             for (i, &expr) in list.iter().enumerate() {
                 let dst = temp.wrapping_add(i as u8);
                 if i.saturating_add(1) == list.len() {

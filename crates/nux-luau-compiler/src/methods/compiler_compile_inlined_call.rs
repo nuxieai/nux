@@ -81,7 +81,12 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 }
                 break;
             } else if self.variables.find(&var).is_some_and(|vv| vv.written) {
-                let reg = self.alloc_reg(arg as *mut AstNode, 1u32)?;
+                let loc_node = if arg.is_null() {
+                    expr as *mut AstNode
+                } else {
+                    arg as *mut AstNode
+                };
+                let reg = self.alloc_reg(loc_node, 1u32)?;
                 let allocpc = self.bytecode.get_debug_pc();
                 if !arg.is_null() {
                     self.compile_expr_temp(arg, reg)?;
@@ -196,7 +201,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             &self.globals,
             &self.variables,
             self.options,
-            func_body as *mut AstNode,
+            func_body,
             self.names,
         );
 
@@ -230,7 +235,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             &self.builtins_fold_library_k,
             self.options.vector_precision == 1,
             self.options.library_member_constant_cb,
-            func_body as *mut AstNode,
+            func_body,
             self.names,
             &self.table_constants,
             Some(&mut self.expr_changes),
@@ -239,7 +244,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         .map_err(|e| self.abort_with_error(e))?;
 
         let mut terminates_early = false;
-        let body_stats = unsafe { (*func_body).body.as_slice() };
+        let body_stats = self
+            .arena
+            .block(func_body)
+            .map_or(&[][..], |b| self.arena.stats(b.body));
         for &stat in body_stats {
             self.compile_stat(stat)?;
             if self.always_terminates(stat) {
@@ -266,7 +274,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         self.pop_locals(old_locals);
         let return_label = self.bytecode.emit_label();
-        let mut return_jumps = self
+        let return_jumps = self
             .inline_frames
             .pop()
             .map(|frame| frame.return_jumps)

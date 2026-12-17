@@ -1,10 +1,9 @@
-use crate::arena::{AstSlice, AttrId, GenericTypeId, GenericTypePackId, LocalId, TypeId};
+use crate::arena::{AstSlice, AttrId, GenericTypeId, GenericTypePackId, LocalId, StatId, TypeId};
 use crate::cst::{CstAttrList, CstExprTableItem, CstTypeTableItem};
 use crate::records::ast_array::AstArray;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_table;
-use crate::records::ast_stat::AstStat;
 use crate::records::ast_table_prop::AstTableProp;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::binding::Binding;
@@ -46,7 +45,7 @@ macro_rules! define_scratch_slot {
 }
 
 define_scratch_slot!(ScratchAttr, scratch_attr, AttrId);
-define_scratch_slot!(ScratchStat, scratch_stat, *mut AstStat);
+define_scratch_slot!(ScratchStat, scratch_stat, StatId);
 define_scratch_slot!(ScratchString, scratch_string, AstArray<core::ffi::c_char>);
 define_scratch_slot!(ScratchString2, scratch_string_2, Box<[u8]>);
 define_scratch_slot!(ScratchExpr, scratch_expr, *mut AstExpr);
@@ -539,6 +538,39 @@ impl<'src, 'names> Parser<'src, 'names> {
     ) -> AstSlice<AstArgumentName> {
         let data = self.scratch_arg_name.get(mark.start..).unwrap_or(&[]);
         self.arena.alloc_arg_name_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_stats(
+        &mut self,
+        mark: ScratchMark<ScratchStat>,
+    ) -> AstSlice<StatId> {
+        let data = self.scratch_stat.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_stat_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_declared_extern_type_props(
+        &mut self,
+        mark: ScratchMark<ScratchDeclaredClassProps>,
+    ) -> AstSlice<AstDeclaredExternTypeProperty> {
+        let data = self
+            .scratch_declared_class_props
+            .get(mark.start..)
+            .unwrap_or(&[]);
+        self.arena.alloc_declared_extern_type_prop_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_class_members(
+        &mut self,
+        mark: ScratchMark<ScratchClassDeclarations>,
+    ) -> AstSlice<AstClassMember> {
+        let data = self
+            .scratch_class_declarations
+            .get(mark.start..)
+            .unwrap_or(&[]);
+        self.arena.alloc_class_member_slice(data)
     }
 
     #[inline]

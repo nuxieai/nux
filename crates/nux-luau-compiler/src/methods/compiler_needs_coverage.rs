@@ -1,13 +1,14 @@
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_node::AstNode;
-
-use nux_luau_ast::records::ast_stat_block::AstStatBlock;
-use nux_luau_ast::records::ast_stat_type_alias::AstStatTypeAlias;
+use nux_luau_ast::records::ast_stat::{AstStatKind, AstStatNode};
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
-    pub fn needs_coverage(&mut self, node: *mut AstNode) -> bool {
-        let is_stat_block = unsafe { (*node).is::<AstStatBlock>() };
-        let is_stat_type_alias = unsafe { (*node).is::<AstStatTypeAlias>() };
-        !(is_stat_block || is_stat_type_alias)
+    pub fn needs_coverage_stat(&self, node: &AstStatNode) -> bool {
+        !matches!(node.kind, AstStatKind::Block(_) | AstStatKind::TypeAlias(_))
+    }
+
+    pub fn needs_coverage(&mut self, _node: *mut AstNode) -> bool {
+        // Remaining legacy AstNode pointers are expressions, all of which need coverage.
+        true
     }
 }

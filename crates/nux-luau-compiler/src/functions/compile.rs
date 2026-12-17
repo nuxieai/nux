@@ -468,6 +468,29 @@ mod tests {
     }
 
     #[test]
+    fn compile_source_inlines_omitted_mutated_parameter_at_o2() {
+        let _flag_lock = crate::rung8_tests::FLAG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
+
+        let opts = SafeCompileOptions {
+            optimization_level: 2,
+            ..SafeCompileOptions::default()
+        };
+        let source = "\
+local function add_default(a, b)
+    b = b or 1
+    return a + b
+end
+return add_default(10)
+";
+        let bc = compile_source(source, &opts)
+            .expect("O2 inlining with omitted mutated parameter must compile cleanly");
+        assert!(bc.first().is_some_and(|&ver| ver >= 3));
+    }
+
+    #[test]
     fn compile_source_handles_out_of_range_bit32_fold_at_o2_without_overflow() {
         let _flag_lock = crate::rung8_tests::FLAG_LOCK
             .lock()

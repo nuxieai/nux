@@ -1,4 +1,4 @@
-use crate::arena::{AstArena, AttrId, GenericTypeId, GenericTypePackId, LocalId, TypeId};
+use crate::arena::{AstArena, AttrId, GenericTypeId, GenericTypePackId, LocalId, StatId, TypeId};
 use crate::cst::{
     CstAttrList, CstExprFunction, CstExprTableItem, CstNodeMap, CstTypeInstantiation,
     CstTypeTableItem,
@@ -15,9 +15,6 @@ use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_name_table::AstNameTable;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_block::AstStatBlock;
-use crate::records::ast_stat_error::AstStatError;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::binding::Binding;
 use crate::records::comment::Comment;
@@ -67,14 +64,13 @@ pub struct Parser<'src, 'names> {
     pub(crate) type_function_depth: usize,
     pub(crate) local_map: DenseHashMap<AstName, LocalId>,
     pub(crate) local_stack: Vec<LocalId>,
-    pub(crate) classes_within_module:
-        DenseHashMap<AstName, *mut crate::records::ast_stat_class::AstStatClass>,
+    pub(crate) classes_within_module: DenseHashMap<AstName, StatId>,
     pub(crate) parse_errors: Vec<ParseError>,
     pub(crate) match_recovery_stop_on_token: Vec<u32>,
     pub(crate) declared_export_bindings: DenseHashMap<AstName, Location>,
     pub(crate) has_module_return: bool,
     pub(crate) scratch_attr: Vec<AttrId>,
-    pub(crate) scratch_stat: Vec<*mut AstStat>,
+    pub(crate) scratch_stat: Vec<StatId>,
     pub(crate) scratch_string: Vec<AstArray<core::ffi::c_char>>,
     pub(crate) scratch_string_2: Vec<Box<[u8]>>,
     pub(crate) scratch_expr: Vec<*mut AstExpr>,

@@ -3,7 +3,7 @@ use crate::records::assignment::Assignment;
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_array::AstArray;
 use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_stat::AstStat;
+use nux_luau_ast::records::location::Location;
 use nux_luau_ast::visit::ast_expr_visit;
 
 #[inline]
@@ -24,7 +24,7 @@ fn has_reg_bit(bits: &[u64; 4], reg: u8) -> bool {
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn resolve_assign_conflicts(
         &mut self,
-        stat: *mut AstStat,
+        location: Location,
         vars: &mut [Assignment],
         values: &AstArray<*mut AstExpr>,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
@@ -78,8 +78,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         for var in vars.iter_mut() {
             let li = &var.lvalue;
             if li.kind == Kind::Kind_Local && has_reg_bit(&conflict, li.reg) {
-                var.conflict_reg =
-                    self.alloc_reg(stat as *mut nux_luau_ast::records::ast_node::AstNode, 1)?;
+                var.conflict_reg = self.alloc_reg_loc(location, 1)?;
             }
         }
 

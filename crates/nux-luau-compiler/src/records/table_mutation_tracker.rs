@@ -9,6 +9,7 @@ use nux_luau_ast::records::ast_expr_instantiate::AstExprInstantiate;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::records::ast_expr_table::AstExprTable;
 use nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion;
+use nux_luau_ast::records::ast_stat::AstStatNode;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_ast::records::ast_stat_compound_assign::AstStatCompoundAssign;
 use nux_luau_ast::records::ast_stat_for_in::AstStatForIn;
@@ -140,14 +141,14 @@ impl<'a> AstVisitor for TableMutationTracker<'a> {
         true
     }
 
-    fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
+    fn visit_stat_local(&mut self, _node: &AstStatNode, node: &AstStatLocal) -> bool {
         for &value in node.values.as_slice().iter().take(node.vars.len()) {
             self.mark_escaped(value);
         }
         true
     }
 
-    fn visit_stat_assign(&mut self, node: &AstStatAssign) -> bool {
+    fn visit_stat_assign(&mut self, _node: &AstStatNode, node: &AstStatAssign) -> bool {
         for &rhs in node.values.as_slice() {
             self.mark_escaped(rhs);
         }
@@ -157,24 +158,28 @@ impl<'a> AstVisitor for TableMutationTracker<'a> {
         true
     }
 
-    fn visit_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
+    fn visit_stat_compound_assign(
+        &mut self,
+        _node: &AstStatNode,
+        node: &AstStatCompoundAssign,
+    ) -> bool {
         self.mark_escaped_table_index(node.var, true);
         true
     }
 
-    fn visit_stat_function(&mut self, node: &AstStatFunction) -> bool {
+    fn visit_stat_function(&mut self, _node: &AstStatNode, node: &AstStatFunction) -> bool {
         self.mark_escaped_table_index(node.name, true);
         true
     }
 
-    fn visit_stat_for_in(&mut self, node: &AstStatForIn) -> bool {
+    fn visit_stat_for_in(&mut self, _node: &AstStatNode, node: &AstStatForIn) -> bool {
         for &expr in node.values.as_slice() {
             self.mark_escaped(expr);
         }
         true
     }
 
-    fn visit_stat_return(&mut self, node: &AstStatReturn) -> bool {
+    fn visit_stat_return(&mut self, _node: &AstStatNode, node: &AstStatReturn) -> bool {
         for &expr in node.list.as_slice() {
             self.mark_escaped(expr);
         }

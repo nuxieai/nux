@@ -1,9 +1,10 @@
-use crate::arena::{AstSlice, AttrId, GenericTypeId, GenericTypePackId, LocalId, TypePackId};
+use crate::arena::{
+    AstSlice, AttrId, BlockId, GenericTypeId, GenericTypePackId, LocalId, TypePackId,
+};
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
-use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::location::Location;
 use crate::rtti::AstNodeClass;
 
@@ -18,7 +19,7 @@ impl AstExprFunction {
         args: AstSlice<LocalId>,
         vararg: bool,
         vararg_location: Location,
-        body: *mut AstStatBlock,
+        body: BlockId,
         function_depth: usize,
         debugname: AstName,
         return_annotation: TypePackId,

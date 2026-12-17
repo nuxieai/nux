@@ -1,6 +1,7 @@
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_error::AstExprError;
 use crate::records::ast_expr_local::AstExprLocal;
+use crate::records::ast_stat::AstStatKind;
 use crate::records::parser::Parser;
 
 impl Parser<'_, '_> {
@@ -35,31 +36,25 @@ impl Parser<'_, '_> {
 
         if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get() {
             let class_stat = self.get_matching_class(expr);
-            if !class_stat.is_null() {
-                let (name_id, line, location) = unsafe {
-                    (
-                        (*class_stat).name,
-                        (*class_stat)
-                            .base
-                            .base
-                            .location
-                            .begin
-                            .line
-                            .saturating_add(1),
-                        (*expr).base.location,
-                    )
-                };
-                if let Some(name) = self.arena.local(name_id).map(|l| l.name) {
-                    let expressions = self.copy_initializer_list_t(&[expr]);
-                    let name_str = self.lexer.names().as_str_lossy(name).into_owned();
-                    return self.report_expr_error(
-                        location,
-                        expressions,
-                        format_args!(
-                            "'{}' refers to a class and cannot be used as a variable name (defined on line {})",
-                            name_str, line
-                        ),
-                    );
+            if let Some(stat_node) = self.arena.stat(class_stat) {
+                if let AstStatKind::Class(class_id) = stat_node.kind {
+                    if let Some(class_decl) = self.arena.stat_class(class_id) {
+                        let name_id = class_decl.name;
+                        let line = stat_node.location.begin.line.saturating_add(1);
+                        let location = unsafe { (*expr).base.location };
+                        if let Some(name) = self.arena.local(name_id).map(|l| l.name) {
+                            let expressions = self.copy_initializer_list_t(&[expr]);
+                            let name_str = self.lexer.names().as_str_lossy(name).into_owned();
+                            return self.report_expr_error(
+                                location,
+                                expressions,
+                                format_args!(
+                                    "'{}' refers to a class and cannot be used as a variable name (defined on line {})",
+                                    name_str, line
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         }
