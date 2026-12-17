@@ -191,13 +191,25 @@ pub struct ResolvedSurfaceFlight {
     pub to_row_root: Option<NodeIdx>,
 }
 
+/// Metadata for an active lifted surface flight used by `DrawOrder` to anchor
+/// paint order onto the upper row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiftedSurfaceFlight {
+    pub element: NodeIdx,
+    pub from: NodeIdx,
+    pub to: NodeIdx,
+    pub anchor: NodeIdx,
+    pub from_row_root: Option<NodeIdx>,
+    pub to_row_root: Option<NodeIdx>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ActiveSurfaceFlight {
     record_slot: u32,
     element: NodeIdx,
     from: NodeIdx,
     to: NodeIdx,
-    _anchor: NodeIdx,
+    anchor: NodeIdx,
     from_row_root: Option<NodeIdx>,
     to_row_root: Option<NodeIdx>,
     last_from: WorldRect,
@@ -308,12 +320,37 @@ impl FlightTable {
         found.then_some(false)
     }
 
+    /// Whether at least one active in-place surface flight is currently lifted.
+    #[inline]
+    pub fn has_active_surface_lifts(&self) -> bool {
+        self.active_surface.iter().any(|f| f.currently_lifted)
+    }
+
     /// Return all node indices currently lifted by an active in-place surface flight, in flight order.
     pub fn active_surface_lifted_nodes(&self) -> Vec<NodeIdx> {
         let mut out = Vec::with_capacity(self.active_surface.len());
         for f in &self.active_surface {
             if f.currently_lifted && !out.contains(&f.element) {
                 out.push(f.element);
+            }
+        }
+        out
+    }
+
+    /// Return anchor metadata for every currently lifted in-place surface flight,
+    /// in flight order (deduped by lifted `element`).
+    pub fn active_surface_lifted_flights(&self) -> Vec<LiftedSurfaceFlight> {
+        let mut out: Vec<LiftedSurfaceFlight> = Vec::with_capacity(self.active_surface.len());
+        for f in &self.active_surface {
+            if f.currently_lifted && !out.iter().any(|item| item.element == f.element) {
+                out.push(LiftedSurfaceFlight {
+                    element: f.element,
+                    from: f.from,
+                    to: f.to,
+                    anchor: f.anchor,
+                    from_row_root: f.from_row_root,
+                    to_row_root: f.to_row_root,
+                });
             }
         }
         out
@@ -732,7 +769,7 @@ impl FlightTable {
                 element: f.element,
                 from: f.from,
                 to: f.to,
-                _anchor: f.anchor,
+                anchor: f.anchor,
                 from_row_root: f.from_row_root,
                 to_row_root: f.to_row_root,
                 last_from: from_override.unwrap_or_default(),
@@ -770,6 +807,7 @@ impl FlightTable {
             if f.element == node
                 || f.from == node
                 || f.to == node
+                || f.anchor == node
                 || f.from_row_root == Some(node)
                 || f.to_row_root == Some(node)
             {
@@ -1182,9 +1220,10 @@ impl FlightTable {
             }
         }
 
-        // Barrier 4 (Settle): propagate lifted world matrices to direct & nested descendants.
-        for node in lifted_nodes {
-            propagate_lifted_descendants(node, tree, transforms, walk_scratch);
+        // Barrier 4 (Settle): propagate lifted world matrices to direct & nested descendants,
+        // skipping any descendant that is itself a lifted flight root.
+        for &node in &lifted_nodes {
+            propagate_lifted_descendants(node, &lifted_nodes, tree, transforms, walk_scratch);
         }
         lift_set_changed
     }
@@ -1275,6 +1314,7 @@ fn sample_world_rect_stopping_before(
 
 fn propagate_lifted_descendants(
     root: NodeIdx,
+    lifted_nodes: &[NodeIdx],
     tree: &mut TreeTable,
     transforms: &mut TransformTable,
     stack: &mut Vec<(NodeIdx, bool, bool)>,
@@ -1286,15 +1326,33 @@ fn propagate_lifted_descendants(
         child = tree.prev_sibling(child);
     }
     while let Some((node, _, _)) = stack.pop() {
+        if lifted_nodes.contains(&node) {
+            continue;
+        }
         let flags = tree.flags(node);
         if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
             continue;
         }
         let parent = tree.parent(node);
-        let parent_world = transforms.world(parent);
-        let local = transforms.local(node);
-        let world = parent_world * local;
+        let mut parent_world = transforms.world(parent);
+        if let Some(ct) = transforms.child_transform(parent) {
+            parent_world = parent_world * ct;
+        }
         let ni = node.as_usize();
+        let mut placed = transforms.local(node);
+        placed[4] += transforms.layout_x.get(ni).copied().unwrap_or(0.0);
+        placed[5] += transforms.layout_y.get(ni).copied().unwrap_or(0.0);
+        let world = if parent_world[0] == 1.0
+            && parent_world[1] == 0.0
+            && parent_world[2] == 0.0
+            && parent_world[3] == 1.0
+        {
+            placed[4] += parent_world[4];
+            placed[5] += parent_world[5];
+            placed
+        } else {
+            parent_world * placed
+        };
         if let Some(slot) = transforms.world.get_mut(ni) {
             *slot = world;
         }
