@@ -363,7 +363,10 @@ pub struct ImpulseVelocityTracker {
     cur_x: f64,
     cur_y: f64,
     cur_t_s: f64,
-    idle_since_move_s: f64,
+    /// Accumulated stationary time from consecutive zero-delta pointer move events.
+    event_idle_s: f64,
+    /// Accumulated stationary time from idle advance frames without pointer events.
+    frame_idle_s: f64,
 }
 
 impl Default for ImpulseVelocityTracker {
@@ -381,7 +384,8 @@ impl ImpulseVelocityTracker {
             cur_x: 0.0,
             cur_y: 0.0,
             cur_t_s: 0.0,
-            idle_since_move_s: 0.0,
+            event_idle_s: 0.0,
+            frame_idle_s: 0.0,
         };
         tracker.push_sample(ImpulseSample::default());
         tracker
@@ -427,11 +431,17 @@ impl ImpulseVelocityTracker {
         if dt_s == 0.0 && delta_x.abs() <= 1e-9 && delta_y.abs() <= 1e-9 {
             return;
         }
+        // Expire prior impulse history after >= 40 ms of accumulated inactivity so
+        // tiny jitter after a hold cannot resurrect an earlier fling.
+        let prev_idle = self.event_idle_s.max(self.frame_idle_s);
+        let expired =
+            dt_s >= ANDROID_VT_ASSUME_STOPPED_S || prev_idle >= ANDROID_VT_ASSUME_STOPPED_S;
+
         self.cur_x += delta_x;
         self.cur_y += delta_y;
         self.cur_t_s += dt_s;
 
-        if dt_s >= ANDROID_VT_ASSUME_STOPPED_S {
+        if expired {
             self.start = 0;
             self.len = 0;
         }
@@ -441,17 +451,18 @@ impl ImpulseVelocityTracker {
             t_s: self.cur_t_s,
         });
 
+        self.frame_idle_s = 0.0;
         if delta_x.abs() > 1e-6 || delta_y.abs() > 1e-6 {
-            self.idle_since_move_s = 0.0;
+            self.event_idle_s = 0.0;
         } else {
-            self.idle_since_move_s += dt_s;
+            self.event_idle_s += dt_s;
         }
     }
 
     /// Accumulate idle time during a frame where the finger stayed down without moving.
     pub fn record_idle_frame(&mut self, dt_s: f64) {
         if dt_s.is_finite() && dt_s > 0.0 {
-            self.idle_since_move_s += dt_s;
+            self.frame_idle_s += dt_s;
         }
     }
 
@@ -511,7 +522,8 @@ impl ImpulseVelocityTracker {
         } else {
             0.0
         };
-        if self.idle_since_move_s.max(extra) >= ANDROID_VT_ASSUME_STOPPED_S {
+        let total_idle = (self.event_idle_s + extra).max(self.frame_idle_s);
+        if total_idle >= ANDROID_VT_ASSUME_STOPPED_S {
             return (0.0, 0.0);
         }
         (self.axis_velocity(|s| s.x), self.axis_velocity(|s| s.y))
@@ -970,7 +982,8 @@ pub struct VelocityEstimator {
     curr_update_vx: f64,
     curr_update_vy: f64,
 
-    idle_since_move_s: f64,
+    event_idle_s: f64,
+    frame_idle_s: f64,
 }
 
 impl VelocityEstimator {
@@ -1014,11 +1027,11 @@ impl VelocityEstimator {
         }
         // Expire stale velocity history after a stationary hold >= 100 ms so a tiny
         // micro-jitter right before lift cannot blend with an earlier fast drag.
-        if dt_s >= IOS_HOLD_STILL_ZERO_VELOCITY_S
-            || self.idle_since_move_s >= IOS_HOLD_STILL_ZERO_VELOCITY_S
-        {
+        let prev_idle = self.event_idle_s.max(self.frame_idle_s);
+        if dt_s >= IOS_HOLD_STILL_ZERO_VELOCITY_S || prev_idle >= IOS_HOLD_STILL_ZERO_VELOCITY_S {
             self.clear_velocity_history();
-            self.idle_since_move_s = 0.0;
+            self.event_idle_s = 0.0;
+            self.frame_idle_s = 0.0;
             if dt_s >= IOS_HOLD_STILL_ZERO_VELOCITY_S {
                 return (0.0, 0.0);
             }
@@ -1037,10 +1050,11 @@ impl VelocityEstimator {
         }
         self.curr_sample_dt = dt_s;
         self.has_sample = true;
+        self.frame_idle_s = 0.0;
         if delta_x.abs() > 1e-6 || delta_y.abs() > 1e-6 {
-            self.idle_since_move_s = 0.0;
+            self.event_idle_s = 0.0;
         } else {
-            self.idle_since_move_s += dt_s;
+            self.event_idle_s += dt_s;
         }
         self.current_pan_velocity_ms()
     }
@@ -1077,7 +1091,7 @@ impl VelocityEstimator {
     /// Accumulate idle time during a frame where the finger stayed down without moving.
     pub fn record_idle_frame(&mut self, dt_s: f64) {
         if dt_s.is_finite() && dt_s > 0.0 {
-            self.idle_since_move_s += dt_s;
+            self.frame_idle_s += dt_s;
         }
     }
 
@@ -1089,7 +1103,7 @@ impl VelocityEstimator {
         } else {
             0.0
         };
-        let total_idle = self.idle_since_move_s.max(extra);
+        let total_idle = (self.event_idle_s + extra).max(self.frame_idle_s);
         if total_idle >= IOS_HOLD_STILL_ZERO_VELOCITY_S {
             return (0.0, 0.0, false);
         }
@@ -2677,6 +2691,9 @@ impl ScrollTable {
             s.vel_ms_x = 0.0;
             s.velocity_x = 0.0;
             s.android_fling_x.abort();
+            s.pending_android_vel_x = None;
+            s.edge_left.on_release();
+            s.edge_right.on_release();
             s.is_decelerating = false;
             s.reveal = None;
         }
@@ -2685,6 +2702,9 @@ impl ScrollTable {
             s.vel_ms_y = 0.0;
             s.velocity_y = 0.0;
             s.android_fling_y.abort();
+            s.pending_android_vel_y = None;
+            s.edge_top.on_release();
+            s.edge_bottom.on_release();
             s.is_decelerating = false;
             s.reveal = None;
         }
@@ -3146,6 +3166,8 @@ impl ScrollTable {
                         } else {
                             s.android_fling_x.abort();
                             s.vel_ms_x = 0.0;
+                            s.precise_offset_x = s.precise_offset_x.clamp(0.0, max_x);
+                            s.raw_offset_x = s.precise_offset_x;
                         }
                     }
                     if let Some(vy) = s.pending_android_vel_y.take() {
@@ -3154,6 +3176,8 @@ impl ScrollTable {
                         } else {
                             s.android_fling_y.abort();
                             s.vel_ms_y = 0.0;
+                            s.precise_offset_y = s.precise_offset_y.clamp(0.0, max_y);
+                            s.raw_offset_y = s.precise_offset_y;
                         }
                     }
 
@@ -3192,6 +3216,8 @@ impl ScrollTable {
                         } else {
                             s.android_fling_x.abort();
                             s.vel_ms_x = 0.0;
+                            s.precise_offset_x = s.precise_offset_x.clamp(0.0, max_x);
+                            s.raw_offset_x = s.precise_offset_x;
                         }
 
                         if s.direction.allows_y() && s.android_fling_y.active {
@@ -3226,6 +3252,8 @@ impl ScrollTable {
                         } else {
                             s.android_fling_y.abort();
                             s.vel_ms_y = 0.0;
+                            s.precise_offset_y = s.precise_offset_y.clamp(0.0, max_y);
+                            s.raw_offset_y = s.precise_offset_y;
                         }
 
                         s.is_decelerating = s.android_fling_x.active || s.android_fling_y.active;
@@ -3322,7 +3350,10 @@ impl ScrollTable {
                             stats.owes_time = true;
                         }
                     } else {
-                        stats.owes_time = true;
+                        s.recompute_decelerating(ScrollPlatform::Ios);
+                        if s.is_decelerating {
+                            stats.owes_time = true;
+                        }
                     }
                     s.sync_public_offset();
                     s.sync_public_velocity();
@@ -3737,6 +3768,7 @@ impl ScrollTable {
                     s.is_decelerating = false;
                     s.snap_target_x = None;
                     s.snap_target_y = None;
+                    s.reset_android_state();
                     if reduce_motion {
                         s.precise_offset_x = f64::from(target_x);
                         s.precise_offset_y = f64::from(target_y);
