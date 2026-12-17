@@ -1,10 +1,7 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_generic_type::AstGenericType;
-use crate::records::ast_generic_type_pack::AstGenericTypePack;
+use crate::arena::{AstSlice, GenericTypeId, GenericTypePackId, TypeId};
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_type_alias::AstStatTypeAlias;
-use crate::records::ast_type::AstType;
 use crate::records::location::Location;
 
 impl AstStatTypeAlias {
@@ -12,9 +9,9 @@ impl AstStatTypeAlias {
         location: Location,
         name: AstName,
         name_location: Location,
-        generics: AstArray<*mut AstGenericType>,
-        generic_packs: AstArray<*mut AstGenericTypePack>,
-        type_: *mut AstType,
+        generics: AstSlice<GenericTypeId>,
+        generic_packs: AstSlice<GenericTypePackId>,
+        type_: TypeId,
         exported: bool,
     ) -> Self {
         Self {
@@ -40,9 +37,9 @@ pub fn ast_stat_type_alias_ast_stat_type_alias(
     location: Location,
     name: AstName,
     name_location: Location,
-    generics: AstArray<*mut AstGenericType>,
-    generic_packs: AstArray<*mut AstGenericTypePack>,
-    type_: *mut AstType,
+    generics: AstSlice<GenericTypeId>,
+    generic_packs: AstSlice<GenericTypePackId>,
+    type_: TypeId,
     exported: bool,
 ) -> AstStatTypeAlias {
     AstStatTypeAlias::new_simple(

@@ -1,7 +1,6 @@
-use crate::arena::LocalId;
+use crate::arena::{LocalId, TypeId};
 use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
-use crate::records::ast_type::AstType;
 use crate::records::location::Location;
 
 impl AstLocal {
@@ -11,7 +10,7 @@ impl AstLocal {
         shadow: LocalId,
         function_depth: usize,
         loop_depth: usize,
-        annotation: *mut AstType,
+        annotation: TypeId,
         is_const: bool,
     ) -> Self {
         Self {
@@ -34,7 +33,7 @@ pub fn ast_local_ast_local(
     shadow: LocalId,
     function_depth: usize,
     loop_depth: usize,
-    annotation: *mut AstType,
+    annotation: TypeId,
     is_const: bool,
 ) -> AstLocal {
     AstLocal::new(

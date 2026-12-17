@@ -1,4 +1,4 @@
-use crate::records::ast_array::AstArray;
+use crate::arena::AstSlice;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_call::AstExprCall;
 use crate::records::ast_expr_index_name::AstExprIndexName;
@@ -34,7 +34,7 @@ impl Parser<'_, '_> {
         {
             self.parse_type_instantiation_expr(self.options.store_cst_data, None)?
         } else {
-            (AstArray::default(), None)
+            (AstSlice::EMPTY, None)
         };
 
         expr = self.parse_function_args(func as *mut AstExpr, true)?;
@@ -43,7 +43,7 @@ impl Parser<'_, '_> {
             self.set_cst_expr_call_explicit_types(expr as *mut AstNode, slot);
         }
 
-        if !expr.is_null() && type_arguments.size > 0 {
+        if !expr.is_null() && !type_arguments.is_empty() {
             let call = unsafe {
                 crate::rtti::ast_node_as::<AstExprCall>(
                     expr as *mut crate::records::ast_node::AstNode,

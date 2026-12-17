@@ -1,6 +1,5 @@
-use crate::arena::LocalId;
+use crate::arena::{LocalId, TypeId};
 use crate::records::ast_name::AstName;
-use crate::records::ast_type::AstType;
 use crate::records::location::Location;
 
 #[derive(Debug, Clone)]
@@ -12,7 +11,7 @@ pub struct AstLocal {
     pub loop_depth: usize,
     pub is_const: bool,
     pub is_exported: bool,
-    pub annotation: *mut AstType,
+    pub annotation: TypeId,
 }
 
 // NB: `AstLocal` is a plain arena struct, NOT an `AstNode` subclass (no

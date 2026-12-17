@@ -4,14 +4,10 @@
 //! `visit`/`isCheckedFunction`/`has_attribute`/`get_attribute` methods are
 //! separate items.
 
-use crate::arena::{AstSlice, AttrId};
-use crate::records::ast_array::AstArray;
-use crate::records::ast_generic_type::AstGenericType;
-use crate::records::ast_generic_type_pack::AstGenericTypePack;
+use crate::arena::{AstSlice, AttrId, GenericTypeId, GenericTypePackId, TypePackId};
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_type_list::AstTypeList;
-use crate::records::ast_type_pack::AstTypePack;
 use crate::records::location::Location;
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 
@@ -22,13 +18,13 @@ pub struct AstStatDeclareFunction {
     pub attributes: AstSlice<AttrId>,
     pub name: AstName,
     pub name_location: Location,
-    pub generics: AstArray<*mut AstGenericType>,
-    pub generic_packs: AstArray<*mut AstGenericTypePack>,
+    pub generics: AstSlice<GenericTypeId>,
+    pub generic_packs: AstSlice<GenericTypePackId>,
     pub params: AstTypeList,
-    pub param_names: AstArray<AstArgumentName>,
+    pub param_names: AstSlice<AstArgumentName>,
     pub vararg: bool,
     pub vararg_location: Location,
-    pub ret_types: *mut AstTypePack,
+    pub ret_types: TypePackId,
 }
 
 impl crate::rtti::AstNodeClass for AstStatDeclareFunction {

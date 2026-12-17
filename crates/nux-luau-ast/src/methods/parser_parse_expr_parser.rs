@@ -12,7 +12,7 @@ impl Parser<'static, 'static> {
         names: &mut AstNameTable,
         allocator: &mut Allocator,
         options: ParseOptions,
-    ) -> ParseNodeResult<AstExpr> {
+    ) -> ParseNodeResult<*mut AstExpr> {
         Parser::run_parse(buffer, buffer_size, names, allocator, options, |parser| {
             parser.parse_expr_i32(0)
         })

@@ -1,3 +1,4 @@
+use crate::arena::AstSlice;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_call::AstExprCall;
@@ -12,7 +13,7 @@ impl AstExprCall {
         func: *mut AstExpr,
         args: AstArray<*mut AstExpr>,
         self_: bool,
-        explicit_types: AstArray<AstTypeOrPack>,
+        explicit_types: AstSlice<AstTypeOrPack>,
         arg_location: Location,
     ) -> Self {
         Self {
@@ -37,7 +38,7 @@ pub fn ast_expr_call_ast_expr_call(
     func: *mut AstExpr,
     args: AstArray<*mut AstExpr>,
     self_: bool,
-    explicit_types: AstArray<AstTypeOrPack>,
+    explicit_types: AstSlice<AstTypeOrPack>,
     arg_location: Location,
 ) -> AstExprCall {
     AstExprCall::new(location, func, args, self_, explicit_types, arg_location)

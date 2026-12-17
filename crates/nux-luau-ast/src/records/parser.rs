@@ -1,4 +1,4 @@
-use crate::arena::{AstArena, AttrId, LocalId};
+use crate::arena::{AstArena, AttrId, GenericTypeId, GenericTypePackId, LocalId, TypeId};
 use crate::cst::{
     CstAttrList, CstExprFunction, CstExprTableItem, CstNodeMap, CstTypeInstantiation,
     CstTypeTableItem,
@@ -12,18 +12,13 @@ use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProp
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_error::AstExprError;
 use crate::records::ast_expr_function::AstExprFunction;
-use crate::records::ast_generic_type::AstGenericType;
-use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::ast_stat_error::AstStatError;
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_error::AstTypeError;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
-use crate::records::ast_type_pack::AstTypePack;
 use crate::records::binding::Binding;
 use crate::records::comment::Comment;
 use crate::records::function::Function;
@@ -90,15 +85,15 @@ pub struct Parser<'src, 'names> {
     pub(crate) scratch_local: Vec<LocalId>,
     pub(crate) scratch_table_type_props: Vec<crate::records::ast_table_prop::AstTableProp>,
     pub(crate) scratch_cst_table_type_props: Vec<CstTypeTableItem>,
-    pub(crate) scratch_type: Vec<*mut AstType>,
+    pub(crate) scratch_type: Vec<TypeId>,
     pub(crate) scratch_type_or_pack: Vec<AstTypeOrPack>,
     pub(crate) scratch_declared_class_props: Vec<AstDeclaredExternTypeProperty>,
     pub(crate) scratch_class_declarations: Vec<AstClassMember>,
     pub(crate) scratch_item: Vec<crate::records::ast_expr_table::Item>,
     pub(crate) scratch_cst_item: Vec<CstExprTableItem>,
     pub(crate) scratch_arg_name: Vec<AstArgumentName>,
-    pub(crate) scratch_generic_types: Vec<*mut AstGenericType>,
-    pub(crate) scratch_generic_type_packs: Vec<*mut AstGenericTypePack>,
+    pub(crate) scratch_generic_types: Vec<GenericTypeId>,
+    pub(crate) scratch_generic_type_packs: Vec<GenericTypePackId>,
     pub(crate) scratch_opt_arg_name: Vec<Option<AstArgumentName>>,
     pub(crate) scratch_position: Vec<Position>,
     pub(crate) scratch_position_2: Vec<Position>,

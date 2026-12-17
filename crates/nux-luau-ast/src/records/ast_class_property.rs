@@ -1,5 +1,5 @@
+use crate::arena::TypeId;
 use crate::records::ast_name::AstName;
-use crate::records::ast_type::AstType;
 use crate::records::location::Location;
 
 #[derive(Debug, Clone, Copy)]
@@ -8,7 +8,7 @@ pub struct AstClassProperty {
     pub name: AstName,
     pub name_location: Location,
     pub type_colon_location: Option<Location>,
-    pub ty: *mut AstType,
+    pub ty: TypeId,
 }
 
 impl Default for AstClassProperty {
@@ -18,7 +18,7 @@ impl Default for AstClassProperty {
             name: AstName::new(),
             name_location: Location::default(),
             type_colon_location: None,
-            ty: core::ptr::null_mut(),
+            ty: TypeId::NONE,
         }
     }
 }

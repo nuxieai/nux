@@ -1,7 +1,6 @@
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstSlice, GenericTypeId, GenericTypePackId, TypeId, TypePackId};
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
-use crate::records::ast_node::AstNode;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchGenericTypePacks, ScratchGenericTypes, ScratchMark, ScratchPosition};
@@ -14,10 +13,7 @@ impl Parser<'_, '_> {
         comma_positions: Option<ScratchMark<ScratchPosition>>,
         close_position: Option<&mut Position>,
     ) -> Result<
-        (
-            AstArray<*mut AstGenericType>,
-            AstArray<*mut AstGenericTypePack>,
-        ),
+        (AstSlice<GenericTypeId>, AstSlice<GenericTypePackId>),
         crate::records::parser::ParseAbort,
     > {
         let mut guard = self.scratch_guard2::<ScratchGenericTypes, ScratchGenericTypePacks>();
@@ -72,14 +68,14 @@ impl Parser<'_, '_> {
                         ) {
                             let type_pack = p.parse_type_pack()?;
 
-                            let node = p.alloc(AstGenericTypePack::new(
+                            let node = p.arena.alloc_generic_type_pack(AstGenericTypePack::new(
                                 name_location,
                                 name.name,
                                 type_pack,
                             ));
                             if p.options.store_cst_data {
                                 p.record_cst_generic_type_pack(
-                                    node as *mut AstNode,
+                                    node,
                                     ellipsis_position,
                                     equals_position,
                                 );
@@ -87,26 +83,25 @@ impl Parser<'_, '_> {
                             p.scratch_push(name_packs, node);
                         } else {
                             let type_or_pack = p.parse_simple_type_or_pack()?;
-                            let ty = type_or_pack.r#type;
-                            let type_pack = type_or_pack.type_pack;
+                            let ty = type_or_pack.type_id();
+                            let type_pack = type_or_pack.type_pack_id();
 
-                            if !ty.is_null() {
-                                unsafe {
-                                    p.report(
-                                        (*ty).base.location,
-                                        format_args!("Expected type pack after '=', got type"),
-                                    )?;
-                                }
+                            if ty.is_some() {
+                                let loc = p.arena.type_location(ty);
+                                p.report(
+                                    loc,
+                                    format_args!("Expected type pack after '=', got type"),
+                                )?;
                             }
 
-                            let node = p.alloc(AstGenericTypePack::new(
+                            let node = p.arena.alloc_generic_type_pack(AstGenericTypePack::new(
                                 name_location,
                                 name.name,
                                 type_pack,
                             ));
                             if p.options.store_cst_data {
                                 p.record_cst_generic_type_pack(
-                                    node as *mut AstNode,
+                                    node,
                                     ellipsis_position,
                                     equals_position,
                                 );
@@ -122,14 +117,14 @@ impl Parser<'_, '_> {
                             )?;
                         }
 
-                        let node = p.alloc(AstGenericTypePack::new(
+                        let node = p.arena.alloc_generic_type_pack(AstGenericTypePack::new(
                             name_location,
                             name.name,
-                            core::ptr::null_mut(),
+                            TypePackId::NONE,
                         ));
                         if p.options.store_cst_data {
                             p.record_cst_generic_type_pack(
-                                node as *mut AstNode,
+                                node,
                                 ellipsis_position,
                                 Position::missing(),
                             );
@@ -145,9 +140,13 @@ impl Parser<'_, '_> {
 
                     let default_type = p.parse_type_bool(false)?;
 
-                    let node = p.alloc(AstGenericType::new(name_location, name.name, default_type));
+                    let node = p.arena.alloc_generic_type(AstGenericType::new(
+                        name_location,
+                        name.name,
+                        default_type,
+                    ));
                     if p.options.store_cst_data {
-                        p.record_cst_generic_type(node as *mut AstNode, equals_position);
+                        p.record_cst_generic_type(node, equals_position);
                     }
                     p.scratch_push(names, node);
                 } else {
@@ -159,13 +158,13 @@ impl Parser<'_, '_> {
                         )?;
                     }
 
-                    let node = p.alloc(AstGenericType::new(
+                    let node = p.arena.alloc_generic_type(AstGenericType::new(
                         name_location,
                         name.name,
-                        core::ptr::null_mut(),
+                        TypeId::NONE,
                     ));
                     if p.options.store_cst_data {
-                        p.record_cst_generic_type(node as *mut AstNode, Position::missing());
+                        p.record_cst_generic_type(node, Position::missing());
                     }
                     p.scratch_push(names, node);
                 }
@@ -198,8 +197,8 @@ impl Parser<'_, '_> {
             }
         }
 
-        let generics: AstArray<*mut AstGenericType> = p.copy_scratch(names);
-        let generic_packs: AstArray<*mut AstGenericTypePack> = p.copy_scratch(name_packs);
+        let generics = p.copy_scratch_generic_types(names);
+        let generic_packs = p.copy_scratch_generic_type_packs(name_packs);
         Ok((generics, generic_packs))
     }
 }

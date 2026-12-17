@@ -1,18 +1,13 @@
+use crate::arena::TypeId;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_declare_global::AstStatDeclareGlobal;
-use crate::records::ast_type::AstType;
 use crate::records::location::Location;
 use crate::rtti::AstNodeClass;
 
 impl AstStatDeclareGlobal {
-    pub fn new(
-        location: Location,
-        name: AstName,
-        name_location: Location,
-        type_: *mut AstType,
-    ) -> Self {
+    pub fn new(location: Location, name: AstName, name_location: Location, type_: TypeId) -> Self {
         Self {
             base: AstStat {
                 base: AstNode {
@@ -33,7 +28,7 @@ pub fn ast_stat_declare_global_ast_stat_declare_global(
     location: Location,
     name: AstName,
     name_location: Location,
-    type_: *mut AstType,
+    type_: TypeId,
 ) -> AstStatDeclareGlobal {
     AstStatDeclareGlobal::new(location, name, name_location, type_)
 }

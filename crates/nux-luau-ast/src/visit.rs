@@ -11,7 +11,7 @@
 //! `impl AstVisitable for X`, and virtual recursion passes `&AstArena` through
 //! the `*_visit` dispatch functions below.
 
-use crate::arena::{AstArena, AttrId};
+use crate::arena::{AstArena, AttrId, GenericTypeId, GenericTypePackId, TypeId, TypePackId};
 use crate::functions::visit_type_or_pack_array::visit_type_or_pack_array;
 use crate::records::ast_attr::AstAttr;
 use crate::records::ast_class_method::AstClassMethod;
@@ -62,22 +62,8 @@ use crate::records::ast_stat_return::AstStatReturn;
 use crate::records::ast_stat_type_alias::AstStatTypeAlias;
 use crate::records::ast_stat_type_function::AstStatTypeFunction;
 use crate::records::ast_stat_while::AstStatWhile;
-use crate::records::ast_table_prop::AstTableProp;
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_error::AstTypeError;
-use crate::records::ast_type_function::AstTypeFunction;
-use crate::records::ast_type_group::AstTypeGroup;
-use crate::records::ast_type_intersection::AstTypeIntersection;
-use crate::records::ast_type_optional::AstTypeOptional;
-use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
-use crate::records::ast_type_pack_generic::AstTypePackGeneric;
-use crate::records::ast_type_pack_variadic::AstTypePackVariadic;
-use crate::records::ast_type_reference::AstTypeReference;
-use crate::records::ast_type_singleton_bool::AstTypeSingletonBool;
-use crate::records::ast_type_singleton_string::AstTypeSingletonString;
-use crate::records::ast_type_table::AstTypeTable;
-use crate::records::ast_type_typeof::AstTypeTypeof;
-use crate::records::ast_type_union::AstTypeUnion;
+use crate::records::ast_type::AstTypeKind;
+use crate::records::ast_type_pack::AstTypePackKind;
 use crate::records::ast_visitor::AstVisitor;
 use nux_luau_common::records::variant::Variant2;
 
@@ -96,6 +82,28 @@ pub fn ast_stat_block_visit(arena: &AstArena, this: &AstStatBlock, visitor: &mut
 pub fn ast_attr_visit(arena: &AstArena, attr: AttrId, visitor: &mut dyn AstVisitor) {
     if let Some(attr_node) = arena.attr(attr) {
         attr_node.visit(arena, visitor);
+    }
+}
+
+/// Safe generic type parameter visit dispatch through [`AstArena`].
+pub fn ast_generic_type_visit(
+    arena: &AstArena,
+    generic: GenericTypeId,
+    visitor: &mut dyn AstVisitor,
+) {
+    if let Some(generic_node) = arena.generic_type(generic) {
+        generic_node.visit(arena, visitor);
+    }
+}
+
+/// Safe generic type pack parameter visit dispatch through [`AstArena`].
+pub fn ast_generic_type_pack_visit(
+    arena: &AstArena,
+    generic: GenericTypePackId,
+    visitor: &mut dyn AstVisitor,
+) {
+    if let Some(generic_node) = arena.generic_type_pack(generic) {
+        generic_node.visit(arena, visitor);
     }
 }
 
@@ -142,32 +150,120 @@ pub unsafe fn ast_stat_visit(
     );
 }
 
-/// `ty->visit(visitor)` for a base `*mut AstType`.
+/// Exhaustive type visit dispatch through [`AstArena`].
 ///
-/// # Safety
-/// `ty` must be null or point to a live `AstType`-prefixed node.
-pub unsafe fn ast_type_visit(
-    arena: &AstArena,
-    ty: *mut crate::records::ast_type::AstType,
-    visitor: &mut dyn AstVisitor,
-) {
-    dispatch_node(arena, ty as *mut crate::records::ast_node::AstNode, visitor);
+/// Callers must pass the [`AstArena`] produced by the same parse (with its
+/// legacy `Allocator` still live while `AstTypeTypeof::expr` remains a raw
+/// pointer).
+pub fn ast_type_visit(arena: &AstArena, ty: TypeId, visitor: &mut dyn AstVisitor) {
+    let Some(node) = arena.type_node(ty) else {
+        return;
+    };
+    match &node.kind {
+        AstTypeKind::Reference(ref_id) => {
+            if let Some(ref_node) = arena.type_reference(*ref_id) {
+                if visitor.visit_type_reference(node, ref_node) {
+                    visit_type_or_pack_array(arena, visitor, ref_node.parameters);
+                }
+            }
+        }
+        AstTypeKind::Table(table_node) => {
+            if visitor.visit_type_table(node, table_node) {
+                for prop in arena.table_props(table_node.props) {
+                    ast_type_visit(arena, prop.r#type, visitor);
+                }
+                if let Some(indexer) = arena.table_indexer(table_node.indexer) {
+                    ast_type_visit(arena, indexer.index_type, visitor);
+                    ast_type_visit(arena, indexer.result_type, visitor);
+                }
+            }
+        }
+        AstTypeKind::Function(fn_id) => {
+            if let Some(fn_node) = arena.type_function(*fn_id) {
+                if visitor.visit_type_function(node, fn_node) {
+                    crate::functions::visit_type_list::visit_type_list(
+                        arena,
+                        visitor,
+                        &fn_node.arg_types,
+                    );
+                    if fn_node.return_types.is_some() {
+                        ast_type_pack_visit(arena, fn_node.return_types, visitor);
+                    }
+                }
+            }
+        }
+        AstTypeKind::Typeof(typeof_node) => {
+            if visitor.visit_type_typeof(node, typeof_node) {
+                unsafe {
+                    ast_expr_visit(arena, typeof_node.expr, visitor);
+                }
+            }
+        }
+        AstTypeKind::Optional(opt_node) => {
+            if visitor.visit_type_optional(node, opt_node) {
+                ast_type_visit(arena, opt_node.type_, visitor);
+            }
+        }
+        AstTypeKind::Union(union_node) => {
+            if visitor.visit_type_union(node, union_node) {
+                for &type_id in arena.types(union_node.types) {
+                    ast_type_visit(arena, type_id, visitor);
+                }
+            }
+        }
+        AstTypeKind::Intersection(inter_node) => {
+            if visitor.visit_type_intersection(node, inter_node) {
+                for &type_id in arena.types(inter_node.types) {
+                    ast_type_visit(arena, type_id, visitor);
+                }
+            }
+        }
+        AstTypeKind::SingletonBool(bool_node) => {
+            visitor.visit_type_singleton_bool(node, bool_node);
+        }
+        AstTypeKind::SingletonString(str_node) => {
+            visitor.visit_type_singleton_string(node, str_node);
+        }
+        AstTypeKind::Group(group_node) => {
+            if visitor.visit_type_group(node, group_node) {
+                ast_type_visit(arena, group_node.type_, visitor);
+            }
+        }
+        AstTypeKind::Error(err_node) => {
+            if visitor.visit_type_error(node, err_node) {
+                for &type_id in arena.types(err_node.types) {
+                    ast_type_visit(arena, type_id, visitor);
+                }
+            }
+        }
+    }
 }
 
-/// `pack->visit(visitor)` for a base `*mut AstTypePack`.
-///
-/// # Safety
-/// `pack` must be null or point to a live `AstTypePack`-prefixed node.
-pub unsafe fn ast_type_pack_visit(
-    arena: &AstArena,
-    pack: *mut crate::records::ast_type_pack::AstTypePack,
-    visitor: &mut dyn AstVisitor,
-) {
-    dispatch_node(
-        arena,
-        pack as *mut crate::records::ast_node::AstNode,
-        visitor,
-    );
+/// Safe exhaustive type-pack visit dispatch through [`AstArena`].
+pub fn ast_type_pack_visit(arena: &AstArena, pack: TypePackId, visitor: &mut dyn AstVisitor) {
+    let Some(node) = arena.type_pack(pack) else {
+        return;
+    };
+    match &node.kind {
+        AstTypePackKind::Explicit(explicit) => {
+            if visitor.visit_type_pack_explicit(node, explicit) {
+                for &type_id in arena.types(explicit.type_list.types) {
+                    ast_type_visit(arena, type_id, visitor);
+                }
+                if explicit.type_list.tail_type.is_some() {
+                    ast_type_pack_visit(arena, explicit.type_list.tail_type, visitor);
+                }
+            }
+        }
+        AstTypePackKind::Variadic(variadic) => {
+            if visitor.visit_type_pack_variadic(node, variadic) {
+                ast_type_visit(arena, variadic.variadic_type, visitor);
+            }
+        }
+        AstTypePackKind::Generic(generic) => {
+            visitor.visit_type_pack_generic(node, generic);
+        }
+    }
 }
 
 /// `node->visit(visitor)` for any base `*mut AstNode`.
@@ -279,14 +375,6 @@ pub unsafe fn dispatch_node(
             (&*(node as *const crate::records::ast_expr_varargs::AstExprVarargs))
                 .visit(arena, visitor)
         }
-        x if x == crate::records::ast_generic_type::AstGenericType::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_generic_type::AstGenericType))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_generic_type_pack::AstGenericTypePack::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_generic_type_pack::AstGenericTypePack))
-                .visit(arena, visitor)
-        }
         x if x == crate::records::ast_stat_assign::AstStatAssign::CLASS_INDEX => {
             (&*(node as *const crate::records::ast_stat_assign::AstStatAssign))
                 .visit(arena, visitor)
@@ -369,60 +457,6 @@ pub unsafe fn dispatch_node(
         }
         x if x == crate::records::ast_stat_while::AstStatWhile::CLASS_INDEX => {
             (&*(node as *const crate::records::ast_stat_while::AstStatWhile)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_error::AstTypeError::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_error::AstTypeError)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_function::AstTypeFunction::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_function::AstTypeFunction))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_group::AstTypeGroup::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_group::AstTypeGroup)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_intersection::AstTypeIntersection::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_intersection::AstTypeIntersection))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_optional::AstTypeOptional::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_optional::AstTypeOptional))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_pack_explicit::AstTypePackExplicit::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_pack_explicit::AstTypePackExplicit))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_pack_generic::AstTypePackGeneric::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_pack_generic::AstTypePackGeneric))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_pack_variadic::AstTypePackVariadic::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_pack_variadic::AstTypePackVariadic))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_reference::AstTypeReference::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_reference::AstTypeReference))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_singleton_bool::AstTypeSingletonBool::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_singleton_bool::AstTypeSingletonBool))
-                .visit(arena, visitor)
-        }
-        x if x
-            == crate::records::ast_type_singleton_string::AstTypeSingletonString::CLASS_INDEX =>
-        {
-            (&*(node as *const crate::records::ast_type_singleton_string::AstTypeSingletonString))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_table::AstTypeTable::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_table::AstTypeTable)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_typeof::AstTypeTypeof::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_typeof::AstTypeTypeof))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_type_union::AstTypeUnion::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_type_union::AstTypeUnion)).visit(arena, visitor)
         }
         _ => {
             // C++ cannot reach here: every concrete AstNode subclass overrides
@@ -510,24 +544,18 @@ impl AstVisitable for AstExprFunction {
         if visitor.visit_expr_function(self) {
             for &arg_id in arena.locals(self.args) {
                 if let Some(arg) = arena.local(arg_id) {
-                    if !arg.annotation.is_null() {
-                        unsafe {
-                            ast_type_visit(arena, arg.annotation, visitor);
-                        }
+                    if arg.annotation.is_some() {
+                        ast_type_visit(arena, arg.annotation, visitor);
                     }
                 }
             }
 
-            if !self.vararg_annotation.is_null() {
-                unsafe {
-                    ast_type_pack_visit(arena, self.vararg_annotation, visitor);
-                }
+            if self.vararg_annotation.is_some() {
+                ast_type_pack_visit(arena, self.vararg_annotation, visitor);
             }
 
-            if !self.return_annotation.is_null() {
-                unsafe {
-                    ast_type_pack_visit(arena, self.return_annotation, visitor);
-                }
+            if self.return_annotation.is_some() {
+                ast_type_pack_visit(arena, self.return_annotation, visitor);
             }
 
             unsafe {
@@ -644,8 +672,8 @@ impl AstVisitable for AstExprTypeAssertion {
         if visitor.visit_expr_type_assertion(self) {
             unsafe {
                 ast_expr_visit(arena, self.expr, visitor);
-                ast_type_visit(arena, self.annotation, visitor);
             }
+            ast_type_visit(arena, self.annotation, visitor);
         }
     }
 }
@@ -668,20 +696,16 @@ impl AstVisitable for AstExprVarargs {
 
 impl AstVisitable for AstGenericTypePack {
     fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_generic_type_pack(self) && !self.default_value.is_null() {
-            unsafe {
-                ast_type_pack_visit(arena, self.default_value, visitor);
-            }
+        if visitor.visit_generic_type_pack(self) && self.default_value.is_some() {
+            ast_type_pack_visit(arena, self.default_value, visitor);
         }
     }
 }
 
 impl AstVisitable for AstGenericType {
     fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_generic_type(self) && !self.default_value.is_null() {
-            unsafe {
-                ast_type_visit(arena, self.default_value, visitor);
-            }
+        if visitor.visit_generic_type(self) && self.default_value.is_some() {
+            ast_type_visit(arena, self.default_value, visitor);
         }
     }
 }
@@ -737,10 +761,8 @@ impl AstVisitable for AstStatClass {
                 match member {
                     Variant2::V0(prop) => {
                         let prop: &AstClassProperty = prop;
-                        if !prop.ty.is_null() {
-                            unsafe {
-                                ast_type_visit(arena, prop.ty, visitor);
-                            }
+                        if prop.ty.is_some() {
+                            ast_type_visit(arena, prop.ty, visitor);
                         }
                     }
                     Variant2::V1(method) => {
@@ -776,9 +798,7 @@ impl AstVisitable for AstStatDeclareExternType {
     fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
         if visitor.visit_stat_declare_extern_type(self) {
             for prop in self.props.iter() {
-                unsafe {
-                    ast_type_visit(arena, prop.ty, visitor);
-                }
+                ast_type_visit(arena, prop.ty, visitor);
             }
         }
     }
@@ -789,10 +809,8 @@ impl AstVisitable for AstStatDeclareFunction {
         if visitor.visit_stat_declare_function(self) {
             crate::functions::visit_type_list::visit_type_list(arena, visitor, &self.params);
 
-            if !self.ret_types.is_null() {
-                unsafe {
-                    ast_type_pack_visit(arena, self.ret_types, visitor);
-                }
+            if self.ret_types.is_some() {
+                ast_type_pack_visit(arena, self.ret_types, visitor);
             }
         }
     }
@@ -801,9 +819,7 @@ impl AstVisitable for AstStatDeclareFunction {
 impl AstVisitable for AstStatDeclareGlobal {
     fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
         if visitor.visit_stat_declare_global(self) {
-            unsafe {
-                ast_type_visit(arena, self.type_, visitor);
-            }
+            ast_type_visit(arena, self.type_, visitor);
         }
     }
 }
@@ -841,10 +857,8 @@ impl AstVisitable for AstStatForIn {
         if visitor.visit_stat_for_in(self) {
             for &var_id in arena.locals(self.vars) {
                 if let Some(var) = arena.local(var_id) {
-                    if !var.annotation.is_null() {
-                        unsafe {
-                            ast_type_visit(arena, var.annotation, visitor);
-                        }
+                    if var.annotation.is_some() {
+                        ast_type_visit(arena, var.annotation, visitor);
                     }
                 }
             }
@@ -866,10 +880,8 @@ impl AstVisitable for AstStatFor {
     fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
         if visitor.visit_stat_for(self) {
             if let Some(var) = arena.local(self.var) {
-                if !var.annotation.is_null() {
-                    unsafe {
-                        ast_type_visit(arena, var.annotation, visitor);
-                    }
+                if var.annotation.is_some() {
+                    ast_type_visit(arena, var.annotation, visitor);
                 }
             }
 
@@ -936,10 +948,8 @@ impl AstVisitable for AstStatLocal {
         if visitor.visit_stat_local(self) {
             for &var_id in arena.locals(self.vars) {
                 if let Some(var) = arena.local(var_id) {
-                    if !var.annotation.is_null() {
-                        unsafe {
-                            ast_type_visit(arena, var.annotation, visitor);
-                        }
+                    if var.annotation.is_some() {
+                        ast_type_visit(arena, var.annotation, visitor);
                     }
                 }
             }
@@ -979,21 +989,15 @@ impl AstVisitable for AstStatReturn {
 impl AstVisitable for AstStatTypeAlias {
     fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
         if visitor.visit_stat_type_alias(self) {
-            for &el in self.generics.iter() {
-                unsafe {
-                    ast_node_visit(arena, el as *mut crate::records::ast_node::AstNode, visitor);
-                }
+            for &el in arena.generic_types(self.generics) {
+                ast_generic_type_visit(arena, el, visitor);
             }
 
-            for &el in self.generic_packs.iter() {
-                unsafe {
-                    ast_node_visit(arena, el as *mut crate::records::ast_node::AstNode, visitor);
-                }
+            for &el in arena.generic_type_packs(self.generic_packs) {
+                ast_generic_type_pack_visit(arena, el, visitor);
             }
 
-            unsafe {
-                ast_type_visit(arena, self.type_ptr, visitor);
-            }
+            ast_type_visit(arena, self.type_ptr, visitor);
         }
     }
 }
@@ -1018,160 +1022,6 @@ impl AstVisitable for AstStatWhile {
             unsafe {
                 ast_expr_visit(arena, self.condition, visitor);
                 ast_stat_visit(arena, self.body as *mut _, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypeError {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_error(self) {
-            for type_ptr in self.types.iter() {
-                unsafe {
-                    ast_type_visit(arena, *type_ptr, visitor);
-                }
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypeFunction {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_function(self) {
-            crate::functions::visit_type_list::visit_type_list(arena, visitor, &self.arg_types);
-
-            if !self.return_types.is_null() {
-                unsafe {
-                    ast_type_pack_visit(arena, self.return_types, visitor);
-                }
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypeGroup {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_group(self) {
-            unsafe {
-                ast_type_visit(arena, self.type_, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypeIntersection {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_intersection(self) {
-            for &type_ptr in self.types.iter() {
-                unsafe {
-                    ast_type_visit(arena, type_ptr, visitor);
-                }
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypeOptional {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_optional(self) {
-            unsafe {
-                ast_type_visit(arena, self.type_, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypePackExplicit {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_pack_explicit(self) {
-            for &type_ptr in self.type_list.types.iter() {
-                unsafe {
-                    ast_type_visit(arena, type_ptr, visitor);
-                }
-            }
-
-            if !self.type_list.tail_type.is_null() {
-                unsafe {
-                    ast_type_pack_visit(arena, self.type_list.tail_type, visitor);
-                }
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypePackGeneric {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_type_pack_generic(self);
-    }
-}
-
-impl AstVisitable for AstTypePackVariadic {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_pack_variadic(self) {
-            unsafe {
-                ast_type_visit(arena, self.variadic_type, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypeReference {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_reference(self) {
-            visit_type_or_pack_array(arena, visitor, self.parameters);
-        }
-    }
-}
-
-impl AstVisitable for AstTypeSingletonBool {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_type_singleton_bool(self);
-    }
-}
-
-impl AstVisitable for AstTypeSingletonString {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_type_singleton_string(self);
-    }
-}
-
-impl AstVisitable for AstTypeTable {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_table(self) {
-            for prop in self.props.iter() {
-                unsafe {
-                    ast_type_visit(arena, prop.r#type, visitor);
-                }
-            }
-
-            if !self.indexer.is_null() {
-                unsafe {
-                    let indexer = &*self.indexer;
-                    ast_type_visit(arena, indexer.index_type, visitor);
-                    ast_type_visit(arena, indexer.result_type, visitor);
-                }
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypeTypeof {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_typeof(self) {
-            unsafe {
-                ast_expr_visit(arena, self.expr, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstTypeUnion {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_type_union(self) {
-            for &type_ptr in self.types.iter() {
-                unsafe {
-                    ast_type_visit(arena, type_ptr, visitor);
-                }
             }
         }
     }

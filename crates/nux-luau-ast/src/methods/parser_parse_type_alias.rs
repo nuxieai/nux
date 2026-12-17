@@ -63,7 +63,7 @@ impl Parser<'_, '_> {
 
         let type_ = p.parse_type_bool(false)?;
 
-        let type_end = unsafe { (*type_).base.location.end };
+        let type_end = p.arena.type_location(type_).end;
         let node = p.alloc(AstStatTypeAlias::new_simple(
             Location::new(start.begin, type_end),
             name.name,

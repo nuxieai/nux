@@ -1,13 +1,9 @@
-use crate::arena::{AstSlice, AttrId, LocalId};
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstSlice, AttrId, GenericTypeId, GenericTypePackId, LocalId, TypePackId};
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_function::AstExprFunction;
-use crate::records::ast_generic_type::AstGenericType;
-use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat_block::AstStatBlock;
-use crate::records::ast_type_pack::AstTypePack;
 use crate::records::location::Location;
 use crate::rtti::AstNodeClass;
 
@@ -16,8 +12,8 @@ impl AstExprFunction {
     pub fn new(
         location: Location,
         attributes: AstSlice<AttrId>,
-        generics: AstArray<*mut AstGenericType>,
-        generic_packs: AstArray<*mut AstGenericTypePack>,
+        generics: AstSlice<GenericTypeId>,
+        generic_packs: AstSlice<GenericTypePackId>,
         self_: LocalId,
         args: AstSlice<LocalId>,
         vararg: bool,
@@ -25,8 +21,8 @@ impl AstExprFunction {
         body: *mut AstStatBlock,
         function_depth: usize,
         debugname: AstName,
-        return_annotation: *mut AstTypePack,
-        vararg_annotation: *mut AstTypePack,
+        return_annotation: TypePackId,
+        vararg_annotation: TypePackId,
         arg_location: Option<Location>,
     ) -> Self {
         Self {

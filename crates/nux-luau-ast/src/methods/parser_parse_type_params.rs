@@ -1,18 +1,13 @@
+use crate::arena::{AstSlice, TypeId, TypePackId};
 use crate::functions::is_type_follow::is_type_follow;
 use crate::functions::should_parse_type_pack::should_parse_type_pack;
-use crate::records::ast_array::AstArray;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_group::AstTypeGroup;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
-use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
+use crate::records::ast_type_pack::AstTypePackKind;
 use crate::records::lexeme::Type;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::scratch::{ScratchMark, ScratchPosition};
-use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
-use nux_luau_common::FFlag;
+use crate::scratch::{ScratchMark, ScratchPosition, ScratchTypeOrPack};
 
 impl Parser<'_, '_> {
     #[inline(never)]
@@ -20,56 +15,53 @@ impl Parser<'_, '_> {
         &mut self,
     ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
         let begin_loc = self.lexer.current().location;
-        let mut type_ = core::ptr::null_mut();
-        let mut type_pack = core::ptr::null_mut();
+        let mut type_ = TypeId::NONE;
+        let mut type_pack = TypePackId::NONE;
         let c = self.lexer.current().r#type;
 
         if c != Type::Char_PIPE && c != Type::Char_AMPERSAND {
             let type_or_type_pack = self.parse_simple_type(true, false)?;
-            type_ = type_or_type_pack.r#type;
-            type_pack = type_or_type_pack.type_pack;
+            type_ = type_or_type_pack.type_id();
+            type_pack = type_or_type_pack.type_pack_id();
         }
 
-        if !type_pack.is_null() {
-            let explicit_type_pack = unsafe {
-                crate::rtti::ast_node_as::<AstTypePackExplicit>(
-                    type_pack as *mut crate::records::ast_node::AstNode,
-                )
-            };
-            if !explicit_type_pack.is_null()
-                && unsafe { (*explicit_type_pack).type_list.tail_type.is_null() }
-                && unsafe { (*explicit_type_pack).type_list.types.size == 1 }
-                && is_type_follow(self.lexer.current().r#type)
+        if type_pack.is_some() {
+            let single_explicit = self.arena.type_pack(type_pack).and_then(|pack| {
+                let AstTypePackKind::Explicit(explicit) = &pack.kind else {
+                    return None;
+                };
+                if explicit.type_list.tail_type.is_some() {
+                    return None;
+                }
+                let types = self.arena.types(explicit.type_list.types);
+                if types.len() == 1 {
+                    types.first().copied()
+                } else {
+                    None
+                }
+            });
+            if let Some(parenthesized_type) =
+                single_explicit.filter(|_| is_type_follow(self.lexer.current().r#type))
             {
-                let parenthesized_type =
-                    unsafe { *(*explicit_type_pack).type_list.types.data.add(0) };
-
-                let parenthesized_loc = unsafe { (*parenthesized_type).base.location };
-                let type_group =
-                    self.alloc(AstTypeGroup::new(parenthesized_loc, parenthesized_type));
+                let parenthesized_loc = self.arena.type_location(parenthesized_type);
+                let type_group = self
+                    .arena
+                    .alloc_type_group(parenthesized_loc, parenthesized_type);
 
                 if self.options.store_cst_data {
-                    self.record_cst_type_group_from_pack(
-                        explicit_type_pack as *mut AstNode,
-                        type_group as *mut AstNode,
-                    );
+                    self.record_cst_type_group_from_pack(type_pack, type_group);
                 }
 
-                Ok(AstTypeOrPack {
-                    r#type: self.parse_type_suffix(type_group as *mut AstType, &begin_loc)?,
-                    type_pack: core::ptr::null_mut(),
-                })
+                Ok(AstTypeOrPack::Type(
+                    self.parse_type_suffix(type_group, &begin_loc)?,
+                ))
             } else {
-                Ok(AstTypeOrPack {
-                    r#type: core::ptr::null_mut(),
-                    type_pack,
-                })
+                Ok(AstTypeOrPack::Pack(type_pack))
             }
         } else {
-            Ok(AstTypeOrPack {
-                r#type: self.parse_type_suffix(type_, &begin_loc)?,
-                type_pack: core::ptr::null_mut(),
-            })
+            Ok(AstTypeOrPack::Type(
+                self.parse_type_suffix(type_, &begin_loc)?,
+            ))
         }
     }
 
@@ -78,54 +70,54 @@ impl Parser<'_, '_> {
         opening_position: Option<&mut Position>,
         comma_positions: Option<ScratchMark<ScratchPosition>>,
         closing_position: Option<&mut Position>,
-    ) -> Result<AstArray<AstTypeOrPack>, crate::records::parser::ParseAbort> {
-        let mut parameters: Vec<AstTypeOrPack> = Vec::new();
+    ) -> Result<AstSlice<AstTypeOrPack>, crate::records::parser::ParseAbort> {
+        let mut guard = self.scratch_guard::<ScratchTypeOrPack>();
+        let parameters = guard.mark();
+        let p = guard.parser();
 
-        if self.lexer.current().r#type == Type::Less {
-            let begin = *self.lexer.current();
+        if p.lexer.current().r#type == Type::Less {
+            let begin = *p.lexer.current();
             if let Some(pos) = opening_position {
                 *pos = begin.location.begin;
             }
-            self.next_lexeme();
+            p.next_lexeme();
 
             loop {
-                if should_parse_type_pack(&mut self.lexer) {
-                    let type_pack = self.parse_type_pack()?;
-                    parameters.push(AstTypeOrPack {
-                        r#type: core::ptr::null_mut(),
-                        type_pack,
-                    });
-                } else if self.lexer.current().r#type == Type::Char_OPEN {
-                    parameters.push(self.parse_type_param_open_paren()?);
-                } else if self.lexer.current().r#type == Type::Greater && parameters.is_empty() {
+                if should_parse_type_pack(&mut p.lexer) {
+                    let type_pack = p.parse_type_pack()?;
+                    p.scratch_push(parameters, AstTypeOrPack::Pack(type_pack));
+                } else if p.lexer.current().r#type == Type::Char_OPEN {
+                    let param = p.parse_type_param_open_paren()?;
+                    p.scratch_push(parameters, param);
+                } else if p.lexer.current().r#type == Type::Greater
+                    && p.scratch_is_empty(parameters)
+                {
                     break;
                 } else {
-                    parameters.push(AstTypeOrPack {
-                        r#type: self.parse_type_bool(false)?,
-                        type_pack: core::ptr::null_mut(),
-                    });
+                    let ty = p.parse_type_bool(false)?;
+                    p.scratch_push(parameters, AstTypeOrPack::Type(ty));
                 }
 
-                if self.lexer.current().r#type == Type::Char_COMMA {
+                if p.lexer.current().r#type == Type::Char_COMMA {
                     if let Some(commas) = comma_positions {
-                        let pos = self.lexer.current().location.begin;
-                        self.scratch_push(commas, pos);
+                        let pos = p.lexer.current().location.begin;
+                        p.scratch_push(commas, pos);
                     }
-                    self.next_lexeme();
+                    p.next_lexeme();
                 } else {
                     break;
                 }
             }
 
             let closing_bracket_found =
-                self.expect_match_and_consume('>', &MatchLexeme::new(&begin), false)?;
+                p.expect_match_and_consume('>', &MatchLexeme::new(&begin), false)?;
             if let Some(pos) = closing_position {
                 if closing_bracket_found {
-                    *pos = self.lexer.previous_location().begin;
+                    *pos = p.lexer.previous_location().begin;
                 }
             }
         }
 
-        Ok(self.copy_initializer_list_t(&parameters))
+        Ok(p.copy_scratch_type_or_packs(parameters))
     }
 }

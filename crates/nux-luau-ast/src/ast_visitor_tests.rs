@@ -19,14 +19,18 @@ use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::ast_stat_local::AstStatLocal;
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_pack::AstTypePack;
-use crate::records::ast_type_reference::AstTypeReference;
+use crate::records::ast_type::{AstTypeKind, AstTypeNode};
+use crate::records::ast_type_pack::AstTypePackNode;
 use crate::records::ast_visitor::AstVisitor;
 use crate::records::parse_options::ParseOptions;
 use crate::records::parser::Parser;
 use crate::rtti::AstNodeClass;
 use crate::visit::AstVisitable;
+
+enum VisitedEntry {
+    Node(AstNode),
+    Type(AstTypeNode),
+}
 
 #[derive(Default)]
 struct Tracking {
@@ -42,23 +46,34 @@ impl AstVisitor for Tracking {
 
 #[derive(Default)]
 struct TrackingWiths {
-    nodes: Vec<AstNode>,
+    nodes: Vec<VisitedEntry>,
 }
 
 impl AstVisitor for TrackingWiths {
     fn visit_node(&mut self, node: &AstNode) -> bool {
-        self.nodes.push(node.clone());
+        self.nodes.push(VisitedEntry::Node(node.clone()));
         true
     }
 
-    fn visit_type(&mut self, node: &AstType) -> bool {
-        self.nodes.push(node.base.clone());
+    fn visit_type(&mut self, node: &AstTypeNode) -> bool {
+        self.nodes.push(VisitedEntry::Type(*node));
         true
     }
 }
 
 fn is<T: AstNodeClass>(node: &AstNode) -> bool {
     node.is::<T>()
+}
+
+fn entry_is<T: AstNodeClass>(entry: &VisitedEntry) -> bool {
+    matches!(entry, VisitedEntry::Node(node) if node.is::<T>())
+}
+
+fn entry_is_type_ref(entry: &VisitedEntry) -> bool {
+    matches!(
+        entry,
+        VisitedEntry::Type(node) if matches!(node.kind, AstTypeKind::Reference(_))
+    )
 }
 
 /// Parse `src` using `names` and `options` (requiring no errors) and hand the
@@ -128,11 +143,11 @@ fn local_two_annotated_bindings() {
     with_block("local a: A, b: B<number>\n", |arena, block| {
         let mut v = TrackingWiths::default();
         block.visit(arena, &mut v);
-        assert!(is::<AstStatBlock>(&v.nodes[0]));
-        assert!(is::<AstStatLocal>(&v.nodes[1]));
-        assert!(is::<AstTypeReference>(&v.nodes[2]));
-        assert!(is::<AstTypeReference>(&v.nodes[3]));
-        assert!(is::<AstTypeReference>(&v.nodes[4]));
+        assert!(entry_is::<AstStatBlock>(&v.nodes[0]));
+        assert!(entry_is::<AstStatLocal>(&v.nodes[1]));
+        assert!(entry_is_type_ref(&v.nodes[2]));
+        assert!(entry_is_type_ref(&v.nodes[3]));
+        assert!(entry_is_type_ref(&v.nodes[4]));
     });
 }
 
@@ -141,13 +156,13 @@ fn local_two_annotated_bindings_with_two_values() {
     with_block("local a: A, b: B<number> = 1, 2\n", |arena, block| {
         let mut v = TrackingWiths::default();
         block.visit(arena, &mut v);
-        assert!(is::<AstStatBlock>(&v.nodes[0]));
-        assert!(is::<AstStatLocal>(&v.nodes[1]));
-        assert!(is::<AstTypeReference>(&v.nodes[2]));
-        assert!(is::<AstTypeReference>(&v.nodes[3]));
-        assert!(is::<AstTypeReference>(&v.nodes[4]));
-        assert!(is::<AstExprConstantNumber>(&v.nodes[5]));
-        assert!(is::<AstExprConstantNumber>(&v.nodes[6]));
+        assert!(entry_is::<AstStatBlock>(&v.nodes[0]));
+        assert!(entry_is::<AstStatLocal>(&v.nodes[1]));
+        assert!(entry_is_type_ref(&v.nodes[2]));
+        assert!(entry_is_type_ref(&v.nodes[3]));
+        assert!(entry_is_type_ref(&v.nodes[4]));
+        assert!(entry_is::<AstExprConstantNumber>(&v.nodes[5]));
+        assert!(entry_is::<AstExprConstantNumber>(&v.nodes[6]));
     });
 }
 
@@ -178,12 +193,12 @@ fn typed_fallback_chains_reach_category_hooks() {
             self.visit_expr(&node.base)
         }
 
-        fn visit_type(&mut self, _node: &AstType) -> bool {
+        fn visit_type(&mut self, _node: &AstTypeNode) -> bool {
             self.types += 1;
             true
         }
 
-        fn visit_type_pack(&mut self, _node: &AstTypePack) -> bool {
+        fn visit_type_pack(&mut self, _node: &AstTypePackNode) -> bool {
             self.type_packs += 1;
             true
         }
@@ -209,15 +224,15 @@ fn quoted_empty_string_property_names_intern_as_nonzero_ast_names() {
     use crate::records::ast_stat_declare_extern_type::AstStatDeclareExternType;
     use crate::records::ast_type_table::AstTypeTable;
 
-    #[derive(Default)]
-    struct PropCollector {
+    struct PropCollector<'a> {
+        arena: &'a AstArena,
         table_props: Vec<AstName>,
         extern_props: Vec<AstName>,
     }
 
-    impl AstVisitor for PropCollector {
-        fn visit_type_table(&mut self, node: &AstTypeTable) -> bool {
-            for prop in node.props.as_slice() {
+    impl AstVisitor for PropCollector<'_> {
+        fn visit_type_table(&mut self, _node: &AstTypeNode, ty: &AstTypeTable) -> bool {
+            for prop in self.arena.table_props(ty.props) {
                 self.table_props.push(prop.name);
             }
             false
@@ -239,7 +254,11 @@ fn quoted_empty_string_property_names_intern_as_nonzero_ast_names() {
         "type T = { [\"\"]: number }\ndeclare extern type E with\n  [\"\"]: number\nend\n",
         opts,
         |arena, block, names| {
-            let mut v = PropCollector::default();
+            let mut v = PropCollector {
+                arena,
+                table_props: Vec::new(),
+                extern_props: Vec::new(),
+            };
             block.visit(arena, &mut v);
             assert_eq!(v.table_props.len(), 1);
             assert_eq!(v.extern_props.len(), 1);
@@ -345,4 +364,90 @@ fn fragment_resume_preserves_inherited_locals_without_id_collision() {
             assert!(names.eq_str(unrelated_local.name, "unrelated"));
         },
     );
+}
+
+#[test]
+fn arena_type_visitor_covers_generics_singleton_strings_and_parse_type_entrypoint() {
+    use crate::records::ast_generic_type::AstGenericType;
+    use crate::records::ast_generic_type_pack::AstGenericTypePack;
+    use crate::records::ast_type_singleton_string::AstTypeSingletonString;
+
+    struct TypeDetailCollector<'a> {
+        arena: &'a AstArena,
+        generic_types: usize,
+        generic_type_packs: usize,
+        singleton_strings: Vec<Vec<u8>>,
+        type_nodes: usize,
+        type_packs: usize,
+    }
+
+    impl AstVisitor for TypeDetailCollector<'_> {
+        fn visit_generic_type(&mut self, _node: &AstGenericType) -> bool {
+            self.generic_types += 1;
+            true
+        }
+
+        fn visit_generic_type_pack(&mut self, _node: &AstGenericTypePack) -> bool {
+            self.generic_type_packs += 1;
+            true
+        }
+
+        fn visit_type(&mut self, _node: &AstTypeNode) -> bool {
+            self.type_nodes += 1;
+            true
+        }
+
+        fn visit_type_singleton_string(
+            &mut self,
+            node: &AstTypeNode,
+            ty: &AstTypeSingletonString,
+        ) -> bool {
+            self.singleton_strings
+                .push(self.arena.bytes(ty.value).to_vec());
+            self.visit_type(node)
+        }
+
+        fn visit_type_pack(&mut self, _node: &AstTypePackNode) -> bool {
+            self.type_packs += 1;
+            true
+        }
+    }
+
+    with_block(
+        "type Alias<T = \"hi\\n\", U... = ...number> = { [string]: (T, U...) -> (\"ok\", U...) }\n",
+        |arena, block| {
+            let mut collector = TypeDetailCollector {
+                arena,
+                generic_types: 0,
+                generic_type_packs: 0,
+                singleton_strings: Vec::new(),
+                type_nodes: 0,
+                type_packs: 0,
+            };
+            block.visit(arena, &mut collector);
+            assert_eq!(collector.generic_types, 1);
+            assert_eq!(collector.generic_type_packs, 1);
+            assert_eq!(
+                collector.singleton_strings,
+                vec![b"hi\n".to_vec(), b"ok".to_vec()]
+            );
+            assert!(collector.type_nodes >= 7);
+            assert!(collector.type_packs >= 4);
+        },
+    );
+
+    let mut allocator = Allocator::allocator();
+    let mut names = AstNameTable::new();
+    let parsed = Parser::parse_type_c_char_usize_ast_name_table_allocator_parse_options(
+        "{ [string]: \"val\" | number? }",
+        &mut names,
+        &mut allocator,
+        ParseOptions::default(),
+    );
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+    assert!(parsed.root.is_some());
+    assert!(matches!(
+        parsed.arena.type_node(parsed.root).map(|n| &n.kind),
+        Some(AstTypeKind::Table(_))
+    ));
 }

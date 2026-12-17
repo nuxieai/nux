@@ -1,13 +1,6 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_function::AstTypeFunction;
-use crate::records::ast_type_group::AstTypeGroup;
-use crate::records::ast_type_intersection::AstTypeIntersection;
+use crate::arena::{AstSlice, TypeId, TypePackId};
+use crate::records::ast_type::AstTypeKind;
 use crate::records::ast_type_list::AstTypeList;
-use crate::records::ast_type_pack::AstTypePack;
-use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
-use crate::records::ast_type_union::AstTypeUnion;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -21,24 +14,24 @@ impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_return_type_unparenthesized(
         &mut self,
-    ) -> Result<*mut AstTypePack, crate::records::parser::ParseAbort> {
+    ) -> Result<TypePackId, crate::records::parser::ParseAbort> {
         if crate::functions::should_parse_type_pack::should_parse_type_pack(&mut self.lexer) {
             return self.parse_type_pack();
         }
         let ty = self.parse_type_bool(false)?;
-        let ty_loc = unsafe { (*ty).base.location };
-        let types_array = self.copy_slice(&[ty]);
-        let node = self.alloc(AstTypePackExplicit::new(
+        let ty_loc = self.arena.type_location(ty);
+        let types_array = self.arena.alloc_type_slice(&[ty]);
+        let node = self.arena.alloc_type_pack_explicit(
             ty_loc,
             AstTypeList {
                 types: types_array,
-                tail_type: core::ptr::null_mut(),
+                tail_type: TypePackId::NONE,
             },
-        ));
+        );
         if self.options.store_cst_data {
-            self.record_cst_type_pack_explicit_empty(node as *mut AstNode);
+            self.record_cst_type_pack_explicit_empty(node);
         }
-        Ok(node as *mut AstTypePack)
+        Ok(node)
     }
 
     #[inline(never)]
@@ -47,22 +40,19 @@ impl Parser<'_, '_> {
         begin_location: Location,
         location: Location,
         close_parentheses_position: Position,
-        vararg_annotation: *mut AstTypePack,
+        vararg_annotation: TypePackId,
         result: ScratchMark<ScratchType>,
         comma_positions: ScratchMark<ScratchPosition>,
-    ) -> Result<*mut AstTypePack, crate::records::parser::ParseAbort> {
-        let first_ty = self
-            .scratch_first(result)
-            .copied()
-            .unwrap_or(core::ptr::null_mut());
-        let inner: *mut AstType = if vararg_annotation.is_null()
+    ) -> Result<TypePackId, crate::records::parser::ParseAbort> {
+        let first_ty = self.scratch_first(result).copied().unwrap_or(TypeId::NONE);
+        let inner = if vararg_annotation.is_none()
             && (!nux_luau_common::FFlag::LuauFunctionReturnTypePackLessTypeGroups.get()
                 || self.lexer.current().r#type == Type('&' as i32)
                 || self.lexer.current().r#type == Type('|' as i32))
         {
-            let grouped = self.alloc(AstTypeGroup::new(location, first_ty)) as *mut AstType;
+            let grouped = self.arena.alloc_type_group(location, first_ty);
             if self.options.store_cst_data {
-                self.record_cst_type_group(grouped as *mut AstNode, close_parentheses_position);
+                self.record_cst_type_group(grouped, close_parentheses_position);
             }
             grouped
         } else {
@@ -72,9 +62,11 @@ impl Parser<'_, '_> {
         let return_type = self.parse_type_suffix(inner, &begin_location)?;
 
         if nux_luau_common::DFFlag::DebugLuauReportReturnTypeVariadicWithTypeSuffix.get()
-            && !vararg_annotation.is_null()
-            && (crate::rtti::ast_node_is::<AstTypeUnion>(unsafe { &*return_type })
-                || crate::rtti::ast_node_is::<AstTypeIntersection>(unsafe { &*return_type }))
+            && vararg_annotation.is_some()
+            && matches!(
+                self.arena.type_node(return_type).map(|n| &n.kind),
+                Some(AstTypeKind::Union(_) | AstTypeKind::Intersection(_))
+            )
         {
             crate::LUAU_TELEMETRY_PARSED_RETURN_TYPE_VARIADIC_WITH_TYPE_SUFFIX
                 .store(true, core::sync::atomic::Ordering::Relaxed);
@@ -83,31 +75,31 @@ impl Parser<'_, '_> {
         let end_pos = if self.scratch_len(result) == 1 {
             location.end
         } else {
-            unsafe { (*return_type).base.location.end }
+            self.arena.type_location(return_type).end
         };
 
-        let types_array = self.copy_slice(&[return_type]);
-        let node = self.alloc(AstTypePackExplicit::new(
+        let types_array = self.arena.alloc_type_slice(&[return_type]);
+        let node = self.arena.alloc_type_pack_explicit(
             Location::new(location.begin, end_pos),
             AstTypeList {
                 types: types_array,
                 tail_type: vararg_annotation,
             },
-        ));
+        );
 
         if self.options.store_cst_data {
             if nux_luau_common::FFlag::LuauFunctionReturnTypePackLessTypeGroups.get() {
                 self.record_cst_type_pack_explicit(
-                    node as *mut AstNode,
+                    node,
                     location.begin,
                     close_parentheses_position,
                     comma_positions,
                 );
             } else {
-                self.record_cst_type_pack_explicit_empty(node as *mut AstNode);
+                self.record_cst_type_pack_explicit_empty(node);
             }
         }
-        Ok(node as *mut AstTypePack)
+        Ok(node)
     }
 
     #[inline(never)]
@@ -115,43 +107,46 @@ impl Parser<'_, '_> {
         &mut self,
         location: Location,
         close_parentheses_position: Position,
-        vararg_annotation: *mut AstTypePack,
+        vararg_annotation: TypePackId,
         result: ScratchMark<ScratchType>,
         comma_positions: ScratchMark<ScratchPosition>,
-    ) -> *mut AstTypePack {
-        let types_array = self.copy_scratch(result);
-        let node = self.alloc(AstTypePackExplicit::new(
+    ) -> TypePackId {
+        let types_array = self.copy_scratch_types(result);
+        let node = self.arena.alloc_type_pack_explicit(
             location,
             AstTypeList {
                 types: types_array,
                 tail_type: vararg_annotation,
             },
-        ));
+        );
 
         if self.options.store_cst_data {
             self.record_cst_type_pack_explicit(
-                node as *mut AstNode,
+                node,
                 location.begin,
                 close_parentheses_position,
                 comma_positions,
             );
         }
-        node as *mut AstTypePack
+        node
     }
 
     #[inline(never)]
     fn record_return_type_function_cst(
         &mut self,
-        tail: *mut AstType,
+        tail: TypeId,
         open_position: Position,
         close_parentheses_position: Position,
         return_arrow_position: Position,
         name_colon_positions: ScratchMark<ScratchPosition2>,
         comma_positions: ScratchMark<ScratchPosition>,
     ) {
-        if !tail.is_null() && unsafe { crate::rtti::ast_node_is::<AstTypeFunction>(&*tail) } {
+        if matches!(
+            self.arena.type_node(tail).map(|n| &n.kind),
+            Some(AstTypeKind::Function(_))
+        ) {
             self.record_cst_type_function(
-                tail as *mut AstNode,
+                tail,
                 Position::missing(),
                 Box::default(),
                 Position::missing(),
@@ -165,31 +160,25 @@ impl Parser<'_, '_> {
     }
 
     #[inline(never)]
-    fn finish_return_type_tail(
-        &mut self,
-        begin_position: Position,
-        tail: *mut AstType,
-    ) -> *mut AstTypePack {
-        let types_array = self.copy_slice(&[tail]);
-        let tail_end = unsafe { (*tail).base.location.end };
-        let node = self.alloc(AstTypePackExplicit::new(
+    fn finish_return_type_tail(&mut self, begin_position: Position, tail: TypeId) -> TypePackId {
+        let types_array = self.arena.alloc_type_slice(&[tail]);
+        let tail_end = self.arena.type_location(tail).end;
+        let node = self.arena.alloc_type_pack_explicit(
             Location::new(begin_position, tail_end),
             AstTypeList {
                 types: types_array,
-                tail_type: core::ptr::null_mut(),
+                tail_type: TypePackId::NONE,
             },
-        ));
+        );
 
         if self.options.store_cst_data {
-            self.record_cst_type_pack_explicit_empty(node as *mut AstNode);
+            self.record_cst_type_pack_explicit_empty(node);
         }
 
-        node as *mut AstTypePack
+        node
     }
 
-    pub fn parse_return_type(
-        &mut self,
-    ) -> Result<*mut AstTypePack, crate::records::parser::ParseAbort> {
+    pub fn parse_return_type(&mut self) -> Result<TypePackId, crate::records::parser::ParseAbort> {
         self.increment_recursion_counter("type annotation")?;
         let begin = *self.lexer.current();
 
@@ -205,7 +194,7 @@ impl Parser<'_, '_> {
         let (result, result_names, comma_positions, name_colon_positions) = guard.marks();
         let p = guard.parser();
 
-        let mut vararg_annotation: *mut AstTypePack = core::ptr::null_mut();
+        let mut vararg_annotation = TypePackId::NONE;
 
         if p.lexer.current().r#type != Type(')' as i32) {
             if p.options.store_cst_data {
@@ -256,17 +245,15 @@ impl Parser<'_, '_> {
         }
 
         let return_arrow_position = p.lexer.current().location.begin;
-        // C++ passes `copy(result)` / `copy(resultNames)` — allocator copies. The port
-        // previously passed raw pointers into the scratch vectors, but parse_function_type_tail
-        // recursively parses the `-> ret` which reuses scratch_opt_arg_name (and
-        // scratch_type). Copy before the recursion.
-        let params_copy = p.copy_scratch(result);
-        let param_names_copy = p.copy_scratch(result_names);
+        // Copy scratch slices into the arena before recursing into `-> ret`,
+        // which reuses `scratch_opt_arg_name` and `scratch_type`.
+        let params_copy = p.copy_scratch_types(result);
+        let param_names_copy = p.copy_scratch_opt_arg_names(result_names);
         let tail = p.parse_function_type_tail(
             &begin,
-            crate::arena::AstSlice::EMPTY,
-            AstArray::default(),
-            AstArray::default(),
+            AstSlice::EMPTY,
+            AstSlice::EMPTY,
+            AstSlice::EMPTY,
             params_copy,
             param_names_copy,
             vararg_annotation,

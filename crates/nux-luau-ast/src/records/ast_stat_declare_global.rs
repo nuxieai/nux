@@ -1,6 +1,6 @@
+use crate::arena::TypeId;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
-use crate::records::ast_type::AstType;
 use crate::records::location::Location;
 
 #[repr(C)]
@@ -9,7 +9,7 @@ pub struct AstStatDeclareGlobal {
     pub base: AstStat,
     pub name: AstName,
     pub name_location: Location,
-    pub type_: *mut AstType,
+    pub type_: TypeId,
 }
 
 impl crate::rtti::AstNodeClass for AstStatDeclareGlobal {

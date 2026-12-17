@@ -1,8 +1,4 @@
-use crate::records::ast_node::AstNode;
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_intersection::AstTypeIntersection;
-use crate::records::ast_type_optional::AstTypeOptional;
-use crate::records::ast_type_union::AstTypeUnion;
+use crate::arena::TypeId;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -32,52 +28,44 @@ impl Parser<'_, '_> {
         leading_position: Position,
         parts: ScratchMark<ScratchType>,
         separator_positions: ScratchMark<ScratchPosition>,
-    ) -> Result<*mut AstType, crate::records::parser::ParseAbort> {
+    ) -> Result<TypeId, crate::records::parser::ParseAbort> {
         if is_union && is_intersection {
             let last_location = self
                 .scratch_last(parts)
                 .copied()
-                .map_or(begin, |last| unsafe { (*last).base.location });
+                .map_or(begin, |last| self.arena.type_location(last));
             let error_location = Location::between(begin, last_location);
-            let error_types = self.copy_scratch(parts);
-            return Ok(self.report_type_error(
+            let error_types = self.copy_scratch_types(parts);
+            return self.report_type_error(
                 error_location,
                 error_types,
                 format_args!(
                     "Mixing union and intersection types is not allowed; consider wrapping in parentheses."
                 ),
-            )? as *mut AstType);
+            );
         }
 
         let mut location = begin;
         if let Some(last) = self.scratch_last(parts).copied() {
-            location.end = unsafe { (*last).base.location.end };
+            location.end = self.arena.type_location(last).end;
         }
 
         if is_union {
-            let copied_parts = self.copy_scratch(parts);
-            let node = self.alloc(AstTypeUnion::new(location, copied_parts));
+            let copied_parts = self.copy_scratch_types(parts);
+            let node = self.arena.alloc_type_union(location, copied_parts);
             if self.options.store_cst_data {
-                self.record_cst_type_union(
-                    node as *mut AstNode,
-                    leading_position,
-                    separator_positions,
-                );
+                self.record_cst_type_union(node, leading_position, separator_positions);
             }
-            return Ok(node as *mut AstType);
+            return Ok(node);
         }
 
         if is_intersection {
-            let copied_parts = self.copy_scratch(parts);
-            let node = self.alloc(AstTypeIntersection::new(location, copied_parts));
+            let copied_parts = self.copy_scratch_types(parts);
+            let node = self.arena.alloc_type_intersection(location, copied_parts);
             if self.options.store_cst_data {
-                self.record_cst_type_intersection(
-                    node as *mut AstNode,
-                    leading_position,
-                    separator_positions,
-                );
+                self.record_cst_type_intersection(node, leading_position, separator_positions);
             }
-            return Ok(node as *mut AstType);
+            return Ok(node);
         }
 
         LUAU_ASSERT!(false);
@@ -89,15 +77,15 @@ impl Parser<'_, '_> {
 
     pub fn parse_type_suffix(
         &mut self,
-        type_: *mut AstType,
+        type_: TypeId,
         begin: &Location,
-    ) -> Result<*mut AstType, crate::records::parser::ParseAbort> {
+    ) -> Result<TypeId, crate::records::parser::ParseAbort> {
         let mut guard = self.scratch_guard2::<ScratchType, ScratchPosition>();
         let (parts, separator_positions) = guard.marks();
         let p = guard.parser();
         let mut leading_position = Position::missing();
 
-        if !type_.is_null() {
+        if type_.is_some() {
             p.scratch_push(parts, type_);
         }
 
@@ -115,14 +103,14 @@ impl Parser<'_, '_> {
                 p.next_lexeme();
 
                 let old_recursion_count = p.recursion_counter;
-                let part = p.parse_simple_type(false, false)?.r#type;
+                let part = p.parse_simple_type(false, false)?.type_id();
                 p.recursion_counter = old_recursion_count;
 
                 p.scratch_push(parts, part);
                 is_union = true;
 
                 if p.options.store_cst_data {
-                    if type_.is_null() && !leading_position.has_value() {
+                    if type_.is_none() && !leading_position.has_value() {
                         leading_position = separator_position;
                     } else {
                         p.scratch_push(separator_positions, separator_position);
@@ -134,7 +122,7 @@ impl Parser<'_, '_> {
                 let loc = p.lexer.current().location;
                 p.next_lexeme();
 
-                let opt = p.alloc(AstTypeOptional::new(loc)) as *mut AstType;
+                let opt = p.arena.alloc_type_optional(loc);
                 p.scratch_push(parts, opt);
                 optional_count = optional_count.saturating_add(1);
 
@@ -143,14 +131,14 @@ impl Parser<'_, '_> {
                 p.next_lexeme();
 
                 let old_recursion_count = p.recursion_counter;
-                let part = p.parse_simple_type(false, false)?.r#type;
+                let part = p.parse_simple_type(false, false)?.type_id();
                 p.recursion_counter = old_recursion_count;
 
                 p.scratch_push(parts, part);
                 is_intersection = true;
 
                 if p.options.store_cst_data {
-                    if type_.is_null() && !leading_position.has_value() {
+                    if type_.is_none() && !leading_position.has_value() {
                         leading_position = separator_position;
                     } else {
                         p.scratch_push(separator_positions, separator_position);
@@ -167,7 +155,7 @@ impl Parser<'_, '_> {
                 let last_location = p
                     .scratch_last(parts)
                     .copied()
-                    .map_or(*begin, |last| unsafe { (*last).base.location });
+                    .map_or(*begin, |last| p.arena.type_location(last));
                 return Err(p.abort_parse(
                     last_location,
                     alloc::string::String::from(

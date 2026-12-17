@@ -1,6 +1,4 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_error::AstTypeError;
+use crate::arena::{AstSlice, TypeId};
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
@@ -8,23 +6,15 @@ impl Parser<'_, '_> {
     pub fn report_type_error(
         &mut self,
         location: Location,
-        types: AstArray<*mut AstType>,
+        types: AstSlice<TypeId>,
         args: core::fmt::Arguments<'_>,
-    ) -> Result<*mut AstTypeError, crate::records::parser::ParseAbort> {
+    ) -> Result<TypeId, crate::records::parser::ParseAbort> {
         self.report(location, args)?;
 
         let message_index = (self.parse_errors.len() as u32).saturating_sub(1);
 
-        Ok(self.alloc(AstTypeError {
-            base: AstType {
-                base: crate::records::ast_node::AstNode {
-                    class_index: <AstTypeError as crate::rtti::AstNodeClass>::CLASS_INDEX,
-                    location,
-                },
-            },
-            types,
-            is_missing: false,
-            message_index,
-        }))
+        Ok(self
+            .arena
+            .alloc_type_error(location, types, false, message_index))
     }
 }

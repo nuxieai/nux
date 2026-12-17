@@ -14,8 +14,7 @@ use crate::records::compile_options::{
 use crate::records::compiler::Compiler;
 use crate::records::fenv_visitor::FenvVisitor;
 use crate::records::function_visitor::FunctionVisitor;
-use nux_luau_ast::arena::{AstSlice, LocalId};
-use nux_luau_ast::records::ast_array::AstArray;
+use nux_luau_ast::arena::{AstSlice, LocalId, TypePackId};
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
@@ -279,8 +278,8 @@ fn compile_or_throw_inner(
     let mut main = AstExprFunction::new(
         root_location,
         AstSlice::EMPTY,
-        AstArray::default(),
-        AstArray::default(),
+        AstSlice::EMPTY,
+        AstSlice::EMPTY,
         LocalId::NONE,
         AstSlice::EMPTY,
         true,
@@ -288,8 +287,8 @@ fn compile_or_throw_inner(
         root,
         0,
         AstName::default(),
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
+        TypePackId::NONE,
+        TypePackId::NONE,
         None,
     );
 

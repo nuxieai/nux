@@ -1,28 +1,21 @@
+use crate::arena::AstArena;
+use crate::records::ast_type_list::AstTypeList;
+use crate::records::location::Location;
+
 #[allow(non_snake_case)]
-pub fn get_location(
-    type_list: &crate::records::ast_type_list::AstTypeList,
-) -> crate::records::location::Location {
-    let mut result = crate::records::location::Location::default();
+pub fn get_location(arena: &AstArena, type_list: &AstTypeList) -> Location {
+    let mut result = Location::default();
 
-    if type_list.types.size > 0 {
-        unsafe {
-            let first = *type_list.types.data.add(0);
-            let last = *type_list
-                .types
-                .data
-                .add(type_list.types.size.saturating_sub(1));
-
-            result = crate::records::location::Location {
-                begin: (*first).base.location.begin,
-                end: (*last).base.location.end,
-            };
-        }
+    let types = arena.types(type_list.types);
+    if let (Some(&first), Some(&last)) = (types.first(), types.last()) {
+        result = Location {
+            begin: arena.type_location(first).begin,
+            end: arena.type_location(last).end,
+        };
     }
 
-    if !type_list.tail_type.is_null() {
-        unsafe {
-            result.end = (*type_list.tail_type).base.location.end;
-        }
+    if type_list.tail_type.is_some() {
+        result.end = arena.type_pack_location(type_list.tail_type).end;
     }
 
     result

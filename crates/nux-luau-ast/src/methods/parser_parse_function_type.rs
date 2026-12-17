@@ -1,8 +1,12 @@
-use crate::arena::{AstSlice, AttrId};
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstSlice, AttrId, TypeId, TypePackId};
+use crate::records::ast_type::AstTypeKind;
+use crate::records::ast_type_list::AstTypeList;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
+use crate::records::lexeme::Type;
 use crate::records::location::Location;
+use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
+use crate::records::position::Position;
 use crate::scratch::{ScratchOptArgName, ScratchPosition, ScratchPosition2, ScratchType};
 
 impl Parser<'_, '_> {
@@ -12,17 +16,6 @@ impl Parser<'_, '_> {
         allow_pack: bool,
         attributes: AstSlice<AttrId>,
     ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
-        use crate::records::ast_node::AstNode;
-        use crate::records::ast_type::AstType;
-        use crate::records::ast_type_function::AstTypeFunction;
-        use crate::records::ast_type_group::AstTypeGroup;
-        use crate::records::ast_type_list::AstTypeList;
-        use crate::records::ast_type_pack::AstTypePack;
-        use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
-        use crate::records::lexeme::Type;
-        use crate::records::match_lexeme::MatchLexeme;
-        use crate::records::position::Position;
-
         let mut force_function_type = self.lexer.current().r#type == Type('<' as i32);
 
         let begin = *self.lexer.current();
@@ -55,7 +48,7 @@ impl Parser<'_, '_> {
             .scratch_guard4::<ScratchType, ScratchOptArgName, ScratchPosition, ScratchPosition2>();
         let (params, names, arg_comma_positions, name_colon_positions) = guard.marks();
         let p = guard.parser();
-        let mut vararg_annotation = core::ptr::null_mut();
+        let mut vararg_annotation = TypePackId::NONE;
 
         if p.lexer.current().r#type != Type(')' as i32) {
             vararg_annotation = p.parse_type_list(
@@ -72,7 +65,7 @@ impl Parser<'_, '_> {
 
         p.pop_match_recovery_stop(Type::SkinnyArrow.0 as usize);
 
-        let param_types = p.copy_scratch(params);
+        let param_types = p.copy_scratch_types(params);
 
         if !p.scratch_is_empty(names) {
             force_function_type = true;
@@ -82,18 +75,18 @@ impl Parser<'_, '_> {
             || p.lexer.current().r#type == Type(':' as i32);
 
         if p.scratch_len(params) == 1
-            && vararg_annotation.is_null()
+            && vararg_annotation.is_none()
             && !force_function_type
             && !return_type_introducer
         {
             if allow_pack {
-                let node = p.alloc(AstTypePackExplicit::new(
+                let node = p.arena.alloc_type_pack_explicit(
                     begin.location,
                     AstTypeList {
                         types: param_types,
-                        tail_type: core::ptr::null_mut(),
+                        tail_type: TypePackId::NONE,
                     },
-                ));
+                );
                 let open_pos = if open_args_found {
                     parameter_start.location.begin
                 } else {
@@ -104,46 +97,32 @@ impl Parser<'_, '_> {
                 } else {
                     Position::missing()
                 };
-                p.record_cst_type_pack_explicit(
-                    node as *mut AstNode,
-                    open_pos,
-                    close_pos,
-                    arg_comma_positions,
-                );
-                return Ok(AstTypeOrPack {
-                    r#type: core::ptr::null_mut(),
-                    type_pack: node as *mut AstTypePack,
-                });
+                p.record_cst_type_pack_explicit(node, open_pos, close_pos, arg_comma_positions);
+                return Ok(AstTypeOrPack::Pack(node));
             } else {
-                let first_param = p
-                    .scratch_first(params)
-                    .copied()
-                    .unwrap_or(core::ptr::null_mut());
-                let node = p.alloc(AstTypeGroup::new(
+                let first_param = p.scratch_first(params).copied().unwrap_or(TypeId::NONE);
+                let node = p.arena.alloc_type_group(
                     Location::new(parameter_start.location.begin, close_args_location.end),
                     first_param,
-                ));
+                );
                 let close_pos = if close_args_found {
                     close_args_location.begin
                 } else {
                     Position::missing()
                 };
-                p.record_cst_type_group(node as *mut AstNode, close_pos);
-                return Ok(AstTypeOrPack {
-                    r#type: node as *mut AstType,
-                    type_pack: core::ptr::null_mut(),
-                });
+                p.record_cst_type_group(node, close_pos);
+                return Ok(AstTypeOrPack::Type(node));
             }
         }
 
         if !force_function_type && !return_type_introducer && allow_pack {
-            let node = p.alloc(AstTypePackExplicit::new(
+            let node = p.arena.alloc_type_pack_explicit(
                 begin.location,
                 AstTypeList {
                     types: param_types,
                     tail_type: vararg_annotation,
                 },
-            ));
+            );
             let open_pos = if open_args_found {
                 parameter_start.location.begin
             } else {
@@ -154,19 +133,11 @@ impl Parser<'_, '_> {
             } else {
                 Position::missing()
             };
-            p.record_cst_type_pack_explicit(
-                node as *mut AstNode,
-                open_pos,
-                close_pos,
-                arg_comma_positions,
-            );
-            return Ok(AstTypeOrPack {
-                r#type: core::ptr::null_mut(),
-                type_pack: node as *mut AstTypePack,
-            });
+            p.record_cst_type_pack_explicit(node, open_pos, close_pos, arg_comma_positions);
+            return Ok(AstTypeOrPack::Pack(node));
         }
 
-        let param_names = p.copy_scratch(names);
+        let param_names = p.copy_scratch_opt_arg_names(names);
         let return_arrow_position = p.lexer.current().location.begin;
         let node = p.parse_function_type_tail(
             &begin,
@@ -178,7 +149,10 @@ impl Parser<'_, '_> {
             vararg_annotation,
         )?;
 
-        if !node.is_null() && unsafe { crate::rtti::ast_node_is::<AstTypeFunction>(&*node) } {
+        if matches!(
+            p.arena.type_node(node).map(|n| &n.kind),
+            Some(AstTypeKind::Function(_))
+        ) {
             let open_args_pos = if open_args_found {
                 parameter_start.location.begin
             } else {
@@ -190,7 +164,7 @@ impl Parser<'_, '_> {
                 Position::missing()
             };
             p.record_cst_type_function(
-                node as *mut AstNode,
+                node,
                 generics_open_position,
                 generics_comma_positions,
                 generics_close_position,
@@ -202,10 +176,7 @@ impl Parser<'_, '_> {
             );
         }
 
-        Ok(AstTypeOrPack {
-            r#type: node,
-            type_pack: core::ptr::null_mut(),
-        })
+        Ok(AstTypeOrPack::Type(node))
     }
 
     pub fn parse_function_type(
@@ -213,14 +184,6 @@ impl Parser<'_, '_> {
         allow_pack: bool,
         attributes: AstSlice<AttrId>,
     ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
-        use crate::records::ast_type::AstType;
-        use crate::records::ast_type_group::AstTypeGroup;
-        use crate::records::ast_type_list::AstTypeList;
-        use crate::records::ast_type_pack::AstTypePack;
-        use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
-        use crate::records::lexeme::Type;
-        use crate::records::match_lexeme::MatchLexeme;
-
         self.increment_recursion_counter("type annotation")?;
 
         if self.options.store_cst_data {
@@ -233,7 +196,7 @@ impl Parser<'_, '_> {
         let (generics, generic_packs) = if force_function_type {
             self.parse_generic_type_list(false, None, None, None)?
         } else {
-            (AstArray::default(), AstArray::default())
+            (AstSlice::EMPTY, AstSlice::EMPTY)
         };
 
         let parameter_start = *self.lexer.current();
@@ -244,7 +207,7 @@ impl Parser<'_, '_> {
         let mut guard = self.scratch_guard2::<ScratchType, ScratchOptArgName>();
         let (params, names) = guard.marks();
         let p = guard.parser();
-        let mut vararg_annotation = core::ptr::null_mut();
+        let mut vararg_annotation = TypePackId::NONE;
 
         if p.lexer.current().r#type != Type(')' as i32) {
             vararg_annotation = p.parse_type_list(params, names, None, None)?;
@@ -255,7 +218,7 @@ impl Parser<'_, '_> {
 
         p.pop_match_recovery_stop(Type::SkinnyArrow.0 as usize);
 
-        let param_types = p.copy_scratch(params);
+        let param_types = p.copy_scratch_types(params);
 
         if !p.scratch_is_empty(names) {
             force_function_type = true;
@@ -265,53 +228,41 @@ impl Parser<'_, '_> {
             || p.lexer.current().r#type == Type(':' as i32);
 
         if p.scratch_len(params) == 1
-            && vararg_annotation.is_null()
+            && vararg_annotation.is_none()
             && !force_function_type
             && !return_type_introducer
         {
             if allow_pack {
-                let node = p.alloc(AstTypePackExplicit::new(
+                let node = p.arena.alloc_type_pack_explicit(
                     begin.location,
                     AstTypeList {
                         types: param_types,
-                        tail_type: core::ptr::null_mut(),
+                        tail_type: TypePackId::NONE,
                     },
-                ));
-                return Ok(AstTypeOrPack {
-                    r#type: core::ptr::null_mut(),
-                    type_pack: node as *mut AstTypePack,
-                });
+                );
+                return Ok(AstTypeOrPack::Pack(node));
             } else {
-                let first_param = p
-                    .scratch_first(params)
-                    .copied()
-                    .unwrap_or(core::ptr::null_mut());
-                let node = p.alloc(AstTypeGroup::new(
+                let first_param = p.scratch_first(params).copied().unwrap_or(TypeId::NONE);
+                let node = p.arena.alloc_type_group(
                     Location::new(parameter_start.location.begin, close_args_location.end),
                     first_param,
-                ));
-                return Ok(AstTypeOrPack {
-                    r#type: node as *mut AstType,
-                    type_pack: core::ptr::null_mut(),
-                });
+                );
+                return Ok(AstTypeOrPack::Type(node));
             }
         }
 
         if !force_function_type && !return_type_introducer && allow_pack {
-            let node = p.alloc(AstTypePackExplicit::new(
+            let node = p.arena.alloc_type_pack_explicit(
                 begin.location,
                 AstTypeList {
                     types: param_types,
                     tail_type: vararg_annotation,
                 },
-            ));
-            return Ok(AstTypeOrPack {
-                r#type: core::ptr::null_mut(),
-                type_pack: node as *mut AstTypePack,
-            });
+            );
+            return Ok(AstTypeOrPack::Pack(node));
         }
 
-        let param_names = p.copy_scratch(names);
+        let param_names = p.copy_scratch_opt_arg_names(names);
         let node = p.parse_function_type_tail(
             &begin,
             attributes,
@@ -322,9 +273,6 @@ impl Parser<'_, '_> {
             vararg_annotation,
         )?;
 
-        Ok(AstTypeOrPack {
-            r#type: node,
-            type_pack: core::ptr::null_mut(),
-        })
+        Ok(AstTypeOrPack::Type(node))
     }
 }

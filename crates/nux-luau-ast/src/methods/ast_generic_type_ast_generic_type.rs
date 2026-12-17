@@ -1,15 +1,14 @@
+use crate::arena::TypeId;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
-use crate::records::ast_type::AstType;
 use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstGenericType {
-    pub fn new(location: Location, name: AstName, default_value: *mut AstType) -> Self {
+    pub fn new(location: Location, name: AstName, default_value: TypeId) -> Self {
         Self {
             base: AstNode {
-                class_index: <Self as AstNodeClass>::CLASS_INDEX,
+                class_index: -1,
                 location,
             },
             name,
@@ -22,7 +21,7 @@ impl AstGenericType {
 pub fn ast_generic_type_ast_generic_type(
     location: Location,
     name: AstName,
-    default_value: *mut AstType,
+    default_value: TypeId,
 ) -> AstGenericType {
     AstGenericType::new(location, name, default_value)
 }

@@ -1,4 +1,4 @@
-use crate::records::ast_array::AstArray;
+use crate::arena::AstSlice;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
 
@@ -7,7 +7,7 @@ use crate::records::ast_type_or_pack::AstTypeOrPack;
 pub struct AstExprInstantiate {
     pub base: AstExpr,
     pub expr: *mut AstExpr,
-    pub type_arguments: AstArray<AstTypeOrPack>,
+    pub type_arguments: AstSlice<AstTypeOrPack>,
 }
 
 impl crate::rtti::AstNodeClass for AstExprInstantiate {

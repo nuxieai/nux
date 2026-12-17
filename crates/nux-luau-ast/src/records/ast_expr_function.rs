@@ -6,14 +6,10 @@
 //! `has_native_attribute`/`has_attribute`/`get_attribute`/`visit` methods are
 //! separate items.
 
-use crate::arena::{AstSlice, AttrId, LocalId};
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstSlice, AttrId, GenericTypeId, GenericTypePackId, LocalId, TypePackId};
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_generic_type::AstGenericType;
-use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat_block::AstStatBlock;
-use crate::records::ast_type_pack::AstTypePack;
 use crate::records::location::Location;
 
 #[repr(C)]
@@ -21,14 +17,14 @@ use crate::records::location::Location;
 pub struct AstExprFunction {
     pub base: AstExpr,
     pub attributes: AstSlice<AttrId>,
-    pub generics: AstArray<*mut AstGenericType>,
-    pub generic_packs: AstArray<*mut AstGenericTypePack>,
+    pub generics: AstSlice<GenericTypeId>,
+    pub generic_packs: AstSlice<GenericTypePackId>,
     pub self_: LocalId,
     pub args: AstSlice<LocalId>,
-    pub return_annotation: *mut AstTypePack,
+    pub return_annotation: TypePackId,
     pub vararg: bool,
     pub vararg_location: Location,
-    pub vararg_annotation: *mut AstTypePack,
+    pub vararg_annotation: TypePackId,
     pub body: *mut AstStatBlock,
     pub function_depth: usize,
     pub debugname: AstName,

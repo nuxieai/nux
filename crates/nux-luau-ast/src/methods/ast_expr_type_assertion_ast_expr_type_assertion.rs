@@ -1,12 +1,12 @@
+use crate::arena::TypeId;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_type_assertion::AstExprTypeAssertion;
 use crate::records::ast_node::AstNode;
-use crate::records::ast_type::AstType;
 use crate::records::location::Location;
 use crate::rtti::AstNodeClass;
 
 impl AstExprTypeAssertion {
-    pub fn new(location: Location, expr: *mut AstExpr, annotation: *mut AstType) -> Self {
+    pub fn new(location: Location, expr: *mut AstExpr, annotation: TypeId) -> Self {
         Self {
             base: AstExpr {
                 base: AstNode {
@@ -24,7 +24,7 @@ impl AstExprTypeAssertion {
 pub extern "C" fn ast_expr_type_assertion_ast_expr_type_assertion(
     location: Location,
     expr: *mut AstExpr,
-    annotation: *mut AstType,
+    annotation: TypeId,
 ) -> AstExprTypeAssertion {
     AstExprTypeAssertion::new(location, expr, annotation)
 }

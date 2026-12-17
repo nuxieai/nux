@@ -3,23 +3,20 @@ use nux_luau_ast::arena::AstArena;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
-use nux_luau_ast::records::ast_stat_type_alias::AstStatTypeAlias;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
-use nux_luau_common::enums::luau_bytecode_type::{
-    LuauBytecodeType, LBC_TYPE_ANY, LBC_TYPE_FUNCTION, LBC_TYPE_TABLE,
-};
+use nux_luau_common::enums::luau_bytecode_type::{LBC_TYPE_ANY, LBC_TYPE_FUNCTION, LBC_TYPE_TABLE};
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 use crate::functions::get_type::get_type;
-use crate::records::builtin_ast_types::BuiltinAstTypes;
+use crate::records::builtin_ast_types::{BuiltinAstTypes, ResolvedType, TypeAliasSlot};
 use crate::records::compile_options::HostVectorType;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_function_type(
     arena: &AstArena,
     func_ref: &AstExprFunction,
-    type_aliases: &DenseHashMap<AstName, *mut AstStatTypeAlias>,
+    type_aliases: &DenseHashMap<AstName, TypeAliasSlot>,
     host_vector_type: HostVectorType,
     userdata_types: &DenseHashMap<AstName, u8>,
     builtin_types: &BuiltinAstTypes,
@@ -52,9 +49,10 @@ pub(crate) fn get_function_type(
         };
         let mut seen_aliases = DenseHashSet::new(AstName::new());
 
-        let ty = if !arg.annotation.is_null() {
+        let ty = if arg.annotation.is_some() {
             get_type(
-                arg.annotation,
+                arena,
+                ResolvedType::Ast(arg.annotation),
                 func_ref.generics,
                 type_aliases,
                 host_vector_type,

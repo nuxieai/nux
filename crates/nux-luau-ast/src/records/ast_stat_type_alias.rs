@@ -1,15 +1,17 @@
+use crate::arena::{AstSlice, GenericTypeId, GenericTypePackId, TypeId};
+use crate::records::ast_name::AstName;
+use crate::records::ast_stat::AstStat;
+use crate::records::location::Location;
+
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct AstStatTypeAlias {
-    pub base: crate::records::ast_stat::AstStat,
-    pub name: crate::records::ast_name::AstName,
-    pub name_location: crate::records::location::Location,
-    pub generics:
-        crate::records::ast_array::AstArray<*mut crate::records::ast_generic_type::AstGenericType>,
-    pub generic_packs: crate::records::ast_array::AstArray<
-        *mut crate::records::ast_generic_type_pack::AstGenericTypePack,
-    >,
-    pub type_ptr: *mut crate::records::ast_type::AstType,
+    pub base: AstStat,
+    pub name: AstName,
+    pub name_location: Location,
+    pub generics: AstSlice<GenericTypeId>,
+    pub generic_packs: AstSlice<GenericTypePackId>,
+    pub type_ptr: TypeId,
     pub exported: bool,
 }
 

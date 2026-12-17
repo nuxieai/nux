@@ -2,14 +2,13 @@
 //!
 //! Faithful port of `Parser::parseTypeList` — a comma-separated list of types,
 //! optionally with `name:` argument labels (which back-fill empty name slots for
-//! earlier unlabelled entries). Returns a trailing `AstTypePack*` when the list
-//! ends in a `...`/named pack, else null. `result`/`result_names` and the
-//! optional comma / name-colon position scratch marks are filled in place for
-//! the caller.
+//! earlier unlabelled entries). Returns a trailing `TypePackId` when the list
+//! ends in a `...`/named pack, else `TypePackId::NONE`. `result`/`result_names`
+//! and the optional comma / name-colon position scratch marks are filled in
+//! place for the caller.
 
+use crate::arena::TypePackId;
 use crate::functions::should_parse_type_pack::should_parse_type_pack;
-use crate::records::ast_name::AstName;
-use crate::records::ast_type_pack::AstTypePack;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
@@ -25,7 +24,7 @@ impl Parser<'_, '_> {
         result_names: ScratchMark<ScratchOptArgName>,
         comma_positions: Option<ScratchMark<ScratchPosition>>,
         name_colon_positions: Option<ScratchMark<ScratchPosition2>>,
-    ) -> Result<*mut AstTypePack, crate::records::parser::ParseAbort> {
+    ) -> Result<TypePackId, crate::records::parser::ParseAbort> {
         loop {
             if should_parse_type_pack(&mut self.lexer) {
                 return self.parse_type_pack();
@@ -87,6 +86,6 @@ impl Parser<'_, '_> {
             }
         }
 
-        Ok(core::ptr::null_mut())
+        Ok(TypePackId::NONE)
     }
 }

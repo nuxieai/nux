@@ -1,14 +1,30 @@
-//! Faithful port of Luau `AstTypePack : AstNode` (`Ast/include/Luau/Ast.h`).
+//! Arena-backed Luau type pack node (`AstTypePackNode` + `AstTypePackKind`).
 //!
-//! The abstract base of every type-pack node (`AstTypePackExplicit`,
-//! `AstTypePackVariadic`, `AstTypePackGeneric`). It adds no fields over
-//! `AstNode`. `#[repr(C)]` with `base` first keeps the `AstNode` subobject at
-//! offset 0 for the RTTI pointer casts in [`crate::rtti`].
+//! Replaces the legacy C++ `AstTypePack : AstNode` inheritance hierarchy and
+//! RTTI downcasts with a safe tagged enum stored in [`crate::arena::AstArena`]
+//! and addressed by 4-byte [`crate::arena::TypePackId`] handles.
 
-use crate::records::ast_node::AstNode;
+use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
+use crate::records::ast_type_pack_generic::AstTypePackGeneric;
+use crate::records::ast_type_pack_variadic::AstTypePackVariadic;
+use crate::records::location::Location;
 
-#[repr(C)]
-#[derive(Debug, Clone)]
-pub struct AstTypePack {
-    pub base: AstNode,
+#[derive(Debug, Clone, Copy)]
+pub struct AstTypePackNode {
+    pub location: Location,
+    pub kind: AstTypePackKind,
+}
+
+impl AstTypePackNode {
+    #[inline]
+    pub const fn new(location: Location, kind: AstTypePackKind) -> Self {
+        Self { location, kind }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AstTypePackKind {
+    Explicit(AstTypePackExplicit),
+    Variadic(AstTypePackVariadic),
+    Generic(AstTypePackGeneric),
 }

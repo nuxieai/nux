@@ -3,7 +3,7 @@ use crate::records::compile_options::{lookup_ast_name, ResolvedCompileOptions};
 use crate::records::compiler::Compiler;
 use crate::records::constant::ConstStringPool;
 use crate::records::exports::Exports;
-use nux_luau_ast::arena::{AstArena, LocalId};
+use nux_luau_ast::arena::{AstArena, LocalId, TypeId};
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
@@ -59,7 +59,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 LocalId::NONE,
                 0,
                 0,
-                core::ptr::null_mut(),
+                TypeId::NONE,
                 true,
             )),
             builtins_fold: false,

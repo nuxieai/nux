@@ -1,12 +1,8 @@
-use crate::arena::{AstSlice, AttrId};
-use crate::records::ast_array::AstArray;
-use crate::records::ast_generic_type::AstGenericType;
-use crate::records::ast_generic_type_pack::AstGenericTypePack;
+use crate::arena::{AstSlice, AttrId, GenericTypeId, GenericTypePackId, TypePackId};
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_declare_function::AstStatDeclareFunction;
 use crate::records::ast_type_list::AstTypeList;
-use crate::records::ast_type_pack::AstTypePack;
 use crate::records::location::Location;
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 
@@ -17,13 +13,13 @@ impl AstStatDeclareFunction {
         attributes: AstSlice<AttrId>,
         name: AstName,
         name_location: Location,
-        generics: AstArray<*mut AstGenericType>,
-        generic_packs: AstArray<*mut AstGenericTypePack>,
+        generics: AstSlice<GenericTypeId>,
+        generic_packs: AstSlice<GenericTypePackId>,
         params: AstTypeList,
-        param_names: AstArray<AstArgumentName>,
+        param_names: AstSlice<AstArgumentName>,
         vararg: bool,
         vararg_location: Location,
-        ret_types: *mut AstTypePack,
+        ret_types: TypePackId,
     ) -> Self {
         Self {
             base: AstStat {
@@ -54,13 +50,13 @@ pub fn ast_stat_declare_function_location_ast_array_ast_attr_ast_name_location_a
     attributes: AstSlice<AttrId>,
     name: AstName,
     name_location: Location,
-    generics: AstArray<*mut AstGenericType>,
-    generic_packs: AstArray<*mut AstGenericTypePack>,
+    generics: AstSlice<GenericTypeId>,
+    generic_packs: AstSlice<GenericTypePackId>,
     params: AstTypeList,
-    param_names: AstArray<AstArgumentName>,
+    param_names: AstSlice<AstArgumentName>,
     vararg: bool,
     vararg_location: Location,
-    ret_types: *mut AstTypePack,
+    ret_types: TypePackId,
 ) -> AstStatDeclareFunction {
     AstStatDeclareFunction::new(
         location,

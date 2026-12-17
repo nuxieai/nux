@@ -1,4 +1,4 @@
-use crate::arena::{AstSlice, LocalId};
+use crate::arena::{AstSlice, LocalId, TypeId};
 use crate::records::binding::Binding;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -22,7 +22,7 @@ impl Parser<'_, '_> {
                     name: self.name_self,
                     location: *start,
                 },
-                core::ptr::null_mut(),
+                TypeId::NONE,
                 crate::records::position::Position::default(),
                 false,
             );
