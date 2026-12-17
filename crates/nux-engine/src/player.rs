@@ -1328,6 +1328,20 @@ impl EnginePlayer {
     /// Execute one transactional player step: sync assets, apply inputs/pointers/focus,
     /// advance the scene, and run the multi-round host driver loop (up to [`MAX_DRIVER_ROUNDS`]).
     pub fn step(&mut self, input: &EngineStepInput) -> Result<EngineStepOutput, PlayerError> {
+        self.step_inner(input, false)
+    }
+
+    /// Settle pending driver writes, layout, and pixel-ratio resizes without
+    /// re-invoking per-frame Scene3D/canvas `advance(self, dt)` callbacks.
+    pub fn step_settle(&mut self) -> Result<EngineStepOutput, PlayerError> {
+        self.step_inner(&EngineStepInput::default(), true)
+    }
+
+    fn step_inner(
+        &mut self,
+        input: &EngineStepInput,
+        settle_only: bool,
+    ) -> Result<EngineStepOutput, PlayerError> {
         self.sync_assets();
 
         // 1. State-machine input changes.
@@ -1503,7 +1517,11 @@ impl EnginePlayer {
         }
 
         // 4. Primary scene advance (defer audio publication until the full step succeeds).
-        let mut report = self.scene.step_deferred_audio(input.dt);
+        let mut report = if settle_only {
+            self.scene.step_settle_deferred_audio()
+        } else {
+            self.scene.step_deferred_audio(input.dt)
+        };
         let mut all_presses = std::mem::take(&mut report.presses);
         let mut all_swipes = std::mem::take(&mut report.swipes);
         let mut all_state_changes = std::mem::take(&mut report.state_changes);

@@ -245,3 +245,415 @@ end
             .any(|ev| ev.name == "commit" && ev.payload == ScriptEventPayload::Bool(true))
     );
 }
+
+#[test]
+fn engine_script_backend_nested_component_canvas_preserves_dpr_and_no_refcell_panic() {
+    let child_bytes = compile_luau_envelope(
+        br#"
+return function(ctx)
+    assert(math.floor(ctx:pixelRatio()) == 2, "child canvas must inherit parent DPR 2")
+    return {
+        draw = function(self, renderer)
+            local p = Path.new()
+            p:moveTo(Vector.xy(0, 0))
+            p:lineTo(Vector.xy(10, 10))
+            renderer:drawPath(p, Paint.with({ style = "stroke", thickness = 1, color = Color.rgb(255, 255, 255) }))
+        end,
+    }
+end
+"#,
+    );
+    let outer_bytes = compile_luau_envelope(
+        br#"
+return function()
+    local ctx = nil
+    local inst = nil
+    return {
+        card = late(),
+        init = function(self, context)
+            ctx = context
+            if self.card ~= nil then
+                inst = self.card:instance()
+            end
+            context:emit("dpr", context:pixelRatio())
+            return true
+        end,
+        pointerDown = function(self, ev)
+            ev:hit()
+            if ctx ~= nil then
+                ctx:emit("dpr", ctx:pixelRatio())
+            end
+        end,
+        draw = function(self, renderer)
+            if inst ~= nil then
+                inst:draw(renderer)
+            end
+        end,
+    }
+end
+"#,
+    );
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("child.luau", &child_bytes, f.as_mut())
+            .expect("register child");
+        host.borrow_mut()
+            .register_script("outer.luau", &outer_bytes, f.as_mut())
+            .expect("register outer");
+    }
+
+    let mut file = EngineFile::new_empty(200.0, 100.0).expect("file");
+    file.register_script("child.luau", child_bytes);
+    file.register_script("outer.luau", outer_bytes);
+
+    let mut child_b = NxcbBuilder::new();
+    child_b.create(
+        1,
+        TYPE_LAYOUT_COMPONENT,
+        Some(nux::engine::ObjectRef::Loaded(0)),
+        None,
+    );
+    child_b.create(
+        2,
+        LAYOUT_CSS_STYLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    child_b.set_unsigned(nux::engine::ObjectRef::Id(2), WIDTH_KIND, 1);
+    child_b.set_number(nux::engine::ObjectRef::Id(2), WIDTH_KIND + 1, 80.0);
+    child_b.set_unsigned(nux::engine::ObjectRef::Id(2), HEIGHT_KIND, 1);
+    child_b.set_number(nux::engine::ObjectRef::Id(2), HEIGHT_KIND + 1, 40.0);
+    child_b.create(
+        3,
+        TYPE_SCRIPTED_DRAWABLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    child_b.set_asset(
+        nux::engine::ObjectRef::Id(3),
+        PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+        "child.luau",
+    );
+    let card_idx = file
+        .add_empty_artboard("Card", 80.0, 40.0)
+        .expect("add card artboard");
+    assert!(file.commit_artboard_batches(card_idx, vec![child_b.finish()]));
+
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+    player.set_pixel_ratio(2.0);
+
+    let mut b = NxcbBuilder::new();
+    b.create(
+        1,
+        TYPE_LAYOUT_COMPONENT,
+        Some(nux::engine::ObjectRef::Loaded(0)),
+        None,
+    );
+    b.create(
+        2,
+        LAYOUT_CSS_STYLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    b.set_unsigned(nux::engine::ObjectRef::Id(2), WIDTH_KIND, 1);
+    b.set_number(nux::engine::ObjectRef::Id(2), WIDTH_KIND + 1, 200.0);
+    b.set_unsigned(nux::engine::ObjectRef::Id(2), HEIGHT_KIND, 1);
+    b.set_number(nux::engine::ObjectRef::Id(2), HEIGHT_KIND + 1, 100.0);
+    b.create(
+        3,
+        TYPE_SCRIPTED_DRAWABLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    b.set_asset(
+        nux::engine::ObjectRef::Id(3),
+        PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+        "outer.luau",
+    );
+    b.create(
+        4,
+        nux::engine::script::TYPE_SCRIPT_INPUT_ARTBOARD,
+        Some(nux::engine::ObjectRef::Id(3)),
+        None,
+    );
+    b.set_text(nux::engine::ObjectRef::Id(4), PROP_COMPONENT_NAME, "card");
+    b.set_asset(
+        nux::engine::ObjectRef::Id(4),
+        nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
+        "Card",
+    );
+    b.create(
+        5,
+        TYPE_SCENE3D_EVENT_SLOT,
+        Some(nux::engine::ObjectRef::Id(3)),
+        None,
+    );
+    b.set_text(nux::engine::ObjectRef::Id(5), PROP_COMPONENT_NAME, "dpr");
+    b.set_unsigned(
+        nux::engine::ObjectRef::Id(5),
+        PROP_SCENE3D_EVENT_PAYLOAD_KIND,
+        1,
+    );
+    let batch = b.finish();
+
+    struct OneShot(Option<Vec<u8>>);
+    impl EngineDriver for OneShot {
+        fn drive(
+            &mut self,
+            _round: EngineDriverRound<'_>,
+            scene: &mut EngineWriter<'_>,
+        ) -> std::result::Result<(), String> {
+            if let Some(raw) = self.0.take() {
+                scene
+                    .apply_command_buffer(&raw)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            Ok(())
+        }
+    }
+    player.set_driver(Some(Box::new(OneShot(Some(batch)))));
+
+    let s0 = player.step(&EngineStepInput::default()).expect("step 0");
+    assert!(
+        s0.script_events.iter().any(|ev| {
+            ev.name == "dpr" && matches!(ev.payload, ScriptEventPayload::Number(v) if (v - 2.0).abs() < 1e-3)
+        }),
+        "outer init must succeed without RefCell panic and observe DPR 2: {:?}",
+        s0.script_events
+    );
+
+    let s_down = player
+        .step(&EngineStepInput {
+            pointer_events: vec![EnginePointerEvent::Down {
+                x: 20.0,
+                y: 20.0,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("pointer down");
+    assert!(
+        s_down.script_events.iter().any(|ev| {
+            ev.name == "dpr" && matches!(ev.payload, ScriptEventPayload::Number(v) if (v - 2.0).abs() < 1e-3)
+        }),
+        "outer pointerDown must remain responsive and observe DPR 2: {:?}",
+        s_down.script_events
+    );
+}
+
+#[test]
+fn settlement_input_change_schedules_advance_without_replaying_same_frame() {
+    let script_bytes = compile_luau_envelope(
+        br#"
+return function(context)
+    local advances = 0
+    return {
+        progress = 0,
+        pointerDown = function(self, ev)
+            ev:hit()
+            context:emit("activate", 0.5)
+        end,
+        advance = function(self, dt)
+            advances = advances + 1
+            if self.progress > 0 then
+                context:emit("tick", advances)
+                return true
+            end
+            return false
+        end,
+        draw = function(self, renderer) end,
+    }
+end
+"#,
+    );
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("anim.luau", &script_bytes, f.as_mut())
+            .expect("register anim");
+    }
+    let mut file = EngineFile::new_empty(100.0, 100.0).expect("file");
+    file.register_script("anim.luau", script_bytes);
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+
+    let mut init_b = NxcbBuilder::new();
+    init_b.create(
+        1,
+        TYPE_LAYOUT_COMPONENT,
+        Some(nux::engine::ObjectRef::Loaded(0)),
+        None,
+    );
+    init_b.create(
+        2,
+        LAYOUT_CSS_STYLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    init_b.set_unsigned(nux::engine::ObjectRef::Id(2), WIDTH_KIND, 1);
+    init_b.set_number(nux::engine::ObjectRef::Id(2), WIDTH_KIND + 1, 100.0);
+    init_b.set_unsigned(nux::engine::ObjectRef::Id(2), HEIGHT_KIND, 1);
+    init_b.set_number(nux::engine::ObjectRef::Id(2), HEIGHT_KIND + 1, 100.0);
+    init_b.create(
+        3,
+        TYPE_SCRIPTED_DRAWABLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    init_b.set_asset(
+        nux::engine::ObjectRef::Id(3),
+        PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+        "anim.luau",
+    );
+    init_b.create(
+        4,
+        nux::engine::script::TYPE_SCRIPT_INPUT_NUMBER,
+        Some(nux::engine::ObjectRef::Id(3)),
+        None,
+    );
+    init_b.set_text(nux::engine::ObjectRef::Id(4), PROP_COMPONENT_NAME, "progress");
+    init_b.set_number(
+        nux::engine::ObjectRef::Id(4),
+        nux::engine::script::PROP_CUSTOM_NUMBER_VALUE,
+        0.0,
+    );
+    init_b.create(
+        5,
+        TYPE_SCENE3D_EVENT_SLOT,
+        Some(nux::engine::ObjectRef::Id(3)),
+        None,
+    );
+    init_b.set_text(nux::engine::ObjectRef::Id(5), PROP_COMPONENT_NAME, "activate");
+    init_b.set_unsigned(
+        nux::engine::ObjectRef::Id(5),
+        PROP_SCENE3D_EVENT_PAYLOAD_KIND,
+        1,
+    );
+    init_b.create(
+        6,
+        TYPE_SCENE3D_EVENT_SLOT,
+        Some(nux::engine::ObjectRef::Id(3)),
+        None,
+    );
+    init_b.set_text(nux::engine::ObjectRef::Id(6), PROP_COMPONENT_NAME, "tick");
+    init_b.set_unsigned(
+        nux::engine::ObjectRef::Id(6),
+        PROP_SCENE3D_EVENT_PAYLOAD_KIND,
+        1,
+    );
+    let init_batch = init_b.finish();
+
+    let mut update_b = NxcbBuilder::new();
+    update_b.set_number(
+        nux::engine::ObjectRef::Id(4),
+        nux::engine::script::PROP_CUSTOM_NUMBER_VALUE,
+        0.5,
+    );
+    let update_batch = update_b.finish();
+
+    struct ActivateDriver {
+        init: Option<Vec<u8>>,
+        update: Vec<u8>,
+    }
+    impl EngineDriver for ActivateDriver {
+        fn drive(
+            &mut self,
+            round: EngineDriverRound<'_>,
+            scene: &mut EngineWriter<'_>,
+        ) -> std::result::Result<(), String> {
+            if let Some(raw) = self.init.take() {
+                scene
+                    .apply_command_buffer(&raw)
+                    .map_err(|e| format!("{e:?}"))?;
+                return Ok(());
+            }
+            if round.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    nux::engine::player::EnginePlayerEvent::ScriptEvent(se) if se.name == "activate"
+                )
+            }) {
+                scene
+                    .apply_command_buffer(&self.update)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            Ok(())
+        }
+    }
+    player.set_driver(Some(Box::new(ActivateDriver {
+        init: Some(init_batch),
+        update: update_batch,
+    })));
+
+    // Initial step installs script -> schedules follow-up frame since it has advance().
+    let s0 = player.step(&EngineStepInput::default()).expect("step 0");
+    assert!(s0.owes_time, "newly instantiated script with advance() must schedule a frame");
+    // Idle frame: progress == 0 -> advance returns false -> settles idle.
+    let s1 = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            ..EngineStepInput::default()
+        })
+        .expect("step 1");
+    assert!(!s1.owes_time);
+
+    // PointerDown emits `activate` -> driver sets progress = 0.5 during settlement.
+    // Must schedule follow-up frame (`owes_time == true`) WITHOUT replaying advance in this step!
+    let s_down = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![EnginePointerEvent::Down {
+                x: 50.0,
+                y: 50.0,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("pointer down");
+    assert!(
+        s_down.owes_time,
+        "settlement input mutation must schedule next advance frame"
+    );
+    assert!(
+        !s_down.script_events.iter().any(|ev| ev.name == "tick"),
+        "advance must not replay during same-frame settlement: {:?}",
+        s_down.script_events
+    );
+
+    // Settle-only step must NOT run advance either.
+    let s_settle = player.step_settle().expect("settle only");
+    assert!(s_settle.owes_time);
+    assert!(!s_settle.script_events.iter().any(|ev| ev.name == "tick"));
+
+    // Next real frame advances once and sees progress == 0.5!
+    let s_next = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            ..EngineStepInput::default()
+        })
+        .expect("next frame");
+    assert!(s_next.owes_time);
+    assert!(s_next.script_events.iter().any(|ev| ev.name == "tick"));
+}

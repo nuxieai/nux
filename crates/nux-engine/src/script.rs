@@ -242,6 +242,10 @@ pub trait ExternalScriptInstance {
     fn take_cursor_override(&mut self) -> Option<Option<CursorStyle>> {
         None
     }
+    /// Returns `true` when this script defines an `advance(self, dt)` callback.
+    fn has_advance_handler(&self) -> bool {
+        false
+    }
     /// Returns `true` when this script defines at least one pointer handler
     /// (`pointerDown`, `pointerMove`, `pointerUp`, or `pointerCancel`/`pointerExit`).
     fn has_pointer_handler(&self) -> bool {
@@ -341,6 +345,7 @@ pub struct ScriptEntry {
     pub solved_height: f32,
     pub pixel_ratio_dirty: bool,
     pub last_owes_time: bool,
+    pub needs_advance: bool,
     size_cell: Rc<Cell<(f32, f32)>>,
     pub inputs: HashMap<String, ScriptInputValue>,
     video_inputs: HashMap<String, Rc<RefCell<ScriptVideoBridge>>>,
@@ -364,6 +369,7 @@ impl ScriptEntry {
             solved_height: 0.0,
             pixel_ratio_dirty: false,
             last_owes_time: false,
+            needs_advance: false,
             size_cell: Rc::new(Cell::new((0.0, 0.0))),
             inputs: HashMap::new(),
             video_inputs: HashMap::new(),
@@ -386,6 +392,18 @@ impl ScriptEntry {
     #[inline]
     pub fn has_live_instance(&self) -> bool {
         self.alive && self.initialized && self.has_any_instance()
+    }
+
+    #[inline]
+    fn can_advance(&self) -> bool {
+        if let Some(ext) = self.external.as_ref() {
+            return ext.has_advance_handler();
+        }
+        #[cfg(feature = "scripting-luau")]
+        if let Some(methods) = self.methods.as_ref() {
+            return methods.advance.is_some();
+        }
+        false
     }
 
     /// Returns `true` when this script is live, initialized, and exposes at
@@ -1784,24 +1802,30 @@ impl ScriptTable {
                 };
                 s.inputs
                     .insert(name.to_owned(), ScriptInputValue::Trigger(v));
-                if v != prev
-                    && let Some(mut ext) = s.external.take()
-                {
-                    ext.call_trigger(name);
-                    let events = ext.drain_emitted_events();
-                    let cursor = ext.take_cursor_override();
-                    if let Some(s_back) = self.scripts.get_mut(id.as_usize()) {
-                        s_back.external = Some(ext);
+                if v != prev {
+                    if s.can_advance() {
+                        s.needs_advance = true;
                     }
-                    self.collect_emitted_events(id, events);
-                    if let Some(c) = cursor {
-                        self.record_cursor_override(id, c);
+                    if let Some(mut ext) = s.external.take() {
+                        ext.call_trigger(name);
+                        let events = ext.drain_emitted_events();
+                        let cursor = ext.take_cursor_override();
+                        if let Some(s_back) = self.scripts.get_mut(id.as_usize()) {
+                            s_back.external = Some(ext);
+                        }
+                        self.collect_emitted_events(id, events);
+                        if let Some(c) = cursor {
+                            self.record_cursor_override(id, c);
+                        }
                     }
                 }
                 return;
             }
             let changed = s.inputs.get(name) != Some(&value);
             s.inputs.insert(name.to_owned(), value.clone());
+            if changed && s.can_advance() {
+                s.needs_advance = true;
+            }
             // Allow a previously failed canvas initializer to retry once when a
             // required input is supplied or corrected in a later command batch.
             if changed && !s.has_any_instance() && s.init_attempted {
@@ -2270,6 +2294,7 @@ impl ScriptTable {
                         s.initialized = true;
                         s.init_attempted = true;
                         s.pixel_ratio_dirty = false;
+                        s.needs_advance = s.can_advance();
                         s.last_error = None;
                     }
                     self.collect_emitted_events(id, events);
@@ -2423,6 +2448,7 @@ impl ScriptTable {
                         s.initialized = true;
                         s.init_attempted = true;
                         s.pixel_ratio_dirty = false;
+                        s.needs_advance = s.can_advance();
                         s.last_error = None;
                     }
                     Ok(())
@@ -2498,6 +2524,7 @@ impl ScriptTable {
                     && s.alive
                 {
                     s.external = Some(ext);
+                    s.needs_advance = false;
                     match res {
                         Ok(keep_going) => {
                             stats.scripts_advanced = stats.scripts_advanced.saturating_add(1);
@@ -2539,6 +2566,7 @@ impl ScriptTable {
                             stats.owes_time = true;
                         }
                         if let Some(s) = self.scripts.get_mut(i) {
+                            s.needs_advance = false;
                             s.last_owes_time = keep_going;
                             s.last_error = None;
                         }
@@ -2546,6 +2574,7 @@ impl ScriptTable {
                     Err(err) => {
                         let mapped = self.map_vm_err(err);
                         if let Some(s) = self.scripts.get_mut(i) {
+                            s.needs_advance = false;
                             s.last_owes_time = false;
                             s.last_error = Some(mapped);
                         }
@@ -2560,7 +2589,7 @@ impl ScriptTable {
     pub fn settled_advance_stats(&self, tree: &TreeTable) -> ScriptAdvanceStats {
         let owes_time = self.scripts.iter().any(|s| {
             s.alive
-                && s.last_owes_time
+                && (s.last_owes_time || s.needs_advance)
                 && tree.is_idx_alive(s.node)
                 && !tree.any_in_ancestry_has_flag(
                     s.node,
