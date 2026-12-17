@@ -527,10 +527,12 @@ impl EngineScriptHost {
         }
     }
 
-    fn instantiate(
+    fn instantiate_with_size(
         &self,
         name: &str,
         factory: &mut dyn Factory,
+        width: f32,
+        height: f32,
     ) -> std::result::Result<Box<dyn ScriptInstance>, nux_engine::ScriptError> {
         let Some(vm) = self.vm.as_ref() else {
             return Err(nux_engine::ScriptError::VmInit(
@@ -543,8 +545,10 @@ impl EngineScriptHost {
             )));
         };
         let mut host = nux_runtime::NoopScriptHost;
-        vm.instantiate_registered_script_with_factory(program, &mut host, factory)
-            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
+        vm.instantiate_registered_script_with_factory_and_size(
+            program, &mut host, factory, width, height,
+        )
+        .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
     }
 }
 
@@ -573,14 +577,32 @@ impl EngineScriptBackend {
 impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
     fn instantiate(
         &mut self,
+        asset_id: u32,
+        name: &str,
+        bytecode: &[u8],
+        protocol: nux_engine::ScriptProtocol,
+    ) -> std::result::Result<Box<dyn nux_engine::ExternalScriptInstance>, nux_engine::ScriptError>
+    {
+        self.instantiate_with_context(asset_id, name, bytecode, protocol, 0.0, 0.0, 1.0)
+    }
+
+    fn instantiate_with_context(
+        &mut self,
         _asset_id: u32,
         name: &str,
         _bytecode: &[u8],
         _protocol: nux_engine::ScriptProtocol,
+        width: f32,
+        height: f32,
+        pixel_ratio: f32,
     ) -> std::result::Result<Box<dyn nux_engine::ExternalScriptInstance>, nux_engine::ScriptError>
     {
+        self.host.borrow_mut().set_pixel_ratio(pixel_ratio);
         let mut factory = self.factory.borrow_mut();
-        let inner = self.host.borrow().instantiate(name, factory.as_mut())?;
+        let inner = self
+            .host
+            .borrow()
+            .instantiate_with_size(name, factory.as_mut(), width, height)?;
         Ok(Box::new(EngineScriptInstanceAdapter {
             inner,
             host: Rc::clone(&self.host),

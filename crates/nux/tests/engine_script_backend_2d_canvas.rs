@@ -43,9 +43,12 @@ fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
 fn engine_script_backend_2d_canvas_context_emit_cursor_size_and_pixel_ratio() {
     let script_bytes = compile_luau_envelope(
         br#"
-return function()
-    local ctx = nil
-    local lastW, lastH = 0, 0
+return function(factory_ctx)
+    local ctx = factory_ctx
+    local fw, fh = factory_ctx:size()
+    assert(math.floor(fw) == 200 and math.floor(fh) == 100, "factory must see initial solved size")
+    assert(math.floor(factory_ctx:pixelRatio()) == 2, "factory must see initial pixelRatio")
+    local lastW, lastH = fw, fh
     return {
         init = function(self, context)
             ctx = context
@@ -105,6 +108,7 @@ end
     let mut player = file
         .instantiate_with_script_backend(0, Some(backend))
         .expect("instantiate");
+    player.set_pixel_ratio(2.0);
 
     let mut b = NxcbBuilder::new();
     b.create(
@@ -192,19 +196,19 @@ end
     let s0 = player.step(&EngineStepInput::default()).expect("step 0");
     assert!(
         s0.script_events.iter().any(|ev| {
-            ev.name == "ready" && ev.payload == ScriptEventPayload::String("200x100@1".to_owned())
+            ev.name == "ready" && ev.payload == ScriptEventPayload::String("200x100@2".to_owned())
         }),
-        "expected ready 200x100@1 from nux-scripting init: {:?}",
+        "expected ready 200x100@2 from nux-scripting init: {:?}",
         s0.script_events
     );
 
-    assert!(player.set_pixel_ratio(2.0));
+    assert!(player.set_pixel_ratio(3.0));
     let s1 = player.step(&EngineStepInput::default()).expect("step dpr");
     assert!(
         s1.script_events.iter().any(|ev| {
-            ev.name == "ready" && ev.payload == ScriptEventPayload::String("200x100@2".to_owned())
+            ev.name == "ready" && ev.payload == ScriptEventPayload::String("200x100@3".to_owned())
         }),
-        "expected ready 200x100@2 after DPR change: {:?}",
+        "expected ready 200x100@3 after DPR change: {:?}",
         s1.script_events
     );
 

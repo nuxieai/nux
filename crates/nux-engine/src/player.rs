@@ -3150,9 +3150,9 @@ return function()
       context:emit("sized", tostring(math.floor(w)) .. "x" .. tostring(math.floor(h)) .. "@" .. tostring(context:pixelRatio()))
       return true
     end,
-    resize = function(self, w, h)
+    resize = function(self, size)
       if ctx ~= nil then
-        ctx:emit("sized", tostring(math.floor(w)) .. "x" .. tostring(math.floor(h)) .. "@" .. tostring(ctx:pixelRatio()))
+        ctx:emit("sized", tostring(math.floor(size.x)) .. "x" .. tostring(math.floor(size.y)) .. "@" .. tostring(ctx:pixelRatio()))
       end
     end,
     pointerDown = function(self, ev)

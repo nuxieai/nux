@@ -284,6 +284,25 @@ pub trait ExternalScriptBackend {
         bytecode: &[u8],
         protocol: ScriptProtocol,
     ) -> Result<Box<dyn ExternalScriptInstance>, ScriptError>;
+
+    /// Instantiate with initial logical box dimensions and display pixel ratio already
+    /// seeded into `context` before invoking the script generator factory.
+    #[allow(clippy::too_many_arguments)]
+    fn instantiate_with_context(
+        &mut self,
+        asset_id: u32,
+        name: &str,
+        bytecode: &[u8],
+        protocol: ScriptProtocol,
+        width: f32,
+        height: f32,
+        pixel_ratio: f32,
+    ) -> Result<Box<dyn ExternalScriptInstance>, ScriptError> {
+        let mut inst = self.instantiate(asset_id, name, bytecode, protocol)?;
+        inst.set_pixel_ratio(pixel_ratio);
+        inst.set_context_size(width, height);
+        Ok(inst)
+    }
 }
 
 struct ScriptAsset {
@@ -321,6 +340,7 @@ pub struct ScriptEntry {
     pub solved_width: f32,
     pub solved_height: f32,
     pub pixel_ratio_dirty: bool,
+    pub last_owes_time: bool,
     size_cell: Rc<Cell<(f32, f32)>>,
     pub inputs: HashMap<String, ScriptInputValue>,
     video_inputs: HashMap<String, Rc<RefCell<ScriptVideoBridge>>>,
@@ -343,6 +363,7 @@ impl ScriptEntry {
             solved_width: 0.0,
             solved_height: 0.0,
             pixel_ratio_dirty: false,
+            last_owes_time: false,
             size_cell: Rc::new(Cell::new((0.0, 0.0))),
             inputs: HashMap::new(),
             video_inputs: HashMap::new(),
@@ -1065,6 +1086,14 @@ impl ScriptTable {
             if matches!(self.pending_cursor_override, Some((node, _)) if node == retired_node) {
                 self.pending_cursor_override = Some((retired_node, None));
             }
+            #[cfg(feature = "scripting-luau")]
+            {
+                self.builtin_emits.borrow_mut().retain(|(sid, ..)| *sid != id);
+                let mut cur = self.builtin_cursor.borrow_mut();
+                if matches!(*cur, Some((sid, _)) if sid == id) {
+                    *cur = None;
+                }
+            }
             self.free_scripts.push(id);
         }
     }
@@ -1156,13 +1185,13 @@ impl ScriptTable {
             if !s.alive {
                 continue;
             }
-            if matches!(s.protocol, ScriptProtocol::Drawable | ScriptProtocol::Layout) {
-                if let Some(ext) = s.external.as_mut() {
-                    ext.set_pixel_ratio(pr);
-                }
-                if s.initialized {
-                    s.pixel_ratio_dirty = true;
-                }
+            if matches!(s.protocol, ScriptProtocol::Drawable | ScriptProtocol::Layout)
+                && let Some(ext) = s.external.as_mut()
+            {
+                ext.set_pixel_ratio(pr);
+            }
+            if s.protocol == ScriptProtocol::Drawable && s.initialized {
+                s.pixel_ratio_dirty = true;
             }
         }
         true
@@ -2198,10 +2227,16 @@ impl ScriptTable {
             let scene_init = self.scene_initializer.clone();
             let pixel_ratio = self.pixel_ratio;
             let res = backend
-                .instantiate(asset_id, &name, &bytecode, protocol)
+                .instantiate_with_context(
+                    asset_id,
+                    &name,
+                    &bytecode,
+                    protocol,
+                    solved_w,
+                    solved_h,
+                    pixel_ratio,
+                )
                 .and_then(|mut inst| {
-                    inst.set_pixel_ratio(pixel_ratio);
-                    inst.set_context_size(solved_w, solved_h);
                     for (k, v) in &inputs_snapshot {
                         apply_external_input(
                             inst.as_mut(),
@@ -2466,12 +2501,14 @@ impl ScriptTable {
                     match res {
                         Ok(keep_going) => {
                             stats.scripts_advanced = stats.scripts_advanced.saturating_add(1);
+                            s.last_owes_time = keep_going;
                             if keep_going {
                                 stats.owes_time = true;
                             }
                             s.last_error = None;
                         }
                         Err(err) => {
+                            s.last_owes_time = false;
                             s.last_error = Some(err);
                         }
                     }
@@ -2502,12 +2539,14 @@ impl ScriptTable {
                             stats.owes_time = true;
                         }
                         if let Some(s) = self.scripts.get_mut(i) {
+                            s.last_owes_time = keep_going;
                             s.last_error = None;
                         }
                     }
                     Err(err) => {
                         let mapped = self.map_vm_err(err);
                         if let Some(s) = self.scripts.get_mut(i) {
+                            s.last_owes_time = false;
                             s.last_error = Some(mapped);
                         }
                     }
@@ -2515,6 +2554,23 @@ impl ScriptTable {
             }
         }
         stats
+    }
+
+    /// Return `owes_time` for zero-dt settlement rounds without re-invoking user `advance()`.
+    pub fn settled_advance_stats(&self, tree: &TreeTable) -> ScriptAdvanceStats {
+        let owes_time = self.scripts.iter().any(|s| {
+            s.alive
+                && s.last_owes_time
+                && tree.is_idx_alive(s.node)
+                && !tree.any_in_ancestry_has_flag(
+                    s.node,
+                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+                )
+        });
+        ScriptAdvanceStats {
+            scripts_advanced: 0,
+            owes_time,
+        }
     }
 
     /// Call pre-interned `evaluate(self) -> bool` on a `ScriptedTransitionCondition`.
@@ -2686,13 +2742,25 @@ impl ScriptTable {
                 .scripts
                 .get(id.as_usize())
                 .filter(|s| s.alive)
-                .and_then(|s| s.methods.as_ref())
-                .and_then(|m| m.resize.as_ref().map(|f| (m.self_table.clone(), f.clone())));
-            if let Some((self_table, resize_fn)) = maybe_call {
+                .and_then(|s| {
+                    let protocol = s.protocol;
+                    s.methods
+                        .as_ref()
+                        .and_then(|m| m.resize.as_ref().map(|f| (protocol, m.self_table.clone(), f.clone())))
+                });
+            if let Some((protocol, self_table, resize_fn)) = maybe_call {
                 self.reset_budget();
                 if let Some(vm) = self.vm.as_mut() {
-                    let _ = resize_fn
-                        .call::<_, ()>(vm, (self_table, f64::from(width), f64::from(height)));
+                    if protocol == ScriptProtocol::Drawable {
+                        if let Ok(size_tbl) = vm.create_table() {
+                            let _ = size_tbl.set(vm, "x", f64::from(width));
+                            let _ = size_tbl.set(vm, "y", f64::from(height));
+                            let _ = resize_fn.call::<_, ()>(vm, (self_table, size_tbl));
+                        }
+                    } else {
+                        let _ = resize_fn
+                            .call::<_, ()>(vm, (self_table, f64::from(width), f64::from(height)));
+                    }
                 }
                 self.drain_builtin_side_effects();
                 return true;
@@ -2723,6 +2791,10 @@ impl ScriptTable {
                 renderer.modulate_opacity(opacity);
             }
             ext.draw(renderer, factory);
+            // `draw` is a pure rendering pass; discard any accidental draw-time
+            // emit/cursor mutations so they cannot leak across steps or recycled IDs.
+            let _ = ext.drain_emitted_events();
+            let _ = ext.take_cursor_override();
             renderer.restore();
             return 1;
         }
@@ -2752,6 +2824,14 @@ impl ScriptTable {
             } else {
                 return 0;
             };
+            // `draw` is pure rendering; drop any draw-time side effects before returning.
+            self.builtin_emits.borrow_mut().retain(|(sid, ..)| *sid != id);
+            {
+                let mut cur = self.builtin_cursor.borrow_mut();
+                if matches!(*cur, Some((sid, _)) if sid == id) {
+                    *cur = None;
+                }
+            }
             if let Err(err) = res {
                 let mapped = self.map_vm_err(err);
                 if let Some(s) = self.scripts.get_mut(id.as_usize()) {
@@ -3279,7 +3359,14 @@ fn build_builtin_context_table(
             }
         };
         let mut q = emits_c.borrow_mut();
-        if q.len() >= MAX_PENDING_SCENE3D_EVENTS {
+        let entry_bytes = script_event_bytes(&name, &payload);
+        let current_bytes: usize = q
+            .iter()
+            .map(|(_, n, p)| script_event_bytes(n, p))
+            .sum();
+        if q.len() >= MAX_PENDING_SCENE3D_EVENTS
+            || current_bytes.saturating_add(entry_bytes) > MAX_SCENE3D_PENDING_EVENT_BYTES
+        {
             return Err(HostError::from(nux_luau_vm::Error::Host(
                 "Context:emit() event queue limit exceeded".to_owned(),
             )));

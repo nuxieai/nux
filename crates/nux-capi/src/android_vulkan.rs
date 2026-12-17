@@ -650,11 +650,7 @@ fn with_rendered_player<T>(
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(1.0);
         let _ = engine.player.set_pixel_ratio(pixel_ratio);
-        needs_pixel_ratio_step = engine
-            .player
-            .scene
-            .scene3d
-            .has_pending_pixel_ratio_resize(&engine.player.scene.tree);
+        needs_pixel_ratio_step = engine.player.has_pending_pixel_ratio_resize();
         if let Some(transform) = transform {
             recording.transform(transform);
         }
