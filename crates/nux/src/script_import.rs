@@ -425,8 +425,8 @@ fn mint_shader_provenance(
 /// `nux-engine` `EngineFile` / `EnginePlayer` surfaces (including GPU Canvas Ore,
 /// trusted native Metal MSL / Android Vulkan WGSL shaders, and `Input<Artboard>`).
 pub struct EngineScriptHost {
-    vm: Option<ScriptVm>,
-    pixel_ratio: f32,
+    vm: Option<Rc<ScriptVm>>,
+    pixel_ratio: std::cell::Cell<f32>,
     shaders: HashMap<String, (Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
     programs: HashMap<String, nux_scripting::vm::ScriptProgram>,
 }
@@ -435,20 +435,25 @@ impl EngineScriptHost {
     pub fn new() -> Self {
         Self {
             vm: None,
-            pixel_ratio: 1.0,
+            pixel_ratio: std::cell::Cell::new(1.0),
             shaders: HashMap::new(),
             programs: HashMap::new(),
         }
     }
 
+    /// Return the current display pixel ratio reported by `context:pixelRatio()`.
+    pub fn pixel_ratio(&self) -> f32 {
+        self.pixel_ratio.get()
+    }
+
     /// Update the display pixel ratio reported by `context:pixelRatio()`.
-    pub fn set_pixel_ratio(&mut self, ratio: f32) {
+    pub fn set_pixel_ratio(&self, ratio: f32) {
         let clamped = if ratio.is_finite() && ratio > 0.0 {
             ratio.clamp(0.5, 4.0)
         } else {
             1.0
         };
-        self.pixel_ratio = clamped;
+        self.pixel_ratio.set(clamped);
         if let Some(vm) = self.vm.as_ref() {
             vm.set_pixel_ratio(clamped);
         }
@@ -493,12 +498,12 @@ impl EngineScriptHost {
         if self.vm.is_none() {
             let vm = ScriptVm::new_with_execution_limits(ScriptExecutionLimits::new())
                 .map_err(|e| ScriptError::new(e.to_string()))?;
-            vm.set_pixel_ratio(self.pixel_ratio);
+            vm.set_pixel_ratio(self.pixel_ratio.get());
             vm.install_render_factory(factory)?;
             for (shader_name, (shader_bytes, provenance)) in &self.shaders {
                 vm.upsert_gpu_canvas_shader_asset(shader_name, shader_bytes, provenance.clone())?;
             }
-            self.vm = Some(vm);
+            self.vm = Some(Rc::new(vm));
         }
         let vm = self
             .vm
@@ -525,30 +530,6 @@ impl EngineScriptHost {
                 }
             }
         }
-    }
-
-    fn instantiate_with_size(
-        &self,
-        name: &str,
-        factory: &mut dyn Factory,
-        width: f32,
-        height: f32,
-    ) -> std::result::Result<Box<dyn ScriptInstance>, nux_engine::ScriptError> {
-        let Some(vm) = self.vm.as_ref() else {
-            return Err(nux_engine::ScriptError::VmInit(
-                "script VM not initialized".into(),
-            ));
-        };
-        let Some(program) = self.programs.get(name) else {
-            return Err(nux_engine::ScriptError::Runtime(format!(
-                "missing registered script '{name}'"
-            )));
-        };
-        let mut host = nux_runtime::NoopScriptHost;
-        vm.instantiate_registered_script_with_factory_and_size(
-            program, &mut host, factory, width, height,
-        )
-        .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
     }
 }
 
@@ -597,16 +578,46 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
         pixel_ratio: f32,
     ) -> std::result::Result<Box<dyn nux_engine::ExternalScriptInstance>, nux_engine::ScriptError>
     {
-        self.host.borrow_mut().set_pixel_ratio(pixel_ratio);
-        let mut factory = self.factory.borrow_mut();
-        let inner = self
-            .host
-            .borrow()
-            .instantiate_with_size(name, factory.as_mut(), width, height)?;
+        let (vm, program) = {
+            let host = self.host.borrow();
+            host.set_pixel_ratio(pixel_ratio);
+            let vm = host.vm.as_ref().map(Rc::clone).ok_or_else(|| {
+                nux_engine::ScriptError::VmInit("script VM not initialized".into())
+            })?;
+            let program = host.programs.get(name).cloned().ok_or_else(|| {
+                nux_engine::ScriptError::Runtime(format!("missing registered script '{name}'"))
+            })?;
+            (vm, program)
+        };
+        let mut script_host = nux_runtime::NoopScriptHost;
+        // Release `self.factory` before invoking Luau so nested `Input<Component>`
+        // artboards that instantiate child scripts never re-borrow `self.factory`.
+        let persistent = self.factory.borrow().persistent_context();
+        let inner = if let Some(mut ctx) = persistent {
+            vm.instantiate_registered_script_with_factory_and_size(
+                &program,
+                &mut script_host,
+                &mut ctx,
+                width,
+                height,
+            )
+            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?
+        } else {
+            let mut factory = self.factory.borrow_mut();
+            vm.instantiate_registered_script_with_factory_and_size(
+                &program,
+                &mut script_host,
+                factory.as_mut(),
+                width,
+                height,
+            )
+            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?
+        };
         Ok(Box::new(EngineScriptInstanceAdapter {
             inner,
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
+            pixel_ratio,
         }))
     }
 }
@@ -615,6 +626,7 @@ struct EngineScriptInstanceAdapter {
     inner: Box<dyn ScriptInstance>,
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
+    pixel_ratio: f32,
 }
 
 impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
@@ -660,6 +672,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
                     Rc::clone(&self.host),
                     Rc::clone(&self.factory),
                     init,
+                    self.pixel_ratio,
                 )),
             );
         }
@@ -691,6 +704,16 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
             return Ok(true);
         }
         let mut host = nux_runtime::NoopScriptHost;
+        // Release `self.factory` before invoking `init(self, context)` so scripts
+        // calling `self.card:instance()` on a nested `Input<Component>` canvas do not
+        // re-borrow `self.factory`.
+        let persistent = self.factory.borrow().persistent_context();
+        if let Some(mut ctx) = persistent {
+            return self
+                .inner
+                .call_init_with_factory(&mut host, &mut ctx)
+                .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()));
+        }
         let mut factory = self.factory.borrow_mut();
         self.inner
             .call_init_with_factory(&mut host, factory.as_mut())
@@ -750,7 +773,14 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     }
 
     fn set_pixel_ratio(&mut self, scale: f32) {
-        self.host.borrow_mut().set_pixel_ratio(scale);
+        self.pixel_ratio = scale;
+        self.host.borrow().set_pixel_ratio(scale);
+    }
+
+    fn has_advance_handler(&self) -> bool {
+        self.inner
+            .has_method(nux_runtime::ScriptMethod::Advance)
+            .unwrap_or(false)
     }
 
     fn drain_emitted_events(&mut self) -> Vec<(String, nux_engine::ScriptEventPayload)> {
@@ -999,8 +1029,10 @@ impl EngineScriptArtboard {
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
         scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
+        pixel_ratio: f32,
     ) -> Self {
         let mut scene = nux_engine::Scene::with_size(template.width, template.height);
+        scene.set_pixel_ratio(pixel_ratio);
         scene
             .scripts
             .set_external_backend(Box::new(EngineScriptBackend::new(
@@ -1101,11 +1133,13 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
         &self,
         _view_model: Option<ScriptViewModel>,
     ) -> std::result::Result<Box<dyn nux_runtime::ScriptArtboard>, ScriptError> {
+        let dpr = self.host.borrow().pixel_ratio();
         Ok(Box::new(Self::new(
             self.template.clone(),
             Rc::clone(&self.host),
             Rc::clone(&self.factory),
             self.scene_init.clone(),
+            dpr,
         )))
     }
 
