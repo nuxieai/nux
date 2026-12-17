@@ -2752,6 +2752,9 @@ impl ScriptTable {
             s.solved_height = height;
             s.size_cell.set((width, height));
             s.pixel_ratio_dirty = false;
+            if s.can_advance() {
+                s.needs_advance = true;
+            }
             (s.external.take(), pr_dirty)
         };
         if let Some(mut ext) = ext_opt {
