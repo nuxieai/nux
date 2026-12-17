@@ -11545,6 +11545,546 @@ mod tests {
     }
 
     #[test]
+    fn univ_8730_lifted_flight_preserves_child_layout_offsets_and_nested_lifted_pose() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Lifted flex-centered container (1) at (0, 0, 200x60) containing:
+        //   - non-lifted child (3) 80x20 -> centered at layout offset (60, 20)
+        //   - nested lifted child (5) 20x20 with its own flight target (25) at (300, 100)
+        // Target (20) for container (1) at (100, 200, 200x60).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_top_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::JUSTIFY_CONTENT, 8)
+            .set_unsigned(ObjectRef::Id(2), css_keys::ALIGN_ITEMS, 8)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 60.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 20.0)
+            .create(10, TYPE_FILL, Some(ObjectRef::Id(3)), None)
+            .create(11, TYPE_SOLID_COLOR, Some(ObjectRef::Id(10)), None)
+            .set_color(ObjectRef::Id(11), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00)
+            // Nested lifted child (12), absolutely positioned at (0, 0) so it does not perturb (3)'s centering.
+            .create(
+                12,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(3)),
+            )
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(13), inset_left_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(13), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(13), inset_top_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 20.0)
+            .create(14, TYPE_FILL, Some(ObjectRef::Id(12)), None)
+            .create(15, TYPE_SOLID_COLOR, Some(ObjectRef::Id(14)), None)
+            .set_color(ObjectRef::Id(15), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            // Container target (20) at (100, 200, 200x60)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(21), inset_left_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(21), inset_top_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 60.0)
+            // Nested child target (25) at (300, 100, 20x20)
+            .create(
+                25,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(20)),
+            )
+            .create(
+                26,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(25)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(26), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(26), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(26), inset_left_kind + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(26), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(26), inset_top_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(26), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(26), css_keys::WIDTH_KIND + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(26), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(26), css_keys::HEIGHT_KIND + 1, 20.0)
+            // Flight records: child (12) listed BEFORE parent (1) to verify propagation order independence!
+            .create(30, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(30), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(30), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(30), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(30), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .create(31, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(31), PROP_LIVE_FLIGHT_KEY, 2)
+            .set_unsigned(ObjectRef::Id(31), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(31), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(31), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(30),
+                    element: ObjectRef::Id(12),
+                    from: ObjectRef::Id(12),
+                    to: ObjectRef::Id(25),
+                    anchor: ObjectRef::Id(12),
+                    from_row_root: None,
+                    to_row_root: None,
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(31),
+                    element: ObjectRef::Id(1),
+                    from: ObjectRef::Id(1),
+                    to: ObjectRef::Id(20),
+                    anchor: ObjectRef::Id(1),
+                    from_row_root: None,
+                    to_row_root: None,
+                },
+            ]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.016);
+
+        let idx1 = scene.resolve_ref(ObjectRef::Id(1)).expect("container");
+        let idx3 = scene.resolve_ref(ObjectRef::Id(3)).expect("centered child");
+        let idx5 = scene.resolve_ref(ObjectRef::Id(12)).expect("nested lifted");
+        let w1 = scene.transforms.world(idx1);
+        let w3 = scene.transforms.world(idx3);
+        let w5 = scene.transforms.world(idx5);
+        assert!(
+            (w1[4] - 50.0).abs() < 0.5 && (w1[5] - 100.0).abs() < 0.5,
+            "expected container world (50, 100), got ({}, {})",
+            w1[4],
+            w1[5]
+        );
+        assert!(
+            (w3[4] - 110.0).abs() < 0.5 && (w3[5] - 120.0).abs() < 0.5,
+            "centered child must preserve layout offset (60, 20) -> world (110, 120), got ({}, {})",
+            w3[4],
+            w3[5]
+        );
+        assert!(
+            (w5[4] - 150.0).abs() < 0.5 && (w5[5] - 50.0).abs() < 0.5,
+            "nested lifted child must retain its own lifted pose (150, 50), got ({}, {})",
+            w5[4],
+            w5[5]
+        );
+
+        let mut factory = nux_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let stats = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            stats.draw.boxes_drawn, 2,
+            "nested lifted child must draw once (not double-painted inside parent flight)"
+        );
+        let rec = factory.canonical_recording().stream().to_owned();
+        let pos_green = rec.find("color=0xff00ff00").expect("child 3 green");
+        let pos_red = rec.find("color=0xffff0000").expect("nested child 5 red");
+        assert!(
+            pos_green < pos_red,
+            "nested lifted child hoisted above lifted parent must paint after parent's content:\n{rec}"
+        );
+    }
+
+    #[test]
+    fn univ_8730_lifted_flights_respect_anchor_paint_order_and_escape_ancestor_clips() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Row A (1, overflow:hidden): A.plate (3) before A.sheet (5, blue).
+        // Row B (10, overflow:hidden, opacity=0.5):
+        //   1. B.plate (12, green, CarriedPair, pushed AFTER MovePair in BeginFlights!)
+        //   2. B.sheet (16, red, MovePair [A.sheet, B.sheet], pushed FIRST in BeginFlights!)
+        //   3. B.foreground (20, yellow, non-lifted sibling painted AFTER B.sheet!)
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(
+                5,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(3)),
+            )
+            .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(5)), None)
+            .set_unsigned(ObjectRef::Id(6), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(6), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(6), inset_top_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(7, TYPE_FILL, Some(ObjectRef::Id(5)), None)
+            .create(8, TYPE_SOLID_COLOR, Some(ObjectRef::Id(7)), None)
+            .set_color(ObjectRef::Id(8), PROP_SOLID_COLOR_VALUE, 0xFF00_00FF)
+            // Row B (10)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .set_number(ObjectRef::Id(10), PROP_OPACITY, 0.5)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 2)
+            // 1. B.plate (12, green)
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(13), inset_left_kind + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 120.0)
+            .create(14, TYPE_FILL, Some(ObjectRef::Id(12)), None)
+            .create(15, TYPE_SOLID_COLOR, Some(ObjectRef::Id(14)), None)
+            .set_color(ObjectRef::Id(15), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00)
+            // 2. B.sheet (16, red)
+            .create(
+                16,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(10)),
+                Some(ObjectRef::Id(12)),
+            )
+            .create(
+                17,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(16)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(17), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(17), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(17), inset_top_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(17), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(17), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(17), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(17), css_keys::HEIGHT_KIND + 1, 300.0)
+            .create(18, TYPE_FILL, Some(ObjectRef::Id(16)), None)
+            .create(19, TYPE_SOLID_COLOR, Some(ObjectRef::Id(18)), None)
+            .set_color(ObjectRef::Id(19), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            // 3. B.foreground (20, yellow, non-lifted sibling after B.sheet)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(10)),
+                Some(ObjectRef::Id(16)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(21), inset_top_kind + 1, 150.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 50.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xFFFF_FF00)
+            // Forward LiveFlight records: sheet MovePair (50, 51) BEFORE plate CarriedPair (52)!
+            .create(50, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(50), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(50), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(50), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(50), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .create(51, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(51), PROP_LIVE_FLIGHT_KEY, 2)
+            .set_unsigned(ObjectRef::Id(51), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(51), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(51), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .create(52, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(52), PROP_LIVE_FLIGHT_KEY, 3)
+            .set_unsigned(ObjectRef::Id(52), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(52), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(52), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(50),
+                    element: ObjectRef::Id(5),
+                    from: ObjectRef::Id(5),
+                    to: ObjectRef::Id(16),
+                    anchor: ObjectRef::Id(16),
+                    from_row_root: Some(ObjectRef::Id(1)),
+                    to_row_root: Some(ObjectRef::Id(10)),
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(51),
+                    element: ObjectRef::Id(16),
+                    from: ObjectRef::Id(5),
+                    to: ObjectRef::Id(16),
+                    anchor: ObjectRef::Id(16),
+                    from_row_root: Some(ObjectRef::Id(1)),
+                    to_row_root: Some(ObjectRef::Id(10)),
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(52),
+                    element: ObjectRef::Id(12),
+                    from: ObjectRef::Id(3),
+                    to: ObjectRef::Id(12),
+                    anchor: ObjectRef::Id(12),
+                    from_row_root: Some(ObjectRef::Id(1)),
+                    to_row_root: Some(ObjectRef::Id(10)),
+                },
+            ]);
+        scene.apply_command_buffer(&b.finish()).expect("forward");
+        scene.advance(0.016);
+
+        let mut factory = nux_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let rec = factory.canonical_recording().stream().to_owned();
+        let pos_plate = rec.find("color=0xff00ff00").expect("green plate");
+        let pos_sheet_a = rec.find("color=0xff0000ff").expect("blue A.sheet");
+        let pos_sheet_b = rec.find("color=0xffff0000").expect("red B.sheet");
+        let pos_fg = rec
+            .find("color=0x80ffff00")
+            .expect("yellow B.foreground at 0.5 row opacity");
+        assert!(
+            pos_plate < pos_sheet_a && pos_sheet_a < pos_sheet_b && pos_sheet_b < pos_fg,
+            "forward flight order must be plate < A.sheet < B.sheet < B.foreground:\n{rec}"
+        );
+        // Verify lifted flights escaped Row B's overflow clip (restore before green plate, clipPath re-applied before yellow foreground).
+        let before_plate = &rec[..pos_plate];
+        let save_count_before_plate = before_plate.matches("\nsave\n").count();
+        let restore_count_before_plate = before_plate.matches("\nrestore\n").count();
+        // Inside `BoxPaint`, each box does its own save/restore around `drawPath`, so
+        // right before `drawPath` of `plate`, clip depth must be 0 (plus 1 for BoxPaint's own save).
+        assert_eq!(
+            save_count_before_plate.saturating_sub(restore_count_before_plate),
+            1,
+            "lifted plate must draw with Row B's ancestor overflow clip temporarily restored:\n{rec}"
+        );
+
+        // Reverse (`Half::Exited`) with vacated CarriedPair: drop A.plate (3), Move B.plate (12)
+        // into Row A BEFORE A.sheet (5) (so anchor = 12 sits in Row A, NOT Row B!).
+        let mut rev = NxcbBuilder::new();
+        rev.drop_element(ObjectRef::Id(3))
+            .move_element(ObjectRef::Id(12), ObjectRef::Id(1), None)
+            .begin_flights(&[
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(50),
+                    element: ObjectRef::Id(5),
+                    from: ObjectRef::Id(16),
+                    to: ObjectRef::Id(5),
+                    anchor: ObjectRef::Id(16),
+                    from_row_root: Some(ObjectRef::Id(10)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(51),
+                    element: ObjectRef::Id(16),
+                    from: ObjectRef::Id(16),
+                    to: ObjectRef::Id(5),
+                    anchor: ObjectRef::Id(16),
+                    from_row_root: Some(ObjectRef::Id(10)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(52),
+                    element: ObjectRef::Id(12),
+                    from: ObjectRef::Id(12),
+                    to: ObjectRef::Id(12),
+                    anchor: ObjectRef::Id(12),
+                    from_row_root: Some(ObjectRef::Id(10)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                },
+            ]);
+        scene.apply_command_buffer(&rev.finish()).expect("reverse");
+        scene.advance(0.016);
+
+        let mut factory_rev = nux_render_api::RecordingFactory::new();
+        let mut renderer_rev = factory_rev.make_renderer();
+        let _ = scene.draw(&mut renderer_rev, &mut factory_rev);
+        let rec_rev = factory_rev.canonical_recording().stream().to_owned();
+        let r_plate = rec_rev.find("color=0xff00ff00").expect("rev green plate");
+        let r_sheet_a = rec_rev.find("color=0xff0000ff").expect("rev blue A.sheet");
+        let r_sheet_b = rec_rev.find("color=0xffff0000").expect("rev red B.sheet");
+        let r_fg = rec_rev
+            .find("color=0x80ffff00")
+            .expect("rev yellow B.foreground");
+        assert!(
+            r_plate < r_sheet_a && r_sheet_a < r_sheet_b && r_sheet_b < r_fg,
+            "reverse vacated CarriedPair must paint before sheet and sheet before foreground:\n{rec_rev}"
+        );
+    }
+
+    #[test]
+    fn univ_8730_lifted_subtree_respects_internal_z_index() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Lifted container (1) with child A (3, red, z-index=10, first in DOM) and child B (5, blue, in-flow, second in DOM).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::Z_INDEX, 10.0)
+            .create(5, TYPE_FILL, Some(ObjectRef::Id(3)), None)
+            .create(6, TYPE_SOLID_COLOR, Some(ObjectRef::Id(5)), None)
+            .set_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(
+                7,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(3)),
+            )
+            .create(8, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(7)), None)
+            .set_unsigned(ObjectRef::Id(8), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(8), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(8), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(8), css_keys::HEIGHT_KIND + 1, 50.0)
+            .create(9, TYPE_FILL, Some(ObjectRef::Id(7)), None)
+            .create(10, TYPE_SOLID_COLOR, Some(ObjectRef::Id(9)), None)
+            .set_color(ObjectRef::Id(10), PROP_SOLID_COLOR_VALUE, 0xFF00_00FF)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(21), inset_left_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(30, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(30), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(30), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(30), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(30), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(30),
+                element: ObjectRef::Id(1),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(20),
+                anchor: ObjectRef::Id(1),
+                from_row_root: None,
+                to_row_root: None,
+            }]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.016);
+
+        let mut factory = nux_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let rec = factory.canonical_recording().stream().to_owned();
+        let pos_blue = rec.find("color=0xff0000ff").expect("in-flow blue");
+        let pos_red = rec.find("color=0xffff0000").expect("z-index=10 red");
+        assert!(
+            pos_blue < pos_red,
+            "lifted subtree must paint in-flow blue before z-index=10 red:\n{rec}"
+        );
+    }
+
+    #[test]
     fn univ_8705_layout_flight_probes_one_shot_animation_end_size_for_destination() {
         use crate::flight::{
             PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,

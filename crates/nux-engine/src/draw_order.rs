@@ -17,7 +17,7 @@ use nux_render_api::{
     RenderCanvasHandle, RenderPaint, RenderPaintStyle, RenderPath, Renderer,
 };
 
-use crate::flight::FlightTable;
+use crate::flight::{FlightTable, LiftedSurfaceFlight};
 use crate::id::{
     BoxId, FastMap, ImageId, Model3dId, NodeIdx, PaintId, Scene3dId, ScriptId, ShaderId, ShapeId,
     StackingCtxId, TextId, TextInputId, TextStyleId, VideoId,
@@ -97,6 +97,10 @@ pub enum DrawOp {
     },
     /// Recurse into a child stacking context.
     ChildCtx(StackingCtxId),
+    /// Draw a lifted in-place surface flight subtree at its anchored paint-order
+    /// slot, temporarily escaping ancestor clips while preserving internal
+    /// stacking-context z-order and skipping nested lifted descendants.
+    LiftedFlight(NodeIdx),
 }
 
 /// Flattened CSS paint-order stream entry for hosts that interleave external
@@ -141,6 +145,469 @@ pub struct DrawStats {
     pub clips_pushed: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveClip {
+    Box {
+        node: NodeIdx,
+        box_id: BoxId,
+    },
+    Shape {
+        source_node: NodeIdx,
+        source_shape_id: ShapeId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlightSlot {
+    Before(NodeIdx),
+    AtOrAfter(NodeIdx),
+    EndOfContainer(NodeIdx),
+}
+
+#[derive(Default)]
+struct LiftedFlightPlan {
+    before: FastMap<NodeIdx, Vec<NodeIdx>>,
+    at_or_after: FastMap<NodeIdx, Vec<NodeIdx>>,
+    end_of_container: FastMap<NodeIdx, Vec<NodeIdx>>,
+    signature: Vec<(NodeIdx, FlightSlot)>,
+}
+
+impl LiftedFlightPlan {
+    fn has_hosted_at(&self, node: NodeIdx) -> bool {
+        self.before.contains_key(&node)
+            || self.at_or_after.contains_key(&node)
+            || self.end_of_container.contains_key(&node)
+    }
+
+    fn before(&self, node: NodeIdx) -> &[NodeIdx] {
+        self.before.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    fn at_or_after(&self, node: NodeIdx) -> &[NodeIdx] {
+        self.at_or_after.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    fn end_of_container(&self, node: NodeIdx) -> &[NodeIdx] {
+        self.end_of_container.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    fn build(
+        tree: &TreeTable,
+        flights: &FlightTable,
+        shaders: &ShaderTable,
+        ctxs: &[StackingCtx],
+    ) -> Self {
+        let lifted = flights.active_surface_lifted_flights();
+        if lifted.is_empty() {
+            return Self::default();
+        }
+
+        #[derive(Clone, Copy)]
+        struct PendingEntry {
+            flight: LiftedSurfaceFlight,
+            flight_idx: usize,
+            upper_row: Option<NodeIdx>,
+        }
+
+        let mut rank_cache: FastMap<NodeIdx, FastMap<NodeIdx, usize>> = FastMap::default();
+
+        let mut case_a: Vec<(PendingEntry, NodeIdx)> = Vec::new();
+        let mut case_b: Vec<(PendingEntry, NodeIdx)> = Vec::new();
+        let mut before_buckets: FastMap<NodeIdx, Vec<PendingEntry>> = FastMap::default();
+        let mut after_buckets: FastMap<NodeIdx, Vec<PendingEntry>> = FastMap::default();
+        let mut end_buckets: FastMap<NodeIdx, Vec<PendingEntry>> = FastMap::default();
+
+        for (flight_idx, f) in lifted.into_iter().enumerate() {
+            let upper_row = match (f.from_row_root, f.to_row_root) {
+                (Some(a), Some(b)) if tree.is_idx_alive(a) && tree.is_idx_alive(b) => {
+                    Some(later_row_in_paint_order(tree, ctxs, a, b, &mut rank_cache))
+                }
+                (Some(a), _) if tree.is_idx_alive(a) => Some(a),
+                (_, Some(b)) if tree.is_idx_alive(b) => Some(b),
+                _ => None,
+            };
+            let entry = PendingEntry {
+                flight: f,
+                flight_idx,
+                upper_row,
+            };
+
+            if f.anchor == NodeIdx::ROOT || !tree.is_idx_alive(f.anchor) {
+                end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
+                continue;
+            }
+
+            if let Some(ur) = upper_row {
+                let ur_safe = tree.is_idx_alive(ur)
+                    && !has_asleep_or_collapsed_chain(tree, ur)
+                    && !flights.is_surface_lifted(ur)
+                    && collect_direct_shader_effects(tree, shaders, ur).is_empty();
+                if !ur_safe {
+                    end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
+                } else if is_ancestor_or_eq(tree, ur, f.anchor) {
+                    if has_asleep_or_collapsed_chain(tree, f.anchor) {
+                        end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
+                    } else {
+                        let host = highest_hoist_ancestor(tree, flights, shaders, f.anchor, ur)
+                            .unwrap_or(f.anchor);
+                        after_buckets.entry(host).or_default().push(entry);
+                        case_a.push((entry, host));
+                    }
+                } else {
+                    case_b.push((entry, ur));
+                }
+            } else if has_asleep_or_collapsed_chain(tree, f.anchor) {
+                end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
+            } else {
+                let host = highest_hoist_ancestor(tree, flights, shaders, f.anchor, NodeIdx::ROOT)
+                    .unwrap_or(f.anchor);
+                after_buckets.entry(host).or_default().push(entry);
+            }
+        }
+
+        // Place Case-B flights (vacated CarriedPair on Half::Exited whose anchor sits in
+        // `to_row_root` rather than `upper_row`) inside `upper_row` right before the earliest
+        // Case-A flight whose `to` node paints after this flight's `to` node in `to_row_root`.
+        for (entry, ur) in case_b {
+            let mut chosen_host: Option<(usize, usize, NodeIdx)> = None;
+            if let Some(to_row) = entry.flight.to_row_root
+                && tree.is_idx_alive(to_row)
+            {
+                let my_to_rank = cached_css_paint_ranks(tree, ctxs, to_row, &mut rank_cache)
+                    .get(&entry.flight.to)
+                    .copied();
+                if let Some(my_rank) = my_to_rank {
+                    for &(other, other_host) in &case_a {
+                        if other.upper_row != Some(ur) || other.flight.to_row_root != Some(to_row) {
+                            continue;
+                        }
+                        let Some(&other_to_rank) =
+                            cached_css_paint_ranks(tree, ctxs, to_row, &mut rank_cache)
+                                .get(&other.flight.to)
+                        else {
+                            continue;
+                        };
+                        if other_to_rank > my_rank {
+                            let other_upper_rank =
+                                cached_css_paint_ranks(tree, ctxs, ur, &mut rank_cache)
+                                    .get(&other_host)
+                                    .copied()
+                                    .unwrap_or(usize::MAX);
+                            let cand = (other_to_rank, other_upper_rank, other_host);
+                            if chosen_host.is_none_or(|best| (cand.0, cand.1) < (best.0, best.1)) {
+                                chosen_host = Some(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, host)) = chosen_host {
+                before_buckets.entry(host).or_default().push(entry);
+            } else {
+                end_buckets.entry(ur).or_default().push(entry);
+            }
+        }
+
+        let sort_bucket =
+            |entries: &mut Vec<PendingEntry>,
+             prefer_upper: bool,
+             cache: &mut FastMap<NodeIdx, FastMap<NodeIdx, usize>>| {
+                if entries.len() <= 1 {
+                    return;
+                }
+                let same_anchor = entries
+                    .iter()
+                    .all(|e| e.flight.anchor == entries[0].flight.anchor);
+                if prefer_upper && same_anchor {
+                    entries.sort_by_key(|e| e.flight_idx);
+                    return;
+                }
+                let common_upper = entries[0].upper_row.filter(|&ur| {
+                    tree.is_idx_alive(ur) && entries.iter().all(|e| e.upper_row == Some(ur))
+                });
+                let common_to = entries[0].flight.to_row_root.filter(|&tr| {
+                    tree.is_idx_alive(tr)
+                        && entries.iter().all(|e| e.flight.to_row_root == Some(tr))
+                });
+                if prefer_upper {
+                    let rank_root = common_upper.unwrap_or(NodeIdx::ROOT);
+                    let ranks = cached_css_paint_ranks(tree, ctxs, rank_root, cache);
+                    entries.sort_by_key(|e| {
+                        (
+                            ranks.get(&e.flight.anchor).copied().unwrap_or(usize::MAX),
+                            e.flight_idx,
+                        )
+                    });
+                } else if let Some(tr) = common_to {
+                    let ranks = cached_css_paint_ranks(tree, ctxs, tr, cache);
+                    entries.sort_by_key(|e| {
+                        (
+                            ranks.get(&e.flight.to).copied().unwrap_or(usize::MAX),
+                            e.flight_idx,
+                        )
+                    });
+                } else if let Some(ur) = common_upper {
+                    let ranks = cached_css_paint_ranks(tree, ctxs, ur, cache);
+                    entries.sort_by_key(|e| {
+                        (
+                            ranks.get(&e.flight.anchor).copied().unwrap_or(usize::MAX),
+                            e.flight_idx,
+                        )
+                    });
+                } else {
+                    entries.sort_by_key(|e| e.flight_idx);
+                }
+            };
+
+        let mut plan = Self::default();
+        let mut sig_keys: Vec<(u8, u32, FlightSlot, Vec<NodeIdx>)> = Vec::new();
+
+        for (host, mut entries) in before_buckets {
+            sort_bucket(&mut entries, false, &mut rank_cache);
+            let nodes: Vec<NodeIdx> = entries.into_iter().map(|e| e.flight.element).collect();
+            sig_keys.push((0, host.0, FlightSlot::Before(host), nodes.clone()));
+            plan.before.insert(host, nodes);
+        }
+        for (host, mut entries) in after_buckets {
+            sort_bucket(&mut entries, true, &mut rank_cache);
+            let nodes: Vec<NodeIdx> = entries.into_iter().map(|e| e.flight.element).collect();
+            sig_keys.push((1, host.0, FlightSlot::AtOrAfter(host), nodes.clone()));
+            plan.at_or_after.insert(host, nodes);
+        }
+        for (container, mut entries) in end_buckets {
+            sort_bucket(&mut entries, false, &mut rank_cache);
+            let nodes: Vec<NodeIdx> = entries.into_iter().map(|e| e.flight.element).collect();
+            sig_keys.push((
+                2,
+                container.0,
+                FlightSlot::EndOfContainer(container),
+                nodes.clone(),
+            ));
+            plan.end_of_container.insert(container, nodes);
+        }
+
+        sig_keys.sort_by_key(|(kind, id, _, _)| (*kind, *id));
+        for (_, _, slot, nodes) in sig_keys {
+            for node in nodes {
+                plan.signature.push((node, slot));
+            }
+        }
+        plan
+    }
+}
+
+fn is_ancestor_or_eq(tree: &TreeTable, ancestor: NodeIdx, node: NodeIdx) -> bool {
+    let mut cursor = node;
+    while cursor.is_some() {
+        if cursor == ancestor {
+            return true;
+        }
+        cursor = tree.parent(cursor);
+    }
+    false
+}
+
+fn has_asleep_or_collapsed_chain(tree: &TreeTable, node: NodeIdx) -> bool {
+    let mut cursor = node;
+    while cursor.is_some() {
+        let flags = tree.flags(cursor);
+        if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+            return true;
+        }
+        cursor = tree.parent(cursor);
+    }
+    false
+}
+
+/// Find the highest strict ancestor of `anchor` strictly below `stop_at` that
+/// owns a direct `ShaderEffect` or is itself a lifted flight root.
+fn highest_hoist_ancestor(
+    tree: &TreeTable,
+    flights: &FlightTable,
+    shaders: &ShaderTable,
+    anchor: NodeIdx,
+    stop_at: NodeIdx,
+) -> Option<NodeIdx> {
+    let mut hoist = None;
+    let mut cursor = tree.parent(anchor);
+    while cursor.is_some() && cursor != stop_at {
+        if flights.is_surface_lifted(cursor)
+            || !collect_direct_shader_effects(tree, shaders, cursor).is_empty()
+        {
+            hoist = Some(cursor);
+        }
+        cursor = tree.parent(cursor);
+    }
+    hoist
+}
+
+fn later_row_in_paint_order(
+    tree: &TreeTable,
+    ctxs: &[StackingCtx],
+    a: NodeIdx,
+    b: NodeIdx,
+    rank_cache: &mut FastMap<NodeIdx, FastMap<NodeIdx, usize>>,
+) -> NodeIdx {
+    if a == b {
+        return a;
+    }
+    let pa = tree.parent(a);
+    let pb = tree.parent(b);
+    if pa.is_some() && pa == pb {
+        let parent_ctx = tree.stacking_ctx(pa);
+        let key_of = |node: NodeIdx| -> (u8, i32, f32, usize) {
+            let flags = tree.flags(node);
+            let ctx_id = tree.stacking_ctx(node);
+            let mut sib_idx = 0usize;
+            let mut cur = tree.first_child(pa);
+            while cur.is_some() && cur != node {
+                sib_idx = sib_idx.saturating_add(1);
+                cur = tree.next_sibling(cur);
+            }
+            if flags.contains(NodeFlags::IS_STACKING_CTX)
+                && ctx_id != parent_ctx
+                && let Some(c) = ctxs.get(ctx_id.as_usize()).filter(|c| c.alive)
+            {
+                let layer = if c.fade_outside == 3 {
+                    3
+                } else if c.z_index < 0 {
+                    0
+                } else {
+                    2
+                };
+                return (layer, c.z_index, c.above_rank, sib_idx);
+            }
+            (1, 0, 0.0, sib_idx)
+        };
+        let ka = key_of(a);
+        let kb = key_of(b);
+        let ord =
+            ka.0.cmp(&kb.0)
+                .then(ka.1.cmp(&kb.1))
+                .then(ka.2.total_cmp(&kb.2))
+                .then(ka.3.cmp(&kb.3));
+        return if ord.is_gt() { a } else { b };
+    }
+    let root_ranks = rank_cache.entry(NodeIdx::ROOT).or_insert_with(|| {
+        let mut ranks = FastMap::default();
+        let mut next_rank = 0usize;
+        assign_css_paint_ranks(tree, ctxs, NodeIdx::ROOT, &mut next_rank, &mut ranks);
+        ranks
+    });
+    let ra = root_ranks.get(&a).copied().unwrap_or(0);
+    let rb = root_ranks.get(&b).copied().unwrap_or(0);
+    if ra > rb { a } else { b }
+}
+
+fn cached_css_paint_ranks<'a>(
+    tree: &TreeTable,
+    ctxs: &[StackingCtx],
+    root: NodeIdx,
+    cache: &'a mut FastMap<NodeIdx, FastMap<NodeIdx, usize>>,
+) -> &'a FastMap<NodeIdx, usize> {
+    cache.entry(root).or_insert_with(|| {
+        let mut ranks = FastMap::default();
+        let mut next_rank = 0usize;
+        assign_css_paint_ranks(tree, ctxs, root, &mut next_rank, &mut ranks);
+        ranks
+    })
+}
+
+/// Assign monotonically increasing CSS paint-order ranks to `root` and all
+/// awake, non-collapsed descendants (without skipping lifted nodes).
+fn assign_css_paint_ranks(
+    tree: &TreeTable,
+    ctxs: &[StackingCtx],
+    root: NodeIdx,
+    next_rank: &mut usize,
+    out: &mut FastMap<NodeIdx, usize>,
+) {
+    if !tree.is_idx_alive(root) {
+        return;
+    }
+    let flags = tree.flags(root);
+    if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+        return;
+    }
+    out.insert(root, *next_rank);
+    *next_rank = next_rank.saturating_add(1);
+
+    let current_ctx = tree.stacking_ctx(root);
+    let mut neg_ctxs: Vec<(i32, usize, NodeIdx)> = Vec::new();
+    let mut pos_ctxs: Vec<(bool, i32, f32, usize, NodeIdx)> = Vec::new();
+    let mut flow_nodes: Vec<NodeIdx> = Vec::new();
+
+    fn walk_flow(
+        tree: &TreeTable,
+        ctxs: &[StackingCtx],
+        parent: NodeIdx,
+        current_ctx: StackingCtxId,
+        flow_nodes: &mut Vec<NodeIdx>,
+        neg_ctxs: &mut Vec<(i32, usize, NodeIdx)>,
+        pos_ctxs: &mut Vec<(bool, i32, f32, usize, NodeIdx)>,
+    ) {
+        let mut child = tree.first_child(parent);
+        while child.is_some() {
+            let flags = tree.flags(child);
+            if !flags.intersects(NodeFlags::ASLEEP) && !flags.intersects(NodeFlags::COLLAPSED) {
+                let child_ctx = tree.stacking_ctx(child);
+                if flags.contains(NodeFlags::IS_STACKING_CTX) && child_ctx != current_ctx {
+                    if let Some(c) = ctxs.get(child_ctx.as_usize()).filter(|c| c.alive) {
+                        if c.fade_outside == 3 {
+                            pos_ctxs.push((true, c.z_index, c.above_rank, pos_ctxs.len(), child));
+                        } else if c.z_index < 0 {
+                            neg_ctxs.push((c.z_index, neg_ctxs.len(), child));
+                        } else {
+                            pos_ctxs.push((false, c.z_index, c.above_rank, pos_ctxs.len(), child));
+                        }
+                    }
+                } else {
+                    flow_nodes.push(child);
+                    walk_flow(
+                        tree,
+                        ctxs,
+                        child,
+                        current_ctx,
+                        flow_nodes,
+                        neg_ctxs,
+                        pos_ctxs,
+                    );
+                }
+            }
+            child = tree.next_sibling(child);
+        }
+    }
+
+    walk_flow(
+        tree,
+        ctxs,
+        root,
+        current_ctx,
+        &mut flow_nodes,
+        &mut neg_ctxs,
+        &mut pos_ctxs,
+    );
+
+    neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    pos_ctxs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.total_cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+
+    for &(_, _, child_owner) in &neg_ctxs {
+        assign_css_paint_ranks(tree, ctxs, child_owner, next_rank, out);
+    }
+    for node in flow_nodes {
+        out.insert(node, *next_rank);
+        *next_rank = next_rank.saturating_add(1);
+    }
+    for &(_, _, _, _, child_owner) in &pos_ctxs {
+        assign_css_paint_ranks(tree, ctxs, child_owner, next_rank, out);
+    }
+}
+
 /// Incremental per-stacking-context paint order table.
 pub struct DrawOrder {
     ctxs: Vec<StackingCtx>,
@@ -161,6 +628,8 @@ pub struct DrawOrder {
     shadow_spread_raw: RawPath,
     shadow_spread_rp: Option<Box<dyn RenderPath>>,
     interleaved_effect_stack: Vec<ActiveShaderEffectCapture>,
+    interleaved_clip_stack: Vec<ActiveClip>,
+    last_flight_signature: Vec<(NodeIdx, FlightSlot)>,
 }
 
 struct ActiveShaderEffectCapture {
@@ -261,6 +730,8 @@ impl DrawOrder {
             shadow_spread_raw: RawPath::default(),
             shadow_spread_rp: None,
             interleaved_effect_stack: Vec::new(),
+            interleaved_clip_stack: Vec::new(),
+            last_flight_signature: Vec::new(),
         }
     }
 
@@ -455,6 +926,15 @@ impl DrawOrder {
         flights: &FlightTable,
         shaders: &ShaderTable,
     ) -> usize {
+        let plan = if flights.has_active_surface_lifts() {
+            LiftedFlightPlan::build(tree, flights, shaders, &self.ctxs)
+        } else {
+            LiftedFlightPlan::default()
+        };
+        if plan.signature != self.last_flight_signature {
+            self.last_flight_signature = plan.signature.clone();
+            self.mark_all_dirty();
+        }
         if self.dirty_ctxs.is_empty() {
             return 0;
         }
@@ -483,6 +963,28 @@ impl DrawOrder {
             };
             self.scratch_neg.clear();
             self.scratch_pos.clear();
+
+            let owner_lifted = owner != NodeIdx::ROOT && flights.is_surface_lifted(owner);
+            let before_flights = plan.before(owner);
+            let after_flights = plan.at_or_after(owner);
+            let end_flights = plan.end_of_container(owner);
+
+            if owner_lifted {
+                for &el in before_flights {
+                    items.push(DrawOp::LiftedFlight(el));
+                }
+                for &el in after_flights {
+                    items.push(DrawOp::LiftedFlight(el));
+                }
+                for &el in end_flights {
+                    items.push(DrawOp::LiftedFlight(el));
+                }
+                if let Some(ctx) = self.ctxs.get_mut(ci) {
+                    ctx.items = items;
+                }
+                rebuilt = rebuilt.saturating_add(1);
+                continue;
+            }
 
             // If this stacking context is a non-root Box, emit its own BoxPaint / clip first.
             let mut pushed_owner_clip = false;
@@ -517,6 +1019,7 @@ impl DrawOrder {
                 &self.ctxs,
                 &self.owner_to_clips,
                 &self.clips,
+                &plan,
                 owner,
                 ctx_id,
                 &mut items,
@@ -551,9 +1054,34 @@ impl DrawOrder {
                         .then(a.2.total_cmp(&b.2))
                         .then(a.3.cmp(&b.3))
                 });
-                items.reserve(self.scratch_pos.len());
-                for &(_, _, _, _, cid) in &self.scratch_pos {
-                    items.push(DrawOp::ChildCtx(cid));
+                items.reserve(self.scratch_pos.len().saturating_add(end_flights.len()));
+                if owner == NodeIdx::ROOT && !end_flights.is_empty() {
+                    let mut emitted_end = false;
+                    for &(is_above, _, _, _, cid) in &self.scratch_pos {
+                        if is_above && !emitted_end {
+                            for &el in end_flights {
+                                items.push(DrawOp::LiftedFlight(el));
+                            }
+                            emitted_end = true;
+                        }
+                        items.push(DrawOp::ChildCtx(cid));
+                    }
+                    if !emitted_end {
+                        for &el in end_flights {
+                            items.push(DrawOp::LiftedFlight(el));
+                        }
+                    }
+                } else {
+                    for &(_, _, _, _, cid) in &self.scratch_pos {
+                        items.push(DrawOp::ChildCtx(cid));
+                    }
+                    for &el in end_flights {
+                        items.push(DrawOp::LiftedFlight(el));
+                    }
+                }
+            } else if !end_flights.is_empty() {
+                for &el in end_flights {
+                    items.push(DrawOp::LiftedFlight(el));
                 }
             }
 
@@ -561,7 +1089,15 @@ impl DrawOrder {
             // ONLY when the stacking context owner has active ShaderEffect children.
             let owner_effects = collect_direct_shader_effects(tree, shaders, owner);
             if !owner_effects.is_empty() {
-                let mut wrapped = Vec::with_capacity(items.len() + owner_effects.len() * 2);
+                let mut wrapped = Vec::with_capacity(
+                    items.len()
+                        + owner_effects.len() * 2
+                        + before_flights.len()
+                        + after_flights.len(),
+                );
+                for &el in before_flights {
+                    wrapped.push(DrawOp::LiftedFlight(el));
+                }
                 for &shader_id in owner_effects.iter().rev() {
                     wrapped.push(DrawOp::PushShaderEffect {
                         node: owner,
@@ -575,7 +1111,28 @@ impl DrawOrder {
                         shader_id,
                     });
                 }
+                for &el in after_flights {
+                    wrapped.push(DrawOp::LiftedFlight(el));
+                }
                 items = wrapped;
+            } else if !before_flights.is_empty() || !after_flights.is_empty() {
+                if !before_flights.is_empty() {
+                    let mut prefixed = Vec::with_capacity(
+                        before_flights.len() + items.len() + after_flights.len(),
+                    );
+                    for &el in before_flights {
+                        prefixed.push(DrawOp::LiftedFlight(el));
+                    }
+                    prefixed.extend_from_slice(&items);
+                    for &el in after_flights {
+                        prefixed.push(DrawOp::LiftedFlight(el));
+                    }
+                    items = prefixed;
+                } else {
+                    for &el in after_flights {
+                        items.push(DrawOp::LiftedFlight(el));
+                    }
+                }
             }
 
             if let Some(ctx) = self.ctxs.get_mut(ci) {
@@ -606,6 +1163,12 @@ impl DrawOrder {
     ) -> Vec<InterleavedDrawOp> {
         let _ = self.rebuild_dirty(tree, layout, flights, shaders);
         unwind_effect_stack(&mut self.interleaved_effect_stack);
+        self.interleaved_clip_stack.clear();
+        let plan = if flights.has_active_surface_lifts() {
+            LiftedFlightPlan::build(tree, flights, shaders, &self.ctxs)
+        } else {
+            LiftedFlightPlan::default()
+        };
         let marker_ancestors = build_marker_ancestors(tree, marker_nodes);
         let mut out = Vec::new();
         self.collect_interleaved_ctx(
@@ -613,6 +1176,7 @@ impl DrawOrder {
             tree,
             flights,
             shaders,
+            &plan,
             marker_nodes,
             &marker_ancestors,
             &mut out,
@@ -649,6 +1213,7 @@ impl DrawOrder {
     ) {
         let mut stats = DrawStats::default();
         let mut effect_stack = std::mem::take(&mut self.interleaved_effect_stack);
+        let mut clip_stack = std::mem::take(&mut self.interleaved_clip_stack);
         self.execute_op(
             op,
             tree,
@@ -667,10 +1232,12 @@ impl DrawOrder {
             renderer,
             factory,
             &mut effect_stack,
+            &mut clip_stack,
             &mut stats,
             true,
         );
         self.interleaved_effect_stack = effect_stack;
+        self.interleaved_clip_stack = clip_stack;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -680,6 +1247,7 @@ impl DrawOrder {
         tree: &TreeTable,
         flights: &FlightTable,
         shaders: &ShaderTable,
+        plan: &LiftedFlightPlan,
         marker_nodes: &[NodeIdx],
         marker_ancestors: &HashSet<NodeIdx>,
         out: &mut Vec<InterleavedDrawOp>,
@@ -695,6 +1263,24 @@ impl DrawOrder {
         if !tree.is_idx_alive(owner) {
             return;
         }
+        let owner_lifted = owner != NodeIdx::ROOT && flights.is_surface_lifted(owner);
+        let before_flights = plan.before(owner);
+        let after_flights = plan.at_or_after(owner);
+        let end_flights = plan.end_of_container(owner);
+
+        if owner_lifted {
+            for &el in before_flights {
+                out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
+            }
+            for &el in after_flights {
+                out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
+            }
+            for &el in end_flights {
+                out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
+            }
+            return;
+        }
+
         let mut neg_ctxs: Vec<(i32, usize, StackingCtxId)> = Vec::new();
         let mut pos_ctxs: Vec<(bool, i32, f32, usize, StackingCtxId)> = Vec::new();
         let mut flow: Vec<InterleavedDrawOp> = Vec::new();
@@ -743,6 +1329,7 @@ impl DrawOrder {
             tree,
             flights,
             shaders,
+            plan,
             owner,
             ctx_id,
             marker_nodes,
@@ -776,6 +1363,9 @@ impl DrawOrder {
                     .then(a.3.cmp(&b.3))
             });
         }
+        for &el in before_flights {
+            out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
+        }
         let owner_effects = if marker_ancestors.contains(&owner) {
             Vec::new()
         } else {
@@ -800,6 +1390,7 @@ impl DrawOrder {
                     tree,
                     flights,
                     shaders,
+                    plan,
                     marker_nodes,
                     marker_ancestors,
                     out,
@@ -814,10 +1405,14 @@ impl DrawOrder {
                     tree,
                     flights,
                     shaders,
+                    plan,
                     marker_nodes,
                     marker_ancestors,
                     out,
                 );
+            }
+            for &el in end_flights {
+                out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
             }
             if let Some(l) = leave {
                 out.push(l);
@@ -829,22 +1424,36 @@ impl DrawOrder {
                     tree,
                     flights,
                     shaders,
+                    plan,
                     marker_nodes,
                     marker_ancestors,
                     out,
                 );
             }
             out.extend_from_slice(&flow);
-            for &(_, _, _, _, cid) in &pos_ctxs {
+            let mut emitted_end = false;
+            for &(is_above, _, _, _, cid) in &pos_ctxs {
+                if owner == NodeIdx::ROOT && is_above && !emitted_end {
+                    for &el in end_flights {
+                        out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
+                    }
+                    emitted_end = true;
+                }
                 self.collect_interleaved_ctx(
                     cid,
                     tree,
                     flights,
                     shaders,
+                    plan,
                     marker_nodes,
                     marker_ancestors,
                     out,
                 );
+            }
+            if !emitted_end {
+                for &el in end_flights {
+                    out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
+                }
             }
         }
         for &shader_id in &owner_effects {
@@ -852,6 +1461,9 @@ impl DrawOrder {
                 node: owner,
                 shader_id,
             }));
+        }
+        for &el in after_flights {
+            out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
         }
     }
 
@@ -861,6 +1473,7 @@ impl DrawOrder {
         tree: &TreeTable,
         flights: &FlightTable,
         shaders: &ShaderTable,
+        plan: &LiftedFlightPlan,
         parent: NodeIdx,
         current_ctx: StackingCtxId,
         marker_nodes: &[NodeIdx],
@@ -872,13 +1485,13 @@ impl DrawOrder {
         let mut child = tree.first_child(parent);
         while child.is_some() {
             let flags = tree.flags(child);
-            if !flags.intersects(NodeFlags::ASLEEP)
-                && !flags.intersects(NodeFlags::COLLAPSED)
-                && !flights.is_surface_lifted(child)
-            {
+            if !flags.intersects(NodeFlags::ASLEEP) && !flags.intersects(NodeFlags::COLLAPSED) {
+                let child_lifted = flights.is_surface_lifted(child);
                 let child_ctx = tree.stacking_ctx(child);
                 if flags.contains(NodeFlags::IS_STACKING_CTX) && child_ctx != current_ctx {
-                    if let Some(c) = self.ctxs.get(child_ctx.as_usize()).filter(|c| c.alive) {
+                    if (!child_lifted || plan.has_hosted_at(child))
+                        && let Some(c) = self.ctxs.get(child_ctx.as_usize()).filter(|c| c.alive)
+                    {
                         if c.fade_outside == 3 {
                             pos_ctxs.push((
                                 true,
@@ -902,229 +1515,244 @@ impl DrawOrder {
                         }
                     }
                 } else {
-                    let kind = tree.kind(child);
-                    let child_effects = if marker_ancestors.contains(&child) {
-                        Vec::new()
-                    } else {
-                        collect_direct_shader_effects(tree, shaders, child)
-                    };
-                    for &shader_id in child_effects.iter().rev() {
-                        out.push(InterleavedDrawOp::Op(DrawOp::PushShaderEffect {
-                            node: child,
-                            shader_id,
-                        }));
+                    for &el in plan.before(child) {
+                        out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
                     }
-                    let is_box = kind == NodeKind::Box;
-                    if is_box {
-                        out.push(InterleavedDrawOp::EnterContainer(child));
-                    }
-                    let pushed_clip = is_box
-                        && flags.intersects(NodeFlags(
-                            NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0,
-                        ));
-                    if is_box && flags.contains(NodeFlags::HAS_BOX_PAINT) {
-                        out.push(InterleavedDrawOp::Op(DrawOp::BoxPaint {
-                            node: child,
-                            box_id: BoxId(tree.payload(child)),
-                        }));
-                    }
-                    if pushed_clip {
-                        out.push(InterleavedDrawOp::Op(DrawOp::PushClipBox {
-                            node: child,
-                            box_id: BoxId(tree.payload(child)),
-                        }));
-                    }
-                    let mut shape_clips = 0usize;
-                    if !self.owner_to_clips.is_empty() {
-                        let mut clip_ops = Vec::new();
-                        shape_clips = push_node_shape_clips(
-                            &self.owner_to_clips,
-                            &self.clips,
-                            tree,
-                            child,
-                            &mut clip_ops,
-                        );
-                        for op in clip_ops {
-                            out.push(InterleavedDrawOp::Op(op));
-                        }
-                    }
-                    if marker_nodes.contains(&child) {
-                        out.push(InterleavedDrawOp::Marker(child));
-                    }
-                    match kind {
-                        NodeKind::Shape => {
-                            out.push(InterleavedDrawOp::Op(DrawOp::Shape {
-                                node: child,
-                                shape_id: ShapeId(tree.payload(child)),
-                            }));
-                        }
-                        NodeKind::Text => {
-                            out.push(InterleavedDrawOp::Op(DrawOp::Text {
-                                node: child,
-                                text_id: TextId(tree.payload(child)),
-                            }));
-                        }
-                        NodeKind::TextInput => {
-                            out.push(InterleavedDrawOp::Op(DrawOp::TextInput {
-                                node: child,
-                                text_input_id: TextInputId(tree.payload(child)),
-                            }));
-                        }
-                        NodeKind::Image => {
-                            out.push(InterleavedDrawOp::Op(DrawOp::Image {
-                                node: child,
-                                image_id: ImageId(tree.payload(child)),
-                            }));
-                        }
-                        NodeKind::Video => {
-                            out.push(InterleavedDrawOp::Op(DrawOp::Video {
-                                node: child,
-                                video_id: VideoId(tree.payload(child)),
-                            }));
-                        }
-                        NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout => {
-                            out.push(InterleavedDrawOp::Op(DrawOp::Scripted {
-                                node: child,
-                                script_id: ScriptId(tree.payload(child)),
-                            }));
-                        }
-                        NodeKind::ShaderDrawable => {
-                            out.push(InterleavedDrawOp::Op(DrawOp::Shader {
-                                node: child,
-                                shader_id: ShaderId(tree.payload(child)),
-                            }));
-                        }
-                        NodeKind::Model3d => {
-                            out.push(InterleavedDrawOp::Op(DrawOp::Model3d {
-                                node: child,
-                                model_id: Model3dId(tree.payload(child)),
-                            }));
-                        }
-                        NodeKind::Scene3d => {
-                            out.push(InterleavedDrawOp::Op(DrawOp::Scene3d {
-                                node: child,
-                                scene3d_id: Scene3dId(tree.payload(child)),
-                            }));
-                        }
-                        _ => {}
-                    }
-                    if !matches!(
-                        kind,
-                        NodeKind::CssStyle
-                            | NodeKind::LayoutStyle
-                            | NodeKind::LayoutParticipant
-                            | NodeKind::Path
-                            | NodeKind::Paint
-                            | NodeKind::PaintColor
-                            | NodeKind::Gradient
-                            | NodeKind::GradientStop
-                            | NodeKind::Feather
-                            | NodeKind::TrimPath
-                            | NodeKind::DashPath
-                            | NodeKind::Dash
-                            | NodeKind::BoxBorder
-                            | NodeKind::BoxShadow
-                            | NodeKind::BoxGradient
-                            | NodeKind::Clip
-                            | NodeKind::Text
-                            | NodeKind::TextInput
-                            | NodeKind::TextInputText
-                            | NodeKind::TextInputCursor
-                            | NodeKind::TextInputSelection
-                            | NodeKind::TextStyle
-                            | NodeKind::TextRun
-                            | NodeKind::TextStyleAxis
-                            | NodeKind::TextStyleFeature
-                            | NodeKind::TextDecoration
-                            | NodeKind::TextCssText
-                            | NodeKind::TextModifierGroup
-                            | NodeKind::TextModifierRange
-                            | NodeKind::Image
-                            | NodeKind::Video
-                            | NodeKind::ScrollConstraint
-                            | NodeKind::ScrollPhysics
-                            | NodeKind::DraggableConstraint
-                            | NodeKind::SemanticData
-                            | NodeKind::FocusData
-                            | NodeKind::Scene3d
-                            | NodeKind::Scene3dEventSlot
-                    ) {
-                        if child_effects.is_empty() {
-                            self.collect_interleaved_subtree(
-                                tree,
-                                flights,
-                                shaders,
-                                child,
-                                current_ctx,
-                                marker_nodes,
-                                marker_ancestors,
-                                out,
-                                neg_ctxs,
-                                pos_ctxs,
-                            );
+                    if !child_lifted {
+                        let kind = tree.kind(child);
+                        let child_effects = if marker_ancestors.contains(&child) {
+                            Vec::new()
                         } else {
-                            // Keep positioned descendants of an active effect owner inside the effect capture.
-                            let mut local_neg = Vec::new();
-                            let mut local_pos = Vec::new();
-                            let mut local_flow = Vec::new();
-                            self.collect_interleaved_subtree(
+                            collect_direct_shader_effects(tree, shaders, child)
+                        };
+                        for &shader_id in child_effects.iter().rev() {
+                            out.push(InterleavedDrawOp::Op(DrawOp::PushShaderEffect {
+                                node: child,
+                                shader_id,
+                            }));
+                        }
+                        let is_box = kind == NodeKind::Box;
+                        if is_box {
+                            out.push(InterleavedDrawOp::EnterContainer(child));
+                        }
+                        let pushed_clip = is_box
+                            && flags.intersects(NodeFlags(
+                                NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0,
+                            ));
+                        if is_box && flags.contains(NodeFlags::HAS_BOX_PAINT) {
+                            out.push(InterleavedDrawOp::Op(DrawOp::BoxPaint {
+                                node: child,
+                                box_id: BoxId(tree.payload(child)),
+                            }));
+                        }
+                        if pushed_clip {
+                            out.push(InterleavedDrawOp::Op(DrawOp::PushClipBox {
+                                node: child,
+                                box_id: BoxId(tree.payload(child)),
+                            }));
+                        }
+                        let mut shape_clips = 0usize;
+                        if !self.owner_to_clips.is_empty() {
+                            let mut clip_ops = Vec::new();
+                            shape_clips = push_node_shape_clips(
+                                &self.owner_to_clips,
+                                &self.clips,
                                 tree,
-                                flights,
-                                shaders,
                                 child,
-                                current_ctx,
-                                marker_nodes,
-                                marker_ancestors,
-                                &mut local_flow,
-                                &mut local_neg,
-                                &mut local_pos,
+                                &mut clip_ops,
                             );
-                            local_neg.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-                            local_pos.sort_by(|a, b| {
-                                a.0.cmp(&b.0)
-                                    .then(a.1.cmp(&b.1))
-                                    .then(a.2.total_cmp(&b.2))
-                                    .then(a.3.cmp(&b.3))
-                            });
-                            for &(_, _, cid) in &local_neg {
-                                self.collect_interleaved_ctx(
-                                    cid,
-                                    tree,
-                                    flights,
-                                    shaders,
-                                    marker_nodes,
-                                    marker_ancestors,
-                                    out,
-                                );
-                            }
-                            out.extend_from_slice(&local_flow);
-                            for &(_, _, _, _, cid) in &local_pos {
-                                self.collect_interleaved_ctx(
-                                    cid,
-                                    tree,
-                                    flights,
-                                    shaders,
-                                    marker_nodes,
-                                    marker_ancestors,
-                                    out,
-                                );
+                            for op in clip_ops {
+                                out.push(InterleavedDrawOp::Op(op));
                             }
                         }
+                        if marker_nodes.contains(&child) {
+                            out.push(InterleavedDrawOp::Marker(child));
+                        }
+                        match kind {
+                            NodeKind::Shape => {
+                                out.push(InterleavedDrawOp::Op(DrawOp::Shape {
+                                    node: child,
+                                    shape_id: ShapeId(tree.payload(child)),
+                                }));
+                            }
+                            NodeKind::Text => {
+                                out.push(InterleavedDrawOp::Op(DrawOp::Text {
+                                    node: child,
+                                    text_id: TextId(tree.payload(child)),
+                                }));
+                            }
+                            NodeKind::TextInput => {
+                                out.push(InterleavedDrawOp::Op(DrawOp::TextInput {
+                                    node: child,
+                                    text_input_id: TextInputId(tree.payload(child)),
+                                }));
+                            }
+                            NodeKind::Image => {
+                                out.push(InterleavedDrawOp::Op(DrawOp::Image {
+                                    node: child,
+                                    image_id: ImageId(tree.payload(child)),
+                                }));
+                            }
+                            NodeKind::Video => {
+                                out.push(InterleavedDrawOp::Op(DrawOp::Video {
+                                    node: child,
+                                    video_id: VideoId(tree.payload(child)),
+                                }));
+                            }
+                            NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout => {
+                                out.push(InterleavedDrawOp::Op(DrawOp::Scripted {
+                                    node: child,
+                                    script_id: ScriptId(tree.payload(child)),
+                                }));
+                            }
+                            NodeKind::ShaderDrawable => {
+                                out.push(InterleavedDrawOp::Op(DrawOp::Shader {
+                                    node: child,
+                                    shader_id: ShaderId(tree.payload(child)),
+                                }));
+                            }
+                            NodeKind::Model3d => {
+                                out.push(InterleavedDrawOp::Op(DrawOp::Model3d {
+                                    node: child,
+                                    model_id: Model3dId(tree.payload(child)),
+                                }));
+                            }
+                            NodeKind::Scene3d => {
+                                out.push(InterleavedDrawOp::Op(DrawOp::Scene3d {
+                                    node: child,
+                                    scene3d_id: Scene3dId(tree.payload(child)),
+                                }));
+                            }
+                            _ => {}
+                        }
+                        if !matches!(
+                            kind,
+                            NodeKind::CssStyle
+                                | NodeKind::LayoutStyle
+                                | NodeKind::LayoutParticipant
+                                | NodeKind::Path
+                                | NodeKind::Paint
+                                | NodeKind::PaintColor
+                                | NodeKind::Gradient
+                                | NodeKind::GradientStop
+                                | NodeKind::Feather
+                                | NodeKind::TrimPath
+                                | NodeKind::DashPath
+                                | NodeKind::Dash
+                                | NodeKind::BoxBorder
+                                | NodeKind::BoxShadow
+                                | NodeKind::BoxGradient
+                                | NodeKind::Clip
+                                | NodeKind::Text
+                                | NodeKind::TextInput
+                                | NodeKind::TextInputText
+                                | NodeKind::TextInputCursor
+                                | NodeKind::TextInputSelection
+                                | NodeKind::TextStyle
+                                | NodeKind::TextRun
+                                | NodeKind::TextStyleAxis
+                                | NodeKind::TextStyleFeature
+                                | NodeKind::TextDecoration
+                                | NodeKind::TextCssText
+                                | NodeKind::TextModifierGroup
+                                | NodeKind::TextModifierRange
+                                | NodeKind::Image
+                                | NodeKind::Video
+                                | NodeKind::ScrollConstraint
+                                | NodeKind::ScrollPhysics
+                                | NodeKind::DraggableConstraint
+                                | NodeKind::SemanticData
+                                | NodeKind::FocusData
+                                | NodeKind::Scene3d
+                                | NodeKind::Scene3dEventSlot
+                        ) {
+                            if child_effects.is_empty() {
+                                self.collect_interleaved_subtree(
+                                    tree,
+                                    flights,
+                                    shaders,
+                                    plan,
+                                    child,
+                                    current_ctx,
+                                    marker_nodes,
+                                    marker_ancestors,
+                                    out,
+                                    neg_ctxs,
+                                    pos_ctxs,
+                                );
+                            } else {
+                                // Keep positioned descendants of an active effect owner inside the effect capture.
+                                let mut local_neg = Vec::new();
+                                let mut local_pos = Vec::new();
+                                let mut local_flow = Vec::new();
+                                self.collect_interleaved_subtree(
+                                    tree,
+                                    flights,
+                                    shaders,
+                                    plan,
+                                    child,
+                                    current_ctx,
+                                    marker_nodes,
+                                    marker_ancestors,
+                                    &mut local_flow,
+                                    &mut local_neg,
+                                    &mut local_pos,
+                                );
+                                local_neg.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                                local_pos.sort_by(|a, b| {
+                                    a.0.cmp(&b.0)
+                                        .then(a.1.cmp(&b.1))
+                                        .then(a.2.total_cmp(&b.2))
+                                        .then(a.3.cmp(&b.3))
+                                });
+                                for &(_, _, cid) in &local_neg {
+                                    self.collect_interleaved_ctx(
+                                        cid,
+                                        tree,
+                                        flights,
+                                        shaders,
+                                        plan,
+                                        marker_nodes,
+                                        marker_ancestors,
+                                        out,
+                                    );
+                                }
+                                out.extend_from_slice(&local_flow);
+                                for &(_, _, _, _, cid) in &local_pos {
+                                    self.collect_interleaved_ctx(
+                                        cid,
+                                        tree,
+                                        flights,
+                                        shaders,
+                                        plan,
+                                        marker_nodes,
+                                        marker_ancestors,
+                                        out,
+                                    );
+                                }
+                            }
+                        }
+                        for _ in 0..shape_clips {
+                            out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
+                        }
+                        if pushed_clip {
+                            out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
+                        }
+                        if is_box {
+                            out.push(InterleavedDrawOp::LeaveContainer(child));
+                        }
+                        for &shader_id in &child_effects {
+                            out.push(InterleavedDrawOp::Op(DrawOp::PopShaderEffect {
+                                node: child,
+                                shader_id,
+                            }));
+                        }
                     }
-                    for _ in 0..shape_clips {
-                        out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
+                    for &el in plan.at_or_after(child) {
+                        out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
                     }
-                    if pushed_clip {
-                        out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
-                    }
-                    if is_box {
-                        out.push(InterleavedDrawOp::LeaveContainer(child));
-                    }
-                    for &shader_id in &child_effects {
-                        out.push(InterleavedDrawOp::Op(DrawOp::PopShaderEffect {
-                            node: child,
-                            shader_id,
-                        }));
+                    for &el in plan.end_of_container(child) {
+                        out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
                     }
                 }
             }
@@ -1158,6 +1786,7 @@ impl DrawOrder {
             ..DrawStats::default()
         };
         let mut effect_stack = Vec::new();
+        let mut clip_stack = Vec::new();
         self.draw_ctx(
             StackingCtxId::ROOT,
             tree,
@@ -1176,48 +1805,9 @@ impl DrawOrder {
             renderer,
             factory,
             &mut effect_stack,
+            &mut clip_stack,
             &mut stats,
         );
-        // Emit lifted in-place surface flight subtrees on top at the root level,
-        // escaping any ancestor `overflow="hidden"` / `ClippingShape` clips.
-        if flights.has_active() {
-            let lifted = flights.active_surface_lifted_nodes();
-            for node in lifted {
-                if !tree.is_idx_alive(node) || transforms.render_opacity(node) <= 0.0 {
-                    continue;
-                }
-                let mut ops = Vec::new();
-                collect_lifted_node_ops(
-                    tree,
-                    layout,
-                    shaders,
-                    &self.owner_to_clips,
-                    &self.clips,
-                    node,
-                    &mut ops,
-                );
-                self.execute_ops(
-                    &ops,
-                    tree,
-                    transforms,
-                    layout,
-                    shapes,
-                    texts,
-                    media,
-                    videos,
-                    scripts,
-                    shaders,
-                    models,
-                    scene3d,
-                    input,
-                    flights,
-                    renderer,
-                    factory,
-                    &mut effect_stack,
-                    &mut stats,
-                );
-            }
-        }
         unwind_effect_stack(&mut effect_stack);
         stats
     }
@@ -1242,6 +1832,7 @@ impl DrawOrder {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
         effect_stack: &mut Vec<ActiveShaderEffectCapture>,
+        clip_stack: &mut Vec<ActiveClip>,
         stats: &mut DrawStats,
     ) {
         for &op in ops {
@@ -1263,6 +1854,7 @@ impl DrawOrder {
                 renderer,
                 factory,
                 effect_stack,
+                clip_stack,
                 stats,
                 false,
             );
@@ -1289,6 +1881,7 @@ impl DrawOrder {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
         effect_stack: &mut Vec<ActiveShaderEffectCapture>,
+        clip_stack: &mut Vec<ActiveClip>,
         stats: &mut DrawStats,
     ) {
         let len = self
@@ -1322,9 +1915,70 @@ impl DrawOrder {
                 renderer,
                 factory,
                 effect_stack,
+                clip_stack,
                 stats,
                 false,
             );
+        }
+    }
+
+    fn apply_clip_box(
+        &mut self,
+        node: NodeIdx,
+        box_id: BoxId,
+        transforms: &TransformTable,
+        layout: &LayoutTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) {
+        renderer.save();
+        let world = transforms.world(node);
+        let clip_axes = layout.box_overflow_axes(box_id);
+        let axes = if clip_axes.0 || clip_axes.1 {
+            clip_axes
+        } else {
+            (true, true)
+        };
+        let border = layout.solved_border(box_id);
+        let pad_box = layout.box_padding_box(box_id);
+        let radii = layout.box_radii(box_id);
+        let inner = inner_radii(radii, border);
+        let mut raw = RawPath::default();
+        if add_overflow_clip(&mut raw, pad_box, inner, axes) {
+            let clip_rp = self
+                .clip_box_rp
+                .get_or_insert_with(|| factory.make_empty_render_path());
+            clip_rp.rewind();
+            clip_rp.fill_rule(FillRule::NonZero);
+            clip_rp.add_raw_path(raw.as_render_path_ref());
+            renderer.transform(RenderMat2D(*world.values()));
+            renderer.clip_path(clip_rp.as_ref());
+            let mut inv = Mat2D::default();
+            if world.invert(&mut inv) {
+                renderer.transform(RenderMat2D(*inv.values()));
+            }
+        }
+    }
+
+    fn apply_shape_clip(
+        &self,
+        source_node: NodeIdx,
+        source_shape_id: ShapeId,
+        transforms: &TransformTable,
+        shapes: &ShapeTable,
+        renderer: &mut dyn Renderer,
+    ) {
+        renderer.save();
+        if let Some(shape) = shapes.shape(source_shape_id)
+            && let Some(clip_rp) = shape.render_path.as_deref()
+        {
+            let world = transforms.world(source_node);
+            renderer.transform(RenderMat2D(*world.values()));
+            renderer.clip_path(clip_rp);
+            let mut inv = Mat2D::default();
+            if world.invert(&mut inv) {
+                renderer.transform(RenderMat2D(*inv.values()));
+            }
         }
     }
 
@@ -1348,6 +2002,7 @@ impl DrawOrder {
         root_renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
         effect_stack: &mut Vec<ActiveShaderEffectCapture>,
+        clip_stack: &mut Vec<ActiveClip>,
         stats: &mut DrawStats,
         interleaved: bool,
     ) {
@@ -1558,8 +2213,103 @@ impl DrawOrder {
                     root_renderer,
                     factory,
                     effect_stack,
+                    clip_stack,
                     stats,
                 );
+                return;
+            }
+            DrawOp::LiftedFlight(node) => {
+                if !tree.is_idx_alive(node) || transforms.render_opacity(node) <= 0.0 {
+                    return;
+                }
+                let saved_clips = std::mem::take(clip_stack);
+                {
+                    let active_renderer: &mut dyn Renderer = match effect_stack
+                        .iter_mut()
+                        .rev()
+                        .find_map(|c| c.renderer.as_deref_mut())
+                    {
+                        Some(r) => r,
+                        None => root_renderer,
+                    };
+                    for _ in 0..saved_clips.len() {
+                        active_renderer.restore();
+                    }
+                }
+                let mut ops = Vec::new();
+                collect_lifted_node_ops(
+                    tree,
+                    layout,
+                    flights,
+                    shaders,
+                    &self.ctxs,
+                    &self.owner_to_clips,
+                    &self.clips,
+                    node,
+                    &mut ops,
+                );
+                let mut lifted_clips = Vec::new();
+                self.execute_ops(
+                    &ops,
+                    tree,
+                    transforms,
+                    layout,
+                    shapes,
+                    texts,
+                    media,
+                    videos,
+                    scripts,
+                    shaders,
+                    models,
+                    scene3d,
+                    input,
+                    flights,
+                    root_renderer,
+                    factory,
+                    effect_stack,
+                    &mut lifted_clips,
+                    stats,
+                );
+                {
+                    let active_renderer: &mut dyn Renderer = match effect_stack
+                        .iter_mut()
+                        .rev()
+                        .find_map(|c| c.renderer.as_deref_mut())
+                    {
+                        Some(r) => r,
+                        None => root_renderer,
+                    };
+                    for _ in 0..lifted_clips.len() {
+                        active_renderer.restore();
+                    }
+                    for &clip in &saved_clips {
+                        match clip {
+                            ActiveClip::Box { node, box_id } => {
+                                self.apply_clip_box(
+                                    node,
+                                    box_id,
+                                    transforms,
+                                    layout,
+                                    active_renderer,
+                                    factory,
+                                );
+                            }
+                            ActiveClip::Shape {
+                                source_node,
+                                source_shape_id,
+                            } => {
+                                self.apply_shape_clip(
+                                    source_node,
+                                    source_shape_id,
+                                    transforms,
+                                    shapes,
+                                    active_renderer,
+                                );
+                            }
+                        }
+                    }
+                }
+                *clip_stack = saved_clips;
                 return;
             }
             _ => {}
@@ -1981,55 +2731,24 @@ impl DrawOrder {
                 }
             }
             DrawOp::PushClipBox { node, box_id } => {
-                renderer.save();
-                let world = transforms.world(node);
-                let clip_axes = layout.box_overflow_axes(box_id);
-                let axes = if clip_axes.0 || clip_axes.1 {
-                    clip_axes
-                } else {
-                    (true, true)
-                };
-                let border = layout.solved_border(box_id);
-                let pad_box = layout.box_padding_box(box_id);
-                let radii = layout.box_radii(box_id);
-                let inner = inner_radii(radii, border);
-                let mut raw = RawPath::default();
-                if add_overflow_clip(&mut raw, pad_box, inner, axes) {
-                    let clip_rp = self
-                        .clip_box_rp
-                        .get_or_insert_with(|| factory.make_empty_render_path());
-                    clip_rp.rewind();
-                    clip_rp.fill_rule(FillRule::NonZero);
-                    clip_rp.add_raw_path(raw.as_render_path_ref());
-                    renderer.transform(RenderMat2D(*world.values()));
-                    renderer.clip_path(clip_rp.as_ref());
-                    let mut inv = Mat2D::default();
-                    if world.invert(&mut inv) {
-                        renderer.transform(RenderMat2D(*inv.values()));
-                    }
-                }
+                self.apply_clip_box(node, box_id, transforms, layout, renderer, factory);
+                clip_stack.push(ActiveClip::Box { node, box_id });
                 stats.clips_pushed = stats.clips_pushed.saturating_add(1);
             }
             DrawOp::PushShapeClip {
                 source_node,
                 source_shape_id,
             } => {
-                renderer.save();
-                if let Some(shape) = shapes.shape(source_shape_id)
-                    && let Some(clip_rp) = shape.render_path.as_deref()
-                {
-                    let world = transforms.world(source_node);
-                    renderer.transform(RenderMat2D(*world.values()));
-                    renderer.clip_path(clip_rp);
-                    let mut inv = Mat2D::default();
-                    if world.invert(&mut inv) {
-                        renderer.transform(RenderMat2D(*inv.values()));
-                    }
-                }
+                self.apply_shape_clip(source_node, source_shape_id, transforms, shapes, renderer);
+                clip_stack.push(ActiveClip::Shape {
+                    source_node,
+                    source_shape_id,
+                });
                 stats.clips_pushed = stats.clips_pushed.saturating_add(1);
             }
             DrawOp::PopClip => {
                 renderer.restore();
+                clip_stack.pop();
             }
             DrawOp::Shape { node, shape_id } => {
                 let flags = tree.flags(node);
@@ -2657,7 +3376,8 @@ impl DrawOrder {
             }
             DrawOp::PushShaderEffect { .. }
             | DrawOp::PopShaderEffect { .. }
-            | DrawOp::ChildCtx(_) => {}
+            | DrawOp::ChildCtx(_)
+            | DrawOp::LiftedFlight(_) => {}
             DrawOp::Model3d { node, model_id } => {
                 let flags = tree.flags(node);
                 if flags.intersects(NodeFlags::ASLEEP)
@@ -2780,6 +3500,7 @@ fn collect_subtree_ops(
     ctxs: &[StackingCtx],
     owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
+    plan: &LiftedFlightPlan,
     parent: NodeIdx,
     current_ctx: StackingCtxId,
     out: &mut Vec<DrawOp>,
@@ -2789,13 +3510,13 @@ fn collect_subtree_ops(
     let mut child = tree.first_child(parent);
     while child.is_some() {
         let flags = tree.flags(child);
-        if !flags.intersects(NodeFlags::ASLEEP)
-            && !flags.intersects(NodeFlags::COLLAPSED)
-            && !flights.is_surface_lifted(child)
-        {
+        if !flags.intersects(NodeFlags::ASLEEP) && !flags.intersects(NodeFlags::COLLAPSED) {
+            let child_lifted = flights.is_surface_lifted(child);
             let child_ctx = tree.stacking_ctx(child);
             if flags.contains(NodeFlags::IS_STACKING_CTX) && child_ctx != current_ctx {
-                if let Some(c) = ctxs.get(child_ctx.as_usize()).filter(|c| c.alive) {
+                if (!child_lifted || plan.has_hosted_at(child))
+                    && let Some(c) = ctxs.get(child_ctx.as_usize()).filter(|c| c.alive)
+                {
                     if c.fade_outside == 3 {
                         pos_ctxs.push((true, c.z_index, c.above_rank, pos_ctxs.len(), child_ctx));
                     } else if c.z_index < 0 {
@@ -2807,211 +3528,168 @@ fn collect_subtree_ops(
                     }
                 }
             } else {
-                let kind = tree.kind(child);
-                let child_effects = collect_direct_shader_effects(tree, shaders, child);
-                for &shader_id in child_effects.iter().rev() {
-                    out.push(DrawOp::PushShaderEffect {
-                        node: child,
-                        shader_id,
-                    });
+                for &el in plan.before(child) {
+                    out.push(DrawOp::LiftedFlight(el));
                 }
-                let pushed_clip = kind == NodeKind::Box
-                    && flags
-                        .intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0));
-                if kind == NodeKind::Box && flags.contains(NodeFlags::HAS_BOX_PAINT) {
-                    out.push(DrawOp::BoxPaint {
-                        node: child,
-                        box_id: BoxId(tree.payload(child)),
-                    });
-                }
-                if pushed_clip {
-                    out.push(DrawOp::PushClipBox {
-                        node: child,
-                        box_id: BoxId(tree.payload(child)),
-                    });
-                }
-                let shape_clips = if owner_to_clips.is_empty() {
-                    0
-                } else {
-                    push_node_shape_clips(owner_to_clips, clips, tree, child, out)
-                };
-                match kind {
-                    NodeKind::Shape => {
-                        out.push(DrawOp::Shape {
+                if !child_lifted {
+                    let kind = tree.kind(child);
+                    let child_effects = collect_direct_shader_effects(tree, shaders, child);
+                    for &shader_id in child_effects.iter().rev() {
+                        out.push(DrawOp::PushShaderEffect {
                             node: child,
-                            shape_id: ShapeId(tree.payload(child)),
+                            shader_id,
                         });
                     }
-                    NodeKind::Text => {
-                        out.push(DrawOp::Text {
+                    let pushed_clip = kind == NodeKind::Box
+                        && flags.intersects(NodeFlags(
+                            NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0,
+                        ));
+                    if kind == NodeKind::Box && flags.contains(NodeFlags::HAS_BOX_PAINT) {
+                        out.push(DrawOp::BoxPaint {
                             node: child,
-                            text_id: TextId(tree.payload(child)),
+                            box_id: BoxId(tree.payload(child)),
                         });
                     }
-                    NodeKind::TextInput => {
-                        out.push(DrawOp::TextInput {
+                    if pushed_clip {
+                        out.push(DrawOp::PushClipBox {
                             node: child,
-                            text_input_id: TextInputId(tree.payload(child)),
+                            box_id: BoxId(tree.payload(child)),
                         });
                     }
-                    NodeKind::Image => {
-                        out.push(DrawOp::Image {
-                            node: child,
-                            image_id: ImageId(tree.payload(child)),
-                        });
-                    }
-                    NodeKind::Video => {
-                        out.push(DrawOp::Video {
-                            node: child,
-                            video_id: VideoId(tree.payload(child)),
-                        });
-                    }
-                    NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout => {
-                        out.push(DrawOp::Scripted {
-                            node: child,
-                            script_id: ScriptId(tree.payload(child)),
-                        });
-                    }
-                    NodeKind::ShaderDrawable => {
-                        out.push(DrawOp::Shader {
-                            node: child,
-                            shader_id: ShaderId(tree.payload(child)),
-                        });
-                    }
-                    NodeKind::Model3d => {
-                        out.push(DrawOp::Model3d {
-                            node: child,
-                            model_id: Model3dId(tree.payload(child)),
-                        });
-                    }
-                    NodeKind::Scene3d => {
-                        out.push(DrawOp::Scene3d {
-                            node: child,
-                            scene3d_id: Scene3dId(tree.payload(child)),
-                        });
-                    }
-                    _ => {}
-                }
-                // Skip leaf/metadata subtrees whose children don't emit independent draw ops.
-                if !matches!(
-                    kind,
-                    NodeKind::CssStyle
-                        | NodeKind::LayoutStyle
-                        | NodeKind::LayoutParticipant
-                        | NodeKind::Path
-                        | NodeKind::Paint
-                        | NodeKind::PaintColor
-                        | NodeKind::Gradient
-                        | NodeKind::GradientStop
-                        | NodeKind::Feather
-                        | NodeKind::TrimPath
-                        | NodeKind::DashPath
-                        | NodeKind::Dash
-                        | NodeKind::BoxBorder
-                        | NodeKind::BoxShadow
-                        | NodeKind::BoxGradient
-                        | NodeKind::Clip
-                        | NodeKind::Text
-                        | NodeKind::TextInput
-                        | NodeKind::TextInputText
-                        | NodeKind::TextInputCursor
-                        | NodeKind::TextInputSelection
-                        | NodeKind::TextStyle
-                        | NodeKind::TextRun
-                        | NodeKind::TextStyleAxis
-                        | NodeKind::TextStyleFeature
-                        | NodeKind::TextDecoration
-                        | NodeKind::TextCssText
-                        | NodeKind::TextModifierGroup
-                        | NodeKind::TextModifierRange
-                        | NodeKind::Image
-                        | NodeKind::Video
-                        | NodeKind::ScrollConstraint
-                        | NodeKind::ScrollPhysics
-                        | NodeKind::DraggableConstraint
-                        | NodeKind::SemanticData
-                        | NodeKind::FocusData
-                        | NodeKind::ComponentOrigin
-                        | NodeKind::ScriptInput
-                        | NodeKind::ShaderDrawable
-                        | NodeKind::ShaderEffect
-                        | NodeKind::ShaderPaint
-                        | NodeKind::ShaderInput
-                        | NodeKind::ShaderPass
-                        | NodeKind::Model3d
-                        | NodeKind::Scene3d
-                        | NodeKind::Scene3dEventSlot
-                        | NodeKind::PropertyTransition
-                        | NodeKind::LiveStep
-                        | NodeKind::LiveStepUnit
-                        | NodeKind::LiveFlight
-                        | NodeKind::Skin
-                        | NodeKind::Tendon
-                        | NodeKind::Weight
-                        | NodeKind::Constraint
-                        | NodeKind::PathVertex
-                ) {
-                    if child_effects.is_empty() {
-                        collect_subtree_ops(
-                            tree,
-                            layout,
-                            flights,
-                            shaders,
-                            ctxs,
-                            owner_to_clips,
-                            clips,
-                            child,
-                            current_ctx,
-                            out,
-                            neg_ctxs,
-                            pos_ctxs,
-                        );
+                    let shape_clips = if owner_to_clips.is_empty() {
+                        0
                     } else {
-                        // Keep positioned descendants of an active effect owner inside the effect capture.
-                        let mut local_neg = Vec::new();
-                        let mut local_pos = Vec::new();
-                        let mut local_flow = Vec::new();
-                        collect_subtree_ops(
-                            tree,
-                            layout,
-                            flights,
-                            shaders,
-                            ctxs,
-                            owner_to_clips,
-                            clips,
-                            child,
-                            current_ctx,
-                            &mut local_flow,
-                            &mut local_neg,
-                            &mut local_pos,
-                        );
-                        local_neg.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-                        local_pos.sort_by(|a, b| {
-                            a.0.cmp(&b.0)
-                                .then(a.1.cmp(&b.1))
-                                .then(a.2.total_cmp(&b.2))
-                                .then(a.3.cmp(&b.3))
-                        });
-                        for &(_, _, cid) in &local_neg {
-                            out.push(DrawOp::ChildCtx(cid));
+                        push_node_shape_clips(owner_to_clips, clips, tree, child, out)
+                    };
+                    match kind {
+                        NodeKind::Shape => {
+                            out.push(DrawOp::Shape {
+                                node: child,
+                                shape_id: ShapeId(tree.payload(child)),
+                            });
                         }
-                        out.extend_from_slice(&local_flow);
-                        for &(_, _, _, _, cid) in &local_pos {
-                            out.push(DrawOp::ChildCtx(cid));
+                        NodeKind::Text => {
+                            out.push(DrawOp::Text {
+                                node: child,
+                                text_id: TextId(tree.payload(child)),
+                            });
+                        }
+                        NodeKind::TextInput => {
+                            out.push(DrawOp::TextInput {
+                                node: child,
+                                text_input_id: TextInputId(tree.payload(child)),
+                            });
+                        }
+                        NodeKind::Image => {
+                            out.push(DrawOp::Image {
+                                node: child,
+                                image_id: ImageId(tree.payload(child)),
+                            });
+                        }
+                        NodeKind::Video => {
+                            out.push(DrawOp::Video {
+                                node: child,
+                                video_id: VideoId(tree.payload(child)),
+                            });
+                        }
+                        NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout => {
+                            out.push(DrawOp::Scripted {
+                                node: child,
+                                script_id: ScriptId(tree.payload(child)),
+                            });
+                        }
+                        NodeKind::ShaderDrawable => {
+                            out.push(DrawOp::Shader {
+                                node: child,
+                                shader_id: ShaderId(tree.payload(child)),
+                            });
+                        }
+                        NodeKind::Model3d => {
+                            out.push(DrawOp::Model3d {
+                                node: child,
+                                model_id: Model3dId(tree.payload(child)),
+                            });
+                        }
+                        NodeKind::Scene3d => {
+                            out.push(DrawOp::Scene3d {
+                                node: child,
+                                scene3d_id: Scene3dId(tree.payload(child)),
+                            });
+                        }
+                        _ => {}
+                    }
+                    // Skip leaf/metadata subtrees whose children don't emit independent draw ops.
+                    if !is_leaf_draw_kind(kind) {
+                        if child_effects.is_empty() {
+                            collect_subtree_ops(
+                                tree,
+                                layout,
+                                flights,
+                                shaders,
+                                ctxs,
+                                owner_to_clips,
+                                clips,
+                                plan,
+                                child,
+                                current_ctx,
+                                out,
+                                neg_ctxs,
+                                pos_ctxs,
+                            );
+                        } else {
+                            // Keep positioned descendants of an active effect owner inside the effect capture.
+                            let mut local_neg = Vec::new();
+                            let mut local_pos = Vec::new();
+                            let mut local_flow = Vec::new();
+                            collect_subtree_ops(
+                                tree,
+                                layout,
+                                flights,
+                                shaders,
+                                ctxs,
+                                owner_to_clips,
+                                clips,
+                                plan,
+                                child,
+                                current_ctx,
+                                &mut local_flow,
+                                &mut local_neg,
+                                &mut local_pos,
+                            );
+                            local_neg.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                            local_pos.sort_by(|a, b| {
+                                a.0.cmp(&b.0)
+                                    .then(a.1.cmp(&b.1))
+                                    .then(a.2.total_cmp(&b.2))
+                                    .then(a.3.cmp(&b.3))
+                            });
+                            for &(_, _, cid) in &local_neg {
+                                out.push(DrawOp::ChildCtx(cid));
+                            }
+                            out.extend_from_slice(&local_flow);
+                            for &(_, _, _, _, cid) in &local_pos {
+                                out.push(DrawOp::ChildCtx(cid));
+                            }
                         }
                     }
+                    for _ in 0..shape_clips {
+                        out.push(DrawOp::PopClip);
+                    }
+                    if pushed_clip {
+                        out.push(DrawOp::PopClip);
+                    }
+                    for &shader_id in &child_effects {
+                        out.push(DrawOp::PopShaderEffect {
+                            node: child,
+                            shader_id,
+                        });
+                    }
                 }
-                for _ in 0..shape_clips {
-                    out.push(DrawOp::PopClip);
+                for &el in plan.at_or_after(child) {
+                    out.push(DrawOp::LiftedFlight(el));
                 }
-                if pushed_clip {
-                    out.push(DrawOp::PopClip);
-                }
-                for &shader_id in &child_effects {
-                    out.push(DrawOp::PopShaderEffect {
-                        node: child,
-                        shader_id,
-                    });
+                for &el in plan.end_of_container(child) {
+                    out.push(DrawOp::LiftedFlight(el));
                 }
             }
         }
@@ -3019,10 +3697,74 @@ fn collect_subtree_ops(
     }
 }
 
+fn is_leaf_draw_kind(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::CssStyle
+            | NodeKind::LayoutStyle
+            | NodeKind::LayoutParticipant
+            | NodeKind::Path
+            | NodeKind::Paint
+            | NodeKind::PaintColor
+            | NodeKind::Gradient
+            | NodeKind::GradientStop
+            | NodeKind::Feather
+            | NodeKind::TrimPath
+            | NodeKind::DashPath
+            | NodeKind::Dash
+            | NodeKind::BoxBorder
+            | NodeKind::BoxShadow
+            | NodeKind::BoxGradient
+            | NodeKind::Clip
+            | NodeKind::Text
+            | NodeKind::TextInput
+            | NodeKind::TextInputText
+            | NodeKind::TextInputCursor
+            | NodeKind::TextInputSelection
+            | NodeKind::TextStyle
+            | NodeKind::TextRun
+            | NodeKind::TextStyleAxis
+            | NodeKind::TextStyleFeature
+            | NodeKind::TextDecoration
+            | NodeKind::TextCssText
+            | NodeKind::TextModifierGroup
+            | NodeKind::TextModifierRange
+            | NodeKind::Image
+            | NodeKind::Video
+            | NodeKind::ScrollConstraint
+            | NodeKind::ScrollPhysics
+            | NodeKind::DraggableConstraint
+            | NodeKind::SemanticData
+            | NodeKind::FocusData
+            | NodeKind::ComponentOrigin
+            | NodeKind::ScriptInput
+            | NodeKind::ShaderDrawable
+            | NodeKind::ShaderEffect
+            | NodeKind::ShaderPaint
+            | NodeKind::ShaderInput
+            | NodeKind::ShaderPass
+            | NodeKind::Model3d
+            | NodeKind::Scene3d
+            | NodeKind::Scene3dEventSlot
+            | NodeKind::PropertyTransition
+            | NodeKind::LiveStep
+            | NodeKind::LiveStepUnit
+            | NodeKind::LiveFlight
+            | NodeKind::Skin
+            | NodeKind::Tendon
+            | NodeKind::Weight
+            | NodeKind::Constraint
+            | NodeKind::PathVertex
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_lifted_node_ops(
     tree: &TreeTable,
     layout: &LayoutTable,
+    flights: &FlightTable,
     shaders: &ShaderTable,
+    ctxs: &[StackingCtx],
     owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
     node: NodeIdx,
@@ -3039,6 +3781,7 @@ fn collect_lifted_node_ops(
     let kind = tree.kind(node);
     let pushed_clip = kind == NodeKind::Box
         && (flags.contains(NodeFlags::CLIPS)
+            || flags.contains(NodeFlags::CLIPS_OVERFLOW)
             || layout.box_clips_overflow(BoxId(tree.payload(node))));
     if kind == NodeKind::Box {
         let box_id = BoxId(tree.payload(node));
@@ -3055,7 +3798,11 @@ fn collect_lifted_node_ops(
             box_id: BoxId(tree.payload(node)),
         });
     }
-    let shape_clips = push_node_shape_clips(owner_to_clips, clips, tree, node, out);
+    let shape_clips = if owner_to_clips.is_empty() {
+        0
+    } else {
+        push_node_shape_clips(owner_to_clips, clips, tree, node, out)
+    };
     match kind {
         NodeKind::Shape => {
             out.push(DrawOp::Shape {
@@ -3113,10 +3860,40 @@ fn collect_lifted_node_ops(
         }
         _ => {}
     }
-    let mut child = tree.first_child(node);
-    while child.is_some() {
-        collect_lifted_node_ops(tree, layout, shaders, owner_to_clips, clips, child, out);
-        child = tree.next_sibling(child);
+    if !is_leaf_draw_kind(kind) {
+        let mut neg_ctxs = Vec::new();
+        let mut pos_ctxs = Vec::new();
+        let mut flow = Vec::new();
+        let empty_plan = LiftedFlightPlan::default();
+        collect_subtree_ops(
+            tree,
+            layout,
+            flights,
+            shaders,
+            ctxs,
+            owner_to_clips,
+            clips,
+            &empty_plan,
+            node,
+            tree.stacking_ctx(node),
+            &mut flow,
+            &mut neg_ctxs,
+            &mut pos_ctxs,
+        );
+        neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        pos_ctxs.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.total_cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+        });
+        for &(_, _, cid) in &neg_ctxs {
+            out.push(DrawOp::ChildCtx(cid));
+        }
+        out.extend_from_slice(&flow);
+        for &(_, _, _, _, cid) in &pos_ctxs {
+            out.push(DrawOp::ChildCtx(cid));
+        }
     }
     for _ in 0..shape_clips {
         out.push(DrawOp::PopClip);
