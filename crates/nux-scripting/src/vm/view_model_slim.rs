@@ -11,12 +11,15 @@ use std::rc::Rc;
 use crate::gpu_canvas::GpuCanvasContextBindings;
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Error, Lua, Result, Table, reborrow_loan, with_lent_lua_result};
-use nux_runtime::{ScriptViewModel, ScriptedContextSource};
+use nux_runtime::{ScriptValue, ScriptViewModel, ScriptedContextSource};
 
 use super::userdata_tags::{
-    self, HostFn, borrow_tagged, check_tagged_userdata, from_vm_arg, get_string_arg,
-    install_method_table_tag, table_get_lent,
+    self, HostFn, borrow_tagged, check_tagged_userdata, from_vm_arg, get_optional_string_arg,
+    get_string_arg, install_method_table_tag, table_get_lent,
 };
+
+const MAX_CONTEXT_EMITTED_EVENTS: usize = 256;
+const MAX_CONTEXT_EMITTED_EVENT_BYTES: usize = 64 * 1024;
 
 struct ContextTagInstalled;
 
@@ -41,6 +44,9 @@ fn ensure_context_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
             ("gpuTarget", context_gpu_target),
             ("features", context_features),
             ("shader", context_shader),
+            ("emit", context_emit),
+            ("setCursor", context_set_cursor),
+            ("size", context_size),
         ],
         &[("__namecall", context_namecall)],
     )?;
@@ -105,6 +111,9 @@ pub(super) struct ScriptedContext {
     alive: Rc<Cell<bool>>,
     source: Rc<RefCell<Option<ScriptedContextSource>>>,
     mark_needs_update_requested: Rc<Cell<bool>>,
+    emitted_events: Rc<RefCell<Vec<(String, ScriptValue)>>>,
+    pending_cursor: Rc<RefCell<Option<Option<String>>>>,
+    logical_size: Rc<Cell<(f32, f32)>>,
     gpu_canvas: Option<GpuCanvasContextBindings>,
     listener_owner: ScriptedPropertyListenerOwner,
 }
@@ -142,6 +151,9 @@ impl ScriptedContext {
             alive,
             source: Rc::new(RefCell::new(None)),
             mark_needs_update_requested: Rc::new(Cell::new(false)),
+            emitted_events: Rc::new(RefCell::new(Vec::new())),
+            pending_cursor: Rc::new(RefCell::new(None)),
+            logical_size: Rc::new(Cell::new((0.0, 0.0))),
             gpu_canvas,
             listener_owner: ScriptedPropertyListenerOwner,
         }
@@ -177,6 +189,18 @@ impl ScriptedContext {
 
     pub(super) fn mark_needs_update_requested(&self) -> Rc<Cell<bool>> {
         Rc::clone(&self.mark_needs_update_requested)
+    }
+
+    pub(super) fn emitted_events(&self) -> Rc<RefCell<Vec<(String, ScriptValue)>>> {
+        Rc::clone(&self.emitted_events)
+    }
+
+    pub(super) fn pending_cursor(&self) -> Rc<RefCell<Option<Option<String>>>> {
+        Rc::clone(&self.pending_cursor)
+    }
+
+    pub(super) fn logical_size(&self) -> Rc<Cell<(f32, f32)>> {
+        Rc::clone(&self.logical_size)
     }
 
     pub(super) fn source(&self) -> Rc<RefCell<Option<ScriptedContextSource>>> {
@@ -226,6 +250,9 @@ fn context_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         b"gpuTarget" => context_gpu_target(ctx),
         b"features" => context_features(ctx),
         b"shader" => context_shader(ctx),
+        b"emit" => context_emit(ctx),
+        b"setCursor" => context_set_cursor(ctx),
+        b"size" => context_size(ctx),
         _ => Err(HostError::new(format!(
             "attempt to call missing method '{}' of Context",
             String::from_utf8_lossy(&method)
@@ -468,6 +495,97 @@ fn context_shader(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
         ctx.push(value)?;
     }
     Ok(count)
+}
+
+fn context_emit(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let name = get_string_arg(ctx, 2)?;
+    if name.is_empty() {
+        return Err(Error::runtime("Context:emit() event name cannot be empty").into_host());
+    }
+    let payload = if ctx.top() < 3 {
+        ScriptValue::Nil
+    } else {
+        match ctx.value(3)? {
+            vm::Value::Nil => ScriptValue::Nil,
+            vm::Value::Number(n) => {
+                if !n.is_finite() {
+                    return Err(
+                        Error::runtime("Context:emit() numeric payload must be finite").into_host(),
+                    );
+                }
+                ScriptValue::Number(n)
+            }
+            vm::Value::Boolean(b) => ScriptValue::Bool(b),
+            val @ vm::Value::String(_) => {
+                let s = from_vm_arg::<String>(ctx, val)?;
+                ScriptValue::String(s)
+            }
+            _ => {
+                return Err(Error::runtime(
+                    "Context:emit() payload must be nil, number, boolean, or string",
+                )
+                .into_host());
+            }
+        }
+    };
+    let emitted = {
+        let this = borrow_tagged(&cell, "Context")?;
+        this.require_live("emit").map_err(Error::into_host)?;
+        Rc::clone(&this.emitted_events)
+    };
+    let mut queue = crate::SafeRefCell::safe_borrow_mut(&*emitted).map_err(Error::into_host)?;
+    let payload_bytes = match &payload {
+        ScriptValue::String(s) => s.len(),
+        _ => 0,
+    };
+    let current_bytes: usize = queue
+        .iter()
+        .map(|(n, v)| {
+            n.len().saturating_add(match v {
+                ScriptValue::String(s) => s.len(),
+                _ => 0,
+            })
+        })
+        .sum();
+    if queue.len() >= MAX_CONTEXT_EMITTED_EVENTS
+        || current_bytes
+            .saturating_add(name.len())
+            .saturating_add(payload_bytes)
+            > MAX_CONTEXT_EMITTED_EVENT_BYTES
+    {
+        return Err(Error::runtime("Context:emit() event queue limit exceeded").into_host());
+    }
+    queue.push((name, payload));
+    Ok(0)
+}
+
+fn context_set_cursor(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let cursor = if ctx.top() < 2 {
+        None
+    } else {
+        get_optional_string_arg(ctx, 2)?.filter(|s| !s.is_empty() && s != "auto")
+    };
+    let pending = {
+        let this = borrow_tagged(&cell, "Context")?;
+        this.require_live("setCursor").map_err(Error::into_host)?;
+        Rc::clone(&this.pending_cursor)
+    };
+    *crate::SafeRefCell::safe_borrow_mut(&*pending).map_err(Error::into_host)? = Some(cursor);
+    Ok(0)
+}
+
+fn context_size(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let (w, h) = {
+        let this = borrow_tagged(&cell, "Context")?;
+        this.require_live("size").map_err(Error::into_host)?;
+        this.logical_size.get()
+    };
+    ctx.push(f64::from(w))?;
+    ctx.push(f64::from(h))?;
+    Ok(2)
 }
 
 pub(super) fn create_scripted_view_model(_lua: &Lua, _model: ScriptViewModel) -> Result<Table> {

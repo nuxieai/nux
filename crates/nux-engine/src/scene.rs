@@ -64,6 +64,9 @@ pub const TYPE_ARTBOARD: u16 = 1;
 /// Schema type key for `LayoutComponent`.
 pub const TYPE_LAYOUT_COMPONENT: u16 = 409;
 
+/// High-bit tag distinguishing 2D script event slot payloads from `<scene3d>` event slot payloads.
+const SCRIPT_EVENT_SLOT_TAG: u32 = 0x8000_0000;
+
 /// Schema property keys handled directly by Stage 0 core tables.
 pub const PROP_PARENT_ID: u16 = 5;
 pub const PROP_LAYOUT_WIDTH: u16 = 7;
@@ -729,6 +732,8 @@ pub struct Scene {
     pending_hover_changed: bool,
     active_cursor: crate::layout::CursorStyle,
     script_cursor_override: Option<crate::layout::CursorStyle>,
+    script_cursor_owner: Option<NodeIdx>,
+    last_hover_hit: Option<NodeIdx>,
     /// Interactive `<canvas>` overlays that declined `pointerDown` for a given
     /// `pointer_id`, suppressed from blocking press-release hit-tests until up/cancel.
     declined_script_overlays: FastMap<i32, Vec<NodeIdx>>,
@@ -867,6 +872,8 @@ impl Scene {
             pending_hover_changed: false,
             active_cursor: crate::layout::CursorStyle::Default,
             script_cursor_override: None,
+            script_cursor_owner: None,
+            last_hover_hit: None,
             declined_script_overlays: FastMap::default(),
         }
     }
@@ -1070,11 +1077,13 @@ impl Scene {
     }
 
     /// Update the active display pixel ratio (artboard-to-surface scale) for
-    /// high-DPI offscreen rendering in `<scene3d>` and pixel-aligned scroll
-    /// presentation. Returns `true` when `<scene3d>` changed.
+    /// high-DPI offscreen rendering in `<scene3d>` / `<canvas>` and pixel-aligned scroll
+    /// presentation. Returns `true` when `<scene3d>` or `<canvas>` changed.
     pub fn set_pixel_ratio(&mut self, pixel_ratio: f32) -> bool {
         self.scrolls.set_pixel_scale(pixel_ratio);
-        if self.scene3d.set_pixel_ratio(pixel_ratio) {
+        let scene3d_changed = self.scene3d.set_pixel_ratio(pixel_ratio);
+        let scripts_changed = self.scripts.set_pixel_ratio(pixel_ratio);
+        if scene3d_changed || scripts_changed {
             self.revision = self.revision.saturating_add(1);
             true
         } else {
@@ -1265,10 +1274,10 @@ impl Scene {
     }
 
     /// Instantiate any pending `<canvas>` or `<scene3d>` controllers whose assets
-    /// have now been synchronized, solving layout first when a `<scene3d>` is ready
+    /// have now been synchronized, solving layout first when a `<scene3d>` or `<canvas>` is ready
     /// so `factory`, `init`, and the initial `update` observe resolved dimensions.
     pub(crate) fn instantiate_pending_scripts(&mut self) {
-        self.scripts.instantiate_pending();
+        self.instantiate_pending_canvas_scripts_with_layout();
         let has_interactive_script = self.scripts.sync_interactive_flags(&mut self.tree);
         let instantiated_scene3d = self.instantiate_pending_scene3d_with_layout();
         if instantiated_scene3d > 0 {
@@ -1276,6 +1285,43 @@ impl Scene {
         } else if has_interactive_script {
             self.resolve_layout_and_transforms();
         }
+        self.sync_script_drawable_sizes();
+    }
+
+    fn instantiate_pending_canvas_scripts_with_layout(&mut self) {
+        self.scripts.instantiate_pending_non_drawables();
+        if self.scripts.has_pending_instantiation(&self.tree) {
+            self.resolve_layout_and_transforms();
+            for (sid, snode) in self.scripts.pending_instantiation_nodes(&self.tree) {
+                let (w, h) = self.scene3d_node_size(snode);
+                self.scripts.sync_initial_size(sid, w, h);
+            }
+        }
+        self.scripts.instantiate_pending();
+        self.drain_scene3d_events_ordered();
+    }
+
+    fn sync_script_drawable_sizes(&mut self) -> bool {
+        let mut any_resized = false;
+        for (sid, snode) in self.scripts.alive_drawable_nodes() {
+            if !self.tree.is_idx_alive(snode)
+                || self.tree.any_in_ancestry_has_flag(
+                    snode,
+                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+                )
+            {
+                continue;
+            }
+            let (w, h) = self.scene3d_node_size(snode);
+            if self.scripts.notify_resize_with_pixel_ratio(sid, w, h) {
+                any_resized = true;
+            }
+        }
+        if any_resized {
+            self.drain_scene3d_events_ordered();
+            self.revision = self.revision.saturating_add(1);
+        }
+        any_resized
     }
 
     fn resolve_layout_and_transforms(&mut self) {
@@ -3077,6 +3123,7 @@ impl Scene {
             }
             self.drain_scene3d_events_ordered();
         }
+        self.sync_script_drawable_sizes();
     }
 
     fn dispatch_uncaptured_script_pointer(
@@ -3137,6 +3184,7 @@ impl Scene {
         if !declined.is_empty() {
             self.set_overlay_interactive_flags(&declined, true);
         }
+        self.drain_scene3d_events_ordered();
         captured
     }
 
@@ -3201,6 +3249,7 @@ impl Scene {
                     local.x,
                     local.y,
                 );
+                self.drain_scene3d_events_ordered();
                 if dispatch.dirtied {
                     self.revision = self.revision.saturating_add(1);
                 }
@@ -3324,6 +3373,8 @@ impl Scene {
             self.place_text_input_caret_at_world_pos(ti_node, world_pos);
             self.revision = self.revision.saturating_add(1);
         }
+        self.last_hover_hit = outcome.hit;
+        self.clear_stale_script_cursor(outcome.hit);
         let hover_visual_changed = self.layout.set_hovered_chain(&self.tree, outcome.hit);
         if hover_visual_changed {
             self.pending_hover_changed = true;
@@ -3364,6 +3415,7 @@ impl Scene {
             self.revision = self.revision.saturating_add(1);
         }
         if self.scripts.release_sleeping_captures(&self.tree) {
+            self.drain_scene3d_events_ordered();
             self.revision = self.revision.saturating_add(1);
         }
         // Route captured `<scene3d>` / `<canvas>` pointers exclusively so they
@@ -3397,6 +3449,7 @@ impl Scene {
                 y,
                 |n| transforms.world(n),
             );
+            self.drain_scene3d_events_ordered();
             if dispatch.dirtied {
                 self.revision = self.revision.saturating_add(1);
             }
@@ -3468,6 +3521,8 @@ impl Scene {
                 .cancel_latched_scroll_and_drag_for_pointer(&mut self.scrolls, pointer_id);
             outcome.script_captured = Some(cap_node);
         }
+        self.last_hover_hit = outcome.hit;
+        self.clear_stale_script_cursor(outcome.hit);
         let hover_visual_changed = self.layout.set_hovered_chain(&self.tree, outcome.hit);
         if hover_visual_changed {
             self.pending_hover_changed = true;
@@ -3491,13 +3546,25 @@ impl Scene {
     /// Clear desktop hover state and reset active cursor when the pointer leaves the surface.
     pub fn pointer_leave_with_id(&mut self, _pointer_id: i32) -> bool {
         let visual_changed = self.layout.set_hovered_chain(&self.tree, None);
+        self.last_hover_hit = None;
         self.script_cursor_override = None;
+        self.script_cursor_owner = None;
         self.active_cursor = crate::layout::CursorStyle::Default;
         if visual_changed {
             self.pending_hover_changed = true;
             self.revision = self.revision.saturating_add(1);
         }
         visual_changed
+    }
+
+    fn clear_stale_script_cursor(&mut self, hit: Option<NodeIdx>) {
+        if let Some(owner) = self.script_cursor_owner
+            && hit != Some(owner)
+            && !self.scripts.is_node_captured(owner)
+        {
+            self.script_cursor_override = None;
+            self.script_cursor_owner = None;
+        }
     }
 
     /// Active desktop pointer cursor resolved from the hovered box chain or active script.
@@ -3510,8 +3577,14 @@ impl Scene {
     #[inline]
     pub fn set_script_cursor_override(&mut self, cursor: Option<crate::layout::CursorStyle>) {
         self.script_cursor_override = cursor;
-        if let Some(c) = cursor {
-            self.active_cursor = c;
+        match cursor {
+            Some(c) => {
+                self.active_cursor = c;
+            }
+            None => {
+                self.script_cursor_owner = None;
+                self.active_cursor = self.layout.effective_cursor(&self.tree, self.last_hover_hit);
+            }
         }
     }
 
@@ -3547,6 +3620,7 @@ impl Scene {
             self.revision = self.revision.saturating_add(1);
         }
         if self.scripts.release_sleeping_captures(&self.tree) {
+            self.drain_scene3d_events_ordered();
             self.revision = self.revision.saturating_add(1);
         }
         if self.scene3d.is_captured_pointer(pointer_id) {
@@ -3602,6 +3676,7 @@ impl Scene {
                 y,
                 |n| transforms.world(n),
             );
+            self.drain_scene3d_events_ordered();
             if dispatch.dirtied {
                 self.revision = self.revision.saturating_add(1);
             }
@@ -3610,6 +3685,12 @@ impl Scene {
             }
             self.scene3d.clear_pointer_history(pointer_id);
             self.scripts.clear_pointer_history(pointer_id);
+            let hover_hit = self.hit_test(x, y);
+            self.last_hover_hit = hover_hit;
+            self.clear_stale_script_cursor(hover_hit);
+            if self.script_cursor_override.is_none() {
+                self.active_cursor = self.layout.effective_cursor(&self.tree, hover_hit);
+            }
             return outcome;
         }
         if self.models.is_orbit_pointer(pointer_id) {
@@ -3681,6 +3762,8 @@ impl Scene {
         {
             outcome.script_captured = Some(cap_node);
         }
+        self.last_hover_hit = outcome.hit;
+        self.clear_stale_script_cursor(outcome.hit);
         let hover_visual_changed = self.layout.set_hovered_chain(&self.tree, outcome.hit);
         if hover_visual_changed {
             self.pending_hover_changed = true;
@@ -3770,6 +3853,7 @@ impl Scene {
             self.revision = self.revision.saturating_add(1);
         }
         if self.scripts.release_sleeping_captures(&self.tree) {
+            self.drain_scene3d_events_ordered();
             self.revision = self.revision.saturating_add(1);
         }
         let was_script_captured = self.scene3d.is_captured_pointer(pointer_id)
@@ -3822,6 +3906,7 @@ impl Scene {
                 let (consumed, dirtied) = self
                     .scripts
                     .dispatch_wheel_for_node(sid, local.x, local.y, dx, dy);
+                self.drain_scene3d_events_ordered();
                 if dirtied || consumed {
                     self.revision = self.revision.saturating_add(1);
                 }
@@ -3923,7 +4008,24 @@ impl Scene {
         use crate::scene3d::{
             MAX_PENDING_SCENE3D_EVENTS, MAX_SCENE3D_PENDING_EVENT_BYTES, script_event_bytes,
         };
-        for mut ev in self.scene3d.take_pending_events() {
+        if let Some((owner_node, cursor_opt)) = self.scripts.take_cursor_override() {
+            match cursor_opt {
+                Some(c) => {
+                    self.script_cursor_owner = Some(owner_node);
+                    self.script_cursor_override = Some(c);
+                    self.active_cursor = c;
+                }
+                None => {
+                    self.script_cursor_owner = None;
+                    self.script_cursor_override = None;
+                    self.active_cursor =
+                        self.layout.effective_cursor(&self.tree, self.last_hover_hit);
+                }
+            }
+        }
+        let mut combined = self.scene3d.take_pending_events();
+        combined.extend(self.scripts.take_pending_events());
+        for mut ev in combined {
             let ev_bytes = script_event_bytes(&ev.name, &ev.payload);
             if self.pending_script_event_count >= MAX_PENDING_SCENE3D_EVENTS
                 || self.pending_script_event_bytes.saturating_add(ev_bytes)
@@ -5726,12 +5828,13 @@ impl Scene {
         let (create_count, box_count) = self.validate_stream(&stream)?;
         let receipt = self.apply_validated_stream(&stream, create_count, box_count);
         self.scene3d.advance_batch_seq();
-        self.scripts.instantiate_pending();
+        self.instantiate_pending_canvas_scripts_with_layout();
         let has_interactive_script = self.scripts.sync_interactive_flags(&mut self.tree);
         let instantiated_scene3d = self.instantiate_pending_scene3d_with_layout();
         if has_interactive_script && instantiated_scene3d == 0 {
             self.resolve_layout_and_transforms();
         }
+        self.sync_script_drawable_sizes();
         self.videos.flush_script_video_commands();
         Ok(receipt)
     }
@@ -5780,6 +5883,7 @@ impl Scene {
         );
         self.keep_focused_text_input_caret_in_view();
         if self.scripts.release_sleeping_captures(&self.tree) {
+            self.drain_scene3d_events_ordered();
             self.revision = self.revision.saturating_add(1);
         }
         if !self.scene3d.is_empty() {
@@ -5805,15 +5909,17 @@ impl Scene {
             self.scrolls
                 .sync_and_advance(dt, &mut self.tree, &self.layout, &mut self.transforms);
         let video = self.videos.advance(dt, &self.tree);
-        self.scripts.instantiate_pending();
+        self.instantiate_pending_canvas_scripts_with_layout();
         self.scripts.sync_interactive_flags(&mut self.tree);
         if self.scene3d.instantiate_pending(&self.tree) > 0 {
             self.revision = self.revision.saturating_add(1);
         }
-        // Record any Scene3D events emitted during pointer/wheel/init/resize
+        self.sync_script_drawable_sizes();
+        // Record any Scene3D/canvas events emitted during pointer/wheel/init/resize
         // BEFORE motions advance so ordered reports preserve chronological order.
         self.drain_scene3d_events_ordered();
         let script = self.scripts.advance(dt, &self.tree);
+        self.drain_scene3d_events_ordered();
         let mut shader = self.shaders.advance(dt, self.reduce_motion, &self.tree);
         let mut model3d = self.models.advance(dt, &self.tree);
         if shader.ticked > 0
@@ -6096,6 +6202,7 @@ impl Scene {
                 }
             }
         }
+        self.sync_script_drawable_sizes();
         // Barriers 3 & 4 (Pose + Settle): sample awake flight endpoints and propagate lifted poses.
         if self.flights.has_active() {
             let lift_changed = self.flights.apply_pose_and_settle(
@@ -6346,10 +6453,17 @@ impl Scene {
                             reason: "3D model and material inputs require a Scene3d parent",
                         }));
                     }
-                    if node_kind == NodeKind::Scene3dEventSlot && parent_kind != NodeKind::Scene3d {
+                    if node_kind == NodeKind::Scene3dEventSlot
+                        && !matches!(
+                            parent_kind,
+                            NodeKind::Scene3d
+                                | NodeKind::ScriptedDrawable
+                                | NodeKind::ScriptedLayout
+                        )
+                    {
                         return Err(err(BatchProblem::RefusedKind {
                             kind,
-                            reason: "Scene3dEventSlot requires a Scene3d parent",
+                            reason: "Scene3dEventSlot requires a Scene3d or script parent",
                         }));
                     }
                     if node_kind.is_layout_box() {
@@ -7093,7 +7207,11 @@ impl Scene {
                                 NodeKind::ScriptedInterpolator => ScriptProtocol::Interpolator,
                                 _ => ScriptProtocol::Drawable,
                             };
-                            let script_id = self.scripts.alloc_script(node_id.idx, protocol);
+                            let script_id = self.scripts.alloc_script_with_object(
+                                node_id.idx,
+                                Some(ObjectRef::Id(id)),
+                                protocol,
+                            );
                             self.tree.set_payload(node_id.idx, script_id.0);
                             if node_kind == NodeKind::ScriptedLayout {
                                 self.layout.alloc_leaf(node_id.idx);
@@ -7238,10 +7356,19 @@ impl Scene {
                             self.tree.set_payload(node_id.idx, sid.0);
                         }
                         NodeKind::Scene3dEventSlot => {
-                            if self.tree.kind(parent_idx) == NodeKind::Scene3d {
+                            let parent_kind = self.tree.kind(parent_idx);
+                            if parent_kind == NodeKind::Scene3d {
                                 let owner = Scene3dId(self.tree.payload(parent_idx));
                                 let slot_id = self.scene3d.alloc_event_slot(owner);
                                 self.tree.set_payload(node_id.idx, slot_id);
+                            } else if matches!(
+                                parent_kind,
+                                NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout
+                            ) {
+                                let owner = ScriptId(self.tree.payload(parent_idx));
+                                let slot_id = self.scripts.alloc_event_slot(owner);
+                                self.tree
+                                    .set_payload(node_id.idx, SCRIPT_EVENT_SLOT_TAG | slot_id);
                             } else {
                                 self.tree.set_payload(node_id.idx, u32::MAX);
                             }
@@ -7797,6 +7924,36 @@ impl Scene {
                     }
                     self.scripts
                         .retire_script(ScriptId(self.tree.payload(r_idx)));
+                    if self.script_cursor_owner == Some(r_idx) {
+                        self.script_cursor_owner = None;
+                        self.script_cursor_override = None;
+                        self.active_cursor =
+                            self.layout.effective_cursor(&self.tree, self.last_hover_hit);
+                    }
+                    if self.pending_script_event_count > 0 {
+                        let before = self.pending_ordered_reports.len();
+                        self.pending_ordered_reports.retain(|rep| {
+                            !matches!(
+                                rep,
+                                crate::player::EngineOrderedReport::ScriptEvent(ev)
+                                    if ev.node == r_idx
+                            )
+                        });
+                        if self.pending_ordered_reports.len() != before {
+                            let mut count = 0usize;
+                            let mut bytes = 0usize;
+                            for rep in &self.pending_ordered_reports {
+                                if let crate::player::EngineOrderedReport::ScriptEvent(ev) = rep {
+                                    count += 1;
+                                    bytes = bytes.saturating_add(
+                                        crate::scene3d::script_event_bytes(&ev.name, &ev.payload),
+                                    );
+                                }
+                            }
+                            self.pending_script_event_count = count;
+                            self.pending_script_event_bytes = bytes;
+                        }
+                    }
                 }
                 NodeKind::ScriptInput => {
                     let slot_id = self.tree.payload(r_idx);
@@ -7894,7 +8051,12 @@ impl Scene {
                 NodeKind::Scene3dEventSlot => {
                     let slot_id = self.tree.payload(r_idx);
                     if slot_id != u32::MAX {
-                        self.scene3d.retire_event_slot(slot_id);
+                        if (slot_id & SCRIPT_EVENT_SLOT_TAG) != 0 {
+                            self.scripts
+                                .retire_event_slot(slot_id & !SCRIPT_EVENT_SLOT_TAG);
+                        } else {
+                            self.scene3d.retire_event_slot(slot_id);
+                        }
                     }
                 }
                 NodeKind::ScrollConstraint => {
@@ -8534,12 +8696,20 @@ impl Scene {
             }
             NodeKind::Scene3dEventSlot => {
                 let slot_id = self.tree.payload(idx);
-                if slot_id != u32::MAX
-                    && self
-                        .scene3d
-                        .set_event_slot_property(slot_id, property, value)
-                {
-                    return true;
+                if slot_id != u32::MAX {
+                    let updated = if (slot_id & SCRIPT_EVENT_SLOT_TAG) != 0 {
+                        self.scripts.set_event_slot_property(
+                            slot_id & !SCRIPT_EVENT_SLOT_TAG,
+                            property,
+                            value,
+                        )
+                    } else {
+                        self.scene3d
+                            .set_event_slot_property(slot_id, property, value)
+                    };
+                    if updated {
+                        return true;
+                    }
                 }
             }
             NodeKind::ScrollConstraint => {

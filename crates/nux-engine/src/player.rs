@@ -1295,6 +1295,10 @@ impl EnginePlayer {
         self.scene
             .scene3d
             .has_pending_pixel_ratio_resize(&self.scene.tree)
+            || self
+                .scene
+                .scripts
+                .has_pending_pixel_ratio_resize(&self.scene.tree)
     }
 
     #[inline]
@@ -3119,5 +3123,268 @@ mod tests {
             .expect("leave");
         assert!(s5.hover_changed, "Leave from :hover styled box must mark hover_changed");
         assert_eq!(s5.active_cursor, CursorStyle::Default);
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn interactive_2d_canvas_context_emit_cursor_size_and_pixel_ratio() {
+        use crate::layout::{CursorStyle, PROP_APP_CURSOR_STYLE};
+        use crate::nxcb::NxcbBuilder;
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+        use crate::scene3d::{
+            PROP_SCENE3D_EVENT_PAYLOAD_KIND, ScriptEventPayload, TYPE_SCENE3D_EVENT_SLOT,
+        };
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_SCRIPTED_DRAWABLE_ASSET_ID, TYPE_SCRIPTED_DRAWABLE,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let script_src = r#"
+return function()
+  local ctx = nil
+  local dragging = false
+  return {
+    init = function(self, context)
+      ctx = context
+      local w, h = context:size()
+      context:emit("sized", tostring(math.floor(w)) .. "x" .. tostring(math.floor(h)) .. "@" .. tostring(context:pixelRatio()))
+      return true
+    end,
+    resize = function(self, w, h)
+      if ctx ~= nil then
+        ctx:emit("sized", tostring(math.floor(w)) .. "x" .. tostring(math.floor(h)) .. "@" .. tostring(ctx:pixelRatio()))
+      end
+    end,
+    pointerDown = function(self, ev)
+      ev:hit()
+      dragging = true
+      if ctx ~= nil then
+        ctx:setCursor("grabbing")
+        ctx:emit("change", ev.x)
+      end
+    end,
+    pointerMove = function(self, ev)
+      if dragging and ctx ~= nil then
+        ctx:emit("change", ev.x)
+      elseif ctx ~= nil then
+        ctx:setCursor("grab")
+      end
+    end,
+    pointerUp = function(self, ev)
+      if dragging then
+        dragging = false
+        if ctx ~= nil then
+          ctx:setCursor(nil)
+          ctx:emit("commit", "done")
+          -- Mismatched payload kind for `change` (declared Number=1) must be dropped.
+          ctx:emit("change", "wrong-type")
+        end
+      end
+    end,
+    draw = function(self, renderer) end,
+  }
+end
+"#;
+        let bytecode = {
+            use nux_luau_ast::records::parse_options::ParseOptions;
+            use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+            use nux_luau_compiler::functions::compile::compile_bytes;
+            use nux_luau_compiler::records::compile_options::CompileOptions;
+            struct NoopEncoder;
+            impl BytecodeEncoder for NoopEncoder {
+                fn encode(&mut self, _data: &mut [u32]) {}
+            }
+            let mut enc = NoopEncoder;
+            compile_bytes(
+                script_src.as_bytes(),
+                &CompileOptions::default(),
+                &ParseOptions::default(),
+                &mut enc as *mut dyn BytecodeEncoder,
+            )
+        };
+
+        let mut file = EngineFile::new_empty(300.0, 200.0).expect("file");
+        file.register_script("curve.luau", bytecode);
+        let mut player = file.instantiate(0).expect("player");
+        player.set_pixel_ratio(1.0);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        b.create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None);
+        b.set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1);
+        b.set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 0); // row
+        b.set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1);
+        b.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0);
+        b.set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1);
+        b.set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0);
+
+        // Left box: 200x200 containing the interactive ScriptedDrawable canvas
+        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None);
+        b.create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None);
+        b.set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1);
+        b.set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0);
+        b.set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1);
+        b.set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0);
+
+        b.create(12, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(10)), None);
+        b.set_asset(
+            ObjectRef::Id(12),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "curve.luau",
+        );
+        // Declare outbound event ports on the 2D canvas
+        b.create(13, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(12)), None);
+        b.set_text(ObjectRef::Id(13), PROP_COMPONENT_NAME, "change");
+        b.set_unsigned(ObjectRef::Id(13), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 1); // Number
+        b.create(14, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(12)), None);
+        b.set_text(ObjectRef::Id(14), PROP_COMPONENT_NAME, "commit");
+        b.set_unsigned(ObjectRef::Id(14), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 3); // String
+        b.create(15, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(12)), None);
+        b.set_text(ObjectRef::Id(15), PROP_COMPONENT_NAME, "sized");
+        b.set_unsigned(ObjectRef::Id(15), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 3); // String
+
+        // Right sibling box: 100x200 with explicit pointer cursor
+        b.create(
+            20,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Id(1)),
+            Some(ObjectRef::Id(10)),
+        );
+        b.create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None);
+        b.set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1);
+        b.set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0);
+        b.set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1);
+        b.set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 200.0);
+        b.set_text(ObjectRef::Id(21), PROP_APP_CURSOR_STYLE, "pointer");
+
+        let batch = b.finish();
+        struct OneShot(Option<Vec<u8>>);
+        impl EngineDriver for OneShot {
+            fn drive(
+                &mut self,
+                _round: EngineDriverRound<'_>,
+                scene: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if let Some(raw) = self.0.take() {
+                    scene
+                        .apply_command_buffer(&raw)
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(())
+            }
+        }
+        player.set_driver(Some(Box::new(OneShot(Some(batch)))));
+
+        // Step 0: init() receives solved parent box (200x200) via context:size() and emits "sized".
+        let s0 = player.step(&EngineStepInput::default()).expect("step 0");
+        assert!(
+            s0.script_events.iter().any(|ev| {
+                ev.object == Some(ObjectRef::Id(12))
+                    && ev.name == "sized"
+                    && ev.payload == ScriptEventPayload::String("200x200@1".to_owned())
+            }),
+            "expected initial sized event from init(self, context): {:?}",
+            s0.script_events
+        );
+
+        // DPR change triggers pending resize and re-emits sized at @2.
+        assert!(player.set_pixel_ratio(2.0));
+        assert!(player.has_pending_pixel_ratio_resize());
+        let s_dpr = player.step(&EngineStepInput::default()).expect("step dpr");
+        assert!(!player.has_pending_pixel_ratio_resize());
+        assert!(
+            s_dpr.script_events.iter().any(|ev| {
+                ev.name == "sized"
+                    && ev.payload == ScriptEventPayload::String("200x200@2".to_owned())
+            }),
+            "expected resized event at DPR 2: {:?}",
+            s_dpr.script_events
+        );
+
+        // Hover canvas -> script sets cursor to Grab.
+        let s_hover = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 50.0,
+                    y: 50.0,
+                    dt: 0.016,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("hover canvas");
+        assert_eq!(s_hover.active_cursor, CursorStyle::Grab);
+
+        // Move off canvas to sibling box (x=250) -> uncaptured script cursor auto-clears to sibling's Pointer.
+        let s_off = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 250.0,
+                    y: 50.0,
+                    dt: 0.016,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("hover sibling");
+        assert_eq!(s_off.active_cursor, CursorStyle::Pointer);
+
+        // PointerDown on canvas -> sets Grabbing + emits change(42).
+        let s_down = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Down {
+                    x: 42.0,
+                    y: 60.0,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("down");
+        assert_eq!(s_down.active_cursor, CursorStyle::Grabbing);
+        assert!(s_down.script_events.iter().any(|ev| {
+            ev.name == "change"
+                && matches!(ev.payload, ScriptEventPayload::Number(v) if (v - 42.0).abs() < 1e-3)
+        }));
+
+        // Captured drag outside canvas onto sibling (x=260) -> keeps Grabbing and emits change(260).
+        let s_drag = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 260.0,
+                    y: 60.0,
+                    dt: 0.016,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("drag");
+        assert_eq!(s_drag.active_cursor, CursorStyle::Grabbing);
+        assert!(s_drag.script_events.iter().any(|ev| {
+            ev.name == "change"
+                && matches!(ev.payload, ScriptEventPayload::Number(v) if (v - 260.0).abs() < 1e-3)
+        }));
+
+        // Release over sibling (x=260) -> setCursor(nil) restores sibling's Pointer, emits commit("done"),
+        // and drops wrong-typed "change" string payload.
+        let s_up = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Up {
+                    x: 260.0,
+                    y: 60.0,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("up");
+        assert_eq!(s_up.active_cursor, CursorStyle::Pointer);
+        assert!(s_up.script_events.iter().any(|ev| {
+            ev.name == "commit"
+                && ev.payload == ScriptEventPayload::String("done".to_owned())
+        }));
+        assert!(
+            !s_up.script_events.iter().any(|ev| ev.name == "change"),
+            "mismatched payload kind for declared slot must be rejected: {:?}",
+            s_up.script_events
+        );
     }
 }
