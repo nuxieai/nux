@@ -3399,10 +3399,20 @@ pub unsafe extern "C" fn nux_artboard_instance_new(
             if artboard_index >= file.metadata.artboards.len() {
                 return NuxStatus::NotFound;
             }
-            let engine_occ = match engine_file.instantiate(artboard_index) {
+            #[allow(unused_mut)]
+            let mut engine_occ = match engine_file.instantiate(artboard_index) {
                 Ok(occ) => occ,
                 Err(status) => return status,
             };
+            #[cfg(feature = "android-vulkan")]
+            if matches!(
+                file.renderer_domain,
+                RendererDomainBinding::AndroidVulkan { .. }
+            ) {
+                engine_occ
+                    .player
+                    .set_scroll_platform(nux::engine::ScrollPlatform::Android);
+            }
             let handle = NuxArtboardInstance {
                 occurrence: Rc::new(ArtboardOccurrence {
                     scene_step: Cell::new(0),

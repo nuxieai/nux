@@ -3,6 +3,8 @@
 //! Indexed 1-to-1 by [`NodeIdx`]. Dirty-subtree propagation skips sleeping,
 //! collapsed, and clean subtrees without allocating or touching untouched nodes.
 
+use std::collections::HashMap;
+
 use nux_kernels::math::mat2d::Mat2D;
 
 use crate::id::NodeIdx;
@@ -25,6 +27,10 @@ pub struct TransformTable {
     pub local: Vec<Mat2D>,
     pub world: Vec<Mat2D>,
     pub render_opacity: Vec<f32>,
+    /// Optional per-parent post-transform applied to direct children (e.g.
+    /// Android `EdgeEffect` overscroll stretch, which stretches scrolled content
+    /// while leaving the viewport box and its overflow clip unscaled).
+    child_transforms: HashMap<NodeIdx, Mat2D>,
 }
 
 impl TransformTable {
@@ -46,6 +52,7 @@ impl TransformTable {
             local: Vec::new(),
             world: Vec::new(),
             render_opacity: Vec::new(),
+            child_transforms: HashMap::new(),
         };
         table.ensure_and_reset_slot(NodeIdx::ROOT);
         table
@@ -74,6 +81,9 @@ impl TransformTable {
     #[inline]
     pub fn ensure_and_reset_slot(&mut self, idx: NodeIdx) {
         let i = idx.as_usize();
+        if !self.child_transforms.is_empty() {
+            self.child_transforms.remove(&idx);
+        }
         let len = self.x.len();
         if i == len {
             self.x.push(0.0);
@@ -181,6 +191,33 @@ impl TransformTable {
             .unwrap_or(1.0)
     }
 
+    /// Set or clear an optional post-transform applied to direct children of `parent`.
+    /// Returns `true` if the stored transform changed.
+    pub fn set_child_transform(&mut self, parent: NodeIdx, mat: Option<Mat2D>) -> bool {
+        match mat {
+            Some(m) => {
+                if let Some(prev) = self.child_transforms.get(&parent)
+                    && prev
+                        .values()
+                        .iter()
+                        .zip(m.values().iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                {
+                    return false;
+                }
+                self.child_transforms.insert(parent, m);
+                true
+            }
+            None => self.child_transforms.remove(&parent).is_some(),
+        }
+    }
+
+    /// Read the optional child post-transform applied to direct children of `parent`.
+    #[inline]
+    pub fn child_transform(&self, parent: NodeIdx) -> Option<Mat2D> {
+        self.child_transforms.get(&parent).copied()
+    }
+
     /// Update only dirty, awake, non-collapsed subtrees using `stack` as scratch
     /// memory (zero per-frame heap allocation).
     ///
@@ -270,11 +307,16 @@ impl TransformTable {
                 let parent = tree.parent(idx);
                 let world = if parent.is_some() {
                     let pi = parent.as_usize();
-                    let pw = if pi < self.world.len() {
+                    let mut pw = if pi < self.world.len() {
                         self.world[pi]
                     } else {
                         Mat2D::default()
                     };
+                    if !self.child_transforms.is_empty()
+                        && let Some(&ct) = self.child_transforms.get(&parent)
+                    {
+                        pw = pw * ct;
+                    }
                     // Pure-translation parent fast path (95%+ of CSS layout boxes):
                     // avoids 8 multiplies + 4 adds per node.
                     if pw[0] == 1.0 && pw[1] == 0.0 && pw[2] == 0.0 && pw[3] == 1.0 {
