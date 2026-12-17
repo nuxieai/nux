@@ -1,19 +1,11 @@
-use crate::arena::TableIndexerId;
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstSlice, TableIndexerId};
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_name::AstName;
-use crate::records::ast_stat::AstStat;
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstStatDeclareExternType {
-    pub base: AstStat,
     pub name: AstName,
     pub super_name: Option<AstName>,
-    pub props: AstArray<AstDeclaredExternTypeProperty>,
+    pub props: AstSlice<AstDeclaredExternTypeProperty>,
     pub indexer: TableIndexerId,
-}
-
-impl crate::rtti::AstNodeClass for AstStatDeclareExternType {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstStatDeclareExternType");
 }

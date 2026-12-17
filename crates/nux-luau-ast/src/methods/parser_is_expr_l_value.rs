@@ -24,7 +24,7 @@ impl Parser<'_, '_> {
             };
             let is_global = ast_node_is::<AstExprGlobal>(&*node)
                 && (!nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
-                    || self.get_matching_class(expr).is_null());
+                    || self.get_matching_class(expr).is_none());
             is_local
                 || is_global
                 || ast_node_is::<AstExprIndexExpr>(&*node)

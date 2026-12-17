@@ -1,63 +1,60 @@
+use nux_luau_ast::arena::{AstArena, BlockId, StatId};
 use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_node::AstNode;
-use nux_luau_ast::records::ast_stat::AstStat;
-use nux_luau_ast::records::ast_stat_block::AstStatBlock;
-use nux_luau_ast::records::ast_stat_break::AstStatBreak;
-use nux_luau_ast::records::ast_stat_continue::AstStatContinue;
-use nux_luau_ast::records::ast_stat_if::AstStatIf;
-use nux_luau_ast::records::ast_stat_return::AstStatReturn;
+use nux_luau_ast::records::ast_stat::AstStatKind;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 use crate::functions::is_constant_false::is_constant_false;
 use crate::functions::is_constant_true::is_constant_true;
 use crate::records::constant::Constant;
 
-pub fn always_terminates(
+pub fn always_terminates_block(
+    arena: &AstArena,
     constants: &DenseHashMap<*mut AstExpr, Constant>,
-    node: *mut AstStat,
+    block_id: BlockId,
 ) -> bool {
-    unsafe {
-        let stat_block = nux_luau_ast::rtti::ast_node_as::<AstStatBlock>(node as *mut AstNode);
-        if !stat_block.is_null() {
-            let body = (*stat_block).body;
-            for i in 0..body.size {
-                let item = *body.data.add(i);
-                if always_terminates(constants, item) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        if nux_luau_ast::rtti::ast_node_is::<AstStatReturn>(&*(node as *mut AstNode)) {
+    let Some(block) = arena.block(block_id) else {
+        return false;
+    };
+    for &item in arena.stats(block.body) {
+        if always_terminates(arena, constants, item) {
             return true;
         }
+    }
+    false
+}
 
-        if nux_luau_ast::rtti::ast_node_is::<AstStatBreak>(&*(node as *mut AstNode))
-            || nux_luau_ast::rtti::ast_node_is::<AstStatContinue>(&*(node as *mut AstNode))
-        {
-            return true;
-        }
+pub fn always_terminates(
+    arena: &AstArena,
+    constants: &DenseHashMap<*mut AstExpr, Constant>,
+    stat_id: StatId,
+) -> bool {
+    let Some(node) = arena.stat(stat_id) else {
+        return false;
+    };
 
-        let stat_if = nux_luau_ast::rtti::ast_node_as::<AstStatIf>(node as *mut AstNode);
-        if !stat_if.is_null() {
-            let condition = (*stat_if).condition;
-            let thenbody = (*stat_if).thenbody;
-            let elsebody = (*stat_if).elsebody;
+    match node.kind {
+        AstStatKind::Block(block_id) => always_terminates_block(arena, constants, block_id),
+        AstStatKind::Return(_) | AstStatKind::Break(_) | AstStatKind::Continue(_) => true,
+        AstStatKind::If(if_id) => {
+            let Some(stat_if) = arena.stat_if(if_id) else {
+                return false;
+            };
+            let condition = stat_if.condition;
+            let thenbody = stat_if.thenbody;
+            let elsebody = stat_if.elsebody;
 
             if is_constant_true(constants, condition) {
-                return always_terminates(constants, thenbody as *mut AstStat);
+                return always_terminates_block(arena, constants, thenbody);
             }
 
-            if is_constant_false(constants, condition) && !elsebody.is_null() {
-                return always_terminates(constants, elsebody);
+            if is_constant_false(constants, condition) && elsebody.is_some() {
+                return always_terminates(arena, constants, elsebody);
             }
 
-            return !elsebody.is_null()
-                && always_terminates(constants, thenbody as *mut AstStat)
-                && always_terminates(constants, elsebody);
+            elsebody.is_some()
+                && always_terminates_block(arena, constants, thenbody)
+                && always_terminates(arena, constants, elsebody)
         }
-
-        false
+        _ => false,
     }
 }

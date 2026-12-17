@@ -4,18 +4,19 @@ use crate::functions::get_trip_count::get_trip_count;
 use crate::functions::model_cost_cost_model::model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant;
 use crate::records::compiler::Compiler;
 use crate::records::constant::Constant;
-use crate::records::variable::Variable;
+use nux_luau_ast::arena::StatId;
 use nux_luau_ast::records::ast_stat_for::AstStatFor;
+use nux_luau_ast::records::location::Location;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn try_compile_unrolled_for(
         &mut self,
-        stat: *mut AstStatFor,
+        stat_id: StatId,
+        location: Location,
+        stat_ref: &AstStatFor,
         threshold_base: i32,
         threshold_max_boost: i32,
     ) -> Result<bool, crate::records::compiler::CompileAbort> {
-        let stat_ref = unsafe { &*stat };
-
         let one = Constant {
             r#type: Type::Type_Number,
             data: crate::records::constant::ConstantData::Number(1.0),
@@ -43,37 +44,30 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         };
 
         if trip_count < 0 {
-            {
-                self.bytecode
-                    .add_debug_remark(format_args!("loop unroll failed: invalid iteration count"));
-            }
+            self.bytecode
+                .add_debug_remark(format_args!("loop unroll failed: invalid iteration count"));
             return Ok(false);
         }
 
         if trip_count > threshold_base {
-            {
-                self.bytecode.add_debug_remark(format_args!(
-                    "loop unroll failed: too many iterations ({})",
-                    trip_count
-                ));
-            }
+            self.bytecode.add_debug_remark(format_args!(
+                "loop unroll failed: too many iterations ({})",
+                trip_count
+            ));
             return Ok(false);
         }
 
         if let Some(lv) = self.variables.find(&stat_ref.var) {
             if lv.written {
-                {
-                    self.bytecode.add_debug_remark(format_args!(
-                        "loop unroll failed: mutable loop variable"
-                    ));
-                }
+                self.bytecode
+                    .add_debug_remark(format_args!("loop unroll failed: mutable loop variable"));
                 return Ok(false);
             }
         }
 
         let cost_model = model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
             self.arena,
-            stat_ref.body as *mut nux_luau_ast::records::ast_node::AstNode,
+            stat_ref.body,
             &[stat_ref.var],
             &self.builtins,
             &self.constants,
@@ -97,28 +91,26 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let threshold = threshold_base.saturating_mul(unroll_profit) / 100;
 
         if unrolled_cost > threshold {
-            {
-                self.bytecode.add_debug_remark(format_args!(
-                    "loop unroll failed: too expensive (iterations {}, cost {}, profit {:.2}x)",
-                    trip_count,
-                    unrolled_cost,
-                    unroll_profit as f64 / 100.0
-                ));
-            }
-            return Ok(false);
-        }
-
-        {
             self.bytecode.add_debug_remark(format_args!(
-                "loop unroll succeeded (iterations {}, cost {}, profit {:.2}x)",
+                "loop unroll failed: too expensive (iterations {}, cost {}, profit {:.2}x)",
                 trip_count,
                 unrolled_cost,
                 unroll_profit as f64 / 100.0
             ));
+            return Ok(false);
         }
 
+        self.bytecode.add_debug_remark(format_args!(
+            "loop unroll succeeded (iterations {}, cost {}, profit {:.2}x)",
+            trip_count,
+            unrolled_cost,
+            unroll_profit as f64 / 100.0
+        ));
+
         self.compile_unrolled_for(
-            stat,
+            stat_id,
+            location,
+            stat_ref,
             trip_count,
             fromc.data.as_number(),
             stepc.data.as_number(),

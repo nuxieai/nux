@@ -1,9 +1,7 @@
-use crate::arena::{AstSlice, AttrId};
+use crate::arena::{AstSlice, AttrId, StatId};
 use crate::enums::type_lexer::Type;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_name::AstName;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat_function::AstStatFunction;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchCstAttrList, ScratchMark};
@@ -13,7 +11,7 @@ impl Parser<'_, '_> {
         &mut self,
         attributes: AstSlice<AttrId>,
         cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
-    ) -> Result<*mut AstStatFunction, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         let start = self.get_attribute_start_location(
             attributes,
             cst_attr_lists,
@@ -55,18 +53,12 @@ impl Parser<'_, '_> {
         self.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
         let body_end = unsafe { (*body).base.base.location.end };
-        let node = self.alloc(AstStatFunction::new(
-            Location::new(start.begin, body_end),
-            expr,
-            body,
-        ));
+        let node = self
+            .arena
+            .alloc_stat_function(Location::new(start.begin, body_end), expr, body);
 
         if self.options.store_cst_data {
-            self.record_cst_stat_function(
-                node as *mut AstNode,
-                cst_attr_lists,
-                match_function.location.begin,
-            );
+            self.record_cst_stat_function(node, cst_attr_lists, match_function.location.begin);
         }
 
         Ok(node)

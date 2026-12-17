@@ -1,15 +1,10 @@
-use crate::records::allocator::Allocator;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_block::AstStatBlock;
-use crate::records::lexeme::Lexeme;
-use crate::records::location::Location;
+use crate::arena::StatId;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 
 impl Parser<'_, '_> {
-    pub fn parse_do(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    pub fn parse_do(&mut self) -> Result<StatId, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
 
         let match_do = *self.lexer.current();
@@ -19,8 +14,8 @@ impl Parser<'_, '_> {
 
         let body = self.parse_block()?;
 
-        unsafe {
-            (*body).base.base.location.begin = start.begin;
+        if let Some(block) = self.arena.block_mut(body) {
+            block.location.begin = start.begin;
         }
 
         let end_location = self.lexer.current().location;
@@ -28,12 +23,10 @@ impl Parser<'_, '_> {
             crate::records::lexeme::Type::ReservedEnd,
             &MatchLexeme::new(&match_do),
         )?;
-        unsafe {
-            (*body).has_end = has_end;
-        }
-        if has_end {
-            unsafe {
-                (*body).base.base.location.end = end_location.end;
+        if let Some(block) = self.arena.block_mut(body) {
+            block.has_end = has_end;
+            if has_end {
+                block.location.end = end_location.end;
             }
         }
 
@@ -43,9 +36,10 @@ impl Parser<'_, '_> {
             } else {
                 Position::missing()
             };
-            self.record_cst_stat_do(body as *mut AstNode, stats_start, end_position);
+            self.record_cst_stat_do(body, stats_start, end_position);
         }
 
-        Ok(body as *mut AstStat)
+        let location = self.arena.block_location(body);
+        Ok(self.arena.alloc_stat_block(location, body))
     }
 }

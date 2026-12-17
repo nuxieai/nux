@@ -1,5 +1,6 @@
 use nux_luau_ast::arena::AstArena;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
+use nux_luau_ast::records::ast_stat::AstStatNode;
 use nux_luau_ast::records::ast_stat_type_function::AstStatTypeFunction;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 
@@ -26,13 +27,7 @@ impl<'a> FunctionVisitor<'a> {
 impl<'a> AstVisitor for FunctionVisitor<'a> {
     fn visit_expr_function(&mut self, node: &AstExprFunction) -> bool {
         let arena = self.arena;
-        unsafe {
-            nux_luau_ast::visit::ast_stat_visit(
-                arena,
-                node.body as *mut nux_luau_ast::records::ast_stat::AstStat,
-                self,
-            );
-        }
+        nux_luau_ast::visit::ast_stat_block_visit(arena, node.body, self);
 
         for &arg_id in self.arena.locals(node.args) {
             if let Some(arg) = self.arena.local(arg_id) {
@@ -52,7 +47,11 @@ impl<'a> AstVisitor for FunctionVisitor<'a> {
         false
     }
 
-    fn visit_stat_type_function(&mut self, _node: &AstStatTypeFunction) -> bool {
+    fn visit_stat_type_function(
+        &mut self,
+        _node: &AstStatNode,
+        _stat: &AstStatTypeFunction,
+    ) -> bool {
         false
     }
 }

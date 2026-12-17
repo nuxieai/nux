@@ -1,8 +1,6 @@
+use crate::arena::StatId;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_binary::AstExprBinaryOp;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_compound_assign::AstStatCompoundAssign;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
@@ -11,7 +9,7 @@ impl Parser<'_, '_> {
         &mut self,
         mut initial: *mut AstExpr,
         op: AstExprBinaryOp,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         // C++ REASSIGNS `initial` to an error node and FALLS THROUGH to
         // nextLexeme()+parseExpr() — it does NOT return here. The port returned
         // early, so when the LHS is not an lvalue the operator (`+=` etc.) was
@@ -35,19 +33,17 @@ impl Parser<'_, '_> {
 
         let value = self.parse_expr_i32(0)?;
 
-        let node = self.alloc(AstStatCompoundAssign::new(
-            Location::new(unsafe { (*initial).base.location.begin }, unsafe {
-                (*value).base.location.end
-            }),
-            op,
-            initial,
-            value,
-        ));
+        let location = Location::new(unsafe { (*initial).base.location.begin }, unsafe {
+            (*value).base.location.end
+        });
+        let node = self
+            .arena
+            .alloc_stat_compound_assign(location, op, initial, value);
 
         if self.options.store_cst_data {
-            self.record_cst_stat_compound_assign(node as *mut AstNode, op_position);
+            self.record_cst_stat_compound_assign(node, op_position);
         }
 
-        Ok(node as *mut AstStat)
+        Ok(node)
     }
 }

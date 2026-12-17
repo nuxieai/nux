@@ -1,28 +1,18 @@
-use crate::arena::AstSlice;
+use crate::arena::{AstSlice, StatId};
 use crate::functions::get_identifier::get_identifier;
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_binary::AstExprBinaryOp;
 use crate::records::ast_expr_call::AstExprCall;
-use crate::records::ast_name::AstName;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_expr::AstStatExpr;
-use crate::records::lexeme::Lexeme;
 use crate::records::lexeme::Type;
-use crate::records::location::Location;
 use crate::records::parser::Parser;
 
 impl Parser<'_, '_> {
     #[inline(never)]
-    fn parse_stat_after_keywords(
-        &mut self,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    fn parse_stat_after_keywords(&mut self) -> Result<StatId, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
         let expr = self.parse_primary_expr(true)?;
+        let expr_loc = unsafe { (*expr).base.location };
 
         if unsafe { crate::rtti::ast_node_is::<AstExprCall>(&(*expr).base) } {
-            let expr_loc = unsafe { (*expr).base.location };
-            return Ok(self.alloc(AstStatExpr::new(expr_loc, expr)) as *mut AstStat);
+            return Ok(self.arena.alloc_stat_expr(expr_loc, expr));
         }
 
         let current_type = self.lexer.current().r#type;
@@ -37,9 +27,7 @@ impl Parser<'_, '_> {
         let ident = get_identifier(&self.arena, expr);
 
         if self.lexer.names().eq_str(ident, "type") {
-            return self.parse_type_alias(&unsafe { (*expr).base.location }, false, unsafe {
-                (*expr).base.location.begin
-            });
+            return self.parse_type_alias(&expr_loc, false, expr_loc.begin);
         }
 
         if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
@@ -61,8 +49,8 @@ impl Parser<'_, '_> {
 
                 if is_local || is_function || is_const || is_class {
                     return self.parse_export_value(
-                        &unsafe { (*expr).base.location },
-                        unsafe { (*expr).base.location.begin },
+                        &expr_loc,
+                        expr_loc.begin,
                         AstSlice::EMPTY,
                         None,
                     );
@@ -71,11 +59,7 @@ impl Parser<'_, '_> {
                 {
                     let type_keyword_position = current.location.begin;
                     self.next_lexeme();
-                    return self.parse_type_alias(
-                        &unsafe { (*expr).base.location },
-                        true,
-                        type_keyword_position,
-                    );
+                    return self.parse_type_alias(&expr_loc, true, type_keyword_position);
                 }
             } else if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get()
                 && self
@@ -93,30 +77,20 @@ impl Parser<'_, '_> {
             {
                 let type_keyword_position = self.lexer.current().location.begin;
                 self.next_lexeme();
-                return self.parse_type_alias(
-                    &unsafe { (*expr).base.location },
-                    true,
-                    type_keyword_position,
-                );
+                return self.parse_type_alias(&expr_loc, true, type_keyword_position);
             }
         }
 
         if self.lexer.names().eq_str(ident, "continue") {
-            return self.parser_parse_continue(&unsafe { (*expr).base.location });
+            return self.parser_parse_continue(&expr_loc);
         }
 
         if self.lexer.names().eq_str(ident, "const") {
-            return self.parse_local(
-                unsafe { (*expr).base.location },
-                unsafe { (*expr).base.location.begin },
-                AstSlice::EMPTY,
-                true,
-                None,
-            );
+            return self.parse_local(expr_loc, expr_loc.begin, AstSlice::EMPTY, true, None);
         }
 
         if self.options.allow_declaration_syntax && self.lexer.names().eq_str(ident, "declare") {
-            return self.parse_declaration(&unsafe { (*expr).base.location }, AstSlice::EMPTY);
+            return self.parse_declaration(&expr_loc, AstSlice::EMPTY);
         }
 
         if start
@@ -126,30 +100,24 @@ impl Parser<'_, '_> {
             self.next_lexeme();
         }
 
-        let expr_location = unsafe { (*expr).base.location };
         let exprs = self.copy_initializer_list_t(&[expr]);
 
-        Ok(self.report_stat_error(
-            expr_location,
+        self.report_stat_error(
+            expr_loc,
             exprs,
-            AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            },
+            AstSlice::EMPTY,
             format_args!("Incomplete statement: expected assignment or a function call"),
-        )? as *mut AstStat)
+        )
     }
 
-    pub fn parse_stat(&mut self) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    pub fn parse_stat(&mut self) -> Result<StatId, crate::records::parser::ParseAbort> {
         match self.lexer.current().r#type {
             Type::ReservedIf => self.parse_if(),
             Type::ReservedWhile => self.parse_while(),
             Type::ReservedDo => self.parse_do(),
             Type::ReservedFor => self.parse_for(),
             Type::ReservedRepeat => self.parse_repeat(),
-            Type::ReservedFunction => {
-                Ok(self.parse_function_stat(AstSlice::EMPTY, None)? as *mut AstStat)
-            }
+            Type::ReservedFunction => self.parse_function_stat(AstSlice::EMPTY, None),
             Type::ReservedLocal => {
                 let start = self.lexer.current().location;
                 self.parse_local(start, start.begin, AstSlice::EMPTY, false, None)

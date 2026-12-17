@@ -6,9 +6,7 @@
 //! error name. Generic comma positions are gathered in a scratch arena and
 //! copied into the CST node only under `store_cst_data`.
 
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_type_alias::AstStatTypeAlias;
+use crate::arena::StatId;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::name::Name;
@@ -22,7 +20,7 @@ impl Parser<'_, '_> {
         start: &Location,
         exported: bool,
         type_keyword_position: Position,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         // parsing a type function
         if self.lexer.current().r#type == Type::ReservedFunction {
             return self.parse_type_function(start, exported, type_keyword_position);
@@ -64,7 +62,7 @@ impl Parser<'_, '_> {
         let type_ = p.parse_type_bool(false)?;
 
         let type_end = p.arena.type_location(type_).end;
-        let node = p.alloc(AstStatTypeAlias::new_simple(
+        let node = p.arena.alloc_stat_type_alias(
             Location::new(start.begin, type_end),
             name.name,
             name.location,
@@ -72,11 +70,11 @@ impl Parser<'_, '_> {
             generic_packs,
             type_,
             exported,
-        ));
+        );
 
         if p.options.store_cst_data {
             p.record_cst_stat_type_alias(
-                node as *mut AstNode,
+                node,
                 type_keyword_position,
                 generics_open_position,
                 generics_comma_positions,
@@ -85,6 +83,6 @@ impl Parser<'_, '_> {
             );
         }
 
-        Ok(node as *mut AstStat)
+        Ok(node)
     }
 }

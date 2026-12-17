@@ -1,3 +1,4 @@
+use crate::arena::BlockId;
 use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::location::Location;
@@ -66,7 +67,7 @@ impl Parser<'static, 'static> {
                 }
             }
             Err(crate::records::parser::ParseAbort) => ParseResult {
-                root: core::ptr::null_mut(),
+                root: BlockId::NONE,
                 lines: 0,
                 hotcomments: Vec::new(),
                 errors: std::mem::take(&mut p.parse_errors),

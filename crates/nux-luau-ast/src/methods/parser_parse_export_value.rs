@@ -1,11 +1,9 @@
-use crate::arena::{AstSlice, AttrId};
+use crate::arena::{AstSlice, AttrId, StatId};
 use crate::records::ast_array::AstArray;
 use crate::records::ast_name::AstName;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_local::AstStatLocal;
+use crate::records::ast_stat::AstStatKind;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
-use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{ScratchCstAttrList, ScratchMark};
@@ -23,16 +21,15 @@ impl Parser<'_, '_> {
 
     fn export_local_stat_value(
         &mut self,
-        stat: *mut AstStat,
+        stat: StatId,
         keyword_location: Location,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
-        let local_stat = unsafe {
-            crate::rtti::ast_node_as::<AstStatLocal>(stat as *mut crate::records::ast_node::AstNode)
-        };
-        if !local_stat.is_null() {
-            let vars = unsafe {
-                (*local_stat).is_exported = true;
-                (*local_stat).vars
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
+        if let Some(AstStatKind::Local(local_stat_id)) = self.arena.stat(stat).map(|n| n.kind) {
+            let vars = if let Some(local_stat) = self.arena.stat_local_mut(local_stat_id) {
+                local_stat.is_exported = true;
+                local_stat.vars
+            } else {
+                AstSlice::EMPTY
             };
             for i in 0..vars.len() {
                 let Some(&local_id) = self.arena.locals(vars).get(i) else {
@@ -59,8 +56,8 @@ impl Parser<'_, '_> {
                 }
             }
 
-            unsafe {
-                (*local_stat).keyword_location = Some(keyword_location);
+            if let Some(local_stat) = self.arena.stat_local_mut(local_stat_id) {
+                local_stat.keyword_location = Some(keyword_location);
             }
         } else {
             LUAU_ASSERT!(
@@ -78,7 +75,7 @@ impl Parser<'_, '_> {
         keyword_position: Position,
         attributes: AstSlice<AttrId>,
         cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         if self.function_stack.len() != 1 || self.recursion_counter != 1 {
             self.report_location_c_char_item(
                 *start,
@@ -130,18 +127,15 @@ impl Parser<'_, '_> {
         } else if self.lexer.current().r#type == Type::ReservedFunction {
             let func_stat =
                 self.parse_local(*start, keyword_position, attributes, true, cst_attr_lists)?;
-            if !crate::rtti::ast_node_is::<
-                crate::records::ast_stat_local_function::AstStatLocalFunction,
-            >(func_stat as *mut crate::records::ast_node::AstNode)
-            {
+            let Some(AstStatKind::LocalFunction(fn_id)) =
+                self.arena.stat(func_stat).map(|n| n.kind)
+            else {
                 return Ok(func_stat);
-            }
-
-            let name = unsafe {
-                let func =
-                    func_stat as *mut crate::records::ast_stat_local_function::AstStatLocalFunction;
-                (*func).name
             };
+            let Some(name) = self.arena.stat_local_function(fn_id).map(|f| f.name) else {
+                return Ok(func_stat);
+            };
+
             if let Some((fn_name, fn_loc)) = self
                 .arena
                 .local(name)
@@ -201,41 +195,35 @@ impl Parser<'_, '_> {
         {
             self.next_lexeme();
             let stat = self.parse_class_stat(start, true)?;
-            let class_stat = stat as *mut crate::records::ast_stat_class::AstStatClass;
-            if !class_stat.is_null() {
-                let name = unsafe { (*class_stat).name };
-                if let Some((cls_name, cls_loc)) = self
-                    .arena
-                    .local(name)
-                    .map(|local| (local.name, local.location))
-                {
-                    if !self.check_duplicate_export_value(cls_name, cls_loc) {
-                        let dup_name = self.lexer.names().as_str_lossy(cls_name).into_owned();
-                        self.report_location_c_char_item(
-                            cls_loc,
-                            format_args!("Duplicate exported class '{}'", dup_name),
-                        )?;
+            if let Some(AstStatKind::Class(class_id)) = self.arena.stat(stat).map(|n| n.kind) {
+                if let Some(name) = self.arena.stat_class(class_id).map(|c| c.name) {
+                    if let Some((cls_name, cls_loc)) = self
+                        .arena
+                        .local(name)
+                        .map(|local| (local.name, local.location))
+                    {
+                        if !self.check_duplicate_export_value(cls_name, cls_loc) {
+                            let dup_name = self.lexer.names().as_str_lossy(cls_name).into_owned();
+                            self.report_location_c_char_item(
+                                cls_loc,
+                                format_args!("Duplicate exported class '{}'", dup_name),
+                            )?;
+                        }
                     }
-                }
 
-                if let Some(local) = self.arena.local_mut(name) {
-                    local.is_exported = true;
+                    if let Some(local) = self.arena.local_mut(name) {
+                        local.is_exported = true;
+                    }
                 }
             }
             stat
         } else {
-            self.report_stat_error(
+            return self.report_stat_error(
                 *start,
-                AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
-                AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
+                AstArray::default(),
+                AstSlice::EMPTY,
                 format_args!("'export' must be followed by an identifier or 'function'"),
-            )? as *mut AstStat
+            );
         })
     }
 }

@@ -1,14 +1,11 @@
-use crate::arena::{AstSlice, AttrId};
+use crate::arena::{AstSlice, AttrId, StatId};
 use crate::enums::type_lexer::Type;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_error::AstStatError;
+use crate::records::ast_array::AstArray;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchCstAttrList;
 
 impl Parser<'_, '_> {
-    pub fn parse_attribute_stat(
-        &mut self,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    pub fn parse_attribute_stat(&mut self) -> Result<StatId, crate::records::parser::ParseAbort> {
         let start_location = self.lexer.current().location;
         let mut guard = self.scratch_guard::<ScratchCstAttrList>();
         let cst_attr_lists = guard.mark();
@@ -17,9 +14,7 @@ impl Parser<'_, '_> {
         let current_type = p.lexer.current().r#type;
 
         Ok(match current_type {
-            Type::ReservedFunction => {
-                p.parse_function_stat(attributes, Some(cst_attr_lists))? as *mut AstStat
-            }
+            Type::ReservedFunction => p.parse_function_stat(attributes, Some(cst_attr_lists))?,
             Type::ReservedLocal => {
                 let attr_loc = p.get_attribute_start_location(
                     attributes,
@@ -81,17 +76,17 @@ impl Parser<'_, '_> {
                     let expr = p.parse_primary_expr(true)?;
                     p.parse_declaration(&unsafe { (*expr).base.location }, attributes)?
                 } else {
-                    p.parse_attribute_stat_fallthrough_to_error(attributes)? as *mut AstStat
+                    p.parse_attribute_stat_fallthrough_to_error(attributes)?
                 }
             }
-            _ => p.parse_attribute_stat_fallthrough_to_error(attributes)? as *mut AstStat,
+            _ => p.parse_attribute_stat_fallthrough_to_error(attributes)?,
         })
     }
 
     fn parse_attribute_stat_fallthrough_to_error(
         &mut self,
         _attributes: AstSlice<AttrId>,
-    ) -> Result<*mut AstStatError, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         let source = self.lexer.source();
         let current = self.lexer.current();
         let loc = current.location;
@@ -99,14 +94,8 @@ impl Parser<'_, '_> {
 
         self.report_stat_error(
             loc,
-            crate::records::ast_array::AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            },
-            crate::records::ast_array::AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            },
+            AstArray::default(),
+            AstSlice::EMPTY,
             format_args!(
                 "Expected 'function', 'local function', 'const function', 'declare function' or a function type declaration after attribute, but got {} instead",
                 current_str

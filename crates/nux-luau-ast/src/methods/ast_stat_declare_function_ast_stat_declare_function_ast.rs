@@ -1,17 +1,13 @@
 use crate::arena::{AstSlice, GenericTypeId, GenericTypePackId, TypePackId};
 use crate::records::ast_name::AstName;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_declare_function::AstStatDeclareFunction;
 use crate::records::ast_type_list::AstTypeList;
 use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 use crate::type_aliases::ast_argument_name::AstArgumentName;
 
 impl AstStatDeclareFunction {
     #[allow(clippy::too_many_arguments)]
     pub fn new_simple(
-        location: Location,
         name: AstName,
         name_location: Location,
         generics: AstSlice<GenericTypeId>,
@@ -23,13 +19,6 @@ impl AstStatDeclareFunction {
         ret_types: TypePackId,
     ) -> Self {
         Self {
-            base: AstStat {
-                base: AstNode {
-                    class_index: <Self as AstNodeClass>::CLASS_INDEX,
-                    location,
-                },
-                has_semicolon: false,
-            },
             attributes: AstSlice::EMPTY,
             name,
             name_location,
@@ -47,7 +36,6 @@ impl AstStatDeclareFunction {
 #[allow(non_snake_case)]
 #[allow(clippy::too_many_arguments)]
 pub fn ast_stat_declare_function_location_ast_name_location_ast_array_ast_generic_type_ast_array_ast_generic_type_pack_ast_type_list_ast_array_ast_argument_name_bool_location_ast_type_pack(
-    location: Location,
     name: AstName,
     name_location: Location,
     generics: AstSlice<GenericTypeId>,
@@ -59,7 +47,6 @@ pub fn ast_stat_declare_function_location_ast_name_location_ast_array_ast_generi
     ret_types: TypePackId,
 ) -> AstStatDeclareFunction {
     AstStatDeclareFunction::new_simple(
-        location,
         name,
         name_location,
         generics,

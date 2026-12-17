@@ -2,7 +2,7 @@ use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_name::AstName;
 use crate::records::location::Location;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstClassMethod {
     pub qualifier_location: Option<Location>,
     pub keyword_location: Location,

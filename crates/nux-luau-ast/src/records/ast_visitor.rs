@@ -2,7 +2,7 @@
 //!
 //! Each concrete node method receives a typed `&AstX` reference and delegates
 //! up the C++ inheritance hierarchy (`visit_expr_* -> visit_expr -> visit_node`,
-//! `visit_stat_* -> visit_stat -> visit_node`, `visit_type_* -> visit_type`,
+//! `visit_stat_* -> visit_stat`, `visit_type_* -> visit_type`,
 //! `visit_type_pack_* -> visit_type_pack`, and
 //! `visit_attr`/`visit_generic_type`/`visit_generic_type_pack` -> `visit_node`).
 //!
@@ -37,7 +37,7 @@ use crate::records::ast_expr_varargs::AstExprVarargs;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
+use crate::records::ast_stat::AstStatNode;
 use crate::records::ast_stat_assign::AstStatAssign;
 use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::ast_stat_break::AstStatBreak;
@@ -182,96 +182,120 @@ pub trait AstVisitor {
         self.visit_expr(&node.base)
     }
 
-    fn visit_stat(&mut self, node: &AstStat) -> bool {
-        self.visit_node(&node.base)
+    fn visit_stat(&mut self, _node: &AstStatNode) -> bool {
+        true
     }
 
-    fn visit_stat_block(&mut self, node: &AstStatBlock) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_block(&mut self, node: &AstStatNode, _stat: &AstStatBlock) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_if(&mut self, node: &AstStatIf) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_if(&mut self, node: &AstStatNode, _stat: &AstStatIf) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_while(&mut self, node: &AstStatWhile) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_while(&mut self, node: &AstStatNode, _stat: &AstStatWhile) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_repeat(&mut self, node: &AstStatRepeat) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_repeat(&mut self, node: &AstStatNode, _stat: &AstStatRepeat) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_break(&mut self, node: &AstStatBreak) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_break(&mut self, node: &AstStatNode, _stat: &AstStatBreak) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_continue(&mut self, node: &AstStatContinue) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_continue(&mut self, node: &AstStatNode, _stat: &AstStatContinue) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_return(&mut self, node: &AstStatReturn) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_return(&mut self, node: &AstStatNode, _stat: &AstStatReturn) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_expr(&mut self, node: &AstStatExpr) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_expr(&mut self, node: &AstStatNode, _stat: &AstStatExpr) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_local(&mut self, node: &AstStatNode, _stat: &AstStatLocal) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_for(&mut self, node: &AstStatFor) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_for(&mut self, node: &AstStatNode, _stat: &AstStatFor) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_for_in(&mut self, node: &AstStatForIn) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_for_in(&mut self, node: &AstStatNode, _stat: &AstStatForIn) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_assign(&mut self, node: &AstStatAssign) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_assign(&mut self, node: &AstStatNode, _stat: &AstStatAssign) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_compound_assign(
+        &mut self,
+        node: &AstStatNode,
+        _stat: &AstStatCompoundAssign,
+    ) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_function(&mut self, node: &AstStatFunction) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_function(&mut self, node: &AstStatNode, _stat: &AstStatFunction) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_local_function(&mut self, node: &AstStatLocalFunction) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_local_function(
+        &mut self,
+        node: &AstStatNode,
+        _stat: &AstStatLocalFunction,
+    ) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_type_alias(&mut self, node: &AstStatTypeAlias) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_type_alias(&mut self, node: &AstStatNode, _stat: &AstStatTypeAlias) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_type_function(&mut self, node: &AstStatTypeFunction) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_type_function(
+        &mut self,
+        node: &AstStatNode,
+        _stat: &AstStatTypeFunction,
+    ) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_declare_function(&mut self, node: &AstStatDeclareFunction) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_declare_function(
+        &mut self,
+        node: &AstStatNode,
+        _stat: &AstStatDeclareFunction,
+    ) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_declare_global(&mut self, node: &AstStatDeclareGlobal) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_declare_global(
+        &mut self,
+        node: &AstStatNode,
+        _stat: &AstStatDeclareGlobal,
+    ) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_class(&mut self, node: &AstStatClass) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_class(&mut self, node: &AstStatNode, _stat: &AstStatClass) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_declare_extern_type(&mut self, node: &AstStatDeclareExternType) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_declare_extern_type(
+        &mut self,
+        node: &AstStatNode,
+        _stat: &AstStatDeclareExternType,
+    ) -> bool {
+        self.visit_stat(node)
     }
 
-    fn visit_stat_error(&mut self, node: &AstStatError) -> bool {
-        self.visit_stat(&node.base)
+    fn visit_stat_error(&mut self, node: &AstStatNode, _stat: &AstStatError) -> bool {
+        self.visit_stat(node)
     }
 
     fn visit_type(&mut self, _node: &AstTypeNode) -> bool {

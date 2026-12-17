@@ -18,7 +18,7 @@
 
 use core::ffi::c_void;
 
-use crate::arena::{AstArena, AstSlice, LocalId, TypeId, TypePackId};
+use crate::arena::{AstArena, AstSlice, BlockId, LocalId, StatId, TypeId, TypePackId};
 use crate::records::allocator::Allocator;
 use crate::records::ast_name::AstName;
 use crate::records::ast_name_table::AstNameTable;
@@ -31,12 +31,15 @@ use crate::records::position::Position;
 use crate::rtti::{ast_node_as, AstNodeClass};
 
 // Concrete node types referenced by the ported tests.
-use crate::records::ast_stat_block::AstStatBlock;
+use crate::records::ast_stat::AstStatKind;
+use crate::records::ast_stat_assign::AstStatAssign;
 use crate::records::ast_stat_compound_assign::AstStatCompoundAssign;
 use crate::records::ast_stat_expr::AstStatExpr;
 use crate::records::ast_stat_function::AstStatFunction;
 use crate::records::ast_stat_local::AstStatLocal;
+use crate::records::ast_stat_return::AstStatReturn;
 use crate::records::ast_stat_type_alias::AstStatTypeAlias;
+use crate::records::ast_stat_while::AstStatWhile;
 use crate::records::ast_type::AstTypeKind;
 use crate::records::ast_type_function::AstTypeFunction;
 use crate::records::ast_type_group::AstTypeGroup;
@@ -55,10 +58,6 @@ use crate::records::ast_expr_constant_integer::AstExprConstantInteger;
 use crate::records::ast_expr_constant_number::AstExprConstantNumber;
 use crate::records::ast_expr_constant_string::AstExprConstantString;
 use crate::records::ast_expr_type_assertion::AstExprTypeAssertion;
-use crate::records::ast_stat_assign::AstStatAssign;
-use crate::records::ast_stat_continue::AstStatContinue;
-use crate::records::ast_stat_return::AstStatReturn;
-use crate::records::ast_stat_while::AstStatWhile;
 use crate::records::hot_comment::HotComment;
 use crate::records::lexeme::Type as LexemeType;
 use crate::records::lexer::Lexer;
@@ -93,13 +92,22 @@ fn type_pack_explicit_with_cst() {
     };
     let result = fixture.parse_result("type T = () -> (number, ...string)", options);
     assert!(result.errors.is_empty());
-    let pack_id = unsafe {
-        assert!(!result.root.is_null());
-        assert_eq!((*result.root).body.size, 1);
-        let alias = as_node::<AstStatTypeAlias>((*(*result.root).body.data).cast());
-        assert!(!alias.is_null());
+    let pack_id = {
+        assert!(result.root.is_some());
+        let root_block = result.arena.block(result.root).expect("root block");
+        let root_stats = result.arena.stats(root_block.body);
+        assert_eq!(root_stats.len(), 1);
+        let Some(AstStatKind::TypeAlias(alias_id)) =
+            result.arena.stat(root_stats[0]).map(|n| n.kind)
+        else {
+            panic!("expected AstStatTypeAlias");
+        };
+        let alias = result
+            .arena
+            .stat_type_alias(alias_id)
+            .expect("expected AstStatTypeAlias payload");
         let Some(AstTypeKind::Function(fn_id)) =
-            result.arena.type_node((*alias).type_ptr).map(|n| &n.kind)
+            result.arena.type_node(alias.type_ptr).map(|n| &n.kind)
         else {
             panic!("expected AstTypeFunction");
         };
@@ -189,6 +197,85 @@ impl Fixture {
         }
     }
 
+    fn block_stats(&self, block: BlockId) -> &[StatId] {
+        let blk = self.arena.block(block).expect("expected valid BlockId");
+        self.arena.stats(blk.body)
+    }
+
+    fn stat_at(&self, block: BlockId, idx: usize) -> StatId {
+        self.block_stats(block)[idx]
+    }
+
+    fn as_stat_block(&self, id: StatId) -> Option<BlockId> {
+        match self.arena.stat(id)?.kind {
+            AstStatKind::Block(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn as_stat_local(&self, id: StatId) -> Option<&AstStatLocal> {
+        match self.arena.stat(id)?.kind {
+            AstStatKind::Local(l) => self.arena.stat_local(l),
+            _ => None,
+        }
+    }
+
+    fn as_stat_function(&self, id: StatId) -> Option<&AstStatFunction> {
+        match &self.arena.stat(id)?.kind {
+            AstStatKind::Function(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    fn as_stat_type_alias(&self, id: StatId) -> Option<&AstStatTypeAlias> {
+        match self.arena.stat(id)?.kind {
+            AstStatKind::TypeAlias(t) => self.arena.stat_type_alias(t),
+            _ => None,
+        }
+    }
+
+    fn as_stat_expr(&self, id: StatId) -> Option<&AstStatExpr> {
+        match &self.arena.stat(id)?.kind {
+            AstStatKind::Expr(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    fn as_stat_return(&self, id: StatId) -> Option<&AstStatReturn> {
+        match &self.arena.stat(id)?.kind {
+            AstStatKind::Return(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn as_stat_while(&self, id: StatId) -> Option<&AstStatWhile> {
+        match self.arena.stat(id)?.kind {
+            AstStatKind::While(w) => self.arena.stat_while(w),
+            _ => None,
+        }
+    }
+
+    fn as_stat_assign(&self, id: StatId) -> Option<&AstStatAssign> {
+        match self.arena.stat(id)?.kind {
+            AstStatKind::Assign(a) => self.arena.stat_assign(a),
+            _ => None,
+        }
+    }
+
+    fn as_stat_compound_assign(&self, id: StatId) -> Option<&AstStatCompoundAssign> {
+        match self.arena.stat(id)?.kind {
+            AstStatKind::CompoundAssign(c) => self.arena.stat_compound_assign(c),
+            _ => None,
+        }
+    }
+
+    fn is_stat_continue(&self, id: StatId) -> bool {
+        matches!(
+            self.arena.stat(id).map(|n| n.kind),
+            Some(AstStatKind::Continue(_))
+        )
+    }
+
     fn parse_result(&mut self, source: &str, options: ParseOptions) -> ParseResult {
         Parser::parse(
             source,
@@ -211,7 +298,7 @@ impl Fixture {
 
     /// `AstStatBlock* Fixture::parse(source)` — parse with default options and
     /// require no parse errors, returning the root block.
-    fn parse(&mut self, source: &str) -> *mut AstStatBlock {
+    fn parse(&mut self, source: &str) -> BlockId {
         let result = self.parse_result(source, ParseOptions::default());
         assert!(
             result.errors.is_empty(),
@@ -341,11 +428,6 @@ fn name_str(names: &AstNameTable, name: AstName) -> String {
     names.as_str_lossy(name).into_owned()
 }
 
-/// `node->location` — the `AstNode` base location of any node pointer.
-fn node_location<T>(node: *mut T) -> Location {
-    unsafe { (*(node as *mut AstNode)).location }
-}
-
 fn pos(line: u32, column: u32) -> Position {
     Position { line, column }
 }
@@ -445,14 +527,14 @@ fn initial_double_is_aligned() {
 fn basic_parse() {
     let mut f = Fixture::new();
     let stat = f.parse("print(\"Hello World!\")");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
 fn can_haz_annotations() {
     let mut f = Fixture::new();
     let block = f.parse("local foo: string = \"Hello Types!\"");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 }
 
 #[test]
@@ -461,45 +543,45 @@ fn local_with_annotation() {
 
     let mut f = Fixture::new();
     let block = f.parse(code);
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
-    unsafe {
-        assert!((*block).body.size > 0);
+    assert!(!f.block_stats(block).is_empty());
 
-        let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        assert!(!local.is_null());
+    let local = f
+        .as_stat_local(f.stat_at(block, 0))
+        .expect("expected AstStatLocal");
 
-        assert_eq!((*local).vars.len(), 1);
+    assert_eq!(local.vars.len(), 1);
 
-        let l = f.local_at((*local).vars, 0);
-        assert!(l.annotation.is_some());
+    let l = f.local_at(local.vars, 0);
+    assert!(l.annotation.is_some());
 
-        assert_eq!((*local).values.size, 1);
+    assert_eq!(local.values.size, 1);
 
-        assert_eq!(string_at_location(code, &l.location), "foo");
-    }
+    assert_eq!(string_at_location(code, &l.location), "foo");
 }
 
 #[test]
 fn type_names_can_contain_dots() {
     let mut f = Fixture::new();
     let block = f.parse("\n        local foo: SomeModule.CoolType\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 }
 
 #[test]
 fn functions_can_have_return_annotations() {
     let mut f = Fixture::new();
     let block = f.parse("\n        function foo(): number return 55 end\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
+    assert!(!f.block_stats(block).is_empty());
+
+    let stat_function = f
+        .as_stat_function(f.stat_at(block, 0))
+        .expect("expected AstStatFunction");
+
+    let func = stat_function.func;
     unsafe {
-        assert!((*block).body.size > 0);
-
-        let stat_function = as_node::<AstStatFunction>(at(&(*block).body, 0).cast());
-        assert!(!stat_function.is_null());
-
-        let func = (*stat_function).func;
         assert!((*func).return_annotation.is_some());
         let type_pack = f
             .as_type_pack_explicit((*func).return_annotation)
@@ -513,15 +595,16 @@ fn functions_can_have_return_annotations() {
 fn functions_can_have_a_function_type_annotation() {
     let mut f = Fixture::new();
     let block = f.parse("\n        function f(): (number) -> nil return nil end\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
+    assert!(!f.block_stats(block).is_empty());
+
+    let stat_func = f
+        .as_stat_function(f.stat_at(block, 0))
+        .expect("expected AstStatFunction");
+
+    let func = stat_func.func;
     unsafe {
-        assert!((*block).body.size > 0);
-
-        let stat_func = as_node::<AstStatFunction>(at(&(*block).body, 0).cast());
-        assert!(!stat_func.is_null());
-
-        let func = (*stat_func).func;
         assert!((*func).return_annotation.is_some());
         let type_pack = f
             .as_type_pack_explicit((*func).return_annotation)
@@ -539,15 +622,16 @@ fn functions_can_have_a_function_type_annotation() {
 fn function_return_type_should_disambiguate_from_function_type_and_multiple_returns() {
     let mut f = Fixture::new();
     let block = f.parse("\n        function f(): (number, string) return 1, \"foo\" end\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
+    assert!(!f.block_stats(block).is_empty());
+
+    let stat_func = f
+        .as_stat_function(f.stat_at(block, 0))
+        .expect("expected AstStatFunction");
+
+    let func = stat_func.func;
     unsafe {
-        assert!((*block).body.size > 0);
-
-        let stat_func = as_node::<AstStatFunction>(at(&(*block).body, 0).cast());
-        assert!(!stat_func.is_null());
-
-        let func = (*stat_func).func;
         assert!((*func).return_annotation.is_some());
         let type_pack = f
             .as_type_pack_explicit((*func).return_annotation)
@@ -573,15 +657,16 @@ fn function_return_type_should_disambiguate_from_function_type_and_multiple_retu
 fn function_return_type_should_parse_as_function_type_annotation_with_no_args() {
     let mut f = Fixture::new();
     let block = f.parse("\n        function f(): () -> nil return nil end\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
+    assert!(!f.block_stats(block).is_empty());
+
+    let stat_func = f
+        .as_stat_function(f.stat_at(block, 0))
+        .expect("expected AstStatFunction");
+
+    let func = stat_func.func;
     unsafe {
-        assert!((*block).body.size > 0);
-
-        let stat_func = as_node::<AstStatFunction>(at(&(*block).body, 0).cast());
-        assert!(!stat_func.is_null());
-
-        let func = (*stat_func).func;
         assert!((*func).return_annotation.is_some());
         let type_pack = f
             .as_type_pack_explicit((*func).return_annotation)
@@ -614,7 +699,7 @@ fn annotations_can_be_tables() {
     let mut f = Fixture::new();
     let stat =
         f.parse("\n        local zero: number\n        local one: {x: number, y: string}\n    ");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
@@ -623,7 +708,7 @@ fn tables_should_have_an_indexer_and_keys() {
     let stat = f.parse(
         "\n        local t: {\n            [string]: number,\n            f: () -> nil\n        }\n    ",
     );
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
@@ -631,7 +716,7 @@ fn tables_can_have_trailing_separator() {
     let mut f = Fixture::new();
     let stat =
         f.parse("\n        local zero: number\n        local one: {x: number, y: string, }\n    ");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
@@ -639,7 +724,7 @@ fn tables_can_use_semicolons() {
     let mut f = Fixture::new();
     let stat =
         f.parse("\n        local zero: number\n        local one: {x: number; y: string; }\n    ");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
@@ -648,59 +733,59 @@ fn other_places_where_type_annotations_are_allowed() {
     let stat = f.parse(
         "\n        for i: number = 0, 50 do end\n        for i: number, s: string in expr() do end\n    ",
     );
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
 fn nil_is_a_valid_type_name() {
     let mut f = Fixture::new();
     let stat = f.parse("\n        local n: nil\n    ");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
 fn function_type_annotation() {
     let mut f = Fixture::new();
     let stat = f.parse("\n        local f: (number, string) -> nil\n    ");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
 fn functions_can_return_multiple_values() {
     let mut f = Fixture::new();
     let stat = f.parse("\n        local f: (number) -> (number, number)\n    ");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
 fn functions_can_have_0_arguments() {
     let mut f = Fixture::new();
     let stat = f.parse("\n        local f: () -> number\n    ");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 }
 
 #[test]
 fn functions_can_return_0_values() {
     let mut f = Fixture::new();
     let block = f.parse("\n        local f: (number) -> ()\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 }
 
 #[test]
 fn intersection_of_two_function_types_if_no_returns() {
     let mut f = Fixture::new();
     let block = f.parse("\n        local f: (string) -> () & (number) -> ()\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
-    unsafe {
-        let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        let annotation = f
-            .as_type_intersection(f.local_at((*local).vars, 0).annotation)
-            .expect("expected AstTypeIntersection");
-        let members = f.arena.types(annotation.types);
-        assert!(f.as_type_function(members[0]).is_some());
-        assert!(f.as_type_function(members[1]).is_some());
-    }
+    let local = f
+        .as_stat_local(f.stat_at(block, 0))
+        .expect("expected AstStatLocal");
+    let annotation = f
+        .as_type_intersection(f.local_at(local.vars, 0).annotation)
+        .expect("expected AstTypeIntersection");
+    let members = f.arena.types(annotation.types);
+    assert!(f.as_type_function(members[0]).is_some());
+    assert!(f.as_type_function(members[1]).is_some());
 }
 
 #[test]
@@ -709,81 +794,74 @@ fn intersection_of_two_function_types_if_two_or_more_returns() {
     let block = f.parse(
         "\n        local f: (string) -> (string, number) & (number) -> (number, string)\n    ",
     );
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
-    unsafe {
-        let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        let annotation = f
-            .as_type_intersection(f.local_at((*local).vars, 0).annotation)
-            .expect("expected AstTypeIntersection");
-        let members = f.arena.types(annotation.types);
-        assert!(f.as_type_function(members[0]).is_some());
-        assert!(f.as_type_function(members[1]).is_some());
-    }
+    let local = f
+        .as_stat_local(f.stat_at(block, 0))
+        .expect("expected AstStatLocal");
+    let annotation = f
+        .as_type_intersection(f.local_at(local.vars, 0).annotation)
+        .expect("expected AstTypeIntersection");
+    let members = f.arena.types(annotation.types);
+    assert!(f.as_type_function(members[0]).is_some());
+    assert!(f.as_type_function(members[1]).is_some());
 }
 
 #[test]
 fn return_type_is_an_intersection_type_if_led_with_one_parenthesized_type() {
     let mut f = Fixture::new();
     let block = f.parse("\n        local f: (string) -> (string) & (number) -> (number)\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
-    unsafe {
-        let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        let annotation = f
-            .as_type_function(f.local_at((*local).vars, 0).annotation)
-            .expect("expected AstTypeFunction");
+    let local = f
+        .as_stat_local(f.stat_at(block, 0))
+        .expect("expected AstStatLocal");
+    let annotation = f
+        .as_type_function(f.local_at(local.vars, 0).annotation)
+        .expect("expected AstTypeFunction");
 
-        let return_type_pack = f
-            .as_type_pack_explicit(annotation.return_types)
-            .expect("expected AstTypePackExplicit");
-        let return_annotation = f
-            .as_type_intersection(f.arena.types(return_type_pack.type_list.types)[0])
-            .expect("expected AstTypeIntersection");
-        let members = f.arena.types(return_annotation.types);
-        assert!(f.as_type_group(members[0]).is_some());
-        assert!(f.as_type_function(members[1]).is_some());
-    }
+    let return_type_pack = f
+        .as_type_pack_explicit(annotation.return_types)
+        .expect("expected AstTypePackExplicit");
+    let return_annotation = f
+        .as_type_intersection(f.arena.types(return_type_pack.type_list.types)[0])
+        .expect("expected AstTypeIntersection");
+    let members = f.arena.types(return_annotation.types);
+    assert!(f.as_type_group(members[0]).is_some());
+    assert!(f.as_type_function(members[1]).is_some());
 }
 
 #[test]
 fn type_alias_to_a_typeof() {
     let mut f = Fixture::new();
     let block = f.parse("\n        type A = typeof(1)\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
-    unsafe {
-        assert!((*block).body.size > 0);
+    assert!(!f.block_stats(block).is_empty());
 
-        let type_alias_stat = as_node::<AstStatTypeAlias>(at(&(*block).body, 0).cast());
-        assert!(!type_alias_stat.is_null());
-        assert_eq!(node_location(type_alias_stat), loc(1, 8, 1, 26));
-    }
+    let stat0 = f.stat_at(block, 0);
+    assert!(f.as_stat_type_alias(stat0).is_some());
+    assert_eq!(f.arena.stat_location(stat0), loc(1, 8, 1, 26));
 }
 
 #[test]
 fn type_alias_should_point_to_string() {
     let mut f = Fixture::new();
     let block = f.parse("\n        type A = string\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
-    unsafe {
-        assert!((*block).body.size > 0);
-        assert!(!as_node::<AstStatTypeAlias>(at(&(*block).body, 0).cast()).is_null());
-    }
+    assert!(!f.block_stats(block).is_empty());
+    assert!(f.as_stat_type_alias(f.stat_at(block, 0)).is_some());
 }
 
 #[test]
 fn type_alias_should_not_interfere_with_type_function_call_or_assignment() {
     let mut f = Fixture::new();
     let block = f.parse("\n        type(\"a\")\n        type = nil\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
 
-    unsafe {
-        assert!((*block).body.size > 0);
-        let stat = as_node::<AstStatExpr>(at(&(*block).body, 0).cast());
-        assert!(!stat.is_null());
-    }
+    assert!(!f.block_stats(block).is_empty());
+    assert!(f.as_stat_expr(f.stat_at(block, 0)).is_some());
 }
 
 // ------------------------------------------------------------------------
@@ -815,12 +893,10 @@ fn type_alias_should_work_when_name_is_also_local() {
     let mut f = Fixture::new();
     let block = f.parse("\n        local A = nil\n        type A = string\n    ");
 
-    assert!(!block.is_null());
-    unsafe {
-        assert_eq!((*block).body.size, 2);
-        assert!(!as_node::<AstStatLocal>(at(&(*block).body, 0).cast()).is_null());
-        assert!(!as_node::<AstStatTypeAlias>(at(&(*block).body, 1).cast()).is_null());
-    }
+    assert!(block.is_some());
+    assert_eq!(f.block_stats(block).len(), 2);
+    assert!(f.as_stat_local(f.stat_at(block, 0)).is_some());
+    assert!(f.as_stat_type_alias(f.stat_at(block, 1)).is_some());
 }
 
 #[test]
@@ -830,18 +906,16 @@ fn type_alias_span_is_correct() {
         "\n        type Packed1<T...> = (T...) -> (T...)\n        type Packed2<T...> = (Packed1<T...>, T...) -> (Packed1<T...>, T...)\n    ",
     );
 
-    assert!(!block.is_null());
-    unsafe {
-        assert_eq!((*block).body.size, 2);
+    assert!(block.is_some());
+    assert_eq!(f.block_stats(block).len(), 2);
 
-        let t1 = as_node::<AstStatTypeAlias>(at(&(*block).body, 0).cast());
-        assert!(!t1.is_null());
-        assert_eq!(node_location(t1), loc(1, 8, 1, 45));
+    let s0 = f.stat_at(block, 0);
+    assert!(f.as_stat_type_alias(s0).is_some());
+    assert_eq!(f.arena.stat_location(s0), loc(1, 8, 1, 45));
 
-        let t2 = as_node::<AstStatTypeAlias>(at(&(*block).body, 1).cast());
-        assert!(!t2.is_null());
-        assert_eq!(node_location(t2), loc(2, 8, 2, 75));
-    }
+    let s1 = f.stat_at(block, 1);
+    assert!(f.as_stat_type_alias(s1).is_some());
+    assert_eq!(f.arena.stat_location(s1), loc(2, 8, 2, 75));
 }
 
 #[test]
@@ -952,16 +1026,17 @@ fn last_line_does_not_have_to_be_blank() {
 fn type_assertion_expression_binds_tightly() {
     let mut f = Fixture::new();
     let block = f.parse("\n        local a = one :: any + two :: any\n    ");
-    assert!(!block.is_null());
+    assert!(block.is_some());
+
+    assert_eq!(f.block_stats(block).len(), 1);
+
+    let local = f
+        .as_stat_local(f.stat_at(block, 0))
+        .expect("expected AstStatLocal");
+    assert_eq!(local.values.size, 1);
 
     unsafe {
-        assert_eq!((*block).body.size, 1);
-
-        let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        assert!(!local.is_null());
-        assert_eq!((*local).values.size, 1);
-
-        let bin = as_node::<AstExprBinary>(at(&(*local).values, 0).cast());
+        let bin = as_node::<AstExprBinary>(at(&local.values, 0).cast());
         assert!(!bin.is_null());
 
         assert!(!as_node::<AstExprTypeAssertion>((*bin).left.cast()).is_null());
@@ -1074,50 +1149,54 @@ fn parse_error_type_name() {
 fn parse_numbers_decimal() {
     let mut f = Fixture::new();
     let mut stat = f.parse("return 1, .5, 1.5, 1e-5, 1.5e-5, 12_345.1_25");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 
     unsafe {
-        let mut str_ = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-        assert_eq!((*str_).list.size, 6);
+        let str_ = *f
+            .as_stat_return(f.stat_at(stat, 0))
+            .expect("expected AstStatReturn");
+        assert_eq!(str_.list.size, 6);
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 0).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 0).cast())).value,
             1.0
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 1).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 1).cast())).value,
             0.5
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 2).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 2).cast())).value,
             1.5
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 3).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 3).cast())).value,
             1.0e-5
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 4).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 4).cast())).value,
             1.5e-5
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 5).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 5).cast())).value,
             12345.125
         );
 
         if nux_luau_common::FFlag::LuauIntegerType2.get() {
             stat = f.parse("return 1i, 1_000_000i");
-            assert!(!stat.is_null());
+            assert!(stat.is_some());
 
-            str_ = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-            assert_eq!((*str_).list.size, 2);
-            assert!(!as_node::<AstExprConstantInteger>(at(&(*str_).list, 0).cast()).is_null());
+            let str_ = *f
+                .as_stat_return(f.stat_at(stat, 0))
+                .expect("expected AstStatReturn");
+            assert_eq!(str_.list.size, 2);
+            assert!(!as_node::<AstExprConstantInteger>(at(&str_.list, 0).cast()).is_null());
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str_).list, 0).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str_.list, 0).cast())).value,
                 1
             );
-            assert!(!as_node::<AstExprConstantInteger>(at(&(*str_).list, 1).cast()).is_null());
+            assert!(!as_node::<AstExprConstantInteger>(at(&str_.list, 1).cast()).is_null());
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str_).list, 1).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str_.list, 1).cast())).value,
                 1_000_000
             );
         }
@@ -1128,25 +1207,27 @@ fn parse_numbers_decimal() {
 fn parse_numbers_hexadecimal() {
     let mut f = Fixture::new();
     let mut stat = f.parse("return 0xab, 0xAB05, 0xff_ff, 0xffffffffffffffff");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 
     unsafe {
-        let mut str_ = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-        assert_eq!((*str_).list.size, 4);
+        let str_ = *f
+            .as_stat_return(f.stat_at(stat, 0))
+            .expect("expected AstStatReturn");
+        assert_eq!(str_.list.size, 4);
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 0).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 0).cast())).value,
             0xab as f64
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 1).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 1).cast())).value,
             0xAB05 as f64
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 2).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 2).cast())).value,
             0xFFFF as f64
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 3).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 3).cast())).value,
             u64::MAX as f64
         );
 
@@ -1154,32 +1235,34 @@ fn parse_numbers_hexadecimal() {
             stat = f.parse(
                 "return 0xabi, 0XAB05i, 0xff_ffi, 0x7fffffffffffffffi, 0x8000000000000000i, 0xffffffffffffffffi",
             );
-            assert!(!stat.is_null());
+            assert!(stat.is_some());
 
-            str_ = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-            assert_eq!((*str_).list.size, 6);
+            let str_ = *f
+                .as_stat_return(f.stat_at(stat, 0))
+                .expect("expected AstStatReturn");
+            assert_eq!(str_.list.size, 6);
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str_).list, 0).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str_.list, 0).cast())).value,
                 0xab
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str_).list, 1).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str_.list, 1).cast())).value,
                 0xAB05
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str_).list, 2).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str_.list, 2).cast())).value,
                 0xFFFF
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str_).list, 3).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str_.list, 3).cast())).value,
                 i64::MAX
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str_).list, 4).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str_.list, 4).cast())).value,
                 i64::MIN
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str_).list, 5).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str_.list, 5).cast())).value,
                 -1
             );
         }
@@ -1192,25 +1275,27 @@ fn parse_numbers_binary() {
     let stat = f.parse(
         "return 0b1, 0b0, 0b101010, 0b1111111111111111111111111111111111111111111111111111111111111111",
     );
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 
     unsafe {
-        let str_ = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-        assert_eq!((*str_).list.size, 4);
+        let str_ = *f
+            .as_stat_return(f.stat_at(stat, 0))
+            .expect("expected AstStatReturn");
+        assert_eq!(str_.list.size, 4);
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 0).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 0).cast())).value,
             1.0
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 1).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 1).cast())).value,
             0.0
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 2).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 2).cast())).value,
             42.0
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&(*str_).list, 3).cast())).value,
+            (*as_node::<AstExprConstantNumber>(at(&str_.list, 3).cast())).value,
             u64::MAX as f64
         );
 
@@ -1218,32 +1303,34 @@ fn parse_numbers_binary() {
             let stat2 = f.parse(
                 "return 0b1i, 0b0i, 0b101010i, 0b111111111111111111111111111111111111111111111111111111111111111i, 0b1000000000000000000000000000000000000000000000000000000000000000i, 0b1111111111111111111111111111111111111111111111111111111111111111i",
             );
-            assert!(!stat2.is_null());
+            assert!(stat2.is_some());
 
-            let str2 = as_node::<AstStatReturn>(at(&(*stat2).body, 0).cast());
-            assert_eq!((*str2).list.size, 6);
+            let str2 = *f
+                .as_stat_return(f.stat_at(stat2, 0))
+                .expect("expected AstStatReturn");
+            assert_eq!(str2.list.size, 6);
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str2).list, 0).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str2.list, 0).cast())).value,
                 1
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str2).list, 1).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str2.list, 1).cast())).value,
                 0
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str2).list, 2).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str2.list, 2).cast())).value,
                 42
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str2).list, 3).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str2.list, 3).cast())).value,
                 i64::MAX
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str2).list, 4).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str2.list, 4).cast())).value,
                 i64::MIN
             );
             assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&(*str2).list, 5).cast())).value,
+                (*as_node::<AstExprConstantInteger>(at(&str2.list, 5).cast())).value,
                 -1
             );
         }
@@ -1366,23 +1453,20 @@ fn parse_continue() {
     let stat = f.parse(
         "\n        while true do\n            continue()\n            continue = 5\n            continue, continue = continue\n            continue\n        end\n    ",
     );
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 
-    unsafe {
-        assert_eq!((*stat).body.size, 1);
+    assert_eq!(f.block_stats(stat).len(), 1);
 
-        let wb = as_node::<AstStatWhile>(at(&(*stat).body, 0).cast());
-        assert!(!wb.is_null());
+    let wb = *f
+        .as_stat_while(f.stat_at(stat, 0))
+        .expect("expected AstStatWhile");
+    assert!(wb.body.is_some());
+    assert_eq!(f.block_stats(wb.body).len(), 4);
 
-        let wblock = as_node::<AstStatBlock>((*wb).body.cast());
-        assert!(!wblock.is_null());
-        assert_eq!((*wblock).body.size, 4);
-
-        assert!(!as_node::<AstStatExpr>(at(&(*wblock).body, 0).cast()).is_null());
-        assert!(!as_node::<AstStatAssign>(at(&(*wblock).body, 1).cast()).is_null());
-        assert!(!as_node::<AstStatAssign>(at(&(*wblock).body, 2).cast()).is_null());
-        assert!(!as_node::<AstStatContinue>(at(&(*wblock).body, 3).cast()).is_null());
-    }
+    assert!(f.as_stat_expr(f.stat_at(wb.body, 0)).is_some());
+    assert!(f.as_stat_assign(f.stat_at(wb.body, 1)).is_some());
+    assert!(f.as_stat_assign(f.stat_at(wb.body, 2)).is_some());
+    assert!(f.is_stat_continue(f.stat_at(wb.body, 3)));
 }
 
 #[test]
@@ -1400,17 +1484,15 @@ fn parse_export_type() {
     let stat = f.parse(
         "\n        export()\n        export = 5\n        export, export = export\n        export type A = number\n        type A = number\n    ",
     );
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 
-    unsafe {
-        assert_eq!((*stat).body.size, 5);
+    assert_eq!(f.block_stats(stat).len(), 5);
 
-        assert!(!as_node::<AstStatExpr>(at(&(*stat).body, 0).cast()).is_null());
-        assert!(!as_node::<AstStatAssign>(at(&(*stat).body, 1).cast()).is_null());
-        assert!(!as_node::<AstStatAssign>(at(&(*stat).body, 2).cast()).is_null());
-        assert!(!as_node::<AstStatTypeAlias>(at(&(*stat).body, 3).cast()).is_null());
-        assert!(!as_node::<AstStatTypeAlias>(at(&(*stat).body, 4).cast()).is_null());
-    }
+    assert!(f.as_stat_expr(f.stat_at(stat, 0)).is_some());
+    assert!(f.as_stat_assign(f.stat_at(stat, 1)).is_some());
+    assert!(f.as_stat_assign(f.stat_at(stat, 2)).is_some());
+    assert!(f.as_stat_type_alias(f.stat_at(stat, 3)).is_some());
+    assert!(f.as_stat_type_alias(f.stat_at(stat, 4)).is_some());
 }
 
 #[test]
@@ -1471,14 +1553,12 @@ fn parse_compound_assignment() {
     let mut f = Fixture::new();
     let block = f.parse("\n        a += 5\n    ");
 
-    assert!(!block.is_null());
-    unsafe {
-        assert_eq!((*block).body.size, 1);
-        let stat0 = at(&(*block).body, 0);
-        assert!(!as_node::<AstStatCompoundAssign>(stat0.cast()).is_null());
-        let ca = as_node::<AstStatCompoundAssign>(stat0.cast());
-        assert_eq!((*ca).op, AstExprBinary::Add);
-    }
+    assert!(block.is_some());
+    assert_eq!(f.block_stats(block).len(), 1);
+    let ca = f
+        .as_stat_compound_assign(f.stat_at(block, 0))
+        .expect("expected AstStatCompoundAssign");
+    assert_eq!(ca.op, AstExprBinary::Add);
 }
 
 #[test]
@@ -2170,27 +2250,27 @@ fn short_array_types() {
     let mut f = Fixture::new();
     let stat = f.parse("\n        local n: {string}\n    ");
 
-    assert!(!stat.is_null());
-    unsafe {
-        let local = as_node::<AstStatLocal>(at(&(*stat).body, 0).cast());
-        let annotation = f
-            .as_type_table(f.local_at((*local).vars, 0).annotation)
-            .expect("expected AstTypeTable");
-        assert_eq!(annotation.props.len(), 0);
-        assert!(annotation.indexer.is_some());
-        let indexer = f
-            .arena
-            .table_indexer(annotation.indexer)
-            .expect("expected AstTableIndexer");
-        let index_ref = f
-            .as_type_ref(indexer.index_type)
-            .expect("expected index AstTypeReference");
-        assert_eq!(name_str(&f.names, index_ref.name), "number");
-        let result_ref = f
-            .as_type_ref(indexer.result_type)
-            .expect("expected result AstTypeReference");
-        assert_eq!(name_str(&f.names, result_ref.name), "string");
-    }
+    assert!(stat.is_some());
+    let local = f
+        .as_stat_local(f.stat_at(stat, 0))
+        .expect("expected AstStatLocal");
+    let annotation = f
+        .as_type_table(f.local_at(local.vars, 0).annotation)
+        .expect("expected AstTypeTable");
+    assert_eq!(annotation.props.len(), 0);
+    assert!(annotation.indexer.is_some());
+    let indexer = f
+        .arena
+        .table_indexer(annotation.indexer)
+        .expect("expected AstTableIndexer");
+    let index_ref = f
+        .as_type_ref(indexer.index_type)
+        .expect("expected index AstTypeReference");
+    assert_eq!(name_str(&f.names, index_ref.name), "number");
+    let result_ref = f
+        .as_type_ref(indexer.result_type)
+        .expect("expected result AstTypeReference");
+    assert_eq!(name_str(&f.names, result_ref.name), "string");
 }
 
 #[test]
@@ -2219,21 +2299,21 @@ fn short_array_types_do_not_break_field_names() {
     let mut f = Fixture::new();
     let stat = f.parse("\n        local n: {string: number}\n    ");
 
-    assert!(!stat.is_null());
-    unsafe {
-        let local = as_node::<AstStatLocal>(at(&(*stat).body, 0).cast());
-        let annotation = f
-            .as_type_table(f.local_at((*local).vars, 0).annotation)
-            .expect("expected AstTypeTable");
-        assert_eq!(annotation.props.len(), 1);
-        assert!(annotation.indexer.is_none());
-        let prop = &f.arena.table_props(annotation.props)[0];
-        assert_eq!(name_str(&f.names, prop.name), "string");
-        let prop_ty = f
-            .as_type_ref(prop.r#type)
-            .expect("expected prop AstTypeReference");
-        assert_eq!(name_str(&f.names, prop_ty.name), "number");
-    }
+    assert!(stat.is_some());
+    let local = f
+        .as_stat_local(f.stat_at(stat, 0))
+        .expect("expected AstStatLocal");
+    let annotation = f
+        .as_type_table(f.local_at(local.vars, 0).annotation)
+        .expect("expected AstTypeTable");
+    assert_eq!(annotation.props.len(), 1);
+    assert!(annotation.indexer.is_none());
+    let prop = &f.arena.table_props(annotation.props)[0];
+    assert_eq!(name_str(&f.names, prop.name), "string");
+    let prop_ty = f
+        .as_type_ref(prop.r#type)
+        .expect("expected prop AstTypeReference");
+    assert_eq!(name_str(&f.names, prop_ty.name), "number");
 }
 
 #[test]
@@ -2268,13 +2348,16 @@ unsafe fn string_value_bytes(s: *mut AstExprConstantString) -> Vec<u8> {
 fn string_literal_call() {
     let mut f = Fixture::new();
     let stat = f.parse("do foo 'bar' end");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 
+    let dob = f
+        .as_stat_block(f.stat_at(stat, 0))
+        .expect("expected AstStatBlock");
+    let stc = *f
+        .as_stat_expr(f.stat_at(dob, 0))
+        .expect("expected AstStatExpr");
     unsafe {
-        let dob = as_node::<AstStatBlock>(at(&(*stat).body, 0).cast());
-        let stc = as_node::<AstStatExpr>(at(&(*dob).body, 0).cast());
-        assert!(!stc.is_null());
-        let ec = as_node::<AstExprCall>((*stc).expr.cast());
+        let ec = as_node::<AstExprCall>(stc.expr.cast());
         assert_eq!((*ec).args.size, 1);
         let arg = as_node::<AstExprConstantString>(at(&(*ec).args, 0).cast());
         assert!(!arg.is_null());
@@ -2286,13 +2369,13 @@ fn string_literal_call() {
 fn multiline_strings_newlines() {
     let mut f = Fixture::new();
     let stat = f.parse("return [=[\nfoo\r\nbar\n\nbaz\n]=]");
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
 
+    let ret = *f
+        .as_stat_return(f.stat_at(stat, 0))
+        .expect("expected AstStatReturn");
     unsafe {
-        let ret = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-        assert!(!ret.is_null());
-
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 0).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 0).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"foo\nbar\n\nbaz\n");
     }
@@ -2312,30 +2395,31 @@ return
 "#,
     );
 
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
+
+    let ret = *f
+        .as_stat_return(f.stat_at(stat, 0))
+        .expect("expected AstStatReturn");
+    assert_eq!(ret.list.size, 5);
 
     unsafe {
-        let ret = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-        assert!(!ret.is_null());
-        assert_eq!((*ret).list.size, 5);
-
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 0).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 0).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"foo\n\r");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 1).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 1).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"foo 4");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 2).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 2).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"foo 4");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 3).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 3).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"foo ");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 4).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 4).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"foo\xd1\x91");
     }
@@ -2346,22 +2430,23 @@ fn string_literals_escape_newline() {
     let mut f = Fixture::new();
     let stat = f.parse("return \"foo\\z\n   bar\", \"foo\\\n    bar\", \"foo\\\r\nbar\"");
 
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
+
+    let ret = *f
+        .as_stat_return(f.stat_at(stat, 0))
+        .expect("expected AstStatReturn");
+    assert_eq!(ret.list.size, 3);
 
     unsafe {
-        let ret = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-        assert!(!ret.is_null());
-        assert_eq!((*ret).list.size, 3);
-
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 0).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 0).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"foobar");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 1).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 1).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"foo\n    bar");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 2).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 2).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"foo\nbar");
     }
@@ -2382,34 +2467,35 @@ return
 "#,
     );
 
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
+
+    let ret = *f
+        .as_stat_return(f.stat_at(stat, 0))
+        .expect("expected AstStatReturn");
+    assert_eq!(ret.list.size, 6);
 
     unsafe {
-        let ret = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-        assert!(!ret.is_null());
-        assert_eq!((*ret).list.size, 6);
-
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 0).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 0).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"\xAB");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 1).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 1).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"\xE2\x80\xA4");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 2).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 2).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"\x79");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 3).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 3).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"\x01x");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 4).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 4).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"\t");
 
-        let str_ = as_node::<AstExprConstantString>(at(&(*ret).list, 5).cast());
+        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 5).cast());
         assert!(!str_.is_null());
         assert_eq!(string_value_bytes(str_).as_slice(), b"\n");
     }
@@ -2471,34 +2557,35 @@ return
 "#,
     );
 
-    assert!(!stat.is_null());
+    assert!(stat.is_some());
+
+    let ret = *f
+        .as_stat_return(f.stat_at(stat, 0))
+        .expect("expected AstStatReturn");
+    assert_eq!(ret.list.size, 6);
 
     unsafe {
-        let ret = as_node::<AstStatReturn>(at(&(*stat).body, 0).cast());
-        assert!(!ret.is_null());
-        assert_eq!((*ret).list.size, 6);
-
-        let num = as_node::<AstExprConstantNumber>(at(&(*ret).list, 0).cast());
+        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 0).cast());
         assert!(!num.is_null());
         assert_eq!((*num).value, 1.0);
 
-        let num = as_node::<AstExprConstantNumber>(at(&(*ret).list, 1).cast());
+        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 1).cast());
         assert!(!num.is_null());
         assert_eq!((*num).value, 1.5);
 
-        let num = as_node::<AstExprConstantNumber>(at(&(*ret).list, 2).cast());
+        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 2).cast());
         assert!(!num.is_null());
         assert_eq!((*num).value, 0.5);
 
-        let num = as_node::<AstExprConstantNumber>(at(&(*ret).list, 3).cast());
+        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 3).cast());
         assert!(!num.is_null());
         assert_eq!((*num).value, 123456_f64);
 
-        let num = as_node::<AstExprConstantNumber>(at(&(*ret).list, 4).cast());
+        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 4).cast());
         assert!(!num.is_null());
         assert_eq!((*num).value, 0x1234 as f64);
 
-        let num = as_node::<AstExprConstantNumber>(at(&(*ret).list, 5).cast());
+        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 5).cast());
         assert!(!num.is_null());
         assert_eq!((*num).value, 0x15 as f64);
     }
@@ -2516,12 +2603,10 @@ fn end_extent_of_functions_unions_and_intersections() {
     "#,
     );
 
-    unsafe {
-        assert_eq!((*block).body.size, 4);
-        assert_eq!(node_location(at(&(*block).body, 0)).end, pos(1, 35));
-        assert_eq!(node_location(at(&(*block).body, 1)).end, pos(2, 42));
-        assert_eq!(node_location(at(&(*block).body, 2)).end, pos(3, 42));
-    }
+    assert_eq!(f.block_stats(block).len(), 4);
+    assert_eq!(f.arena.stat_location(f.stat_at(block, 0)).end, pos(1, 35));
+    assert_eq!(f.arena.stat_location(f.stat_at(block, 1)).end, pos(2, 42));
+    assert_eq!(f.arena.stat_location(f.stat_at(block, 2)).end, pos(3, 42));
 }
 
 #[test]
@@ -2535,10 +2620,8 @@ fn end_extent_doesnt_consume_comments() {
     "#,
     );
 
-    unsafe {
-        assert_eq!((*block).body.size, 2);
-        assert_eq!(node_location(at(&(*block).body, 0)).end, pos(1, 23));
-    }
+    assert_eq!(f.block_stats(block).len(), 2);
+    assert_eq!(f.arena.stat_location(f.stat_at(block, 0)).end, pos(1, 23));
 }
 
 #[test]
@@ -2563,12 +2646,10 @@ fn end_extent_doesnt_consume_comments_even_with_capture() {
         "unexpected parse error(s): {}",
         first_error_message(&result),
     );
-    let block = result.root;
-
-    unsafe {
-        assert_eq!((*block).body.size, 2);
-        assert_eq!(node_location(at(&(*block).body, 0)).end, pos(1, 23));
-    }
+    let block = result.arena.block(result.root).expect("root block");
+    let stats = result.arena.stats(block.body);
+    assert_eq!(stats.len(), 2);
+    assert_eq!(result.arena.stat_location(stats[0]).end, pos(1, 23));
 }
 
 #[test]
@@ -2727,19 +2808,23 @@ fn table_type_recovers_array_element_after_rejected_string_property() {
         "unexpected error message: {}",
         result.errors[0].get_message()
     );
-    unsafe {
-        let alias =
-            ast_node_as::<AstStatTypeAlias>((*result.root).body.as_slice()[0] as *mut AstNode);
-        assert!(!alias.is_null());
-        let Some(AstTypeKind::Table(table)) =
-            result.arena.type_node((*alias).type_ptr).map(|n| &n.kind)
-        else {
-            panic!("expected AstTypeTable");
-        };
-        assert_eq!(table.props.len(), 0);
-        assert!(
-            table.indexer.is_some(),
-            "expected recovered array indexer after rejected string property"
-        );
-    }
+    let root_block = result.arena.block(result.root).expect("root block");
+    let root_stats = result.arena.stats(root_block.body);
+    let Some(AstStatKind::TypeAlias(alias_id)) = result.arena.stat(root_stats[0]).map(|n| n.kind)
+    else {
+        panic!("expected AstStatTypeAlias");
+    };
+    let alias = result
+        .arena
+        .stat_type_alias(alias_id)
+        .expect("expected AstStatTypeAlias payload");
+    let Some(AstTypeKind::Table(table)) = result.arena.type_node(alias.type_ptr).map(|n| &n.kind)
+    else {
+        panic!("expected AstTypeTable");
+    };
+    assert_eq!(table.props.len(), 0);
+    assert!(
+        table.indexer.is_some(),
+        "expected recovered array indexer after rejected string property"
+    );
 }

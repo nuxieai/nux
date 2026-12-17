@@ -1,13 +1,13 @@
 use crate::enums::type_compiler::Type;
 use crate::records::compiler::Compiler;
 use crate::records::loop_jump::LoopJump;
-use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn patch_loop_jumps(
         &mut self,
-        node: *mut AstNode,
+        location: Location,
         old_jumps: usize,
         end_label: usize,
         cont_label: usize,
@@ -18,10 +18,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         for lj in jumps {
             match lj.r#type {
                 Type::Break => {
-                    self.patch_jump(node, lj.label, end_label)?;
+                    self.patch_jump_loc(location, lj.label, end_label)?;
                 }
                 Type::Continue => {
-                    self.patch_jump(node, lj.label, cont_label)?;
+                    self.patch_jump_loc(location, lj.label, cont_label)?;
                 }
             }
         }

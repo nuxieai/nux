@@ -18,8 +18,6 @@ use nux_luau_ast::arena::{AstSlice, LocalId, TypePackId};
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
-use nux_luau_ast::records::ast_node::AstNode;
-use nux_luau_ast::records::ast_stat::AstStat;
 use nux_luau_ast::records::parse_result::ParseResult;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::enums::luau_bytecode_type::{
@@ -79,7 +77,7 @@ fn compile_or_throw_inner(
 ) -> Result<(), CompileError> {
     LUAU_TIMETRACE_SCOPE!("compileOrThrow", "Compiler");
 
-    LUAU_ASSERT!(!parse_result.root.is_null());
+    LUAU_ASSERT!(parse_result.root.is_some());
     LUAU_ASSERT!(parse_result.errors.is_empty());
 
     let mut optimization_level = input_options.optimization_level();
@@ -102,22 +100,18 @@ fn compile_or_throw_inner(
     }
 
     let root = parse_result.root;
-    let root_node = root as *mut AstNode;
     let arena = &parse_result.arena;
 
     let mut functions = Vec::<*mut AstExprFunction>::new();
     let root_location = {
         let mut function_visitor = FunctionVisitor::new(arena, &mut functions);
-        let loc = unsafe {
-            nux_luau_ast::visit::ast_stat_visit(arena, root as *mut AstStat, &mut function_visitor);
-            (*root).base.base.location
-        };
+        nux_luau_ast::visit::ast_stat_block_visit(arena, root, &mut function_visitor);
 
         if function_visitor.has_native_function {
             optimization_level = 2;
             type_info_level = 1;
         }
-        loc
+        arena.block_location(root)
     };
 
     let options = input_options.resolve(optimization_level, type_info_level);
@@ -138,7 +132,7 @@ fn compile_or_throw_inner(
             &mut compiler.class_locals,
             &mut compiler.exports.exported_functions,
             &mut compiler.exports.exported_variables,
-            root_node,
+            root,
         );
     } else {
         track_values_deprecated(
@@ -146,7 +140,7 @@ fn compile_or_throw_inner(
             &mut compiler.globals,
             &mut compiler.variables,
             &mut compiler.class_locals,
-            root_node,
+            root,
         );
     }
 
@@ -160,9 +154,7 @@ fn compile_or_throw_inner(
                 &mut compiler.getfenv_used,
                 &mut compiler.setfenv_used,
             );
-            unsafe {
-                nux_luau_ast::visit::ast_stat_visit(arena, root as *mut AstStat, &mut fenv_visitor);
-            }
+            nux_luau_ast::visit::ast_stat_block_visit(arena, root, &mut fenv_visitor);
         }
     }
 
@@ -191,7 +183,7 @@ fn compile_or_throw_inner(
             &compiler.globals,
             &compiler.variables,
             &options,
-            root_node,
+            root,
             compiler.names,
         );
 
@@ -199,7 +191,7 @@ fn compile_or_throw_inner(
             arena,
             &mut compiler.table_constants,
             &compiler.variables,
-            root_node,
+            root,
         );
 
         fold_constants(
@@ -212,14 +204,14 @@ fn compile_or_throw_inner(
             &compiler.builtins_fold_library_k,
             options.vector_precision == 1,
             options.library_member_constant_cb,
-            root_node,
+            root,
             compiler.names,
             &compiler.table_constants,
             None,
             None,
         )?;
 
-        predict_table_shapes(arena, &mut compiler.table_shapes, root_node, compiler.names);
+        predict_table_shapes(arena, &mut compiler.table_shapes, root, compiler.names);
     }
 
     if !options.userdata_types.is_empty() {
@@ -250,7 +242,7 @@ fn compile_or_throw_inner(
             &mut compiler.function_types,
             &mut compiler.local_types,
             &mut compiler.expr_types,
-            root_node,
+            root,
             host_vector_type,
             &compiler.userdata_types,
             &compiler.builtin_types,

@@ -13,11 +13,11 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         LUAU_ASSERT!(!self.exports.is_empty());
         LUAU_ASSERT!(!self.current_function.is_null());
 
-        self.ensure_export_table(self.current_function as *mut _)?;
-
-        let export_local = self.exports.export_table_local_id;
         let loc_node = self.current_function;
         let loc = unsafe { (*loc_node).base.base.location };
+        self.ensure_export_table(loc)?;
+
+        let export_local = self.exports.export_table_local_id;
         let table_reg = self.get_local_reg(export_local);
         LUAU_ASSERT!(table_reg >= 0);
         let table_reg = table_reg as u8;

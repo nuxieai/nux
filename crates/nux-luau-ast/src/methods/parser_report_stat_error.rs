@@ -1,7 +1,6 @@
+use crate::arena::{AstSlice, StatId};
 use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_error::AstStatError;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 
@@ -10,18 +9,15 @@ impl Parser<'_, '_> {
         &mut self,
         location: Location,
         expressions: AstArray<*mut AstExpr>,
-        statements: AstArray<*mut AstStat>,
+        statements: AstSlice<StatId>,
         format: core::fmt::Arguments<'_>,
-    ) -> Result<*mut AstStatError, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         self.report(location, format)?;
 
         let message_index = (self.parse_errors.len() as u32).saturating_sub(1);
 
-        Ok(self.alloc(AstStatError::new(
-            location,
-            expressions,
-            statements,
-            message_index,
-        )))
+        Ok(self
+            .arena
+            .alloc_stat_error(location, expressions, statements, message_index))
     }
 }

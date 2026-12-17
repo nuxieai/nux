@@ -1,5 +1,5 @@
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
@@ -8,7 +8,7 @@ const K_DEFAULT_ALLOC_PC: u32 = !0u32;
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn ensure_export_table(
         &mut self,
-        node: *mut AstNode,
+        location: Location,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         self.exports.has_exports = true;
 
@@ -19,7 +19,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         LUAU_ASSERT!(self.at_top_level());
 
-        let table_reg = self.alloc_reg(node, 1)?;
+        let table_reg = self.alloc_reg_loc(location, 1)?;
         {
             if nux_luau_common::FFlag::LuauOptimizeExportTable.get()
                 && self.exports.exported_table_cid != -1

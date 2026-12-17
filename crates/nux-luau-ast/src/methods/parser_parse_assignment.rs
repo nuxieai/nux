@@ -6,10 +6,8 @@
 //! target and value lists are gathered in scratch arenas (vars/values share the
 //! comma-position arena, stack-disciplined) and copied into the node.
 
+use crate::arena::StatId;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_node::AstNode;
-use crate::records::ast_stat::AstStat;
-use crate::records::ast_stat_assign::AstStatAssign;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -20,7 +18,7 @@ impl Parser<'_, '_> {
     pub fn parse_assignment(
         &mut self,
         mut initial: *mut AstExpr,
-    ) -> Result<*mut AstStat, crate::records::parser::ParseAbort> {
+    ) -> Result<StatId, crate::records::parser::ParseAbort> {
         if !self.is_expr_l_value(initial) {
             initial = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
                 self.report_l_value_error(initial)? as *mut AstExpr
@@ -92,17 +90,19 @@ impl Parser<'_, '_> {
             let end = last_value.map_or(Position::default(), |expr| (*expr).base.location.end);
             Location::new(begin, end)
         };
-        let node = p.alloc(AstStatAssign::new(location, vars_array, values_array));
+        let node = p
+            .arena
+            .alloc_stat_assign(location, vars_array, values_array);
 
         if p.options.store_cst_data {
             p.record_cst_stat_assign(
-                node as *mut AstNode,
+                node,
                 vars_comma_range,
                 equals_position,
                 values_comma_positions,
             );
         }
 
-        Ok(node as *mut AstStat)
+        Ok(node)
     }
 }

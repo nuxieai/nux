@@ -2,15 +2,16 @@ use crate::enums::kind::Kind;
 use crate::records::assignment::Assignment;
 use crate::records::compiler::Compiler;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_stat_assign(
         &mut self,
-        stat: *mut AstStatAssign,
+        location: Location,
+        stat_ref: &AstStatAssign,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let stat_ref = unsafe { &*stat };
         let stat_vars = stat_ref.vars.as_slice();
         let stat_values = stat_ref.values.as_slice();
         let saved_reg_top = self.reg_top;
@@ -39,7 +40,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 });
             }
 
-            self.resolve_assign_conflicts(stat as *mut _, &mut vars, &stat_ref.values)?;
+            self.resolve_assign_conflicts(location, &mut vars, &stat_ref.values)?;
 
             let paired = stat_vars.len().min(stat_values.len());
             for (i, &value) in stat_values.iter().take(paired).enumerate() {
@@ -48,7 +49,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         .len()
                         .saturating_sub(stat_values.len())
                         .saturating_add(1) as u32;
-                    let temp = self.alloc_reg(stat as *mut _, rest)?;
+                    let temp = self.alloc_reg_loc(location, rest)?;
                     self.compile_expr_temp_n(value, temp, rest as u8, true)?;
                     if let Some(tail) = vars.get_mut(i..) {
                         for (offset, var) in tail.iter_mut().enumerate() {

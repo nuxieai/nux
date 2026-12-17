@@ -1,5 +1,4 @@
-use crate::arena::AstArena;
-use crate::records::ast_stat_block::AstStatBlock;
+use crate::arena::{AstArena, BlockId};
 use crate::records::comment::Comment;
 use crate::records::hot_comment::HotComment;
 use crate::records::lexeme::Lexeme;
@@ -9,7 +8,7 @@ use alloc::vec::Vec;
 
 #[derive(Debug, Clone)]
 pub struct ParseResult {
-    pub root: *mut AstStatBlock,
+    pub root: BlockId,
     pub lines: usize,
     pub hotcomments: Vec<HotComment>,
     pub errors: Vec<ParseError>,
@@ -22,7 +21,7 @@ pub struct ParseResult {
 impl Default for ParseResult {
     fn default() -> Self {
         Self {
-            root: core::ptr::null_mut(),
+            root: BlockId::NONE,
             lines: 0,
             hotcomments: Vec::new(),
             errors: Vec::new(),

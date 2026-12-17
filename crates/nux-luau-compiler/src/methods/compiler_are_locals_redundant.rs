@@ -3,12 +3,7 @@ use crate::records::variable::Variable;
 use nux_luau_ast::records::ast_stat_local::AstStatLocal;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
-    pub fn are_locals_redundant(&mut self, stat: *mut AstStatLocal) -> bool {
-        if stat.is_null() {
-            return false;
-        }
-
-        let stat_ref = unsafe { &*stat };
+    pub fn are_locals_redundant(&self, stat_ref: &AstStatLocal) -> bool {
         let stat_vars = self.arena.locals(stat_ref.vars);
 
         // Extra expressions may have side effects
@@ -21,14 +16,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 return false;
             };
 
-            let v_opt = self.variables.find(&local_id);
-
-            let v_ptr = match v_opt {
-                Some(ptr) => ptr,
-                None => return false,
+            let Some(v): Option<&Variable> = self.variables.find(&local_id) else {
+                return false;
             };
 
-            let v: &Variable = v_ptr;
             if !v.constant {
                 return false;
             }

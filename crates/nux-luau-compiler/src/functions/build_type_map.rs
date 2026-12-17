@@ -1,11 +1,10 @@
 use alloc::vec::Vec;
-use nux_luau_ast::arena::{AstArena, LocalId};
+use nux_luau_ast::arena::{AstArena, BlockId, LocalId};
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
-use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
@@ -22,7 +21,7 @@ pub fn build_type_map(
     function_types: &mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
     local_types: &mut DenseHashMap<LocalId, LuauBytecodeType>,
     expr_types: &mut DenseHashMap<*mut AstExpr, LuauBytecodeType>,
-    root: *mut AstNode,
+    root: BlockId,
     host_vector_type: HostVectorType,
     userdata_types: &DenseHashMap<AstName, u8>,
     builtin_types: &BuiltinAstTypes,
@@ -47,7 +46,5 @@ pub fn build_type_map(
         bytecode,
     );
 
-    unsafe {
-        nux_luau_ast::visit::ast_node_visit(arena, root, &mut visitor);
-    }
+    nux_luau_ast::visit::ast_stat_block_visit(arena, root, &mut visitor);
 }

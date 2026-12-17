@@ -84,13 +84,6 @@ impl AstNodeRef for &crate::records::ast_expr::AstExpr {
     }
 }
 
-impl AstNodeRef for &crate::records::ast_stat::AstStat {
-    #[inline]
-    fn class_index(self) -> Option<i32> {
-        Some(self.base.class_index)
-    }
-}
-
 #[inline]
 pub fn ast_node_is<T: AstNodeClass>(node: impl AstNodeRef) -> bool {
     node.class_index() == Some(T::CLASS_INDEX)
@@ -142,27 +135,6 @@ mod tests {
         "AstExprIfElse",
         "AstExprInterpString",
         "AstExprError",
-        "AstStatBlock",
-        "AstStatIf",
-        "AstStatWhile",
-        "AstStatRepeat",
-        "AstStatBreak",
-        "AstStatContinue",
-        "AstStatReturn",
-        "AstStatExpr",
-        "AstStatLocal",
-        "AstStatFor",
-        "AstStatForIn",
-        "AstStatAssign",
-        "AstStatCompoundAssign",
-        "AstStatFunction",
-        "AstStatLocalFunction",
-        "AstStatTypeAlias",
-        "AstStatTypeFunction",
-        "AstStatDeclareGlobal",
-        "AstStatDeclareFunction",
-        "AstStatDeclareExternType",
-        "AstStatError",
     ];
 
     #[test]
