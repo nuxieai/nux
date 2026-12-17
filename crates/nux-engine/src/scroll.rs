@@ -5,6 +5,9 @@
 //! `AnimationFollow` source sampling.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use nux_kernels::math::mat2d::Mat2D;
 
 use crate::id::{BoxId, DragId, NodeIdx, ObjectRef, ScrollId};
 use crate::layout::LayoutTable;
@@ -108,6 +111,746 @@ pub const IOS_HOLD_STILL_ZERO_VELOCITY_S: f64 = 0.1;
 
 const SNAP_PULL_RATE: f32 = 12.0;
 const SETTLE_EPSILON: f32 = 0.1;
+const DEFAULT_SCROLL_THRESHOLD: f32 = 10.0;
+
+// ---------------------------------------------------------------------------
+// AOSP Android-34 scroll physics constants
+// (ViewConfiguration.java, OverScroller.java, EdgeEffect.java, Scroller.java,
+//  ScrollView.java, VelocityTracker.cpp)
+// ---------------------------------------------------------------------------
+
+/// `ViewConfiguration.TOUCH_SLOP` (8 dp).
+pub const ANDROID_TOUCH_SLOP_DP: f32 = 8.0;
+/// `ViewConfiguration.MINIMUM_FLING_VELOCITY` (50 dp/s).
+pub const ANDROID_MIN_FLING_VELOCITY_DP_S: f64 = 50.0;
+/// `ViewConfiguration.MAXIMUM_FLING_VELOCITY` (8000 dp/s).
+pub const ANDROID_MAX_FLING_VELOCITY_DP_S: f64 = 8000.0;
+/// `ViewConfiguration.SCROLL_FRICTION` (`0.015`).
+pub const ANDROID_SCROLL_FRICTION: f64 = 0.015;
+/// `OverScroller.SplineOverScroller.DECELERATION_RATE` (`ln(0.78) / ln(0.9)`).
+pub const ANDROID_DECELERATION_RATE: f64 = 2.358_201_815_415_162_5;
+/// `OverScroller.SplineOverScroller.INFLEXION`.
+pub const ANDROID_SPLINE_INFLEXION: f64 = 0.35;
+/// `OverScroller.SplineOverScroller.START_TENSION`.
+pub const ANDROID_SPLINE_START_TENSION: f64 = 0.5;
+/// `OverScroller.SplineOverScroller.END_TENSION`.
+pub const ANDROID_SPLINE_END_TENSION: f64 = 1.0;
+/// `OverScroller.SplineOverScroller.P1` (`START_TENSION * INFLEXION`).
+pub const ANDROID_SPLINE_P1: f64 = ANDROID_SPLINE_START_TENSION * ANDROID_SPLINE_INFLEXION;
+/// `OverScroller.SplineOverScroller.P2` (`1 - END_TENSION * (1 - INFLEXION)`).
+pub const ANDROID_SPLINE_P2: f64 =
+    1.0 - ANDROID_SPLINE_END_TENSION * (1.0 - ANDROID_SPLINE_INFLEXION);
+/// `OverScroller.SplineOverScroller` physical coefficient in dp/s²:
+/// `GRAVITY_EARTH (9.80665) * 39.37 (in/m) * 160.0 (dp/in) * 0.84`.
+/// Density cancels identically between `velocity_px`, `distance_px`, and `mPhysicalCoeff_px`.
+pub const ANDROID_PHYSICAL_COEFF_DP: f64 = 9.80665 * 39.37 * 160.0 * 0.84;
+/// `OverScroller.DEFAULT_DURATION` (250 ms = 0.25 s).
+pub const ANDROID_CONTENT_OFFSET_ANIM_DURATION_S: f32 = 0.25;
+/// `Scroller.ViscousFluidInterpolator.VISCOUS_FLUID_SCALE`.
+pub const ANDROID_VISCOUS_FLUID_SCALE: f64 = 8.0;
+/// `ImpulseVelocityTrackerStrategy::HORIZON` (100 ms = 0.1 s).
+pub const ANDROID_VT_HORIZON_S: f64 = 0.100;
+/// `VelocityTracker::ASSUME_POINTER_STOPPED_TIME` (40 ms = 0.04 s).
+pub const ANDROID_VT_ASSUME_STOPPED_S: f64 = 0.040;
+/// `VelocityTracker` history buffer capacity.
+pub const ANDROID_VT_HISTORY_SIZE: usize = 20;
+/// `EdgeEffect.NATURAL_FREQUENCY` (rad/s).
+pub const ANDROID_EDGE_NATURAL_FREQ: f64 = 24.657;
+/// `EdgeEffect.DAMPING_RATIO` (underdamped stretch spring).
+pub const ANDROID_EDGE_DAMPING_RATIO: f64 = 0.98;
+/// `EdgeEffect.ON_ABSORB_VELOCITY_ADJUSTMENT`.
+pub const ANDROID_EDGE_ON_ABSORB_VEL_ADJ: f64 = 13.0;
+/// `EdgeEffect.LINEAR_VELOCITY_TAKE_OVER` (px/s).
+pub const ANDROID_EDGE_LINEAR_VEL_TAKEOVER_PX_S: f64 = 200.0;
+/// `EdgeEffect.LINEAR_DISTANCE_TAKE_OVER` (px).
+pub const ANDROID_EDGE_LINEAR_DIST_TAKEOVER_PX: f64 = 8.0;
+/// `EdgeEffect.VELOCITY_THRESHOLD` (px/s).
+pub const ANDROID_EDGE_VEL_THRESHOLD: f64 = 0.01;
+/// `EdgeEffect.VALUE_THRESHOLD` (px).
+pub const ANDROID_EDGE_VAL_THRESHOLD: f64 = 0.001;
+/// `EdgeEffect.LINEAR_STRETCH_INTENSITY`.
+pub const ANDROID_EDGE_LINEAR_STRETCH: f64 = 0.016;
+/// `EdgeEffect.EXP_STRETCH_INTENSITY`.
+pub const ANDROID_EDGE_EXP_STRETCH: f64 = 0.016;
+/// `EdgeEffect.SCROLL_DIST_AFFECTED_BY_EXP_STRETCH`.
+pub const ANDROID_EDGE_EXP_DIST: f64 = 0.33;
+/// `ScrollView.FLING_DESTRETCH_FACTOR`.
+pub const ANDROID_FLING_DESTRETCH_FACTOR: f64 = 4.0;
+
+const ANDROID_SPLINE_SAMPLES: usize = 100;
+
+/// Platform scroll physics behavior selected for a [`ScrollTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollPlatform {
+    /// UIKit `UIScrollView` physics (iOS 27.1 disassembly).
+    Ios,
+    /// AOSP Android 14 `ScrollView` / `OverScroller` / `EdgeEffect` stretch physics.
+    Android,
+}
+
+impl Default for ScrollPlatform {
+    fn default() -> Self {
+        #[cfg(target_os = "android")]
+        {
+            Self::Android
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Self::Ios
+        }
+    }
+}
+
+struct AndroidSplineTables {
+    position: [f64; ANDROID_SPLINE_SAMPLES + 1],
+    time: [f64; ANDROID_SPLINE_SAMPLES + 1],
+}
+
+static ANDROID_SPLINE_TABLES: LazyLock<AndroidSplineTables> = LazyLock::new(|| {
+    let mut position = [0.0f64; ANDROID_SPLINE_SAMPLES + 1];
+    let mut time = [0.0f64; ANDROID_SPLINE_SAMPLES + 1];
+    let mut x_min = 0.0f64;
+    let mut y_min = 0.0f64;
+    for i in 0..ANDROID_SPLINE_SAMPLES {
+        let alpha = i as f64 / ANDROID_SPLINE_SAMPLES as f64;
+
+        let mut x_max = 1.0f64;
+        let mut x = 0.0f64;
+        let mut coef = 0.0f64;
+        for _ in 0..64 {
+            x = x_min + (x_max - x_min) * 0.5;
+            coef = 3.0 * x * (1.0 - x);
+            let tx = coef * ((1.0 - x) * ANDROID_SPLINE_P1 + x * ANDROID_SPLINE_P2) + x * x * x;
+            if (tx - alpha).abs() < 1e-5 {
+                break;
+            }
+            if tx > alpha {
+                x_max = x;
+            } else {
+                x_min = x;
+            }
+        }
+        position[i] = coef * ((1.0 - x) * ANDROID_SPLINE_START_TENSION + x) + x * x * x;
+
+        let mut y_max = 1.0f64;
+        let mut y = 0.0f64;
+        let mut y_coef = 0.0f64;
+        for _ in 0..64 {
+            y = y_min + (y_max - y_min) * 0.5;
+            y_coef = 3.0 * y * (1.0 - y);
+            let dy = y_coef * ((1.0 - y) * ANDROID_SPLINE_START_TENSION + y) + y * y * y;
+            if (dy - alpha).abs() < 1e-5 {
+                break;
+            }
+            if dy > alpha {
+                y_max = y;
+            } else {
+                y_min = y;
+            }
+        }
+        time[i] = y_coef * ((1.0 - y) * ANDROID_SPLINE_P1 + y * ANDROID_SPLINE_P2) + y * y * y;
+    }
+    position[ANDROID_SPLINE_SAMPLES] = 1.0;
+    time[ANDROID_SPLINE_SAMPLES] = 1.0;
+    AndroidSplineTables { position, time }
+});
+
+/// AOSP `OverScroller.SplineOverScroller.getSplineDeceleration` in dp/s.
+#[inline]
+fn android_spline_deceleration(velocity_dp_s: f64) -> f64 {
+    (ANDROID_SPLINE_INFLEXION * velocity_dp_s.abs()
+        / (ANDROID_SCROLL_FRICTION * ANDROID_PHYSICAL_COEFF_DP))
+        .ln()
+}
+
+/// AOSP `OverScroller.SplineOverScroller.getSplineFlingDistance` in dp (always non-negative).
+#[inline]
+pub fn android_spline_fling_distance(velocity_dp_s: f64) -> f64 {
+    if !velocity_dp_s.is_finite() || velocity_dp_s.abs() <= 1e-6 {
+        return 0.0;
+    }
+    let l = android_spline_deceleration(velocity_dp_s);
+    let decel_minus_one = ANDROID_DECELERATION_RATE - 1.0;
+    ANDROID_SCROLL_FRICTION
+        * ANDROID_PHYSICAL_COEFF_DP
+        * ((ANDROID_DECELERATION_RATE / decel_minus_one) * l).exp()
+}
+
+/// AOSP `OverScroller.SplineOverScroller.getSplineFlingDuration` in seconds.
+#[inline]
+pub fn android_spline_fling_duration_s(velocity_dp_s: f64) -> f64 {
+    if !velocity_dp_s.is_finite() || velocity_dp_s.abs() <= 1e-6 {
+        return 0.0;
+    }
+    let l = android_spline_deceleration(velocity_dp_s);
+    let decel_minus_one = ANDROID_DECELERATION_RATE - 1.0;
+    (l / decel_minus_one).exp()
+}
+
+/// AOSP `Scroller.ViscousFluidInterpolator.getInterpolation`.
+#[inline]
+pub fn android_viscous_fluid_curve(u: f64) -> f64 {
+    fn raw(mut x: f64) -> f64 {
+        x *= ANDROID_VISCOUS_FLUID_SCALE;
+        if x < 1.0 {
+            x - (1.0 - (-x).exp())
+        } else {
+            let start = 0.367_879_441_17_f64; // 1/e
+            let tail = 1.0 - (1.0 - x).exp();
+            start + tail * (1.0 - start)
+        }
+    }
+    let clamped = u.clamp(0.0, 1.0);
+    if clamped <= 0.0 {
+        return 0.0;
+    }
+    if clamped >= 1.0 {
+        return 1.0;
+    }
+    let norm = 1.0 / raw(1.0);
+    let offset = 1.0 - norm * raw(1.0);
+    let interpolated = norm * raw(clamped);
+    if interpolated > 0.0 {
+        (interpolated + offset).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// AOSP `EdgeEffect.dampStretchVector` (Android 12–15 `TYPE_STRETCH`).
+#[inline]
+pub fn android_damp_stretch_vector(normalized_vec: f64) -> f64 {
+    let clamped = normalized_vec.clamp(-1.0, 1.0);
+    if clamped == 0.0 {
+        return 0.0;
+    }
+    let sign = if clamped > 0.0 { 1.0 } else { -1.0 };
+    let overscroll = clamped.abs();
+    let linear_intensity = ANDROID_EDGE_LINEAR_STRETCH * overscroll;
+    let scalar = std::f64::consts::E / ANDROID_EDGE_EXP_DIST;
+    let exp_intensity = ANDROID_EDGE_EXP_STRETCH * (1.0 - (-overscroll * scalar).exp());
+    sign * (linear_intensity + exp_intensity)
+}
+
+#[inline]
+fn kinetic_energy_to_velocity(work: f64) -> f64 {
+    if work == 0.0 {
+        0.0
+    } else {
+        work.signum() * (2.0 * work.abs()).sqrt()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ImpulseSample {
+    x: f64,
+    y: f64,
+    t_s: f64,
+}
+
+/// AOSP Android 14 `ImpulseVelocityTrackerStrategy` (work/kinetic-energy
+/// velocity estimator over a 100 ms horizon with 40 ms stopped-pointer timeout).
+///
+/// Tracks cumulative scroll-offset deltas in dp and returns velocity in `dp/s`,
+/// clamped to `±ANDROID_MAX_FLING_VELOCITY_DP_S` (`8000 dp/s`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImpulseVelocityTracker {
+    samples: [ImpulseSample; ANDROID_VT_HISTORY_SIZE],
+    /// Index of oldest valid sample in `samples`.
+    start: usize,
+    /// Number of valid samples (`0..=ANDROID_VT_HISTORY_SIZE`).
+    len: usize,
+    cur_x: f64,
+    cur_y: f64,
+    cur_t_s: f64,
+    idle_since_move_s: f64,
+}
+
+impl Default for ImpulseVelocityTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImpulseVelocityTracker {
+    pub fn new() -> Self {
+        let mut tracker = Self {
+            samples: [ImpulseSample::default(); ANDROID_VT_HISTORY_SIZE],
+            start: 0,
+            len: 0,
+            cur_x: 0.0,
+            cur_y: 0.0,
+            cur_t_s: 0.0,
+            idle_since_move_s: 0.0,
+        };
+        tracker.push_sample(ImpulseSample::default());
+        tracker
+    }
+
+    /// Reset to an initial `ACTION_DOWN` anchor at `(0, 0, t = 0)`.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn push_sample(&mut self, sample: ImpulseSample) {
+        if self.len < ANDROID_VT_HISTORY_SIZE {
+            let slot = (self.start + self.len) % ANDROID_VT_HISTORY_SIZE;
+            self.samples[slot] = sample;
+            self.len += 1;
+        } else {
+            self.samples[self.start] = sample;
+            self.start = (self.start + 1) % ANDROID_VT_HISTORY_SIZE;
+        }
+    }
+
+    #[inline]
+    fn sample_at(&self, logical_idx: usize) -> ImpulseSample {
+        self.samples[(self.start + logical_idx) % ANDROID_VT_HISTORY_SIZE]
+    }
+
+    /// Record a pointer delta `(delta_x, delta_y)` in scroll-offset dp over `dt_s` seconds.
+    pub fn record_sample(&mut self, delta_x: f64, delta_y: f64, dt_s: f64) {
+        if !dt_s.is_finite() || dt_s < 0.0 {
+            return;
+        }
+        if dt_s == 0.0 && delta_x.abs() <= 1e-9 && delta_y.abs() <= 1e-9 {
+            return;
+        }
+        self.cur_x += delta_x;
+        self.cur_y += delta_y;
+        self.cur_t_s += dt_s;
+
+        if dt_s >= ANDROID_VT_ASSUME_STOPPED_S {
+            self.start = 0;
+            self.len = 0;
+        }
+        self.push_sample(ImpulseSample {
+            x: self.cur_x,
+            y: self.cur_y,
+            t_s: self.cur_t_s,
+        });
+
+        if delta_x.abs() > 1e-6 || delta_y.abs() > 1e-6 {
+            self.idle_since_move_s = 0.0;
+        } else {
+            self.idle_since_move_s += dt_s;
+        }
+    }
+
+    /// Accumulate idle time during a frame where the finger stayed down without moving.
+    pub fn record_idle_frame(&mut self, dt_s: f64) {
+        if dt_s.is_finite() && dt_s > 0.0 {
+            self.idle_since_move_s += dt_s;
+        }
+    }
+
+    fn axis_velocity(&self, extract: impl Fn(ImpulseSample) -> f64) -> f64 {
+        if self.len < 2 {
+            return 0.0;
+        }
+        let newest_idx = self.len - 1;
+        let newest_t = self.sample_at(newest_idx).t_s;
+
+        // Walk backward from newest within HORIZON, stopping at any gap > ASSUME_POINTER_STOPPED_TIME.
+        let mut oldest_idx = newest_idx;
+        while oldest_idx > 0 {
+            let prev = self.sample_at(oldest_idx - 1);
+            let curr = self.sample_at(oldest_idx);
+            if newest_t - prev.t_s > ANDROID_VT_HORIZON_S {
+                break;
+            }
+            if curr.t_s - prev.t_s > ANDROID_VT_ASSUME_STOPPED_S {
+                break;
+            }
+            oldest_idx -= 1;
+        }
+        if oldest_idx >= newest_idx {
+            return 0.0;
+        }
+
+        // Exact AOSP `ImpulseVelocityTrackerStrategy::getVelocity` kinetic energy integration.
+        let mut work = 0.0_f64;
+        let mut first = true;
+        for i in oldest_idx..newest_idx {
+            let s0 = self.sample_at(i);
+            let s1 = self.sample_at(i + 1);
+            let dt = s1.t_s - s0.t_s;
+            if dt <= 0.0 {
+                continue;
+            }
+            let vprev = kinetic_energy_to_velocity(work);
+            let vcurr = (extract(s1) - extract(s0)) / dt;
+            work += (vcurr - vprev) * vcurr.abs();
+            if first {
+                work *= 0.5;
+                first = false;
+            }
+        }
+        kinetic_energy_to_velocity(work).clamp(
+            -ANDROID_MAX_FLING_VELOCITY_DP_S,
+            ANDROID_MAX_FLING_VELOCITY_DP_S,
+        )
+    }
+
+    /// Compute release velocity `(vx_dp_s, vy_dp_s)` clamped to `±8000 dp/s`,
+    /// returning `(0, 0)` if the pointer was stationary for `>= 40 ms`.
+    pub fn release_velocity(&self, extra_idle_dt_s: f64) -> (f64, f64) {
+        let extra = if extra_idle_dt_s.is_finite() && extra_idle_dt_s > 0.0 {
+            extra_idle_dt_s
+        } else {
+            0.0
+        };
+        if self.idle_since_move_s.max(extra) >= ANDROID_VT_ASSUME_STOPPED_S {
+            return (0.0, 0.0);
+        }
+        (self.axis_velocity(|s| s.x), self.axis_velocity(|s| s.y))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AndroidSplineFling {
+    active: bool,
+    start: f64,
+    last_pos: f64,
+    final_pos: f64,
+    spline_distance: f64,
+    spline_duration_s: f64,
+    duration_s: f64,
+    elapsed_s: f64,
+    curr_velocity_dp_s: f64,
+    /// `-1` if clamped to `min`, `+1` if clamped to `max`, `0` if unclamped.
+    hit_edge: i8,
+}
+
+impl AndroidSplineFling {
+    fn abort(&mut self) {
+        self.active = false;
+        self.curr_velocity_dp_s = 0.0;
+        self.hit_edge = 0;
+    }
+
+    fn adjust_duration(spline_duration_s: f64, start: f64, old_final: f64, new_final: f64) -> f64 {
+        let old_distance = old_final - start;
+        if old_distance.abs() <= 1e-9 {
+            return 0.0;
+        }
+        let new_distance = new_final - start;
+        let x = (new_distance / old_distance).abs().clamp(0.0, 1.0);
+        let index = (ANDROID_SPLINE_SAMPLES as f64 * x) as usize;
+        if index < ANDROID_SPLINE_SAMPLES {
+            let x_inf = index as f64 / ANDROID_SPLINE_SAMPLES as f64;
+            let x_sup = (index + 1) as f64 / ANDROID_SPLINE_SAMPLES as f64;
+            let tables = &*ANDROID_SPLINE_TABLES;
+            let t_inf = tables.time[index];
+            let t_sup = tables.time[index + 1];
+            let time_coef = t_inf + (x - x_inf) / (x_sup - x_inf) * (t_sup - t_inf);
+            spline_duration_s * time_coef
+        } else {
+            spline_duration_s
+        }
+    }
+
+    fn start(&mut self, start: f64, velocity_dp_s: f64, min: f64, max: f64) {
+        self.abort();
+        if !velocity_dp_s.is_finite() || velocity_dp_s.abs() <= ANDROID_MIN_FLING_VELOCITY_DP_S {
+            return;
+        }
+        let spline_duration_s = android_spline_fling_duration_s(velocity_dp_s);
+        let total_distance = android_spline_fling_distance(velocity_dp_s);
+        if spline_duration_s <= 1e-6 || total_distance <= 1e-6 {
+            return;
+        }
+        let spline_distance = total_distance * velocity_dp_s.signum();
+        let unclamped_final = start + spline_distance;
+        let (final_pos, duration_s, hit_edge) = if unclamped_final < min {
+            (
+                min,
+                Self::adjust_duration(spline_duration_s, start, unclamped_final, min),
+                -1,
+            )
+        } else if unclamped_final > max {
+            (
+                max,
+                Self::adjust_duration(spline_duration_s, start, unclamped_final, max),
+                1,
+            )
+        } else {
+            (unclamped_final, spline_duration_s, 0)
+        };
+
+        self.active = true;
+        self.start = start;
+        self.last_pos = start;
+        self.final_pos = final_pos;
+        self.spline_distance = spline_distance;
+        self.spline_duration_s = spline_duration_s;
+        self.duration_s = duration_s;
+        self.elapsed_s = 0.0;
+        self.curr_velocity_dp_s = velocity_dp_s;
+        self.hit_edge = hit_edge;
+    }
+
+    fn evaluate_at(&self, t_norm: f64) -> (f64, f64) {
+        let t = t_norm.clamp(0.0, 1.0);
+        let index = (ANDROID_SPLINE_SAMPLES as f64 * t) as usize;
+        let (distance_coef, velocity_coef) = if index < ANDROID_SPLINE_SAMPLES {
+            let t_inf = index as f64 / ANDROID_SPLINE_SAMPLES as f64;
+            let t_sup = (index + 1) as f64 / ANDROID_SPLINE_SAMPLES as f64;
+            let tables = &*ANDROID_SPLINE_TABLES;
+            let d_inf = tables.position[index];
+            let d_sup = tables.position[index + 1];
+            let vel_coef = (d_sup - d_inf) / (t_sup - t_inf);
+            let dist_coef = d_inf + (t - t_inf) * vel_coef;
+            (dist_coef, vel_coef)
+        } else {
+            (1.0, 0.0)
+        };
+        let distance = distance_coef * self.spline_distance;
+        let curr_vel = if self.spline_duration_s > 1e-9 {
+            velocity_coef * self.spline_distance / self.spline_duration_s
+        } else {
+            0.0
+        };
+        (self.start + distance, curr_vel)
+    }
+
+    /// Advance by `dt_s`, returning `(delta, curr_velocity_dp_s, Option<(edge_sign, impact_speed_dp_s)>)`.
+    fn step(&mut self, dt_s: f64, min: f64, max: f64) -> (f64, f64, Option<(i8, f64)>) {
+        if !self.active {
+            return (0.0, 0.0, None);
+        }
+        let prev = self.last_pos;
+        self.elapsed_s += dt_s.max(0.0);
+        if self.elapsed_s >= self.duration_s || self.spline_duration_s <= 1e-9 {
+            let impact = if self.hit_edge != 0 && self.spline_duration_s > 1e-9 {
+                let t_hit = (self.duration_s / self.spline_duration_s).clamp(0.0, 1.0);
+                let (_, v_hit) = self.evaluate_at(t_hit);
+                let speed = v_hit.abs();
+                if speed > 1.0 {
+                    Some((self.hit_edge, speed))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let pos = self.final_pos.clamp(min, max);
+            self.last_pos = pos;
+            self.active = false;
+            self.curr_velocity_dp_s = 0.0;
+            self.hit_edge = 0;
+            return (pos - prev, 0.0, impact);
+        }
+
+        let t = (self.elapsed_s / self.spline_duration_s).clamp(0.0, 1.0);
+        let (pos, vel) = self.evaluate_at(t);
+        let clamped = pos.clamp(min, max);
+        self.last_pos = clamped;
+        self.curr_velocity_dp_s = vel;
+        (clamped - prev, vel, None)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AndroidEdgeState {
+    #[default]
+    Idle,
+    Pull,
+    Recede,
+}
+
+/// AOSP Android 12–15 `EdgeEffect` (`TYPE_STRETCH`) spring state for one edge.
+#[derive(Clone, Copy, Debug, Default)]
+struct AndroidEdgeEffect {
+    state: AndroidEdgeState,
+    /// Normalized pull/stretch distance in `0.0..=1.0`.
+    distance: f64,
+    /// Spring velocity in physical pixels/second.
+    velocity_px_s: f64,
+}
+
+impl AndroidEdgeEffect {
+    fn reset(&mut self) {
+        self.state = AndroidEdgeState::Idle;
+        self.distance = 0.0;
+        self.velocity_px_s = 0.0;
+    }
+
+    #[inline]
+    fn is_finished(&self) -> bool {
+        self.state == AndroidEdgeState::Idle
+    }
+
+    /// AOSP `EdgeEffect.onPullDistance(deltaDistance)` — returns consumed delta.
+    fn on_pull_distance(&mut self, delta_distance: f64) -> f64 {
+        let final_distance = (self.distance + delta_distance).max(0.0);
+        let delta = final_distance - self.distance;
+        if delta == 0.0 && self.distance == 0.0 {
+            return 0.0;
+        }
+        let next = final_distance.min(1.0);
+        self.distance = next;
+        self.velocity_px_s = 0.0;
+        self.state = if self.distance <= 0.0 {
+            AndroidEdgeState::Idle
+        } else {
+            AndroidEdgeState::Pull
+        };
+        delta
+    }
+
+    /// AOSP `EdgeEffect.onRelease()`.
+    fn on_release(&mut self) {
+        if self.state != AndroidEdgeState::Pull {
+            return;
+        }
+        self.velocity_px_s = 0.0;
+        if self.distance <= 0.0 {
+            self.distance = 0.0;
+            self.state = AndroidEdgeState::Idle;
+        } else {
+            self.state = AndroidEdgeState::Recede;
+        }
+    }
+
+    /// AOSP `EdgeEffect.onAbsorb(velocity)` (velocity in dp/s, converted to px/s via `pixel_scale`).
+    fn on_absorb(&mut self, velocity_dp_s: f64, pixel_scale: f64) {
+        let scale = if pixel_scale.is_finite() && pixel_scale > 0.0 {
+            pixel_scale
+        } else {
+            1.0
+        };
+        self.state = AndroidEdgeState::Recede;
+        self.velocity_px_s = velocity_dp_s * scale * ANDROID_EDGE_ON_ABSORB_VEL_ADJ;
+    }
+
+    /// Step the underdamped stretch spring (`EdgeEffect.updateSpring`).
+    /// Returns `true` while the animation is still active.
+    fn step(&mut self, dt_s: f64, extent_dp: f64, pixel_scale: f64) -> bool {
+        if self.state != AndroidEdgeState::Recede {
+            return false;
+        }
+        if !extent_dp.is_finite() || extent_dp <= 1e-3 {
+            self.reset();
+            return false;
+        }
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return true;
+        }
+        let scale = if pixel_scale.is_finite() && pixel_scale > 0.0 {
+            pixel_scale
+        } else {
+            1.0
+        };
+        let height_px = extent_dp * scale;
+
+        if self.velocity_px_s.abs() <= ANDROID_EDGE_LINEAR_VEL_TAKEOVER_PX_S
+            && (self.distance * height_px).abs() < ANDROID_EDGE_LINEAR_DIST_TAKEOVER_PX
+            && self.velocity_px_s != 0.0
+            && self.distance != 0.0
+            && self.velocity_px_s.signum() == -self.distance.signum()
+        {
+            self.velocity_px_s =
+                self.velocity_px_s.signum() * ANDROID_EDGE_LINEAR_VEL_TAKEOVER_PX_S;
+            let target_distance = self.distance + (self.velocity_px_s * dt_s / height_px);
+            if target_distance <= 0.0 || target_distance.signum() != self.distance.signum() {
+                self.reset();
+                return false;
+            }
+            self.distance = target_distance;
+            return true;
+        }
+
+        let w0 = ANDROID_EDGE_NATURAL_FREQ;
+        let zeta = ANDROID_EDGE_DAMPING_RATIO;
+        let damped_freq = w0 * (1.0 - zeta * zeta).sqrt();
+
+        let cos_coeff = self.distance * height_px;
+        let sin_coeff = (zeta * w0 * cos_coeff + self.velocity_px_s) / damped_freq;
+        let exp_term = (-zeta * w0 * dt_s).exp();
+        let (sin_wd, cos_wd) = (damped_freq * dt_s).sin_cos();
+
+        let dist_px = exp_term * (cos_coeff * cos_wd + sin_coeff * sin_wd);
+        let vel_px = dist_px * (-w0 * zeta)
+            + exp_term * (-damped_freq * cos_coeff * sin_wd + damped_freq * sin_coeff * cos_wd);
+
+        self.distance = dist_px / height_px;
+        self.velocity_px_s = vel_px;
+
+        if self.distance > 1.0 {
+            self.distance = 1.0;
+            self.velocity_px_s = 0.0;
+        }
+
+        let disp_px = self.distance * height_px;
+        if disp_px < 0.0
+            || (self.velocity_px_s.abs() < ANDROID_EDGE_VEL_THRESHOLD
+                && disp_px < ANDROID_EDGE_VAL_THRESHOLD)
+        {
+            self.reset();
+            return false;
+        }
+        true
+    }
+}
+
+/// Build an edge-anchored stretch `Mat2D` for a scroll container viewport `(vw, vh)`
+/// given Android stretch vectors `(vec_x, vec_y)`.
+/// Positive `vec` stretches from the start edge (`0`); negative `vec` stretches
+/// from the end edge (`vw` / `vh`). Returns `None` when no stretch is active.
+fn android_stretch_matrix(vec_x: f64, vec_y: f64, vw: f32, vh: f32) -> Option<Mat2D> {
+    let active_x = vec_x.abs() > 1e-6 && vw > 0.0;
+    let active_y = vec_y.abs() > 1e-6 && vh > 0.0;
+    if !active_x && !active_y {
+        return None;
+    }
+    let (sx, tx) = if active_x {
+        let s = (1.0 + vec_x.abs()) as f32;
+        let t = if vec_x < 0.0 { vw * (1.0 - s) } else { 0.0 };
+        (s, t)
+    } else {
+        (1.0, 0.0)
+    };
+    let (sy, ty) = if active_y {
+        let s = (1.0 + vec_y.abs()) as f32;
+        let t = if vec_y < 0.0 { vh * (1.0 - s) } else { 0.0 };
+        (s, t)
+    } else {
+        (1.0, 0.0)
+    };
+    Some(Mat2D::new(sx, 0.0, 0.0, sy, tx, ty))
+}
+
+/// Consume a fling delta out of an active opposite-side stretch (`ScrollView.consumeFlingInStretch`).
+fn consume_android_fling_in_stretch(
+    unconsumed: f64,
+    extent_dp: f64,
+    edge_start: &mut AndroidEdgeEffect,
+    edge_end: &mut AndroidEdgeEffect,
+) -> f64 {
+    if extent_dp <= 1e-3 {
+        return unconsumed;
+    }
+    if unconsumed > 0.0 && edge_start.distance > 0.0 {
+        let delta_dist = -unconsumed * ANDROID_FLING_DESTRETCH_FACTOR / extent_dp;
+        let consumed =
+            -extent_dp / ANDROID_FLING_DESTRETCH_FACTOR * edge_start.on_pull_distance(delta_dist);
+        if (consumed - unconsumed).abs() > 1e-6 {
+            edge_start.reset();
+        }
+        return unconsumed - consumed;
+    }
+    if unconsumed < 0.0 && edge_end.distance > 0.0 {
+        let delta_dist = unconsumed * ANDROID_FLING_DESTRETCH_FACTOR / extent_dp;
+        let consumed =
+            extent_dp / ANDROID_FLING_DESTRETCH_FACTOR * edge_end.on_pull_distance(delta_dist);
+        if (consumed - unconsumed).abs() > 1e-6 {
+            edge_end.reset();
+        }
+        return unconsumed - consumed;
+    }
+    unconsumed
+}
 
 // ---------------------------------------------------------------------------
 // Pure UIKit physics helpers
@@ -588,6 +1331,15 @@ pub struct ScrollEntry {
     fast_flick_end_time_s: f64,
     fast_flick_dir_x: i8,
     fast_flick_dir_y: i8,
+
+    // Internal AOSP Android-34 physics state
+    impulse_tracker: ImpulseVelocityTracker,
+    android_fling_x: AndroidSplineFling,
+    android_fling_y: AndroidSplineFling,
+    edge_left: AndroidEdgeEffect,
+    edge_right: AndroidEdgeEffect,
+    edge_top: AndroidEdgeEffect,
+    edge_bottom: AndroidEdgeEffect,
 }
 
 impl ScrollEntry {
@@ -636,6 +1388,13 @@ impl ScrollEntry {
             fast_flick_end_time_s: -10.0,
             fast_flick_dir_x: 0,
             fast_flick_dir_y: 0,
+            impulse_tracker: ImpulseVelocityTracker::new(),
+            android_fling_x: AndroidSplineFling::default(),
+            android_fling_y: AndroidSplineFling::default(),
+            edge_left: AndroidEdgeEffect::default(),
+            edge_right: AndroidEdgeEffect::default(),
+            edge_top: AndroidEdgeEffect::default(),
+            edge_bottom: AndroidEdgeEffect::default(),
         }
     }
 
@@ -668,6 +1427,62 @@ impl ScrollEntry {
     #[inline]
     pub fn is_elastic(&self) -> bool {
         matches!(self.physics, ScrollPhysicsKind::Elastic { .. })
+    }
+
+    /// Platform-effective touch slop threshold in logical points/dp.
+    /// Primer's compiler writes `10.0` as the default `ScrollConstraint` threshold;
+    /// on Android, that default resolves to AOSP's `8.0 dp` `ViewConfiguration.TOUCH_SLOP`,
+    /// while explicit non-default thresholds remain honored.
+    #[inline]
+    pub fn effective_threshold(&self, platform: ScrollPlatform) -> f32 {
+        if platform == ScrollPlatform::Android
+            && (self.threshold - DEFAULT_SCROLL_THRESHOLD).abs() < 1e-4
+        {
+            ANDROID_TOUCH_SLOP_DP
+        } else {
+            self.threshold
+        }
+    }
+
+    /// Current Android `EdgeEffect` damped stretch vector `(vec_x, vec_y)`.
+    /// Positive values stretch from the start edge (`left`/`top`); negative values
+    /// stretch from the end edge (`right`/`bottom`).
+    #[inline]
+    pub fn android_stretch_vector(&self) -> (f32, f32) {
+        let vx = android_damp_stretch_vector(self.edge_left.distance)
+            - android_damp_stretch_vector(self.edge_right.distance);
+        let vy = android_damp_stretch_vector(self.edge_top.distance)
+            - android_damp_stretch_vector(self.edge_bottom.distance);
+        (vx as f32, vy as f32)
+    }
+
+    /// Normalized Android `EdgeEffect` pull distances `(left, right, top, bottom)` in `0.0..=1.0`.
+    #[inline]
+    pub fn android_edge_distances(&self) -> (f32, f32, f32, f32) {
+        (
+            self.edge_left.distance as f32,
+            self.edge_right.distance as f32,
+            self.edge_top.distance as f32,
+            self.edge_bottom.distance as f32,
+        )
+    }
+
+    /// Whether any Android `EdgeEffect` stretch is currently active (pulling or receding).
+    #[inline]
+    pub fn has_active_android_edge(&self) -> bool {
+        !self.edge_left.is_finished()
+            || !self.edge_right.is_finished()
+            || !self.edge_top.is_finished()
+            || !self.edge_bottom.is_finished()
+    }
+
+    fn reset_android_state(&mut self) {
+        self.android_fling_x.abort();
+        self.android_fling_y.abort();
+        self.edge_left.reset();
+        self.edge_right.reset();
+        self.edge_top.reset();
+        self.edge_bottom.reset();
     }
 
     /// Configured deceleration rate per ms (`0.998` normal or `0.99` fast).
@@ -745,13 +1560,20 @@ impl ScrollEntry {
         self.vel_ms_y = 0.0;
         self.sync_public_velocity();
         self.is_decelerating = false;
+        self.android_fling_x.abort();
+        self.android_fling_y.abort();
         self.snap_target_x = None;
         self.snap_target_y = None;
         self.reveal = None;
     }
 
-    /// Resume elastic bounce-back if a touch caught an overscrolled view and lifted without dragging.
+    /// Resume elastic bounce-back (iOS) or release held edge stretch (Android)
+    /// if a touch caught an overscrolled view and lifted without dragging.
     pub fn resume_bounce_if_overscrolled(&mut self) {
+        self.edge_left.on_release();
+        self.edge_right.on_release();
+        self.edge_top.on_release();
+        self.edge_bottom.on_release();
         if !self.is_elastic() {
             return;
         }
@@ -773,14 +1595,50 @@ impl ScrollEntry {
         pixel_scale: f64,
         seeded_estimator: VelocityEstimator,
     ) {
+        self.begin_drag_for_platform(
+            ScrollPlatform::Ios,
+            clock_s,
+            pixel_scale,
+            seeded_estimator,
+            ImpulseVelocityTracker::new(),
+        );
+    }
+
+    /// Platform-aware drag start when a touch crosses the slop threshold.
+    pub fn begin_drag_for_platform(
+        &mut self,
+        platform: ScrollPlatform,
+        clock_s: f64,
+        pixel_scale: f64,
+        seeded_estimator: VelocityEstimator,
+        seeded_impulse: ImpulseVelocityTracker,
+    ) {
         self.active_drag = true;
         self.is_decelerating = false;
+        self.android_fling_x.abort();
+        self.android_fling_y.abort();
         self.snap_target_x = None;
         self.snap_target_y = None;
         self.reveal = None;
         self.vel_ms_x = 0.0;
         self.vel_ms_y = 0.0;
         self.sync_public_velocity();
+
+        if platform == ScrollPlatform::Android {
+            self.reset_fast_flick();
+            let max_x = f64::from(self.max_scroll_x());
+            let max_y = f64::from(self.max_scroll_y());
+            self.precise_offset_x = self.precise_offset_x.clamp(0.0, max_x);
+            self.precise_offset_y = self.precise_offset_y.clamp(0.0, max_y);
+            self.raw_offset_x = self.precise_offset_x;
+            self.raw_offset_y = self.precise_offset_y;
+            self.drag_origin_raw_x = self.raw_offset_x;
+            self.drag_origin_raw_y = self.raw_offset_y;
+            self.velocity_estimator = seeded_estimator;
+            self.impulse_tracker = seeded_impulse;
+            self.sync_public_offset();
+            return;
+        }
 
         if clock_s - self.fast_flick_end_time_s > IOS_FAST_FLICK_CHAIN_WINDOW_S {
             self.reset_fast_flick();
@@ -821,15 +1679,127 @@ impl ScrollEntry {
         self.drag_origin_raw_x = self.raw_offset_x;
         self.drag_origin_raw_y = self.raw_offset_y;
         self.velocity_estimator = seeded_estimator;
+        self.impulse_tracker = seeded_impulse;
     }
 
-    /// Finalize a drag on pointer lift, computing UIKit's blended release velocity,
-    /// enforcing the 250 pt/s coast floor inside bounds, updating the fast-flick
-    /// counter, and starting closed-form deceleration / bounce-back.
+    /// Finalize a drag on pointer lift (iOS default wrapper).
     pub fn end_drag(&mut self, clock_s: f64, release_idle_dt_s: f64) {
+        self.end_drag_for_platform(ScrollPlatform::Ios, clock_s, 1.0, release_idle_dt_s);
+    }
+
+    /// Platform-aware drag finalization on pointer lift.
+    pub fn end_drag_for_platform(
+        &mut self,
+        platform: ScrollPlatform,
+        clock_s: f64,
+        pixel_scale: f64,
+        release_idle_dt_s: f64,
+    ) {
         self.active_drag = false;
         let max_x = f64::from(self.max_scroll_x());
         let max_y = f64::from(self.max_scroll_y());
+
+        if platform == ScrollPlatform::Android {
+            let (mut vx_dp_s, mut vy_dp_s) =
+                self.impulse_tracker.release_velocity(release_idle_dt_s);
+            if !self.direction.allows_x() || max_x <= IOS_CAN_SCROLL_EPSILON {
+                vx_dp_s = 0.0;
+            }
+            if !self.direction.allows_y() || max_y <= IOS_CAN_SCROLL_EPSILON {
+                vy_dp_s = 0.0;
+            }
+            let speed_mult = match self.physics {
+                ScrollPhysicsKind::Elastic {
+                    speed_multiplier, ..
+                } => f64::from(speed_multiplier),
+                ScrollPhysicsKind::Clamped => 1.0,
+            };
+            if (speed_mult - 1.0).abs() > 1e-6 {
+                vx_dp_s = (vx_dp_s * speed_mult).clamp(
+                    -ANDROID_MAX_FLING_VELOCITY_DP_S,
+                    ANDROID_MAX_FLING_VELOCITY_DP_S,
+                );
+                vy_dp_s = (vy_dp_s * speed_mult).clamp(
+                    -ANDROID_MAX_FLING_VELOCITY_DP_S,
+                    ANDROID_MAX_FLING_VELOCITY_DP_S,
+                );
+            }
+
+            let elastic = self.is_elastic();
+            let finish_axis = |v_dp_s: f64,
+                               offset: f64,
+                               max_scroll: f64,
+                               viewport: f64,
+                               fling: &mut AndroidSplineFling,
+                               edge_start: &mut AndroidEdgeEffect,
+                               edge_end: &mut AndroidEdgeEffect|
+             -> f64 {
+                fling.abort();
+                if v_dp_s.abs() > ANDROID_MIN_FLING_VELOCITY_DP_S {
+                    let can_fling =
+                        (offset > 0.0 || v_dp_s > 0.0) && (offset < max_scroll || v_dp_s < 0.0);
+                    if can_fling {
+                        if !edge_start.is_finished() && v_dp_s > 0.0 {
+                            let stretch_dist = edge_start.distance * viewport;
+                            if android_spline_fling_distance(v_dp_s) < stretch_dist {
+                                edge_start.on_absorb(-v_dp_s, pixel_scale);
+                                edge_end.on_release();
+                                return 0.0;
+                            }
+                        } else if !edge_end.is_finished() && v_dp_s < 0.0 {
+                            let stretch_dist = edge_end.distance * viewport;
+                            if android_spline_fling_distance(-v_dp_s) < stretch_dist {
+                                edge_end.on_absorb(v_dp_s, pixel_scale);
+                                edge_start.on_release();
+                                return 0.0;
+                            }
+                        }
+                        fling.start(offset, v_dp_s, 0.0, max_scroll);
+                        edge_start.on_release();
+                        edge_end.on_release();
+                        return if fling.active { v_dp_s * 0.001 } else { 0.0 };
+                    }
+                    if elastic {
+                        if !edge_start.is_finished() {
+                            edge_start.on_absorb(-v_dp_s, pixel_scale);
+                            edge_end.on_release();
+                            return 0.0;
+                        }
+                        if !edge_end.is_finished() {
+                            edge_end.on_absorb(v_dp_s, pixel_scale);
+                            edge_start.on_release();
+                            return 0.0;
+                        }
+                    }
+                }
+                edge_start.on_release();
+                edge_end.on_release();
+                0.0
+            };
+
+            self.vel_ms_x = finish_axis(
+                vx_dp_s,
+                self.precise_offset_x,
+                max_x,
+                f64::from(self.viewport_width),
+                &mut self.android_fling_x,
+                &mut self.edge_left,
+                &mut self.edge_right,
+            );
+            self.vel_ms_y = finish_axis(
+                vy_dp_s,
+                self.precise_offset_y,
+                max_y,
+                f64::from(self.viewport_height),
+                &mut self.android_fling_y,
+                &mut self.edge_top,
+                &mut self.edge_bottom,
+            );
+            self.is_decelerating = self.android_fling_x.active || self.android_fling_y.active;
+            self.sync_public_velocity();
+            return;
+        }
+
         let outside_x = self.precise_offset_x < 0.0 || self.precise_offset_x > max_x;
         let outside_y = self.precise_offset_y < 0.0 || self.precise_offset_y > max_y;
         let outside_bounds = outside_x || outside_y;
@@ -941,10 +1911,36 @@ impl ScrollEntry {
         allow_overscroll: bool,
         pixel_scale: f64,
     ) -> (f32, f32) {
+        self.apply_scroll_delta_with_vel_for_platform(
+            ScrollPlatform::Ios,
+            delta_x,
+            delta_y,
+            vel_dx,
+            vel_dy,
+            dt,
+            allow_overscroll,
+            pixel_scale,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_scroll_delta_with_vel_for_platform(
+        &mut self,
+        platform: ScrollPlatform,
+        delta_x: f32,
+        delta_y: f32,
+        vel_dx: f32,
+        vel_dy: f32,
+        dt: f32,
+        allow_overscroll: bool,
+        pixel_scale: f64,
+    ) -> (f32, f32) {
         self.snap_target_x = None;
         self.snap_target_y = None;
         self.reveal = None;
         self.is_decelerating = false;
+        self.android_fling_x.abort();
+        self.android_fling_y.abort();
 
         let mut rem_x = delta_x;
         let mut rem_y = delta_y;
@@ -954,6 +1950,96 @@ impl ScrollEntry {
         let max_y = f64::from(self.max_scroll_y());
         let allow_x_scroll = self.direction.allows_x() && max_x > IOS_CAN_SCROLL_EPSILON;
         let allow_y_scroll = self.direction.allows_y() && max_y > IOS_CAN_SCROLL_EPSILON;
+
+        if platform == ScrollPlatform::Android {
+            let elastic = self.is_elastic();
+            let apply_android_axis = |delta: f32,
+                                      offset: &mut f64,
+                                      raw_offset: &mut f64,
+                                      max_scroll: f64,
+                                      viewport: f64,
+                                      edge_start: &mut AndroidEdgeEffect,
+                                      edge_end: &mut AndroidEdgeEffect|
+             -> f32 {
+                let mut d = f64::from(delta);
+                let can_overscroll = allow_overscroll && elastic && viewport > 1e-3;
+                // AOSP ScrollView.java:832-844: consume active edge stretch before scrolling.
+                if can_overscroll {
+                    if d < 0.0 && edge_end.distance > 0.0 {
+                        let consumed = viewport * edge_end.on_pull_distance(d / viewport);
+                        d -= consumed;
+                    } else if d > 0.0 && edge_start.distance > 0.0 {
+                        let consumed = -viewport * edge_start.on_pull_distance(-d / viewport);
+                        d -= consumed;
+                    }
+                }
+                let prev = *offset;
+                let target = (prev + d).clamp(0.0, max_scroll);
+                let unconsumed = (prev + d) - target;
+                *offset = target;
+                *raw_offset = target;
+
+                // AOSP ScrollView.java:857-870: feed unconsumed pull into start/end EdgeEffect.
+                if can_overscroll && unconsumed.abs() > 1e-9 {
+                    if unconsumed < 0.0 {
+                        edge_start.on_pull_distance(-unconsumed / viewport);
+                        if !edge_end.is_finished() {
+                            edge_end.on_release();
+                        }
+                    } else {
+                        edge_end.on_pull_distance(unconsumed / viewport);
+                        if !edge_start.is_finished() {
+                            edge_start.on_release();
+                        }
+                    }
+                    0.0
+                } else {
+                    unconsumed as f32
+                }
+            };
+
+            if allow_x_scroll {
+                rem_x = apply_android_axis(
+                    delta_x,
+                    &mut self.precise_offset_x,
+                    &mut self.raw_offset_x,
+                    max_x,
+                    f64::from(self.viewport_width),
+                    &mut self.edge_left,
+                    &mut self.edge_right,
+                );
+            }
+            if allow_y_scroll {
+                rem_y = apply_android_axis(
+                    delta_y,
+                    &mut self.precise_offset_y,
+                    &mut self.raw_offset_y,
+                    max_y,
+                    f64::from(self.viewport_height),
+                    &mut self.edge_top,
+                    &mut self.edge_bottom,
+                );
+            }
+
+            let eff_vdx = if allow_x_scroll {
+                f64::from(vel_dx)
+            } else {
+                0.0
+            };
+            let eff_vdy = if allow_y_scroll {
+                f64::from(vel_dy)
+            } else {
+                0.0
+            };
+            self.impulse_tracker
+                .record_sample(eff_vdx, eff_vdy, f64::from(dt));
+            let (vx_dp_s, vy_dp_s) = self.impulse_tracker.release_velocity(0.0);
+            self.vel_ms_x = vx_dp_s * 0.001;
+            self.vel_ms_y = vy_dp_s * 0.001;
+            self.sync_public_offset();
+            self.sync_public_velocity();
+            return (rem_x, rem_y);
+        }
 
         if allow_x_scroll {
             if allow_overscroll && self.is_elastic() {
@@ -1128,6 +2214,8 @@ pub struct ScrollTable {
     /// Display scale (`px / pt`) used for pixel-aligned rubber-band range and drawn offsets.
     pixel_scale: f64,
     pixel_scale_explicit: bool,
+    /// Active scroll physics platform (`Ios` on Apple/desktop by default, `Android` on Android).
+    platform: ScrollPlatform,
 }
 
 impl ScrollTable {
@@ -1143,7 +2231,19 @@ impl ScrollTable {
             clock_s: 0.0,
             pixel_scale: 1.0,
             pixel_scale_explicit: false,
+            platform: ScrollPlatform::default(),
         }
+    }
+
+    /// Active scroll physics platform (`Ios` or `Android`).
+    #[inline]
+    pub fn platform(&self) -> ScrollPlatform {
+        self.platform
+    }
+
+    /// Switch the scroll physics platform (`Ios` or `Android`).
+    pub fn set_platform(&mut self, platform: ScrollPlatform) {
+        self.platform = platform;
     }
 
     /// Monotonic scroll physics clock in seconds.
@@ -1386,8 +2486,9 @@ impl ScrollTable {
     }
 
     /// Compute and latch the nearest direct child snap target for `id` when `snap == true`.
-    /// Uses UIKit's exact deceleration projection (`x - (v - 0.01 * sgn(v)) / ln(f) * fastMult`).
+    /// Uses UIKit's exact deceleration projection on iOS and AOSP's spline projection on Android.
     pub fn latch_snap_target(&mut self, id: ScrollId, tree: &TreeTable, layout: &LayoutTable) {
+        let platform = self.platform;
         let Some(s) = self.scrolls.get_mut(id.as_usize()) else {
             return;
         };
@@ -1396,7 +2497,14 @@ impl ScrollTable {
         }
         let ln_f = s.deceleration_rate.ln();
         let project = |pos: f64, v_ms: f64, max_s: f32, fast_mult: f64| -> f32 {
-            let dist = if v_ms.abs() > 0.01 {
+            let dist = if platform == ScrollPlatform::Android {
+                let v_dp_s = v_ms * 1000.0;
+                if v_dp_s.abs() > ANDROID_MIN_FLING_VELOCITY_DP_S {
+                    android_spline_fling_distance(v_dp_s) * v_dp_s.signum()
+                } else {
+                    0.0
+                }
+            } else if v_ms.abs() > 0.01 {
                 -(v_ms - 0.01 * v_ms.signum()) / ln_f * fast_mult
             } else {
                 0.0
@@ -1453,6 +2561,7 @@ impl ScrollTable {
             s.snap_target_x = Some(tx);
             s.vel_ms_x = 0.0;
             s.velocity_x = 0.0;
+            s.android_fling_x.abort();
             s.is_decelerating = false;
             s.reveal = None;
         }
@@ -1460,6 +2569,7 @@ impl ScrollTable {
             s.snap_target_y = Some(ty);
             s.vel_ms_y = 0.0;
             s.velocity_y = 0.0;
+            s.android_fling_y.abort();
             s.is_decelerating = false;
             s.reveal = None;
         }
@@ -1500,6 +2610,9 @@ impl ScrollTable {
                 entry.velocity_x = 0.0;
                 entry.is_decelerating = false;
                 entry.reveal = None;
+                entry.android_fling_x.abort();
+                entry.edge_left.reset();
+                entry.edge_right.reset();
                 true
             }
             (PROP_SCROLL_OFFSET_Y, BorrowedValue::Number(v)) => {
@@ -1510,6 +2623,9 @@ impl ScrollTable {
                 entry.velocity_y = 0.0;
                 entry.is_decelerating = false;
                 entry.reveal = None;
+                entry.android_fling_y.abort();
+                entry.edge_top.reset();
+                entry.edge_bottom.reset();
                 true
             }
             (PROP_SCROLL_PERCENT_X, BorrowedValue::Number(p)) => {
@@ -1521,6 +2637,9 @@ impl ScrollTable {
                 entry.velocity_x = 0.0;
                 entry.is_decelerating = false;
                 entry.reveal = None;
+                entry.android_fling_x.abort();
+                entry.edge_left.reset();
+                entry.edge_right.reset();
                 true
             }
             (PROP_SCROLL_PERCENT_Y, BorrowedValue::Number(p)) => {
@@ -1532,6 +2651,9 @@ impl ScrollTable {
                 entry.velocity_y = 0.0;
                 entry.is_decelerating = false;
                 entry.reveal = None;
+                entry.android_fling_y.abort();
+                entry.edge_top.reset();
+                entry.edge_bottom.reset();
                 true
             }
             (PROP_SCROLL_INTERACTIVE, BorrowedValue::Bool(b)) => {
@@ -1569,18 +2691,36 @@ impl ScrollTable {
             (PROP_SCROLL_VELOCITY_X, BorrowedValue::Number(v)) => {
                 entry.vel_ms_x = f64::from(v) * 0.001;
                 entry.velocity_x = v;
-                entry.is_decelerating = entry.vel_ms_x * entry.vel_ms_x
-                    + entry.vel_ms_y * entry.vel_ms_y
-                    >= IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ;
+                if self.platform == ScrollPlatform::Android {
+                    let max_x = f64::from(entry.max_scroll_x());
+                    entry
+                        .android_fling_x
+                        .start(entry.precise_offset_x, f64::from(v), 0.0, max_x);
+                    entry.is_decelerating =
+                        entry.android_fling_x.active || entry.android_fling_y.active;
+                } else {
+                    entry.is_decelerating = entry.vel_ms_x * entry.vel_ms_x
+                        + entry.vel_ms_y * entry.vel_ms_y
+                        >= IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ;
+                }
                 entry.reveal = None;
                 true
             }
             (PROP_SCROLL_VELOCITY_Y, BorrowedValue::Number(v)) => {
                 entry.vel_ms_y = f64::from(v) * 0.001;
                 entry.velocity_y = v;
-                entry.is_decelerating = entry.vel_ms_x * entry.vel_ms_x
-                    + entry.vel_ms_y * entry.vel_ms_y
-                    >= IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ;
+                if self.platform == ScrollPlatform::Android {
+                    let max_y = f64::from(entry.max_scroll_y());
+                    entry
+                        .android_fling_y
+                        .start(entry.precise_offset_y, f64::from(v), 0.0, max_y);
+                    entry.is_decelerating =
+                        entry.android_fling_x.active || entry.android_fling_y.active;
+                } else {
+                    entry.is_decelerating = entry.vel_ms_x * entry.vel_ms_x
+                        + entry.vel_ms_y * entry.vel_ms_y
+                        >= IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ;
+                }
                 entry.reveal = None;
                 true
             }
@@ -1638,6 +2778,7 @@ impl ScrollTable {
     /// arbitrate overflow cleanly.
     pub fn scroll_wheel_overflow(&mut self, id: ScrollId, dx: f32, dy: f32) -> (bool, f32, f32) {
         let pixel_scale = self.pixel_scale;
+        let platform = self.platform;
         let Some(entry) = self.scrolls.get_mut(id.as_usize()) else {
             return (false, dx, dy);
         };
@@ -1645,13 +2786,23 @@ impl ScrollTable {
             return (false, dx, dy);
         }
         let prev = (entry.offset_x, entry.offset_y);
-        let (rem_x, rem_y) =
-            entry.apply_scroll_delta_with_vel(dx, dy, 0.0, 0.0, 0.0, false, pixel_scale);
+        let (rem_x, rem_y) = entry.apply_scroll_delta_with_vel_for_platform(
+            platform,
+            dx,
+            dy,
+            0.0,
+            0.0,
+            0.0,
+            false,
+            pixel_scale,
+        );
         entry.vel_ms_x = 0.0;
         entry.vel_ms_y = 0.0;
         entry.velocity_x = 0.0;
         entry.velocity_y = 0.0;
         entry.is_decelerating = false;
+        entry.android_fling_x.abort();
+        entry.android_fling_y.abort();
         let changed = entry.offset_x.to_bits() != prev.0.to_bits()
             || entry.offset_y.to_bits() != prev.1.to_bits();
         (changed, rem_x, rem_y)
@@ -1722,6 +2873,7 @@ impl ScrollTable {
         let mut stats = ScrollAdvanceStats::default();
         let dt_ms = f64::from(dt_pos) * 1000.0;
         let pixel_scale = self.pixel_scale;
+        let platform = self.platform;
         let snap_drawn_pixels = self.pixel_scale_explicit && pixel_scale > 1.0;
 
         for s in &mut self.scrolls {
@@ -1800,7 +2952,11 @@ impl ScrollTable {
                     } else {
                         (f64::from(anim.elapsed) / f64::from(anim.duration)).clamp(0.0, 1.0)
                     };
-                    let p = ios_content_offset_curve(u);
+                    let p = if platform == ScrollPlatform::Android {
+                        android_viscous_fluid_curve(u)
+                    } else {
+                        ios_content_offset_curve(u)
+                    };
                     if p >= 1.0 || no_remaining_travel {
                         s.precise_offset_x = f64::from(anim.target_x);
                         s.precise_offset_y = f64::from(anim.target_y);
@@ -1847,6 +3003,71 @@ impl ScrollTable {
                         s.vel_ms_y = 0.0;
                     }
                     s.is_decelerating = false;
+                    s.sync_public_offset();
+                    s.sync_public_velocity();
+                } else if s.is_decelerating && platform == ScrollPlatform::Android {
+                    let dt_s = f64::from(dt_pos);
+                    if dt_s > 0.0 {
+                        let elastic = s.is_elastic();
+                        if s.direction.allows_x() && s.android_fling_x.active {
+                            let (delta_x, vel_dp_s, impact) =
+                                s.android_fling_x.step(dt_s, 0.0, max_x);
+                            let rem_x = consume_android_fling_in_stretch(
+                                delta_x,
+                                f64::from(s.viewport_width),
+                                &mut s.edge_left,
+                                &mut s.edge_right,
+                            );
+                            s.precise_offset_x = (s.precise_offset_x + rem_x).clamp(0.0, max_x);
+                            s.raw_offset_x = s.precise_offset_x;
+                            s.vel_ms_x = vel_dp_s * 0.001;
+                            if let Some((edge_sign, impact_speed)) = impact
+                                && elastic
+                                && max_x > IOS_CAN_SCROLL_EPSILON
+                            {
+                                if edge_sign < 0 {
+                                    s.edge_left.on_absorb(impact_speed, pixel_scale);
+                                } else if edge_sign > 0 {
+                                    s.edge_right.on_absorb(impact_speed, pixel_scale);
+                                }
+                            }
+                        } else {
+                            s.vel_ms_x = 0.0;
+                        }
+
+                        if s.direction.allows_y() && s.android_fling_y.active {
+                            let (delta_y, vel_dp_s, impact) =
+                                s.android_fling_y.step(dt_s, 0.0, max_y);
+                            let rem_y = consume_android_fling_in_stretch(
+                                delta_y,
+                                f64::from(s.viewport_height),
+                                &mut s.edge_top,
+                                &mut s.edge_bottom,
+                            );
+                            s.precise_offset_y = (s.precise_offset_y + rem_y).clamp(0.0, max_y);
+                            s.raw_offset_y = s.precise_offset_y;
+                            s.vel_ms_y = vel_dp_s * 0.001;
+                            if let Some((edge_sign, impact_speed)) = impact
+                                && elastic
+                                && max_y > IOS_CAN_SCROLL_EPSILON
+                            {
+                                if edge_sign < 0 {
+                                    s.edge_top.on_absorb(impact_speed, pixel_scale);
+                                } else if edge_sign > 0 {
+                                    s.edge_bottom.on_absorb(impact_speed, pixel_scale);
+                                }
+                            }
+                        } else {
+                            s.vel_ms_y = 0.0;
+                        }
+
+                        s.is_decelerating = s.android_fling_x.active || s.android_fling_y.active;
+                        if s.is_decelerating {
+                            stats.owes_time = true;
+                        }
+                    } else {
+                        stats.owes_time = true;
+                    }
                     s.sync_public_offset();
                     s.sync_public_velocity();
                 } else if s.is_decelerating {
@@ -1950,10 +3171,23 @@ impl ScrollTable {
                         s.sync_public_offset();
                     }
                 }
+                if platform == ScrollPlatform::Android {
+                    let dt_s = f64::from(dt_pos);
+                    let vw = f64::from(s.viewport_width);
+                    let vh = f64::from(s.viewport_height);
+                    let left_active = s.edge_left.step(dt_s, vw, pixel_scale);
+                    let right_active = s.edge_right.step(dt_s, vw, pixel_scale);
+                    let top_active = s.edge_top.step(dt_s, vh, pixel_scale);
+                    let bottom_active = s.edge_bottom.step(dt_s, vh, pixel_scale);
+                    if left_active || right_active || top_active || bottom_active {
+                        stats.owes_time = true;
+                    }
+                }
             } else {
                 s.reveal = None;
                 if !s.moved_this_frame && dt_pos > 0.0 {
                     s.velocity_estimator.record_idle_frame(f64::from(dt_pos));
+                    s.impulse_tracker.record_idle_frame(f64::from(dt_pos));
                 }
                 s.moved_this_frame = false;
                 if !s.is_elastic() {
@@ -2016,6 +3250,30 @@ impl ScrollTable {
                 s.last_applied_x = drawn_x;
                 s.last_applied_y = drawn_y;
             }
+
+            // Apply or clear Android `EdgeEffect` edge-anchored content stretch on
+            // `s.owner_node`'s children (viewport box and overflow clip remain unscaled).
+            let stretch_mat = if platform == ScrollPlatform::Android {
+                let (vx, vy) = s.android_stretch_vector();
+                android_stretch_matrix(
+                    f64::from(vx),
+                    f64::from(vy),
+                    s.viewport_width,
+                    s.viewport_height,
+                )
+            } else {
+                None
+            };
+            if transforms.set_child_transform(s.owner_node, stretch_mat) {
+                let mut child = tree.first_child(s.owner_node);
+                while child.is_some() {
+                    if tree.kind(child).participates_in_transform_tree() {
+                        tree.mark_dirty(child, DirtyBits::WORLD_TRANSFORM);
+                        stats.offsets_applied = stats.offsets_applied.saturating_add(1);
+                    }
+                    child = tree.next_sibling(child);
+                }
+            }
         }
         stats
     }
@@ -2069,6 +3327,7 @@ impl ScrollTable {
         s.snap_target_x = None;
         s.snap_target_y = None;
         s.reveal = None;
+        s.reset_android_state();
         Some(true)
     }
 
@@ -2112,6 +3371,7 @@ impl ScrollTable {
         dy: f32,
         reduce_motion: bool,
     ) -> bool {
+        let platform = self.platform;
         let Some(s) = self.scrolls.get_mut(id.as_usize()).filter(|s| s.alive) else {
             return false;
         };
@@ -2159,7 +3419,11 @@ impl ScrollTable {
                     target_x,
                     target_y,
                     elapsed: 0.0,
-                    duration: IOS_CONTENT_OFFSET_ANIM_DURATION_S,
+                    duration: if platform == ScrollPlatform::Android {
+                        ANDROID_CONTENT_OFFSET_ANIM_DURATION_S
+                    } else {
+                        IOS_CONTENT_OFFSET_ANIM_DURATION_S
+                    },
                 });
             }
         }
@@ -2193,6 +3457,7 @@ impl ScrollTable {
         let t_min_y = tp0.y.min(tp1.y);
         let t_max_y = tp0.y.max(tp1.y);
 
+        let platform = self.platform;
         let mut any_moved = false;
         let mut cursor = tree.parent(target);
         while cursor.is_some() {
@@ -2290,7 +3555,11 @@ impl ScrollTable {
                             target_x,
                             target_y,
                             elapsed: 0.0,
-                            duration: IOS_CONTENT_OFFSET_ANIM_DURATION_S,
+                            duration: if platform == ScrollPlatform::Android {
+                                ANDROID_CONTENT_OFFSET_ANIM_DURATION_S
+                            } else {
+                                IOS_CONTENT_OFFSET_ANIM_DURATION_S
+                            },
                         });
                     }
                     any_moved = true;
@@ -2528,5 +3797,186 @@ mod tests {
         assert!(ios_content_offset_curve(0.1) < 0.03);
         assert_eq!(ios_content_offset_curve(0.9995), 1.0);
         assert_eq!(ios_content_offset_curve(1.0), 1.0);
+    }
+
+    #[test]
+    fn android_impulse_velocity_tracker_energy_horizon_and_stop_timeout() {
+        // Constant 1000 dp/s over 8 ms samples -> exact 1000 dp/s.
+        let mut vt = ImpulseVelocityTracker::new();
+        for _ in 0..5 {
+            vt.record_sample(0.0, 8.0, 0.008);
+        }
+        let (vx, vy) = vt.release_velocity(0.0);
+        assert_eq!(vx, 0.0);
+        assert!((vy - 1000.0).abs() < 1e-6, "expected 1000 dp/s, got {vy}");
+
+        // Accelerating flick: 500 dp/s then 1500 dp/s -> kinetic energy work integration:
+        // work0 = 0.5 * 500^2 = 125_000; work1 = 125_000 + (1500 - 500) * 1500 = 1_625_000;
+        // v = sqrt(2 * 1_625_000) = sqrt(3_250_000) ~= 1802.7756 dp/s.
+        let mut accel = ImpulseVelocityTracker::new();
+        accel.record_sample(0.0, 5.0, 0.010);
+        accel.record_sample(0.0, 15.0, 0.010);
+        let (_, vy_accel) = accel.release_velocity(0.0);
+        let expected_accel = (3_250_000.0_f64).sqrt();
+        assert!(
+            (vy_accel - expected_accel).abs() < 1e-3,
+            "expected {expected_accel}, got {vy_accel}"
+        );
+
+        // 100 ms horizon discards older slow samples when followed by > 100 ms of fast motion.
+        let mut horizon = ImpulseVelocityTracker::new();
+        horizon.record_sample(0.0, 1.0, 0.010); // 100 dp/s (will fall outside 100 ms horizon)
+        for _ in 0..12 {
+            horizon.record_sample(0.0, 10.0, 0.010); // 120 ms at 1000 dp/s
+        }
+        let (_, vy_horizon) = horizon.release_velocity(0.0);
+        assert!(
+            (vy_horizon - 1000.0).abs() < 1e-3,
+            "samples older than 100 ms must drop out of horizon: {vy_horizon}"
+        );
+
+        // 40 ms ASSUME_POINTER_STOPPED_TIME: holding still >= 40 ms before lift zeroes velocity;
+        // a single 16 ms frame does not.
+        let (_, vy_short_gap) = vt.release_velocity(0.016);
+        assert!((vy_short_gap - 1000.0).abs() < 1e-6);
+        let (_, vy_stopped) = vt.release_velocity(0.045);
+        assert_eq!(
+            vy_stopped, 0.0,
+            "holding >= 40 ms before lift must zero fling"
+        );
+
+        // Inter-sample gap >= 40 ms clears prior history (single remaining anchor -> 0 velocity).
+        let mut gap = ImpulseVelocityTracker::new();
+        gap.record_sample(0.0, 20.0, 0.010);
+        gap.record_sample(0.0, 20.0, 0.050); // >= 40 ms gap resets buffer to 1 sample
+        assert_eq!(gap.release_velocity(0.0), (0.0, 0.0));
+
+        // Clamped at MAXIMUM_FLING_VELOCITY = 8000 dp/s.
+        let mut extreme = ImpulseVelocityTracker::new();
+        extreme.record_sample(0.0, 200.0, 0.010); // 20_000 dp/s
+        let (_, vy_max) = extreme.release_velocity(0.0);
+        assert_eq!(vy_max, ANDROID_MAX_FLING_VELOCITY_DP_S);
+    }
+
+    #[test]
+    fn android_spline_fling_distance_duration_and_rate_independence() {
+        // Verify AOSP OverScroller.SplineOverScroller formulas at 1000 dp/s and 3000 dp/s.
+        let d1000 = android_spline_fling_distance(1000.0);
+        let t1000 = android_spline_fling_duration_s(1000.0);
+        let d3000 = android_spline_fling_distance(3000.0);
+        let t3000 = android_spline_fling_duration_s(3000.0);
+        assert!(
+            (d1000 - 194.31).abs() < 0.5,
+            "1000 dp/s AOSP spline distance expected ~194.31 dp, got {d1000}"
+        );
+        assert!(
+            (t1000 - 0.555).abs() < 0.005,
+            "1000 dp/s AOSP spline duration expected ~0.555 s, got {t1000}"
+        );
+        assert!(
+            d3000 > d1000 * 5.0 && t3000 > t1000 * 2.0,
+            "3000 dp/s spline should scale superlinearly (d3000={d3000}, t3000={t3000})"
+        );
+
+        // Frame-rate independence across 60 Hz, 90 Hz, and 120 Hz.
+        let run_fling = |dt_s: f64| -> (f64, f64) {
+            let mut f = AndroidSplineFling::default();
+            f.start(0.0, 2000.0, 0.0, 100_000.0);
+            let mut pos = 0.0;
+            let mut elapsed = 0.0;
+            while f.active && elapsed < 10.0 {
+                let (delta, _, _) = f.step(dt_s, 0.0, 100_000.0);
+                pos += delta;
+                elapsed += dt_s;
+            }
+            (pos, elapsed)
+        };
+        let (p60, t60) = run_fling(1.0 / 60.0);
+        let (p90, t90) = run_fling(1.0 / 90.0);
+        let (p120, t120) = run_fling(1.0 / 120.0);
+        assert!(
+            (p60 - p120).abs() < 1e-6 && (p90 - p120).abs() < 1e-6,
+            "spline final pos must be frame-rate exact: p60={p60} p90={p90} p120={p120}"
+        );
+        assert!(
+            (t60 - t120).abs() <= 1.0 / 60.0 + 1e-6 && (t90 - t120).abs() <= 1.0 / 60.0 + 1e-6,
+            "spline duration must agree within one frame: t60={t60} t90={t90} t120={t120}"
+        );
+
+        // Edge clamp via adjustDuration shortens duration and reports non-zero edge impact speed.
+        let mut clamped = AndroidSplineFling::default();
+        clamped.start(0.0, 3000.0, 0.0, 200.0);
+        assert!(clamped.active);
+        assert!(clamped.duration_s < clamped.spline_duration_s);
+        let mut pos = 0.0;
+        let mut impact = None;
+        for _ in 0..120 {
+            let (delta, _, hit) = clamped.step(1.0 / 120.0, 0.0, 200.0);
+            pos += delta;
+            if hit.is_some() {
+                impact = hit;
+                break;
+            }
+        }
+        assert!((pos - 200.0).abs() < 1e-6);
+        let (edge_sign, impact_speed) = impact.expect("clamped spline must report edge impact");
+        assert_eq!(edge_sign, 1);
+        assert!(
+            impact_speed > 1000.0,
+            "fast fling hitting 200 dp edge must retain high impact speed: {impact_speed}"
+        );
+    }
+
+    #[test]
+    fn android_edge_effect_stretch_spring_and_viscous_fluid_curve() {
+        // dampStretchVector: 0 -> 0, 1.0 -> ~0.032, odd symmetry.
+        assert_eq!(android_damp_stretch_vector(0.0), 0.0);
+        let max_stretch = android_damp_stretch_vector(1.0);
+        assert!(
+            (max_stretch - 0.032).abs() < 0.0005,
+            "max stretch at d=1.0 expected ~0.032, got {max_stretch}"
+        );
+        assert!(
+            (android_damp_stretch_vector(-0.5) + android_damp_stretch_vector(0.5)).abs() < 1e-9
+        );
+
+        // Pull, clamp to 1.0, destretch partially, and return to Idle at 0.
+        let mut edge = AndroidEdgeEffect::default();
+        assert!(edge.is_finished());
+        let c1 = edge.on_pull_distance(0.4);
+        assert!((c1 - 0.4).abs() < 1e-9);
+        assert!((edge.distance - 0.4).abs() < 1e-9);
+        assert!(!edge.is_finished());
+        let c2 = edge.on_pull_distance(-0.6);
+        assert!((c2 - (-0.4)).abs() < 1e-9);
+        assert_eq!(edge.distance, 0.0);
+        assert!(edge.is_finished());
+
+        // onAbsorb launches positive stretch peak then springs back cleanly to Idle.
+        edge.on_absorb(1500.0, 2.0);
+        assert!(!edge.is_finished());
+        let mut peak = 0.0f64;
+        let mut settled = false;
+        for _ in 0..240 {
+            let active = edge.step(1.0 / 120.0, 600.0, 2.0);
+            peak = peak.max(edge.distance);
+            if !active {
+                settled = true;
+                break;
+            }
+        }
+        assert!(peak > 0.2 && peak <= 1.0, "absorb peak={peak}");
+        assert!(settled && edge.is_finished() && edge.distance == 0.0);
+
+        // ViscousFluidInterpolator: 0 -> 0, 1 -> 1, monotonic ease-out.
+        assert_eq!(android_viscous_fluid_curve(0.0), 0.0);
+        assert_eq!(android_viscous_fluid_curve(1.0), 1.0);
+        let mid = android_viscous_fluid_curve(0.5);
+        assert!(
+            mid > 0.75 && mid < 0.98,
+            "viscous fluid midpoint should ease out strongly, got {mid}"
+        );
+        assert!(android_viscous_fluid_curve(0.25) < mid);
+        assert!(mid < android_viscous_fluid_curve(0.75));
     }
 }

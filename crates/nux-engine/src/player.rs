@@ -1266,6 +1266,17 @@ impl EnginePlayer {
         Ok(())
     }
 
+    /// Active scroll physics platform (`Ios` or `Android`).
+    #[inline]
+    pub fn scroll_platform(&self) -> crate::scroll::ScrollPlatform {
+        self.scene.scroll_platform()
+    }
+
+    /// Select the scroll physics platform (`Ios` or `Android`).
+    pub fn set_scroll_platform(&mut self, platform: crate::scroll::ScrollPlatform) {
+        self.scene.set_scroll_platform(platform);
+    }
+
     /// Synchronize the active display pixel ratio (artboard-to-surface scale)
     /// into `<scene3d>` controllers and offscreen render targets. Returns `true`
     /// when the effective pixel ratio changed.

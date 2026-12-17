@@ -1018,6 +1018,17 @@ impl Scene {
         }
     }
 
+    /// Active scroll physics platform (`Ios` on Apple/desktop by default, `Android` on Android).
+    #[inline]
+    pub fn scroll_platform(&self) -> crate::scroll::ScrollPlatform {
+        self.scrolls.platform()
+    }
+
+    /// Select the scroll physics platform (`Ios` or `Android`).
+    pub fn set_scroll_platform(&mut self, platform: crate::scroll::ScrollPlatform) {
+        self.scrolls.set_platform(platform);
+    }
+
     /// Update the active display pixel ratio (artboard-to-surface scale) for
     /// high-DPI offscreen rendering in `<scene3d>` and pixel-aligned scroll
     /// presentation. Returns `true` when `<scene3d>` changed.
@@ -20814,5 +20825,243 @@ mod tests {
             (drawn_y - (10.0 + 1.0 / 3.0)).abs() < 1e-3,
             "3x pixel scale should snap drawn offset 10.2 -> 10.333, got {drawn_y}"
         );
+    }
+
+    fn build_vertical_scroll_scene(viewport_h: f32, content_h: f32, elastic: bool) -> Scene {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_SCROLL_PHYSICS_TYPE, TYPE_SCROLL_CONSTRAINT,
+        };
+        let mut scene = Scene::with_size(390.0, viewport_h);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, viewport_h)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            .set_unsigned(
+                ObjectRef::Id(3),
+                PROP_SCROLL_PHYSICS_TYPE,
+                if elastic { 0 } else { 1 },
+            )
+            .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, content_h)
+            .set_number(ObjectRef::Id(5), css_keys::FLEX_SHRINK, 0.0);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+        scene
+    }
+
+    #[test]
+    fn android_scroll_slop_no_angle_gate_and_content_fit() {
+        use crate::scroll::ScrollPlatform;
+
+        // 1. Non-scrollable content that fits stays completely still with zero stretch.
+        let mut fit_scene = build_vertical_scroll_scene(200.0, 180.0, true);
+        fit_scene.set_scroll_platform(ScrollPlatform::Android);
+        let fit_owner = fit_scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let fit_sid = fit_scene.scrolls.scroll_for_node(fit_owner).unwrap();
+        fit_scene.pointer_down(100.0, 100.0);
+        fit_scene.pointer_move(100.0, 40.0, 0.016);
+        fit_scene.advance(0.016);
+        let s_fit = fit_scene.scrolls.scroll(fit_sid).unwrap();
+        assert_eq!(s_fit.offset_y, 0.0);
+        assert_eq!(s_fit.android_stretch_vector(), (0.0, 0.0));
+
+        // 2. Touch slop is 8 dp (vs 10 pt on iOS): a 9 dp drag moves by 1 dp.
+        let mut scene = build_vertical_scroll_scene(200.0, 2000.0, true);
+        scene.set_scroll_platform(ScrollPlatform::Android);
+        let owner = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let sid = scene.scrolls.scroll_for_node(owner).unwrap();
+        scene.pointer_down(100.0, 120.0);
+        scene.pointer_move(100.0, 113.0, 0.016); // 7 dp < 8 dp slop
+        assert_eq!(scene.scrolls.scroll(sid).unwrap().offset_y, 0.0);
+        scene.pointer_move(100.0, 111.0, 0.016); // 9 dp total -> 1 dp after 8 dp slop removal
+        assert!(
+            (scene.scrolls.scroll(sid).unwrap().offset_y - 1.0).abs() < 1e-3,
+            "Android 8 dp slop should yield 1 dp offset after 9 dp drag, got {}",
+            scene.scrolls.scroll(sid).unwrap().offset_y
+        );
+        scene.pointer_up(100.0, 111.0);
+
+        // 3. No 60° single-axis angle gate on Android: 65° off vertical still scrolls vertically.
+        let mut diag = build_vertical_scroll_scene(200.0, 2000.0, true);
+        diag.set_scroll_platform(ScrollPlatform::Android);
+        let diag_owner = diag.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let diag_sid = diag.scrolls.scroll_for_node(diag_owner).unwrap();
+        diag.pointer_down(100.0, 150.0);
+        diag.pointer_move(122.0, 140.0, 0.016); // dx=22, dy=-10 (~65.5° off vertical)
+        assert!(
+            (diag.scrolls.scroll(diag_sid).unwrap().offset_y - 2.0).abs() < 1e-3,
+            "Android vertical scroller must not reject 65° diagonal once |dy| >= 8 dp, got {}",
+            diag.scrolls.scroll(diag_sid).unwrap().offset_y
+        );
+    }
+
+    #[test]
+    fn android_scroll_spline_fling_edge_absorb_and_stretch_transform() {
+        use crate::scroll::ScrollPlatform;
+
+        let mut scene = build_vertical_scroll_scene(200.0, 600.0, true); // max_scroll = 400
+        scene.set_scroll_platform(ScrollPlatform::Android);
+        scene.set_pixel_ratio(2.0);
+        let owner = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let content = scene.resolve_ref(ObjectRef::Id(4)).unwrap();
+        let sid = scene.scrolls.scroll_for_node(owner).unwrap();
+
+        // Fast flick downward toward bottom edge (max_scroll = 400).
+        scene.pointer_down(100.0, 180.0);
+        scene.pointer_move(100.0, 150.0, 0.008);
+        scene.pointer_move(100.0, 110.0, 0.008);
+        scene.pointer_move(100.0, 70.0, 0.008);
+        scene.pointer_up(100.0, 70.0);
+        assert!(scene.scrolls.scroll(sid).unwrap().is_decelerating());
+
+        // Step until bottom edge impact triggers EdgeEffect stretch (offset stays clamped at 400).
+        let mut saw_bottom_stretch = false;
+        let mut max_offset = 0.0f32;
+        for _ in 0..240 {
+            let st = scene.advance(1.0 / 120.0);
+            let s = scene.scrolls.scroll(sid).unwrap();
+            max_offset = max_offset.max(s.offset_y);
+            let (_, vec_y) = s.android_stretch_vector();
+            if vec_y < -0.001 {
+                saw_bottom_stretch = true;
+                // Viewport owner itself remains unscaled; child_transform applies bottom-anchored scale.
+                let owner_world = scene.transforms.world(owner);
+                assert!((owner_world[3] - 1.0).abs() < 1e-6);
+                let ct = scene
+                    .transforms
+                    .child_transform(owner)
+                    .expect("active bottom stretch must set child_transform");
+                assert!(ct[3] > 1.0 && ct[5] < 0.0, "bottom stretch mat={ct:?}");
+                assert!(scene.transforms.world(content)[3] > 1.0);
+            }
+            if !st.owes_time {
+                break;
+            }
+        }
+        assert!(
+            max_offset <= 400.001,
+            "Android scroll offset must never exceed max_scroll=400 (no iOS rubber-band offset): {max_offset}"
+        );
+        assert!(
+            saw_bottom_stretch,
+            "fast fling hitting bottom edge must trigger Android EdgeEffect::onAbsorb stretch"
+        );
+        // Once settled, stretch clears cleanly back to identity.
+        let s_done = scene.scrolls.scroll(sid).unwrap();
+        assert_eq!(s_done.android_stretch_vector(), (0.0, 0.0));
+        assert!(scene.transforms.child_transform(owner).is_none());
+        assert!((scene.transforms.world(content)[3] - 1.0).abs() < 1e-6);
+
+        // Hold still >= 40 ms before lift produces zero fling velocity.
+        let mut hold = build_vertical_scroll_scene(200.0, 2000.0, true);
+        hold.set_scroll_platform(ScrollPlatform::Android);
+        let hold_owner = hold.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let hold_sid = hold.scrolls.scroll_for_node(hold_owner).unwrap();
+        hold.pointer_down(100.0, 180.0);
+        hold.pointer_move(100.0, 120.0, 0.016);
+        let off_before_up = hold.scrolls.scroll(hold_sid).unwrap().offset_y;
+        hold.pointer_up_with_id_and_idle(100.0, 120.0, 0, 0.050);
+        assert!(!hold.scrolls.scroll(hold_sid).unwrap().is_decelerating());
+        hold.advance(0.1);
+        assert!(
+            (hold.scrolls.scroll(hold_sid).unwrap().offset_y - off_before_up).abs() < 1e-3,
+            "holding >= 40 ms before lift must not coast on Android"
+        );
+    }
+
+    #[test]
+    fn android_scroll_pull_stretch_destretch_before_scroll_and_250ms_reveal() {
+        use crate::scroll::ScrollPlatform;
+
+        let mut scene = build_vertical_scroll_scene(200.0, 1000.0, true);
+        scene.set_scroll_platform(ScrollPlatform::Android);
+        let owner = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let sid = scene.scrolls.scroll_for_node(owner).unwrap();
+
+        // Pull down at top edge (offset_y == 0) -> stretches top edge while offset_y stays 0.
+        scene.pointer_down(100.0, 50.0);
+        scene.pointer_move(100.0, 158.0, 0.016); // +108 down -> 100 dp after 8 dp slop -> top distance = 0.5
+        scene.advance(0.0);
+        {
+            let s = scene.scrolls.scroll(sid).unwrap();
+            assert_eq!(s.offset_y, 0.0);
+            let (_, _, top_d, bottom_d) = s.android_edge_distances();
+            assert!(
+                (top_d - 0.5).abs() < 1e-3,
+                "expected top_d=0.5, got {top_d}"
+            );
+            assert_eq!(bottom_d, 0.0);
+            let (_, vec_y) = s.android_stretch_vector();
+            assert!(vec_y > 0.02, "expected positive top stretch, got {vec_y}");
+            let ct = scene
+                .transforms
+                .child_transform(owner)
+                .expect("top stretch mat");
+            assert!(
+                ct[3] > 1.0 && ct[5].abs() < 1e-6,
+                "top stretch anchored at y=0: {ct:?}"
+            );
+        }
+
+        // Reversing drag upward by 60 dp consumes stretch (0.5 -> 0.2) BEFORE scrolling offset_y!
+        scene.pointer_move(100.0, 98.0, 0.016);
+        {
+            let s = scene.scrolls.scroll(sid).unwrap();
+            assert_eq!(
+                s.offset_y, 0.0,
+                "pull-back must destretch top edge before moving offset_y"
+            );
+            let (_, _, top_d, _) = s.android_edge_distances();
+            assert!(
+                (top_d - 0.2).abs() < 1e-3,
+                "expected top_d=0.2, got {top_d}"
+            );
+        }
+
+        // Pulling upward another 80 dp finishes destretching (40 dp) and then scrolls 40 dp!
+        scene.pointer_move(100.0, 18.0, 0.016);
+        {
+            let s = scene.scrolls.scroll(sid).unwrap();
+            assert!(
+                (s.offset_y - 40.0).abs() < 1e-3,
+                "expected offset_y=40, got {}",
+                s.offset_y
+            );
+            assert_eq!(s.android_edge_distances().2, 0.0);
+        }
+        scene.pointer_up_with_id_and_idle(100.0, 18.0, 0, 0.050);
+
+        // Animated scroll_region_by uses Android's 250 ms ViscousFluidInterpolator curve.
+        scene.scrolls.set_content_offset(sid, 0.0, 0.0);
+        scene.advance(0.0);
+        assert!(scene.scroll_region_by(sid, 0.0, -200.0));
+        let mid_step = scene.advance(0.125); // 50% of 250 ms
+        assert!(mid_step.owes_time);
+        let mid_y = scene.scrolls.scroll(sid).unwrap().offset_y;
+        assert!(
+            mid_y > 150.0 && mid_y < 198.0,
+            "at 125 ms of 250 ms ViscousFluid curve expected > 75% of 200, got {mid_y}"
+        );
+        let done_step = scene.advance(0.125);
+        assert!(!done_step.owes_time);
+        assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 200.0).abs() < 1e-3);
+
+        // Reduce motion snaps immediately.
+        scene.set_reduce_motion(true);
+        assert!(scene.scroll_region_by(sid, 0.0, -100.0));
+        assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 300.0).abs() < 1e-3);
+        assert!(!scene.advance(0.0).owes_time);
     }
 }

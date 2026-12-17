@@ -9,7 +9,8 @@ use crate::id::{BoxId, DragId, NodeIdx, ScrollId, TextId, TextInputId};
 use crate::layout::LayoutTable;
 use crate::nxcb::BorrowedValue;
 use crate::scroll::{
-    IOS_SINGLE_AXIS_ANGLE_TAN, ScrollTable, SwipeReport, VelocityEstimator, held_displacement,
+    IOS_SINGLE_AXIS_ANGLE_TAN, ImpulseVelocityTracker, ScrollPlatform, ScrollTable, SwipeReport,
+    VelocityEstimator, held_displacement,
 };
 use crate::semantics::SemanticsTable;
 use crate::text::TextTable;
@@ -590,6 +591,8 @@ pub struct InputTable {
     /// Pre-slop pan samples collected from `pointer_down` until a scroll latches,
     /// matching `UIPanGestureRecognizer._centroidMovedTo:`.
     pre_drag_velocity: VelocityEstimator,
+    /// Pre-slop samples for AOSP Android `ImpulseVelocityTrackerStrategy`.
+    pre_drag_impulse: ImpulseVelocityTracker,
     /// Single-axis scrollers in `scroll_chain` that refused this gesture via UIKit's 60° gate.
     scroll_rejected: Vec<ScrollId>,
 
@@ -618,6 +621,7 @@ impl InputTable {
             last_pointer_pos: Vec2D::default(),
             scroll_drag_started: false,
             pre_drag_velocity: VelocityEstimator::default(),
+            pre_drag_impulse: ImpulseVelocityTracker::new(),
             scroll_rejected: Vec::new(),
             active_slider: None,
             gesture_pointer_id: None,
@@ -932,6 +936,7 @@ impl InputTable {
         self.scroll_chain.clear();
         self.scroll_drag_started = false;
         self.pre_drag_velocity.reset();
+        self.pre_drag_impulse.reset();
         self.scroll_rejected.clear();
         if self.pressed_node.is_none() && self.press_origin.is_none() {
             self.gesture_pointer_id = None;
@@ -985,6 +990,7 @@ impl InputTable {
         self.active_scroll = None;
         self.scroll_chain.clear();
         self.pre_drag_velocity.reset();
+        self.pre_drag_impulse.reset();
         self.scroll_rejected.clear();
         self.pressed_node = None;
         self.press_origin = None;
@@ -1347,11 +1353,12 @@ impl InputTable {
             let total_dy = pos.y - self.pointer_down_pos.y;
             let abs_dx = total_dx.abs();
             let abs_dy = total_dy.abs();
+            let platform = scrolls.platform();
             let mut just_started = false;
             if !self.scroll_drag_started {
                 // Find whether any eligible scroll ancestor exceeded its per-axis slop
-                // threshold (and passed UIKit's SDK 27 60° single-axis angle gate), then
-                // latch ONE scroll owner for the whole gesture: innermost scroller with
+                // threshold (and on iOS, passed UIKit's SDK 27 60° single-axis angle gate),
+                // then latch ONE scroll owner for the whole gesture: innermost scroller with
                 // scroll room in the drag direction, or outermost scrollable ancestor on
                 // that axis. Scrollers whose content fits (`!can_scroll_*`) stay still.
                 let mut axis_hint: Option<u8> = None;
@@ -1360,48 +1367,61 @@ impl InputTable {
                         continue;
                     }
                     if let Some(s) = scrolls.scroll(sid) {
+                        let threshold = s.effective_threshold(platform);
                         let single_x = s.direction.allows_x() && !s.direction.allows_y();
                         let single_y = s.direction.allows_y() && !s.direction.allows_x();
                         if single_x {
                             if !s.can_scroll_x() {
                                 continue;
                             }
-                            if abs_dx >= s.threshold || abs_dy >= s.threshold {
-                                if f64::from(abs_dy) > IOS_SINGLE_AXIS_ANGLE_TAN * f64::from(abs_dx)
-                                {
-                                    self.scroll_rejected.push(sid);
-                                    continue;
+                            if platform == ScrollPlatform::Ios {
+                                if abs_dx >= threshold || abs_dy >= threshold {
+                                    if f64::from(abs_dy)
+                                        > IOS_SINGLE_AXIS_ANGLE_TAN * f64::from(abs_dx)
+                                    {
+                                        self.scroll_rejected.push(sid);
+                                        continue;
+                                    }
+                                    if abs_dx >= threshold {
+                                        axis_hint = Some(1);
+                                        break;
+                                    }
                                 }
-                                if abs_dx >= s.threshold {
-                                    axis_hint = Some(1);
-                                    break;
-                                }
+                            } else if abs_dx >= threshold {
+                                axis_hint = Some(1);
+                                break;
                             }
                         } else if single_y {
                             if !s.can_scroll_y() {
                                 continue;
                             }
-                            if abs_dx >= s.threshold || abs_dy >= s.threshold {
-                                if f64::from(abs_dx) > IOS_SINGLE_AXIS_ANGLE_TAN * f64::from(abs_dy)
-                                {
-                                    self.scroll_rejected.push(sid);
-                                    continue;
+                            if platform == ScrollPlatform::Ios {
+                                if abs_dx >= threshold || abs_dy >= threshold {
+                                    if f64::from(abs_dx)
+                                        > IOS_SINGLE_AXIS_ANGLE_TAN * f64::from(abs_dy)
+                                    {
+                                        self.scroll_rejected.push(sid);
+                                        continue;
+                                    }
+                                    if abs_dy >= threshold {
+                                        axis_hint = Some(0);
+                                        break;
+                                    }
                                 }
-                                if abs_dy >= s.threshold {
-                                    axis_hint = Some(0);
-                                    break;
-                                }
+                            } else if abs_dy >= threshold {
+                                axis_hint = Some(0);
+                                break;
                             }
                         } else {
                             if s.can_scroll_x()
-                                && abs_dx >= s.threshold
+                                && abs_dx >= threshold
                                 && (!s.can_scroll_y() || abs_dx >= abs_dy)
                             {
                                 axis_hint = Some(1);
                                 break;
                             }
                             if s.can_scroll_y()
-                                && abs_dy >= s.threshold
+                                && abs_dy >= threshold
                                 && (!s.can_scroll_x() || abs_dy >= abs_dx)
                             {
                                 axis_hint = Some(0);
@@ -1447,7 +1467,13 @@ impl InputTable {
                         just_started = true;
                         scroll_just_started = true;
                         if let Some(s) = scrolls.scroll_mut(sid) {
-                            s.begin_drag(clock_s, pixel_scale, self.pre_drag_velocity);
+                            s.begin_drag_for_platform(
+                                platform,
+                                clock_s,
+                                pixel_scale,
+                                self.pre_drag_velocity,
+                                self.pre_drag_impulse,
+                            );
                         }
                         // Scrolling cancels any pending press.
                         self.pressed_node = None;
@@ -1460,6 +1486,11 @@ impl InputTable {
                         f64::from(-dy),
                         f64::from(dt),
                     );
+                    self.pre_drag_impulse.record_sample(
+                        f64::from(-dx),
+                        f64::from(-dy),
+                        f64::from(dt),
+                    );
                 }
             }
             if self.scroll_drag_started
@@ -1467,23 +1498,24 @@ impl InputTable {
             {
                 let pixel_scale = scrolls.pixel_scale();
                 if let Some(s) = scrolls.scroll_mut(sid) {
-                    // Subtract the 10 pt slop hysteresis on the threshold-crossing frame
-                    // (`_removeHysteresisFromTranslation`), so content trails the finger
-                    // instead of jumping forward by 10 pt.
-                    let remove_slop = |total: f32, threshold: f32| -> f32 {
-                        if total.abs() <= threshold {
+                    let threshold = s.effective_threshold(platform);
+                    // Subtract touch slop hysteresis on the threshold-crossing frame
+                    // (iOS `_removeHysteresisFromTranslation` / Android `ScrollView` line 816),
+                    // so content trails the finger instead of jumping forward by slop.
+                    let remove_slop = |total: f32, slop: f32| -> f32 {
+                        if total.abs() <= slop {
                             0.0
                         } else {
-                            total - total.signum() * threshold
+                            total - total.signum() * slop
                         }
                     };
                     let move_x = if just_started {
-                        -remove_slop(total_dx, s.threshold)
+                        -remove_slop(total_dx, threshold)
                     } else {
                         -dx
                     };
                     let move_y = if just_started {
-                        -remove_slop(total_dy, s.threshold)
+                        -remove_slop(total_dy, threshold)
                     } else {
                         -dy
                     };
@@ -1510,7 +1542,8 @@ impl InputTable {
                     } else {
                         0.0
                     };
-                    let _ = s.apply_scroll_delta_with_vel(
+                    let _ = s.apply_scroll_delta_with_vel_for_platform(
+                        platform,
                         step_x,
                         step_y,
                         vel_dx,
@@ -1682,11 +1715,18 @@ impl InputTable {
                     .is_some_and(|p| p == origin)
         });
         let clock_s = scrolls.clock_s();
+        let pixel_scale = scrolls.pixel_scale();
+        let platform = scrolls.platform();
         for &sid in &self.scroll_chain {
             let was_dragging = scrolls.scroll(sid).is_some_and(|s| s.active_drag);
             if was_dragging {
                 if let Some(s) = scrolls.scroll_mut(sid) {
-                    s.end_drag(clock_s, f64::from(release_idle_dt));
+                    s.end_drag_for_platform(
+                        platform,
+                        clock_s,
+                        pixel_scale,
+                        f64::from(release_idle_dt),
+                    );
                 }
                 scrolls.latch_snap_target(sid, tree, layout);
             } else if let Some(s) = scrolls.scroll_mut(sid) {
@@ -1696,6 +1736,7 @@ impl InputTable {
         self.active_scroll = None;
         self.scroll_chain.clear();
         self.pre_drag_velocity.reset();
+        self.pre_drag_impulse.reset();
         self.scroll_rejected.clear();
 
         let mut swipe = None;
@@ -1771,6 +1812,7 @@ impl InputTable {
         self.active_scroll = None;
         self.scroll_chain.clear();
         self.pre_drag_velocity.reset();
+        self.pre_drag_impulse.reset();
         self.scroll_rejected.clear();
         if let Some(did) = self.active_drag.take()
             && let Some(d) = scrolls.drag_mut(did)

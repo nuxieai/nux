@@ -95,13 +95,24 @@ pub use script::{
     ScriptInputValue, ScriptPointerPhase, ScriptProtocol, ScriptTable,
 };
 pub use scroll::{
-    DragEntry, IOS_BOUNCE_DECAY_RATE, IOS_BOUNCE_SETTLE_BAND_PT, IOS_CAN_SCROLL_EPSILON,
+    ANDROID_CONTENT_OFFSET_ANIM_DURATION_S, ANDROID_DECELERATION_RATE, ANDROID_EDGE_DAMPING_RATIO,
+    ANDROID_EDGE_EXP_DIST, ANDROID_EDGE_EXP_STRETCH, ANDROID_EDGE_LINEAR_DIST_TAKEOVER_PX,
+    ANDROID_EDGE_LINEAR_STRETCH, ANDROID_EDGE_LINEAR_VEL_TAKEOVER_PX_S, ANDROID_EDGE_NATURAL_FREQ,
+    ANDROID_EDGE_ON_ABSORB_VEL_ADJ, ANDROID_EDGE_VAL_THRESHOLD, ANDROID_EDGE_VEL_THRESHOLD,
+    ANDROID_FLING_DESTRETCH_FACTOR, ANDROID_MAX_FLING_VELOCITY_DP_S,
+    ANDROID_MIN_FLING_VELOCITY_DP_S, ANDROID_PHYSICAL_COEFF_DP, ANDROID_SCROLL_FRICTION,
+    ANDROID_SPLINE_END_TENSION, ANDROID_SPLINE_INFLEXION, ANDROID_SPLINE_P1, ANDROID_SPLINE_P2,
+    ANDROID_SPLINE_START_TENSION, ANDROID_TOUCH_SLOP_DP, ANDROID_VISCOUS_FLUID_SCALE,
+    ANDROID_VT_ASSUME_STOPPED_S, ANDROID_VT_HISTORY_SIZE, ANDROID_VT_HORIZON_S, DragEntry,
+    IOS_BOUNCE_DECAY_RATE, IOS_BOUNCE_SETTLE_BAND_PT, IOS_CAN_SCROLL_EPSILON,
     IOS_CONTENT_OFFSET_ANIM_DURATION_S, IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ,
     IOS_DECELERATION_RATE_FAST, IOS_DECELERATION_RATE_NORMAL, IOS_FAST_FLICK_CHAIN_WINDOW_S,
     IOS_FAST_FLICK_MAX_MULTIPLIER, IOS_RELEASE_MIN_SPEED_PT_PER_MS_SQ, IOS_RUBBER_BAND_COEFF_TOUCH,
-    IOS_SINGLE_AXIS_ANGLE_TAN, SWIPE_PAST_RESISTANCE, SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats,
-    ScrollDirection, ScrollEntry, ScrollPhysicsKind, ScrollTable, SwipeDirection, SwipeReport,
-    VelocityEstimator, held_displacement, inverse_rubber_band, ios_content_offset_curve,
+    IOS_SINGLE_AXIS_ANGLE_TAN, ImpulseVelocityTracker, SWIPE_PAST_RESISTANCE,
+    SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats, ScrollDirection, ScrollEntry, ScrollPhysicsKind,
+    ScrollPlatform, ScrollTable, SwipeDirection, SwipeReport, VelocityEstimator,
+    android_damp_stretch_vector, android_spline_fling_distance, android_spline_fling_duration_s,
+    android_viscous_fluid_curve, held_displacement, inverse_rubber_band, ios_content_offset_curve,
     ios_exp_decay, round_px, rubber_band, snap_ios_deceleration_rate,
 };
 pub use semantics::{SemanticEntry, SemanticNodeSnapshot, SemanticsTable};
