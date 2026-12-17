@@ -1,6 +1,5 @@
 use crate::arena::AstArena;
 use crate::cst::CstNodeMap;
-use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
@@ -13,9 +12,7 @@ use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 impl Parser<'static, 'static> {
     pub fn run_parse<'src, 'names, Root, F>(
         buffer: &'src str,
-        buffer_size: usize,
         names: &'names mut AstNameTable,
-        allocator: &mut Allocator,
         options: ParseOptions,
         f: F,
     ) -> ParseNodeResult<Root>
@@ -40,19 +37,14 @@ impl Parser<'static, 'static> {
             };
         }
 
-        let mut p = Parser::new(buffer, names, allocator as *mut Allocator, options);
+        let mut p = Parser::new(buffer, names, options);
 
         match f(&mut p) {
             Ok(expr) => {
                 let current_lexeme = p.lexer.current();
 
                 let mut lines = current_lexeme.location.end.line;
-                if buffer_size > 0
-                    && buffer
-                        .as_bytes()
-                        .get(buffer_size.saturating_sub(1))
-                        .is_some_and(|&b| b != b'\n')
-                {
+                if buffer.as_bytes().last().is_some_and(|&b| b != b'\n') {
                     lines = lines.saturating_add(1);
                 }
 

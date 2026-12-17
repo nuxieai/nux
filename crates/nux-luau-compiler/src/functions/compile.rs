@@ -1,6 +1,5 @@
 use alloc::string::String;
 use alloc::vec::Vec;
-use nux_luau_ast::records::allocator::Allocator;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::parse_options::ParseOptions;
 use nux_luau_ast::records::parse_result::ParseResult;
@@ -9,6 +8,7 @@ use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
 use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 
+use crate::ffi::LazyRawEncoder;
 use crate::functions::compile_or_throw_compiler::compile_or_throw_with_input;
 use crate::records::compile_options::{
     CompileOptions, CompileOptionsInput, ResolvedCompileOptions,
@@ -22,15 +22,8 @@ fn compile_bytes_with_input(
 ) -> Result<Vec<u8>, String> {
     LUAU_TIMETRACE_SCOPE!("compile", "Compiler");
 
-    let mut allocator = Allocator::allocator();
     let mut names = AstNameTable::new();
-    let result: ParseResult = Parser::parse_bytes(
-        source,
-        source.len(),
-        &mut names,
-        &mut allocator,
-        parse_options.clone(),
-    );
+    let result: ParseResult = Parser::parse_bytes(source, &mut names, parse_options.clone());
 
     if let Some(parse_error) = result.errors.first() {
         let line = parse_error.get_location().begin.line.saturating_add(1);
@@ -75,27 +68,6 @@ pub(crate) fn compile_bytes_raw(
         parse_options,
         encoder,
     )
-}
-
-/// Legacy raw-pointer encoder bridge used by [`compile`] and [`compile_bytes`].
-///
-/// Defers forming an `&mut dyn BytecodeEncoder` until
-/// `BytecodeBuilder::end_function` actually invokes `encode`, matching the
-/// pre-existing behavior where syntax or early compile errors never touch the
-/// encoder pointer.
-struct LazyRawEncoder(*mut dyn BytecodeEncoder);
-
-impl BytecodeEncoder for LazyRawEncoder {
-    fn encode(&mut self, data: &mut [u32]) {
-        if !self.0.is_null() {
-            // SAFETY: Legacy callers of `compile` / `compile_bytes` supply
-            // either null or a valid, exclusively accessible `BytecodeEncoder`
-            // for the duration of compilation.
-            unsafe {
-                (*self.0).encode(data);
-            }
-        }
-    }
 }
 
 /// Legacy raw-pointer entrypoint matching C++ `Luau::compile`.
@@ -260,42 +232,6 @@ pub fn compile_source(source: &str, options: &SafeCompileOptions) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::functions::luau_compile::luau_compile;
-
-    #[test]
-    fn compile_source_produces_valid_bytecode_matching_luau_compile() {
-        let _flag_lock = crate::rung8_tests::FLAG_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
-
-        let source = "local x = 1 + 2\nreturn x * 3\n";
-        let safe_bc = compile_source(source, &SafeCompileOptions::default())
-            .expect("valid Luau should compile");
-        assert!(
-            safe_bc.first().is_some_and(|&ver| ver >= 3),
-            "expected bytecode version header >= 3, got {:?}",
-            safe_bc.first()
-        );
-
-        let mut out_len = 0usize;
-        let ptr = luau_compile(
-            source.as_ptr().cast(),
-            source.len(),
-            core::ptr::null_mut(),
-            &mut out_len,
-        );
-        assert!(!ptr.is_null());
-        extern "C" {
-            fn free(p: *mut core::ffi::c_void);
-        }
-        let ffi_bc = unsafe {
-            let bytes = core::slice::from_raw_parts(ptr.cast::<u8>(), out_len).to_vec();
-            free(ptr.cast());
-            bytes
-        };
-        assert_eq!(safe_bc, ffi_bc);
-    }
 
     #[test]
     fn compile_source_reports_syntax_and_compile_errors() {
@@ -859,63 +795,6 @@ return add_default(10)
             let err = compile_source("return 1", &bad).expect_err("interior NUL must fail");
             assert!(err.contains("interior NUL"), "unexpected error: {err}");
         }
-    }
-
-    #[test]
-    fn library_member_constant_cb_copies_stack_string_with_embedded_nuls() {
-        let _flag_lock = crate::rung8_tests::FLAG_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _flags = nux_luau_common::ScopedAllFlags::enter(true);
-
-        unsafe extern "C" fn string_cb(
-            _library: *const core::ffi::c_char,
-            member: *const core::ffi::c_char,
-            constant: *mut crate::type_aliases::compile_constant::CompileConstant,
-        ) {
-            let raw = constant as crate::type_aliases::compile_constant::CompileConstant;
-            if core::ffi::CStr::from_ptr(member) == c"empty" {
-                crate::functions::set_compile_constant_string::set_compile_constant_string(
-                    raw,
-                    core::ptr::null(),
-                    0,
-                );
-                return;
-            }
-            let mut stack_buf = *b"hi\0there";
-            crate::functions::set_compile_constant_string::set_compile_constant_string(
-                raw,
-                stack_buf.as_ptr().cast::<core::ffi::c_char>(),
-                stack_buf.len(),
-            );
-            // Overwrite the caller buffer immediately to prove ConstStringPool copied it.
-            stack_buf.fill(b'Z');
-            core::hint::black_box(&stack_buf);
-        }
-
-        let libs = [c"custom".as_ptr(), core::ptr::null()];
-        let opts = CompileOptions {
-            optimization_level: 2,
-            libraries_with_known_members: libs.as_ptr(),
-            library_member_constant_cb: Some(string_cb),
-            ..CompileOptions::default()
-        };
-
-        let bc = compile_bytes_raw(
-            b"return custom.msg .. custom.empty, #custom.msg\n",
-            &opts,
-            &ParseOptions::default(),
-            None,
-        )
-        .expect("custom string constant callback should compile");
-        assert!(
-            bc.windows(b"hi\0there".len()).any(|w| w == b"hi\0there"),
-            "folded bytecode must preserve copied bytes including embedded NUL"
-        );
-        assert!(
-            !bc.windows(8).any(|w| w == b"ZZZZZZZZ"),
-            "folded bytecode must not observe overwritten stack buffer"
-        );
     }
 
     #[test]

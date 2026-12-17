@@ -16,7 +16,6 @@
 
 use crate::enums::type_lexer::Type;
 use crate::functions::find_confusable::find_confusable;
-use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::lexeme::{Lexeme, QuoteStyle};
 use crate::records::lexer::Lexer;
@@ -399,59 +398,43 @@ fn fixup_quoted_bytes_handles_non_utf8_byte_escapes() {
 
 #[test]
 fn parse_bytes_preserves_non_utf8_string_and_interp_escapes() {
-    // Quoted string with non-UTF-8 escapes via Parser::parse_char_array (reuses scratch_data: Vec<u8>)
+    // Quoted string with non-UTF-8 escapes via Parser::parse_arena_bytes (reuses scratch_data: Vec<u8>)
     {
         let src = br#""\255\xfe\128""#;
-        let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
-        let mut parser =
-            Parser::new_bytes(src, &mut names, &mut allocator, ParseOptions::default());
-        let arr = parser
-            .parse_char_array(None)
+        let mut parser = Parser::new_bytes(src, &mut names, ParseOptions::default());
+        let slice = parser
+            .parse_arena_bytes(None)
             .expect("quoted string with \\255\\xfe\\128 should parse");
-        let bytes: Vec<u8> = arr.as_slice().iter().map(|&c| c as u8).collect();
-        assert_eq!(bytes, vec![0xff, 0xfe, 0x80]);
+        assert_eq!(parser.arena.bytes(slice), &[0xff, 0xfe, 0x80]);
     }
 
     // Simple interpolated string with non-UTF-8 escapes
     {
         let src = br#"`pre\255\xfepost`"#;
-        let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
-        let mut parser =
-            Parser::new_bytes(src, &mut names, &mut allocator, ParseOptions::default());
-        let arr = parser
-            .parse_char_array(None)
+        let mut parser = Parser::new_bytes(src, &mut names, ParseOptions::default());
+        let slice = parser
+            .parse_arena_bytes(None)
             .expect("simple interp string with \\255\\xfe should parse");
-        let bytes: Vec<u8> = arr.as_slice().iter().map(|&c| c as u8).collect();
-        assert_eq!(bytes, b"pre\xff\xfepost");
+        assert_eq!(parser.arena.bytes(slice), b"pre\xff\xfepost");
     }
 
     // Raw multiline string containing raw non-UTF-8 bytes + CRLF normalization
     {
         let src = b"[[\r\n\xff\xfe\r\nend]]";
-        let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
-        let mut parser =
-            Parser::new_bytes(src, &mut names, &mut allocator, ParseOptions::default());
-        let arr = parser
-            .parse_char_array(None)
+        let mut parser = Parser::new_bytes(src, &mut names, ParseOptions::default());
+        let slice = parser
+            .parse_arena_bytes(None)
             .expect("raw multiline string with non-UTF-8 bytes should parse");
-        let bytes: Vec<u8> = arr.as_slice().iter().map(|&c| c as u8).collect();
-        assert_eq!(bytes, b"\xff\xfe\nend");
+        assert_eq!(parser.arena.bytes(slice), b"\xff\xfe\nend");
     }
 
     // Full Parser::parse_bytes with quoted, interpolated, raw non-UTF-8 strings, and underscored numbers
     let src = b"return \"\\255\\xfe\\128\", `pre\\255{1_000}post\\xfe`, [[\r\n\xff\xfe]]";
-    let mut allocator = Allocator::allocator();
     let mut names = AstNameTable::new();
-    let result = Parser::parse_bytes(
-        src,
-        src.len(),
-        &mut names,
-        &mut allocator,
-        ParseOptions::default(),
-    );
+    let result = Parser::parse_bytes(src, &mut names, ParseOptions::default());
     assert!(
         result.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -494,13 +477,10 @@ fn lexeme_offset_zero_and_confusable_lookup_are_safe() {
 
     // Direct method callback to Parser::run_parse must compile and work without a wrapper closure.
     let src = "return 1";
-    let mut allocator = Allocator::allocator();
     let mut names = AstNameTable::new();
     let parsed = Parser::run_parse(
         src,
-        src.len(),
         &mut names,
-        &mut allocator,
         ParseOptions::default(),
         Parser::parse_chunk,
     );
@@ -544,4 +524,47 @@ fn lexeme_name_and_attribute_to_string_match_empty_and_missing_semantics() {
         Lexeme::new(Location::default(), Type::Attribute).to_string(b"", &names),
         "attribute"
     );
+}
+
+#[test]
+fn quoted_property_names_do_not_retain_bytes_in_ast_arena() {
+    let long_key = "k".repeat(8192);
+    let source = format!(
+        "type T = {{ [\"short\"]: number, [\"{long_key}\"]: string }}\n\
+         declare extern type E with\n\
+             [\"ext_short\"]: number\n\
+             [\"{long_key}\"]: boolean\n\
+         end\n"
+    );
+    let mut names = AstNameTable::new();
+    let result = Parser::parse(
+        &source,
+        &mut names,
+        ParseOptions {
+            allow_declaration_syntax: true,
+            ..ParseOptions::default()
+        },
+    );
+    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    assert_eq!(
+        result.arena.bytes_len(),
+        0,
+        "quoted table-type and extern-type property keys must be interned without retaining arena bytes"
+    );
+    assert!(!names.get_str("short").is_empty());
+    assert!(!names.get_str("ext_short").is_empty());
+    assert!(!names.get_str(&long_key).is_empty());
+
+    // Embedded NUL in a quoted property key still produces a parse error and does not intern.
+    let mut err_names = AstNameTable::new();
+    let err_result = Parser::parse(
+        "type Bad = { [\"a\\0b\"]: number }\n",
+        &mut err_names,
+        ParseOptions::default(),
+    );
+    assert!(
+        !err_result.errors.is_empty(),
+        "expected parse error for NUL in quoted property name"
+    );
+    assert_eq!(err_result.arena.bytes_len(), 0);
 }

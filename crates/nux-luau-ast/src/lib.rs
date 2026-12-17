@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(
@@ -11,9 +12,7 @@
     )
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
     dead_code,
-    improper_ctypes_definitions,
     irrefutable_let_patterns,
     non_camel_case_types,
     non_snake_case,
@@ -24,7 +23,6 @@
     unused_imports,
     unused_mut,
     unused_parens,
-    unused_unsafe,
     unused_variables
 )]
 
@@ -40,12 +38,10 @@ pub mod functions;
 mod lexer_oracle_test;
 #[cfg(test)]
 mod lexer_tests;
-pub mod macros;
 pub mod methods;
 #[cfg(test)]
 mod parser_tests;
 pub mod records;
-pub mod rtti;
 #[cfg(test)]
 mod rung9_tests;
 pub(crate) mod scratch;

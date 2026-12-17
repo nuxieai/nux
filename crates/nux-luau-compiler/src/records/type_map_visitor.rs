@@ -1,12 +1,13 @@
 //! Source: `Compiler/src/Types.cpp:253-951`
 
 use crate::enums::global::Global;
+use crate::ffi::invoke_library_member_type_cb;
 use crate::functions::is_matching_global::is_matching_global;
 use crate::functions::is_matching_global_member::is_matching_global_member;
 use crate::records::builtin_ast_types::{
     BuiltinAstTypes, ResolvedType, TypeAliasBinding, TypeAliasSlot,
 };
-use crate::records::compile_options::{with_c_str_bytes, HostVectorType};
+use crate::records::compile_options::HostVectorType;
 use crate::type_aliases::library_member_type_callback::LibraryMemberTypeCallback;
 use alloc::vec::Vec;
 use nux_luau_ast::arena::{AstArena, AstSlice, ExprId, FuncId, LocalId, TypeId};
@@ -522,19 +523,19 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             return false;
         }
 
-        if let Some(library_member_type_cb) = self.library_member_type_cb {
+        if self.library_member_type_cb.is_some() {
             let raw_ty = arena
                 .expr(node.expr)
                 .and_then(|n| match n.kind {
                     AstExprKind::Global(object) => Some(object),
                     _ => None,
                 })
-                .map(|object| {
-                    with_c_str_bytes(self.names.as_bytes(object.name), |lib_ptr| {
-                        with_c_str_bytes(self.names.as_bytes(node.index), |mem_ptr| unsafe {
-                            library_member_type_cb(lib_ptr, mem_ptr)
-                        })
-                    })
+                .and_then(|object| {
+                    invoke_library_member_type_cb(
+                        self.library_member_type_cb,
+                        self.names.as_bytes(object.name),
+                        self.names.as_bytes(node.index),
+                    )
                 });
             if let Some(raw_ty) = raw_ty {
                 let ty = LuauBytecodeType(raw_ty as u16);

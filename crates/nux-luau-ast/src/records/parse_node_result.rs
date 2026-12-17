@@ -1,5 +1,4 @@
 use crate::arena::{AstArena, BlockId, ExprId, StatId, TypeId};
-use crate::records::ast_node::AstNode;
 use crate::records::comment::Comment;
 use crate::records::hot_comment::HotComment;
 use crate::records::parse_error::ParseError;
@@ -9,13 +8,6 @@ use alloc::vec::Vec;
 /// Empty-root sentinel provider for [`ParseNodeResult`].
 pub trait ParseRoot {
     fn empty() -> Self;
-}
-
-impl<T> ParseRoot for *mut T {
-    #[inline]
-    fn empty() -> Self {
-        core::ptr::null_mut()
-    }
 }
 
 impl ParseRoot for ExprId {
@@ -48,7 +40,7 @@ impl ParseRoot for BlockId {
 
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone)]
-pub struct ParseNodeResult<Root = *mut AstNode> {
+pub struct ParseNodeResult<Root = BlockId> {
     pub root: Root,
     pub lines: usize,
     pub hotcomments: Vec<HotComment>,

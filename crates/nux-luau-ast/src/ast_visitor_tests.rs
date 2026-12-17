@@ -11,7 +11,6 @@
 #![cfg(test)]
 
 use crate::arena::{AstArena, BlockId, ExprId};
-use crate::records::allocator::Allocator;
 use crate::records::ast_expr::{AstExprKind, AstExprNode};
 use crate::records::ast_expr_constant_number::AstExprConstantNumber;
 use crate::records::ast_name_table::AstNameTable;
@@ -116,8 +115,7 @@ fn with_block_in_names(
     options: ParseOptions,
     f: impl FnOnce(&AstArena, BlockId, &AstNameTable),
 ) {
-    let mut allocator = Allocator::allocator();
-    let result = Parser::parse(src, src.len(), names, &mut allocator, options);
+    let result = Parser::parse(src, names, options);
     assert!(
         result.errors.is_empty(),
         "unexpected parse errors: {}",
@@ -352,15 +350,8 @@ fn fragment_resume_preserves_inherited_locals_without_id_collision() {
     }
 
     let mut names = AstNameTable::new();
-    let mut initial_allocator = Allocator::allocator();
     let prefix = "local outer = 1\n";
-    let first = Parser::parse(
-        prefix,
-        prefix.len(),
-        &mut names,
-        &mut initial_allocator,
-        ParseOptions::default(),
-    );
+    let first = Parser::parse(prefix, &mut names, ParseOptions::default());
     assert!(first.errors.is_empty());
     let outer_id = LocalId::from_index(0).expect("first local id");
     let outer_name = first.arena.local(outer_id).expect("outer local").name;
@@ -486,12 +477,10 @@ fn arena_type_visitor_covers_generics_singleton_strings_and_parse_type_entrypoin
         },
     );
 
-    let mut allocator = Allocator::allocator();
     let mut names = AstNameTable::new();
-    let parsed = Parser::parse_type_c_char_usize_ast_name_table_allocator_parse_options(
+    let parsed = Parser::parse_type(
         "{ [string]: \"val\" | number? }",
         &mut names,
-        &mut allocator,
         ParseOptions::default(),
     );
     assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);

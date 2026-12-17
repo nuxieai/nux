@@ -1,5 +1,4 @@
 use crate::arena::BlockId;
-use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::location::Location;
 use crate::records::parse_error::ParseError;
@@ -9,23 +8,15 @@ use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 
 impl Parser<'static, 'static> {
-    pub fn parse(
-        buffer: &str,
-        buffer_size: usize,
-        names: &mut AstNameTable,
-        allocator: &mut Allocator,
-        options: ParseOptions,
-    ) -> ParseResult {
-        Parser::parse_bytes(buffer.as_bytes(), buffer_size, names, allocator, options)
+    pub fn parse(buffer: &str, names: &mut AstNameTable, options: ParseOptions) -> ParseResult {
+        Parser::parse_bytes(buffer.as_bytes(), names, options)
     }
 
     /// [`Parser::parse`] over raw source bytes (C++ `Parser::parse` takes
     /// `const char*` and a size), for sources that are not UTF-8.
     pub fn parse_bytes(
         buffer: &[u8],
-        buffer_size: usize,
         names: &mut AstNameTable,
-        allocator: &mut Allocator,
         options: ParseOptions,
     ) -> ParseResult {
         LUAU_TIMETRACE_SCOPE!("Parser::parse", "Parser");
@@ -40,17 +31,13 @@ impl Parser<'static, 'static> {
             };
         }
 
-        let mut p = Parser::new_bytes(buffer, names, allocator as *mut Allocator, options);
+        let mut p = Parser::new_bytes(buffer, names, options);
 
         match p.parse_chunk() {
             Ok(root) => {
                 let current_lexeme = p.lexer.current();
                 let mut line_count = current_lexeme.location.end.line;
-                if buffer_size > 0
-                    && buffer
-                        .get(buffer_size.saturating_sub(1))
-                        .is_some_and(|&b| b != b'\n')
-                {
+                if buffer.last().is_some_and(|&b| b != b'\n') {
                     line_count = line_count.saturating_add(1);
                 }
                 let lines = line_count as usize;

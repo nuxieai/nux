@@ -11,8 +11,7 @@ impl AstTypeError {
     }
 }
 
-#[export_name = "luaur_ast_type_error_ast_type_error"]
-pub extern "C" fn ast_type_error_ast_type_error(
+pub fn ast_type_error_ast_type_error(
     types: AstSlice<TypeId>,
     is_missing: bool,
     message_index: u32,

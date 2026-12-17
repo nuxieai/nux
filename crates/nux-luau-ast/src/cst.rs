@@ -2303,7 +2303,6 @@ impl Parser<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::records::allocator::Allocator;
     use crate::records::ast_name_table::AstNameTable;
     use crate::records::parse_options::ParseOptions;
 
@@ -2421,7 +2420,7 @@ mod tests {
     }
 
     #[test]
-    fn parsed_cst_covers_all_constructs_and_outlives_allocator() {
+    fn parsed_cst_covers_all_constructs_and_is_self_contained() {
         let source = r#"
 @checked
 @[deprecated { use = "newFn", reason = "old" }, native]
@@ -2455,13 +2454,12 @@ type function Tf(a) return a end
 "#;
 
         let cst_map = {
-            let mut allocator = Allocator::allocator();
             let mut names = AstNameTable::new();
             let options = ParseOptions {
                 store_cst_data: true,
                 ..Default::default()
             };
-            let result = Parser::parse(source, source.len(), &mut names, &mut allocator, options);
+            let result = Parser::parse(source, &mut names, options);
             assert!(
                 result.errors.is_empty(),
                 "unexpected parse errors: {:?}",
@@ -2469,7 +2467,7 @@ type function Tf(a) return a end
             );
             assert!(!result.cst_node_map.is_empty());
             result.cst_node_map
-            // `allocator` and `names` drop here — owned CST data must remain valid.
+            // `names` and `result.arena` drop here — owned CST data must remain valid.
         };
 
         let nodes = cst_map.arena().as_slice();
@@ -2521,14 +2519,11 @@ type function Tf(a) return a end
 
         // Regression check: `@native function f() end` produces 3 CST entries
         // (1 FuncId-keyed ExprFunction + 1 StatFunction + 1 Attr) and `iter()` yields all 3.
-        let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
         let attr_src = "@native function f() end";
         let attr_res = Parser::parse(
             attr_src,
-            attr_src.len(),
             &mut names,
-            &mut allocator,
             ParseOptions {
                 store_cst_data: true,
                 ..Default::default()
@@ -2653,13 +2648,10 @@ type function Tf(a) return a end
         let _guard = FlagGuard;
 
         let source = "local n = 1_000i";
-        let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
         let result = Parser::parse(
             source,
-            source.len(),
             &mut names,
-            &mut allocator,
             ParseOptions {
                 store_cst_data: true,
                 ..Default::default()
@@ -2677,13 +2669,12 @@ type function Tf(a) return a end
         // AstTypePackExplicit into AstTypeGroup and copying close_parentheses_position
         // safely via CstNode::TypePackExplicit -> CstNode::TypeGroup.
         let source = "type T = Foo<(number) | string>";
-        let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
         let options = ParseOptions {
             store_cst_data: true,
             ..Default::default()
         };
-        let result = Parser::parse(source, source.len(), &mut names, &mut allocator, options);
+        let result = Parser::parse(source, &mut names, options);
         assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
         assert!(result.cst_node_map.arena().as_slice().iter().any(
             |n| matches!(n, CstNode::TypeGroup(g) if g.close_position == Position::new(0, 20))
@@ -2699,13 +2690,10 @@ type function Tf(a) return a end
         }
         source.push_str("end\n");
 
-        let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
         let result = Parser::parse(
             &source,
-            source.len(),
             &mut names,
-            &mut allocator,
             ParseOptions {
                 store_cst_data: true,
                 ..Default::default()
@@ -2740,13 +2728,10 @@ type function Tf(a) return a end
                     fn_src.push_str("end\n");
                 }
 
-                let mut allocator = Allocator::allocator();
                 let mut names = AstNameTable::new();
                 let result = Parser::parse(
                     &fn_src,
-                    fn_src.len(),
                     &mut names,
-                    &mut allocator,
                     ParseOptions {
                         store_cst_data: true,
                         ..Default::default()
@@ -2756,13 +2741,10 @@ type function Tf(a) return a end
                 assert!(!result.cst_node_map.is_empty());
 
                 let expr_src = format!("local x = {}1{}", "(".repeat(250), ")".repeat(250));
-                let mut allocator2 = Allocator::allocator();
                 let mut names2 = AstNameTable::new();
                 let result2 = Parser::parse(
                     &expr_src,
-                    expr_src.len(),
                     &mut names2,
-                    &mut allocator2,
                     ParseOptions {
                         store_cst_data: true,
                         ..Default::default()
@@ -2783,13 +2765,10 @@ type function Tf(a) return a end
                 );
 
                 for store_cst_data in [false, true] {
-                    let mut alloc_m = Allocator::allocator();
                     let mut names_m = AstNameTable::new();
                     let res = Parser::parse(
                         &method_src,
-                        method_src.len(),
                         &mut names_m,
-                        &mut alloc_m,
                         ParseOptions {
                             store_cst_data,
                             ..Default::default()
@@ -2816,13 +2795,10 @@ type function Tf(a) return a end
                 );
 
                 for store_cst_data in [false, true] {
-                    let mut alloc_i = Allocator::allocator();
                     let mut names_i = AstNameTable::new();
                     let res = Parser::parse(
                         &inst_src,
-                        inst_src.len(),
                         &mut names_i,
-                        &mut alloc_i,
                         ParseOptions {
                             store_cst_data,
                             ..Default::default()

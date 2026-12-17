@@ -251,7 +251,7 @@ impl Parser<'_, '_> {
                         && p.lexer.lookahead().r#type == Type(']' as i32)
                     {
                         let name_begin = p.lexer.current().location;
-                        let chars = p.parse_char_array(None);
+                        let prop_name = p.parse_string_name(None);
 
                         let name_end = *p.lexer.previous_location();
 
@@ -259,22 +259,8 @@ impl Parser<'_, '_> {
                         p.expect_and_consume_char(':', "property type annotation")?;
                         let ty = p.parse_type_bool(false)?;
 
-                        // since AstName contains a char*, it can't contain null
-                        let mut contains_null = false;
-                        if let Some(ref c) = chars {
-                            for &ch in c.as_slice() {
-                                if ch == 0 {
-                                    contains_null = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if let Some(chars) = chars.filter(|_| !contains_null) {
+                        if let Some(prop_name) = prop_name {
                             let prev_end = p.lexer.previous_location().end;
-                            let prop_bytes: alloc::vec::Vec<u8> =
-                                chars.as_slice().iter().map(|&ch| ch as u8).collect();
-                            let prop_name = p.lexer.names.get_or_add_bytes(&prop_bytes);
                             p.scratch_push(
                                 props,
                                 AstDeclaredExternTypeProperty {

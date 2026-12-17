@@ -1105,6 +1105,11 @@ impl AstArena {
         get_slice(&self.bytes, slice)
     }
 
+    #[inline]
+    pub fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     // ---- Statements & blocks ----
 
     #[inline(never)]

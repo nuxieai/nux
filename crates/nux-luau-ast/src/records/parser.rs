@@ -7,7 +7,6 @@ use crate::cst::{
 };
 use crate::enums::ast_table_access::AstTableAccess;
 use crate::enums::separator::Separator;
-use crate::records::allocator::Allocator;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_expr_error::AstExprError;
@@ -48,7 +47,6 @@ pub struct ParseAbort;
 pub struct Parser<'src, 'names> {
     pub(crate) options: ParseOptions,
     pub(crate) lexer: Lexer<'src, 'names>,
-    pub(crate) allocator: *mut Allocator,
     pub(crate) arena: AstArena,
     pub(crate) comment_locations: Vec<Comment>,
     pub(crate) hotcomments: Vec<HotComment>,
