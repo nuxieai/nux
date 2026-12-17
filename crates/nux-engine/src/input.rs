@@ -979,6 +979,7 @@ impl InputTable {
             if let Some(s) = scrolls.scroll_mut(sid) {
                 s.active_drag = false;
                 s.touch_holding = false;
+                s.resume_bounce_if_overscrolled();
             }
         }
         if let Some(did) = self.active_drag.take()
@@ -1187,7 +1188,7 @@ impl InputTable {
                 {
                     if let Some(s) = scrolls.scroll_mut(sid) {
                         s.touch_holding = true;
-                        if s.is_decelerating() {
+                        if s.is_moving() {
                             caught_moving_scroll = true;
                             s.stop_motion_on_touch_down();
                         }
@@ -1365,7 +1366,14 @@ impl InputTable {
                 // scroll room in the drag direction, or outermost scrollable ancestor on
                 // that axis. Scrollers whose content fits (`!can_scroll_*`) stay still.
                 let mut axis_hint: Option<u8> = None;
+                let mut exceeded_slop = false;
                 for &sid in &self.scroll_chain {
+                    if let Some(s) = scrolls.scroll(sid) {
+                        let threshold = s.effective_threshold(platform);
+                        if abs_dx >= threshold || abs_dy >= threshold {
+                            exceeded_slop = true;
+                        }
+                    }
                     if self.scroll_rejected.contains(&sid) {
                         continue;
                     }
@@ -1484,6 +1492,12 @@ impl InputTable {
                     }
                 }
                 if !self.scroll_drag_started {
+                    // Cancel any pending press once pointer travel exceeds touch slop,
+                    // even when the scroll container's content fits and stays still.
+                    if exceeded_slop {
+                        self.pressed_node = None;
+                        self.press_origin = None;
+                    }
                     let _ = self.pre_drag_velocity.record_pan_sample(
                         f64::from(-dx),
                         f64::from(-dy),

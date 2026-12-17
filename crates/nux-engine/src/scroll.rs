@@ -433,9 +433,9 @@ impl ImpulseVelocityTracker {
         }
         // Expire prior impulse history after >= 40 ms of accumulated inactivity so
         // tiny jitter after a hold cannot resurrect an earlier fling.
+        let stop_cutoff = ANDROID_VT_ASSUME_STOPPED_S - 1e-6;
         let prev_idle = self.event_idle_s.max(self.frame_idle_s);
-        let expired =
-            dt_s >= ANDROID_VT_ASSUME_STOPPED_S || prev_idle >= ANDROID_VT_ASSUME_STOPPED_S;
+        let expired = dt_s >= stop_cutoff || prev_idle >= stop_cutoff;
 
         self.cur_x += delta_x;
         self.cur_y += delta_y;
@@ -523,7 +523,7 @@ impl ImpulseVelocityTracker {
             0.0
         };
         let total_idle = (self.event_idle_s + extra).max(self.frame_idle_s);
-        if total_idle >= ANDROID_VT_ASSUME_STOPPED_S {
+        if total_idle >= ANDROID_VT_ASSUME_STOPPED_S - 1e-6 {
             return (0.0, 0.0);
         }
         (self.axis_velocity(|s| s.x), self.axis_velocity(|s| s.y))
@@ -941,7 +941,9 @@ pub fn inverse_rubber_band(shown: f64, d: f64, c: f64) -> f64 {
     if d.abs() < IOS_RUBBER_BAND_DEGENERATE_D || c <= 0.0 {
         return shown;
     }
-    let clamped = shown.min(d * 0.999);
+    // Cap at 0.85 * d so catching a fast momentum bounce past the viewport extent
+    // never reconstructs an effectively infinite virtual raw offset.
+    let clamped = shown.min(d * 0.85);
     (d * clamped) / (c * (d - clamped))
 }
 
@@ -1623,6 +1625,16 @@ impl ScrollEntry {
         self.is_decelerating
     }
 
+    /// Whether this scroller currently has any autonomous motion in flight
+    /// (inertia, bounce-back, animated reveal, or child snap) that a touch down catches.
+    #[inline]
+    pub fn is_moving(&self) -> bool {
+        self.is_decelerating
+            || self.reveal.is_some()
+            || self.snap_target_x.is_some()
+            || self.snap_target_y.is_some()
+    }
+
     /// Destination scroll offset along X (in-flight reveal target when animating).
     #[inline]
     pub fn target_offset_x(&self) -> f32 {
@@ -1724,8 +1736,8 @@ impl ScrollEntry {
         mut seeded_impulse: ImpulseVelocityTracker,
     ) {
         let mult = f64::from(self.drag_multiplier);
-        let sx = if self.direction.allows_x() { mult } else { 0.0 };
-        let sy = if self.direction.allows_y() { mult } else { 0.0 };
+        let sx = if self.can_scroll_x() { mult } else { 0.0 };
+        let sy = if self.can_scroll_y() { mult } else { 0.0 };
         seeded_estimator.scale(sx, sy);
         seeded_impulse.scale(sx, sy);
 
@@ -2183,9 +2195,9 @@ impl ScrollEntry {
                 };
                 rem_x = 0.0;
             } else {
-                let prev = self.precise_offset_x;
-                let target = (prev + f64::from(delta_x)).clamp(0.0, max_x);
-                let consumed = target - prev;
+                let base = self.precise_offset_x.clamp(0.0, max_x);
+                let target = (base + f64::from(delta_x)).clamp(0.0, max_x);
+                let consumed = target - base;
                 self.precise_offset_x = target;
                 self.raw_offset_x = target;
                 rem_x = delta_x - consumed as f32;
@@ -2205,9 +2217,9 @@ impl ScrollEntry {
                 };
                 rem_y = 0.0;
             } else {
-                let prev = self.precise_offset_y;
-                let target = (prev + f64::from(delta_y)).clamp(0.0, max_y);
-                let consumed = target - prev;
+                let base = self.precise_offset_y.clamp(0.0, max_y);
+                let target = (base + f64::from(delta_y)).clamp(0.0, max_y);
+                let consumed = target - base;
                 self.precise_offset_y = target;
                 self.raw_offset_y = target;
                 rem_y = delta_y - consumed as f32;
@@ -3184,12 +3196,17 @@ impl ScrollTable {
                     let dt_s = f64::from(dt_pos);
                     if dt_s > 0.0 {
                         let elastic = s.is_elastic();
-                        if s.direction.allows_x() && s.android_fling_x.active {
-                            let (delta_x, vel_dp_s, impact) = s.android_fling_x.step(
-                                dt_s,
-                                s.android_fling_x.final_pos.min(0.0),
-                                s.android_fling_x.final_pos.max(max_x),
-                            );
+                        if s.direction.allows_x()
+                            && s.android_fling_x.active
+                            && max_x > IOS_CAN_SCROLL_EPSILON
+                        {
+                            let destretch_x = (s.edge_left.distance.max(s.edge_right.distance))
+                                * f64::from(s.viewport_width)
+                                / ANDROID_FLING_DESTRETCH_FACTOR;
+                            let step_min_x = -destretch_x;
+                            let step_max_x = max_x + destretch_x;
+                            let (delta_x, vel_dp_s, impact) =
+                                s.android_fling_x.step(dt_s, step_min_x, step_max_x);
                             let rem_x = consume_android_fling_in_stretch(
                                 delta_x,
                                 f64::from(s.viewport_width),
@@ -3199,6 +3216,18 @@ impl ScrollTable {
                             s.precise_offset_x = (s.precise_offset_x + rem_x).clamp(0.0, max_x);
                             s.raw_offset_x = s.precise_offset_x;
                             s.vel_ms_x = vel_dp_s * 0.001;
+                            let hit_shrunk_max = vel_dp_s > 0.0
+                                && s.precise_offset_x >= max_x - 1e-3
+                                && s.android_fling_x.final_pos > step_max_x + 1e-3
+                                && s.edge_left.is_finished();
+                            let hit_shrunk_min = vel_dp_s < 0.0
+                                && s.precise_offset_x <= 1e-3
+                                && s.android_fling_x.final_pos < step_min_x - 1e-3
+                                && s.edge_right.is_finished();
+                            if hit_shrunk_max || hit_shrunk_min {
+                                s.android_fling_x.abort();
+                                s.vel_ms_x = 0.0;
+                            }
                             if let Some((edge_sign, impact_speed)) = impact
                                 && elastic
                                 && max_x > IOS_CAN_SCROLL_EPSILON
@@ -3218,14 +3247,21 @@ impl ScrollTable {
                             s.vel_ms_x = 0.0;
                             s.precise_offset_x = s.precise_offset_x.clamp(0.0, max_x);
                             s.raw_offset_x = s.precise_offset_x;
+                            s.edge_left.on_release();
+                            s.edge_right.on_release();
                         }
 
-                        if s.direction.allows_y() && s.android_fling_y.active {
-                            let (delta_y, vel_dp_s, impact) = s.android_fling_y.step(
-                                dt_s,
-                                s.android_fling_y.final_pos.min(0.0),
-                                s.android_fling_y.final_pos.max(max_y),
-                            );
+                        if s.direction.allows_y()
+                            && s.android_fling_y.active
+                            && max_y > IOS_CAN_SCROLL_EPSILON
+                        {
+                            let destretch_y = (s.edge_top.distance.max(s.edge_bottom.distance))
+                                * f64::from(s.viewport_height)
+                                / ANDROID_FLING_DESTRETCH_FACTOR;
+                            let step_min_y = -destretch_y;
+                            let step_max_y = max_y + destretch_y;
+                            let (delta_y, vel_dp_s, impact) =
+                                s.android_fling_y.step(dt_s, step_min_y, step_max_y);
                             let rem_y = consume_android_fling_in_stretch(
                                 delta_y,
                                 f64::from(s.viewport_height),
@@ -3235,6 +3271,18 @@ impl ScrollTable {
                             s.precise_offset_y = (s.precise_offset_y + rem_y).clamp(0.0, max_y);
                             s.raw_offset_y = s.precise_offset_y;
                             s.vel_ms_y = vel_dp_s * 0.001;
+                            let hit_shrunk_max = vel_dp_s > 0.0
+                                && s.precise_offset_y >= max_y - 1e-3
+                                && s.android_fling_y.final_pos > step_max_y + 1e-3
+                                && s.edge_top.is_finished();
+                            let hit_shrunk_min = vel_dp_s < 0.0
+                                && s.precise_offset_y <= 1e-3
+                                && s.android_fling_y.final_pos < step_min_y - 1e-3
+                                && s.edge_bottom.is_finished();
+                            if hit_shrunk_max || hit_shrunk_min {
+                                s.android_fling_y.abort();
+                                s.vel_ms_y = 0.0;
+                            }
                             if let Some((edge_sign, impact_speed)) = impact
                                 && elastic
                                 && max_y > IOS_CAN_SCROLL_EPSILON
@@ -3254,6 +3302,8 @@ impl ScrollTable {
                             s.vel_ms_y = 0.0;
                             s.precise_offset_y = s.precise_offset_y.clamp(0.0, max_y);
                             s.raw_offset_y = s.precise_offset_y;
+                            s.edge_top.on_release();
+                            s.edge_bottom.on_release();
                         }
 
                         s.is_decelerating = s.android_fling_x.active || s.android_fling_y.active;
