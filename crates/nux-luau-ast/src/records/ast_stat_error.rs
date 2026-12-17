@@ -1,10 +1,8 @@
-use crate::arena::{AstSlice, StatId};
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId, StatId};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AstStatError {
-    pub expressions: AstArray<*mut AstExpr>,
+    pub expressions: AstSlice<ExprId>,
     pub statements: AstSlice<StatId>,
     pub message_index: u32,
 }

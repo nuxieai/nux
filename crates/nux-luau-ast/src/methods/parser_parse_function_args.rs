@@ -5,10 +5,7 @@
 //! variant produces an `AstExprCall` node; the parenthesised branch collects
 //! comma positions under `store_cst_data` and records CST open/close parens.
 
-use crate::arena::AstSlice;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_call::AstExprCall;
-use crate::records::ast_node::AstNode;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -18,14 +15,14 @@ use crate::scratch::{ExprScratch, PositionScratch, ScratchExpr, ScratchPosition}
 impl Parser<'_, '_> {
     pub fn parse_function_args(
         &mut self,
-        func: *mut AstExpr,
+        func: ExprId,
         self_: bool,
-    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+    ) -> Result<ExprId, crate::records::parser::ParseAbort> {
+        let func_loc = self.arena.expr_location(func);
         Ok(if self.lexer.current().r#type == Type('(' as i32) {
             let arg_start = self.lexer.current().location.end;
 
-            if unsafe { (*func).base.location.end.line } != self.lexer.current().location.begin.line
-            {
+            if func_loc.end.line != self.lexer.current().location.begin.line {
                 self.report_ambiguous_call_error()?;
             }
 
@@ -50,18 +47,17 @@ impl Parser<'_, '_> {
 
             let closing_paren_found = p.expect_match_and_consume(')', &match_paren, true)?;
 
-            let args_array = p.copy_scratch(args);
+            let args_array = p.copy_scratch_exprs(args);
             let explicit_types = AstSlice::EMPTY;
 
-            let func_begin = unsafe { (*func).base.location.begin };
-            let node = p.alloc(AstExprCall::new(
-                Location::new(func_begin, end.end),
+            let node = p.arena.alloc_expr_call(
+                Location::new(func_loc.begin, end.end),
                 func,
                 args_array,
                 self_,
                 explicit_types,
                 Location::new(arg_start, arg_end),
-            ));
+            );
 
             if p.options.store_cst_data {
                 let close_paren_pos = if closing_paren_found {
@@ -70,63 +66,56 @@ impl Parser<'_, '_> {
                     Position::missing()
                 };
                 p.record_cst_expr_call(
-                    node as *mut AstNode,
+                    node,
                     match_paren.position,
                     close_paren_pos,
                     comma_positions,
                 );
             }
 
-            node as *mut AstExpr
+            node
         } else if self.lexer.current().r#type == Type('{' as i32) {
             let arg_start = self.lexer.current().location.end;
             let expr = self.parse_table_constructor()?;
             let arg_end = self.lexer.previous_location().end;
 
-            let exprs = self.copy_slice(&[expr]);
+            let exprs = self.arena.alloc_expr_slice(&[expr]);
             let explicit_types = AstSlice::EMPTY;
 
-            let loc =
-                unsafe { Location::new((*func).base.location.begin, (*expr).base.location.end) };
-            let node = self.alloc(AstExprCall::new(
+            let loc = Location::new(func_loc.begin, self.arena.expr_location(expr).end);
+            let node = self.arena.alloc_expr_call(
                 loc,
                 func,
                 exprs,
                 self_,
                 explicit_types,
                 Location::new(arg_start, arg_end),
-            ));
+            );
 
             if self.options.store_cst_data {
-                self.record_cst_expr_call_empty(node as *mut AstNode);
+                self.record_cst_expr_call_empty(node);
             }
 
-            node as *mut AstExpr
+            node
         } else if self.lexer.current().r#type == Type::RawString
             || self.lexer.current().r#type == Type::QuotedString
         {
             let arg_location = self.lexer.current().location;
             let expr = self.parse_string()?;
 
-            let exprs = self.copy_slice(&[expr]);
+            let exprs = self.arena.alloc_expr_slice(&[expr]);
             let explicit_types = AstSlice::EMPTY;
 
-            let loc =
-                unsafe { Location::new((*func).base.location.begin, (*expr).base.location.end) };
-            let node = self.alloc(AstExprCall::new(
-                loc,
-                func,
-                exprs,
-                self_,
-                explicit_types,
-                arg_location,
-            ));
+            let loc = Location::new(func_loc.begin, self.arena.expr_location(expr).end);
+            let node =
+                self.arena
+                    .alloc_expr_call(loc, func, exprs, self_, explicit_types, arg_location);
 
             if self.options.store_cst_data {
-                self.record_cst_expr_call_empty(node as *mut AstNode);
+                self.record_cst_expr_call_empty(node);
             }
 
-            node as *mut AstExpr
+            node
         } else {
             self.report_function_args_error(func, self_)?
         })

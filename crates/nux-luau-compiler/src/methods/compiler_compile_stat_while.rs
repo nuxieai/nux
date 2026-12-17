@@ -1,4 +1,5 @@
 use crate::records::compiler::Compiler;
+use alloc::vec::Vec;
 use nux_luau_ast::arena::StatId;
 use nux_luau_ast::records::ast_stat_while::AstStatWhile;
 use nux_luau_ast::records::location::Location;
@@ -28,7 +29,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let loop_label = self.bytecode.emit_label();
 
         let mut else_jump = Vec::new();
-        self.compile_condition_value(stat_ref.condition, core::ptr::null(), &mut else_jump, false)?;
+        self.compile_condition_value(stat_ref.condition, None, &mut else_jump, false)?;
 
         self.compile_stat_block(stat_ref.body)?;
 

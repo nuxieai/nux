@@ -1,4 +1,4 @@
-use crate::records::ast_expr_function::AstExprFunction;
+use crate::arena::FuncId;
 use crate::records::ast_name::AstName;
 use crate::records::location::Location;
 
@@ -8,7 +8,7 @@ pub struct AstClassMethod {
     pub keyword_location: Location,
     pub function_name: AstName,
     pub name_location: Location,
-    pub function: *mut AstExprFunction,
+    pub function: FuncId,
 }
 
 #[allow(non_snake_case)]

@@ -1,5 +1,5 @@
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::arena::ExprId;
 use nux_luau_ast::records::location::Location;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
@@ -27,16 +27,12 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         Ok(top as u8)
     }
 
-    pub fn alloc_reg(
+    pub fn alloc_reg_expr(
         &mut self,
-        node: *mut AstNode,
+        expr: ExprId,
         count: u32,
     ) -> Result<u8, crate::records::compiler::CompileAbort> {
-        let location = if node.is_null() {
-            Location::default()
-        } else {
-            unsafe { (*node).location }
-        };
+        let location = self.arena.expr_location(expr);
         self.alloc_reg_loc(location, count)
     }
 }

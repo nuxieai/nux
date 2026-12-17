@@ -1,4 +1,6 @@
 use crate::records::compiler::Compiler;
+use nux_luau_ast::arena::ExprId;
+use nux_luau_ast::records::ast_expr::AstExprNode;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 
 #[derive(Debug, Clone)]
@@ -35,7 +37,7 @@ impl Visitor<'_, '_, '_> {
 }
 
 impl nux_luau_ast::records::ast_visitor::AstVisitor for Visitor<'_, '_, '_> {
-    fn visit_expr_local(&mut self, node: &AstExprLocal) -> bool {
-        self.visit_ast_expr_local(node)
+    fn visit_expr_local(&mut self, _id: ExprId, _node: &AstExprNode, expr: &AstExprLocal) -> bool {
+        self.visit_ast_expr_local(expr)
     }
 }

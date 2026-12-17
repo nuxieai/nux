@@ -6,22 +6,20 @@ use crate::records::variable::Variable;
 use crate::type_aliases::expr_constant_change_log::ExprConstantChangeLog;
 use crate::type_aliases::library_member_constant_callback::LibraryMemberConstantCallback;
 use crate::type_aliases::local_constant_change_log::LocalConstantChangeLog;
-use nux_luau_ast::arena::{AstArena, BlockId, LocalId, StatId};
-use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_expr_call::AstExprCall;
+use nux_luau_ast::arena::{AstArena, BlockId, ExprId, LocalId, StatId};
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fold_constants(
-    arena: &AstArena,
-    constants: &mut DenseHashMap<*mut AstExpr, Constant>,
+pub(crate) fn fold_constants<'pool>(
+    arena: &'pool AstArena,
+    constants: &mut DenseHashMap<ExprId, Constant>,
     variables: &mut DenseHashMap<LocalId, Variable>,
     locals: &mut DenseHashMap<LocalId, Constant>,
-    const_strings: &mut ConstStringPool<'_>,
-    builtins: Option<&DenseHashMap<*mut AstExprCall, i32>>,
+    const_strings: &mut ConstStringPool<'pool>,
+    builtins: Option<&DenseHashMap<ExprId, i32>>,
     fold_library_k: &DenseHashSet<AstName>,
     vector_double_precision: bool,
     library_member_constant_cb: LibraryMemberConstantCallback,
@@ -54,13 +52,13 @@ pub(crate) fn fold_constants(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fold_constants_stat(
-    arena: &AstArena,
-    constants: &mut DenseHashMap<*mut AstExpr, Constant>,
+pub(crate) fn fold_constants_stat<'pool>(
+    arena: &'pool AstArena,
+    constants: &mut DenseHashMap<ExprId, Constant>,
     variables: &mut DenseHashMap<LocalId, Variable>,
     locals: &mut DenseHashMap<LocalId, Constant>,
-    const_strings: &mut ConstStringPool<'_>,
-    builtins: Option<&DenseHashMap<*mut AstExprCall, i32>>,
+    const_strings: &mut ConstStringPool<'pool>,
+    builtins: Option<&DenseHashMap<ExprId, i32>>,
     fold_library_k: &DenseHashSet<AstName>,
     vector_double_precision: bool,
     library_member_constant_cb: LibraryMemberConstantCallback,

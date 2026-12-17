@@ -15,12 +15,32 @@
 //! - Allocation helpers are marked `#[inline(never)]` so recursive parser
 //!   frames stay small on 2 MiB debug/WASM worker stacks.
 
-use crate::records::ast_array::AstArray;
+use crate::enums::constant_number_parse_result::ConstantNumberParseResult;
+use crate::enums::quote_style_ast::QuoteStyle;
 use crate::records::ast_attr::AstAttr;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_binary::AstExprBinary_Op;
+use crate::records::ast_expr::{AstExprKind, AstExprNode};
+use crate::records::ast_expr_binary::{AstExprBinary, AstExprBinary_Op};
+use crate::records::ast_expr_call::AstExprCall;
+use crate::records::ast_expr_constant_bool::AstExprConstantBool;
+use crate::records::ast_expr_constant_integer::AstExprConstantInteger;
+use crate::records::ast_expr_constant_nil::AstExprConstantNil;
+use crate::records::ast_expr_constant_number::AstExprConstantNumber;
+use crate::records::ast_expr_constant_string::AstExprConstantString;
+use crate::records::ast_expr_error::AstExprError;
 use crate::records::ast_expr_function::AstExprFunction;
+use crate::records::ast_expr_global::AstExprGlobal;
+use crate::records::ast_expr_group::AstExprGroup;
+use crate::records::ast_expr_if_else::AstExprIfElse;
+use crate::records::ast_expr_index_expr::AstExprIndexExpr;
+use crate::records::ast_expr_index_name::AstExprIndexName;
+use crate::records::ast_expr_instantiate::AstExprInstantiate;
+use crate::records::ast_expr_interp_string::AstExprInterpString;
+use crate::records::ast_expr_local::AstExprLocal;
+use crate::records::ast_expr_table::{self, AstExprTable};
+use crate::records::ast_expr_type_assertion::AstExprTypeAssertion;
+use crate::records::ast_expr_unary::{AstExprUnary, AstExprUnaryOp};
+use crate::records::ast_expr_varargs::AstExprVarargs;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_local::AstLocal;
@@ -282,6 +302,79 @@ define_arena_id!(
     StatErrorId
 );
 
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstExprNode`] inside an [`AstArena`].
+    ///
+    /// `ExprId::NONE` (`0`) is the empty/absent sentinel. Valid entries use
+    /// 1-based indices (`1..=u32::MAX`) into [`AstArena`].
+    ExprId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstExprCall`] payload inside an [`AstArena`].
+    ExprCallId
+);
+
+define_arena_id!(
+    /// Compact 4-byte handle identifying an [`AstExprIndexName`] payload inside an [`AstArena`].
+    ExprIndexNameId
+);
+
+/// Compact 4-byte handle identifying an [`AstExprFunction`] inside an [`AstArena`].
+///
+/// `FuncId::NONE` (`0`) is the empty/absent sentinel. Valid arena entries use
+/// 1-based indices in `1..u32::MAX`. `FuncId::SYNTHETIC_MAIN` (`u32::MAX`) is
+/// reserved for the compiler's synthetic top-level `main` function and is never
+/// allocated by [`AstArena::alloc_func`].
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FuncId(u32);
+
+impl FuncId {
+    pub const NONE: Self = Self(0);
+    pub const SYNTHETIC_MAIN: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != 0
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) fn from_index(index: usize) -> Option<Self> {
+        let one_based = index.checked_add(1)?;
+        let raw = u32::try_from(one_based).ok()?;
+        if raw == u32::MAX {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
+    #[inline]
+    pub(crate) fn index(self) -> Option<usize> {
+        if self.0 == 0 || self.0 == u32::MAX {
+            return None;
+        }
+        self.0.checked_sub(1).map(|idx| idx as usize)
+    }
+}
+
+impl DenseDefault for FuncId {
+    #[inline]
+    fn dense_default() -> Self {
+        Self::NONE
+    }
+}
+
 /// Compact 4-byte handle identifying an [`AstLocal`] inside an [`AstArena`].
 ///
 /// `LocalId::NONE` (`0`) is the empty/absent sentinel. Valid arena entries use
@@ -509,6 +602,13 @@ pub struct AstArena {
     stat_errors: Vec<AstStatError>,
     declared_extern_type_props: Vec<AstDeclaredExternTypeProperty>,
     class_members: Vec<AstClassMember>,
+    exprs: Vec<AstExprNode>,
+    expr_lists: Vec<ExprId>,
+    expr_calls: Vec<AstExprCall>,
+    expr_index_names: Vec<AstExprIndexName>,
+    functions: Vec<AstExprFunction>,
+    table_items: Vec<ast_expr_table::Item>,
+    string_slices: Vec<AstSlice<u8>>,
 }
 
 impl AstArena {
@@ -678,7 +778,7 @@ impl AstArena {
     }
 
     #[inline(never)]
-    pub fn alloc_type_typeof(&mut self, location: Location, expr: *mut AstExpr) -> TypeId {
+    pub fn alloc_type_typeof(&mut self, location: Location, expr: ExprId) -> TypeId {
         self.alloc_type(AstTypeNode::new(
             location,
             AstTypeKind::Typeof(AstTypeTypeof::new(expr)),
@@ -1073,7 +1173,7 @@ impl AstArena {
     }
 
     #[inline(never)]
-    pub fn alloc_stat_expr(&mut self, location: Location, expr: *mut AstExpr) -> StatId {
+    pub fn alloc_stat_expr(&mut self, location: Location, expr: ExprId) -> StatId {
         self.alloc_stat(AstStatNode::new(
             location,
             AstStatKind::Expr(AstStatExpr::new(expr)),
@@ -1081,11 +1181,7 @@ impl AstArena {
     }
 
     #[inline(never)]
-    pub fn alloc_stat_return(
-        &mut self,
-        location: Location,
-        list: AstArray<*mut AstExpr>,
-    ) -> StatId {
+    pub fn alloc_stat_return(&mut self, location: Location, list: AstSlice<ExprId>) -> StatId {
         self.alloc_stat(AstStatNode::new(
             location,
             AstStatKind::Return(AstStatReturn::new(list)),
@@ -1096,8 +1192,8 @@ impl AstArena {
     pub fn alloc_stat_function(
         &mut self,
         location: Location,
-        name: *mut AstExpr,
-        func: *mut AstExprFunction,
+        name: ExprId,
+        func: FuncId,
     ) -> StatId {
         self.alloc_stat(AstStatNode::new(
             location,
@@ -1109,7 +1205,7 @@ impl AstArena {
     pub fn alloc_stat_repeat(
         &mut self,
         location: Location,
-        condition: *mut AstExpr,
+        condition: ExprId,
         body: BlockId,
         has_until: bool,
     ) -> StatId {
@@ -1123,7 +1219,7 @@ impl AstArena {
     pub fn alloc_stat_if(
         &mut self,
         location: Location,
-        condition: *mut AstExpr,
+        condition: ExprId,
         thenbody: BlockId,
         elsebody: StatId,
         then_location: Option<Location>,
@@ -1151,7 +1247,7 @@ impl AstArena {
     pub fn alloc_stat_while(
         &mut self,
         location: Location,
-        condition: *mut AstExpr,
+        condition: ExprId,
         body: BlockId,
         has_do: bool,
         do_location: Location,
@@ -1175,7 +1271,7 @@ impl AstArena {
         &mut self,
         location: Location,
         vars: AstSlice<LocalId>,
-        values: AstArray<*mut AstExpr>,
+        values: AstSlice<ExprId>,
         equals_sign_location: Option<Location>,
         is_const: bool,
         is_exported: bool,
@@ -1206,9 +1302,9 @@ impl AstArena {
         &mut self,
         location: Location,
         var: LocalId,
-        from: *mut AstExpr,
-        to: *mut AstExpr,
-        step: *mut AstExpr,
+        from: ExprId,
+        to: ExprId,
+        step: ExprId,
         body: BlockId,
         has_do: bool,
         do_location: Location,
@@ -1239,7 +1335,7 @@ impl AstArena {
         &mut self,
         location: Location,
         vars: AstSlice<LocalId>,
-        values: AstArray<*mut AstExpr>,
+        values: AstSlice<ExprId>,
         body: BlockId,
         has_in: bool,
         in_location: Location,
@@ -1270,8 +1366,8 @@ impl AstArena {
     pub fn alloc_stat_assign(
         &mut self,
         location: Location,
-        vars: AstArray<*mut AstExpr>,
-        values: AstArray<*mut AstExpr>,
+        vars: AstSlice<ExprId>,
+        values: AstSlice<ExprId>,
     ) -> StatId {
         let Some(stat_id) = StatId::from_index(self.stats.len()) else {
             return StatId::NONE;
@@ -1290,8 +1386,8 @@ impl AstArena {
         &mut self,
         location: Location,
         op: AstExprBinary_Op,
-        var: *mut AstExpr,
-        value: *mut AstExpr,
+        var: ExprId,
+        value: ExprId,
     ) -> StatId {
         let Some(stat_id) = StatId::from_index(self.stats.len()) else {
             return StatId::NONE;
@@ -1314,7 +1410,7 @@ impl AstArena {
         &mut self,
         location: Location,
         name: LocalId,
-        func: *mut AstExprFunction,
+        func: FuncId,
         is_const: bool,
         const_keyword_begin: Position,
     ) -> StatId {
@@ -1374,7 +1470,7 @@ impl AstArena {
         location: Location,
         name: AstName,
         name_location: Location,
-        body: *mut AstExprFunction,
+        body: FuncId,
         exported: bool,
         has_errors: bool,
     ) -> StatId {
@@ -1495,7 +1591,7 @@ impl AstArena {
         &mut self,
         location: Location,
         name: LocalId,
-        super_: *mut AstExpr,
+        super_: ExprId,
         members: AstSlice<AstClassMember>,
         exported: bool,
     ) -> StatId {
@@ -1516,7 +1612,7 @@ impl AstArena {
     pub fn alloc_stat_error(
         &mut self,
         location: Location,
-        expressions: AstArray<*mut AstExpr>,
+        expressions: AstSlice<ExprId>,
         statements: AstSlice<StatId>,
         message_index: u32,
     ) -> StatId {
@@ -1680,13 +1776,400 @@ impl AstArena {
     pub fn class_members(&self, slice: AstSlice<AstClassMember>) -> &[AstClassMember] {
         get_slice(&self.class_members, slice)
     }
+
+    // ---- Expressions & functions ----
+
+    #[inline(never)]
+    pub fn alloc_expr(&mut self, node: AstExprNode) -> ExprId {
+        let Some(id) = ExprId::from_index(self.exprs.len()) else {
+            return ExprId::NONE;
+        };
+        self.exprs.push(node);
+        id
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_group(&mut self, location: Location, expr: ExprId) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::Group(AstExprGroup::new(expr)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_constant_nil(&mut self, location: Location) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::ConstantNil(AstExprConstantNil::new()),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_constant_bool(&mut self, location: Location, value: bool) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::ConstantBool(AstExprConstantBool::new(value)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_constant_number(
+        &mut self,
+        location: Location,
+        value: f64,
+        parse_result: ConstantNumberParseResult,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::ConstantNumber(AstExprConstantNumber::new(value, parse_result)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_constant_integer(
+        &mut self,
+        location: Location,
+        value: i64,
+        parse_result: ConstantNumberParseResult,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::ConstantInteger(AstExprConstantInteger::new(value, parse_result)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_constant_string(
+        &mut self,
+        location: Location,
+        value: AstSlice<u8>,
+        quote_style: QuoteStyle,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::ConstantString(AstExprConstantString::new(value, quote_style)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_local(
+        &mut self,
+        location: Location,
+        local: LocalId,
+        upvalue: bool,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::Local(AstExprLocal::new(local, upvalue)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_global(&mut self, location: Location, name: AstName) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::Global(AstExprGlobal::new(name)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_varargs(&mut self, location: Location) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::Varargs(AstExprVarargs::new()),
+        ))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_expr_call(
+        &mut self,
+        location: Location,
+        func: ExprId,
+        args: AstSlice<ExprId>,
+        self_: bool,
+        type_arguments: AstSlice<AstTypeOrPack>,
+        arg_location: Location,
+    ) -> ExprId {
+        let Some(expr_id) = ExprId::from_index(self.exprs.len()) else {
+            return ExprId::NONE;
+        };
+        let Some(call_id) = ExprCallId::from_index(self.expr_calls.len()) else {
+            return ExprId::NONE;
+        };
+        self.expr_calls.push(AstExprCall::new(
+            func,
+            args,
+            self_,
+            type_arguments,
+            arg_location,
+        ));
+        self.exprs
+            .push(AstExprNode::new(location, AstExprKind::Call(call_id)));
+        expr_id
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_expr_index_name(
+        &mut self,
+        location: Location,
+        expr: ExprId,
+        index: AstName,
+        index_location: Location,
+        op_position: Position,
+        op: core::ffi::c_char,
+    ) -> ExprId {
+        let Some(expr_id) = ExprId::from_index(self.exprs.len()) else {
+            return ExprId::NONE;
+        };
+        let Some(idx_id) = ExprIndexNameId::from_index(self.expr_index_names.len()) else {
+            return ExprId::NONE;
+        };
+        self.expr_index_names.push(AstExprIndexName::new(
+            expr,
+            index,
+            index_location,
+            op_position,
+            op,
+        ));
+        self.exprs
+            .push(AstExprNode::new(location, AstExprKind::IndexName(idx_id)));
+        expr_id
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_index_expr(
+        &mut self,
+        location: Location,
+        expr: ExprId,
+        index: ExprId,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::IndexExpr(AstExprIndexExpr::new(expr, index)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_function(&mut self, location: Location, func: FuncId) -> ExprId {
+        self.alloc_expr(AstExprNode::new(location, AstExprKind::Function(func)))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_table(
+        &mut self,
+        location: Location,
+        items: AstSlice<ast_expr_table::Item>,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::Table(AstExprTable::new(items)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_unary(
+        &mut self,
+        location: Location,
+        op: AstExprUnaryOp,
+        expr: ExprId,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::Unary(AstExprUnary::new(op, expr)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_binary(
+        &mut self,
+        location: Location,
+        op: AstExprBinary_Op,
+        left: ExprId,
+        right: ExprId,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::Binary(AstExprBinary::new(op, left, right)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_type_assertion(
+        &mut self,
+        location: Location,
+        expr: ExprId,
+        annotation: TypeId,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::TypeAssertion(AstExprTypeAssertion::new(expr, annotation)),
+        ))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_expr_if_else(
+        &mut self,
+        location: Location,
+        condition: ExprId,
+        has_then: bool,
+        true_expr: ExprId,
+        has_else: bool,
+        false_expr: ExprId,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::IfElse(AstExprIfElse::new(
+                condition, has_then, true_expr, has_else, false_expr,
+            )),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_interp_string(
+        &mut self,
+        location: Location,
+        strings: AstSlice<AstSlice<u8>>,
+        expressions: AstSlice<ExprId>,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::InterpString(AstExprInterpString::new(strings, expressions)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_instantiate(
+        &mut self,
+        location: Location,
+        expr: ExprId,
+        type_arguments: AstSlice<AstTypeOrPack>,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::Instantiate(AstExprInstantiate::new(expr, type_arguments)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_error(
+        &mut self,
+        location: Location,
+        expressions: AstSlice<ExprId>,
+        message_index: u32,
+    ) -> ExprId {
+        self.alloc_expr(AstExprNode::new(
+            location,
+            AstExprKind::Error(AstExprError::new(expressions, message_index)),
+        ))
+    }
+
+    #[inline(never)]
+    pub fn alloc_func(&mut self, func: AstExprFunction) -> FuncId {
+        let Some(id) = FuncId::from_index(self.functions.len()) else {
+            return FuncId::NONE;
+        };
+        self.functions.push(func);
+        id
+    }
+
+    #[inline(never)]
+    pub fn alloc_expr_slice(&mut self, items: &[ExprId]) -> AstSlice<ExprId> {
+        push_slice(&mut self.expr_lists, items)
+    }
+
+    #[inline(never)]
+    pub fn alloc_table_item_slice(
+        &mut self,
+        items: &[ast_expr_table::Item],
+    ) -> AstSlice<ast_expr_table::Item> {
+        push_slice(&mut self.table_items, items)
+    }
+
+    #[inline(never)]
+    pub fn alloc_string_slice(&mut self, items: &[AstSlice<u8>]) -> AstSlice<AstSlice<u8>> {
+        push_slice(&mut self.string_slices, items)
+    }
+
+    #[inline]
+    pub fn expr(&self, id: ExprId) -> Option<&AstExprNode> {
+        self.exprs.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn expr_mut(&mut self, id: ExprId) -> Option<&mut AstExprNode> {
+        self.exprs.get_mut(id.index()?)
+    }
+
+    #[inline]
+    pub fn expr_location(&self, id: ExprId) -> Location {
+        self.expr(id)
+            .map_or(Location::default(), |node| node.location)
+    }
+
+    #[inline]
+    pub fn exprs(&self, slice: AstSlice<ExprId>) -> &[ExprId] {
+        get_slice(&self.expr_lists, slice)
+    }
+
+    #[inline]
+    pub fn exprs_len(&self) -> usize {
+        self.exprs.len()
+    }
+
+    #[inline]
+    pub fn expr_call(&self, id: ExprCallId) -> Option<&AstExprCall> {
+        self.expr_calls.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn expr_call_mut(&mut self, id: ExprCallId) -> Option<&mut AstExprCall> {
+        self.expr_calls.get_mut(id.index()?)
+    }
+
+    #[inline]
+    pub fn expr_index_name(&self, id: ExprIndexNameId) -> Option<&AstExprIndexName> {
+        self.expr_index_names.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn func(&self, id: FuncId) -> Option<&AstExprFunction> {
+        self.functions.get(id.index()?)
+    }
+
+    #[inline]
+    pub fn func_mut(&mut self, id: FuncId) -> Option<&mut AstExprFunction> {
+        self.functions.get_mut(id.index()?)
+    }
+
+    #[inline]
+    pub fn func_location(&self, id: FuncId) -> Location {
+        self.func(id)
+            .map_or(Location::default(), |func| func.location)
+    }
+
+    #[inline]
+    pub fn funcs_len(&self) -> usize {
+        self.functions.len()
+    }
+
+    #[inline]
+    pub fn table_items(&self, slice: AstSlice<ast_expr_table::Item>) -> &[ast_expr_table::Item] {
+        get_slice(&self.table_items, slice)
+    }
+
+    #[inline]
+    pub fn string_slices(&self, slice: AstSlice<AstSlice<u8>>) -> &[AstSlice<u8>] {
+        get_slice(&self.string_slices, slice)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::enums::ast_table_access::AstTableAccess;
-    use crate::records::ast_array::AstArray;
     use crate::records::ast_attr::AstAttrType;
     use crate::records::ast_name::AstName;
     use crate::records::location::Location;
@@ -1706,14 +2189,23 @@ mod tests {
         assert_eq!(core::mem::size_of::<TableIndexerId>(), 4);
         assert_eq!(core::mem::size_of::<StatId>(), 4);
         assert_eq!(core::mem::size_of::<BlockId>(), 4);
+        assert_eq!(core::mem::size_of::<ExprId>(), 4);
+        assert_eq!(core::mem::size_of::<ExprCallId>(), 4);
+        assert_eq!(core::mem::size_of::<ExprIndexNameId>(), 4);
+        assert_eq!(core::mem::size_of::<FuncId>(), 4);
         assert!(!core::mem::needs_drop::<AstTypeNode>());
         assert!(!core::mem::needs_drop::<AstTypePackNode>());
         assert!(!core::mem::needs_drop::<AstStatNode>());
         assert!(!core::mem::needs_drop::<AstStatBlock>());
+        assert!(!core::mem::needs_drop::<AstExprNode>());
+        assert!(!core::mem::needs_drop::<AstExprFunction>());
+        assert!(!core::mem::needs_drop::<AstExprCall>());
+        assert!(!core::mem::needs_drop::<AstExprIndexName>());
         assert_eq!(core::mem::size_of::<AstSlice<AttrId>>(), 8);
         assert_eq!(core::mem::size_of::<AstSlice<LocalId>>(), 8);
         assert_eq!(core::mem::size_of::<AstSlice<TypeId>>(), 8);
         assert_eq!(core::mem::size_of::<AstSlice<StatId>>(), 8);
+        assert_eq!(core::mem::size_of::<AstSlice<ExprId>>(), 8);
         assert_eq!(core::mem::size_of::<AstTypeOrPack>(), 8);
         assert_eq!(core::mem::size_of::<AstTypeList>(), 12);
         assert!(
@@ -1735,6 +2227,11 @@ mod tests {
             core::mem::size_of::<AstStatBlock>() <= 32,
             "AstStatBlock grew unexpectedly: {} bytes",
             core::mem::size_of::<AstStatBlock>()
+        );
+        assert!(
+            core::mem::size_of::<AstExprNode>() <= 48,
+            "AstExprNode grew unexpectedly: {} bytes",
+            core::mem::size_of::<AstExprNode>()
         );
 
         assert!(AttrId::NONE.is_none());
@@ -1768,6 +2265,18 @@ mod tests {
         assert!(BlockId::NONE.is_none());
         assert_eq!(BlockId::default(), BlockId::NONE);
         assert_eq!(BlockId::dense_default(), BlockId::NONE);
+        assert!(ExprId::NONE.is_none());
+        assert_eq!(ExprId::default(), ExprId::NONE);
+        assert_eq!(ExprId::dense_default(), ExprId::NONE);
+        assert!(ExprCallId::NONE.is_none());
+        assert!(ExprIndexNameId::NONE.is_none());
+        assert!(FuncId::NONE.is_none());
+        assert_eq!(FuncId::default(), FuncId::NONE);
+        assert_eq!(FuncId::dense_default(), FuncId::NONE);
+        assert_eq!(FuncId::NONE.index(), None);
+        assert!(FuncId::SYNTHETIC_MAIN.is_some());
+        assert_eq!(FuncId::SYNTHETIC_MAIN.index(), None);
+        assert_eq!(FuncId::from_index((u32::MAX - 1) as usize), None);
     }
 
     #[test]
@@ -1796,7 +2305,7 @@ mod tests {
             AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                 Location::default(),
                 AstAttrType::Native,
-                AstArray::default(),
+                AstSlice::EMPTY,
                 AstName::NONE,
             ),
         );
@@ -1804,7 +2313,7 @@ mod tests {
             AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                 Location::default(),
                 AstAttrType::Checked,
-                AstArray::default(),
+                AstSlice::EMPTY,
                 AstName::NONE,
             ),
         );
@@ -1951,5 +2460,54 @@ mod tests {
         ));
         assert_eq!(arena.stats_len(), 3);
         assert_eq!(arena.blocks_len(), 1);
+
+        assert!(arena.expr(ExprId::NONE).is_none());
+        assert!(arena.expr_call(ExprCallId::NONE).is_none());
+        assert!(arena.expr_index_name(ExprIndexNameId::NONE).is_none());
+        assert!(arena.func(FuncId::NONE).is_none());
+        assert!(arena.func(FuncId::SYNTHETIC_MAIN).is_none());
+        assert!(arena.exprs(AstSlice::EMPTY).is_empty());
+        assert!(arena.exprs(AstSlice::new(u32::MAX, 2)).is_empty());
+
+        let e_nil = arena.alloc_expr_constant_nil(loc1);
+        let e_bool = arena.alloc_expr_constant_bool(loc1, true);
+        let expr_slice = arena.alloc_expr_slice(&[e_nil, e_bool]);
+        let f1 = arena.alloc_func(AstExprFunction::new(
+            loc1,
+            AstSlice::EMPTY,
+            AstSlice::EMPTY,
+            AstSlice::EMPTY,
+            LocalId::NONE,
+            AstSlice::EMPTY,
+            false,
+            Location::default(),
+            blk,
+            0,
+            AstName::NONE,
+            TypePackId::NONE,
+            TypePackId::NONE,
+            None,
+        ));
+        let e_fn = arena.alloc_expr_function(loc1, f1);
+        assert!(e_nil.is_some());
+        assert!(f1.is_some());
+        assert_eq!(arena.expr_location(e_nil), loc1);
+        assert_eq!(arena.func_location(f1), loc1);
+        assert_eq!(arena.exprs(expr_slice), &[e_nil, e_bool]);
+        assert!(matches!(
+            arena.expr(e_fn).map(|e| e.kind),
+            Some(AstExprKind::Function(id)) if id == f1
+        ));
+        assert_eq!(arena.exprs_len(), 3);
+        assert_eq!(arena.funcs_len(), 1);
+
+        let mut expr_map: DenseHashMap<ExprId, u32> = DenseHashMap::new(ExprId::NONE);
+        expr_map.set(e_nil, 42);
+        assert_eq!(expr_map.find(&e_nil), Some(&42));
+        let mut func_map: DenseHashMap<FuncId, u32> = DenseHashMap::new(FuncId::NONE);
+        func_map.set(f1, 7);
+        func_map.set(FuncId::SYNTHETIC_MAIN, 99);
+        assert_eq!(func_map.find(&f1), Some(&7));
+        assert_eq!(func_map.find(&FuncId::SYNTHETIC_MAIN), Some(&99));
     }
 }

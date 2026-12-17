@@ -1,9 +1,8 @@
-use nux_luau_ast::arena::LocalId;
+use nux_luau_ast::arena::{AstArena, ExprId, LocalId};
+use nux_luau_ast::records::ast_expr::{AstExprKind, AstExprNode};
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
-use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
@@ -18,7 +17,8 @@ use crate::records::variable::Variable;
 #[allow(non_camel_case_types)]
 #[derive(Debug)]
 pub(crate) struct BuiltinVisitor<'a> {
-    pub(crate) result: &'a mut DenseHashMap<*mut AstExprCall, i32>,
+    pub(crate) arena: &'a AstArena,
+    pub(crate) result: &'a mut DenseHashMap<ExprId, i32>,
     pub(crate) builtin_is_disabled: [bool; 256],
     pub(crate) globals: &'a DenseHashMap<AstName, Global>,
     pub(crate) variables: &'a DenseHashMap<LocalId, Variable>,
@@ -28,7 +28,8 @@ pub(crate) struct BuiltinVisitor<'a> {
 
 impl<'a> BuiltinVisitor<'a> {
     pub(crate) fn new(
-        result: &'a mut DenseHashMap<*mut AstExprCall, i32>,
+        arena: &'a AstArena,
+        result: &'a mut DenseHashMap<ExprId, i32>,
         globals: &'a DenseHashMap<AstName, Global>,
         variables: &'a DenseHashMap<LocalId, Variable>,
         options: &'a ResolvedCompileOptions<'a>,
@@ -76,6 +77,7 @@ impl<'a> BuiltinVisitor<'a> {
         }
 
         Self {
+            arena,
             result,
             builtin_is_disabled,
             globals,
@@ -85,11 +87,11 @@ impl<'a> BuiltinVisitor<'a> {
         }
     }
 
-    pub(crate) fn visit(&mut self, call: &AstExprCall) -> bool {
+    pub(crate) fn visit(&mut self, expr_id: ExprId, call: &AstExprCall) -> bool {
         let builtin = if call.self_ {
             Builtin::default()
         } else {
-            get_builtin(call.func, self.globals, self.variables)
+            get_builtin(self.arena, call.func, self.globals, self.variables)
         };
 
         if builtin.empty() {
@@ -110,10 +112,13 @@ impl<'a> BuiltinVisitor<'a> {
         // getBuiltinFunctionId optimistically assumes all select() calls are builtin but actually
         // the second argument must be a vararg.
         if bfid == LuauBuiltinFunction::LBF_SELECT_VARARG as i32 {
-            let args = call.args.as_slice();
+            let args = self.arena.exprs(call.args);
             let second_arg_is_vararg = args.len() == 2
                 && args.get(1).is_some_and(|&arg1| {
-                    nux_luau_ast::rtti::ast_node_is::<AstExprVarargs>(arg1 as *mut AstNode)
+                    matches!(
+                        self.arena.expr(arg1).map(|n| n.kind),
+                        Some(AstExprKind::Varargs(_))
+                    )
                 });
 
             if !second_arg_is_vararg {
@@ -123,8 +128,7 @@ impl<'a> BuiltinVisitor<'a> {
 
         if bfid >= 0 {
             // C++ `result[node] = bfid` overwrites.
-            self.result
-                .set(core::ptr::from_ref(call) as *mut AstExprCall, bfid);
+            self.result.set(expr_id, bfid);
         }
 
         true
@@ -132,7 +136,7 @@ impl<'a> BuiltinVisitor<'a> {
 }
 
 impl nux_luau_ast::records::ast_visitor::AstVisitor for BuiltinVisitor<'_> {
-    fn visit_expr_call(&mut self, node: &AstExprCall) -> bool {
-        self.visit(node)
+    fn visit_expr_call(&mut self, id: ExprId, _node: &AstExprNode, call: &AstExprCall) -> bool {
+        self.visit(id, call)
     }
 }

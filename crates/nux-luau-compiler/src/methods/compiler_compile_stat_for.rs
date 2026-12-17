@@ -16,7 +16,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         if self.options.optimization_level >= 2
             && self.is_constant(stat_ref.to)
             && self.is_constant(stat_ref.from)
-            && (stat_ref.step.is_null() || self.is_constant(stat_ref.step))
+            && (stat_ref.step.is_none() || self.is_constant(stat_ref.step))
             && self.try_compile_unrolled_for(
                 stat_id,
                 location,
@@ -54,7 +54,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         self.compile_expr_temp(stat_ref.from, regs_2)?;
         self.compile_expr_temp(stat_ref.to, regs)?;
 
-        if !stat_ref.step.is_null() {
+        if stat_ref.step.is_some() {
             self.compile_expr_temp(stat_ref.step, regs_1)?;
         } else {
             self.bytecode.emit_abc(LuauOpcode::LOP_LOADN, regs_1, 1, 0);

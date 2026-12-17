@@ -1,5 +1,4 @@
 use crate::arena::{AstSlice, AttrId, StatId};
-use crate::records::ast_array::AstArray;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStatKind;
 use crate::records::lexeme::Type;
@@ -220,7 +219,7 @@ impl Parser<'_, '_> {
         } else {
             return self.report_stat_error(
                 *start,
-                AstArray::default(),
+                AstSlice::EMPTY,
                 AstSlice::EMPTY,
                 format_args!("'export' must be followed by an identifier or 'function'"),
             );

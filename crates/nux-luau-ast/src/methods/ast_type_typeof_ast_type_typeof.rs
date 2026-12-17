@@ -1,13 +1,13 @@
-use crate::records::ast_expr::AstExpr;
+use crate::arena::ExprId;
 use crate::records::ast_type_typeof::AstTypeTypeof;
 
 impl AstTypeTypeof {
-    pub fn new(expr: *mut AstExpr) -> Self {
+    pub const fn new(expr: ExprId) -> Self {
         Self { expr }
     }
 }
 
 #[allow(non_snake_case)]
-pub fn ast_type_typeof_ast_type_typeof(expr: *mut AstExpr) -> AstTypeTypeof {
+pub const fn ast_type_typeof_ast_type_typeof(expr: ExprId) -> AstTypeTypeof {
     AstTypeTypeof::new(expr)
 }

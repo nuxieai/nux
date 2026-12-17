@@ -1,11 +1,10 @@
-use crate::arena::{BlockId, StatId};
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{BlockId, ExprId, StatId};
 use crate::records::ast_stat_if::AstStatIf;
 use crate::records::location::Location;
 
 impl AstStatIf {
-    pub fn new(
-        condition: *mut AstExpr,
+    pub const fn new(
+        condition: ExprId,
         thenbody: BlockId,
         elsebody: StatId,
         then_location: Option<Location>,
@@ -22,8 +21,8 @@ impl AstStatIf {
 }
 
 #[allow(non_snake_case)]
-pub fn ast_stat_if_ast_stat_if(
-    condition: *mut AstExpr,
+pub const fn ast_stat_if_ast_stat_if(
+    condition: ExprId,
     thenbody: BlockId,
     elsebody: StatId,
     then_location: Option<Location>,

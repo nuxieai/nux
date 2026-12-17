@@ -1,11 +1,9 @@
-use crate::records::ast_expr::AstExpr;
+use crate::arena::ExprId;
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstExprUnary {
-    pub base: AstExpr,
     pub op: AstExprUnaryOp,
-    pub expr: *mut AstExpr,
+    pub expr: ExprId,
 }
 
 #[repr(u32)]
@@ -15,10 +13,6 @@ pub enum AstExprUnaryOp {
     Not,
     Minus,
     Len,
-}
-
-impl crate::rtti::AstNodeClass for AstExprUnary {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstExprUnary");
 }
 
 #[allow(non_upper_case_globals)]

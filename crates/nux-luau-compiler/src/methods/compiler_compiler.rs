@@ -3,7 +3,7 @@ use crate::records::compile_options::{lookup_ast_name, ResolvedCompileOptions};
 use crate::records::compiler::Compiler;
 use crate::records::constant::ConstStringPool;
 use crate::records::exports::Exports;
-use nux_luau_ast::arena::{AstArena, LocalId, TypeId};
+use nux_luau_ast::arena::{AstArena, ExprId, FuncId, LocalId, TypeId};
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
@@ -32,23 +32,23 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             bytecode,
             options,
             arena,
-            functions: DenseHashMap::new(core::ptr::null_mut()),
+            functions: DenseHashMap::new(FuncId::NONE),
             locals: DenseHashMap::new(LocalId::NONE),
             globals: DenseHashMap::new(AstName::default()),
             variables: DenseHashMap::new(LocalId::NONE),
-            constants: DenseHashMap::new(core::ptr::null_mut()),
+            constants: DenseHashMap::new(ExprId::NONE),
             locstants: DenseHashMap::new(LocalId::NONE),
             const_strings: ConstStringPool::new(),
             table_constants: DenseHashMap::new(LocalId::NONE),
-            table_shapes: DenseHashMap::new(core::ptr::null_mut()),
-            builtins: DenseHashMap::new(core::ptr::null_mut()),
+            table_shapes: DenseHashMap::new(ExprId::NONE),
+            builtins: DenseHashMap::new(ExprId::NONE),
             userdata_types: DenseHashMap::new(AstName::default()),
-            function_types: DenseHashMap::new(core::ptr::null_mut()),
+            function_types: DenseHashMap::new(FuncId::NONE),
             local_types: DenseHashMap::new(LocalId::NONE),
-            expr_types: DenseHashMap::new(core::ptr::null_mut()),
+            expr_types: DenseHashMap::new(ExprId::NONE),
             class_locals: DenseHashMap::new(AstName::default()),
-            inline_builtins: DenseHashMap::new(core::ptr::null_mut()),
-            inline_builtins_backup: DenseHashMap::new(core::ptr::null_mut()),
+            inline_builtins: DenseHashMap::new(ExprId::NONE),
+            inline_builtins_backup: DenseHashMap::new(ExprId::NONE),
             expr_changes: Vec::new(),
             local_changes: Vec::new(),
             builtin_types: BuiltinAstTypes::new(host_vector_type),
@@ -69,7 +69,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             arg_count: 0,
             has_loops: false,
             has_multi_ret: false,
-            current_function: core::ptr::null_mut(),
+            current_function: FuncId::NONE,
+            current_function_depth: 0,
+            current_function_location: Location::default(),
             block_depth: 0,
             getfenv_used: false,
             setfenv_used: false,

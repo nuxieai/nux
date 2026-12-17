@@ -1,6 +1,5 @@
 use crate::arena::{AstSlice, AttrId, StatId};
 use crate::enums::type_lexer::Type;
-use crate::records::ast_expr::AstExpr;
 use crate::records::ast_name::AstName;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -27,14 +26,15 @@ impl Parser<'_, '_> {
 
         if !self.is_expr_l_value(expr) {
             expr = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                self.report_l_value_error(expr)? as *mut AstExpr
+                self.report_l_value_error(expr)?
             } else {
-                let expressions = self.copy_initializer_list_t(&[expr]);
+                let loc = self.arena.expr_location(expr);
+                let expressions = self.arena.alloc_expr_slice(&[expr]);
                 self.report_expr_error(
-                    unsafe { (*expr).base.location },
+                    loc,
                     expressions,
                     format_args!("Assigned expression must be a variable or a field"),
-                )? as *mut AstExpr
+                )?
             };
         }
 
@@ -52,7 +52,7 @@ impl Parser<'_, '_> {
 
         self.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
-        let body_end = unsafe { (*body).base.base.location.end };
+        let body_end = self.arena.func_location(body).end;
         let node = self
             .arena
             .alloc_stat_function(Location::new(start.begin, body_end), expr, body);

@@ -1,18 +1,10 @@
+use crate::arena::AstSlice;
 use crate::enums::quote_style_ast::QuoteStyle;
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
-use crate::rtti::AstNodeClass;
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstExprConstantString {
-    pub base: AstExpr,
-    pub value: AstArray<core::ffi::c_char>,
+    pub value: AstSlice<u8>,
     pub quote_style: QuoteStyle,
-}
-
-impl AstNodeClass for AstExprConstantString {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstExprConstantString");
 }
 
 #[allow(non_upper_case_globals)]

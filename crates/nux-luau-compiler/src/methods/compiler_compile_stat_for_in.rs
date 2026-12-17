@@ -1,7 +1,6 @@
 use crate::records::compiler::Compiler;
 use nux_luau_ast::arena::StatId;
-use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::records::ast_expr::AstExprKind;
 use nux_luau_ast::records::ast_stat_for_in::AstStatForIn;
 use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
@@ -28,7 +27,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         let regs = self.alloc_reg_loc(location, 3)?;
 
-        self.compile_expr_list_temp(&stat_ref.values, regs, 3, true)?;
+        self.compile_expr_list_temp(stat_ref.values, regs, 3, true)?;
 
         let vars = self.alloc_reg_loc(location, core::cmp::max(stat_vars.len() as u32, 2))?;
         LUAU_ASSERT!(vars == regs.wrapping_add(3));
@@ -37,29 +36,31 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let mut skip_op = LuauOpcode::LOP_FORGPREP;
 
         if self.options.optimization_level >= 1 && stat_vars.len() <= 2 {
-            let values = stat_ref.values.as_slice();
+            let values = self.arena.exprs(stat_ref.values);
             if let &[first_val] = values {
-                let call = unsafe {
-                    nux_luau_ast::rtti::ast_node_as::<AstExprCall>(first_val as *mut AstNode)
-                };
-                if !call.is_null() {
-                    // C++ passes the CALL's `func` (the `ipairs`/`pairs` reference),
-                    // NOT the call expression itself, to getBuiltin.
-                    let builtin = crate::functions::get_builtin::get_builtin(
-                        unsafe { (*call).func },
-                        &self.globals,
-                        &self.variables,
-                    );
+                if let Some(AstExprKind::Call(call_id)) = self.arena.expr(first_val).map(|n| n.kind)
+                {
+                    if let Some(call) = self.arena.expr_call(call_id) {
+                        // C++ passes the CALL's `func` (the `ipairs`/`pairs` reference),
+                        // NOT the call expression itself, to getBuiltin.
+                        let builtin = crate::functions::get_builtin::get_builtin(
+                            self.arena,
+                            call.func,
+                            &self.globals,
+                            &self.variables,
+                        );
 
-                    if builtin.is_global(self.names, "ipairs") {
-                        skip_op = LuauOpcode::LOP_FORGPREP_INEXT;
-                    } else if builtin.is_global(self.names, "pairs") {
-                        skip_op = LuauOpcode::LOP_FORGPREP_NEXT;
+                        if builtin.is_global(self.names, "ipairs") {
+                            skip_op = LuauOpcode::LOP_FORGPREP_INEXT;
+                        } else if builtin.is_global(self.names, "pairs") {
+                            skip_op = LuauOpcode::LOP_FORGPREP_NEXT;
+                        }
                     }
                 }
             } else if let &[first_val, _] = values {
                 if !self.getfenv_used && !self.setfenv_used {
                     let builtin = crate::functions::get_builtin::get_builtin(
+                        self.arena,
                         first_val,
                         &self.globals,
                         &self.variables,

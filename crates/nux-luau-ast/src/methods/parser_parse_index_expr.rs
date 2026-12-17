@@ -1,7 +1,4 @@
-use crate::records::allocator::Allocator;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_index_expr::AstExprIndexExpr;
-use crate::records::ast_node::AstNode;
+use crate::arena::ExprId;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
@@ -11,8 +8,8 @@ impl Parser<'_, '_> {
     pub(crate) fn parse_index_expr(
         &mut self,
         start: Position,
-        expr: *mut AstExpr,
-    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+        expr: ExprId,
+    ) -> Result<ExprId, crate::records::parser::ParseAbort> {
         let match_bracket = MatchLexeme::new(self.lexer.current());
         self.next_lexeme();
 
@@ -23,15 +20,13 @@ impl Parser<'_, '_> {
 
         let closing_bracket_found = self.expect_match_and_consume(']', &match_bracket, true)?;
 
-        let expr = self.alloc(AstExprIndexExpr::new(
-            Location::new(start, end),
-            expr,
-            index,
-        ));
+        let expr = self
+            .arena
+            .alloc_expr_index_expr(Location::new(start, end), expr, index);
 
         if self.options.store_cst_data {
             self.record_cst_expr_index_expr(
-                expr as *mut AstNode,
+                expr,
                 match_bracket.position,
                 if closing_bracket_found {
                     close_bracket_position
@@ -41,6 +36,6 @@ impl Parser<'_, '_> {
             );
         }
 
-        Ok(expr as *mut AstExpr)
+        Ok(expr)
     }
 }

@@ -7,10 +7,9 @@
 //! and operator helpers (`parse_unary_op`/`parse_binary_op`/`check_*_confusables`)
 //! are already ported; only this driver was a stub.
 
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_binary::{AstExprBinary, AstExprBinary_Op};
-use crate::records::ast_expr_unary::{AstExprUnary, AstExprUnaryOp};
-use crate::records::ast_node::AstNode;
+use crate::arena::ExprId;
+use crate::records::ast_expr_binary::AstExprBinary_Op;
+use crate::records::ast_expr_unary::AstExprUnaryOp;
 use crate::records::binary_op_priority::BinaryOpPriority;
 use crate::records::location::Location;
 use crate::records::parser::{ParseAbort, Parser};
@@ -49,14 +48,16 @@ impl Parser<'_, '_> {
         start: Position,
         op_position: Position,
         uop: AstExprUnaryOp,
-        subexpr: *mut AstExpr,
-    ) -> *mut AstExpr {
-        let end = unsafe { (*subexpr).base.location.end };
-        let node = self.alloc(AstExprUnary::new(Location::new(start, end), uop, subexpr));
+        subexpr: ExprId,
+    ) -> ExprId {
+        let end = self.arena.expr_location(subexpr).end;
+        let node = self
+            .arena
+            .alloc_expr_unary(Location::new(start, end), uop, subexpr);
         if self.options.store_cst_data {
-            self.record_cst_expr_op(node as *mut AstNode, op_position);
+            self.record_cst_expr_op(node, op_position);
         }
-        node as *mut AstExpr
+        node
     }
 
     #[inline(never)]
@@ -65,20 +66,17 @@ impl Parser<'_, '_> {
         start: Position,
         op_position: Position,
         op: AstExprBinary_Op,
-        left: *mut AstExpr,
-        right: *mut AstExpr,
-    ) -> *mut AstExpr {
-        let end = unsafe { (*right).base.location.end };
-        let node = self.alloc(AstExprBinary::new(
-            Location::new(start, end),
-            op,
-            left,
-            right,
-        ));
+        left: ExprId,
+        right: ExprId,
+    ) -> ExprId {
+        let end = self.arena.expr_location(right).end;
+        let node = self
+            .arena
+            .alloc_expr_binary(Location::new(start, end), op, left, right);
         if self.options.store_cst_data {
-            self.record_cst_expr_op(node as *mut AstNode, op_position);
+            self.record_cst_expr_op(node, op_position);
         }
-        node as *mut AstExpr
+        node
     }
 
     #[inline(never)]
@@ -86,7 +84,7 @@ impl Parser<'_, '_> {
         &mut self,
         start: Position,
         uop: AstExprUnaryOp,
-    ) -> Result<*mut AstExpr, ParseAbort> {
+    ) -> Result<ExprId, ParseAbort> {
         let op_position = self.lexer.current().location.begin;
         self.next_lexeme();
         let subexpr = self.parse_expr_i32(UNARY_PRIORITY)?;
@@ -98,9 +96,9 @@ impl Parser<'_, '_> {
         &mut self,
         start: Position,
         limit: u32,
-        mut expr: *mut AstExpr,
+        mut expr: ExprId,
         mut op: Option<AstExprBinary_Op>,
-    ) -> Result<*mut AstExpr, ParseAbort> {
+    ) -> Result<ExprId, ParseAbort> {
         while let Some(o) = op {
             let Some(prio) = BINARY_PRIORITY.get(o as usize) else {
                 break;
@@ -124,7 +122,7 @@ impl Parser<'_, '_> {
         Ok(expr)
     }
 
-    pub fn parse_expr_i32(&mut self, limit: u32) -> Result<*mut AstExpr, ParseAbort> {
+    pub fn parse_expr_i32(&mut self, limit: u32) -> Result<ExprId, ParseAbort> {
         let start = self.lexer.current().location.begin;
 
         // C++ parseExpr enforces the recursion limit here (the port dropped it
@@ -138,7 +136,7 @@ impl Parser<'_, '_> {
             uop = self.check_unary_confusables()?;
         }
 
-        let mut expr: *mut AstExpr = if let Some(uop) = uop {
+        let mut expr: ExprId = if let Some(uop) = uop {
             self.parse_expr_unary(start, uop)?
         } else {
             self.parse_assertion_expr()?

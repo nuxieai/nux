@@ -1,12 +1,12 @@
 use crate::enums::type_constant_folding::Type;
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::arena::ExprId;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn get_constant_index(
         &mut self,
-        node: *mut AstExpr,
+        node: ExprId,
     ) -> Result<i32, crate::records::compiler::CompileAbort> {
         let Some(&constant) = self.constants.find(&node) else {
             return Ok(-1);
@@ -41,7 +41,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         };
 
         if cid < 0 {
-            let loc = unsafe { (*node).base.location };
+            let loc = self.arena.expr_location(node);
             return Err(self.abort_compile(
                 loc,
                 core::format_args!("Exceeded constant limit; simplify the code to compile"),

@@ -24,7 +24,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         let fromc = self.get_constant(stat_ref.from);
         let toc = self.get_constant(stat_ref.to);
-        let stepc = if !stat_ref.step.is_null() {
+        let stepc = if stat_ref.step.is_some() {
             self.get_constant(stat_ref.step)
         } else {
             one

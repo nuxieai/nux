@@ -11,10 +11,9 @@ fn get_import_id_2(id0: i32, id1: i32) -> u32 {
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_export_table(&mut self) -> Result<(), crate::records::compiler::CompileAbort> {
         LUAU_ASSERT!(!self.exports.is_empty());
-        LUAU_ASSERT!(!self.current_function.is_null());
+        LUAU_ASSERT!(self.current_function.is_some());
 
-        let loc_node = self.current_function;
-        let loc = unsafe { (*loc_node).base.base.location };
+        let loc = self.current_function_location;
         self.ensure_export_table(loc)?;
 
         let export_local = self.exports.export_table_local_id;
@@ -69,7 +68,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
         }
 
-        let freeze_reg = self.alloc_reg(loc_node as *mut _, 2)?;
+        let freeze_reg = self.alloc_reg_loc(loc, 2)?;
         let freeze_cid = self.bytecode.add_constant_string_bytes(b"freeze");
         if freeze_cid < 0 {
             return Err(self.abort_compile(

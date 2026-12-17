@@ -1,14 +1,13 @@
 use crate::records::compiler::Compiler;
 use crate::records::undefined_local_visitor::UndefinedLocalVisitor;
-use nux_luau_ast::arena::{BlockId, LocalId, StatId};
-use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::arena::{BlockId, ExprId, LocalId, StatId};
 use nux_luau_ast::records::ast_stat::AstStatKind;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn validate_continue_until(
         &mut self,
         cont: StatId,
-        condition: *mut AstExpr,
+        condition: ExprId,
         body: BlockId,
         start: usize,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
@@ -39,15 +38,13 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
         }
 
-        unsafe {
-            nux_luau_ast::visit::ast_expr_visit(arena, condition, &mut visitor);
-        }
+        nux_luau_ast::visit::ast_expr_visit(arena, condition, &mut visitor);
 
         let undef = visitor.undef;
         if let Some(undef_local) = self.local(undef) {
             let undef_name = undef_local.name;
             let cont_line = arena.stat_location(cont).begin.line.saturating_add(1);
-            let cond_loc = unsafe { (*condition).base.location };
+            let cond_loc = arena.expr_location(condition);
             let undef_str = self.names.as_str_lossy(undef_name).into_owned();
             return Err(self.abort_compile(
                 cond_loc,

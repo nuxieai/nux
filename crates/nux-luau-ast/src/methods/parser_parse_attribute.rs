@@ -1,6 +1,5 @@
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::ast_attr::{AstAttr, AstAttrType};
-use crate::records::ast_expr::AstExpr;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchAttr, ScratchMark};
@@ -12,10 +11,10 @@ impl Parser<'_, '_> {
     ) -> Result<(), crate::records::parser::ParseAbort> {
         nux_luau_common::LUAU_ASSERT!(self.lexer.current().r#type == Type::Attribute);
 
-        let empty: AstArray<*mut AstExpr> = AstArray::default();
+        let empty: AstSlice<ExprId> = AstSlice::EMPTY;
         let loc = self.lexer.current().location;
         let name = self.lexer.current().data.as_name();
-        let ty = self.validate_attribute(loc, name, attributes, &empty)?;
+        let ty = self.validate_attribute(loc, name, attributes, empty)?;
 
         self.next_lexeme();
 

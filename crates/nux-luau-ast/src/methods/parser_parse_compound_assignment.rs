@@ -1,5 +1,4 @@
-use crate::arena::StatId;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{ExprId, StatId};
 use crate::records::ast_expr_binary::AstExprBinaryOp;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -7,7 +6,7 @@ use crate::records::parser::Parser;
 impl Parser<'_, '_> {
     pub fn parse_compound_assignment(
         &mut self,
-        mut initial: *mut AstExpr,
+        mut initial: ExprId,
         op: AstExprBinaryOp,
     ) -> Result<StatId, crate::records::parser::ParseAbort> {
         // C++ REASSIGNS `initial` to an error node and FALLS THROUGH to
@@ -19,13 +18,14 @@ impl Parser<'_, '_> {
             initial = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
                 self.report_l_value_error(initial)?
             } else {
-                let expressions = self.copy_initializer_list_t(&[initial]);
+                let loc = self.arena.expr_location(initial);
+                let expressions = self.arena.alloc_expr_slice(&[initial]);
                 self.report_expr_error(
-                    unsafe { (*initial).base.location },
+                    loc,
                     expressions,
                     format_args!("Assigned expression must be a variable or a field"),
                 )?
-            } as *mut AstExpr;
+            };
         }
 
         let op_position = self.lexer.current().location.begin;
@@ -33,9 +33,10 @@ impl Parser<'_, '_> {
 
         let value = self.parse_expr_i32(0)?;
 
-        let location = Location::new(unsafe { (*initial).base.location.begin }, unsafe {
-            (*value).base.location.end
-        });
+        let location = Location::new(
+            self.arena.expr_location(initial).begin,
+            self.arena.expr_location(value).end,
+        );
         let node = self
             .arena
             .alloc_stat_compound_assign(location, op, initial, value);

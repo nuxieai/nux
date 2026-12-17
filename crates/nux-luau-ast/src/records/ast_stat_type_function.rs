@@ -1,4 +1,4 @@
-use crate::records::ast_expr_function::AstExprFunction;
+use crate::arena::FuncId;
 use crate::records::ast_name::AstName;
 use crate::records::location::Location;
 
@@ -6,7 +6,7 @@ use crate::records::location::Location;
 pub struct AstStatTypeFunction {
     pub name: AstName,
     pub name_location: Location,
-    pub body: *mut AstExprFunction,
+    pub body: FuncId,
     pub exported: bool,
     pub has_errors: bool,
 }

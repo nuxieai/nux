@@ -1,4 +1,5 @@
-use crate::records::ast_expr::AstExpr;
+use crate::arena::ExprId;
+use crate::records::ast_expr::AstExprKind;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchCstItem, ScratchItem, ScratchMark};
 
@@ -41,7 +42,6 @@ impl Parser<'_, '_> {
         &mut self,
         store_cst: bool,
     ) -> Result<(), crate::records::parser::ParseAbort> {
-        use crate::records::ast_array::AstArray;
         use crate::records::position::Position;
 
         let name = self.parse_name("table field")?;
@@ -49,25 +49,18 @@ impl Parser<'_, '_> {
         let equals_position = self.lexer.current().location.begin;
         self.expect_and_consume_char('=', "table field")?;
 
-        let name_string = self.copy_ast_name_bytes(name.name);
+        let name_string = self.copy_ast_name_bytes_to_arena(name.name);
 
-        let key = self.alloc(
-            crate::methods::ast_expr_constant_string_ast_expr_constant_string::ast_expr_constant_string_ast_expr_constant_string(
-                name.location,
-                name_string,
-                crate::enums::quote_style_ast::QuoteStyle::Unquoted,
-            ),
-        ) as *mut crate::records::ast_expr::AstExpr;
+        let key = self.arena.alloc_expr_constant_string(
+            name.location,
+            name_string,
+            crate::enums::quote_style_ast::QuoteStyle::Unquoted,
+        );
         let value = self.parse_expr_i32(0)?;
 
-        let func = unsafe {
-            crate::rtti::ast_node_as::<crate::records::ast_expr_function::AstExprFunction>(
-                value as *mut crate::records::ast_node::AstNode,
-            )
-        };
-        if !func.is_null() {
-            unsafe {
-                (*func).debugname = name.name;
+        if let Some(AstExprKind::Function(func_id)) = self.arena.expr(value).map(|node| node.kind) {
+            if let Some(func) = self.arena.func_mut(func_id) {
+                func.debugname = name.name;
             }
         }
 
@@ -149,7 +142,7 @@ impl Parser<'_, '_> {
     #[inline(never)]
     fn parse_table_constructor_cst(
         &mut self,
-    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+    ) -> Result<ExprId, crate::records::parser::ParseAbort> {
         use crate::records::lexeme::Type;
         use crate::records::location::Location;
         use crate::records::match_lexeme::MatchLexeme;
@@ -176,7 +169,7 @@ impl Parser<'_, '_> {
                     items,
                     crate::records::ast_expr_table::Item {
                         kind: crate::records::ast_expr_table::ItemKind::List,
-                        key: core::ptr::null_mut(),
+                        key: ExprId::NONE,
                         value: expr,
                     },
                 );
@@ -202,17 +195,14 @@ impl Parser<'_, '_> {
             end = *p.lexer.previous_location();
         }
 
-        let items_array = p.copy_scratch(items);
-        let node = p.alloc(
-            crate::methods::ast_expr_table_ast_expr_table::ast_expr_table_ast_expr_table(
-                Location::new(start.begin, end.end),
-                items_array,
-            ),
-        );
+        let items_array = p.copy_scratch_items(items);
+        let node = p
+            .arena
+            .alloc_expr_table(Location::new(start.begin, end.end), items_array);
 
-        p.record_cst_expr_table(node as *mut crate::records::ast_node::AstNode, cst_items);
+        p.record_cst_expr_table(node, cst_items);
 
-        Ok(node as *mut AstExpr)
+        Ok(node)
     }
 
     #[inline(never)]
@@ -221,7 +211,7 @@ impl Parser<'_, '_> {
         start: crate::records::location::Location,
         match_brace: crate::records::match_lexeme::MatchLexeme,
         items: ScratchMark<ScratchItem>,
-    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+    ) -> Result<ExprId, crate::records::parser::ParseAbort> {
         use crate::records::location::Location;
 
         let mut end = self.lexer.current().location;
@@ -229,20 +219,15 @@ impl Parser<'_, '_> {
             end = *self.lexer.previous_location();
         }
 
-        let items_array = self.copy_scratch(items);
-        let node = self.alloc(
-            crate::methods::ast_expr_table_ast_expr_table::ast_expr_table_ast_expr_table(
-                Location::new(start.begin, end.end),
-                items_array,
-            ),
-        );
-
-        Ok(node as *mut AstExpr)
+        let items_array = self.copy_scratch_items(items);
+        Ok(self
+            .arena
+            .alloc_expr_table(Location::new(start.begin, end.end), items_array))
     }
 
     pub fn parse_table_constructor(
         &mut self,
-    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+    ) -> Result<ExprId, crate::records::parser::ParseAbort> {
         use crate::records::lexeme::Type;
         use crate::records::match_lexeme::MatchLexeme;
 
@@ -270,7 +255,7 @@ impl Parser<'_, '_> {
                     items,
                     crate::records::ast_expr_table::Item {
                         kind: crate::records::ast_expr_table::ItemKind::List,
-                        key: core::ptr::null_mut(),
+                        key: ExprId::NONE,
                         value: expr,
                     },
                 );

@@ -2,9 +2,10 @@ use crate::functions::get_builtin::get_builtin;
 use crate::functions::get_builtin_info::get_builtin_info;
 use crate::records::builtin_info::BuiltinInfo;
 use crate::records::compiler::Compiler;
+use nux_luau_ast::arena::ExprId;
+use nux_luau_ast::records::ast_expr::AstExprKind;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_expr_index_name::AstExprIndexName;
-use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::records::location::Location;
 use nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes;
 use nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
@@ -13,27 +14,29 @@ use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
+    #[allow(clippy::too_many_arguments)]
     pub fn compile_expr_call(
         &mut self,
-        expr: *mut AstExprCall,
+        expr_id: ExprId,
+        location: Location,
+        expr_ref: &AstExprCall,
         target: u8,
         target_count: u8,
         target_top: bool,
         mult_ret: bool,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let expr_ref = unsafe { &*expr };
-        let args = expr_ref.args.as_slice();
+        let args = self.arena.exprs(expr_ref.args);
         LUAU_ASSERT!(target_count < 255);
         LUAU_ASSERT!(
             !target_top
                 || u32::from(target).saturating_add(u32::from(target_count)) == self.reg_top
         );
 
-        self.set_debug_line_ast_node(expr as *mut _);
+        self.set_debug_line_location(&location);
 
         if self.options.optimization_level >= 2 && !expr_ref.self_ {
             let func = self.get_function_expr(expr_ref.func);
-            let fi = if !func.is_null() {
+            let fi = if func.is_some() {
                 self.functions.find(&func)
             } else {
                 None
@@ -41,7 +44,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             if fi.is_some_and(|f| f.can_inline)
                 && self.try_compile_inlined_call(
-                    expr,
+                    location,
+                    expr_ref,
                     func,
                     target,
                     target_count,
@@ -62,20 +66,20 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 .saturating_add(args.len())
                 .max(usize::from(target_count));
             let regs = if target_top {
-                self.alloc_reg(
-                    expr as *mut _,
+                self.alloc_reg_loc(
+                    location,
                     reg_count.saturating_sub(usize::from(target_count)) as u32,
                 )?
                 .wrapping_sub(target_count)
             } else {
-                self.alloc_reg(expr as *mut _, reg_count as u32)?
+                self.alloc_reg_loc(location, reg_count as u32)?
             };
 
             let mut selfreg = 0u8;
             let mut bfid = -1;
 
             if self.options.optimization_level >= 1 && !expr_ref.self_ {
-                if let Some(&id) = self.builtins.find(&expr) {
+                if let Some(&id) = self.builtins.find(&expr_id) {
                     if id != LuauBuiltinFunction::LBF_NONE as i32 {
                         bfid = id;
                     }
@@ -83,7 +87,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
 
             if bfid >= 0 && self.bytecode.needs_debug_remarks() {
-                let builtin = get_builtin(expr_ref.func, &self.globals, &self.variables);
+                let builtin =
+                    get_builtin(self.arena, expr_ref.func, &self.globals, &self.variables);
                 let last_mult = args.last().is_some_and(|&a| self.is_expr_mult_ret(a));
                 if !builtin.empty() {
                     let argc = args.len() as i32;
@@ -109,7 +114,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 // expressions. Otherwise fall back to a regular call (bfid = -1).
                 if !mult_ret && target_count == 1 {
                     self.compile_expr_select_vararg(
-                        expr,
+                        expr_ref,
                         target,
                         target_count,
                         target_top,
@@ -146,7 +151,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                             let cid = self.bytecode.add_constant_number(f64::from(fwp));
                             if cid >= 0 {
                                 self.compile_expr_fastcall_n(
-                                    expr,
+                                    expr_ref,
                                     target,
                                     target_count,
                                     target_top,
@@ -176,7 +181,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 let last_is_mult = args.last().is_some_and(|&a| self.is_expr_mult_ret(a));
                 if !last_is_mult {
                     self.compile_expr_fastcall_n(
-                        expr,
+                        expr_ref,
                         target,
                         target_count,
                         target_top,
@@ -192,7 +197,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                         && (info.flags & BuiltinInfo::Flag_NoneSafe) != 0
                     {
                         self.compile_expr_fastcall_n(
-                            expr,
+                            expr_ref,
                             target,
                             target_count,
                             target_top,
@@ -206,20 +211,24 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 }
             }
 
-            if expr_ref.self_ {
-                let fi_expr = unsafe {
-                    let fi = nux_luau_ast::rtti::ast_node_as::<AstExprIndexName>(
-                        expr_ref.func as *mut AstNode,
-                    );
-                    LUAU_ASSERT!(!fi.is_null());
-                    (*fi).expr
+            let self_index_name = if expr_ref.self_ {
+                let fi = match self.arena.expr(expr_ref.func).map(|n| n.kind) {
+                    Some(AstExprKind::IndexName(idx_id)) => self.arena.expr_index_name(idx_id),
+                    _ => None,
                 };
-                let reg = self.get_expr_local_reg(fi_expr);
+                LUAU_ASSERT!(fi.is_some());
+                fi.copied()
+            } else {
+                None
+            };
+
+            if let Some(fi_ref) = self_index_name {
+                let reg = self.get_expr_local_reg(fi_ref.expr);
                 if reg >= 0 {
                     selfreg = reg as u8;
                 } else {
                     selfreg = regs;
-                    self.compile_expr_temp_top(fi_expr, selfreg)?;
+                    self.compile_expr_temp_top(fi_ref.expr, selfreg)?;
                 }
             } else if bfid < 0 {
                 self.compile_expr_temp_top(expr_ref.func, regs)?;
@@ -236,24 +245,18 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 }
             }
 
-            self.set_debug_line_end(expr_ref.func as *mut AstNode);
+            self.set_debug_line_end_location(self.arena.expr_location(expr_ref.func));
 
-            if expr_ref.self_ {
-                let (fi_expr, fi_index, fi_index_location) = unsafe {
-                    let fi_ref = &*nux_luau_ast::rtti::ast_node_as::<AstExprIndexName>(
-                        expr_ref.func as *mut AstNode,
-                    );
-                    (fi_ref.expr, fi_ref.index, fi_ref.index_location)
-                };
-                self.set_debug_line_location(&fi_index_location);
-                let bytes = self.names.as_bytes(fi_index);
+            if let Some(fi_ref) = self_index_name {
+                self.set_debug_line_location(&fi_ref.index_location);
+                let bytes = self.names.as_bytes(fi_ref.index);
                 let cid = self.bytecode.add_constant_string_bytes(bytes);
                 let hash = bytecode_builder_get_string_hash_bytes(bytes) as u8;
                 self.bytecode
                     .emit_abc(LuauOpcode::LOP_NAMECALL, regs, selfreg, hash);
                 self.bytecode.emit_aux(cid as u32);
                 self.hint_temporary_expr_reg_type(
-                    fi_expr,
+                    fi_ref.expr,
                     i32::from(selfreg),
                     LuauBytecodeType(4),
                     2,
@@ -283,7 +286,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             // C++ `canInline = currentFunction->functionDepth != 0 && !multCall && !multRet`
             if nux_luau_common::FFlag::LuauEmitCallFeedback.get()
                 && bfid < 0
-                && unsafe { (*self.current_function).function_depth } != 0
+                && self.current_function_depth != 0
                 && !mult_call
                 && !mult_ret
             {

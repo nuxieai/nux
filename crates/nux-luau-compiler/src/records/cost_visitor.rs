@@ -7,29 +7,8 @@ use crate::functions::is_constant_false::is_constant_false;
 use crate::functions::is_constant_true::is_constant_true;
 use crate::records::constant::Constant;
 use crate::records::cost::Cost;
-use nux_luau_ast::arena::{AstArena, BlockId, LocalId};
-use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_expr_binary::AstExprBinary;
-use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_expr_constant_bool::AstExprConstantBool;
-use nux_luau_ast::records::ast_expr_constant_integer::AstExprConstantInteger;
-use nux_luau_ast::records::ast_expr_constant_nil::AstExprConstantNil;
-use nux_luau_ast::records::ast_expr_constant_number::AstExprConstantNumber;
-use nux_luau_ast::records::ast_expr_constant_string::AstExprConstantString;
-use nux_luau_ast::records::ast_expr_error::AstExprError;
-use nux_luau_ast::records::ast_expr_function::AstExprFunction;
-use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
-use nux_luau_ast::records::ast_expr_group::AstExprGroup;
-use nux_luau_ast::records::ast_expr_if_else::AstExprIfElse;
-use nux_luau_ast::records::ast_expr_index_expr::AstExprIndexExpr;
-use nux_luau_ast::records::ast_expr_index_name::AstExprIndexName;
-use nux_luau_ast::records::ast_expr_instantiate::AstExprInstantiate;
-use nux_luau_ast::records::ast_expr_interp_string::AstExprInterpString;
-use nux_luau_ast::records::ast_expr_local::AstExprLocal;
-use nux_luau_ast::records::ast_expr_table::AstExprTable;
-use nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion;
-use nux_luau_ast::records::ast_expr_unary::AstExprUnary;
-use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
+use nux_luau_ast::arena::{AstArena, BlockId, ExprId, LocalId};
+use nux_luau_ast::records::ast_expr::{AstExprKind, AstExprNode};
 use nux_luau_ast::records::ast_stat::{AstStatKind, AstStatNode};
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_ast::records::ast_stat_block::AstStatBlock;
@@ -43,15 +22,14 @@ use nux_luau_ast::records::ast_stat_local::AstStatLocal;
 use nux_luau_ast::records::ast_stat_repeat::AstStatRepeat;
 use nux_luau_ast::records::ast_stat_while::AstStatWhile;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
-use nux_luau_ast::rtti::ast_node_is;
 use nux_luau_ast::visit::{ast_stat_block_visit, ast_stat_visit};
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 #[derive(Debug)]
 pub struct CostVisitor<'a> {
     pub(crate) arena: &'a AstArena,
-    pub(crate) builtins: &'a DenseHashMap<*mut AstExprCall, i32>,
-    pub(crate) constants: &'a DenseHashMap<*mut AstExpr, Constant>,
+    pub(crate) builtins: &'a DenseHashMap<ExprId, i32>,
+    pub(crate) constants: &'a DenseHashMap<ExprId, Constant>,
     pub(crate) vars: DenseHashMap<LocalId, u64>,
     pub(crate) result: Cost,
 }
@@ -60,8 +38,8 @@ impl<'a> CostVisitor<'a> {
     #[allow(clippy::self_named_constructors)]
     pub fn cost_visitor(
         arena: &'a AstArena,
-        builtins: &'a DenseHashMap<*mut AstExprCall, i32>,
-        constants: &'a DenseHashMap<*mut AstExpr, Constant>,
+        builtins: &'a DenseHashMap<ExprId, i32>,
+        constants: &'a DenseHashMap<ExprId, Constant>,
     ) -> Self {
         Self {
             arena,
@@ -74,31 +52,21 @@ impl<'a> CostVisitor<'a> {
 }
 
 impl CostVisitor<'_> {
-    pub(crate) fn assign(&mut self, expr: *mut AstExpr) {
-        if expr.is_null() {
+    pub(crate) fn assign(&mut self, expr: ExprId) {
+        let Some(AstExprKind::Local(expr_local)) = self.arena.expr(expr).map(|n| n.kind) else {
             return;
-        }
-
-        let local = unsafe {
-            let expr_local = nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(
-                expr as *mut nux_luau_ast::records::ast_node::AstNode,
-            );
-            if expr_local.is_null() {
-                return;
-            }
-            (*expr_local).local
         };
 
-        if local.is_none() {
+        if expr_local.local.is_none() {
             return;
         }
 
-        if let Some(found) = self.vars.find_mut(&local) {
+        if let Some(found) = self.vars.find_mut(&expr_local.local) {
             *found = 0;
         }
     }
 
-    pub fn get_number(&self, node: *mut AstExpr, result: &mut f64) -> bool {
+    pub fn get_number(&self, node: ExprId, result: &mut f64) -> bool {
         if let Some(constant) = self.constants.find(&node) {
             if constant.r#type == Type::Type_Number {
                 *result = constant.data.as_number();
@@ -121,131 +89,113 @@ impl CostVisitor<'_> {
             before.operator_add(&self.result.operator_add(&iter_cost).operator_mul(factor));
     }
 
-    pub fn model(&mut self, node: *mut AstExpr) -> Cost {
-        if self.constants.find(&node).is_some() {
+    fn model_node(&mut self, id: ExprId, node: AstExprNode) -> Cost {
+        if id.is_some() && self.constants.find(&id).is_some() {
             return Cost::new(0, Cost::kLiteral);
         }
 
-        let node_ptr = node as *mut nux_luau_ast::records::ast_node::AstNode;
-
-        if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprGroup>(node_ptr).as_ref() }
-        {
-            self.model(expr.expr)
-        } else if nux_luau_ast::rtti::ast_node_is::<AstExprConstantNil>(node_ptr)
-            || nux_luau_ast::rtti::ast_node_is::<AstExprConstantBool>(node_ptr)
-            || nux_luau_ast::rtti::ast_node_is::<AstExprConstantNumber>(node_ptr)
-            || nux_luau_ast::rtti::ast_node_is::<AstExprConstantString>(node_ptr)
-            || nux_luau_ast::rtti::ast_node_is::<AstExprConstantInteger>(node_ptr)
-        {
-            Cost::new(0, Cost::kLiteral)
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprLocal>(node_ptr).as_ref() }
-        {
-            let constant = self.vars.find(&expr.local).copied().unwrap_or(0);
-            Cost::new(0, constant)
-        } else if nux_luau_ast::rtti::ast_node_is::<AstExprGlobal>(node_ptr) {
-            Cost::new(1, 0)
-        } else if nux_luau_ast::rtti::ast_node_is::<AstExprVarargs>(node_ptr) {
-            Cost::new(3, 0)
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprCall>(node_ptr).as_ref() }
-        {
-            let bfid = self
-                .builtins
-                .find(&(core::ptr::from_ref(expr) as *mut AstExprCall));
-            let builtin = bfid.copied().unwrap_or(0)
-                != nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction::LBF_NONE
-                    as i32;
-            let builtin_short = builtin && expr.args.size <= 3;
-
-            let mut cost = Cost::new(if builtin { 2 } else { 3 }, 0);
-
-            if !builtin {
-                cost = cost.add(&self.model(expr.func));
+        match node.kind {
+            AstExprKind::Group(expr) => self.model(expr.expr),
+            AstExprKind::ConstantNil(_)
+            | AstExprKind::ConstantBool(_)
+            | AstExprKind::ConstantNumber(_)
+            | AstExprKind::ConstantString(_)
+            | AstExprKind::ConstantInteger(_) => Cost::new(0, Cost::kLiteral),
+            AstExprKind::Local(expr) => {
+                let constant = self.vars.find(&expr.local).copied().unwrap_or(0);
+                Cost::new(0, constant)
             }
-
-            for arg in expr.args.iter() {
-                let ac = self.model(*arg);
-                let arg_cost = if ac.model == 0 && !builtin_short {
-                    Cost::new(1, 0)
-                } else {
-                    ac
+            AstExprKind::Global(_) => Cost::new(1, 0),
+            AstExprKind::Varargs(_) => Cost::new(3, 0),
+            AstExprKind::Call(call_id) => {
+                let Some(expr) = self.arena.expr_call(call_id) else {
+                    return Cost::default();
                 };
-                cost = cost.add(&arg_cost);
-            }
+                let bfid = self.builtins.find(&id);
+                let builtin = bfid.copied().unwrap_or(0)
+                    != nux_luau_common::enums::luau_builtin_function::LuauBuiltinFunction::LBF_NONE
+                        as i32;
+                let builtin_short = builtin && expr.args.len() <= 3;
 
-            cost
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprIndexName>(node_ptr).as_ref() }
-        {
-            self.model(expr.expr).add(&Cost::new(1, 0))
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprIndexExpr>(node_ptr).as_ref() }
-        {
-            self.model(expr.expr)
-                .add(&self.model(expr.index))
-                .add(&Cost::new(1, 0))
-        } else if nux_luau_ast::rtti::ast_node_is::<AstExprFunction>(node_ptr) {
-            Cost::new(10, 0)
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprTable>(node_ptr).as_ref() }
-        {
-            let mut cost = Cost::new(10, 0);
+                let mut cost = Cost::new(if builtin { 2 } else { 3 }, 0);
 
-            for item in expr.items.iter() {
-                if !item.key.is_null() {
-                    cost = cost.add(&self.model(item.key));
+                if !builtin {
+                    cost = cost.add(&self.model(expr.func));
                 }
 
-                cost = cost.add(&self.model(item.value));
-                cost = cost.add(&Cost::new(1, 0));
-            }
+                for &arg in self.arena.exprs(expr.args) {
+                    let ac = self.model(arg);
+                    let arg_cost = if ac.model == 0 && !builtin_short {
+                        Cost::new(1, 0)
+                    } else {
+                        ac
+                    };
+                    cost = cost.add(&arg_cost);
+                }
 
-            cost
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprUnary>(node_ptr).as_ref() }
-        {
-            Cost::fold(&self.model(expr.expr), &Cost::new(0, Cost::kLiteral))
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprBinary>(node_ptr).as_ref() }
-        {
-            Cost::fold(&self.model(expr.left), &self.model(expr.right))
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprTypeAssertion>(node_ptr).as_ref() }
-        {
-            self.model(expr.expr)
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprIfElse>(node_ptr).as_ref() }
-        {
-            self.model(expr.condition)
+                cost
+            }
+            AstExprKind::IndexName(idx_id) => {
+                let Some(expr) = self.arena.expr_index_name(idx_id) else {
+                    return Cost::default();
+                };
+                self.model(expr.expr).add(&Cost::new(1, 0))
+            }
+            AstExprKind::IndexExpr(expr) => self
+                .model(expr.expr)
+                .add(&self.model(expr.index))
+                .add(&Cost::new(1, 0)),
+            AstExprKind::Function(_) => Cost::new(10, 0),
+            AstExprKind::Table(expr) => {
+                let mut cost = Cost::new(10, 0);
+
+                for item in self.arena.table_items(expr.items) {
+                    if item.key.is_some() {
+                        cost = cost.add(&self.model(item.key));
+                    }
+
+                    cost = cost.add(&self.model(item.value));
+                    cost = cost.add(&Cost::new(1, 0));
+                }
+
+                cost
+            }
+            AstExprKind::Unary(expr) => {
+                Cost::fold(&self.model(expr.expr), &Cost::new(0, Cost::kLiteral))
+            }
+            AstExprKind::Binary(expr) => {
+                Cost::fold(&self.model(expr.left), &self.model(expr.right))
+            }
+            AstExprKind::TypeAssertion(expr) => self.model(expr.expr),
+            AstExprKind::IfElse(expr) => self
+                .model(expr.condition)
                 .add(&self.model(expr.true_expr))
                 .add(&self.model(expr.false_expr))
-                .add(&Cost::new(2, 0))
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprInterpString>(node_ptr).as_ref() }
-        {
-            let mut cost = Cost::new(3, 0);
-            for inner_expression in expr.expressions.iter() {
-                cost = cost.add(&self.model(*inner_expression));
+                .add(&Cost::new(2, 0)),
+            AstExprKind::InterpString(expr) => {
+                let mut cost = Cost::new(3, 0);
+                for &inner_expression in self.arena.exprs(expr.expressions) {
+                    cost = cost.add(&self.model(inner_expression));
+                }
+                cost
             }
-            cost
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprInstantiate>(node_ptr).as_ref() }
-        {
-            self.model(expr.expr)
-        } else {
-            nux_luau_common::LUAU_ASSERT!(false, "Unknown expression type");
-            Cost::default()
+            AstExprKind::Instantiate(expr) => self.model(expr.expr),
+            AstExprKind::Error(_) => {
+                nux_luau_common::LUAU_ASSERT!(false, "Unknown expression type");
+                Cost::default()
+            }
         }
     }
 
-    pub fn visit_ast_expr(&mut self, node: *mut AstExpr) -> bool {
-        if node.is_null() {
-            return false;
-        }
+    pub fn model(&mut self, node: ExprId) -> Cost {
+        let Some(&expr_node) = self.arena.expr(node) else {
+            return Cost::default();
+        };
+        self.model_node(node, expr_node)
+    }
 
-        let cost = self.model(node);
+    pub fn visit_ast_expr(&mut self, id: ExprId, node: &AstExprNode) -> bool {
+        let cost = self.model_node(id, *node);
         // C++ `result += model(node)` — saturating add that zeroes the constant mask.
         self.result.add_assign(&cost);
 
@@ -253,16 +203,13 @@ impl CostVisitor<'_> {
     }
 
     pub fn visit_ast_stat_for(&mut self, stat_for: &AstStatFor) -> bool {
-        // C++ `result += model(...)` uses Cost::operator+= (per-byte saturating add,
-        // zeroes the constant mask). Raw u64 `+=` here both mis-tracked the constant
-        // mask and overflowed once a multiplied loop cost approached u64::MAX.
         let c_from = self.model(stat_for.from);
         self.result.add_assign(&c_from);
 
         let c_to = self.model(stat_for.to);
         self.result.add_assign(&c_to);
 
-        if !stat_for.step.is_null() {
+        if stat_for.step.is_some() {
             let c_step = self.model(stat_for.step);
             self.result.add_assign(&c_step);
         }
@@ -274,7 +221,7 @@ impl CostVisitor<'_> {
 
         if self.get_number(stat_for.from, &mut from_val)
             && self.get_number(stat_for.to, &mut to_val)
-            && (stat_for.step.is_null() || self.get_number(stat_for.step, &mut step_val))
+            && (stat_for.step.is_none() || self.get_number(stat_for.step, &mut step_val))
         {
             trip_count = get_trip_count(from_val, to_val, step_val);
         }
@@ -293,9 +240,8 @@ impl CostVisitor<'_> {
     }
 
     pub fn visit_ast_stat_for_in(&mut self, node: &AstStatForIn) -> bool {
-        for &expr_ptr in node.values.as_slice() {
-            let cost = self.model(expr_ptr);
-            // C++ `result += model(...)` — saturating add (Cost::operator+=).
+        for &expr_id in self.arena.exprs(node.values) {
+            let cost = self.model(expr_id);
             self.result.add_assign(&cost);
         }
 
@@ -313,7 +259,6 @@ impl CostVisitor<'_> {
 
     pub fn visit_ast_stat_while(&mut self, node: &AstStatWhile) -> bool {
         let condition = self.model(node.condition);
-        // C++ `loop(node->body, condition)` uses the default factor of 3, not 1.
         self.loop_item(node.body, condition, 3);
 
         false
@@ -321,18 +266,12 @@ impl CostVisitor<'_> {
 
     pub fn visit_ast_stat_repeat(&mut self, node: &AstStatRepeat) -> bool {
         let condition = self.model(node.condition);
-
-        // C++ `loop(node->body, condition)` uses the default factor of 3, not 1.
         self.loop_item(node.body, condition, 3);
 
         false
     }
 
     pub fn visit_ast_stat_if(&mut self, node: &AstStatIf) -> bool {
-        // C++ uses isConstantFalse/isConstantTrue (full truthiness over the constant
-        // map), not getNumber — a folded boolean/string/nil condition must also prune
-        // the dead branch. getNumber only recognised Type_Number and so over-modelled
-        // const-conditional bodies (e.g. `if a == 1 then ...`).
         if is_constant_false(self.constants, node.condition) {
             if node.elsebody.is_some() {
                 let arena = self.arena;
@@ -348,8 +287,6 @@ impl CostVisitor<'_> {
             return false;
         }
 
-        // unconditional 'else' may require a jump after the 'if' body
-        // note: this ignores cases when 'then' always terminates and also assumes comparison requires an extra instruction which may be false
         let else_is_if = matches!(
             self.arena.stat(node.elsebody).map(|n| n.kind),
             Some(AstStatKind::If(_))
@@ -360,7 +297,6 @@ impl CostVisitor<'_> {
         } else {
             0
         };
-        // C++ `result += 1 + (elsebody && !elsebody->is<AstStatIf>())` via operator+=.
         self.result
             .add_assign(&Cost::new(1i32.saturating_add(discount), 0));
 
@@ -369,8 +305,8 @@ impl CostVisitor<'_> {
 
     pub fn visit_ast_stat_local(&mut self, node: &AstStatLocal) -> bool {
         let vars = self.arena.locals(node.vars);
-        for (i, &expr_ptr) in node.values.as_slice().iter().enumerate() {
-            let arg = self.model(expr_ptr);
+        for (i, &expr_id) in self.arena.exprs(node.values).iter().enumerate() {
+            let arg = self.model(expr_id);
 
             if arg.constant != 0 {
                 if let Some(&var_id) = vars.get(i) {
@@ -385,21 +321,21 @@ impl CostVisitor<'_> {
     }
 
     pub fn visit_ast_stat_assign(&mut self, node: &AstStatAssign) -> bool {
-        let vars = node.vars.as_slice();
-        let values = node.values.as_slice();
+        let vars = self.arena.exprs(node.vars);
+        let values = self.arena.exprs(node.values);
 
-        for &var_ptr in vars {
-            self.assign(var_ptr);
+        for &var_id in vars {
+            self.assign(var_id);
         }
 
         let count = vars.len().max(values.len());
         for i in 0..count {
             let mut ac = Cost::default();
-            if let Some(&var_ptr) = vars.get(i) {
-                ac = ac.add(&self.model(var_ptr));
+            if let Some(&var_id) = vars.get(i) {
+                ac = ac.add(&self.model(var_id));
             }
-            if let Some(&val_ptr) = values.get(i) {
-                ac = ac.add(&self.model(val_ptr));
+            if let Some(&val_id) = values.get(i) {
+                ac = ac.add(&self.model(val_id));
             }
 
             // local->local or constant->local assignment is not free
@@ -414,12 +350,13 @@ impl CostVisitor<'_> {
     }
 
     pub fn visit_ast_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
-        // assign(node->var)
         self.assign(node.var);
 
         // if lhs is not a local, setting it requires an extra table operation
-        let is_local =
-            ast_node_is::<AstExprLocal>(node.var as *mut nux_luau_ast::records::ast_node::AstNode);
+        let is_local = matches!(
+            self.arena.expr(node.var).map(|n| n.kind),
+            Some(AstExprKind::Local(_))
+        );
         let cost_increment = if is_local { 1 } else { 2 };
         self.result
             .operator_add_assign(&Cost::new(cost_increment, 0));
@@ -443,9 +380,6 @@ impl CostVisitor<'_> {
         for &stat in arena.stats(block.body) {
             ast_stat_visit(arena, stat, self);
 
-            // C++ stops modelling a block once a statement unconditionally terminates
-            // (return/break/continue, or an if whose branches all terminate); the rest
-            // is dead. The placeholder always-false here over-counted post-return code.
             if always_terminates(arena, self.constants, stat) {
                 break;
             }
@@ -455,50 +389,10 @@ impl CostVisitor<'_> {
     }
 }
 
-macro_rules! cost_visitor_expr_hooks {
-    ($($method:ident => $ty:ty),* $(,)?) => {
-        $(
-            fn $method(&mut self, node: &$ty) -> bool {
-                // Concrete-node reference retains provenance over the full concrete
-                // `AstExpr*` struct (unlike `&node.base` in `visit_expr`), so
-                // `model`'s read-only RTTI downcasts stay within provenance bounds.
-                self.visit_ast_expr(core::ptr::from_ref(node) as *mut AstExpr)
-            }
-        )*
-    };
-}
-
-// The CostVisitor's accumulation lives in the inherent visit_ast_* methods (one
-// per CostModel.cpp visit() override). The AstVisitor trait dispatch must delegate
-// to them; returning false here (as the original stubs did) skipped ALL cost
-// accumulation, so every function modelled to cost 0 and loops always unrolled.
-// Statement kinds C++ doesn't override (return/expr/function/...) fall through to
-// the trait defaults (descend), and their child expressions are charged via
-// visit_expr_* -> visit_ast_expr -> model().
 impl AstVisitor for CostVisitor<'_> {
-    cost_visitor_expr_hooks!(
-        visit_expr_group => AstExprGroup,
-        visit_expr_constant_nil => AstExprConstantNil,
-        visit_expr_constant_bool => AstExprConstantBool,
-        visit_expr_constant_number => AstExprConstantNumber,
-        visit_expr_constant_integer => AstExprConstantInteger,
-        visit_expr_constant_string => AstExprConstantString,
-        visit_expr_local => AstExprLocal,
-        visit_expr_global => AstExprGlobal,
-        visit_expr_varargs => AstExprVarargs,
-        visit_expr_call => AstExprCall,
-        visit_expr_index_name => AstExprIndexName,
-        visit_expr_index_expr => AstExprIndexExpr,
-        visit_expr_function => AstExprFunction,
-        visit_expr_table => AstExprTable,
-        visit_expr_unary => AstExprUnary,
-        visit_expr_binary => AstExprBinary,
-        visit_expr_type_assertion => AstExprTypeAssertion,
-        visit_expr_if_else => AstExprIfElse,
-        visit_expr_interp_string => AstExprInterpString,
-        visit_expr_instantiate => AstExprInstantiate,
-        visit_expr_error => AstExprError,
-    );
+    fn visit_expr(&mut self, id: ExprId, node: &AstExprNode) -> bool {
+        self.visit_ast_expr(id, node)
+    }
 
     fn visit_stat_for(&mut self, _node: &AstStatNode, stat: &AstStatFor) -> bool {
         self.visit_ast_stat_for(stat)

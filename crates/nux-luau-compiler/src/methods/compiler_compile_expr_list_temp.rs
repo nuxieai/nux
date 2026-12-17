@@ -1,13 +1,12 @@
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_array::AstArray;
-use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::arena::{AstSlice, ExprId};
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_expr_list_temp(
         &mut self,
-        list: &AstArray<*mut AstExpr>,
+        list: AstSlice<ExprId>,
         target: u8,
         target_count: u8,
         target_top: bool,
@@ -17,7 +16,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 || u32::from(target).saturating_add(u32::from(target_count)) == self.reg_top
         );
 
-        let exprs = list.as_slice();
+        let exprs = self.arena.exprs(list);
         let tc = usize::from(target_count);
 
         if exprs.len() == tc {

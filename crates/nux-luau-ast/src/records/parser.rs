@@ -1,4 +1,6 @@
-use crate::arena::{AstArena, AttrId, GenericTypeId, GenericTypePackId, LocalId, StatId, TypeId};
+use crate::arena::{
+    AstArena, AstSlice, AttrId, ExprId, GenericTypeId, GenericTypePackId, LocalId, StatId, TypeId,
+};
 use crate::cst::{
     CstAttrList, CstExprFunction, CstExprTableItem, CstNodeMap, CstTypeInstantiation,
     CstTypeTableItem,
@@ -6,10 +8,8 @@ use crate::cst::{
 use crate::enums::ast_table_access::AstTableAccess;
 use crate::enums::separator::Separator;
 use crate::records::allocator::Allocator;
-use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
-use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_error::AstExprError;
 use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_local::AstLocal;
@@ -71,10 +71,10 @@ pub struct Parser<'src, 'names> {
     pub(crate) has_module_return: bool,
     pub(crate) scratch_attr: Vec<AttrId>,
     pub(crate) scratch_stat: Vec<StatId>,
-    pub(crate) scratch_string: Vec<AstArray<core::ffi::c_char>>,
+    pub(crate) scratch_string: Vec<AstSlice<u8>>,
     pub(crate) scratch_string_2: Vec<Box<[u8]>>,
-    pub(crate) scratch_expr: Vec<*mut AstExpr>,
-    pub(crate) scratch_expr_aux: Vec<*mut AstExpr>,
+    pub(crate) scratch_expr: Vec<ExprId>,
+    pub(crate) scratch_expr_aux: Vec<ExprId>,
     pub(crate) scratch_name: Vec<AstName>,
     pub(crate) scratch_pack_name: Vec<AstName>,
     pub(crate) scratch_binding: Vec<Binding>,

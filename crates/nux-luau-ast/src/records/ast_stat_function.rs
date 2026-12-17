@@ -1,8 +1,7 @@
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_function::AstExprFunction;
+use crate::arena::{ExprId, FuncId};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AstStatFunction {
-    pub name: *mut AstExpr,
-    pub func: *mut AstExprFunction,
+    pub name: ExprId,
+    pub func: FuncId,
 }

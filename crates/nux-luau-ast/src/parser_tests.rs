@@ -18,17 +18,19 @@
 
 use core::ffi::c_void;
 
-use crate::arena::{AstArena, AstSlice, BlockId, LocalId, StatId, TypeId, TypePackId};
+use crate::arena::{
+    AstArena, AstSlice, BlockId, ExprId, FuncId, LocalId, StatId, TypeId, TypePackId,
+};
 use crate::records::allocator::Allocator;
+use crate::records::ast_expr::AstExprKind;
+use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_name::AstName;
 use crate::records::ast_name_table::AstNameTable;
-use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
 use crate::records::parse_options::ParseOptions;
 use crate::records::parse_result::ParseResult;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use crate::rtti::{ast_node_as, AstNodeClass};
 
 // Concrete node types referenced by the ported tests.
 use crate::records::ast_stat::AstStatKind;
@@ -57,7 +59,6 @@ use crate::records::ast_expr_call::AstExprCall;
 use crate::records::ast_expr_constant_integer::AstExprConstantInteger;
 use crate::records::ast_expr_constant_number::AstExprConstantNumber;
 use crate::records::ast_expr_constant_string::AstExprConstantString;
-use crate::records::ast_expr_type_assertion::AstExprTypeAssertion;
 use crate::records::hot_comment::HotComment;
 use crate::records::lexeme::Type as LexemeType;
 use crate::records::lexer::Lexer;
@@ -276,6 +277,63 @@ impl Fixture {
         )
     }
 
+    fn expr_at(&self, list: AstSlice<ExprId>, i: usize) -> ExprId {
+        self.arena.exprs(list)[i]
+    }
+
+    fn func(&self, id: FuncId) -> &AstExprFunction {
+        self.arena.func(id).expect("expected AstExprFunction")
+    }
+
+    fn as_expr_binary(&self, id: ExprId) -> Option<AstExprBinary> {
+        match self.arena.expr(id)?.kind {
+            AstExprKind::Binary(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn as_expr_call(&self, id: ExprId) -> Option<&AstExprCall> {
+        match self.arena.expr(id)?.kind {
+            AstExprKind::Call(c) => self.arena.expr_call(c),
+            _ => None,
+        }
+    }
+
+    fn as_expr_number(&self, id: ExprId) -> Option<AstExprConstantNumber> {
+        match self.arena.expr(id)?.kind {
+            AstExprKind::ConstantNumber(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn as_expr_integer(&self, id: ExprId) -> Option<AstExprConstantInteger> {
+        match self.arena.expr(id)?.kind {
+            AstExprKind::ConstantInteger(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn as_expr_string(&self, id: ExprId) -> Option<AstExprConstantString> {
+        match self.arena.expr(id)?.kind {
+            AstExprKind::ConstantString(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn is_expr_type_assertion(&self, id: ExprId) -> bool {
+        matches!(
+            self.arena.expr(id).map(|n| n.kind),
+            Some(AstExprKind::TypeAssertion(_))
+        )
+    }
+
+    fn expr_string_bytes(&self, id: ExprId) -> &[u8] {
+        let s = self
+            .as_expr_string(id)
+            .expect("expected AstExprConstantString");
+        self.arena.bytes(s.value)
+    }
+
     fn parse_result(&mut self, source: &str, options: ParseOptions) -> ParseResult {
         Parser::parse(
             source,
@@ -416,12 +474,6 @@ fn first_error_message(result: &ParseResult) -> String {
         .unwrap_or_default()
 }
 
-/// `node->as<T>()` — downcast any base-node pointer (which embeds `AstNode` at
-/// offset 0) to `*mut T`, or null when the dynamic type does not match.
-fn as_node<T: AstNodeClass>(node: *mut AstNode) -> *mut T {
-    unsafe { ast_node_as::<T>(node) }
-}
-
 /// The interned string behind an `AstName` (`name == "foo"` in C++ does a
 /// content compare; we resolve the interned bytes from `names`).
 fn name_str(names: &AstNameTable, name: AstName) -> String {
@@ -464,11 +516,6 @@ fn string_at_location<'a>(source: &'a str, location: &Location) -> &'a str {
 
     assert!(byte_start != -1 && byte_end != -1);
     &source[byte_start as usize..byte_end as usize]
-}
-
-/// Element `i` of an `AstArray<*mut U>` field, as a raw pointer.
-unsafe fn at<U: Copy>(array: &crate::records::ast_array::AstArray<U>, i: usize) -> U {
-    array.as_slice()[i]
 }
 
 // ------------------------------------------------------------------------
@@ -556,7 +603,7 @@ fn local_with_annotation() {
     let l = f.local_at(local.vars, 0);
     assert!(l.annotation.is_some());
 
-    assert_eq!(local.values.size, 1);
+    assert_eq!(local.values.len(), 1);
 
     assert_eq!(string_at_location(code, &l.location), "foo");
 }
@@ -580,15 +627,13 @@ fn functions_can_have_return_annotations() {
         .as_stat_function(f.stat_at(block, 0))
         .expect("expected AstStatFunction");
 
-    let func = stat_function.func;
-    unsafe {
-        assert!((*func).return_annotation.is_some());
-        let type_pack = f
-            .as_type_pack_explicit((*func).return_annotation)
-            .expect("expected AstTypePackExplicit");
-        assert_eq!(type_pack.type_list.types.len(), 1);
-        assert!(type_pack.type_list.tail_type.is_none());
-    }
+    let func = f.func(stat_function.func);
+    assert!(func.return_annotation.is_some());
+    let type_pack = f
+        .as_type_pack_explicit(func.return_annotation)
+        .expect("expected AstTypePackExplicit");
+    assert_eq!(type_pack.type_list.types.len(), 1);
+    assert!(type_pack.type_list.tail_type.is_none());
 }
 
 #[test]
@@ -603,19 +648,17 @@ fn functions_can_have_a_function_type_annotation() {
         .as_stat_function(f.stat_at(block, 0))
         .expect("expected AstStatFunction");
 
-    let func = stat_func.func;
-    unsafe {
-        assert!((*func).return_annotation.is_some());
-        let type_pack = f
-            .as_type_pack_explicit((*func).return_annotation)
-            .expect("expected AstTypePackExplicit");
-        assert!(type_pack.type_list.tail_type.is_none());
+    let func = f.func(stat_func.func);
+    assert!(func.return_annotation.is_some());
+    let type_pack = f
+        .as_type_pack_explicit(func.return_annotation)
+        .expect("expected AstTypePackExplicit");
+    assert!(type_pack.type_list.tail_type.is_none());
 
-        let ret_types = f.arena.types(type_pack.type_list.types);
-        assert_eq!(ret_types.len(), 1);
+    let ret_types = f.arena.types(type_pack.type_list.types);
+    assert_eq!(ret_types.len(), 1);
 
-        assert!(f.as_type_function(ret_types[0]).is_some());
-    }
+    assert!(f.as_type_function(ret_types[0]).is_some());
 }
 
 #[test]
@@ -630,27 +673,25 @@ fn function_return_type_should_disambiguate_from_function_type_and_multiple_retu
         .as_stat_function(f.stat_at(block, 0))
         .expect("expected AstStatFunction");
 
-    let func = stat_func.func;
-    unsafe {
-        assert!((*func).return_annotation.is_some());
-        let type_pack = f
-            .as_type_pack_explicit((*func).return_annotation)
-            .expect("expected AstTypePackExplicit");
-        assert!(type_pack.type_list.tail_type.is_none());
+    let func = f.func(stat_func.func);
+    assert!(func.return_annotation.is_some());
+    let type_pack = f
+        .as_type_pack_explicit(func.return_annotation)
+        .expect("expected AstTypePackExplicit");
+    assert!(type_pack.type_list.tail_type.is_none());
 
-        let ret_types = f.arena.types(type_pack.type_list.types);
-        assert_eq!(ret_types.len(), 2);
+    let ret_types = f.arena.types(type_pack.type_list.types);
+    assert_eq!(ret_types.len(), 2);
 
-        let ty0 = f
-            .as_type_ref(ret_types[0])
-            .expect("expected AstTypeReference");
-        assert_eq!(name_str(&f.names, ty0.name), "number");
+    let ty0 = f
+        .as_type_ref(ret_types[0])
+        .expect("expected AstTypeReference");
+    assert_eq!(name_str(&f.names, ty0.name), "number");
 
-        let ty1 = f
-            .as_type_ref(ret_types[1])
-            .expect("expected AstTypeReference");
-        assert_eq!(name_str(&f.names, ty1.name), "string");
-    }
+    let ty1 = f
+        .as_type_ref(ret_types[1])
+        .expect("expected AstTypeReference");
+    assert_eq!(name_str(&f.names, ty1.name), "string");
 }
 
 #[test]
@@ -665,33 +706,31 @@ fn function_return_type_should_parse_as_function_type_annotation_with_no_args() 
         .as_stat_function(f.stat_at(block, 0))
         .expect("expected AstStatFunction");
 
-    let func = stat_func.func;
-    unsafe {
-        assert!((*func).return_annotation.is_some());
-        let type_pack = f
-            .as_type_pack_explicit((*func).return_annotation)
-            .expect("expected AstTypePackExplicit");
-        assert!(type_pack.type_list.tail_type.is_none());
+    let func = f.func(stat_func.func);
+    assert!(func.return_annotation.is_some());
+    let type_pack = f
+        .as_type_pack_explicit(func.return_annotation)
+        .expect("expected AstTypePackExplicit");
+    assert!(type_pack.type_list.tail_type.is_none());
 
-        let ret_types = f.arena.types(type_pack.type_list.types);
-        assert_eq!(ret_types.len(), 1);
+    let ret_types = f.arena.types(type_pack.type_list.types);
+    assert_eq!(ret_types.len(), 1);
 
-        let fun_ty = f
-            .as_type_function(ret_types[0])
-            .expect("expected AstTypeFunction");
-        assert_eq!(fun_ty.arg_types.types.len(), 0);
-        assert!(fun_ty.arg_types.tail_type.is_none());
+    let fun_ty = f
+        .as_type_function(ret_types[0])
+        .expect("expected AstTypeFunction");
+    assert_eq!(fun_ty.arg_types.types.len(), 0);
+    assert!(fun_ty.arg_types.tail_type.is_none());
 
-        let fun_return_pack = f
-            .as_type_pack_explicit(fun_ty.return_types)
-            .expect("expected AstTypePackExplicit");
-        assert!(fun_return_pack.type_list.tail_type.is_none());
+    let fun_return_pack = f
+        .as_type_pack_explicit(fun_ty.return_types)
+        .expect("expected AstTypePackExplicit");
+    assert!(fun_return_pack.type_list.tail_type.is_none());
 
-        let ty = f
-            .as_type_ref(f.arena.types(fun_return_pack.type_list.types)[0])
-            .expect("expected AstTypeReference");
-        assert_eq!(name_str(&f.names, ty.name), "nil");
-    }
+    let ty = f
+        .as_type_ref(f.arena.types(fun_return_pack.type_list.types)[0])
+        .expect("expected AstTypeReference");
+    assert_eq!(name_str(&f.names, ty.name), "nil");
 }
 
 #[test]
@@ -1030,18 +1069,16 @@ fn type_assertion_expression_binds_tightly() {
 
     assert_eq!(f.block_stats(block).len(), 1);
 
-    let local = f
+    let local = *f
         .as_stat_local(f.stat_at(block, 0))
         .expect("expected AstStatLocal");
-    assert_eq!(local.values.size, 1);
+    assert_eq!(local.values.len(), 1);
 
-    unsafe {
-        let bin = as_node::<AstExprBinary>(at(&local.values, 0).cast());
-        assert!(!bin.is_null());
-
-        assert!(!as_node::<AstExprTypeAssertion>((*bin).left.cast()).is_null());
-        assert!(!as_node::<AstExprTypeAssertion>((*bin).right.cast()).is_null());
-    }
+    let bin = f
+        .as_expr_binary(f.expr_at(local.values, 0))
+        .expect("expected AstExprBinary");
+    assert!(f.is_expr_type_assertion(bin.left));
+    assert!(f.is_expr_type_assertion(bin.right));
 }
 
 #[test]
@@ -1151,55 +1188,48 @@ fn parse_numbers_decimal() {
     let mut stat = f.parse("return 1, .5, 1.5, 1e-5, 1.5e-5, 12_345.1_25");
     assert!(stat.is_some());
 
-    unsafe {
+    let str_ = *f
+        .as_stat_return(f.stat_at(stat, 0))
+        .expect("expected AstStatReturn");
+    assert_eq!(str_.list.len(), 6);
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 0)).unwrap().value,
+        1.0
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 1)).unwrap().value,
+        0.5
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 2)).unwrap().value,
+        1.5
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 3)).unwrap().value,
+        1.0e-5
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 4)).unwrap().value,
+        1.5e-5
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 5)).unwrap().value,
+        12345.125
+    );
+
+    if nux_luau_common::FFlag::LuauIntegerType2.get() {
+        stat = f.parse("return 1i, 1_000_000i");
+        assert!(stat.is_some());
+
         let str_ = *f
             .as_stat_return(f.stat_at(stat, 0))
             .expect("expected AstStatReturn");
-        assert_eq!(str_.list.size, 6);
+        assert_eq!(str_.list.len(), 2);
+        assert_eq!(f.as_expr_integer(f.expr_at(str_.list, 0)).unwrap().value, 1);
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 0).cast())).value,
-            1.0
+            f.as_expr_integer(f.expr_at(str_.list, 1)).unwrap().value,
+            1_000_000
         );
-        assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 1).cast())).value,
-            0.5
-        );
-        assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 2).cast())).value,
-            1.5
-        );
-        assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 3).cast())).value,
-            1.0e-5
-        );
-        assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 4).cast())).value,
-            1.5e-5
-        );
-        assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 5).cast())).value,
-            12345.125
-        );
-
-        if nux_luau_common::FFlag::LuauIntegerType2.get() {
-            stat = f.parse("return 1i, 1_000_000i");
-            assert!(stat.is_some());
-
-            let str_ = *f
-                .as_stat_return(f.stat_at(stat, 0))
-                .expect("expected AstStatReturn");
-            assert_eq!(str_.list.size, 2);
-            assert!(!as_node::<AstExprConstantInteger>(at(&str_.list, 0).cast()).is_null());
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str_.list, 0).cast())).value,
-                1
-            );
-            assert!(!as_node::<AstExprConstantInteger>(at(&str_.list, 1).cast()).is_null());
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str_.list, 1).cast())).value,
-                1_000_000
-            );
-        }
     }
 }
 
@@ -1209,63 +1239,61 @@ fn parse_numbers_hexadecimal() {
     let mut stat = f.parse("return 0xab, 0xAB05, 0xff_ff, 0xffffffffffffffff");
     assert!(stat.is_some());
 
-    unsafe {
+    let str_ = *f
+        .as_stat_return(f.stat_at(stat, 0))
+        .expect("expected AstStatReturn");
+    assert_eq!(str_.list.len(), 4);
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 0)).unwrap().value,
+        0xab as f64
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 1)).unwrap().value,
+        0xAB05 as f64
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 2)).unwrap().value,
+        0xFFFF as f64
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 3)).unwrap().value,
+        u64::MAX as f64
+    );
+
+    if nux_luau_common::FFlag::LuauIntegerType2.get() {
+        stat = f.parse(
+            "return 0xabi, 0XAB05i, 0xff_ffi, 0x7fffffffffffffffi, 0x8000000000000000i, 0xffffffffffffffffi",
+        );
+        assert!(stat.is_some());
+
         let str_ = *f
             .as_stat_return(f.stat_at(stat, 0))
             .expect("expected AstStatReturn");
-        assert_eq!(str_.list.size, 4);
+        assert_eq!(str_.list.len(), 6);
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 0).cast())).value,
-            0xab as f64
+            f.as_expr_integer(f.expr_at(str_.list, 0)).unwrap().value,
+            0xab
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 1).cast())).value,
-            0xAB05 as f64
+            f.as_expr_integer(f.expr_at(str_.list, 1)).unwrap().value,
+            0xAB05
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 2).cast())).value,
-            0xFFFF as f64
+            f.as_expr_integer(f.expr_at(str_.list, 2)).unwrap().value,
+            0xFFFF
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 3).cast())).value,
-            u64::MAX as f64
+            f.as_expr_integer(f.expr_at(str_.list, 3)).unwrap().value,
+            i64::MAX
         );
-
-        if nux_luau_common::FFlag::LuauIntegerType2.get() {
-            stat = f.parse(
-                "return 0xabi, 0XAB05i, 0xff_ffi, 0x7fffffffffffffffi, 0x8000000000000000i, 0xffffffffffffffffi",
-            );
-            assert!(stat.is_some());
-
-            let str_ = *f
-                .as_stat_return(f.stat_at(stat, 0))
-                .expect("expected AstStatReturn");
-            assert_eq!(str_.list.size, 6);
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str_.list, 0).cast())).value,
-                0xab
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str_.list, 1).cast())).value,
-                0xAB05
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str_.list, 2).cast())).value,
-                0xFFFF
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str_.list, 3).cast())).value,
-                i64::MAX
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str_.list, 4).cast())).value,
-                i64::MIN
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str_.list, 5).cast())).value,
-                -1
-            );
-        }
+        assert_eq!(
+            f.as_expr_integer(f.expr_at(str_.list, 4)).unwrap().value,
+            i64::MIN
+        );
+        assert_eq!(
+            f.as_expr_integer(f.expr_at(str_.list, 5)).unwrap().value,
+            -1
+        );
     }
 }
 
@@ -1277,63 +1305,55 @@ fn parse_numbers_binary() {
     );
     assert!(stat.is_some());
 
-    unsafe {
-        let str_ = *f
-            .as_stat_return(f.stat_at(stat, 0))
+    let str_ = *f
+        .as_stat_return(f.stat_at(stat, 0))
+        .expect("expected AstStatReturn");
+    assert_eq!(str_.list.len(), 4);
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 0)).unwrap().value,
+        1.0
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 1)).unwrap().value,
+        0.0
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 2)).unwrap().value,
+        42.0
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(str_.list, 3)).unwrap().value,
+        u64::MAX as f64
+    );
+
+    if nux_luau_common::FFlag::LuauIntegerType2.get() {
+        let stat2 = f.parse(
+            "return 0b1i, 0b0i, 0b101010i, 0b111111111111111111111111111111111111111111111111111111111111111i, 0b1000000000000000000000000000000000000000000000000000000000000000i, 0b1111111111111111111111111111111111111111111111111111111111111111i",
+        );
+        assert!(stat2.is_some());
+
+        let str2 = *f
+            .as_stat_return(f.stat_at(stat2, 0))
             .expect("expected AstStatReturn");
-        assert_eq!(str_.list.size, 4);
+        assert_eq!(str2.list.len(), 6);
+        assert_eq!(f.as_expr_integer(f.expr_at(str2.list, 0)).unwrap().value, 1);
+        assert_eq!(f.as_expr_integer(f.expr_at(str2.list, 1)).unwrap().value, 0);
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 0).cast())).value,
-            1.0
+            f.as_expr_integer(f.expr_at(str2.list, 2)).unwrap().value,
+            42
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 1).cast())).value,
-            0.0
+            f.as_expr_integer(f.expr_at(str2.list, 3)).unwrap().value,
+            i64::MAX
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 2).cast())).value,
-            42.0
+            f.as_expr_integer(f.expr_at(str2.list, 4)).unwrap().value,
+            i64::MIN
         );
         assert_eq!(
-            (*as_node::<AstExprConstantNumber>(at(&str_.list, 3).cast())).value,
-            u64::MAX as f64
+            f.as_expr_integer(f.expr_at(str2.list, 5)).unwrap().value,
+            -1
         );
-
-        if nux_luau_common::FFlag::LuauIntegerType2.get() {
-            let stat2 = f.parse(
-                "return 0b1i, 0b0i, 0b101010i, 0b111111111111111111111111111111111111111111111111111111111111111i, 0b1000000000000000000000000000000000000000000000000000000000000000i, 0b1111111111111111111111111111111111111111111111111111111111111111i",
-            );
-            assert!(stat2.is_some());
-
-            let str2 = *f
-                .as_stat_return(f.stat_at(stat2, 0))
-                .expect("expected AstStatReturn");
-            assert_eq!(str2.list.size, 6);
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str2.list, 0).cast())).value,
-                1
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str2.list, 1).cast())).value,
-                0
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str2.list, 2).cast())).value,
-                42
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str2.list, 3).cast())).value,
-                i64::MAX
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str2.list, 4).cast())).value,
-                i64::MIN
-            );
-            assert_eq!(
-                (*as_node::<AstExprConstantInteger>(at(&str2.list, 5).cast())).value,
-                -1
-            );
-        }
     }
 }
 
@@ -2334,16 +2354,6 @@ fn nil_can_not_be_a_field_name() {
     );
 }
 
-/// `std::string(s->value.data, s->value.size)` — the raw payload bytes of an
-/// `AstExprConstantString` (the lexer-decoded contents, not the source text).
-unsafe fn string_value_bytes(s: *mut AstExprConstantString) -> Vec<u8> {
-    let v = &(*s).value;
-    if v.data.is_null() {
-        return Vec::new();
-    }
-    core::slice::from_raw_parts(v.data as *const u8, v.size).to_vec()
-}
-
 #[test]
 fn string_literal_call() {
     let mut f = Fixture::new();
@@ -2356,13 +2366,9 @@ fn string_literal_call() {
     let stc = *f
         .as_stat_expr(f.stat_at(dob, 0))
         .expect("expected AstStatExpr");
-    unsafe {
-        let ec = as_node::<AstExprCall>(stc.expr.cast());
-        assert_eq!((*ec).args.size, 1);
-        let arg = as_node::<AstExprConstantString>(at(&(*ec).args, 0).cast());
-        assert!(!arg.is_null());
-        assert_eq!(string_value_bytes(arg).as_slice(), b"bar");
-    }
+    let ec = *f.as_expr_call(stc.expr).expect("expected AstExprCall");
+    assert_eq!(ec.args.len(), 1);
+    assert_eq!(f.expr_string_bytes(f.expr_at(ec.args, 0)), b"bar");
 }
 
 #[test]
@@ -2374,11 +2380,10 @@ fn multiline_strings_newlines() {
     let ret = *f
         .as_stat_return(f.stat_at(stat, 0))
         .expect("expected AstStatReturn");
-    unsafe {
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 0).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"foo\nbar\n\nbaz\n");
-    }
+    assert_eq!(
+        f.expr_string_bytes(f.expr_at(ret.list, 0)),
+        b"foo\nbar\n\nbaz\n"
+    );
 }
 
 #[test]
@@ -2400,29 +2405,13 @@ return
     let ret = *f
         .as_stat_return(f.stat_at(stat, 0))
         .expect("expected AstStatReturn");
-    assert_eq!(ret.list.size, 5);
+    assert_eq!(ret.list.len(), 5);
 
-    unsafe {
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 0).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"foo\n\r");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 1).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"foo 4");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 2).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"foo 4");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 3).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"foo ");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 4).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"foo\xd1\x91");
-    }
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 0)), b"foo\n\r");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 1)), b"foo 4");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 2)), b"foo 4");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 3)), b"foo ");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 4)), b"foo\xd1\x91");
 }
 
 #[test]
@@ -2435,21 +2424,11 @@ fn string_literals_escape_newline() {
     let ret = *f
         .as_stat_return(f.stat_at(stat, 0))
         .expect("expected AstStatReturn");
-    assert_eq!(ret.list.size, 3);
+    assert_eq!(ret.list.len(), 3);
 
-    unsafe {
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 0).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"foobar");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 1).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"foo\n    bar");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 2).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"foo\nbar");
-    }
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 0)), b"foobar");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 1)), b"foo\n    bar");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 2)), b"foo\nbar");
 }
 
 #[test]
@@ -2472,33 +2451,14 @@ return
     let ret = *f
         .as_stat_return(f.stat_at(stat, 0))
         .expect("expected AstStatReturn");
-    assert_eq!(ret.list.size, 6);
+    assert_eq!(ret.list.len(), 6);
 
-    unsafe {
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 0).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"\xAB");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 1).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"\xE2\x80\xA4");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 2).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"\x79");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 3).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"\x01x");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 4).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"\t");
-
-        let str_ = as_node::<AstExprConstantString>(at(&ret.list, 5).cast());
-        assert!(!str_.is_null());
-        assert_eq!(string_value_bytes(str_).as_slice(), b"\n");
-    }
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 0)), b"\xAB");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 1)), b"\xE2\x80\xA4");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 2)), b"\x79");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 3)), b"\x01x");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 4)), b"\t");
+    assert_eq!(f.expr_string_bytes(f.expr_at(ret.list, 5)), b"\n");
 }
 
 #[test]
@@ -2562,33 +2522,23 @@ return
     let ret = *f
         .as_stat_return(f.stat_at(stat, 0))
         .expect("expected AstStatReturn");
-    assert_eq!(ret.list.size, 6);
+    assert_eq!(ret.list.len(), 6);
 
-    unsafe {
-        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 0).cast());
-        assert!(!num.is_null());
-        assert_eq!((*num).value, 1.0);
-
-        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 1).cast());
-        assert!(!num.is_null());
-        assert_eq!((*num).value, 1.5);
-
-        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 2).cast());
-        assert!(!num.is_null());
-        assert_eq!((*num).value, 0.5);
-
-        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 3).cast());
-        assert!(!num.is_null());
-        assert_eq!((*num).value, 123456_f64);
-
-        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 4).cast());
-        assert!(!num.is_null());
-        assert_eq!((*num).value, 0x1234 as f64);
-
-        let num = as_node::<AstExprConstantNumber>(at(&ret.list, 5).cast());
-        assert!(!num.is_null());
-        assert_eq!((*num).value, 0x15 as f64);
-    }
+    assert_eq!(f.as_expr_number(f.expr_at(ret.list, 0)).unwrap().value, 1.0);
+    assert_eq!(f.as_expr_number(f.expr_at(ret.list, 1)).unwrap().value, 1.5);
+    assert_eq!(f.as_expr_number(f.expr_at(ret.list, 2)).unwrap().value, 0.5);
+    assert_eq!(
+        f.as_expr_number(f.expr_at(ret.list, 3)).unwrap().value,
+        123456_f64
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(ret.list, 4)).unwrap().value,
+        0x1234 as f64
+    );
+    assert_eq!(
+        f.as_expr_number(f.expr_at(ret.list, 5)).unwrap().value,
+        0x15 as f64
+    );
 }
 
 #[test]

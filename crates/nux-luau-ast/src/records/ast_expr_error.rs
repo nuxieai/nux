@@ -1,14 +1,7 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId};
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstExprError {
-    pub base: AstExpr,
-    pub expressions: AstArray<*mut AstExpr>,
+    pub expressions: AstSlice<ExprId>,
     pub message_index: u32,
-}
-
-impl crate::rtti::AstNodeClass for AstExprError {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstExprError");
 }

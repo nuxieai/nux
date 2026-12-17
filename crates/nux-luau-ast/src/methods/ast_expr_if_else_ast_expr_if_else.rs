@@ -1,25 +1,15 @@
-use crate::records::ast_expr::AstExpr;
+use crate::arena::ExprId;
 use crate::records::ast_expr_if_else::AstExprIfElse;
-use crate::records::ast_node::AstNode;
-use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstExprIfElse {
-    pub fn new(
-        location: Location,
-        condition: *mut AstExpr,
+    pub const fn new(
+        condition: ExprId,
         has_then: bool,
-        true_expr: *mut AstExpr,
+        true_expr: ExprId,
         has_else: bool,
-        false_expr: *mut AstExpr,
+        false_expr: ExprId,
     ) -> Self {
         Self {
-            base: AstExpr {
-                base: AstNode {
-                    class_index: <Self as AstNodeClass>::CLASS_INDEX,
-                    location,
-                },
-            },
             condition,
             has_then,
             true_expr,
@@ -29,16 +19,13 @@ impl AstExprIfElse {
     }
 }
 
-#[export_name = "luaur_ast_expr_if_else_ast_expr_if_else"]
-pub extern "C" fn ast_expr_if_else_ast_expr_if_else(
-    location: &Location,
-    condition: *mut AstExpr,
+#[allow(non_snake_case)]
+pub const fn ast_expr_if_else_ast_expr_if_else(
+    condition: ExprId,
     has_then: bool,
-    true_expr: *mut AstExpr,
+    true_expr: ExprId,
     has_else: bool,
-    false_expr: *mut AstExpr,
+    false_expr: ExprId,
 ) -> AstExprIfElse {
-    AstExprIfElse::new(
-        *location, condition, has_then, true_expr, has_else, false_expr,
-    )
+    AstExprIfElse::new(condition, has_then, true_expr, has_else, false_expr)
 }

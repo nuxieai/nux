@@ -1,28 +1,30 @@
 use crate::enums::type_constant_folding::Type;
-use crate::functions::escape_and_append::{escape_and_append_bytes, escape_and_append_c_chars};
+use crate::functions::escape_and_append::escape_and_append_bytes;
 use crate::records::compiler::Compiler;
 use alloc::vec::Vec;
-use core::ffi::c_char;
 use nux_luau_ast::records::ast_expr_interp_string::AstExprInterpString;
+use nux_luau_ast::records::location::Location;
 use nux_luau_bytecode::methods::bytecode_builder_get_string_hash::bytecode_builder_get_string_hash_bytes;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_expr_interp_string(
         &mut self,
-        expr: *mut AstExprInterpString,
+        location: Location,
+        expr_ref: &AstExprInterpString,
         target: u8,
         target_temp: bool,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let expr_ref = unsafe { &*expr };
-        let strings = expr_ref.strings.as_slice();
-        let expressions = expr_ref.expressions.as_slice();
+        let arena = self.arena;
+        let strings = arena.string_slices(expr_ref.strings);
+        let expressions = arena.exprs(expr_ref.expressions);
 
         let mut format_capacity: usize = 0;
-        for string in strings {
-            let pcts = string.iter().filter(|&&c| c == b'%' as c_char).count();
+        for &string in strings {
+            let bytes = arena.bytes(string);
+            let pcts = bytes.iter().filter(|&&c| c == b'%').count();
             format_capacity = format_capacity
-                .saturating_add(string.size)
+                .saturating_add(bytes.len())
                 .saturating_add(pcts);
         }
 
@@ -45,8 +47,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         let mut format_string = Vec::with_capacity(format_capacity);
-        for (i, string) in strings.iter().enumerate() {
-            escape_and_append_c_chars(&mut format_string, string.as_slice());
+        for (i, &string) in strings.iter().enumerate() {
+            escape_and_append_bytes(&mut format_string, arena.bytes(string));
             if let Some(&sub_expr) = expressions.get(i) {
                 if let Some(c) = self.constants.find(&sub_expr) {
                     if c.r#type == Type::Type_String {
@@ -67,7 +69,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         if format_string_index < 0 {
             return Err(self.abort_compile(
-                expr_ref.base.base.location,
+                location,
                 format_args!("Exceeded constant limit; simplify the code to compile"),
             ));
         }
@@ -80,10 +82,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             && target_temp
             && u32::from(target) == self.reg_top.saturating_sub(1);
         let base_reg = if target_top {
-            self.alloc_reg(expr as *mut _, reg_count.saturating_sub(1) as u32)?
+            self.alloc_reg_loc(location, reg_count.saturating_sub(1) as u32)?
                 .wrapping_sub(1)
         } else {
-            self.alloc_reg(expr as *mut _, reg_count as u32)?
+            self.alloc_reg_loc(location, reg_count as u32)?
         };
 
         self.emit_load_k(base_reg, format_string_index);
@@ -109,7 +111,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let format_method_index = self.bytecode.add_constant_string_bytes(b"format");
         if format_method_index < 0 {
             return Err(self.abort_compile(
-                expr_ref.base.base.location,
+                location,
                 format_args!("Exceeded constant limit; simplify the code to compile"),
             ));
         }

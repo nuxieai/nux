@@ -1,5 +1,4 @@
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_index_name::AstExprIndexName;
+use crate::arena::ExprId;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::{ParseAbort, Parser};
@@ -10,9 +9,9 @@ impl Parser<'_, '_> {
     fn parse_primary_expr_suffix(
         &mut self,
         start: Position,
-        mut expr: *mut AstExpr,
+        mut expr: ExprId,
         as_statement: bool,
-    ) -> Result<*mut AstExpr, ParseAbort> {
+    ) -> Result<ExprId, ParseAbort> {
         let old_recursion_count = self.recursion_counter;
 
         loop {
@@ -23,23 +22,22 @@ impl Parser<'_, '_> {
 
                 let index = self.parse_index_name("index", &op_position)?;
 
-                expr = self.alloc(AstExprIndexName::new(
+                expr = self.arena.alloc_expr_index_name(
                     Location::new(start, index.location.end),
                     expr,
                     index.name,
                     index.location,
                     op_position,
                     '.' as core::ffi::c_char,
-                )) as *mut AstExpr;
+                );
             } else if current.r#type == Type('[' as i32) {
                 expr = self.parse_index_expr(start, expr)?;
             } else if current.r#type == Type(':' as i32) {
                 expr = self.parse_method_call(start, expr)?;
             } else if current.r#type == Type('(' as i32) {
                 if !as_statement
-                    && unsafe {
-                        (*expr).base.location.end.line != self.lexer.current().location.begin.line
-                    }
+                    && self.arena.expr_location(expr).end.line
+                        != self.lexer.current().location.begin.line
                 {
                     self.report_ambiguous_call_error()?;
                     break;
@@ -54,7 +52,7 @@ impl Parser<'_, '_> {
             } else if current.r#type == Type('<' as i32)
                 && self.lexer.lookahead().r#type == Type('<' as i32)
             {
-                expr = self.parse_explicit_type_instantiation_expr(start, unsafe { &mut *expr })?;
+                expr = self.parse_explicit_type_instantiation_expr(start, expr)?;
             } else {
                 break;
             }
@@ -67,7 +65,7 @@ impl Parser<'_, '_> {
         Ok(expr)
     }
 
-    pub fn parse_primary_expr(&mut self, as_statement: bool) -> Result<*mut AstExpr, ParseAbort> {
+    pub fn parse_primary_expr(&mut self, as_statement: bool) -> Result<ExprId, ParseAbort> {
         let start = self.lexer.current().location.begin;
         let expr = self.parse_prefix_expr()?;
 

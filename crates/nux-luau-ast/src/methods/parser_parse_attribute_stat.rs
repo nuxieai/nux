@@ -1,6 +1,5 @@
 use crate::arena::{AstSlice, AttrId, StatId};
 use crate::enums::type_lexer::Type;
-use crate::records::ast_array::AstArray;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchCstAttrList;
 
@@ -74,7 +73,8 @@ impl Parser<'_, '_> {
                     && p.lexer.names().eq_str(current_name, "declare")
                 {
                     let expr = p.parse_primary_expr(true)?;
-                    p.parse_declaration(&unsafe { (*expr).base.location }, attributes)?
+                    let loc = p.arena.expr_location(expr);
+                    p.parse_declaration(&loc, attributes)?
                 } else {
                     p.parse_attribute_stat_fallthrough_to_error(attributes)?
                 }
@@ -94,7 +94,7 @@ impl Parser<'_, '_> {
 
         self.report_stat_error(
             loc,
-            AstArray::default(),
+            AstSlice::EMPTY,
             AstSlice::EMPTY,
             format_args!(
                 "Expected 'function', 'local function', 'const function', 'declare function' or a function type declaration after attribute, but got {} instead",

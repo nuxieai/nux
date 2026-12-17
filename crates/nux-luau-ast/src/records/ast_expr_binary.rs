@@ -1,13 +1,11 @@
-use crate::records::ast_expr::AstExpr;
+use crate::arena::ExprId;
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[allow(non_camel_case_types)]
 pub struct AstExprBinary {
-    pub base: AstExpr,
     pub op: AstExprBinary_Op,
-    pub left: *mut AstExpr,
-    pub right: *mut AstExpr,
+    pub left: ExprId,
+    pub right: ExprId,
 }
 
 #[repr(u32)]
@@ -33,10 +31,7 @@ pub enum AstExprBinary_Op {
     Op__Count,
 }
 
-impl crate::rtti::AstNodeClass for AstExprBinary {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstExprBinary");
-}
-
+#[allow(non_upper_case_globals)]
 impl AstExprBinary {
     pub const Add: AstExprBinary_Op = AstExprBinary_Op::Add;
     pub const Sub: AstExprBinary_Op = AstExprBinary_Op::Sub;

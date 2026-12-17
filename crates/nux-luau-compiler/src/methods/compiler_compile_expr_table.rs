@@ -1,10 +1,9 @@
 use crate::enums::type_constant_folding::Type;
-use crate::functions::sref_compiler_alt_c::with_ast_array_bytes;
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_expr_constant_string::AstExprConstantString;
+use nux_luau_ast::arena::ExprId;
+use nux_luau_ast::records::ast_expr::AstExprKind;
 use nux_luau_ast::records::ast_expr_table::{AstExprTable, ItemKind};
-use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
-use nux_luau_ast::rtti;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::records::insertion_ordered_map::InsertionOrderedMap;
@@ -12,14 +11,20 @@ use nux_luau_common::records::insertion_ordered_map::InsertionOrderedMap;
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_expr_table(
         &mut self,
-        expr: *mut AstExprTable,
+        expr_id: ExprId,
+        location: Location,
+        expr_ref: &AstExprTable,
         target: u8,
         target_temp: bool,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let expr_ref = unsafe { &*expr };
-        let items = expr_ref.items.as_slice();
+        let arena = self.arena;
+        let items = arena.table_items(expr_ref.items);
         if items.is_empty() {
-            let shape = self.table_shapes.find(&expr).copied().unwrap_or_default();
+            let shape = self
+                .table_shapes
+                .find(&expr_id)
+                .copied()
+                .unwrap_or_default();
             self.bytecode
                 .add_debug_remark(format_args!("allocation: table hash {}", shape.hash_size));
             self.bytecode.emit_abc(
@@ -44,7 +49,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let mut index_size: u32 = 0;
         if array_size == 0 && hash_size > 0 {
             for item in items {
-                LUAU_ASSERT!(!item.key.is_null());
+                LUAU_ASSERT!(item.key.is_some());
                 if let Some(ckey) = self.constants.find(&item.key) {
                     if ckey.r#type == Type::Type_Number {
                         let val = ckey.data.as_number();
@@ -67,7 +72,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let reg = if target_temp {
             target
         } else {
-            self.alloc_reg(expr as *mut _, 1)?
+            self.alloc_reg_loc(location, 1)?
         };
 
         type BcTableShape = nux_luau_bytecode::records::table_shape::TableShape;
@@ -85,18 +90,20 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             for item in items {
                 LUAU_ASSERT!(item.kind == ItemKind::Record);
-                let (key_cid, key_loc) = unsafe {
-                    let ckey = rtti::ast_node_as::<AstExprConstantString>(item.key as *mut _);
-                    LUAU_ASSERT!(!ckey.is_null());
-                    let ckey_ref = &*ckey;
-                    let key_cid = with_ast_array_bytes(ckey_ref.value, |bytes| {
-                        self.bytecode.add_constant_string_bytes(bytes)
-                    });
-                    (key_cid, ckey_ref.base.base.location)
+                let Some(key_node) = arena.expr(item.key) else {
+                    LUAU_ASSERT!(false);
+                    continue;
                 };
+                let AstExprKind::ConstantString(ckey_ref) = key_node.kind else {
+                    LUAU_ASSERT!(false);
+                    continue;
+                };
+                let key_cid = self
+                    .bytecode
+                    .add_constant_string_bytes(arena.bytes(ckey_ref.value));
                 if key_cid < 0 {
                     return Err(self.abort_compile(
-                        key_loc,
+                        key_node.location,
                         format_args!("Exceeded constant limit; simplify the code to compile"),
                     ));
                 }
@@ -129,7 +136,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             let tid = self.bytecode.add_constant_table(&shape);
             if tid < 0 {
                 return Err(self.abort_compile(
-                    expr_ref.base.base.location,
+                    location,
                     format_args!("Exceeded constant limit; simplify the code to compile"),
                 ));
             }
@@ -151,8 +158,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             // Optimization: when the last element is `...`, let SETLIST allocate storage.
             let trailing_varargs = items.last().is_some_and(|last| {
                 last.kind == ItemKind::List
-                    && !unsafe { rtti::ast_node_as::<AstExprVarargs>(last.value as *mut _) }
-                        .is_null()
+                    && matches!(
+                        arena.expr(last.value).map(|n| n.kind),
+                        Some(AstExprKind::Varargs(_))
+                    )
             });
             LUAU_ASSERT!(!trailing_varargs || array_size > 0);
 
@@ -179,7 +188,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         let array_chunk_size = core::cmp::min(16u32, array_size);
-        let array_chunk_reg = self.alloc_reg(expr as *mut _, array_chunk_size)?;
+        let array_chunk_reg = self.alloc_reg_loc(location, array_chunk_size)?;
         let mut array_chunk_current: u32 = 0;
         let mut array_index: u32 = 1;
         let mut mult_ret = false;
@@ -189,16 +198,12 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             let key = item.key;
             let value = item.value;
 
-            if last_key_val.size() > 0 && !key.is_null() {
-                if let Some(key_cid) = unsafe {
-                    rtti::ast_node_as::<AstExprConstantString>(key as *mut _)
-                        .as_ref()
-                        .map(|ckey_ref| {
-                            with_ast_array_bytes(ckey_ref.value, |bytes| {
-                                self.bytecode.add_constant_string_bytes(bytes)
-                            })
-                        })
-                } {
+            if last_key_val.size() > 0 && key.is_some() {
+                if let Some(AstExprKind::ConstantString(ckey_ref)) = arena.expr(key).map(|n| n.kind)
+                {
+                    let key_cid = self
+                        .bytecode
+                        .add_constant_string_bytes(arena.bytes(ckey_ref.value));
                     if let Some(&value_cid) = last_key_val.get(&key_cid) {
                         // do not generate assignments for constants
                         if value_cid >= 0 {
@@ -209,15 +214,14 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
 
             // some key/value pairs don't require compiling the expressions, set up line info here
-            self.set_debug_line_ast_node(value as *mut nux_luau_ast::records::ast_node::AstNode);
+            self.set_debug_line_expr(value);
 
             if self.options.coverage_level >= 2 {
                 self.bytecode.emit_abc(LuauOpcode::LOP_COVERAGE, 0, 0, 0);
             }
 
             // flush array chunk on overflow or before hash keys to maintain insertion order
-            if array_chunk_current > 0
-                && (!key.is_null() || array_chunk_current == array_chunk_size)
+            if array_chunk_current > 0 && (key.is_some() || array_chunk_current == array_chunk_size)
             {
                 self.bytecode.emit_abc(
                     LuauOpcode::LOP_SETLIST,
@@ -230,12 +234,12 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 array_chunk_current = 0;
             }
 
-            if !key.is_null() {
+            if key.is_some() {
                 // items with a key are set via SETTABLE/SETTABLEKS/SETTABLEN
                 let saved_item_reg_top = self.reg_top;
                 let lv = self.compile_l_value_index(reg, key)?;
                 let rv = self.compile_expr_auto(value)?;
-                self.compile_assign(&lv, rv, core::ptr::null_mut())?;
+                self.compile_assign(&lv, rv, ExprId::NONE)?;
                 self.reg_top = saved_item_reg_top;
             } else {
                 // items without a key are set via SETLIST to init large arrays quickly

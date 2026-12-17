@@ -45,6 +45,11 @@ impl Parser<'_, '_> {
         alloc_copy_bytes(self.allocator, self.lexer.names().as_bytes(name))
     }
 
+    #[inline(never)]
+    pub(crate) fn copy_ast_name_bytes_to_arena(&mut self, name: AstName) -> AstSlice<u8> {
+        self.arena.alloc_bytes(self.lexer.names().as_bytes(name))
+    }
+
     /// Applies string escape/newline fixup to `bytes` and copies the decoded
     /// bytes into the parser arena. Reuses `self.scratch_data` for small
     /// literals and uses a short-lived temporary buffer for large literals so

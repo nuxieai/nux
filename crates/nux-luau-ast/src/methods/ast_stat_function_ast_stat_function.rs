@@ -1,17 +1,13 @@
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_function::AstExprFunction;
+use crate::arena::{ExprId, FuncId};
 use crate::records::ast_stat_function::AstStatFunction;
 
 impl AstStatFunction {
-    pub fn new(name: *mut AstExpr, func: *mut AstExprFunction) -> Self {
+    pub const fn new(name: ExprId, func: FuncId) -> Self {
         Self { name, func }
     }
 }
 
 #[allow(non_snake_case)]
-pub fn ast_stat_function_ast_stat_function(
-    name: *mut AstExpr,
-    func: *mut AstExprFunction,
-) -> AstStatFunction {
+pub const fn ast_stat_function_ast_stat_function(name: ExprId, func: FuncId) -> AstStatFunction {
     AstStatFunction::new(name, func)
 }

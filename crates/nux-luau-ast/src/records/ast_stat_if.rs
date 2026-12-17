@@ -1,10 +1,9 @@
-use crate::arena::{BlockId, StatId};
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{BlockId, ExprId, StatId};
 use crate::records::location::Location;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AstStatIf {
-    pub condition: *mut AstExpr,
+    pub condition: ExprId,
     pub thenbody: BlockId,
     pub elsebody: StatId,
     pub then_location: Option<Location>,

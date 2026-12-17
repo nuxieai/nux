@@ -1,23 +1,18 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_interp_string::AstExprInterpString;
-use crate::records::ast_node::AstNode;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchExpr, ScratchPosition, ScratchString, ScratchString2};
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl Parser<'_, '_> {
-    pub fn parse_interp_string(
-        &mut self,
-    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+    pub fn parse_interp_string(&mut self) -> Result<ExprId, crate::records::parser::ParseAbort> {
         let mut guard =
             self.scratch_guard4::<ScratchString, ScratchString2, ScratchPosition, ScratchExpr>();
         let (strings, source_strings, string_positions, expressions) = guard.marks();
         let p = guard.parser();
 
         let start_location = p.lexer.current().location;
-        let mut end_location = start_location;
+        let mut end_location;
 
         loop {
             let current_lexeme = *p.lexer.current();
@@ -37,16 +32,13 @@ impl Parser<'_, '_> {
                 p.scratch_push(string_positions, current_lexeme.location.begin);
             }
 
-            let Some(chars) = p.copy_fixed_string_bytes(bytes, true) else {
+            let Some(chars) = p.copy_fixed_string_bytes_to_arena(bytes, true) else {
                 p.next_lexeme();
-                return Ok(p.report_expr_error(
+                return p.report_expr_error(
                     Location::new(start_location.begin, end_location.end),
-                    AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
+                    AstSlice::EMPTY,
                     format_args!("Interpolated string literal contains malformed escape sequence"),
-                )? as *mut AstExpr);
+                );
             };
             p.next_lexeme();
             p.scratch_push(strings, chars);
@@ -66,14 +58,11 @@ impl Parser<'_, '_> {
                     p.next_lexeme();
                     let err = p.report_expr_error(
                         end_location,
-                        AstArray {
-                            data: core::ptr::null_mut(),
-                            size: 0,
-                        },
+                        AstSlice::EMPTY,
                         format_args!(
                             "Malformed interpolated string, expected expression inside '{{}}'"
                         ),
-                    )? as *mut AstExpr;
+                    )?;
                     p.scratch_push(expressions, err);
                 }
                 crate::records::lexeme::Type::BrokenString => {
@@ -81,12 +70,9 @@ impl Parser<'_, '_> {
                     p.next_lexeme();
                     let err = p.report_expr_error(
                         end_location,
-                        AstArray {
-                            data: core::ptr::null_mut(),
-                            size: 0,
-                        },
+                        AstSlice::EMPTY,
                         format_args!("Malformed interpolated string; did you forget to add a '`'?"),
-                    )? as *mut AstExpr;
+                    )?;
                     p.scratch_push(expressions, err);
                 }
                 _ => {
@@ -105,34 +91,27 @@ impl Parser<'_, '_> {
                 | crate::records::lexeme::Type::InterpStringEnd => {}
                 crate::records::lexeme::Type::BrokenInterpDoubleBrace => {
                     p.next_lexeme();
-                    return Ok(p.report_expr_error(
+                    return p.report_expr_error(
                         end_location,
-                        AstArray {
-                            data: core::ptr::null_mut(),
-                            size: 0,
-                        },
+                        AstSlice::EMPTY,
                         format_args!("Double braces are not permitted within interpolated strings; did you mean '\\{{'?"),
-                    )? as *mut AstExpr);
+                    );
                 }
                 crate::records::lexeme::Type::BrokenString | crate::records::lexeme::Type::Eof => {
                     if p.lexer.current().r#type == crate::records::lexeme::Type::BrokenString {
                         p.next_lexeme();
                     }
-                    let strings_array = p.copy_scratch(strings);
-                    let expressions_array = p.copy_scratch(expressions);
+                    let strings_array = p.copy_scratch_strings(strings);
+                    let expressions_array = p.copy_scratch_exprs(expressions);
                     let prev_end = p.lexer.previous_location().end;
-                    let node = p.alloc(AstExprInterpString::new(
+                    let node = p.arena.alloc_expr_interp_string(
                         Location::new(start_location.begin, prev_end),
                         strings_array,
                         expressions_array,
-                    ));
+                    );
 
                     if p.options.store_cst_data {
-                        p.record_cst_expr_interp_string(
-                            node as *mut AstNode,
-                            source_strings,
-                            string_positions,
-                        );
+                        p.record_cst_expr_interp_string(node, source_strings, string_positions);
                     }
 
                     if let Some(top) = p.lexer.peek_brace_stack_top() {
@@ -155,37 +134,34 @@ impl Parser<'_, '_> {
                         )?;
                     }
 
-                    return Ok(node as *mut AstExpr);
+                    return Ok(node);
                 }
                 _ => {
                     let current_str = p
                         .lexer
                         .current()
                         .to_string(p.lexer.source(), p.lexer.names());
-                    return Ok(p.report_expr_error(
+                    return p.report_expr_error(
                         end_location,
-                        AstArray {
-                            data: core::ptr::null_mut(),
-                            size: 0,
-                        },
+                        AstSlice::EMPTY,
                         format_args!("Malformed interpolated string, got {}", current_str),
-                    )? as *mut AstExpr);
+                    );
                 }
             }
         }
 
-        let strings_array = p.copy_scratch(strings);
-        let expressions_array = p.copy_scratch(expressions);
-        let node = p.alloc(AstExprInterpString::new(
+        let strings_array = p.copy_scratch_strings(strings);
+        let expressions_array = p.copy_scratch_exprs(expressions);
+        let node = p.arena.alloc_expr_interp_string(
             Location::new(start_location.begin, end_location.end),
             strings_array,
             expressions_array,
-        ));
+        );
 
         if p.options.store_cst_data {
-            p.record_cst_expr_interp_string(node as *mut AstNode, source_strings, string_positions);
+            p.record_cst_expr_interp_string(node, source_strings, string_positions);
         }
 
-        Ok(node as *mut AstExpr)
+        Ok(node)
     }
 }

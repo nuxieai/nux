@@ -1,8 +1,7 @@
+use crate::arena::{AstSlice, ExprId};
 use crate::functions::is_constant_literal::is_constant_literal;
 use crate::functions::is_literal_table::is_literal_table;
-use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
-use crate::records::ast_expr::AstExpr;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
@@ -22,7 +21,7 @@ impl Parser<'_, '_> {
         nux_luau_common::LUAU_ASSERT!(open.r#type == Type::AttributeOpen);
         self.next_lexeme();
 
-        let empty: AstArray<*mut AstExpr> = AstArray::default();
+        let empty: AstSlice<ExprId> = AstSlice::EMPTY;
         let mut guard = self.scratch_guard::<ScratchPosition>();
         let comma_positions = guard.mark();
         let p = guard.parser();
@@ -58,18 +57,22 @@ impl Parser<'_, '_> {
                         p.parse_call_list(None, None)?
                     };
 
-                    for arg in args.iter() {
-                        if !is_constant_literal(*arg) && !is_literal_table(*arg) {
-                            p.report(
-                                args_location,
-                                format_args!(
-                                    "Only literals can be passed as arguments for attributes"
-                                ),
-                            )?;
+                    for i in 0..args.len() {
+                        if let Some(&arg) = p.arena.exprs(args).get(i) {
+                            if !is_constant_literal(&p.arena, arg)
+                                && !is_literal_table(&p.arena, arg)
+                            {
+                                p.report(
+                                    args_location,
+                                    format_args!(
+                                        "Only literals can be passed as arguments for attributes"
+                                    ),
+                                )?;
+                            }
                         }
                     }
 
-                    let ty = p.validate_attribute(name_loc, attr_name, attributes, &args)?;
+                    let ty = p.validate_attribute(name_loc, attr_name, attributes, args)?;
                     let attr_id = p.arena.alloc_attr(
                         AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                             Location::new(name_loc.begin, args_location.end),
@@ -88,7 +91,7 @@ impl Parser<'_, '_> {
                     }
                     p.scratch_push(attributes, attr_id);
                 } else {
-                    let ty = p.validate_attribute(name_loc, attr_name, attributes, &empty)?;
+                    let ty = p.validate_attribute(name_loc, attr_name, attributes, empty)?;
                     let attr_id = p.arena.alloc_attr(
                         AstAttr::ast_attr_location_type_item_ast_array_ast_expr_ast_name(
                             name_loc,

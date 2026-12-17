@@ -1,6 +1,5 @@
 use crate::arena::{AstSlice, AttrId, StatId, TableIndexerId, TypePackId};
 use crate::enums::ast_table_access::AstTableAccess;
-use crate::records::ast_array::AstArray;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_name::AstName;
 use crate::records::ast_type_list::AstTypeList;
@@ -27,7 +26,7 @@ impl Parser<'_, '_> {
                 .to_string(self.lexer.source(), self.lexer.names());
             return self.report_stat_error(
                 loc,
-                AstArray::default(),
+                AstSlice::EMPTY,
                 AstSlice::EMPTY,
                 format_args!(
                     "Expected a function type declaration after attribute, but got {} instead",
@@ -88,7 +87,7 @@ impl Parser<'_, '_> {
                 if annotation.is_none() {
                     return p.report_stat_error(
                         Location::new(start.begin, end.end),
-                        AstArray::default(),
+                        AstSlice::EMPTY,
                         AstSlice::EMPTY,
                         format_args!("All declaration parameters must be annotated"),
                     );
@@ -101,7 +100,7 @@ impl Parser<'_, '_> {
             if vararg && vararg_annotation.is_none() {
                 return p.report_stat_error(
                     Location::new(start.begin, end.end),
-                    AstArray::default(),
+                    AstSlice::EMPTY,
                     AstSlice::EMPTY,
                     format_args!("All declaration parameters must be annotated"),
                 );
@@ -163,7 +162,7 @@ impl Parser<'_, '_> {
                     let got_str = self.lexer.names().as_str_lossy(got).into_owned();
                     return self.report_stat_error(
                         self.lexer.current().location,
-                        AstArray::default(),
+                        AstSlice::EMPTY,
                         AstSlice::EMPTY,
                         format_args!(
                             "Expected `type` keyword after `extern`, but got {} instead",
@@ -229,7 +228,7 @@ impl Parser<'_, '_> {
                             .to_string(p.lexer.source(), p.lexer.names());
                         return p.report_stat_error(
                             loc,
-                            AstArray::default(),
+                            AstSlice::EMPTY,
                             AstSlice::EMPTY,
                             format_args!(
                                 "Expected a method type declaration after attribute, but got {} instead",
@@ -386,7 +385,7 @@ impl Parser<'_, '_> {
         } else {
             return self.report_stat_error(
                 *start,
-                AstArray::default(),
+                AstSlice::EMPTY,
                 AstSlice::EMPTY,
                 format_args!(
                     "declare must be followed by an identifier, 'function', or 'extern type'"

@@ -11,9 +11,9 @@ use crate::type_aliases::library_member_constant_callback::LibraryMemberConstant
 use crate::type_aliases::local_constant_change_log::LocalConstantChangeLog;
 use alloc::string::String;
 use alloc::vec::Vec;
-use nux_luau_ast::arena::{AstArena, LocalId};
-use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_expr_call::AstExprCall;
+use nux_luau_ast::arena::{AstArena, ExprId, FuncId, LocalId};
+use nux_luau_ast::records::ast_expr::{AstExprKind, AstExprNode};
+use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
@@ -24,12 +24,12 @@ use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 #[derive(Debug)]
 pub(crate) struct ConstantVisitor<'a, 'pool> {
-    pub(crate) arena: &'a AstArena,
-    pub(crate) constants: &'a mut DenseHashMap<*mut AstExpr, Constant>,
+    pub(crate) arena: &'pool AstArena,
+    pub(crate) constants: &'a mut DenseHashMap<ExprId, Constant>,
     pub(crate) variables: &'a mut DenseHashMap<LocalId, Variable>,
     pub(crate) locals: &'a mut DenseHashMap<LocalId, Constant>,
     pub(crate) const_strings: &'a mut ConstStringPool<'pool>,
-    pub(crate) builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
+    pub(crate) builtins: Option<&'a DenseHashMap<ExprId, i32>>,
     pub(crate) fold_library_k: &'a DenseHashSet<AstName>,
     pub(crate) vector_double_precision: bool,
     pub(crate) library_member_constant_cb: LibraryMemberConstantCallback,
@@ -48,12 +48,12 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::self_named_constructors)]
     pub(crate) fn constant_visitor(
-        arena: &'a AstArena,
-        constants: &'a mut DenseHashMap<*mut AstExpr, Constant>,
+        arena: &'pool AstArena,
+        constants: &'a mut DenseHashMap<ExprId, Constant>,
         variables: &'a mut DenseHashMap<LocalId, Variable>,
         locals: &'a mut DenseHashMap<LocalId, Constant>,
         const_strings: &'a mut ConstStringPool<'pool>,
-        builtins: Option<&'a DenseHashMap<*mut AstExprCall, i32>>,
+        builtins: Option<&'a DenseHashMap<ExprId, i32>>,
         fold_library_k: &'a DenseHashSet<AstName>,
         vector_double_precision: bool,
         library_member_constant_cb: LibraryMemberConstantCallback,
@@ -88,435 +88,364 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
         }
     }
 
-    fn analyze(&mut self, node: *mut AstExpr) -> Constant {
+    fn analyze(&mut self, node: ExprId) -> Constant {
         let mut result = Constant::default();
-        if node.is_null() || self.error.is_some() {
+        if node.is_none() || self.error.is_some() {
             return result;
         }
-        let ast_node = node as *mut AstNode;
+        let arena = self.arena;
+        let Some(expr_node) = arena.expr(node) else {
+            nux_luau_common::LUAU_ASSERT!(false, "Unknown expression id");
+            return result;
+        };
 
-        if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_group::AstExprGroup>(
-                ast_node,
-            )
-            .as_ref()
-        } {
-            result = self.analyze(expr.expr);
-        } else if nux_luau_ast::rtti::ast_node_is::<
-            nux_luau_ast::records::ast_expr_constant_nil::AstExprConstantNil,
-        >(ast_node)
-        {
-            result.r#type = Type::Type_Nil;
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_constant_bool::AstExprConstantBool,
-            >(ast_node)
-            .as_ref()
-        } {
-            result.r#type = Type::Type_Boolean;
-            result.data = ConstantData::Boolean(expr.value);
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_constant_number::AstExprConstantNumber,
-            >(ast_node)
-            .as_ref()
-        } {
-            result.r#type = Type::Type_Number;
-            result.data = ConstantData::Number(expr.value);
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_constant_integer::AstExprConstantInteger,
-            >(ast_node)
-            .as_ref()
-        } {
-            result.r#type = Type::Type_Integer;
-            result.data = ConstantData::Integer64(expr.value);
-        } else if let Some(bytes) = unsafe {
-            // SAFETY: `ConstantVisitor` and `fold_constants` are crate-private
-            // and only invoked during `compile_or_throw_inner`, where the
-            // parser's AST arena outlives `Compiler::const_strings` (`'pool`).
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_constant_string::AstExprConstantString,
-            >(ast_node)
-            .as_ref()
-            .map(|expr| {
-                if expr.value.is_empty() || expr.value.data.is_null() {
-                    &[][..]
-                } else {
-                    core::slice::from_raw_parts::<'pool, u8>(
-                        expr.value.data.cast::<u8>(),
-                        expr.value.size,
-                    )
-                }
-            })
-        } {
-            // Reuse the existing entry when re-folding an unrolled loop or
-            // inlined body instead of appending a duplicate borrowed slice.
-            if let Some(&existing) = self.constants.find(&node) {
-                if existing.r#type == Type::Type_String {
-                    result = existing;
-                }
+        match expr_node.kind {
+            AstExprKind::Group(expr) => {
+                result = self.analyze(expr.expr);
             }
-            if result.r#type == Type::Type_Unknown {
-                if let Some(id) = self.const_strings.push_borrowed(bytes) {
-                    result.r#type = Type::Type_String;
-                    result.data = ConstantData::String(id);
-                }
+            AstExprKind::ConstantNil(_) => {
+                result.r#type = Type::Type_Nil;
             }
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_local::AstExprLocal>(
-                ast_node,
-            )
-            .as_ref()
-        } {
-            if let Some(l) = self.locals.find(&expr.local) {
-                result = *l;
-            } else if let Some(l) = self.table_locals.find(&expr.local) {
-                result = *l;
+            AstExprKind::ConstantBool(expr) => {
+                result.r#type = Type::Type_Boolean;
+                result.data = ConstantData::Boolean(expr.value);
             }
-        } else if nux_luau_ast::rtti::ast_node_is::<
-            nux_luau_ast::records::ast_expr_global::AstExprGlobal,
-        >(ast_node)
-            || nux_luau_ast::rtti::ast_node_is::<
-                nux_luau_ast::records::ast_expr_varargs::AstExprVarargs,
-            >(ast_node)
-        {
-            // nope
-        } else if let Some(expr) =
-            unsafe { nux_luau_ast::rtti::ast_node_as::<AstExprCall>(ast_node).as_ref() }
-        {
-            self.analyze(expr.func);
-
-            let expr_ptr = expr as *const AstExprCall as *mut AstExprCall;
-            let bfid = self.builtins.and_then(|b| b.find(&expr_ptr).copied());
-            let args = expr.args.as_slice();
-
-            if let Some(bfid_val) = bfid.filter(|&v| v != 0) {
-                let offset = self.builtin_args.len();
-                let mut can_fold = true;
-
-                self.builtin_args.reserve(args.len());
-
-                for &arg in args {
-                    let ac = self.analyze(arg);
-
-                    if ac.r#type == Type::Type_Unknown || ac.r#type == Type::Type_Table {
-                        can_fold = false;
-                    } else {
-                        self.builtin_args.push(ac);
+            AstExprKind::ConstantNumber(expr) => {
+                result.r#type = Type::Type_Number;
+                result.data = ConstantData::Number(expr.value);
+            }
+            AstExprKind::ConstantInteger(expr) => {
+                result.r#type = Type::Type_Integer;
+                result.data = ConstantData::Integer64(expr.value);
+            }
+            AstExprKind::ConstantString(expr) => {
+                let bytes = arena.bytes(expr.value);
+                // Reuse the existing entry when re-folding an unrolled loop or
+                // inlined body instead of appending a duplicate borrowed slice.
+                if let Some(&existing) = self.constants.find(&node) {
+                    if existing.r#type == Type::Type_String {
+                        result = existing;
                     }
                 }
+                if result.r#type == Type::Type_Unknown {
+                    if let Some(id) = self.const_strings.push_borrowed(bytes) {
+                        result.r#type = Type::Type_String;
+                        result.data = ConstantData::String(id);
+                    }
+                }
+            }
+            AstExprKind::Local(expr) => {
+                if let Some(l) = self.locals.find(&expr.local) {
+                    result = *l;
+                } else if let Some(l) = self.table_locals.find(&expr.local) {
+                    result = *l;
+                }
+            }
+            AstExprKind::Global(_) | AstExprKind::Varargs(_) => {
+                // nope
+            }
+            AstExprKind::Call(call_id) => {
+                let Some(expr) = arena.expr_call(call_id) else {
+                    return result;
+                };
+                self.analyze(expr.func);
 
-                if can_fold {
-                    nux_luau_common::LUAU_ASSERT!(
-                        self.builtin_args.len() == offset.saturating_add(args.len())
-                    );
-                    if let Some(arg_slice) = self.builtin_args.get(offset..) {
-                        result = crate::functions::fold_builtin::fold_builtin(
-                            self.const_strings,
-                            bfid_val,
-                            arg_slice,
-                            self.vector_double_precision,
+                let bfid = self.builtins.and_then(|b| b.find(&node).copied());
+                let args = arena.exprs(expr.args);
+
+                if let Some(bfid_val) = bfid.filter(|&v| v != 0) {
+                    let offset = self.builtin_args.len();
+                    let mut can_fold = true;
+
+                    self.builtin_args.reserve(args.len());
+
+                    for &arg in args {
+                        let ac = self.analyze(arg);
+
+                        if ac.r#type == Type::Type_Unknown || ac.r#type == Type::Type_Table {
+                            can_fold = false;
+                        } else {
+                            self.builtin_args.push(ac);
+                        }
+                    }
+
+                    if can_fold {
+                        nux_luau_common::LUAU_ASSERT!(
+                            self.builtin_args.len() == offset.saturating_add(args.len())
                         );
-                    }
-                }
-
-                self.builtin_args.resize(offset, Constant::default());
-            } else {
-                for &arg in args {
-                    self.analyze(arg);
-                }
-            }
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_index_name::AstExprIndexName,
-            >(ast_node)
-            .as_ref()
-        } {
-            let value = self.analyze(expr.expr);
-            if value.r#type == Type::Type_Table {
-                let table_index = value.data.as_table();
-                nux_luau_common::LUAU_ASSERT!(table_index < self.constant_tables.len());
-                if let Some(props) = self.constant_tables.get(table_index) {
-                    if let Some(prop) = props.find(&expr.index) {
-                        result = *prop;
-                    }
-                }
-            } else if value.r#type == Type::Type_Vectorf {
-                let [vx, vy, vz, _] = value.data.as_vectorf();
-                match self.string_table.as_bytes(expr.index) {
-                    b"x" | b"X" => {
-                        result.r#type = Type::Type_Number;
-                        result.data = ConstantData::Number(vx as f64);
-                    }
-                    b"y" | b"Y" => {
-                        result.r#type = Type::Type_Number;
-                        result.data = ConstantData::Number(vy as f64);
-                    }
-                    b"z" | b"Z" => {
-                        result.r#type = Type::Type_Number;
-                        result.data = ConstantData::Number(vz as f64);
-                    }
-                    _ => {}
-                }
-
-                // Do not handle 'w' component because it isn't known if the runtime will be configured in 3-wide or 4-wide mode
-                // In 3-wide, access to 'w' will call unspecified metamethod or fail
-            } else if value.r#type == Type::Type_Vectord {
-                let [vx, vy, vz, _] = value.data.as_vectord();
-                match self.string_table.as_bytes(expr.index) {
-                    b"x" | b"X" => {
-                        result.r#type = Type::Type_Number;
-                        result.data = ConstantData::Number(vx);
-                    }
-                    b"y" | b"Y" => {
-                        result.r#type = Type::Type_Number;
-                        result.data = ConstantData::Number(vy);
-                    }
-                    b"z" | b"Z" => {
-                        result.r#type = Type::Type_Number;
-                        result.data = ConstantData::Number(vz);
-                    }
-                    _ => {}
-                }
-
-                // Do not handle 'w' component because it isn't known if the runtime will be configured in 3-wide or 4-wide mode
-                // In 3-wide, access to 'w' will call unspecified metamethod or fail
-            } else if !self.fold_library_k.empty() {
-                if let Some(eg) = unsafe {
-                    nux_luau_ast::rtti::ast_node_as::<
-                        nux_luau_ast::records::ast_expr_global::AstExprGlobal,
-                    >(expr.expr as *mut AstNode)
-                    .as_ref()
-                } {
-                    if self.fold_library_k.contains(&eg.name) {
-                        if self.string_table.eq_str(eg.name, "math") {
-                            result = crate::functions::fold_builtin_math::fold_builtin_math(
-                                self.string_table,
-                                expr.index,
+                        if let Some(arg_slice) = self.builtin_args.get(offset..) {
+                            result = crate::functions::fold_builtin::fold_builtin(
+                                self.const_strings,
+                                bfid_val,
+                                arg_slice,
+                                self.vector_double_precision,
                             );
                         }
+                    }
 
-                        if let Some(cb) = self.library_member_constant_cb {
-                            if result.r#type == Type::Type_Unknown {
-                                let mut slot = CompileConstantSlot {
-                                    constant: result,
-                                    const_strings: self.const_strings,
-                                };
-                                let constant_ptr = (&mut slot
-                                    as *mut CompileConstantSlot<'_, 'pool>)
-                                    .cast::<crate::type_aliases::compile_constant::CompileConstant>(
-                                    );
-                                with_c_str_bytes(self.string_table.as_bytes(eg.name), |lib_ptr| {
+                    self.builtin_args.resize(offset, Constant::default());
+                } else {
+                    for &arg in args {
+                        self.analyze(arg);
+                    }
+                }
+            }
+            AstExprKind::IndexName(idx_id) => {
+                let Some(expr) = arena.expr_index_name(idx_id) else {
+                    return result;
+                };
+                let value = self.analyze(expr.expr);
+                if value.r#type == Type::Type_Table {
+                    let table_index = value.data.as_table();
+                    nux_luau_common::LUAU_ASSERT!(table_index < self.constant_tables.len());
+                    if let Some(props) = self.constant_tables.get(table_index) {
+                        if let Some(prop) = props.find(&expr.index) {
+                            result = *prop;
+                        }
+                    }
+                } else if value.r#type == Type::Type_Vectorf {
+                    let [vx, vy, vz, _] = value.data.as_vectorf();
+                    match self.string_table.as_bytes(expr.index) {
+                        b"x" | b"X" => {
+                            result.r#type = Type::Type_Number;
+                            result.data = ConstantData::Number(vx as f64);
+                        }
+                        b"y" | b"Y" => {
+                            result.r#type = Type::Type_Number;
+                            result.data = ConstantData::Number(vy as f64);
+                        }
+                        b"z" | b"Z" => {
+                            result.r#type = Type::Type_Number;
+                            result.data = ConstantData::Number(vz as f64);
+                        }
+                        _ => {}
+                    }
+
+                    // Do not handle 'w' component because it isn't known if the runtime will be configured in 3-wide or 4-wide mode
+                    // In 3-wide, access to 'w' will call unspecified metamethod or fail
+                } else if value.r#type == Type::Type_Vectord {
+                    let [vx, vy, vz, _] = value.data.as_vectord();
+                    match self.string_table.as_bytes(expr.index) {
+                        b"x" | b"X" => {
+                            result.r#type = Type::Type_Number;
+                            result.data = ConstantData::Number(vx);
+                        }
+                        b"y" | b"Y" => {
+                            result.r#type = Type::Type_Number;
+                            result.data = ConstantData::Number(vy);
+                        }
+                        b"z" | b"Z" => {
+                            result.r#type = Type::Type_Number;
+                            result.data = ConstantData::Number(vz);
+                        }
+                        _ => {}
+                    }
+
+                    // Do not handle 'w' component because it isn't known if the runtime will be configured in 3-wide or 4-wide mode
+                    // In 3-wide, access to 'w' will call unspecified metamethod or fail
+                } else if !self.fold_library_k.empty() {
+                    if let Some(AstExprKind::Global(eg)) = arena.expr(expr.expr).map(|n| n.kind) {
+                        if self.fold_library_k.contains(&eg.name) {
+                            if self.string_table.eq_str(eg.name, "math") {
+                                result = crate::functions::fold_builtin_math::fold_builtin_math(
+                                    self.string_table,
+                                    expr.index,
+                                );
+                            }
+
+                            if let Some(cb) = self.library_member_constant_cb {
+                                if result.r#type == Type::Type_Unknown {
+                                    let mut slot = CompileConstantSlot {
+                                        constant: result,
+                                        const_strings: self.const_strings,
+                                    };
+                                    let constant_ptr = (&mut slot
+                                        as *mut CompileConstantSlot<'_, 'pool>)
+                                        .cast::<crate::type_aliases::compile_constant::CompileConstant>(
+                                        );
                                     with_c_str_bytes(
-                                        self.string_table.as_bytes(expr.index),
-                                        |mem_ptr| unsafe { cb(lib_ptr, mem_ptr, constant_ptr) },
+                                        self.string_table.as_bytes(eg.name),
+                                        |lib_ptr| {
+                                            with_c_str_bytes(
+                                                self.string_table.as_bytes(expr.index),
+                                                |mem_ptr| unsafe {
+                                                    cb(lib_ptr, mem_ptr, constant_ptr)
+                                                },
+                                            );
+                                        },
                                     );
-                                });
-                                result = slot.constant;
+                                    result = slot.constant;
 
-                                if matches!(result.data, ConstantData::StringLengthOverflow) {
-                                    self.error.get_or_insert_with(|| {
-                                        CompileError::new(
-                                            Location::default(),
-                                            String::from(
-                                                "Exceeded custom string constant length limit",
-                                            ),
-                                        )
-                                    });
-                                    result = Constant::default();
-                                } else if self.vector_double_precision
-                                    && result.r#type == Type::Type_Vectorf
-                                {
-                                    let [v0, v1, v2, v3] = result.data.as_vectorf();
-                                    result.r#type = Type::Type_Vectord;
-                                    result.data = ConstantData::Vectord([
-                                        v0 as f64, v1 as f64, v2 as f64, v3 as f64,
-                                    ]);
-                                } else if !self.vector_double_precision
-                                    && result.r#type == Type::Type_Vectord
-                                {
-                                    let [v0, v1, v2, v3] = result.data.as_vectord();
-                                    result.r#type = Type::Type_Vectorf;
-                                    result.data = ConstantData::Vectorf([
-                                        v0 as f32, v1 as f32, v2 as f32, v3 as f32,
-                                    ]);
+                                    if matches!(result.data, ConstantData::StringLengthOverflow) {
+                                        self.error.get_or_insert_with(|| {
+                                            CompileError::new(
+                                                Location::default(),
+                                                String::from(
+                                                    "Exceeded custom string constant length limit",
+                                                ),
+                                            )
+                                        });
+                                        result = Constant::default();
+                                    } else if self.vector_double_precision
+                                        && result.r#type == Type::Type_Vectorf
+                                    {
+                                        let [v0, v1, v2, v3] = result.data.as_vectorf();
+                                        result.r#type = Type::Type_Vectord;
+                                        result.data = ConstantData::Vectord([
+                                            v0 as f64, v1 as f64, v2 as f64, v3 as f64,
+                                        ]);
+                                    } else if !self.vector_double_precision
+                                        && result.r#type == Type::Type_Vectord
+                                    {
+                                        let [v0, v1, v2, v3] = result.data.as_vectord();
+                                        result.r#type = Type::Type_Vectorf;
+                                        result.data = ConstantData::Vectorf([
+                                            v0 as f32, v1 as f32, v2 as f32, v3 as f32,
+                                        ]);
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_index_expr::AstExprIndexExpr,
-            >(ast_node)
-            .as_ref()
-        } {
-            let index_val = self.analyze(expr.index);
-            let table_val = self.analyze(expr.expr);
+            AstExprKind::IndexExpr(expr) => {
+                let index_val = self.analyze(expr.index);
+                let table_val = self.analyze(expr.expr);
 
-            if table_val.r#type == Type::Type_Table && index_val.r#type == Type::Type_String {
-                let table_index = table_val.data.as_table();
-                nux_luau_common::LUAU_ASSERT!(table_index < self.constant_tables.len());
-                let index_bytes = self.const_strings.get(index_val.as_const_str());
-                if !index_bytes.is_empty() {
-                    if let Some(props) = self.constant_tables.get(table_index) {
-                        let index_name = self.string_table.get_or_add_bytes(index_bytes);
-                        if let Some(prop) = props.find(&index_name) {
-                            result = *prop;
+                if table_val.r#type == Type::Type_Table && index_val.r#type == Type::Type_String {
+                    let table_index = table_val.data.as_table();
+                    nux_luau_common::LUAU_ASSERT!(table_index < self.constant_tables.len());
+                    let index_bytes = self.const_strings.get(index_val.as_const_str());
+                    if !index_bytes.is_empty() {
+                        if let Some(props) = self.constant_tables.get(table_index) {
+                            let index_name = self.string_table.get_or_add_bytes(index_bytes);
+                            if let Some(prop) = props.find(&index_name) {
+                                result = *prop;
+                            }
                         }
                     }
                 }
             }
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_function::AstExprFunction,
-            >(ast_node)
-            .as_ref()
-        } {
-            let arena = self.arena;
-            nux_luau_ast::visit::ast_stat_block_visit(
-                arena,
-                expr.body,
-                self as &mut dyn AstVisitor,
-            );
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_table::AstExprTable>(
-                ast_node,
-            )
-            .as_ref()
-        } {
-            let mut props = DenseHashMap::new(AstName::new());
-            let items = expr.items.as_slice();
-            for item in items {
-                let value_val = self.analyze(item.value);
-                if self.error.is_some() {
-                    return Constant::default();
+            AstExprKind::Function(func_id) => {
+                if let Some(func) = arena.func(func_id) {
+                    nux_luau_ast::visit::ast_stat_block_visit(
+                        arena,
+                        func.body,
+                        self as &mut dyn AstVisitor,
+                    );
                 }
-
-                if !item.key.is_null() {
-                    let key_val = self.analyze(item.key);
+            }
+            AstExprKind::Table(expr) => {
+                let mut props = DenseHashMap::new(AstName::new());
+                let items = arena.table_items(expr.items);
+                for item in items {
+                    let value_val = self.analyze(item.value);
                     if self.error.is_some() {
                         return Constant::default();
                     }
 
-                    if key_val.r#type == Type::Type_String
-                        && value_val.r#type != Type::Type_Unknown
-                        && value_val.r#type != Type::Type_Table
-                    {
-                        let key_bytes = self.const_strings.get(key_val.as_const_str());
-                        if !key_bytes.is_empty() {
-                            let const_key = self.string_table.get_or_add_bytes(key_bytes);
-                            props.try_insert(const_key, value_val);
+                    if item.key.is_some() {
+                        let key_val = self.analyze(item.key);
+                        if self.error.is_some() {
+                            return Constant::default();
+                        }
+
+                        if key_val.r#type == Type::Type_String
+                            && value_val.r#type != Type::Type_Unknown
+                            && value_val.r#type != Type::Type_Table
+                        {
+                            let key_bytes = self.const_strings.get(key_val.as_const_str());
+                            if !key_bytes.is_empty() {
+                                let const_key = self.string_table.get_or_add_bytes(key_bytes);
+                                props.try_insert(const_key, value_val);
+                            }
                         }
                     }
                 }
-            }
 
-            if props.size() == items.len() {
-                result.r#type = Type::Type_Table;
-                result.data = ConstantData::Table(self.constant_tables.len());
-                self.constant_tables.push(props);
-            }
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_unary::AstExprUnary>(
-                ast_node,
-            )
-            .as_ref()
-        } {
-            let arg = self.analyze(expr.expr);
-
-            if arg.r#type != Type::Type_Unknown {
-                crate::functions::fold_unary::fold_unary(&mut result, expr.op, &arg);
-            }
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_binary::AstExprBinary>(
-                ast_node,
-            )
-            .as_ref()
-        } {
-            let la = self.analyze(expr.left);
-            let ra = self.analyze(expr.right);
-            if self.error.is_some() {
-                return Constant::default();
-            }
-
-            if la.r#type != Type::Type_Unknown {
-                crate::functions::fold_binary::fold_binary(
-                    &mut result,
-                    expr.op,
-                    &la,
-                    &ra,
-                    self.const_strings,
-                );
-            }
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion,
-            >(ast_node)
-            .as_ref()
-        } {
-            result = self.analyze(expr.expr);
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<nux_luau_ast::records::ast_expr_if_else::AstExprIfElse>(
-                ast_node,
-            )
-            .as_ref()
-        } {
-            let cond = self.analyze(expr.condition);
-            let true_expr = self.analyze(expr.true_expr);
-            let false_expr = self.analyze(expr.false_expr);
-            if self.error.is_some() {
-                return Constant::default();
-            }
-
-            if cond.r#type != Type::Type_Unknown {
-                result = if cond.is_truthful() {
-                    true_expr
-                } else {
-                    false_expr
-                };
-            }
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_interp_string::AstExprInterpString,
-            >(ast_node)
-            .as_ref()
-        } {
-            // C++ analyzes EVERY sub-expression (no early break) so that constants
-            // are recorded for all of them — including local references nested in
-            // later, non-constant interpolations. A `break` here left those refs
-            // unfolded; a constant local whose declaration is then elided
-            // (areLocalsRedundant) would reach compile_expr with no register and
-            // trip the upvalue assert.
-            let mut only_constant_sub_expr = true;
-            for &sub in expr.expressions.as_slice() {
-                if self.analyze(sub).r#type != Type::Type_String {
-                    only_constant_sub_expr = false;
+                if props.size() == items.len() {
+                    result.r#type = Type::Type_Table;
+                    result.data = ConstantData::Table(self.constant_tables.len());
+                    self.constant_tables.push(props);
                 }
+            }
+            AstExprKind::Unary(expr) => {
+                let arg = self.analyze(expr.expr);
+
+                if arg.r#type != Type::Type_Unknown {
+                    crate::functions::fold_unary::fold_unary(&mut result, expr.op, &arg);
+                }
+            }
+            AstExprKind::Binary(expr) => {
+                let la = self.analyze(expr.left);
+                let ra = self.analyze(expr.right);
                 if self.error.is_some() {
                     return Constant::default();
                 }
-            }
 
-            if only_constant_sub_expr {
-                crate::functions::fold_interp_string::fold_interp_string(
-                    &mut result,
-                    expr,
-                    self.constants,
-                    self.const_strings,
-                );
+                if la.r#type != Type::Type_Unknown {
+                    crate::functions::fold_binary::fold_binary(
+                        &mut result,
+                        expr.op,
+                        &la,
+                        &ra,
+                        self.const_strings,
+                    );
+                }
             }
-        } else if let Some(expr) = unsafe {
-            nux_luau_ast::rtti::ast_node_as::<
-                nux_luau_ast::records::ast_expr_instantiate::AstExprInstantiate,
-            >(ast_node)
-            .as_ref()
-        } {
-            result = self.analyze(expr.expr);
-        } else {
-            nux_luau_common::LUAU_ASSERT!(false, "Unknown expression type");
+            AstExprKind::TypeAssertion(expr) => {
+                result = self.analyze(expr.expr);
+            }
+            AstExprKind::IfElse(expr) => {
+                let cond = self.analyze(expr.condition);
+                let true_expr = self.analyze(expr.true_expr);
+                let false_expr = self.analyze(expr.false_expr);
+                if self.error.is_some() {
+                    return Constant::default();
+                }
+
+                if cond.r#type != Type::Type_Unknown {
+                    result = if cond.is_truthful() {
+                        true_expr
+                    } else {
+                        false_expr
+                    };
+                }
+            }
+            AstExprKind::InterpString(expr) => {
+                // C++ analyzes EVERY sub-expression (no early break) so that constants
+                // are recorded for all of them — including local references nested in
+                // later, non-constant interpolations. A `break` here left those refs
+                // unfolded; a constant local whose declaration is then elided
+                // (areLocalsRedundant) would reach compile_expr with no register and
+                // trip the upvalue assert.
+                let mut only_constant_sub_expr = true;
+                for &sub in arena.exprs(expr.expressions) {
+                    if self.analyze(sub).r#type != Type::Type_String {
+                        only_constant_sub_expr = false;
+                    }
+                    if self.error.is_some() {
+                        return Constant::default();
+                    }
+                }
+
+                if only_constant_sub_expr {
+                    crate::functions::fold_interp_string::fold_interp_string(
+                        arena,
+                        &mut result,
+                        &expr,
+                        self.constants,
+                        self.const_strings,
+                    );
+                }
+            }
+            AstExprKind::Instantiate(expr) => {
+                result = self.analyze(expr.expr);
+            }
+            AstExprKind::Error(_) => {
+                nux_luau_common::LUAU_ASSERT!(false, "Unknown expression type");
+            }
         }
 
         if self.error.is_some() {
@@ -527,7 +456,7 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
         result
     }
 
-    fn record_expr_constant(&mut self, key: *mut AstExpr, value: Constant) {
+    fn record_expr_constant(&mut self, key: ExprId, value: Constant) {
         if value.r#type == Type::Type_Table {
             // Table constants are recorded in a separate map
         } else if value.r#type != Type::Type_Unknown {
@@ -557,7 +486,7 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
         }
     }
 
-    fn log_expr_change(&mut self, key: *mut AstExpr, existing: Option<Constant>) {
+    fn log_expr_change(&mut self, key: ExprId, existing: Option<Constant>) {
         if let Some(log) = self.expr_change_log.as_deref_mut() {
             let old = existing
                 .or_else(|| self.constants.find(&key).copied())
@@ -611,8 +540,9 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
         if self.error.is_some() {
             return false;
         }
-        let vars = self.arena.locals(node.vars);
-        let values = node.values.as_slice();
+        let arena = self.arena;
+        let vars = arena.locals(node.vars);
+        let values = arena.exprs(node.values);
 
         for (&local, &rhs) in vars.iter().zip(values.iter()) {
             let arg = self.analyze(rhs);
@@ -634,10 +564,10 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
 
         if vars.len() > values.len() {
             let mult_ret = values.last().copied().is_some_and(|l| {
-                nux_luau_ast::rtti::ast_node_is::<AstExprCall>(l as *mut AstNode)
-                    || nux_luau_ast::rtti::ast_node_is::<
-                        nux_luau_ast::records::ast_expr_varargs::AstExprVarargs,
-                    >(l as *mut AstNode)
+                matches!(
+                    arena.expr(l).map(|n| n.kind),
+                    Some(AstExprKind::Call(_) | AstExprKind::Varargs(_))
+                )
             });
 
             if !mult_ret {
@@ -662,20 +592,6 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
     }
 }
 
-macro_rules! constant_visitor_expr_hooks {
-    ($($method:ident => $ty:path),* $(,)?) => {
-        $(
-            fn $method(&mut self, node: &$ty) -> bool {
-                // Concrete-node reference retains provenance over the full concrete
-                // `AstExpr*` struct (unlike `&node.base` in `visit_expr`), so
-                // `analyze`'s read-only RTTI downcasts stay within provenance bounds.
-                self.analyze(core::ptr::from_ref(node) as *mut AstExpr);
-                false
-            }
-        )*
-    };
-}
-
 impl AstVisitor for ConstantVisitor<'_, '_> {
     fn visit_node(&mut self, _node: &AstNode) -> bool {
         self.error.is_none()
@@ -685,29 +601,30 @@ impl AstVisitor for ConstantVisitor<'_, '_> {
         self.error.is_none()
     }
 
-    constant_visitor_expr_hooks!(
-        visit_expr_group => nux_luau_ast::records::ast_expr_group::AstExprGroup,
-        visit_expr_constant_nil => nux_luau_ast::records::ast_expr_constant_nil::AstExprConstantNil,
-        visit_expr_constant_bool => nux_luau_ast::records::ast_expr_constant_bool::AstExprConstantBool,
-        visit_expr_constant_number => nux_luau_ast::records::ast_expr_constant_number::AstExprConstantNumber,
-        visit_expr_constant_integer => nux_luau_ast::records::ast_expr_constant_integer::AstExprConstantInteger,
-        visit_expr_constant_string => nux_luau_ast::records::ast_expr_constant_string::AstExprConstantString,
-        visit_expr_local => nux_luau_ast::records::ast_expr_local::AstExprLocal,
-        visit_expr_global => nux_luau_ast::records::ast_expr_global::AstExprGlobal,
-        visit_expr_varargs => nux_luau_ast::records::ast_expr_varargs::AstExprVarargs,
-        visit_expr_call => AstExprCall,
-        visit_expr_index_name => nux_luau_ast::records::ast_expr_index_name::AstExprIndexName,
-        visit_expr_index_expr => nux_luau_ast::records::ast_expr_index_expr::AstExprIndexExpr,
-        visit_expr_function => nux_luau_ast::records::ast_expr_function::AstExprFunction,
-        visit_expr_table => nux_luau_ast::records::ast_expr_table::AstExprTable,
-        visit_expr_unary => nux_luau_ast::records::ast_expr_unary::AstExprUnary,
-        visit_expr_binary => nux_luau_ast::records::ast_expr_binary::AstExprBinary,
-        visit_expr_type_assertion => nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion,
-        visit_expr_if_else => nux_luau_ast::records::ast_expr_if_else::AstExprIfElse,
-        visit_expr_interp_string => nux_luau_ast::records::ast_expr_interp_string::AstExprInterpString,
-        visit_expr_instantiate => nux_luau_ast::records::ast_expr_instantiate::AstExprInstantiate,
-        visit_expr_error => nux_luau_ast::records::ast_expr_error::AstExprError,
-    );
+    fn visit_expr(&mut self, id: ExprId, _node: &AstExprNode) -> bool {
+        if self.error.is_none() && id.is_some() {
+            self.analyze(id);
+        }
+        false
+    }
+
+    fn visit_expr_function(
+        &mut self,
+        id: ExprId,
+        _func_id: FuncId,
+        _node: &AstExprNode,
+        func: &AstExprFunction,
+    ) -> bool {
+        if self.error.is_none() {
+            if id.is_some() {
+                self.analyze(id);
+            } else {
+                let arena = self.arena;
+                nux_luau_ast::visit::ast_stat_block_visit(arena, func.body, self);
+            }
+        }
+        false
+    }
 
     fn visit_stat_local(
         &mut self,

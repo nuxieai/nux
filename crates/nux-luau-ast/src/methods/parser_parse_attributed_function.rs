@@ -1,6 +1,4 @@
-use crate::arena::{AstSlice, AttrId};
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, AttrId, ExprId};
 use crate::records::ast_name::AstName;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
@@ -11,7 +9,7 @@ impl Parser<'_, '_> {
     pub fn parse_attributed_function(
         &mut self,
         start: Location,
-    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+    ) -> Result<ExprId, crate::records::parser::ParseAbort> {
         let mut guard = self.scratch_guard::<ScratchCstAttrList>();
         let cst_attr_lists = guard.mark();
         let p = guard.parser();
@@ -22,20 +20,20 @@ impl Parser<'_, '_> {
                 .lexer
                 .current()
                 .to_string(p.lexer.source(), p.lexer.names());
-            return Ok(p.report_expr_error(
+            return p.report_expr_error(
                 start,
-                AstArray::default(),
+                AstSlice::EMPTY,
                 format_args!(
                     "Expected 'function' declaration after attribute, but got {} instead",
                     current_str
                 ),
-            )? as *mut AstExpr);
+            );
         }
 
         let match_function = *p.lexer.current();
         p.next_lexeme();
 
-        Ok(p.parse_function_body(
+        let (func_id, _) = p.parse_function_body(
             false,
             &match_function,
             &AstName::new(),
@@ -43,7 +41,8 @@ impl Parser<'_, '_> {
             attributes,
             false,
             Some(cst_attr_lists),
-        )?
-        .0 as *mut AstExpr)
+        )?;
+        let loc = p.arena.func_location(func_id);
+        Ok(p.arena.alloc_expr_function(loc, func_id))
     }
 }

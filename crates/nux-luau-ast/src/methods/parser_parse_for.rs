@@ -7,8 +7,7 @@
 //! arena slices/arrays for `AstStatForIn`. CST positions (commas / `=` / colon
 //! annotations) are recorded only under `store_cst_data`.
 
-use crate::arena::StatId;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{ExprId, StatId};
 use crate::records::binding::Binding;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
@@ -42,7 +41,7 @@ impl Parser<'_, '_> {
         let to = self.parse_expr_i32(0)?;
 
         let mut step_comma_position = Position::missing();
-        let mut step: *mut AstExpr = core::ptr::null_mut();
+        let mut step = ExprId::NONE;
 
         if self.lexer.current().r#type == Type(b',' as i32) {
             step_comma_position = self.lexer.current().location.begin;
@@ -169,7 +168,7 @@ impl Parser<'_, '_> {
         }
 
         let vars_array = p.copy_scratch_locals(vars);
-        let values_array = p.copy_scratch(values);
+        let values_array = p.copy_scratch_exprs(values);
 
         let node = p.arena.alloc_stat_for_in(
             Location::new(start.begin, end.end),

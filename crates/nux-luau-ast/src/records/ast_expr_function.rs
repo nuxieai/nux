@@ -1,22 +1,20 @@
-//! Faithful port of Luau `AstExprFunction : AstExpr` (`Ast/include/Luau/Ast.h`).
+//! Arena-backed Luau function payload (`AstExprFunction`).
 //!
-//! Hand-ported (false-blocked via the bare-name `AstAttr::Type` resolution).
-//! `AstLocal* self` -> `self_` (Rust keyword). `std::optional<Location>` ->
-//! `Option<Location>`. The two constructors and the
-//! `has_native_attribute`/`has_attribute`/`get_attribute`/`visit` methods are
-//! separate items.
+//! Stored in [`crate::arena::AstArena`]'s flat `functions` pool addressed by
+//! 4-byte [`crate::arena::FuncId`] handles, and referenced by both anonymous
+//! function expressions (`AstExprKind::Function(FuncId)`) and function
+//! statements/methods (`AstStatFunction`, `AstStatLocalFunction`,
+//! `AstStatTypeFunction`, `AstClassMethod`).
 
 use crate::arena::{
     AstSlice, AttrId, BlockId, GenericTypeId, GenericTypePackId, LocalId, TypePackId,
 };
-use crate::records::ast_expr::AstExpr;
 use crate::records::ast_name::AstName;
 use crate::records::location::Location;
 
-#[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstExprFunction {
-    pub base: AstExpr,
+    pub location: Location,
     pub attributes: AstSlice<AttrId>,
     pub generics: AstSlice<GenericTypeId>,
     pub generic_packs: AstSlice<GenericTypePackId>,
@@ -30,8 +28,4 @@ pub struct AstExprFunction {
     pub function_depth: usize,
     pub debugname: AstName,
     pub arg_location: Option<Location>,
-}
-
-impl crate::rtti::AstNodeClass for AstExprFunction {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstExprFunction");
 }

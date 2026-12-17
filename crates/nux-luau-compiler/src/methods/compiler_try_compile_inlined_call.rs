@@ -1,16 +1,18 @@
 use crate::functions::compute_cost::compute_cost;
-use crate::functions::unwrap_expr_of_type::unwrap_expr_of_type;
+use crate::functions::unwrap_expr_of_type::unwrap_expr_function;
 use crate::records::compiler::Compiler;
+use nux_luau_ast::arena::FuncId;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_expr_function::AstExprFunction;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     #[allow(clippy::too_many_arguments)]
     pub fn try_compile_inlined_call(
         &mut self,
-        expr: *mut AstExprCall,
-        func: *mut AstExprFunction,
+        call_location: Location,
+        expr_ref: &AstExprCall,
+        func_id: FuncId,
         target: u8,
         target_count: u8,
         mult_ret: bool,
@@ -18,8 +20,12 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         threshold_max_boost: i32,
         depth_limit: i32,
     ) -> Result<bool, crate::records::compiler::CompileAbort> {
-        let Some(fi) = self.functions.find(&func) else {
+        let Some(fi) = self.functions.find(&func_id) else {
             LUAU_ASSERT!(false, "function missing from functions map");
+            return Ok(false);
+        };
+        let Some(&func_ref) = self.arena.func(func_id) else {
+            LUAU_ASSERT!(false, "function missing from arena");
             return Ok(false);
         };
         let fi_stack_size = fi.stack_size;
@@ -39,7 +45,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         for frame in &self.inline_frames {
-            if frame.func == func {
+            if frame.func == func_id {
                 self.bytecode.add_debug_remark(format_args!(
                     "inlining failed: can't inline recursive calls"
                 ));
@@ -54,8 +60,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             return Ok(false);
         }
 
-        let func_args = self.arena.locals(unsafe { (*func).args });
-        let (expr_args, expr_func) = unsafe { ((*expr).args.as_slice(), (*expr).func) };
+        let func_args = self.arena.locals(func_ref.args);
+        let expr_args = self.arena.exprs(expr_ref.args);
+        let expr_func = expr_ref.func;
 
         let mut varc = [false; 8];
         let mut has_constant = false;
@@ -83,7 +90,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         if has_constant {
-            call_cost_model = self.cost_model_inlined_call(expr, func)?;
+            call_cost_model = self.cost_model_inlined_call(expr_ref, &func_ref)?;
         }
 
         let inlined_cost = compute_cost(
@@ -107,7 +114,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let threshold = threshold_base.saturating_mul(inline_profit) / 100;
 
         if nux_luau_common::FFlag::LuauCompileIifeInline.get() {
-            let is_iife = !unwrap_expr_of_type::<AstExprFunction>(expr_func).is_null();
+            let is_iife = unwrap_expr_function(self.arena, expr_func).is_some();
 
             if inlined_cost > threshold && !is_iife {
                 self.bytecode.add_debug_remark(format_args!(
@@ -133,7 +140,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             self.inline_frames.len() as i32
         ));
 
-        self.compile_inlined_call(expr, func, target, target_count)?;
+        self.compile_inlined_call(call_location, expr_ref, func_id, target, target_count)?;
         Ok(true)
     }
 }
