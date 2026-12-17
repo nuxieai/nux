@@ -1,6 +1,5 @@
+use crate::arena::{AstSlice, AttrId};
 use crate::enums::type_lexer::Type;
-use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
@@ -12,7 +11,7 @@ use crate::scratch::{ScratchCstAttrList, ScratchMark};
 impl Parser<'_, '_> {
     pub(crate) fn parse_function_stat(
         &mut self,
-        attributes: &AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
         cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
     ) -> Result<*mut AstStatFunction, crate::records::parser::ParseAbort> {
         let start = self.get_attribute_start_location(

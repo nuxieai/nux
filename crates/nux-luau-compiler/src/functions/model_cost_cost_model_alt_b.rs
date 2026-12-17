@@ -1,17 +1,21 @@
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 use crate::functions::model_cost_cost_model::model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant;
 use crate::records::constant::Constant;
 
-pub fn model_cost_ast_node_ast_local_usize(root: *mut AstNode, vars: &[*mut AstLocal]) -> u64 {
+pub fn model_cost_ast_node_ast_local_usize(
+    arena: &AstArena,
+    root: *mut AstNode,
+    vars: &[LocalId],
+) -> u64 {
     let builtins = DenseHashMap::new(core::ptr::null_mut::<AstExprCall>());
     let constants = DenseHashMap::new(core::ptr::null_mut::<AstExpr>());
 
     model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
-        root, vars, &builtins, &constants,
+        arena, root, vars, &builtins, &constants,
     )
 }

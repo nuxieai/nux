@@ -4,7 +4,6 @@ use crate::records::ast_expr::AstExpr;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstAttr {
     pub fn ast_attr_location_type_item_ast_array_ast_expr_ast_name(
@@ -15,7 +14,7 @@ impl AstAttr {
     ) -> Self {
         Self {
             base: AstNode {
-                class_index: <Self as AstNodeClass>::CLASS_INDEX,
+                class_index: -1,
                 location,
             },
             r#type,

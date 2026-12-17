@@ -10,6 +10,7 @@
 
 #![cfg(test)]
 
+use crate::arena::AstArena;
 use crate::records::allocator::Allocator;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_constant_number::AstExprConstantNumber;
@@ -60,12 +61,16 @@ fn is<T: AstNodeClass>(node: &AstNode) -> bool {
     node.is::<T>()
 }
 
-/// Parse `src` with `options` (requiring no errors) and hand the root block
-/// and interned name table to `f`.
-fn with_block_opts(src: &str, options: ParseOptions, f: impl FnOnce(&AstStatBlock, &AstNameTable)) {
+/// Parse `src` using `names` and `options` (requiring no errors) and hand the
+/// root block, arena, and interned name table to `f`.
+fn with_block_in_names(
+    src: &str,
+    names: &mut AstNameTable,
+    options: ParseOptions,
+    f: impl FnOnce(&AstArena, &AstStatBlock, &AstNameTable),
+) {
     let mut allocator = Allocator::allocator();
-    let mut names = AstNameTable::new();
-    let result = Parser::parse(src, src.len(), &mut names, &mut allocator, options);
+    let result = Parser::parse(src, src.len(), names, &mut allocator, options);
     assert!(
         result.errors.is_empty(),
         "unexpected parse errors: {}",
@@ -73,19 +78,32 @@ fn with_block_opts(src: &str, options: ParseOptions, f: impl FnOnce(&AstStatBloc
     );
     assert!(!result.root.is_null(), "expected non-null parse root");
     let block = unsafe { &*result.root };
-    f(block, &names);
+    f(&result.arena, block, names);
 }
 
-/// Parse `src` (requiring no errors) and hand the root block to `f`.
-fn with_block(src: &str, f: impl FnOnce(&AstStatBlock)) {
-    with_block_opts(src, ParseOptions::default(), |block, _| f(block));
+/// Parse `src` with `options` (requiring no errors) and hand the root block,
+/// arena, and interned name table to `f`.
+fn with_block_opts(
+    src: &str,
+    options: ParseOptions,
+    f: impl FnOnce(&AstArena, &AstStatBlock, &AstNameTable),
+) {
+    let mut names = AstNameTable::new();
+    with_block_in_names(src, &mut names, options, f);
+}
+
+/// Parse `src` (requiring no errors) and hand the arena and root block to `f`.
+fn with_block(src: &str, f: impl FnOnce(&AstArena, &AstStatBlock)) {
+    with_block_opts(src, ParseOptions::default(), |arena, block, _| {
+        f(arena, block)
+    });
 }
 
 #[test]
 fn type_annotations_are_not_visited() {
-    with_block("local a: A<number>\n", |block| {
+    with_block("local a: A<number>\n", |arena, block| {
         let mut v = Tracking::default();
-        block.visit(&mut v);
+        block.visit(arena, &mut v);
         // Only the block and the local — the annotation and its type argument
         // are NOT visited (visit_type defaults to false).
         assert!(is::<AstStatBlock>(&v.nodes[0]));
@@ -96,9 +114,9 @@ fn type_annotations_are_not_visited() {
 
 #[test]
 fn local_two_bindings() {
-    with_block("local a, b\n", |block| {
+    with_block("local a, b\n", |arena, block| {
         let mut v = Tracking::default();
-        block.visit(&mut v);
+        block.visit(arena, &mut v);
         assert!(is::<AstStatBlock>(&v.nodes[0]));
         assert!(is::<AstStatLocal>(&v.nodes[1]));
         assert_eq!(v.nodes.len(), 2);
@@ -107,9 +125,9 @@ fn local_two_bindings() {
 
 #[test]
 fn local_two_annotated_bindings() {
-    with_block("local a: A, b: B<number>\n", |block| {
+    with_block("local a: A, b: B<number>\n", |arena, block| {
         let mut v = TrackingWiths::default();
-        block.visit(&mut v);
+        block.visit(arena, &mut v);
         assert!(is::<AstStatBlock>(&v.nodes[0]));
         assert!(is::<AstStatLocal>(&v.nodes[1]));
         assert!(is::<AstTypeReference>(&v.nodes[2]));
@@ -120,9 +138,9 @@ fn local_two_annotated_bindings() {
 
 #[test]
 fn local_two_annotated_bindings_with_two_values() {
-    with_block("local a: A, b: B<number> = 1, 2\n", |block| {
+    with_block("local a: A, b: B<number> = 1, 2\n", |arena, block| {
         let mut v = TrackingWiths::default();
-        block.visit(&mut v);
+        block.visit(arena, &mut v);
         assert!(is::<AstStatBlock>(&v.nodes[0]));
         assert!(is::<AstStatLocal>(&v.nodes[1]));
         assert!(is::<AstTypeReference>(&v.nodes[2]));
@@ -173,9 +191,9 @@ fn typed_fallback_chains_reach_category_hooks() {
 
     with_block(
         "local function f(x: number): (string, ...boolean)\n  return x + 42\nend\n",
-        |block| {
+        |arena, block| {
             let mut v = CategoryCounter::default();
-            block.visit(&mut v);
+            block.visit(arena, &mut v);
             assert!(v.stats >= 3); // block, local function, body block, return
             assert!(v.exprs >= 4); // function, binary, local x, number 42
             assert!(v.types >= 3); // number, string, boolean
@@ -220,9 +238,9 @@ fn quoted_empty_string_property_names_intern_as_nonzero_ast_names() {
     with_block_opts(
         "type T = { [\"\"]: number }\ndeclare extern type E with\n  [\"\"]: number\nend\n",
         opts,
-        |block, names| {
+        |arena, block, names| {
             let mut v = PropCollector::default();
-            block.visit(&mut v);
+            block.visit(arena, &mut v);
             assert_eq!(v.table_props.len(), 1);
             assert_eq!(v.extern_props.len(), 1);
             let table_name = v.table_props[0];
@@ -232,6 +250,99 @@ fn quoted_empty_string_property_names_intern_as_nonzero_ast_names() {
             assert!(names.eq_bytes(table_name, b""));
             assert!(names.eq_str(table_name, ""));
             assert!(!names.eq_bytes(AstName::NONE, b""));
+        },
+    );
+}
+
+#[test]
+fn fragment_resume_preserves_inherited_locals_without_id_collision() {
+    use crate::arena::LocalId;
+    use crate::records::ast_expr_global::AstExprGlobal;
+    use crate::records::ast_expr_local::AstExprLocal;
+    use crate::records::ast_name::AstName;
+    use crate::records::fragment_parse_resume_settings::FragmentParseResumeSettings;
+    use crate::records::position::Position;
+    use nux_luau_common::records::dense_hash_map::DenseHashMap;
+
+    #[derive(Default)]
+    struct NameRefCollector {
+        locals: Vec<LocalId>,
+        globals: Vec<AstName>,
+    }
+
+    impl AstVisitor for NameRefCollector {
+        fn visit_expr_local(&mut self, node: &AstExprLocal) -> bool {
+            self.locals.push(node.local);
+            false
+        }
+
+        fn visit_expr_global(&mut self, node: &AstExprGlobal) -> bool {
+            self.globals.push(node.name);
+            false
+        }
+    }
+
+    let mut names = AstNameTable::new();
+    let mut initial_allocator = Allocator::allocator();
+    let prefix = "local outer = 1\n";
+    let first = Parser::parse(
+        prefix,
+        prefix.len(),
+        &mut names,
+        &mut initial_allocator,
+        ParseOptions::default(),
+    );
+    assert!(first.errors.is_empty());
+    let outer_id = LocalId::from_index(0).expect("first local id");
+    let outer_name = first.arena.local(outer_id).expect("outer local").name;
+    assert!(names.eq_str(outer_name, "outer"));
+
+    let mut local_map = DenseHashMap::new(AstName::default());
+    local_map.set(outer_name, outer_id);
+    let settings = FragmentParseResumeSettings::new(
+        first.arena.clone(),
+        local_map,
+        vec![outer_id],
+        Position::new(1, 0),
+    );
+
+    // Case 1: bare reference to inherited local resolves as AstExprLocal, not AstExprGlobal.
+    with_block_in_names(
+        "return outer\n",
+        &mut names,
+        ParseOptions {
+            parse_fragment: Some(settings.clone()),
+            ..ParseOptions::default()
+        },
+        |arena, block, names| {
+            let mut collector = NameRefCollector::default();
+            block.visit(arena, &mut collector);
+            assert!(collector.globals.is_empty(), "outer resolved as global");
+            assert_eq!(collector.locals, vec![outer_id]);
+            let resolved = arena.local(collector.locals[0]).expect("resolved outer");
+            assert!(names.eq_str(resolved.name, "outer"));
+        },
+    );
+
+    // Case 2: declaring a new local in the resumed fragment must not reuse outer's LocalId.
+    with_block_in_names(
+        "local unrelated = 42\nreturn outer, unrelated\n",
+        &mut names,
+        ParseOptions {
+            parse_fragment: Some(settings),
+            ..ParseOptions::default()
+        },
+        |arena, block, names| {
+            let mut collector = NameRefCollector::default();
+            block.visit(arena, &mut collector);
+            assert!(collector.globals.is_empty(), "outer resolved as global");
+            assert_eq!(collector.locals.len(), 2);
+            assert_eq!(collector.locals[0], outer_id);
+            assert_ne!(collector.locals[1], outer_id);
+            let outer_local = arena.local(collector.locals[0]).expect("outer local");
+            let unrelated_local = arena.local(collector.locals[1]).expect("unrelated local");
+            assert!(names.eq_str(outer_local.name, "outer"));
+            assert!(names.eq_str(unrelated_local.name, "unrelated"));
         },
     );
 }

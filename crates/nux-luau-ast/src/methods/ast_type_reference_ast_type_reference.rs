@@ -1,5 +1,5 @@
+use crate::arena::LocalId;
 use crate::records::ast_array::AstArray;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_type::AstType;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
@@ -17,7 +17,7 @@ impl AstTypeReference {
         name_location: Location,
         has_parameter_list: bool,
         parameters: AstArray<AstTypeOrPack>,
-        prefix_local: *mut AstLocal,
+        prefix_local: LocalId,
     ) -> Self {
         Self {
             base: AstType {
@@ -47,7 +47,7 @@ pub fn ast_type_reference_ast_type_reference(
     name_location: Location,
     has_parameter_list: bool,
     parameters: AstArray<AstTypeOrPack>,
-    prefix_local: *mut AstLocal,
+    prefix_local: LocalId,
 ) -> AstTypeReference {
     AstTypeReference::new(
         location,

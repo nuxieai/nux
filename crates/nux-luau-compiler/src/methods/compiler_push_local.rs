@@ -1,6 +1,6 @@
-use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_local::AstLocal;
+use nux_luau_ast::arena::LocalId;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 const K_DEFAULT_ALLOC_PC: u32 = !0u32;
@@ -9,15 +9,22 @@ const K_MAX_LOCAL_COUNT: usize = 200;
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn push_local(
         &mut self,
-        local: *mut AstLocal,
+        local: LocalId,
         reg: u8,
         allocpc: u32,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         if self.local_stack.len() >= K_MAX_LOCAL_COUNT {
-            let local_ref = unsafe { &*local };
-            let name = self.names.as_str_lossy(local_ref.name).into_owned();
+            let (name, location) = self.local(local).map_or_else(
+                || (alloc::string::String::new(), Location::default()),
+                |local_ref| {
+                    (
+                        self.names.as_str_lossy(local_ref.name).into_owned(),
+                        local_ref.location,
+                    )
+                },
+            );
             return Err(self.abort_compile(
-                local_ref.location,
+                location,
                 format_args!(
                     "Out of local registers when trying to allocate {}: exceeded limit {}",
                     name, K_MAX_LOCAL_COUNT

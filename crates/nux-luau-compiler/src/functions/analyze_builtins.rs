@@ -1,5 +1,5 @@
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
@@ -11,9 +11,10 @@ use crate::records::compile_options::ResolvedCompileOptions;
 use crate::records::variable::Variable;
 
 pub(crate) fn analyze_builtins(
+    arena: &AstArena,
     result: &mut DenseHashMap<*mut AstExprCall, i32>,
     globals: &DenseHashMap<AstName, Global>,
-    variables: &DenseHashMap<*mut AstLocal, Variable>,
+    variables: &DenseHashMap<LocalId, Variable>,
     options: &ResolvedCompileOptions<'_>,
     root: *mut AstNode,
     names: &AstNameTable,
@@ -24,6 +25,6 @@ pub(crate) fn analyze_builtins(
     // AstStatBlock!) to AstExprCall and called `visit` once, registering nothing
     // -> all optimization-level-2 builtin constant-folding silently no-op'd.
     unsafe {
-        nux_luau_ast::visit::ast_node_visit(root, &mut visitor);
+        nux_luau_ast::visit::ast_node_visit(arena, root, &mut visitor);
     }
 }

@@ -1,5 +1,5 @@
+use crate::arena::{AstSlice, AttrId};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_name::AstName;
 use crate::records::lexeme::Type;
@@ -15,7 +15,7 @@ impl Parser<'_, '_> {
         let mut guard = self.scratch_guard::<ScratchCstAttrList>();
         let cst_attr_lists = guard.mark();
         let p = guard.parser();
-        let attributes: AstArray<*mut AstAttr> = p.parse_attributes(true)?;
+        let attributes: AstSlice<AttrId> = p.parse_attributes(true)?;
 
         if p.lexer.current().r#type != Type::ReservedFunction {
             let current_str = p
@@ -40,7 +40,7 @@ impl Parser<'_, '_> {
             &match_function,
             &AstName::new(),
             None,
-            &attributes,
+            attributes,
             false,
             Some(cst_attr_lists),
         )?

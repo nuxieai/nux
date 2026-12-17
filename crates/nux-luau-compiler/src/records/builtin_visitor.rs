@@ -1,6 +1,6 @@
+use nux_luau_ast::arena::LocalId;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
@@ -21,7 +21,7 @@ pub(crate) struct BuiltinVisitor<'a> {
     pub(crate) result: &'a mut DenseHashMap<*mut AstExprCall, i32>,
     pub(crate) builtin_is_disabled: [bool; 256],
     pub(crate) globals: &'a DenseHashMap<AstName, Global>,
-    pub(crate) variables: &'a DenseHashMap<*mut AstLocal, Variable>,
+    pub(crate) variables: &'a DenseHashMap<LocalId, Variable>,
     pub(crate) options: &'a ResolvedCompileOptions<'a>,
     pub(crate) names: &'a AstNameTable,
 }
@@ -30,7 +30,7 @@ impl<'a> BuiltinVisitor<'a> {
     pub(crate) fn new(
         result: &'a mut DenseHashMap<*mut AstExprCall, i32>,
         globals: &'a DenseHashMap<AstName, Global>,
-        variables: &'a DenseHashMap<*mut AstLocal, Variable>,
+        variables: &'a DenseHashMap<LocalId, Variable>,
         options: &'a ResolvedCompileOptions<'a>,
         names: &'a AstNameTable,
     ) -> Self {

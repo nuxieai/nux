@@ -1,5 +1,5 @@
+use crate::arena::{AstSlice, AttrId};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -10,7 +10,7 @@ impl Parser<'_, '_> {
     fn parse_function_type_cst(
         &mut self,
         allow_pack: bool,
-        attributes: &AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
     ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
         use crate::records::ast_node::AstNode;
         use crate::records::ast_type::AstType;
@@ -170,7 +170,7 @@ impl Parser<'_, '_> {
         let return_arrow_position = p.lexer.current().location.begin;
         let node = p.parse_function_type_tail(
             &begin,
-            *attributes,
+            attributes,
             generics,
             generic_packs,
             param_types,
@@ -211,7 +211,7 @@ impl Parser<'_, '_> {
     pub fn parse_function_type(
         &mut self,
         allow_pack: bool,
-        attributes: &AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
     ) -> Result<AstTypeOrPack, crate::records::parser::ParseAbort> {
         use crate::records::ast_type::AstType;
         use crate::records::ast_type_group::AstTypeGroup;
@@ -314,7 +314,7 @@ impl Parser<'_, '_> {
         let param_names = p.copy_scratch(names);
         let node = p.parse_function_type_tail(
             &begin,
-            *attributes,
+            attributes,
             generics,
             generic_packs,
             param_types,

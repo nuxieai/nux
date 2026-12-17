@@ -12,7 +12,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         self.exports.has_exports = true;
 
-        let export_local = &mut self.exports.export_table_local as *mut _;
+        let export_local = self.exports.export_table_local_id;
         if self.locals.contains(&export_local) {
             return Ok(());
         }

@@ -1,5 +1,5 @@
+use crate::arena::LocalId;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::location::Location;
@@ -8,7 +8,7 @@ use crate::records::location::Location;
 #[derive(Debug)]
 pub struct AstStatFor {
     pub base: AstStat,
-    pub var: *mut AstLocal,
+    pub var: LocalId,
     pub from: *mut AstExpr,
     pub to: *mut AstExpr,
     pub step: *mut AstExpr,

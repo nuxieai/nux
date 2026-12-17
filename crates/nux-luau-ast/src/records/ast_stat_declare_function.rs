@@ -4,8 +4,8 @@
 //! `visit`/`isCheckedFunction`/`has_attribute`/`get_attribute` methods are
 //! separate items.
 
+use crate::arena::{AstSlice, AttrId};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_name::AstName;
@@ -19,7 +19,7 @@ use crate::type_aliases::ast_argument_name::AstArgumentName;
 #[derive(Debug, Clone)]
 pub struct AstStatDeclareFunction {
     pub base: AstStat,
-    pub attributes: AstArray<*mut AstAttr>,
+    pub attributes: AstSlice<AttrId>,
     pub name: AstName,
     pub name_location: Location,
     pub generics: AstArray<*mut AstGenericType>,

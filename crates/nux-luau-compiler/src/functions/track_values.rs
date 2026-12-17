@@ -9,21 +9,23 @@
 use crate::enums::global::Global;
 use crate::records::value_visitor::ValueVisitor;
 use crate::records::variable::Variable;
-use nux_luau_ast::records::ast_local::AstLocal;
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 pub fn track_values(
+    arena: &AstArena,
     globals: &mut DenseHashMap<AstName, Global>,
-    variables: &mut DenseHashMap<*mut AstLocal, Variable>,
-    class_locals: &mut DenseHashMap<AstName, *mut AstLocal>,
-    exported_functions: &mut DenseHashSet<*mut AstLocal>,
-    exported_variables: &mut alloc::vec::Vec<*mut AstLocal>,
+    variables: &mut DenseHashMap<LocalId, Variable>,
+    class_locals: &mut DenseHashMap<AstName, LocalId>,
+    exported_functions: &mut DenseHashSet<LocalId>,
+    exported_variables: &mut alloc::vec::Vec<LocalId>,
     root: *mut AstNode,
 ) {
     let mut visitor = ValueVisitor::value_visitor_with_exports(
+        arena,
         globals,
         variables,
         class_locals,
@@ -32,7 +34,7 @@ pub fn track_values(
     );
 
     unsafe {
-        nux_luau_ast::visit::dispatch_node(root, &mut visitor);
+        nux_luau_ast::visit::dispatch_node(arena, root, &mut visitor);
     }
 
     *globals = visitor.globals;
@@ -41,15 +43,16 @@ pub fn track_values(
 }
 
 pub fn track_values_deprecated(
+    arena: &AstArena,
     globals: &mut DenseHashMap<AstName, Global>,
-    variables: &mut DenseHashMap<*mut AstLocal, Variable>,
-    class_locals: &mut DenseHashMap<AstName, *mut AstLocal>,
+    variables: &mut DenseHashMap<LocalId, Variable>,
+    class_locals: &mut DenseHashMap<AstName, LocalId>,
     root: *mut AstNode,
 ) {
-    let mut visitor = ValueVisitor::value_visitor(globals, variables, class_locals);
+    let mut visitor = ValueVisitor::value_visitor(arena, globals, variables, class_locals);
 
     unsafe {
-        nux_luau_ast::visit::dispatch_node(root, &mut visitor);
+        nux_luau_ast::visit::dispatch_node(arena, root, &mut visitor);
     }
 
     *globals = visitor.globals;

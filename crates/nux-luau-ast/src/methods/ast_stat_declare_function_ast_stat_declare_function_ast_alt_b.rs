@@ -1,5 +1,5 @@
+use crate::arena::{AstSlice, AttrId};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_name::AstName;
@@ -14,7 +14,7 @@ impl AstStatDeclareFunction {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         location: Location,
-        attributes: AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
         name: AstName,
         name_location: Location,
         generics: AstArray<*mut AstGenericType>,
@@ -51,7 +51,7 @@ impl AstStatDeclareFunction {
 #[allow(clippy::too_many_arguments)]
 pub fn ast_stat_declare_function_location_ast_array_ast_attr_ast_name_location_ast_array_ast_generic_type_ast_array_ast_generic_type_pack_ast_type_list_ast_array_ast_argument_name_bool_location_ast_type_pack(
     location: Location,
-    attributes: AstArray<*mut AstAttr>,
+    attributes: AstSlice<AttrId>,
     name: AstName,
     name_location: Location,
     generics: AstArray<*mut AstGenericType>,

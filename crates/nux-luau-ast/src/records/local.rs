@@ -1,16 +1,7 @@
-use crate::records::ast_local::AstLocal;
+use crate::arena::LocalId;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Local {
-    pub local: *mut AstLocal,
+    pub local: LocalId,
     pub offset: u32,
-}
-
-impl Default for Local {
-    fn default() -> Self {
-        Self {
-            local: core::ptr::null_mut(),
-            offset: 0,
-        }
-    }
 }

@@ -1,3 +1,4 @@
+use crate::arena::AstArena;
 use crate::cst::CstNodeMap;
 use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
@@ -35,6 +36,7 @@ impl Parser<'static, 'static> {
                     alloc::string::String::from("Source size exceeds maximum supported length"),
                 )],
                 comment_locations: Vec::new(),
+                arena: AstArena::new(),
                 cst_node_map: CstNodeMap::new(),
             };
         }
@@ -72,6 +74,7 @@ impl Parser<'static, 'static> {
                     hotcomments: std::mem::take(&mut p.hotcomments),
                     errors: std::mem::take(&mut p.parse_errors),
                     comment_locations: std::mem::take(&mut p.comment_locations),
+                    arena: core::mem::take(&mut p.arena),
                     cst_node_map: core::mem::take(&mut p.cst_node_map),
                 }
             }
@@ -81,6 +84,7 @@ impl Parser<'static, 'static> {
                 hotcomments: Vec::new(),
                 errors: std::mem::take(&mut p.parse_errors),
                 comment_locations: Vec::new(),
+                arena: core::mem::take(&mut p.arena),
                 cst_node_map: core::mem::take(&mut p.cst_node_map),
             },
         }

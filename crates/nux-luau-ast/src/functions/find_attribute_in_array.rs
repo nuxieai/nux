@@ -1,22 +1,19 @@
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstArena, AstSlice, AttrId};
 use crate::records::ast_attr::{AstAttr, AstAttrType};
 
 #[allow(non_snake_case)]
 pub(crate) fn find_attribute_in_array(
-    attributes: AstArray<*mut AstAttr>,
+    arena: &AstArena,
+    attributes: AstSlice<AttrId>,
     attribute_type: AstAttrType,
-) -> *mut AstAttr {
-    for &attribute in attributes.as_slice() {
-        if attribute.is_null() {
-            continue;
-        }
-
-        unsafe {
-            if (*attribute).r#type == attribute_type {
-                return attribute;
+) -> Option<&AstAttr> {
+    for &attr_id in arena.attrs(attributes) {
+        if let Some(attribute) = arena.attr(attr_id) {
+            if attribute.r#type == attribute_type {
+                return Some(attribute);
             }
         }
     }
 
-    core::ptr::null_mut()
+    None
 }

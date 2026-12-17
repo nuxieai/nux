@@ -42,6 +42,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 );
 
                 fold_constants(
+                    self.arena,
                     &mut self.constants,
                     &mut self.variables,
                     &mut self.locstants,

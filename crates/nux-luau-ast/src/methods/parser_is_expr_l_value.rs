@@ -16,7 +16,9 @@ impl Parser<'_, '_> {
             let node = expr as *mut AstNode;
             let is_local = if ast_node_is::<AstExprLocal>(&*node) {
                 let local_expr = ast_node_as::<AstExprLocal>(node);
-                !(*local_expr).local.is_null() && !(*(*local_expr).local).is_const
+                self.arena
+                    .local((*local_expr).local)
+                    .is_some_and(|local| !local.is_const)
             } else {
                 false
             };

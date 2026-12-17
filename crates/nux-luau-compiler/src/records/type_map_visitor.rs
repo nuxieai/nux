@@ -7,6 +7,7 @@ use crate::records::builtin_ast_types::BuiltinAstTypes;
 use crate::records::compile_options::{with_c_str_bytes, HostVectorType};
 use crate::type_aliases::library_member_type_callback::LibraryMemberTypeCallback;
 use alloc::vec::Vec;
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::enums::ast_table_access::AstTableAccess;
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_binary::{AstExprBinary, AstExprBinaryOp};
@@ -25,7 +26,6 @@ use nux_luau_ast::records::ast_expr_interp_string::AstExprInterpString;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
 use nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion;
 use nux_luau_ast::records::ast_expr_unary::{AstExprUnary, AstExprUnaryOp};
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
@@ -56,8 +56,9 @@ use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 #[derive(Debug)]
 pub struct TypeMapVisitor<'a, 'enc> {
+    pub(crate) arena: &'a AstArena,
     pub(crate) function_types: &'a mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
-    pub(crate) local_types: &'a mut DenseHashMap<*mut AstLocal, LuauBytecodeType>,
+    pub(crate) local_types: &'a mut DenseHashMap<LocalId, LuauBytecodeType>,
     pub(crate) expr_types: &'a mut DenseHashMap<*mut AstExpr, LuauBytecodeType>,
     pub(crate) host_vector_type: HostVectorType,
     pub(crate) userdata_types: &'a DenseHashMap<AstName, u8>,
@@ -70,16 +71,17 @@ pub struct TypeMapVisitor<'a, 'enc> {
 
     pub(crate) type_aliases: DenseHashMap<AstName, *mut AstStatTypeAlias>,
     pub(crate) type_alias_stack: Vec<(AstName, *mut AstStatTypeAlias)>,
-    pub(crate) resolved_locals: DenseHashMap<*mut AstLocal, *const AstType>,
+    pub(crate) resolved_locals: DenseHashMap<LocalId, *const AstType>,
     pub(crate) resolved_exprs: DenseHashMap<*mut AstExpr, *const AstType>,
-    pub(crate) function_return_types: DenseHashMap<*mut AstLocal, *const AstType>,
+    pub(crate) function_return_types: DenseHashMap<LocalId, *const AstType>,
 }
 
 impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        arena: &'a AstArena,
         function_types: &'a mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
-        local_types: &'a mut DenseHashMap<*mut AstLocal, LuauBytecodeType>,
+        local_types: &'a mut DenseHashMap<LocalId, LuauBytecodeType>,
         expr_types: &'a mut DenseHashMap<*mut AstExpr, LuauBytecodeType>,
         host_vector_type: HostVectorType,
         userdata_types: &'a DenseHashMap<AstName, u8>,
@@ -91,6 +93,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
         bytecode: &'a mut BytecodeBuilder<'enc>,
     ) -> Self {
         Self {
+            arena,
             function_types,
             local_types,
             expr_types,
@@ -104,9 +107,9 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             bytecode,
             type_aliases: DenseHashMap::new(AstName::new()),
             type_alias_stack: Vec::new(),
-            resolved_locals: DenseHashMap::new(core::ptr::null_mut()),
+            resolved_locals: DenseHashMap::new(LocalId::NONE),
             resolved_exprs: DenseHashMap::new(core::ptr::null_mut()),
-            function_return_types: DenseHashMap::new(core::ptr::null_mut()),
+            function_return_types: DenseHashMap::new(LocalId::NONE),
         }
     }
 
@@ -211,7 +214,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
 
     pub fn record_resolved_type_ast_local_ast_type(
         &mut self,
-        local: *mut AstLocal,
+        local: LocalId,
         ty: *const AstType,
     ) -> LuauBytecodeType {
         let ty_resolved = self.resolve_aliases_deprecated(ty);
@@ -251,9 +254,10 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
 
     pub fn visit_ast_stat_block(&mut self, block: &AstStatBlock) -> bool {
         let alias_stack_top = self.push_type_aliases(block);
+        let arena = self.arena;
 
         for &stat_ptr in block.body.as_slice() {
-            unsafe { visit::ast_stat_visit(stat_ptr, self) };
+            unsafe { visit::ast_stat_visit(arena, stat_ptr, self) };
         }
 
         self.pop_type_aliases(alias_stack_top);
@@ -262,16 +266,17 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_stat_repeat(&mut self, repeat: &AstStatRepeat) -> bool {
+        let arena = self.arena;
         unsafe {
             if let Some(body) = repeat.body.as_ref() {
                 let alias_stack_top = self.push_type_aliases(body);
 
                 for &stat_ptr in body.body.as_slice() {
-                    visit::ast_stat_visit(stat_ptr, self);
+                    visit::ast_stat_visit(arena, stat_ptr, self);
                 }
 
                 if !repeat.condition.is_null() {
-                    visit::ast_expr_visit(repeat.condition, self);
+                    visit::ast_expr_visit(arena, repeat.condition, self);
                 }
 
                 self.pop_type_aliases(alias_stack_top);
@@ -288,12 +293,13 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_stat_for_in(&mut self, node: &AstStatForIn) -> bool {
+        let arena = self.arena;
         let values = node.values.as_slice();
-        let vars = node.vars.as_slice();
+        let vars = arena.locals(node.vars);
 
         for &expr_ptr in values {
             if !expr_ptr.is_null() {
-                unsafe { visit::ast_expr_visit(expr_ptr, self) };
+                unsafe { visit::ast_expr_visit(arena, expr_ptr, self) };
             }
         }
 
@@ -335,17 +341,17 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
             }
         }
 
-        for &var_ptr in vars {
-            if let Some(var) = unsafe { var_ptr.as_ref() } {
+        for &var_id in vars {
+            if let Some(var) = arena.local(var_id) {
                 if !var.annotation.is_null() {
-                    self.record_resolved_type_ast_local_ast_type(var_ptr, var.annotation);
+                    self.record_resolved_type_ast_local_ast_type(var_id, var.annotation);
                 }
             }
         }
 
         if !node.body.is_null() {
             unsafe {
-                visit::ast_stat_visit(node.body as *mut AstStat, self);
+                visit::ast_stat_visit(arena, node.body as *mut AstStat, self);
             }
         }
 
@@ -371,6 +377,7 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
 
     pub fn visit_ast_expr_function(&mut self, node: &AstExprFunction) -> bool {
         let type_str = crate::functions::get_function_type::get_function_type(
+            self.arena,
             node,
             &self.type_aliases,
             self.host_vector_type,
@@ -388,13 +395,14 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
 
     pub fn visit_ast_expr_local(&mut self, node: &AstExprLocal) -> bool {
         let local = node.local;
-        let Some(local_ref) = (unsafe { local.as_ref() }) else {
+        let Some(local_ref) = self.arena.local(local) else {
             return false;
         };
 
         let node_ptr = core::ptr::from_ref(node) as *mut AstExpr;
         if !local_ref.annotation.is_null() {
-            let ty = self.record_resolved_type_ast_expr_ast_type(node_ptr, local_ref.annotation);
+            let annotation = local_ref.annotation;
+            let ty = self.record_resolved_type_ast_expr_ast_type(node_ptr, annotation);
 
             if ty != LBC_TYPE_ANY {
                 self.local_types.try_insert(local, ty);
@@ -408,31 +416,32 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_stat_local(&mut self, node: &AstStatLocal) -> bool {
-        unsafe {
-            // Visit all value expressions
-            for &expr_ptr in node.values.as_slice() {
-                if !expr_ptr.is_null() {
-                    visit::ast_expr_visit(expr_ptr, self);
+        let arena = self.arena;
+        // Visit all value expressions
+        for &expr_ptr in node.values.as_slice() {
+            if !expr_ptr.is_null() {
+                unsafe {
+                    visit::ast_expr_visit(arena, expr_ptr, self);
                 }
             }
+        }
 
-            // Propagate types from values to variables
-            let vars = node.vars.as_slice();
-            let values = node.values.as_slice();
+        // Propagate types from values to variables
+        let vars = arena.locals(node.vars);
+        let values = node.values.as_slice();
 
-            for (i, &var_ptr) in vars.iter().enumerate() {
-                let Some(var) = var_ptr.as_ref() else {
-                    continue;
-                };
+        for (i, &var_id) in vars.iter().enumerate() {
+            let Some(var) = arena.local(var_id) else {
+                continue;
+            };
 
-                // Propagate from the value that's being assigned
-                // This simple propagation doesn't handle type packs in tail position
-                if var.annotation.is_null() {
-                    if let Some(&value_ptr) = values.get(i) {
-                        if !value_ptr.is_null() {
-                            if let Some(&type_ptr) = self.resolved_exprs.find(&value_ptr) {
-                                self.resolved_locals.try_insert(var_ptr, type_ptr);
-                            }
+            // Propagate from the value that's being assigned
+            // This simple propagation doesn't handle type packs in tail position
+            if var.annotation.is_null() {
+                if let Some(&value_ptr) = values.get(i) {
+                    if !value_ptr.is_null() {
+                        if let Some(&type_ptr) = self.resolved_exprs.find(&value_ptr) {
+                            self.resolved_locals.try_insert(var_id, type_ptr);
                         }
                     }
                 }
@@ -443,12 +452,13 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_expr_index_expr(&mut self, node: &AstExprIndexExpr) -> bool {
+        let arena = self.arena;
         let expr = node.expr;
         let index = node.index;
 
         unsafe {
-            visit::ast_expr_visit(expr, self);
-            visit::ast_expr_visit(index, self);
+            visit::ast_expr_visit(arena, expr, self);
+            visit::ast_expr_visit(arena, index, self);
         }
 
         if let Some(indexer) = self.try_get_table_indexer(expr) {
@@ -462,10 +472,11 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_expr_index_name(&mut self, node: &AstExprIndexName) -> bool {
+        let arena = self.arena;
         let node_ptr = core::ptr::from_ref(node) as *mut AstExpr;
 
         unsafe {
-            visit::ast_expr_visit(node.expr, self);
+            visit::ast_expr_visit(arena, node.expr, self);
 
             if let Some(&type_ptr) = self.resolved_exprs.find(&node.expr) {
                 if let Some(table_ty) =
@@ -568,10 +579,11 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_expr_unary(&mut self, node: &AstExprUnary) -> bool {
+        let arena = self.arena;
         let expr = node.expr;
         let node_ptr = core::ptr::from_ref(node) as *mut AstExpr;
 
-        unsafe { visit::ast_expr_visit(expr, self) };
+        unsafe { visit::ast_expr_visit(arena, expr, self) };
 
         match node.op {
             AstExprUnaryOp::Not => {
@@ -602,13 +614,14 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_expr_binary(&mut self, node: &AstExprBinary) -> bool {
+        let arena = self.arena;
         let left = node.left;
         let right = node.right;
         let node_ptr = core::ptr::from_ref(node) as *mut AstExpr;
 
         unsafe {
-            visit::ast_expr_visit(left, self);
-            visit::ast_expr_visit(right, self);
+            visit::ast_expr_visit(arena, left, self);
+            visit::ast_expr_visit(arena, right, self);
         }
 
         let op = node.op;
@@ -660,9 +673,10 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_expr_group(&mut self, node: &AstExprGroup) -> bool {
+        let arena = self.arena;
         let expr = node.expr;
 
-        unsafe { visit::ast_expr_visit(expr, self) };
+        unsafe { visit::ast_expr_visit(arena, expr, self) };
 
         if let Some(&ty_ptr) = self.resolved_exprs.find(&expr) {
             self.record_resolved_type_ast_expr_ast_type(
@@ -675,7 +689,8 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_expr_type_assertion(&mut self, node: &AstExprTypeAssertion) -> bool {
-        unsafe { visit::ast_expr_visit(node.expr, self) };
+        let arena = self.arena;
+        unsafe { visit::ast_expr_visit(arena, node.expr, self) };
 
         self.record_resolved_type_ast_expr_ast_type(
             core::ptr::from_ref(node) as *mut AstExpr,
@@ -739,10 +754,11 @@ impl<'a, 'enc> TypeMapVisitor<'a, 'enc> {
     }
 
     pub fn visit_ast_expr_if_else(&mut self, node: &AstExprIfElse) -> bool {
+        let arena = self.arena;
         unsafe {
-            visit::ast_expr_visit(node.condition, self);
-            visit::ast_expr_visit(node.true_expr, self);
-            visit::ast_expr_visit(node.false_expr, self);
+            visit::ast_expr_visit(arena, node.condition, self);
+            visit::ast_expr_visit(arena, node.true_expr, self);
+            visit::ast_expr_visit(arena, node.false_expr, self);
         }
 
         let true_type_ptr = self.resolved_exprs.find(&node.true_expr);

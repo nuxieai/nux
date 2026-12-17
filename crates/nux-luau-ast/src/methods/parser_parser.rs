@@ -1,3 +1,4 @@
+use crate::arena::AstArena;
 use crate::cst::CstNodeMap;
 use crate::records::allocator::Allocator;
 use crate::records::ast_name::AstName;
@@ -101,6 +102,7 @@ impl<'src, 'names> Parser<'src, 'names> {
             options: options.clone(),
             lexer: Lexer::new(buffer, names, resume_position),
             allocator,
+            arena: AstArena::new(),
             comment_locations: alloc::vec::Vec::new(),
             hotcomments: alloc::vec::Vec::new(),
             lexemes: alloc::vec::Vec::new(),
@@ -181,6 +183,7 @@ impl<'src, 'names> Parser<'src, 'names> {
         parser.hotcomment_header = false;
 
         if let Some(fragment) = &options.parse_fragment {
+            parser.arena = fragment.arena.clone();
             parser.local_map = fragment.local_map.clone();
             parser.local_stack = fragment.local_stack.clone();
         }

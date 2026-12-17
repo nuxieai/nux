@@ -1,5 +1,4 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
+use crate::arena::{AstSlice, LocalId};
 use crate::records::ast_class_method::AstClassMethod;
 use crate::records::ast_class_property::AstClassProperty;
 use crate::records::ast_local::AstLocal;
@@ -53,16 +52,16 @@ impl Parser<'_, '_> {
             location: self.lexer.current().location,
         });
 
-        let name_local = unsafe {
+        let name_local = {
             let function_depth = self.function_stack.len().saturating_sub(1);
             let loop_depth = self
                 .function_stack
                 .last()
                 .map_or(0, |f| f.loop_depth as usize);
-            (*self.allocator).alloc(AstLocal::new(
+            self.arena.alloc_local(AstLocal::new(
                 name.name,
                 name.location,
-                core::ptr::null_mut(),
+                LocalId::NONE,
                 function_depth,
                 loop_depth,
                 core::ptr::null_mut(),
@@ -157,25 +156,27 @@ impl Parser<'_, '_> {
                     &match_function,
                     &name.name,
                     None,
-                    &AstArray::default(),
+                    AstSlice::EMPTY,
                     false,
                     None,
                 )?;
 
                 p.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
-                let first_arg_info = unsafe {
-                    if (*body).args.size > 0 {
-                        let first_arg = *(*body).args.data;
-                        if !(*first_arg).annotation.is_null() {
-                            Some(((*first_arg).name, (*(*first_arg).annotation).base.location))
-                        } else {
-                            None
-                        }
+                let first_arg_id = {
+                    let body_args = unsafe { (*body).args };
+                    p.arena.locals(body_args).first().copied()
+                };
+                let first_arg_info = first_arg_id.and_then(|id| {
+                    let first_arg = p.arena.local(id)?;
+                    if !first_arg.annotation.is_null() {
+                        Some((first_arg.name, unsafe {
+                            (*first_arg.annotation).base.location
+                        }))
                     } else {
                         None
                     }
-                };
+                });
                 if let Some((first_arg_name, annot_loc)) = first_arg_info {
                     if p.lexer.names().eq_str(first_arg_name, "self") {
                         p.report_location_c_char_item(
@@ -249,8 +250,10 @@ impl Parser<'_, '_> {
         p.expect_and_consume_type(Type::ReservedEnd, "class")?;
         let location = Location::new(start.begin, end.end);
 
-        let (name_local_loc, name_local_name) =
-            unsafe { ((*name_local).location, (*name_local).name) };
+        let (name_local_loc, name_local_name) = p
+            .arena
+            .local(name_local)
+            .map_or((name.location, name.name), |l| (l.location, l.name));
         if p.recursion_counter > 1 {
             let cls_name = p.lexer.names().as_str_lossy(name_local_name).into_owned();
             p.report_location_c_char_item(

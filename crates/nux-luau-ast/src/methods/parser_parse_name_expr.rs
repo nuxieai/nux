@@ -32,32 +32,35 @@ impl Parser<'_, '_> {
 
         let value = self.local_map.find(&name.name);
 
-        if let Some(local) = value.copied().filter(|p| !p.is_null()) {
-            let local_ref = unsafe { &*local };
-            if local_ref.function_depth < self.type_function_depth {
-                let local_name = self.lexer.names().as_str_lossy(local_ref.name).into_owned();
-                return Ok(self.report_expr_error(
-                    self.lexer.current().location,
-                    AstArray::default(),
-                    format_args!(
-                        "Type function cannot reference outer local '{}'",
-                        local_name
-                    ),
-                )? as *mut AstExpr);
-            }
+        if let Some(local) = value.copied().filter(|id| id.is_some()) {
+            if let Some((local_fn_depth, local_name_id)) =
+                self.arena.local(local).map(|l| (l.function_depth, l.name))
+            {
+                if local_fn_depth < self.type_function_depth {
+                    let local_name = self.lexer.names().as_str_lossy(local_name_id).into_owned();
+                    return Ok(self.report_expr_error(
+                        self.lexer.current().location,
+                        AstArray::default(),
+                        format_args!(
+                            "Type function cannot reference outer local '{}'",
+                            local_name
+                        ),
+                    )? as *mut AstExpr);
+                }
 
-            let upvalue = local_ref.function_depth != self.function_stack.len().saturating_sub(1);
+                let upvalue = local_fn_depth != self.function_stack.len().saturating_sub(1);
 
-            return Ok(self.alloc(AstExprLocal {
-                base: AstExpr {
-                    base: AstNode {
-                        class_index: <AstExprLocal as AstNodeClass>::CLASS_INDEX,
-                        location: name.location,
+                return Ok(self.alloc(AstExprLocal {
+                    base: AstExpr {
+                        base: AstNode {
+                            class_index: <AstExprLocal as AstNodeClass>::CLASS_INDEX,
+                            location: name.location,
+                        },
                     },
-                },
-                local,
-                upvalue,
-            }) as *mut AstExpr);
+                    local,
+                    upvalue,
+                }) as *mut AstExpr);
+            }
         }
 
         Ok(self.alloc(AstExprGlobal {

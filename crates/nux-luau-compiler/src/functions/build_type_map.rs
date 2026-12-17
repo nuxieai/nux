@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::ast_node::AstNode;
@@ -18,8 +18,9 @@ use crate::type_aliases::library_member_type_callback::LibraryMemberTypeCallback
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_type_map(
+    arena: &AstArena,
     function_types: &mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
-    local_types: &mut DenseHashMap<*mut AstLocal, LuauBytecodeType>,
+    local_types: &mut DenseHashMap<LocalId, LuauBytecodeType>,
     expr_types: &mut DenseHashMap<*mut AstExpr, LuauBytecodeType>,
     root: *mut AstNode,
     host_vector_type: HostVectorType,
@@ -32,6 +33,7 @@ pub fn build_type_map(
     bytecode: &mut BytecodeBuilder<'_>,
 ) {
     let mut visitor = TypeMapVisitor::new(
+        arena,
         function_types,
         local_types,
         expr_types,
@@ -46,6 +48,6 @@ pub fn build_type_map(
     );
 
     unsafe {
-        nux_luau_ast::visit::ast_node_visit(root, &mut visitor);
+        nux_luau_ast::visit::ast_node_visit(arena, root, &mut visitor);
     }
 }

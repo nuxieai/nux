@@ -1,7 +1,5 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
+use crate::arena::{AstSlice, AttrId, LocalId};
 use crate::records::ast_expr_function::AstExprFunction;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_type_pack::AstTypePack;
@@ -24,13 +22,18 @@ impl Parser<'_, '_> {
         match_function: &Lexeme,
         debugname: &AstName,
         local_name: Option<&Name>,
-        attributes: &AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
         is_const: bool,
         cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
-    ) -> Result<(*mut AstExprFunction, *mut AstLocal), crate::records::parser::ParseAbort> {
+    ) -> Result<(*mut AstExprFunction, LocalId), crate::records::parser::ParseAbort> {
         let mut start = match_function.location;
-        if let Some(&first_attr) = attributes.as_slice().first() {
-            start = unsafe { (*first_attr).base.location };
+        if let Some(first_attr) = self
+            .arena
+            .attrs(attributes)
+            .first()
+            .and_then(|&id| self.arena.attr(id))
+        {
+            start = first_attr.base.location;
         }
 
         let cst_id = if self.options.store_cst_data {
@@ -127,7 +130,7 @@ impl Parser<'_, '_> {
         } else {
             None
         })?;
-        let mut fun_local: *mut AstLocal = core::ptr::null_mut();
+        let mut fun_local: LocalId = LocalId::NONE;
         if let Some(local_name) = local_name {
             let binding = Binding::new(
                 *local_name,
@@ -164,7 +167,7 @@ impl Parser<'_, '_> {
         let function_depth = p.function_stack.len();
         let node = p.alloc(AstExprFunction::new(
             Location::new(start.begin, end.end),
-            *attributes,
+            attributes,
             generics,
             generic_packs,
             self_,

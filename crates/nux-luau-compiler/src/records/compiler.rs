@@ -14,6 +14,7 @@ use crate::records::table_shape::TableShape;
 use crate::records::variable::Variable;
 use alloc::string::String;
 use alloc::vec::Vec;
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
@@ -39,21 +40,22 @@ pub struct Compiler<'a, 'enc> {
     pub(crate) error: Option<crate::records::compile_error::CompileError>,
     pub bytecode: &'a mut BytecodeBuilder<'enc>,
     pub(crate) options: &'a ResolvedCompileOptions<'a>,
+    pub(crate) arena: &'a AstArena,
     pub functions: DenseHashMap<*mut AstExprFunction, Function>,
-    pub locals: DenseHashMap<*mut AstLocal, Local>,
+    pub locals: DenseHashMap<LocalId, Local>,
     pub globals: DenseHashMap<AstName, Global>,
-    pub variables: DenseHashMap<*mut AstLocal, Variable>,
+    pub variables: DenseHashMap<LocalId, Variable>,
     pub constants: DenseHashMap<*mut AstExpr, Constant>,
-    pub locstants: DenseHashMap<*mut AstLocal, Constant>,
+    pub locstants: DenseHashMap<LocalId, Constant>,
     pub(crate) const_strings: ConstStringPool<'a>,
-    pub table_constants: DenseHashMap<*mut AstLocal, TableConstantKind>,
+    pub table_constants: DenseHashMap<LocalId, TableConstantKind>,
     pub table_shapes: DenseHashMap<*mut AstExprTable, TableShape>,
     pub builtins: DenseHashMap<*mut AstExprCall, i32>,
     pub userdata_types: DenseHashMap<AstName, u8>,
     pub function_types: DenseHashMap<*mut AstExprFunction, Vec<u8>>,
-    pub local_types: DenseHashMap<*mut AstLocal, LuauBytecodeType>,
+    pub local_types: DenseHashMap<LocalId, LuauBytecodeType>,
     pub expr_types: DenseHashMap<*mut AstExpr, LuauBytecodeType>,
-    pub class_locals: DenseHashMap<AstName, *mut AstLocal>,
+    pub class_locals: DenseHashMap<AstName, LocalId>,
     pub inline_builtins: DenseHashMap<*mut AstExprCall, i32>,
     pub inline_builtins_backup: DenseHashMap<*mut AstExprCall, i32>,
     pub expr_changes: Vec<crate::records::expr_constant_change::ExprConstantChange>,
@@ -72,8 +74,8 @@ pub struct Compiler<'a, 'enc> {
     pub block_depth: usize,
     pub getfenv_used: bool,
     pub setfenv_used: bool,
-    pub local_stack: Vec<*mut AstLocal>,
-    pub upvals: Vec<*mut AstLocal>,
+    pub local_stack: Vec<LocalId>,
+    pub upvals: Vec<LocalId>,
     pub loop_jumps: Vec<LoopJump>,
     pub loops: Vec<Loop>,
     pub inline_frames: Vec<InlineFrame>,
@@ -81,6 +83,15 @@ pub struct Compiler<'a, 'enc> {
 }
 
 impl Compiler<'_, '_> {
+    #[inline]
+    pub(crate) fn local(&self, id: LocalId) -> Option<&AstLocal> {
+        if id == self.exports.export_table_local_id {
+            Some(&self.exports.export_table_local)
+        } else {
+            self.arena.local(id)
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn push_reg_scope_top(&mut self, top: u32) -> u32 {
         assert!(top <= self.reg_top);

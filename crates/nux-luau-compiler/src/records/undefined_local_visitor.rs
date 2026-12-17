@@ -35,9 +35,9 @@
 //!   - translates_to -> rust_item UndefinedLocalVisitor
 
 use crate::records::compiler::Compiler;
+use nux_luau_ast::arena::LocalId;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
@@ -45,8 +45,8 @@ use nux_luau_common::records::dense_hash_set::DenseHashSet;
 #[derive(Debug, Clone)]
 pub struct UndefinedLocalVisitor<'b, 'a, 'enc> {
     pub(crate) self_: &'b Compiler<'a, 'enc>,
-    pub(crate) undef: *mut AstLocal,
-    pub(crate) locals: DenseHashSet<*mut AstLocal>,
+    pub(crate) undef: LocalId,
+    pub(crate) locals: DenseHashSet<LocalId>,
 }
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
@@ -55,15 +55,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     ) -> UndefinedLocalVisitor<'_, 'a, 'enc> {
         UndefinedLocalVisitor {
             self_: self,
-            undef: core::ptr::null_mut(),
-            locals: DenseHashSet::new(core::ptr::null_mut()),
+            undef: LocalId::NONE,
+            locals: DenseHashSet::new(LocalId::NONE),
         }
     }
 }
 
 impl UndefinedLocalVisitor<'_, '_, '_> {
-    pub fn check(&mut self, local: *mut AstLocal) {
-        if self.undef.is_null() && self.locals.contains(&local) {
+    pub fn check(&mut self, local: LocalId) {
+        if self.undef.is_none() && self.locals.contains(&local) {
             self.undef = local;
         }
     }
@@ -83,7 +83,10 @@ impl UndefinedLocalVisitor<'_, '_, '_> {
         };
 
         for &uv in &f.upvals {
-            let depth = unsafe { (*uv).function_depth };
+            let Some(uv_local) = self.self_.local(uv) else {
+                continue;
+            };
+            let depth = uv_local.function_depth;
             LUAU_ASSERT!(depth < node.function_depth);
 
             if depth == node.function_depth.saturating_sub(1) {

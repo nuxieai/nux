@@ -1,5 +1,4 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
+use crate::arena::{AstSlice, AttrId};
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 use crate::scratch::ScratchAttr;
@@ -9,7 +8,7 @@ impl Parser<'_, '_> {
     pub(crate) fn parse_attributes(
         &mut self,
         collect_cst_attr_lists: bool,
-    ) -> Result<AstArray<*mut AstAttr>, crate::records::parser::ParseAbort> {
+    ) -> Result<AstSlice<AttrId>, crate::records::parser::ParseAbort> {
         let r#type = self.lexer.current().r#type;
 
         nux_luau_common::macros::luau_assert::LUAU_ASSERT!(
@@ -30,6 +29,6 @@ impl Parser<'_, '_> {
             }
         }
 
-        Ok(p.copy_scratch(attributes))
+        Ok(p.copy_scratch_attrs(attributes))
     }
 }

@@ -3,6 +3,7 @@ use crate::records::compile_options::{lookup_ast_name, ResolvedCompileOptions};
 use crate::records::compiler::Compiler;
 use crate::records::constant::ConstStringPool;
 use crate::records::exports::Exports;
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
@@ -16,6 +17,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     pub(crate) fn compiler(
         bytecode: &'a mut BytecodeBuilder<'enc>,
         options: &'a ResolvedCompileOptions<'a>,
+        arena: &'a AstArena,
         names: &'a mut AstNameTable,
     ) -> Compiler<'a, 'enc> {
         let host_vector_type = options
@@ -29,19 +31,20 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             error: None,
             bytecode,
             options,
+            arena,
             functions: DenseHashMap::new(core::ptr::null_mut()),
-            locals: DenseHashMap::new(core::ptr::null_mut()),
+            locals: DenseHashMap::new(LocalId::NONE),
             globals: DenseHashMap::new(AstName::default()),
-            variables: DenseHashMap::new(core::ptr::null_mut()),
+            variables: DenseHashMap::new(LocalId::NONE),
             constants: DenseHashMap::new(core::ptr::null_mut()),
-            locstants: DenseHashMap::new(core::ptr::null_mut()),
+            locstants: DenseHashMap::new(LocalId::NONE),
             const_strings: ConstStringPool::new(),
-            table_constants: DenseHashMap::new(core::ptr::null_mut()),
+            table_constants: DenseHashMap::new(LocalId::NONE),
             table_shapes: DenseHashMap::new(core::ptr::null_mut()),
             builtins: DenseHashMap::new(core::ptr::null_mut()),
             userdata_types: DenseHashMap::new(AstName::default()),
             function_types: DenseHashMap::new(core::ptr::null_mut()),
-            local_types: DenseHashMap::new(core::ptr::null_mut()),
+            local_types: DenseHashMap::new(LocalId::NONE),
             expr_types: DenseHashMap::new(core::ptr::null_mut()),
             class_locals: DenseHashMap::new(AstName::default()),
             inline_builtins: DenseHashMap::new(core::ptr::null_mut()),
@@ -53,7 +56,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             exports: Exports::new(AstLocal::new(
                 export_name,
                 Location::default(),
-                core::ptr::null_mut(),
+                LocalId::NONE,
                 0,
                 0,
                 core::ptr::null_mut(),
@@ -87,7 +90,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 pub(crate) fn compiler_compiler<'a, 'enc>(
     bytecode: &'a mut BytecodeBuilder<'enc>,
     options: &'a ResolvedCompileOptions<'a>,
+    arena: &'a AstArena,
     names: &'a mut AstNameTable,
 ) -> Compiler<'a, 'enc> {
-    Compiler::compiler(bytecode, options, names)
+    Compiler::compiler(bytecode, options, arena, names)
 }

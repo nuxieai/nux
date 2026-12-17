@@ -21,20 +21,20 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 use nux_luau_common::records::dense_hash_set::DenseHashSet;
 
 use crate::records::variable::Variable;
-use nux_luau_ast::records::ast_local::AstLocal;
+use nux_luau_ast::arena::LocalId;
 
 #[derive(Debug)]
 pub struct TableMutationTracker<'a> {
-    pub(crate) variables: &'a DenseHashMap<*mut AstLocal, Variable>,
-    pub(crate) escaped: DenseHashSet<*mut AstLocal>,
+    pub(crate) variables: &'a DenseHashMap<LocalId, Variable>,
+    pub(crate) escaped: DenseHashSet<LocalId>,
 }
 
 impl<'a> TableMutationTracker<'a> {
     #[allow(clippy::self_named_constructors)]
-    pub fn table_mutation_tracker(variables: &'a DenseHashMap<*mut AstLocal, Variable>) -> Self {
+    pub fn table_mutation_tracker(variables: &'a DenseHashMap<LocalId, Variable>) -> Self {
         Self {
             variables,
-            escaped: DenseHashSet::new(core::ptr::null_mut()),
+            escaped: DenseHashSet::new(LocalId::NONE),
         }
     }
 
@@ -141,7 +141,7 @@ impl<'a> AstVisitor for TableMutationTracker<'a> {
     }
 
     fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
-        for (&value, _var) in node.values.as_slice().iter().zip(node.vars.as_slice()) {
+        for &value in node.values.as_slice().iter().take(node.vars.len()) {
             self.mark_escaped(value);
         }
         true

@@ -1,5 +1,5 @@
+use crate::arena::LocalId;
 use crate::records::ast_expr_function::AstExprFunction;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_local_function::AstStatLocalFunction;
@@ -10,7 +10,7 @@ use crate::rtti::AstNodeClass;
 impl AstStatLocalFunction {
     pub fn new(
         location: Location,
-        name: *mut AstLocal,
+        name: LocalId,
         func: *mut AstExprFunction,
         is_const: bool,
         const_keyword_begin: Position,
@@ -34,7 +34,7 @@ impl AstStatLocalFunction {
 #[allow(non_snake_case)]
 pub fn ast_stat_local_function_ast_stat_local_function(
     location: Location,
-    name: *mut AstLocal,
+    name: LocalId,
     func: *mut AstExprFunction,
     is_const: bool,
     const_keyword_begin: Position,

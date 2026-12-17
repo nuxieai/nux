@@ -1,5 +1,4 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
+use crate::arena::{AstSlice, AttrId};
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchCstAttrList, ScratchMark};
@@ -7,14 +6,16 @@ use crate::scratch::{ScratchCstAttrList, ScratchMark};
 impl Parser<'_, '_> {
     pub(crate) fn get_attribute_start_location(
         &self,
-        attributes: &AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
         cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
         default_location: Location,
     ) -> Location {
-        let first_attr_location = attributes
-            .as_slice()
+        let first_attr_location = self
+            .arena
+            .attrs(attributes)
             .first()
-            .map(|&attr| unsafe { (*attr).base.location });
+            .and_then(|&attr_id| self.arena.attr(attr_id))
+            .map(|attr| attr.base.location);
         let first_cst_position = cst_attr_lists
             .and_then(|lists| self.scratch_first(lists))
             .map(|list| list.at_bracket_position);

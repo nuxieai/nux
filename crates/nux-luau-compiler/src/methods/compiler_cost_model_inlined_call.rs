@@ -18,17 +18,14 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         Ok(unsafe {
             let func_ref = &*func;
             let expr_ref = &*expr;
+            let func_args = self.arena.locals(func_ref.args);
+            let expr_args = expr_ref.args.as_slice();
 
-            for i in 0..func_ref.args.size {
-                let var = *func_ref.args.data.add(i);
-                let arg = if i < expr_ref.args.size {
-                    *expr_ref.args.data.add(i)
-                } else {
-                    core::ptr::null_mut()
-                };
+            for (i, &var) in func_args.iter().enumerate() {
+                let arg = expr_args.get(i).copied().unwrap_or(core::ptr::null_mut());
 
-                if i.saturating_add(1) == expr_ref.args.size
-                    && func_ref.args.size > expr_ref.args.size
+                if i.saturating_add(1) == expr_args.len()
+                    && func_args.len() > expr_args.len()
                     && self.is_expr_mult_ret(arg)
                 {
                     break;
@@ -57,6 +54,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             self.local_changes.clear();
 
             fold_constants(
+                self.arena,
                 &mut self.constants,
                 &mut self.variables,
                 &mut self.locstants,
@@ -74,14 +72,14 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             .map_err(|e| self.abort_with_error(e))?;
 
             let cost = model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
+                self.arena,
                 func_ref.body as *mut AstNode,
-                func_ref.args.as_slice(),
+                func_args,
                 &self.builtins,
                 &self.constants,
             );
 
-            for i in 0..func_ref.args.size {
-                let arg = *func_ref.args.data.add(i);
+            for &arg in func_args {
                 if let Some(var) = self.locstants.find_mut(&arg) {
                     var.r#type = Type::Type_Unknown;
                 }

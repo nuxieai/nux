@@ -137,7 +137,6 @@ mod tests {
     /// scheme must be checked. If a future node collides, add a salt to its name
     /// here and in its `impl AstNodeClass`.
     const RTTI_NAMES: &[&str] = &[
-        "AstAttr",
         "AstGenericType",
         "AstGenericTypePack",
         "AstExprGroup",

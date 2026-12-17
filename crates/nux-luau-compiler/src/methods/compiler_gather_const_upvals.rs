@@ -7,9 +7,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         &mut self,
         func: *mut AstExprFunction,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
+        let arena = self.arena;
         let mut visitor = self.const_upvalue_visitor_const_upvalue_visitor();
         unsafe {
-            nux_luau_ast::visit::ast_stat_block_visit(&*(*func).body, &mut visitor);
+            nux_luau_ast::visit::ast_stat_block_visit(arena, &*(*func).body, &mut visitor);
         }
         for local in visitor.upvals {
             self.get_upval(local)?;

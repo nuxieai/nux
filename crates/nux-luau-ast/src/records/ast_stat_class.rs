@@ -1,6 +1,6 @@
+use crate::arena::LocalId;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_stat::AstStat;
 use crate::type_aliases::ast_class_member::AstClassMember;
 
@@ -8,7 +8,7 @@ use crate::type_aliases::ast_class_member::AstClassMember;
 #[derive(Debug, Clone)]
 pub struct AstStatClass {
     pub base: AstStat,
-    pub name: *mut AstLocal,
+    pub name: LocalId,
     pub super_: *mut AstExpr,
     pub members: AstArray<AstClassMember>,
     pub exported: bool,

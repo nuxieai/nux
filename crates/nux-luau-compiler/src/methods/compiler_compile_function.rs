@@ -44,18 +44,18 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
 
             let saved_reg_top = self.reg_top;
-            let self_: usize = if !func_ref.self_.is_null() { 1 } else { 0 };
-            let fid = self.bytecode.begin_function(
-                self_.saturating_add(func_ref.args.size) as u8,
-                func_ref.vararg,
-            );
+            let func_args = self.arena.locals(func_ref.args);
+            let self_: usize = usize::from(func_ref.self_.is_some());
+            let fid = self
+                .bytecode
+                .begin_function(self_.saturating_add(func_args.len()) as u8, func_ref.vararg);
 
             self.set_debug_line_ast_node(func as *mut AstNode);
 
             if func_ref.vararg {
                 self.bytecode.emit_abc(
                     LuauOpcode::LOP_PREPVARARGS,
-                    self_.saturating_add(func_ref.args.size) as u8,
+                    self_.saturating_add(func_args.len()) as u8,
                     0,
                     0,
                 );
@@ -63,17 +63,13 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             let args = self.alloc_reg(
                 func as *mut AstNode,
-                self_.saturating_add(func_ref.args.size) as u32,
+                self_.saturating_add(func_args.len()) as u32,
             )?;
-            if !func_ref.self_.is_null() {
+            if func_ref.self_.is_some() {
                 self.push_local(func_ref.self_, args, 0)?;
             }
-            for i in 0..func_ref.args.size {
-                self.push_local(
-                    *func_ref.args.data.add(i),
-                    args.wrapping_add(self_ as u8).wrapping_add(i as u8),
-                    0,
-                )?;
+            for (i, &arg) in func_args.iter().enumerate() {
+                self.push_local(arg, args.wrapping_add(self_ as u8).wrapping_add(i as u8), 0)?;
             }
 
             self.arg_count = self.local_stack.len();
@@ -123,8 +119,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             if self.options.debug_level >= 2 {
                 for &l in &self.upvals {
-                    self.bytecode
-                        .push_debug_upval_bytes(self.names.as_bytes((*l).name));
+                    let name = if l == self.exports.export_table_local_id {
+                        Some(self.exports.export_table_local.name)
+                    } else {
+                        self.arena.local(l).map(|local| local.name)
+                    };
+                    if let Some(name) = name {
+                        self.bytecode
+                            .push_debug_upval_bytes(self.names.as_bytes(name));
+                    }
                 }
             }
 
@@ -152,7 +155,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             if func_ref.function_depth == 0 && !self.has_loops {
                 *protoflags |= 2; // LPF_NATIVE_COLD = 1 << 1 (was wrongly 1)
             }
-            if func_ref.has_native_attribute() {
+            if func_ref.has_native_attribute(self.arena) {
                 *protoflags |= 4; // LPF_NATIVE_FUNCTION = 1 << 2 (was wrongly 2)
             }
             if nux_luau_common::FFlag::LuauExportValueSyntax.get()
@@ -173,8 +176,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             {
                 *protoflags |= 8; // LPF_INLINABLE = 1 << 3
                 cost_model = model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
+                    self.arena,
                     func_ref.body as *mut AstNode,
-                    func_ref.args.as_slice(),
+                    func_args,
                     &self.builtins,
                     &self.constants,
                 );
@@ -194,14 +198,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
             if self.options.optimization_level >= 2
                 && !func_ref.vararg
-                && func_ref.self_.is_null()
+                && func_ref.self_.is_none()
                 && !self.getfenv_used
                 && !self.setfenv_used
             {
                 let cost_model = if cost_model == 0 {
                     model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
+                        self.arena,
                         func_ref.body as *mut AstNode,
-                        func_ref.args.as_slice(),
+                        func_args,
                         &self.builtins,
                         &self.constants,
                     )
@@ -209,8 +214,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     cost_model
                 };
                 let returns_one = if self.always_terminates(func_ref.body as *mut AstStat) {
+                    let arena = self.arena;
                     let mut rv = self.return_visitor_return_visitor();
-                    nux_luau_ast::visit::ast_stat_block_visit(&*func_ref.body, &mut rv);
+                    nux_luau_ast::visit::ast_stat_block_visit(arena, &*func_ref.body, &mut rv);
                     Some(rv.returns_one)
                 } else {
                     None
@@ -221,9 +227,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     f.can_inline = !nux_luau_common::FFlag::DebugLuauNoInline.get()
                         || func_ref
                             .get_attribute(
+                                self.arena,
                                 nux_luau_ast::records::ast_attr::AstAttrType::DebugNoinline,
                             )
-                            .is_null();
+                            .is_none();
                     f.stack_size = self.stack_size;
                     f.cost_model = cost_model;
                     if let Some(returns_one) = returns_one {

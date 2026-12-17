@@ -1,9 +1,9 @@
-use nux_luau_ast::records::ast_local::AstLocal;
+use nux_luau_ast::arena::LocalId;
 
 #[derive(Debug, Clone, Default)]
 pub struct Function {
     pub(crate) id: u32,
-    pub(crate) upvals: Vec<*mut AstLocal>,
+    pub(crate) upvals: Vec<LocalId>,
     pub(crate) cost_model: u64,
     pub(crate) stack_size: core::ffi::c_uint,
     pub(crate) can_inline: bool,

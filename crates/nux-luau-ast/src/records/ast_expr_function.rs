@@ -6,12 +6,11 @@
 //! `has_native_attribute`/`has_attribute`/`get_attribute`/`visit` methods are
 //! separate items.
 
+use crate::arena::{AstSlice, AttrId, LocalId};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::ast_type_pack::AstTypePack;
@@ -21,11 +20,11 @@ use crate::records::location::Location;
 #[derive(Debug, Clone)]
 pub struct AstExprFunction {
     pub base: AstExpr,
-    pub attributes: AstArray<*mut AstAttr>,
+    pub attributes: AstSlice<AttrId>,
     pub generics: AstArray<*mut AstGenericType>,
     pub generic_packs: AstArray<*mut AstGenericTypePack>,
-    pub self_: *mut AstLocal,
-    pub args: AstArray<*mut AstLocal>,
+    pub self_: LocalId,
+    pub args: AstSlice<LocalId>,
     pub return_annotation: *mut AstTypePack,
     pub vararg: bool,
     pub vararg_location: Location,

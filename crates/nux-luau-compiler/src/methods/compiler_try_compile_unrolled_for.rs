@@ -72,6 +72,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         let cost_model = model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
+            self.arena,
             stat_ref.body as *mut nux_luau_ast::records::ast_node::AstNode,
             &[stat_ref.var],
             &self.builtins,

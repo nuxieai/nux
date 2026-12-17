@@ -1,11 +1,10 @@
 use core::mem;
-use core::ptr;
 
+use nux_luau_ast::arena::{AstArena, LocalId};
 use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_ast::records::ast_expr_local::AstExprLocal;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
@@ -22,44 +21,48 @@ use nux_luau_common::records::dense_hash_set::DenseHashSet;
 use crate::enums::global::Global;
 use crate::records::variable::Variable;
 
-#[derive(Debug, Clone)]
-pub struct ValueVisitor {
+#[derive(Debug)]
+pub struct ValueVisitor<'a> {
+    pub(crate) arena: &'a AstArena,
     pub(crate) globals: DenseHashMap<AstName, Global>,
-    pub(crate) variables: DenseHashMap<*mut AstLocal, Variable>,
-    pub(crate) class_locals: DenseHashMap<AstName, *mut AstLocal>,
-    pub(crate) exported_functions: *mut DenseHashSet<*mut AstLocal>,
-    pub(crate) exported_variables: *mut alloc::vec::Vec<*mut AstLocal>,
+    pub(crate) variables: DenseHashMap<LocalId, Variable>,
+    pub(crate) class_locals: DenseHashMap<AstName, LocalId>,
+    pub(crate) exported_functions: Option<&'a mut DenseHashSet<LocalId>>,
+    pub(crate) exported_variables: Option<&'a mut alloc::vec::Vec<LocalId>>,
 }
 
-impl ValueVisitor {
+impl<'a> ValueVisitor<'a> {
     #[allow(clippy::self_named_constructors)]
     pub fn value_visitor(
+        arena: &'a AstArena,
         globals: &mut DenseHashMap<AstName, Global>,
-        variables: &mut DenseHashMap<*mut AstLocal, Variable>,
-        class_locals: &mut DenseHashMap<AstName, *mut AstLocal>,
+        variables: &mut DenseHashMap<LocalId, Variable>,
+        class_locals: &mut DenseHashMap<AstName, LocalId>,
     ) -> Self {
         let globals_owned = mem::replace(globals, DenseHashMap::new(AstName::new()));
-        let variables_owned = mem::replace(variables, DenseHashMap::new(ptr::null_mut()));
+        let variables_owned = mem::replace(variables, DenseHashMap::new(LocalId::NONE));
         let class_locals_owned = mem::replace(class_locals, DenseHashMap::new(AstName::new()));
         ValueVisitor {
+            arena,
             globals: globals_owned,
             variables: variables_owned,
             class_locals: class_locals_owned,
-            exported_functions: core::ptr::null_mut(),
-            exported_variables: core::ptr::null_mut(),
+            exported_functions: None,
+            exported_variables: None,
         }
     }
 
     pub fn value_visitor_with_exports(
+        arena: &'a AstArena,
         globals: &mut DenseHashMap<AstName, Global>,
-        variables: &mut DenseHashMap<*mut AstLocal, Variable>,
-        class_locals: &mut DenseHashMap<AstName, *mut AstLocal>,
-        exported_functions: &mut DenseHashSet<*mut AstLocal>,
-        exported_variables: &mut alloc::vec::Vec<*mut AstLocal>,
+        variables: &mut DenseHashMap<LocalId, Variable>,
+        class_locals: &mut DenseHashMap<AstName, LocalId>,
+        exported_functions: &'a mut DenseHashSet<LocalId>,
+        exported_variables: &'a mut alloc::vec::Vec<LocalId>,
     ) -> Self {
-        let mut visitor = Self::value_visitor(globals, variables, class_locals);
-        visitor.exported_functions = exported_functions;
-        visitor.exported_variables = exported_variables;
+        let mut visitor = Self::value_visitor(arena, globals, variables, class_locals);
+        visitor.exported_functions = Some(exported_functions);
+        visitor.exported_variables = Some(exported_variables);
         visitor
     }
 
@@ -72,11 +75,11 @@ impl ValueVisitor {
 
         let local = unsafe { ast_node_as::<AstExprLocal>(var_ptr) };
         if !local.is_null() {
-            let local_ptr = unsafe { (*local).local };
+            let local_id = unsafe { (*local).local };
             // C++ `variables[lv->local].written = true`: operator[] creates the entry
             // if it doesn't exist, so use get_or_insert (find_mut would miss new keys,
             // e.g. a numeric for-loop variable assigned inside its body).
-            if let Some(var) = self.variables.get_or_insert(local_ptr) {
+            if let Some(var) = self.variables.get_or_insert(local_id) {
                 var.written = true;
             }
             return;
@@ -93,34 +96,33 @@ impl ValueVisitor {
 
         // C++ `var->visit(this)`: track assignments inside complex lvalues such as
         // `t[function() t = nil end] = 5` by dispatching through the node walker.
-        unsafe { nux_luau_ast::visit::ast_expr_visit(var, self) };
+        let arena = self.arena;
+        unsafe { nux_luau_ast::visit::ast_expr_visit(arena, var, self) };
     }
 
     pub fn visit_ast_stat_local(&mut self, node: &AstStatLocal) -> bool {
-        let vars = node.vars.as_slice();
+        let vars = self.arena.locals(node.vars);
         let values = node.values.as_slice();
 
         // C++ `variables[vars[i]].init = values[i]`: operator[] creates the entry if
         // absent (default written/constant), but only overwrites `.init` if it exists.
-        for (&var_ptr, &init_ptr) in vars.iter().zip(values.iter()) {
-            if let Some(var) = self.variables.get_or_insert(var_ptr) {
+        for (&var_id, &init_ptr) in vars.iter().zip(values.iter()) {
+            if let Some(var) = self.variables.get_or_insert(var_id) {
                 var.init = init_ptr;
             }
         }
 
-        for &var_ptr in vars.get(values.len()..).unwrap_or(&[]) {
-            if let Some(var) = self.variables.get_or_insert(var_ptr) {
+        for &var_id in vars.get(values.len()..).unwrap_or(&[]) {
+            if let Some(var) = self.variables.get_or_insert(var_id) {
                 var.init = core::ptr::null_mut();
             }
         }
 
-        if nux_luau_common::FFlag::LuauOptimizeExportTable.get()
-            && !self.exported_variables.is_null()
-        {
-            unsafe {
-                for &local in vars {
-                    if (*local).is_exported {
-                        (*self.exported_variables).push(local);
+        if nux_luau_common::FFlag::LuauOptimizeExportTable.get() {
+            if let Some(exported_variables) = self.exported_variables.as_deref_mut() {
+                for &local_id in vars {
+                    if self.arena.local(local_id).is_some_and(|l| l.is_exported) {
+                        exported_variables.push(local_id);
                     }
                 }
             }
@@ -137,8 +139,9 @@ impl ValueVisitor {
         for &var in node.vars.as_slice() {
             self.assign(var);
         }
+        let arena = self.arena;
         for &value in node.values.as_slice() {
-            unsafe { nux_luau_ast::visit::ast_expr_visit(value, self) };
+            unsafe { nux_luau_ast::visit::ast_expr_visit(arena, value, self) };
         }
 
         false
@@ -149,23 +152,25 @@ impl ValueVisitor {
     /// children are traversed here, not by the generic walker.
     pub fn visit_ast_stat_compound_assign(&mut self, node: &AstStatCompoundAssign) -> bool {
         self.assign(node.var);
-        unsafe { nux_luau_ast::visit::ast_expr_visit(node.value, self) };
+        let arena = self.arena;
+        unsafe { nux_luau_ast::visit::ast_expr_visit(arena, node.value, self) };
 
         false
     }
 
     pub fn visit_ast_stat_local_function(&mut self, node: &AstStatLocalFunction) -> bool {
-        if let Some(var) = self.variables.get_or_insert(node.name as *mut _) {
+        if let Some(var) = self.variables.get_or_insert(node.name) {
             var.init = node.func as *mut _;
         }
 
-        if nux_luau_common::FFlag::LuauOptimizeExportTable.get()
-            && !self.exported_functions.is_null()
-        {
-            unsafe {
-                if (*node.name).is_exported {
-                    (*self.exported_functions).insert(node.name);
-                    (*self.exported_variables).push(node.name);
+        if nux_luau_common::FFlag::LuauOptimizeExportTable.get() {
+            if let (Some(exported_functions), Some(exported_variables)) = (
+                self.exported_functions.as_deref_mut(),
+                self.exported_variables.as_deref_mut(),
+            ) {
+                if self.arena.local(node.name).is_some_and(|l| l.is_exported) {
+                    exported_functions.insert(node.name);
+                    exported_variables.push(node.name);
                 }
             }
         }
@@ -179,15 +184,16 @@ impl ValueVisitor {
         // visit_expr_function callback (registers args) AND recurses into the
         // function body. Calling the bare callback skipped the body, so no local
         // declared inside the function was ever tracked (recordValue then panicked).
-        unsafe { nux_luau_ast::visit::ast_expr_visit(node.func as *mut AstExpr, self) };
+        let arena = self.arena;
+        unsafe { nux_luau_ast::visit::ast_expr_visit(arena, node.func as *mut AstExpr, self) };
         false
     }
 
     pub fn visit_ast_expr_function(&mut self, node: &AstExprFunction) -> bool {
         // C++ `variables[arg].init = nullptr`: operator[] overwrites `.init` for an
         // existing entry (try_insert would leave it unchanged).
-        for &arg in node.args.as_slice() {
-            if !arg.is_null() {
+        for &arg in self.arena.locals(node.args) {
+            if arg.is_some() {
                 if let Some(var) = self.variables.get_or_insert(arg) {
                     var.init = core::ptr::null_mut();
                 }
@@ -203,8 +209,9 @@ impl ValueVisitor {
         }
 
         let local = decl.name;
-        let local_name = unsafe { (*local).name };
-        self.class_locals.set(local_name, local);
+        if let Some(local_name) = self.arena.local(local).map(|l| l.name) {
+            self.class_locals.set(local_name, local);
+        }
         if let Some(var) = self.variables.get_or_insert(local) {
             var.written = true;
         }
@@ -217,7 +224,7 @@ impl ValueVisitor {
 // `dispatch_node`) to the concrete `visit_ast_*` overloads. Only the statements
 // the C++ `ValueVisitor` overrides are listed; everything else uses the trait's
 // default (recurse) behavior.
-impl nux_luau_ast::records::ast_visitor::AstVisitor for ValueVisitor {
+impl nux_luau_ast::records::ast_visitor::AstVisitor for ValueVisitor<'_> {
     fn visit_stat_local(&mut self, node: &AstStatLocal) -> bool {
         self.visit_ast_stat_local(node)
     }

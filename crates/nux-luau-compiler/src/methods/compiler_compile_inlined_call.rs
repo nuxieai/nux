@@ -11,7 +11,6 @@ use nux_luau_ast::records::ast_expr::AstExpr;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
-use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
@@ -28,7 +27,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         let saved_reg_top = self.reg_top;
         let old_locals = self.local_stack.len();
-        let (func_args, func_body) = unsafe { ((*func).args.as_slice(), (*func).body) };
+        let (func_args_slice, func_body) = unsafe { ((*func).args, (*func).body) };
+        let func_args = self.arena.locals(func_args_slice);
         let expr_args = unsafe { (*expr).args.as_slice() };
         let func_args_size = func_args.len();
         let expr_args_size = expr_args.len();
@@ -123,26 +123,18 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 });
             } else {
                 let le = self.get_expr_local(arg);
-                let lv_written = if !le.is_null() {
-                    let local = unsafe { (*le).local };
-                    self.variables.find(&local).map(|v| v.written)
-                } else {
-                    None
-                };
+                let le_local = (!le.is_null()).then(|| unsafe { (*le).local });
+                let lv_written =
+                    le_local.and_then(|local| self.variables.find(&local).map(|v| v.written));
                 let reg: i32 = if !le.is_null() {
                     self.get_expr_local_reg(le as *mut AstExpr)
                 } else {
                     -1
                 };
                 if reg >= 0 && (lv_written.is_none() || lv_written == Some(false)) {
-                    let lv_init = if !le.is_null() {
-                        let local = unsafe { (*le).local };
-                        self.variables
-                            .find(&local)
-                            .map_or(core::ptr::null_mut(), |v| v.init)
-                    } else {
-                        core::ptr::null_mut()
-                    };
+                    let lv_init = le_local
+                        .and_then(|local| self.variables.find(&local))
+                        .map_or(core::ptr::null_mut(), |v| v.init);
                     args.push(InlineArg {
                         local: var,
                         reg: reg as u8,
@@ -199,6 +191,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         });
 
         analyze_builtins(
+            self.arena,
             &mut self.inline_builtins,
             &self.globals,
             &self.variables,
@@ -228,6 +221,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         self.local_changes.clear();
 
         fold_constants(
+            self.arena,
             &mut self.constants,
             &mut self.variables,
             &mut self.locstants,

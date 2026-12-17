@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+pub mod arena;
 #[cfg(test)]
 mod ast_visitor_tests;
 pub mod cst;

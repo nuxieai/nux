@@ -1,6 +1,6 @@
+use crate::arena::{AstSlice, LocalId};
 use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::location::Location;
@@ -9,7 +9,7 @@ use crate::records::location::Location;
 #[derive(Debug)]
 pub struct AstStatForIn {
     pub base: AstStat,
-    pub vars: AstArray<*mut AstLocal>,
+    pub vars: AstSlice<LocalId>,
     pub values: AstArray<*mut AstExpr>,
     pub body: *mut AstStatBlock,
     pub has_in: bool,

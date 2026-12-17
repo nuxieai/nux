@@ -1,10 +1,9 @@
+use crate::arena::{AstSlice, AttrId, LocalId};
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat_block::AstStatBlock;
@@ -16,11 +15,11 @@ impl AstExprFunction {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         location: Location,
-        attributes: AstArray<*mut AstAttr>,
+        attributes: AstSlice<AttrId>,
         generics: AstArray<*mut AstGenericType>,
         generic_packs: AstArray<*mut AstGenericTypePack>,
-        self_: *mut AstLocal,
-        args: AstArray<*mut AstLocal>,
+        self_: LocalId,
+        args: AstSlice<LocalId>,
         vararg: bool,
         vararg_location: Location,
         body: *mut AstStatBlock,
