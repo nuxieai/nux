@@ -516,8 +516,42 @@ fn validate_property_value(
                 Err(BatchProblem::ValueDoesNotFit { property })
             };
         }
-        if property == css_keys::PRESS_BACKGROUND_COLOR {
+        if property == css_keys::PRESS_BACKGROUND_COLOR
+            || matches!(
+                property,
+                crate::layout::PROP_APP_HOVER_BACKGROUND_COLOR
+                    | crate::layout::PROP_APP_HOVER_COLOR
+                    | crate::layout::PROP_APP_HOVER_BORDER_COLOR
+                    | crate::layout::PROP_APP_FOCUS_RING_COLOR
+            )
+        {
             return if matches!(value, BorrowedValue::Color(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if matches!(
+            property,
+            crate::layout::PROP_APP_HOVER_OPACITY | crate::layout::PROP_APP_BACKDROP_BLUR
+        ) {
+            return if matches!(value, BorrowedValue::Number(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if matches!(
+            property,
+            crate::layout::PROP_APP_CURSOR_STYLE
+                | crate::layout::PROP_APP_FONT_VARIANT_NUMERIC
+                | crate::layout::PROP_APP_FLEX_WRAP
+                | crate::layout::PROP_APP_ALIGN_CONTENT
+                | crate::layout::PROP_APP_OVERFLOW_X
+                | crate::layout::PROP_APP_OVERFLOW_Y
+                | crate::layout::PROP_APP_Z_INDEX
+        ) {
+            return if matches!(value, BorrowedValue::Text(_)) {
                 Ok(())
             } else {
                 Err(BatchProblem::ValueDoesNotFit { property })
@@ -692,6 +726,9 @@ pub struct Scene {
     pending_script_event_bytes: usize,
     pending_motion_report_count: usize,
     pending_focus_changed: bool,
+    pending_hover_changed: bool,
+    active_cursor: crate::layout::CursorStyle,
+    script_cursor_override: Option<crate::layout::CursorStyle>,
     /// Interactive `<canvas>` overlays that declined `pointerDown` for a given
     /// `pointer_id`, suppressed from blocking press-release hit-tests until up/cancel.
     declined_script_overlays: FastMap<i32, Vec<NodeIdx>>,
@@ -827,6 +864,9 @@ impl Scene {
             pending_script_event_bytes: 0,
             pending_motion_report_count: 0,
             pending_focus_changed: false,
+            pending_hover_changed: false,
+            active_cursor: crate::layout::CursorStyle::Default,
+            script_cursor_override: None,
             declined_script_overlays: FastMap::default(),
         }
     }
@@ -1474,13 +1514,17 @@ impl Scene {
                     NodeFlags::CLIPS_OVERFLOW,
                     self.layout.box_clips_overflow(BoxId::ROOT),
                 );
-            } else if key == css_keys::PRESS_BACKGROUND_COLOR
-                && let Some(flags) = self.tree.flags.get_mut(NodeIdx::ROOT.as_usize())
+            } else if matches!(
+                key,
+                css_keys::PRESS_BACKGROUND_COLOR
+                    | crate::layout::PROP_APP_HOVER_BACKGROUND_COLOR
+                    | crate::layout::PROP_APP_FOCUS_RING_COLOR
+            ) && let Some(flags) = self.tree.flags.get_mut(NodeIdx::ROOT.as_usize())
             {
                 flags.set(
                     NodeFlags::HAS_BOX_PAINT,
                     !self.layout.box_paints(BoxId::ROOT).is_empty()
-                        || self.layout.press_bg_color(BoxId::ROOT).is_some()
+                        || self.layout.has_synthetic_box_paint(BoxId::ROOT)
                         || self.shaders.owner_paint(NodeIdx::ROOT).is_some(),
                 );
             }
@@ -3280,6 +3324,14 @@ impl Scene {
             self.place_text_input_caret_at_world_pos(ti_node, world_pos);
             self.revision = self.revision.saturating_add(1);
         }
+        let hover_visual_changed = self.layout.set_hovered_chain(&self.tree, outcome.hit);
+        if hover_visual_changed {
+            self.pending_hover_changed = true;
+            self.revision = self.revision.saturating_add(1);
+        }
+        self.active_cursor = self
+            .script_cursor_override
+            .unwrap_or_else(|| self.layout.effective_cursor(&self.tree, outcome.hit));
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -3416,6 +3468,14 @@ impl Scene {
                 .cancel_latched_scroll_and_drag_for_pointer(&mut self.scrolls, pointer_id);
             outcome.script_captured = Some(cap_node);
         }
+        let hover_visual_changed = self.layout.set_hovered_chain(&self.tree, outcome.hit);
+        if hover_visual_changed {
+            self.pending_hover_changed = true;
+            self.revision = self.revision.saturating_add(1);
+        }
+        self.active_cursor = self
+            .script_cursor_override
+            .unwrap_or_else(|| self.layout.effective_cursor(&self.tree, outcome.hit));
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -3426,6 +3486,39 @@ impl Scene {
             });
         }
         outcome
+    }
+
+    /// Clear desktop hover state and reset active cursor when the pointer leaves the surface.
+    pub fn pointer_leave_with_id(&mut self, _pointer_id: i32) -> bool {
+        let visual_changed = self.layout.set_hovered_chain(&self.tree, None);
+        self.script_cursor_override = None;
+        self.active_cursor = crate::layout::CursorStyle::Default;
+        if visual_changed {
+            self.pending_hover_changed = true;
+            self.revision = self.revision.saturating_add(1);
+        }
+        visual_changed
+    }
+
+    /// Active desktop pointer cursor resolved from the hovered box chain or active script.
+    #[inline]
+    pub fn active_cursor(&self) -> crate::layout::CursorStyle {
+        self.active_cursor
+    }
+
+    /// Override the active desktop cursor from a 2D/3D script (`None` restores CSS box resolution).
+    #[inline]
+    pub fn set_script_cursor_override(&mut self, cursor: Option<crate::layout::CursorStyle>) {
+        self.script_cursor_override = cursor;
+        if let Some(c) = cursor {
+            self.active_cursor = c;
+        }
+    }
+
+    /// Take and clear whether desktop hover visual state changed since the last step.
+    #[inline]
+    pub fn take_hover_changed(&mut self) -> bool {
+        std::mem::take(&mut self.pending_hover_changed)
     }
 
     /// Dispatch pointer up at `(x, y)` (default pointer ID `0`).
@@ -3588,6 +3681,14 @@ impl Scene {
         {
             outcome.script_captured = Some(cap_node);
         }
+        let hover_visual_changed = self.layout.set_hovered_chain(&self.tree, outcome.hit);
+        if hover_visual_changed {
+            self.pending_hover_changed = true;
+            self.revision = self.revision.saturating_add(1);
+        }
+        self.active_cursor = self
+            .script_cursor_override
+            .unwrap_or_else(|| self.layout.effective_cursor(&self.tree, outcome.hit));
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -7652,7 +7753,7 @@ impl Scene {
                                     flags.set(
                                         NodeFlags::HAS_BOX_PAINT,
                                         !self.layout.box_paints(box_id).is_empty()
-                                            || self.layout.press_bg_color(box_id).is_some()
+                                            || self.layout.has_synthetic_box_paint(box_id)
                                             || self.shaders.owner_paint(box_node).is_some(),
                                     );
                                 }
@@ -7727,7 +7828,7 @@ impl Scene {
                                 flags.set(
                                     NodeFlags::HAS_BOX_PAINT,
                                     !self.layout.box_paints(box_id).is_empty()
-                                        || self.layout.press_bg_color(box_id).is_some()
+                                        || self.layout.has_synthetic_box_paint(box_id)
                                         || self.shaders.owner_paint(parent_idx).is_some(),
                                 );
                             }
@@ -7975,7 +8076,12 @@ impl Scene {
                         let ctx = self.tree.stacking_ctx(idx);
                         self.mark_stacking_ctx_dirty(ctx);
                     }
-                    if property == css_keys::PRESS_BACKGROUND_COLOR {
+                    if matches!(
+                        property,
+                        css_keys::PRESS_BACKGROUND_COLOR
+                            | crate::layout::PROP_APP_HOVER_BACKGROUND_COLOR
+                            | crate::layout::PROP_APP_FOCUS_RING_COLOR
+                    ) {
                         let owner_node = self.tree.parent(idx);
                         if owner_node.is_some()
                             && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
@@ -7983,10 +8089,19 @@ impl Scene {
                             flags.set(
                                 NodeFlags::HAS_BOX_PAINT,
                                 !self.layout.box_paints(owner_box).is_empty()
-                                    || self.layout.press_bg_color(owner_box).is_some()
+                                    || self.layout.has_synthetic_box_paint(owner_box)
                                     || self.shaders.owner_paint(owner_node).is_some(),
                             );
                         }
+                        let ctx = self.tree.stacking_ctx(idx);
+                        self.mark_stacking_ctx_dirty(ctx);
+                    }
+                    if matches!(
+                        property,
+                        crate::layout::PROP_APP_HOVER_OPACITY
+                            | crate::layout::PROP_APP_HOVER_COLOR
+                            | crate::layout::PROP_APP_HOVER_BORDER_COLOR
+                    ) {
                         let ctx = self.tree.stacking_ctx(idx);
                         self.mark_stacking_ctx_dirty(ctx);
                     }

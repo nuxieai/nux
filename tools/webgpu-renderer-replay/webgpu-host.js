@@ -6,6 +6,154 @@ const preparedSessions = new Map();
 const pendingPreparedSessionIds = [];
 let nextPreparedSessionId = 1;
 
+// Named shared WebGPU adapter + device pools for multi-canvas hosts (main
+// editor canvas + embedded Primer panel canvases). Default `prepareWebGpu`
+// stays isolated per canvas; `prepareWebGpuShared(canvas, poolKey)` shares one
+// refcounted device per pool key, unconfigures per-canvas surface contexts on
+// release, and destroys the device only when the pool's last session closes.
+const sharedPools = new Map();
+const sharedPoolPending = new Map();
+
+async function requestAdapterAndDevice() {
+  if (!navigator.gpu) {
+    throw new Error("WebGPU is unavailable in this browser");
+  }
+  const adapter = await navigator.gpu.requestAdapter({
+    powerPreference: "high-performance",
+  });
+  if (!adapter) {
+    throw new Error("WebGPU did not return an adapter");
+  }
+  const requiredFeatures = adapter.features.has("clip-distances")
+    ? ["clip-distances"]
+    : [];
+  const device = await adapter.requestDevice({ requiredFeatures });
+  device.addEventListener("uncapturederror", ({ error }) => {
+    traceWebGpu("uncaptured-error", error?.message ?? String(error));
+  });
+  return { adapter, device };
+}
+
+function createSharedPool(poolKey) {
+  const pending = (async () => {
+    const { adapter, device } = await requestAdapterAndDevice();
+    const pool = {
+      key: poolKey,
+      adapter,
+      device,
+      refCount: 0,
+      sessions: new Set(),
+      lostError: null,
+    };
+    void device.lost.then((info) => {
+      traceWebGpu("device-lost", info.message);
+      const err = new Error(`WebGPU device lost: ${info.message || info.reason}`);
+      pool.lostError = err;
+      if (sharedPools.get(poolKey) === pool) sharedPools.delete(poolKey);
+      for (const session of pool.sessions) {
+        session.lostError = err;
+        for (const reject of session.lossWaiters) reject(err);
+        session.lossWaiters.clear();
+      }
+    });
+    sharedPools.set(poolKey, pool);
+    return pool;
+  })();
+  sharedPoolPending.set(poolKey, pending);
+  void pending.finally(() => {
+    if (sharedPoolPending.get(poolKey) === pending) {
+      sharedPoolPending.delete(poolKey);
+    }
+  });
+  return pending;
+}
+
+async function acquireSharedPool(poolKey) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const existing = sharedPools.get(poolKey);
+    if (existing && !existing.lostError) {
+      existing.refCount += 1;
+      return existing;
+    }
+    const pool = await (sharedPoolPending.get(poolKey) ?? createSharedPool(poolKey));
+    if (!pool.lostError && sharedPools.get(poolKey) === pool) {
+      pool.refCount += 1;
+      return pool;
+    }
+  }
+  throw new Error("WebGPU device was lost during initialization");
+}
+
+function releaseSharedPool(pool, session) {
+  if (!pool) return;
+  if (session) pool.sessions.delete(session);
+  pool.refCount = Math.max(0, pool.refCount - 1);
+  if (pool.refCount === 0) {
+    if (sharedPools.get(pool.key) === pool) sharedPools.delete(pool.key);
+    pool.device.destroy();
+  }
+}
+
+export async function prepareWebGpu(canvas) {
+  const { adapter, device } = await requestAdapterAndDevice();
+  if (nextPreparedSessionId > 0xffffffff) {
+    device.destroy();
+    throw new Error("WebGPU session identifier space is exhausted");
+  }
+  const sessionId = nextPreparedSessionId++;
+  const session = {
+    id: sessionId,
+    pool: null,
+    adapter,
+    device,
+    canvas,
+    surfaceContext: undefined,
+    consumed: false,
+    surfaceTexture: undefined,
+    surfaceWidth: 0,
+    surfaceHeight: 0,
+    lostError: null,
+    lossWaiters: new Set(),
+  };
+  void device.lost.then((info) => {
+    traceWebGpu("device-lost", info.message);
+    session.lostError = new Error(`WebGPU device lost: ${info.message || info.reason}`);
+    for (const reject of session.lossWaiters) reject(session.lostError);
+    session.lossWaiters.clear();
+  });
+  preparedSessions.set(sessionId, session);
+  pendingPreparedSessionIds.push(sessionId);
+  return sessionId;
+}
+
+export async function prepareWebGpuShared(canvas, poolKey = "default") {
+  const key = typeof poolKey === "string" && poolKey.length > 0 ? poolKey : "default";
+  const pool = await acquireSharedPool(key);
+  if (nextPreparedSessionId > 0xffffffff) {
+    releaseSharedPool(pool, null);
+    throw new Error("WebGPU session identifier space is exhausted");
+  }
+  const sessionId = nextPreparedSessionId++;
+  const session = {
+    id: sessionId,
+    pool,
+    adapter: pool.adapter,
+    device: pool.device,
+    canvas,
+    surfaceContext: undefined,
+    consumed: false,
+    surfaceTexture: undefined,
+    surfaceWidth: 0,
+    surfaceHeight: 0,
+    lostError: pool.lostError,
+    lossWaiters: new Set(),
+  };
+  pool.sessions.add(session);
+  preparedSessions.set(sessionId, session);
+  pendingPreparedSessionIds.push(sessionId);
+  return sessionId;
+}
+
 function traceWebGpu(phase, detail) {
   const trace = globalThis.__nuxieWebGpuTrace;
   if (typeof trace === "function") trace(phase, detail);
@@ -29,51 +177,6 @@ function consumePreparedSession() {
     }
   }
   throw new Error("WebGPU renderer construction was not prepared");
-}
-
-export async function prepareWebGpu(canvas) {
-  if (!navigator.gpu) {
-    throw new Error("WebGPU is unavailable in this browser");
-  }
-  const adapter = await navigator.gpu.requestAdapter({
-    powerPreference: "high-performance",
-  });
-  if (!adapter) {
-    throw new Error("WebGPU did not return an adapter");
-  }
-  const requiredFeatures = adapter.features.has("clip-distances")
-    ? ["clip-distances"]
-    : [];
-  const device = await adapter.requestDevice({ requiredFeatures });
-  device.addEventListener("uncapturederror", ({ error }) => {
-    traceWebGpu("uncaptured-error", error?.message ?? String(error));
-  });
-  if (nextPreparedSessionId > 0xffffffff) {
-    device.destroy();
-    throw new Error("WebGPU session identifier space is exhausted");
-  }
-  const sessionId = nextPreparedSessionId++;
-  const session = {
-    id: sessionId,
-    adapter,
-    device,
-    canvas,
-    consumed: false,
-    surfaceTexture: undefined,
-    surfaceWidth: 0,
-    surfaceHeight: 0,
-    lostError: null,
-    lossWaiters: new Set(),
-  };
-  void device.lost.then((info) => {
-    traceWebGpu("device-lost", info.message);
-    session.lostError = new Error(`WebGPU device lost: ${info.message || info.reason}`);
-    for (const reject of session.lossWaiters) reject(session.lostError);
-    session.lossWaiters.clear();
-  });
-  preparedSessions.set(sessionId, session);
-  pendingPreparedSessionIds.push(sessionId);
-  return sessionId;
 }
 
 export async function waitForWebGpu(sessionId) {
@@ -149,7 +252,18 @@ export function releaseWebGpu(sessionId) {
   const pendingIndex = pendingPreparedSessionIds.indexOf(sessionId);
   if (pendingIndex >= 0) pendingPreparedSessionIds.splice(pendingIndex, 1);
   session.surfaceTexture = undefined;
-  session.device.destroy();
+  try {
+    session.surfaceContext?.unconfigure?.();
+  } catch {
+    // Ignore context teardown errors on detached canvases.
+  }
+  session.surfaceContext = undefined;
+  session.lossWaiters.clear();
+  if (session.pool) {
+    releaseSharedPool(session.pool, session);
+  } else {
+    session.device.destroy();
+  }
 }
 
 // Browser image sources (a canvas, a WebCodecs VideoFrame, an ImageBitmap, a
@@ -176,6 +290,7 @@ export function releaseExternalImage(handle) {
 
 export const webGpuPlatform = Object.freeze({
   prepare: prepareWebGpu,
+  prepareShared: prepareWebGpuShared,
   wait: waitForWebGpu,
   capture: captureWebGpuPixels,
   release: releaseWebGpu,
@@ -686,6 +801,9 @@ export function createWebGpuImports(getWasm) {
       const selector = chain ? readStringView(chain + 8) : "#canvas";
       const canvas = session?.canvas ?? document.querySelector(selector);
       const context = canvas?.getContext("webgpu");
+      if (context && session) {
+        session.surfaceContext = context;
+      }
       return context ? addObject(context, { canvas, session }) : 0;
     },
     wgpuSurfaceGetCapabilities: (_surface, _adapter, capabilities) => {

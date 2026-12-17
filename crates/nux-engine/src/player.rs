@@ -899,6 +899,9 @@ pub enum EnginePointerEvent {
     Cancel {
         pointer_id: i32,
     },
+    Leave {
+        pointer_id: i32,
+    },
     Wheel {
         x: f32,
         y: f32,
@@ -964,6 +967,9 @@ pub struct EngineStepOutput {
     pub owes_time: bool,
     pub settled: bool,
     pub pointer_hit: bool,
+    pub hover_changed: bool,
+    pub active_cursor: crate::layout::CursorStyle,
+    pub wheel_consumed: bool,
     pub taken_pointer: bool,
     pub taken_pointer_ids: Vec<i32>,
     pub rounds_run: usize,
@@ -1350,6 +1356,8 @@ impl EnginePlayer {
 
         // 2. Pointer events.
         let mut pointer_hit = false;
+        let mut hover_changed = false;
+        let mut wheel_consumed = false;
         let mut taken_pointer = false;
         let mut taken_pointer_ids: Vec<i32> = Vec::new();
         for ev in &input.pointer_events {
@@ -1436,14 +1444,19 @@ impl EnginePlayer {
                 EnginePointerEvent::Cancel { pointer_id } => {
                     let _ = self.scene.pointer_cancel_with_id(pointer_id);
                 }
+                EnginePointerEvent::Leave { pointer_id } => {
+                    hover_changed |= self.scene.pointer_leave_with_id(pointer_id);
+                }
                 EnginePointerEvent::Wheel { x, y, dx, dy } => {
                     if self.scene.scroll_wheel(x, y, dx, dy) {
                         pointer_hit = true;
+                        wheel_consumed = true;
                         taken_pointer = true;
                     }
                 }
             }
         }
+        hover_changed |= self.scene.take_hover_changed();
 
         // 3. Focus / text-editing inputs.
         let mut focus_handled = Vec::with_capacity(input.focus_inputs.len());
@@ -1596,6 +1609,9 @@ impl EnginePlayer {
             owes_time,
             settled,
             pointer_hit,
+            hover_changed,
+            active_cursor: self.scene.active_cursor(),
+            wheel_consumed,
             taken_pointer,
             taken_pointer_ids,
             rounds_run,
@@ -2961,5 +2977,147 @@ mod tests {
             !ended.owes_time && !ended.advance.owes_time,
             "ending the last active motion in a driver round must clear owes_time"
         );
+    }
+
+    #[test]
+    fn desktop_hover_styles_cursor_resolution_and_pointer_leave() {
+        use crate::layout::{
+            CursorStyle, PROP_APP_CURSOR_STYLE, PROP_APP_HOVER_BACKGROUND_COLOR,
+            PROP_APP_HOVER_OPACITY,
+        };
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let mut b = NxcbBuilder::new();
+        // Root container (id 1) 300x100 row
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        b.create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None);
+        b.set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1); // flex
+        b.set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1);
+        b.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0);
+        b.set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1);
+        b.set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0);
+        b.set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 0); // row
+
+        // Child A (id 3): 100x100 with :hover background + opacity + explicit grab cursor
+        b.create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None);
+        b.create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None);
+        b.set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1);
+        b.set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0);
+        b.set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1);
+        b.set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 100.0);
+        b.set_color(ObjectRef::Id(4), PROP_APP_HOVER_BACKGROUND_COLOR, 0xFF27_272A);
+        b.set_number(ObjectRef::Id(4), PROP_APP_HOVER_OPACITY, 0.85);
+        b.set_text(ObjectRef::Id(4), PROP_APP_CURSOR_STYLE, "grab");
+
+        // Child B (id 5): 100x100 pressable without explicit cursor -> pointer fallback, no hover look
+        b.create(5, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(3)));
+        b.create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(5)), None);
+        b.set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 1);
+        b.set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 100.0);
+        b.set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 1);
+        b.set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 100.0);
+        b.set_unsigned(ObjectRef::Id(6), css_keys::PRESSABLE, 1);
+
+        // Child C (id 7): 100x100 plain unstyled box -> default cursor, zero hover redraw
+        b.create(7, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(5)));
+        b.create(8, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(7)), None);
+        b.set_unsigned(ObjectRef::Id(8), css_keys::WIDTH_KIND, 1);
+        b.set_number(ObjectRef::Id(8), css_keys::WIDTH_KIND + 1, 100.0);
+        b.set_unsigned(ObjectRef::Id(8), css_keys::HEIGHT_KIND, 1);
+        b.set_number(ObjectRef::Id(8), css_keys::HEIGHT_KIND + 1, 100.0);
+
+        let file = EngineFile::new_empty(300.0, 100.0).expect("empty file");
+        let mut player = file.instantiate(0).expect("open player");
+        player.scene.apply_command_buffer(&b.finish()).expect("apply scene");
+        player.set_layout_size(300.0, 100.0).expect("size");
+        let _ = player.step(&EngineStepInput::default()).expect("prime");
+
+        // Enter Child A (x=50, y=50): hover visual changes, cursor becomes Grab.
+        let s1 = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 50.0,
+                    y: 50.0,
+                    dt: 0.016,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("hover A");
+        assert!(s1.hover_changed, "entering :hover styled box must mark hover_changed");
+        assert_eq!(s1.active_cursor, CursorStyle::Grab);
+
+        // Moving inside Child A keeps Grab cursor and does not flip hover_changed again.
+        let s2 = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 60.0,
+                    y: 55.0,
+                    dt: 0.016,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("move inside A");
+        assert!(!s2.hover_changed, "moving inside same hovered box must not re-dirty");
+        assert_eq!(s2.active_cursor, CursorStyle::Grab);
+
+        // Drawing while hovering Child A submits a box draw (synthetic hover fill).
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw = player.draw(&mut renderer, &mut factory);
+        assert!(draw.draw.boxes_drawn >= 1, "hovered box with :hover bg must draw");
+
+        // Move to Child B (x=150, y=50): leaves Child A (hover_changed == true), cursor -> Pointer.
+        let s3 = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 150.0,
+                    y: 50.0,
+                    dt: 0.016,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("hover B");
+        assert!(s3.hover_changed, "leaving :hover styled box must mark hover_changed");
+        assert_eq!(s3.active_cursor, CursorStyle::Pointer);
+
+        // Move to Child C (x=250, y=50): neither B nor C has :hover look -> zero redraw!
+        let s4 = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 250.0,
+                    y: 50.0,
+                    dt: 0.016,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("hover C");
+        assert!(!s4.hover_changed, "moving between unstyled boxes must not mark hover_changed");
+        assert_eq!(s4.active_cursor, CursorStyle::Default);
+
+        // Re-enter Child A, then emit PointerLeave -> clears hover and restores Default cursor.
+        let _ = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: 40.0,
+                    y: 40.0,
+                    dt: 0.016,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("re-enter A");
+        let s5 = player
+            .step(&EngineStepInput {
+                pointer_events: vec![EnginePointerEvent::Leave { pointer_id: 1 }],
+                ..EngineStepInput::default()
+            })
+            .expect("leave");
+        assert!(s5.hover_changed, "Leave from :hover styled box must mark hover_changed");
+        assert_eq!(s5.active_cursor, CursorStyle::Default);
     }
 }
