@@ -1,6 +1,5 @@
 use crate::arena::AstArena;
 use crate::cst::CstNodeMap;
-use crate::records::allocator::Allocator;
 use crate::records::ast_name::AstName;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::function::Function;
@@ -17,22 +16,6 @@ use nux_luau_common::records::dense_hash_map::DenseHashMap;
 const K_PARSE_NAME_ERROR: &str = "%error-id%";
 
 impl Parser<'_, '_> {
-    /// Allocate a value in this parser's arena.
-    ///
-    /// Sound because `Parser::new` / `Parser::new_bytes` are `pub(crate)` and only
-    /// constructed inside `Parser::parse_bytes` / `Parser::run_parse` with a valid
-    /// `&mut Allocator` that outlives the `Parser`; the short-lived `&mut Allocator`
-    /// created here never overlaps `self.lexer`'s `AstNameTable` accesses.
-    #[inline]
-    pub(crate) fn alloc<T>(&mut self, value: T) -> *mut T {
-        unsafe { (*self.allocator).alloc(value) }
-    }
-
-    #[inline]
-    pub(crate) fn allocate(&mut self, size: usize) -> *mut u8 {
-        unsafe { (*self.allocator).allocate(size) }
-    }
-
     #[inline]
     pub(crate) fn push_match_recovery_stop(&mut self, token: usize) {
         if let Some(slot) = self.match_recovery_stop_on_token.get_mut(token) {
@@ -71,10 +54,9 @@ impl<'src, 'names> Parser<'src, 'names> {
     pub(crate) fn new(
         buffer: &'src str,
         names: &'names mut AstNameTable,
-        allocator: *mut Allocator,
         options: ParseOptions,
     ) -> Self {
-        Parser::new_bytes(buffer.as_bytes(), names, allocator, options)
+        Parser::new_bytes(buffer.as_bytes(), names, options)
     }
 
     /// [`Parser::new`] over raw source bytes. C++ `Parser` takes a
@@ -84,7 +66,6 @@ impl<'src, 'names> Parser<'src, 'names> {
     pub(crate) fn new_bytes(
         buffer: &'src [u8],
         names: &'names mut AstNameTable,
-        allocator: *mut Allocator,
         mut options: ParseOptions,
     ) -> Self {
         let (resume_position, arena, local_map, local_stack) = match options.parse_fragment.take() {
@@ -110,7 +91,6 @@ impl<'src, 'names> Parser<'src, 'names> {
         let mut parser = Parser {
             options,
             lexer: Lexer::new(buffer, names, resume_position),
-            allocator,
             arena,
             comment_locations: alloc::vec::Vec::new(),
             hotcomments: alloc::vec::Vec::new(),

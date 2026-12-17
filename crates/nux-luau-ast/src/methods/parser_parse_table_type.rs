@@ -111,7 +111,7 @@ impl Parser<'_, '_> {
 
         let string_position = self.lexer.current().location.begin;
         let mut source_string: Box<[u8]> = Box::default();
-        let chars = self.parse_char_array(if self.options.store_cst_data {
+        let prop_name = self.parse_string_name(if self.options.store_cst_data {
             Some(&mut source_string)
         } else {
             None
@@ -135,24 +135,7 @@ impl Parser<'_, '_> {
 
         let r#type = self.parse_type_bool(false)?;
 
-        // since AstName contains a char*, it can't contain null
-        let mut contains_null = false;
-        if let Some(ref c) = chars {
-            for &ch in c.as_slice() {
-                if ch == 0 {
-                    contains_null = true;
-                    break;
-                }
-            }
-        }
-
-        if let Some(chars_unwrapped) = chars.filter(|_| !contains_null) {
-            let prop_bytes: alloc::vec::Vec<u8> = chars_unwrapped
-                .as_slice()
-                .iter()
-                .map(|&ch| ch as u8)
-                .collect();
-            let prop_name = self.lexer.names.get_or_add_bytes(&prop_bytes);
+        if let Some(prop_name) = prop_name {
             self.scratch_table_type_props.push(AstTableProp {
                 name: prop_name,
                 location: begin.location,

@@ -2,7 +2,6 @@ use crate::arena::{
     AstSlice, AttrId, ExprId, GenericTypeId, GenericTypePackId, LocalId, StatId, TypeId,
 };
 use crate::cst::{CstAttrList, CstExprTableItem, CstTypeTableItem};
-use crate::records::ast_array::AstArray;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_expr_table;
 use crate::records::ast_table_prop::AstTableProp;
@@ -444,16 +443,6 @@ impl<'src, 'names> Parser<'src, 'names> {
         }
     }
 
-    #[inline]
-    pub(crate) fn copy_scratch<S: ScratchSlot>(&mut self, mark: ScratchMark<S>) -> AstArray<S::Item>
-    where
-        S::Item: Clone,
-    {
-        let allocator = self.allocator;
-        let data = S::vec(self).get(mark.start..).unwrap_or(&[]);
-        crate::methods::parser_copy_parser::copy_slice_with_allocator(allocator, data)
-    }
-
     #[inline(never)]
     pub(crate) fn copy_scratch_attrs(
         &mut self,
@@ -611,19 +600,6 @@ impl<'src, 'names> Parser<'src, 'names> {
     }
 
     #[inline]
-    pub(crate) fn copy_scratch_range<S: ScratchSlot>(
-        &mut self,
-        range: ScratchRange<S>,
-    ) -> AstArray<S::Item>
-    where
-        S::Item: Clone,
-    {
-        let allocator = self.allocator;
-        let data = S::vec(self).get(range.start..range.end).unwrap_or(&[]);
-        crate::methods::parser_copy_parser::copy_slice_with_allocator(allocator, data)
-    }
-
-    #[inline]
     pub(crate) fn copy_scratch_boxed<S: ScratchSlot>(&self, mark: ScratchMark<S>) -> Box<[S::Item]>
     where
         S::Item: Clone,
@@ -686,7 +662,6 @@ impl<'src, 'names> Parser<'src, 'names> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::records::allocator::Allocator;
     use crate::records::ast_name_table::AstNameTable;
     use crate::records::location::Location;
     use crate::records::parse_options::ParseOptions;
@@ -720,9 +695,8 @@ mod tests {
 
     #[test]
     fn scratch_guard_truncates_across_nesting_early_return_and_abort() {
-        let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
-        let mut parser = Parser::new("", &mut names, &mut allocator, ParseOptions::default());
+        let mut parser = Parser::new("", &mut names, ParseOptions::default());
 
         {
             let mut outer_guard = parser.scratch_guard::<ScratchPosition>();
@@ -752,13 +726,6 @@ mod tests {
                 second.scratch_push(second_mark, Position::new(4, 0));
                 second.scratch_push(second_mark, Position::new(5, 0));
 
-                let copied_first = second.copy_scratch_range(first_range);
-                let copied_second = second.copy_scratch(second_mark);
-                assert_eq!(copied_first.as_slice(), &[Position::new(1, 0)]);
-                assert_eq!(
-                    copied_second.as_slice(),
-                    &[Position::new(4, 0), Position::new(5, 0)]
-                );
                 assert_eq!(
                     second.copy_scratch_range_boxed(first_range).as_ref(),
                     &[Position::new(1, 0)]
@@ -807,14 +774,13 @@ declare function f(a, b: number)
 "#;
 
         for store_cst_data in [false, true] {
-            let mut allocator = Allocator::allocator();
             let mut names = AstNameTable::new();
             let options = ParseOptions {
                 store_cst_data,
                 allow_declaration_syntax: true,
                 ..Default::default()
             };
-            let mut parser = Parser::new(clean_source, &mut names, &mut allocator, options);
+            let mut parser = Parser::new(clean_source, &mut names, options);
             let parsed = parser.parse_chunk();
             assert!(parsed.is_ok(), "clean fixture should not abort");
             assert!(
@@ -826,14 +792,13 @@ declare function f(a, b: number)
         }
 
         for store_cst_data in [false, true] {
-            let mut allocator = Allocator::allocator();
             let mut names = AstNameTable::new();
             let options = ParseOptions {
                 store_cst_data,
                 allow_declaration_syntax: true,
                 ..Default::default()
             };
-            let mut parser = Parser::new(recovery_source, &mut names, &mut allocator, options);
+            let mut parser = Parser::new(recovery_source, &mut names, options);
             let parsed = parser.parse_chunk();
             assert!(
                 parsed.is_ok(),
@@ -848,13 +813,12 @@ declare function f(a, b: number)
 
         // Fatal ParseAbort via deep recursion inside nested tables/types must also unwind cleanly.
         let deep = format!("local x = {}{}", "{".repeat(1200), "}".repeat(1200));
-        let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
         let options = ParseOptions {
             store_cst_data: true,
             ..Default::default()
         };
-        let mut parser = Parser::new(&deep, &mut names, &mut allocator, options);
+        let mut parser = Parser::new(&deep, &mut names, options);
         let res = parser.parse_chunk();
         assert!(res.is_err());
         assert_all_scratch_empty(&parser);
@@ -880,13 +844,12 @@ declare function f(a, b: number)
                 fn_type_src.push_str("number");
 
                 for store_cst_data in [false, true] {
-                    let mut allocator = Allocator::allocator();
                     let mut names = AstNameTable::new();
                     let options = ParseOptions {
                         store_cst_data,
                         ..Default::default()
                     };
-                    let mut parser = Parser::new(&fn_type_src, &mut names, &mut allocator, options);
+                    let mut parser = Parser::new(&fn_type_src, &mut names, options);
                     let res = parser.parse_chunk();
                     assert!(
                         res.is_err(),
@@ -906,13 +869,12 @@ declare function f(a, b: number)
                 }
 
                 for store_cst_data in [false, true] {
-                    let mut allocator = Allocator::allocator();
                     let mut names = AstNameTable::new();
                     let options = ParseOptions {
                         store_cst_data,
                         ..Default::default()
                     };
-                    let mut parser = Parser::new(&for_src, &mut names, &mut allocator, options);
+                    let mut parser = Parser::new(&for_src, &mut names, options);
                     let res = parser.parse_chunk();
                     assert!(
                         res.is_ok(),

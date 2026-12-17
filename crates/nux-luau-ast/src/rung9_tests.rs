@@ -1,4 +1,3 @@
-use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::lexeme::Type;
 use crate::records::parse_options::ParseOptions;
@@ -7,15 +6,8 @@ use crate::records::parser::Parser;
 #[test]
 fn parser_parse_captures_lexemes_independently_of_comment_locations() {
     let source = "-- note\nlocal value = 42";
-    let mut allocator = Allocator::allocator();
     let mut names = AstNameTable::new();
-    let result = Parser::parse(
-        source,
-        source.len(),
-        &mut names,
-        &mut allocator,
-        ParseOptions::default(),
-    );
+    let result = Parser::parse(source, &mut names, ParseOptions::default());
 
     assert!(result.errors.is_empty());
     assert!(result.comment_locations.is_empty());
@@ -36,15 +28,8 @@ fn parser_parse_captures_lexemes_independently_of_comment_locations() {
 #[test]
 fn parser_parse_fatal_result_defaults_lexemes_empty() {
     let source = "local =\n".repeat(200);
-    let mut allocator = Allocator::allocator();
     let mut names = AstNameTable::new();
-    let result = Parser::parse(
-        &source,
-        source.len(),
-        &mut names,
-        &mut allocator,
-        ParseOptions::default(),
-    );
+    let result = Parser::parse(&source, &mut names, ParseOptions::default());
 
     assert!(result.root.is_none());
     assert!(!result.errors.is_empty());

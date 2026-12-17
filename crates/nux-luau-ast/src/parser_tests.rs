@@ -1,12 +1,11 @@
-//! Inline port of `luau/tests/Parser.test.cpp` (`TEST_SUITE("AllocatorTests")`
-//! and `TEST_SUITE("ParserTests")`).
+//! Inline port of `luau/tests/Parser.test.cpp` (`TEST_SUITE("ParserTests")`).
 //!
 //! Provenance: luau/tests/Parser.test.cpp (upstream doctest suite). Each
 //! `TEST_CASE` / `TEST_CASE_FIXTURE(Fixture, ...)` is transcribed 1:1 into a
 //! `#[test] fn <snake(name)>` so `translation-state test-coverage` counts it.
 //!
 //! Harness: the C++ tests are `TEST_CASE_FIXTURE(Fixture, ...)`, where `Fixture`
-//! owns the `Allocator` + `AstNameTable` and exposes `parse`/`parseEx`/
+//! owns the `AstNameTable` + `AstArena` and exposes `parse`/`parseEx`/
 //! `tryParse`/`matchParseError`. We mirror that with a [`Fixture`] struct. The
 //! one faithful divergence: C++ `Fixture::parse` also runs check+lint on the
 //! error path (pure test-harness instrumentation of error nodes); the parser
@@ -16,12 +15,9 @@
 
 #![cfg(test)]
 
-use core::ffi::c_void;
-
 use crate::arena::{
     AstArena, AstSlice, BlockId, ExprId, FuncId, LocalId, StatId, TypeId, TypePackId,
 };
-use crate::records::allocator::Allocator;
 use crate::records::ast_expr::AstExprKind;
 use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_name::AstName;
@@ -70,7 +66,6 @@ use crate::records::lexer::Lexer;
 /// The `Fixture` base used by `TEST_CASE_FIXTURE(Fixture, ...)`. Owns the arena
 /// and name table.
 struct Fixture {
-    allocator: Box<Allocator>,
     names: AstNameTable,
     arena: AstArena,
 }
@@ -138,10 +133,8 @@ fn type_pack_explicit_with_cst() {
 
 impl Fixture {
     fn new() -> Fixture {
-        let allocator = Box::new(Allocator::allocator());
         let names = AstNameTable::new();
         Fixture {
-            allocator,
             names,
             arena: AstArena::new(),
         }
@@ -335,23 +328,11 @@ impl Fixture {
     }
 
     fn parse_result(&mut self, source: &str, options: ParseOptions) -> ParseResult {
-        Parser::parse(
-            source,
-            source.len(),
-            &mut self.names,
-            &mut self.allocator,
-            options,
-        )
+        Parser::parse(source, &mut self.names, options)
     }
 
     fn parse_result_bytes(&mut self, source: &[u8], options: ParseOptions) -> ParseResult {
-        Parser::parse_bytes(
-            source,
-            source.len(),
-            &mut self.names,
-            &mut self.allocator,
-            options,
-        )
+        Parser::parse_bytes(source, &mut self.names, options)
     }
 
     /// `AstStatBlock* Fixture::parse(source)` — parse with default options and
@@ -518,53 +499,8 @@ fn string_at_location<'a>(source: &'a str, location: &Location) -> &'a str {
     &source[byte_start as usize..byte_end as usize]
 }
 
-// ------------------------------------------------------------------------
-// TEST_SUITE("AllocatorTests")
-// ------------------------------------------------------------------------
-
-#[test]
-fn allocator_can_be_moved() {
-    // C++ move-constructs an `Allocator` and checks the object it allocated
-    // survives unrelocated (`c->id == 1`). Rust has no separate move-ctor; a
-    // by-value move memcpys the struct, and because arena pages are
-    // independently heap-allocated (the `Allocator` only holds `root`), the
-    // allocation `c` points at stays valid across the move.
-    struct Counter {
-        id: i32,
-    }
-
-    let c: *mut Counter;
-    let moved = {
-        let mut allocator = Allocator::allocator();
-        c = allocator.alloc(Counter { id: 1 });
-        allocator
-    };
-
-    assert_eq!(unsafe { (*c).id }, 1);
-    drop(moved);
-}
-
-// `moved_out_Allocator_can_still_be_used` is NOT ported: it reads the
-// moved-from `Allocator` after `std::move`, which the Rust borrow checker makes
-// statically unrepresentable (the value is consumed by the move). The behavior
-// it pins (a moved-from allocator is still usable) has no Rust analog.
-
-#[test]
-fn aligns_things() {
-    let mut alloc = Allocator::allocator();
-
-    let _one = alloc.alloc::<u8>(0);
-    let two = alloc.alloc::<f64>(0.0);
-    assert_eq!((two as usize) & (core::mem::align_of::<f64>() - 1), 0);
-}
-
-#[test]
-fn initial_double_is_aligned() {
-    let mut alloc = Allocator::allocator();
-
-    let one = alloc.alloc::<f64>(0.0);
-    assert_eq!((one as usize) & (core::mem::align_of::<f64>() - 1), 0);
-}
+// Legacy C++ `TEST_SUITE("AllocatorTests")` was retired along with the raw
+// bump `Allocator`; safe `AstArena` storage is covered by `arena::tests`.
 
 // ------------------------------------------------------------------------
 // TEST_SUITE("ParserTests")

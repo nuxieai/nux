@@ -2,8 +2,8 @@
 
 use crate::enums::table_constant_kind::TableConstantKind;
 use crate::enums::type_constant_folding::Type;
+use crate::ffi::invoke_library_member_constant_cb;
 use crate::records::compile_error::CompileError;
-use crate::records::compile_options::with_c_str_bytes;
 use crate::records::constant::{CompileConstantSlot, ConstStringPool, Constant, ConstantData};
 use crate::records::variable::Variable;
 use crate::type_aliases::expr_constant_change_log::ExprConstantChangeLog;
@@ -253,56 +253,47 @@ impl<'a, 'pool> ConstantVisitor<'a, 'pool> {
                                 );
                             }
 
-                            if let Some(cb) = self.library_member_constant_cb {
-                                if result.r#type == Type::Type_Unknown {
-                                    let mut slot = CompileConstantSlot {
-                                        constant: result,
-                                        const_strings: self.const_strings,
-                                    };
-                                    let constant_ptr = (&mut slot
-                                        as *mut CompileConstantSlot<'_, 'pool>)
-                                        .cast::<crate::type_aliases::compile_constant::CompileConstant>(
-                                        );
-                                    with_c_str_bytes(
-                                        self.string_table.as_bytes(eg.name),
-                                        |lib_ptr| {
-                                            with_c_str_bytes(
-                                                self.string_table.as_bytes(expr.index),
-                                                |mem_ptr| unsafe {
-                                                    cb(lib_ptr, mem_ptr, constant_ptr)
-                                                },
-                                            );
-                                        },
-                                    );
-                                    result = slot.constant;
+                            if self.library_member_constant_cb.is_some()
+                                && result.r#type == Type::Type_Unknown
+                            {
+                                let mut slot = CompileConstantSlot {
+                                    constant: result,
+                                    const_strings: self.const_strings,
+                                };
+                                invoke_library_member_constant_cb(
+                                    self.library_member_constant_cb,
+                                    self.string_table.as_bytes(eg.name),
+                                    self.string_table.as_bytes(expr.index),
+                                    &mut slot,
+                                );
+                                result = slot.constant;
 
-                                    if matches!(result.data, ConstantData::StringLengthOverflow) {
-                                        self.error.get_or_insert_with(|| {
-                                            CompileError::new(
-                                                Location::default(),
-                                                String::from(
-                                                    "Exceeded custom string constant length limit",
-                                                ),
-                                            )
-                                        });
-                                        result = Constant::default();
-                                    } else if self.vector_double_precision
-                                        && result.r#type == Type::Type_Vectorf
-                                    {
-                                        let [v0, v1, v2, v3] = result.data.as_vectorf();
-                                        result.r#type = Type::Type_Vectord;
-                                        result.data = ConstantData::Vectord([
-                                            v0 as f64, v1 as f64, v2 as f64, v3 as f64,
-                                        ]);
-                                    } else if !self.vector_double_precision
-                                        && result.r#type == Type::Type_Vectord
-                                    {
-                                        let [v0, v1, v2, v3] = result.data.as_vectord();
-                                        result.r#type = Type::Type_Vectorf;
-                                        result.data = ConstantData::Vectorf([
-                                            v0 as f32, v1 as f32, v2 as f32, v3 as f32,
-                                        ]);
-                                    }
+                                if matches!(result.data, ConstantData::StringLengthOverflow) {
+                                    self.error.get_or_insert_with(|| {
+                                        CompileError::new(
+                                            Location::default(),
+                                            String::from(
+                                                "Exceeded custom string constant length limit",
+                                            ),
+                                        )
+                                    });
+                                    result = Constant::default();
+                                } else if self.vector_double_precision
+                                    && result.r#type == Type::Type_Vectorf
+                                {
+                                    let [v0, v1, v2, v3] = result.data.as_vectorf();
+                                    result.r#type = Type::Type_Vectord;
+                                    result.data = ConstantData::Vectord([
+                                        v0 as f64, v1 as f64, v2 as f64, v3 as f64,
+                                    ]);
+                                } else if !self.vector_double_precision
+                                    && result.r#type == Type::Type_Vectord
+                                {
+                                    let [v0, v1, v2, v3] = result.data.as_vectord();
+                                    result.r#type = Type::Type_Vectorf;
+                                    result.data = ConstantData::Vectorf([
+                                        v0 as f32, v1 as f32, v2 as f32, v3 as f32,
+                                    ]);
                                 }
                             }
                         }

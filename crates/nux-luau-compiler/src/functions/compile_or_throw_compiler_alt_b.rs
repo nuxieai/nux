@@ -1,7 +1,6 @@
 use crate::functions::compile_or_throw_compiler::compile_or_throw_bytecode_builder_parse_result_ast_name_table_compile_options;
 use crate::records::compile_error::CompileError;
 use crate::records::compile_options::CompileOptions;
-use nux_luau_ast::records::allocator::Allocator;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_ast::records::parse_errors::ParseErrors;
 use nux_luau_ast::records::parse_options::ParseOptions;
@@ -36,15 +35,8 @@ pub fn compile_or_throw_bytecode_builder_string_compile_options_parse_options(
     options: &CompileOptions,
     parse_options: &ParseOptions,
 ) -> Result<(), CompileOrThrowError> {
-    let mut allocator = Allocator::allocator();
     let mut names = AstNameTable::new();
-    let result = Parser::parse(
-        source,
-        source.len(),
-        &mut names,
-        &mut allocator,
-        parse_options.clone(),
-    );
+    let result = Parser::parse(source, &mut names, parse_options.clone());
 
     if !result.errors.is_empty() {
         return Err(CompileOrThrowError::Parse(ParseErrors::new(result.errors)));

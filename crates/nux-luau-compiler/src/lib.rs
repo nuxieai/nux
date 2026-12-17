@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(
@@ -12,7 +13,6 @@
 )]
 #![allow(
     clippy::approx_constant,
-    clippy::not_unsafe_ptr_arg_deref,
     dead_code,
     irrefutable_let_patterns,
     non_camel_case_types,
@@ -30,6 +30,8 @@
 extern crate alloc;
 
 pub mod enums;
+#[allow(unsafe_code)]
+pub mod ffi;
 pub mod functions;
 pub mod macros;
 pub mod methods;
