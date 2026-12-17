@@ -340,3 +340,76 @@ test("replay exposes the captured center pixel to content probes", () => {
   assert.match(replayHtml, /const sampledRgba = Array\.from\(/);
   assert.match(replayHtml, /sampledRgba,/);
 });
+
+test("prepareWebGpuShared reuses one refcounted device per pool key and recovers after loss", async () => {
+  const shared = fakeSession("editor-pool");
+  let unconfigured = 0;
+  const secondCanvas = {
+    width: 280,
+    height: 360,
+    getContext(kind) {
+      assert.equal(kind, "webgpu");
+      return {
+        unconfigure() {
+          unconfigured += 1;
+        },
+        getCurrentTexture() {
+          return { label: "panel-surface" };
+        },
+      };
+    },
+  };
+  const recovery = fakeSession("editor-recovery");
+  let adapterRequests = 0;
+  const adapters = [shared.adapter, recovery.adapter];
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      gpu: {
+        async requestAdapter() {
+          adapterRequests += 1;
+          return adapters.shift() ?? null;
+        },
+      },
+    },
+  });
+
+  const host = await loadFreshHost();
+  assert.equal(globalThis.__nuxieWebGpuPlatform.prepareShared, host.prepareWebGpuShared);
+
+  const mainId = await host.prepareWebGpuShared(shared.canvas, "editor");
+  const panelId = await host.prepareWebGpuShared(secondCanvas, "editor");
+  assert.equal(adapterRequests, 1, "panel canvas must reuse editor GPUDevice");
+
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const imports = host.createWebGpuImports(() => ({
+    memory,
+    __wbindgen_free() {},
+    __wbindgen_malloc() {
+      return 1024;
+    },
+  }));
+  const mainInst = imports.wgpuCreateInstance();
+  const panelInst = imports.wgpuCreateInstance();
+  imports.wgpuInstanceCreateSurface(mainInst, 0);
+  imports.wgpuInstanceCreateSurface(panelInst, 0);
+
+  // Releasing the panel unconfigures its surface without destroying the shared device.
+  host.releaseWebGpu(panelId);
+  assert.equal(unconfigured, 1);
+  assert.equal(shared.device.destroyed, false);
+  await host.waitForWebGpu(mainId);
+
+  // Device loss invalidates the pool and wakes subsequent opens with a fresh device.
+  shared.loseDevice({ reason: "destroyed", message: "gpu reset" });
+  await shared.device.lost;
+  await assert.rejects(host.waitForWebGpu(mainId), /device lost.*gpu reset/i);
+  host.releaseWebGpu(mainId);
+  assert.equal(shared.device.destroyed, true);
+
+  const recoveredId = await host.prepareWebGpuShared(shared.canvas, "editor");
+  assert.equal(adapterRequests, 2, "pool must recover with a new adapter/device after loss");
+  await host.waitForWebGpu(recoveredId);
+  host.releaseWebGpu(recoveredId);
+  assert.equal(recovery.device.destroyed, true);
+});

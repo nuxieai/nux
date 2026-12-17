@@ -2345,10 +2345,19 @@ impl DrawOrder {
                     return;
                 }
                 let press_amount = layout.press_amount(box_id);
+                let hovered = layout.is_hovered(box_id);
                 let press_opacity = if press_amount > 0.0
                     && let Some(po) = layout.press_opacity(box_id)
                 {
                     (1.0 + (po - 1.0) * press_amount).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let hover_opacity = if press_amount == 0.0
+                    && hovered
+                    && let Some(ho) = layout.hover_opacity(box_id)
+                {
+                    ho
                 } else {
                     1.0
                 };
@@ -2365,7 +2374,7 @@ impl DrawOrder {
                     node_opacity(node)
                 };
                 let flight_shadow = flight_override.and_then(|o| o.shadow);
-                let opacity = base_opacity * press_opacity;
+                let opacity = base_opacity * press_opacity * hover_opacity;
                 if opacity <= 0.0 {
                     return;
                 }
@@ -2374,9 +2383,24 @@ impl DrawOrder {
                 } else {
                     None
                 };
+                let hover_bg = if press_bg.is_none() && hovered {
+                    layout.hover_bg_color(box_id)
+                } else {
+                    None
+                };
+                let focus_ring = if input.focused_node() == Some(node) {
+                    layout.focus_ring_color(box_id)
+                } else {
+                    None
+                };
                 let paint_count = layout.box_paints(box_id).len();
                 let shader_paint_id = shaders.owner_paint_awake(node, tree);
-                if paint_count == 0 && press_bg.is_none() && shader_paint_id.is_none() {
+                if paint_count == 0
+                    && press_bg.is_none()
+                    && hover_bg.is_none()
+                    && focus_ring.is_none()
+                    && shader_paint_id.is_none()
+                {
                     return;
                 }
                 let rect = layout.solved_rect(box_id);
@@ -2411,7 +2435,7 @@ impl DrawOrder {
                     }
                 }
                 layout.ensure_box_render_path(box_id, factory);
-                let has_solid_fill = press_bg.is_some()
+                let has_solid_fill = (press_bg.is_some() || hover_bg.is_some())
                     && (0..paint_count).any(|pi| {
                         layout
                             .box_paints(box_id)
@@ -2475,14 +2499,16 @@ impl DrawOrder {
                     }
                     let is_outer_shadow =
                         paint.feather.is_some() || paint.shadow_spread.abs() > 1e-4;
-                    if let Some(target_bg) = press_bg
+                    if let Some((target_bg, blend_amount)) = press_bg
+                        .map(|c| (c, press_amount))
+                        .or_else(|| hover_bg.map(|c| (c, 1.0)))
                         && !has_solid_fill
                         && !drew_fallback_press_bg
                         && !is_outer_shadow
                         && let Some(render_path) = layout.box_render_path(box_id)
                     {
                         let blended =
-                            premultiplied_color_lerp(0x0000_0000, target_bg, press_amount);
+                            premultiplied_color_lerp(0x0000_0000, target_bg, blend_amount);
                         let overlay = self
                             .pressed_overlay_paint
                             .get_or_insert_with(|| factory.make_render_paint());
@@ -2503,7 +2529,12 @@ impl DrawOrder {
                             let radii = layout.box_radii(box_id);
                             let inner = inner_radii(radii, border);
                             let geom = box_border(border_box, radii, pad_box, inner, sides);
-                            let border_color = color_modulate_opacity(paint.color, opacity);
+                            let base_border_color = if hovered {
+                                layout.hover_border_color(box_id).unwrap_or(paint.color)
+                            } else {
+                                paint.color
+                            };
+                            let border_color = color_modulate_opacity(base_border_color, opacity);
                             let border_style = match paint.box_border_style {
                                 1 => BorderStyle::Dashed,
                                 2 => BorderStyle::Dotted,
@@ -2583,14 +2614,16 @@ impl DrawOrder {
                         }
                         continue;
                     }
-                    if let Some(target_bg) = press_bg
+                    if let Some((target_bg, blend_amount)) = press_bg
+                        .map(|c| (c, press_amount))
+                        .or_else(|| hover_bg.map(|c| (c, 1.0)))
                         && matches!(paint.kind, crate::shape::PaintKind::Fill { .. })
                         && paint.gradient.is_none()
                         && !is_outer_shadow
                         && let Some(render_path) = layout.box_render_path(box_id)
                     {
                         let blended =
-                            premultiplied_color_lerp(paint.color, target_bg, press_amount);
+                            premultiplied_color_lerp(paint.color, target_bg, blend_amount);
                         let overlay = self
                             .pressed_overlay_paint
                             .get_or_insert_with(|| factory.make_render_paint());
@@ -2678,12 +2711,14 @@ impl DrawOrder {
                         drew_any = true;
                     }
                 }
-                if let Some(bg_color) = press_bg
+                if let Some((bg_color, blend_amount)) = press_bg
+                    .map(|c| (c, press_amount))
+                    .or_else(|| hover_bg.map(|c| (c, 1.0)))
                     && !has_solid_fill
                     && !drew_fallback_press_bg
                     && let Some(render_path) = layout.box_render_path(box_id)
                 {
-                    let blended = premultiplied_color_lerp(0x0000_0000, bg_color, press_amount);
+                    let blended = premultiplied_color_lerp(0x0000_0000, bg_color, blend_amount);
                     let overlay = self
                         .pressed_overlay_paint
                         .get_or_insert_with(|| factory.make_render_paint());
@@ -2725,6 +2760,22 @@ impl DrawOrder {
                         }
                         renderer.restore();
                     }
+                }
+                if let Some(ring_color) = focus_ring
+                    && let Some(render_path) = layout.box_render_path(box_id)
+                {
+                    let ring_paint = self
+                        .border_paint
+                        .get_or_insert_with(|| factory.make_render_paint());
+                    ring_paint.style(RenderPaintStyle::Stroke);
+                    ring_paint.thickness(1.5);
+                    ring_paint.color(color_modulate_opacity(ring_color, opacity));
+                    ring_paint.blend_mode(BlendMode::SrcOver);
+                    renderer.save();
+                    renderer.transform(RenderMat2D(*world.values()));
+                    renderer.draw_path(render_path, ring_paint.as_ref());
+                    renderer.restore();
+                    drew_any = true;
                 }
                 if drew_any {
                     stats.boxes_drawn = stats.boxes_drawn.saturating_add(1);
@@ -3047,6 +3098,7 @@ impl DrawOrder {
                 if text.render_styles.is_empty() {
                     return;
                 }
+                let hover_text_color = layout.effective_hover_text_color(tree, node);
                 let mut drew_any = false;
                 for rs in &text.render_styles {
                     if !rs.has_glyphs {
@@ -3055,8 +3107,22 @@ impl DrawOrder {
                     let Some(render_path) = rs.render_path.as_deref() else {
                         continue;
                     };
-                    let paints = texts.style_paints(rs.style_id);
                     let eff_opacity = (opacity * rs.opacity_mod).clamp(0.0, 1.0);
+                    if let Some(hc) = hover_text_color {
+                        let tp = self
+                            .pressed_overlay_paint
+                            .get_or_insert_with(|| factory.make_render_paint());
+                        tp.style(RenderPaintStyle::Fill);
+                        tp.color(color_modulate_opacity(hc, eff_opacity));
+                        tp.blend_mode(BlendMode::SrcOver);
+                        renderer.save();
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.draw_path(render_path, tp.as_ref());
+                        renderer.restore();
+                        drew_any = true;
+                        continue;
+                    }
+                    let paints = texts.style_paints(rs.style_id);
                     for &paint_id in paints {
                         if shapes.paint(paint_id).is_some_and(|p| p.visible) {
                             shapes.ensure_paint_opacity(paint_id, eff_opacity, factory);

@@ -30,6 +30,97 @@ use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 use crate::video::VideoTable;
 
+/// Reserved `profile = "app"` CSS `cursor` keyword property on `LayoutCssStyle`.
+pub const PROP_APP_CURSOR_STYLE: u16 = 64020;
+/// Reserved `profile = "app"` CSS `backdrop-blur` points property on `LayoutCssStyle`.
+pub const PROP_APP_BACKDROP_BLUR: u16 = 64021;
+/// Reserved `profile = "app"` CSS `font-variant-numeric` keyword on `LayoutCssStyle`.
+pub const PROP_APP_FONT_VARIANT_NUMERIC: u16 = 64022;
+/// Reserved `profile = "app"` CSS `flex-wrap` keyword on `LayoutCssStyle`.
+pub const PROP_APP_FLEX_WRAP: u16 = 64024;
+/// Reserved `profile = "app"` CSS `align-content` keyword on `LayoutCssStyle`.
+pub const PROP_APP_ALIGN_CONTENT: u16 = 64025;
+/// Reserved `profile = "app"` CSS `overflow-x` keyword on `LayoutCssStyle`.
+pub const PROP_APP_OVERFLOW_X: u16 = 64026;
+/// Reserved `profile = "app"` CSS `overflow-y` keyword on `LayoutCssStyle`.
+pub const PROP_APP_OVERFLOW_Y: u16 = 64027;
+/// Reserved `profile = "app"` CSS `z-index` text property on `LayoutCssStyle`.
+pub const PROP_APP_Z_INDEX: u16 = 64028;
+/// Reserved `profile = "app"` `:hover` `background-color` (ARGB) on `LayoutCssStyle`.
+pub const PROP_APP_HOVER_BACKGROUND_COLOR: u16 = 64030;
+/// Reserved `profile = "app"` `:hover` `opacity` (`0.0..=1.0`, `< 0` clears) on `LayoutCssStyle`.
+pub const PROP_APP_HOVER_OPACITY: u16 = 64031;
+/// Reserved `profile = "app"` `:hover` text `color` (ARGB) on `LayoutCssStyle`.
+pub const PROP_APP_HOVER_COLOR: u16 = 64032;
+/// Reserved `profile = "app"` `:hover` `border-color` (ARGB) on `LayoutCssStyle`.
+pub const PROP_APP_HOVER_BORDER_COLOR: u16 = 64033;
+/// Reserved `profile = "app"` `:focus-visible` ring color (ARGB) on `LayoutCssStyle`.
+pub const PROP_APP_FOCUS_RING_COLOR: u16 = 64035;
+
+/// Desktop pointer cursor keyword matching Primer's `profile = "app"` vocabulary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CursorStyle {
+    #[default]
+    Default = 0,
+    Pointer = 1,
+    Text = 2,
+    Grab = 3,
+    Grabbing = 4,
+    Move = 5,
+    Crosshair = 6,
+    NotAllowed = 7,
+    EwResize = 8,
+    NsResize = 9,
+    NwseResize = 10,
+    NeswResize = 11,
+    ColResize = 12,
+    RowResize = 13,
+}
+
+impl CursorStyle {
+    /// Parse a CSS `cursor` keyword into [`CursorStyle`].
+    pub fn from_css_keyword(keyword: &str) -> Option<Self> {
+        match keyword {
+            "default" => Some(Self::Default),
+            "pointer" => Some(Self::Pointer),
+            "text" => Some(Self::Text),
+            "grab" => Some(Self::Grab),
+            "grabbing" => Some(Self::Grabbing),
+            "move" => Some(Self::Move),
+            "crosshair" => Some(Self::Crosshair),
+            "not-allowed" => Some(Self::NotAllowed),
+            "ew-resize" => Some(Self::EwResize),
+            "ns-resize" => Some(Self::NsResize),
+            "nwse-resize" => Some(Self::NwseResize),
+            "nesw-resize" => Some(Self::NeswResize),
+            "col-resize" => Some(Self::ColResize),
+            "row-resize" => Some(Self::RowResize),
+            _ => None,
+        }
+    }
+
+    /// Return the CSS `cursor` keyword string for this style.
+    pub const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Pointer => "pointer",
+            Self::Text => "text",
+            Self::Grab => "grab",
+            Self::Grabbing => "grabbing",
+            Self::Move => "move",
+            Self::Crosshair => "crosshair",
+            Self::NotAllowed => "not-allowed",
+            Self::EwResize => "ew-resize",
+            Self::NsResize => "ns-resize",
+            Self::NwseResize => "nwse-resize",
+            Self::NeswResize => "nesw-resize",
+            Self::ColResize => "col-resize",
+            Self::RowResize => "row-resize",
+        }
+    }
+}
+
 /// Solved layout rectangle in parent coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LayoutRect {
@@ -135,6 +226,15 @@ pub struct LayoutTable {
     flight_key: Vec<u32>,
     press_bg_color: Vec<Option<u32>>,
     press_look: Vec<PressLookState>,
+    cursor_style: Vec<Option<CursorStyle>>,
+    hover_bg_color: Vec<Option<u32>>,
+    hover_opacity: Vec<Option<f32>>,
+    hover_color: Vec<Option<u32>>,
+    hover_border_color: Vec<Option<u32>>,
+    focus_ring_color: Vec<Option<u32>>,
+    hovered: Vec<bool>,
+    hovered_boxes: Vec<BoxId>,
+    hovered_scratch: Vec<BoxId>,
     solved_rect: Vec<LayoutRect>,
     solved_content_rect: Vec<LayoutRect>,
     style_queued: Vec<bool>,
@@ -177,6 +277,7 @@ pub struct LayoutTable {
     layout_dirty: bool,
     force_full_rect_sync: bool,
     has_press_looks: bool,
+    has_hover_looks: bool,
 }
 
 impl LayoutTable {
@@ -208,6 +309,15 @@ impl LayoutTable {
             flight_key: vec![0],
             press_bg_color: vec![None],
             press_look: vec![PressLookState::default()],
+            cursor_style: vec![None],
+            hover_bg_color: vec![None],
+            hover_opacity: vec![None],
+            hover_color: vec![None],
+            hover_border_color: vec![None],
+            focus_ring_color: vec![None],
+            hovered: vec![false],
+            hovered_boxes: Vec::new(),
+            hovered_scratch: Vec::new(),
             solved_rect: vec![LayoutRect::default()],
             solved_content_rect: vec![LayoutRect::default()],
             style_queued: vec![true],
@@ -236,6 +346,7 @@ impl LayoutTable {
             layout_dirty: true,
             force_full_rect_sync: true,
             has_press_looks: false,
+            has_hover_looks: false,
         }
     }
 
@@ -263,6 +374,13 @@ impl LayoutTable {
             self.flight_key.reserve(needed);
             self.press_bg_color.reserve(needed);
             self.press_look.reserve(needed);
+            self.cursor_style.reserve(needed);
+            self.hover_bg_color.reserve(needed);
+            self.hover_opacity.reserve(needed);
+            self.hover_color.reserve(needed);
+            self.hover_border_color.reserve(needed);
+            self.focus_ring_color.reserve(needed);
+            self.hovered.reserve(needed);
             self.solved_rect.reserve(needed);
             self.solved_content_rect.reserve(needed);
             self.style_queued.reserve(needed);
@@ -422,6 +540,166 @@ impl LayoutTable {
     #[inline]
     pub fn press_amount(&self, id: BoxId) -> f32 {
         self.press_look.get(id.as_usize()).map_or(0.0, |s| s.amount)
+    }
+
+    #[inline]
+    pub fn cursor_style(&self, id: BoxId) -> Option<CursorStyle> {
+        self.cursor_style.get(id.as_usize()).copied().flatten()
+    }
+
+    #[inline]
+    pub fn hover_bg_color(&self, id: BoxId) -> Option<u32> {
+        self.hover_bg_color.get(id.as_usize()).copied().flatten()
+    }
+
+    #[inline]
+    pub fn hover_opacity(&self, id: BoxId) -> Option<f32> {
+        self.hover_opacity.get(id.as_usize()).copied().flatten()
+    }
+
+    #[inline]
+    pub fn hover_color(&self, id: BoxId) -> Option<u32> {
+        self.hover_color.get(id.as_usize()).copied().flatten()
+    }
+
+    #[inline]
+    pub fn hover_border_color(&self, id: BoxId) -> Option<u32> {
+        self.hover_border_color.get(id.as_usize()).copied().flatten()
+    }
+
+    #[inline]
+    pub fn focus_ring_color(&self, id: BoxId) -> Option<u32> {
+        self.focus_ring_color.get(id.as_usize()).copied().flatten()
+    }
+
+    #[inline]
+    pub fn has_hover_look(&self, id: BoxId) -> bool {
+        self.hover_bg_color(id).is_some()
+            || self.hover_opacity(id).is_some()
+            || self.hover_color(id).is_some()
+            || self.hover_border_color(id).is_some()
+    }
+
+    /// Whether the box has any synthetic engine paint (`:active` bg, `:hover` bg, or `:focus-visible` ring).
+    #[inline]
+    pub fn has_synthetic_box_paint(&self, id: BoxId) -> bool {
+        self.press_bg_color(id).is_some()
+            || self.hover_bg_color(id).is_some()
+            || self.focus_ring_color(id).is_some()
+    }
+
+    #[inline]
+    pub fn is_hovered(&self, id: BoxId) -> bool {
+        self.hovered.get(id.as_usize()).copied().unwrap_or(false)
+    }
+
+    /// Update hovered box chain from `hit` up to the root box.
+    ///
+    /// Returns `true` only when a box whose hovered bit changed actually has a
+    /// `:hover` visual override (keeping unstyled hover motion zero-redraw).
+    pub fn set_hovered_chain(&mut self, tree: &TreeTable, hit: Option<NodeIdx>) -> bool {
+        self.hovered_scratch.clear();
+        if let Some(mut cur) = hit {
+            while cur.is_some() {
+                if tree.is_idx_alive(cur) && tree.kind(cur).is_layout_box() {
+                    let bid = BoxId(tree.payload(cur));
+                    if self.is_alive(bid) {
+                        self.hovered_scratch.push(bid);
+                    }
+                }
+                cur = tree.parent(cur);
+            }
+        }
+        let mut visual_changed = false;
+        for i in (0..self.hovered_boxes.len()).rev() {
+            let Some(&prev_id) = self.hovered_boxes.get(i) else {
+                continue;
+            };
+            if !self.hovered_scratch.contains(&prev_id) {
+                if let Some(slot) = self.hovered.get_mut(prev_id.as_usize())
+                    && *slot
+                {
+                    *slot = false;
+                    if self.has_hover_look(prev_id) {
+                        visual_changed = true;
+                    }
+                }
+                self.hovered_boxes.swap_remove(i);
+            }
+        }
+        for i in 0..self.hovered_scratch.len() {
+            let Some(&next_id) = self.hovered_scratch.get(i) else {
+                continue;
+            };
+            if let Some(slot) = self.hovered.get_mut(next_id.as_usize())
+                && !*slot
+            {
+                *slot = true;
+                self.hovered_boxes.push(next_id);
+                if self.has_hover_look(next_id) {
+                    visual_changed = true;
+                }
+            }
+        }
+        visual_changed
+    }
+
+    /// Resolve effective desktop cursor for the pointer target `hit`.
+    pub fn effective_cursor(&self, tree: &TreeTable, hit: Option<NodeIdx>) -> CursorStyle {
+        let Some(mut cur) = hit else {
+            return CursorStyle::Default;
+        };
+        let mut saw_pressable = false;
+        let mut saw_text_input = false;
+        while cur.is_some() {
+            if !tree.is_idx_alive(cur) {
+                break;
+            }
+            let kind = tree.kind(cur);
+            if kind == NodeKind::TextInput {
+                saw_text_input = true;
+            }
+            if kind.is_layout_box() {
+                let bid = BoxId(tree.payload(cur));
+                if let Some(explicit) = self.cursor_style(bid) {
+                    return explicit;
+                }
+                if tree.flags(cur).contains(NodeFlags::PRESSABLE) {
+                    saw_pressable = true;
+                }
+            }
+            cur = tree.parent(cur);
+        }
+        if saw_text_input {
+            CursorStyle::Text
+        } else if saw_pressable {
+            CursorStyle::Pointer
+        } else {
+            CursorStyle::Default
+        }
+    }
+
+    /// Nearest hovered ancestor box's `:hover` text `color` override for `node`, if any.
+    pub fn effective_hover_text_color(&self, tree: &TreeTable, node: NodeIdx) -> Option<u32> {
+        if !self.has_hover_looks {
+            return None;
+        }
+        let mut cur = tree.parent(node);
+        while cur.is_some() {
+            if !tree.is_idx_alive(cur) {
+                break;
+            }
+            if tree.kind(cur).is_layout_box() {
+                let bid = BoxId(tree.payload(cur));
+                if self.is_hovered(bid)
+                    && let Some(c) = self.hover_color(bid)
+                {
+                    return Some(c);
+                }
+            }
+            cur = tree.parent(cur);
+        }
+        None
     }
 
     /// CSS padding box (`border_box` inset by `solved_border`) in box-local coordinates.
@@ -600,6 +878,27 @@ impl LayoutTable {
             if let Some(v) = self.press_look.get_mut(i) {
                 *v = PressLookState::default();
             }
+            if let Some(v) = self.cursor_style.get_mut(i) {
+                *v = None;
+            }
+            if let Some(v) = self.hover_bg_color.get_mut(i) {
+                *v = None;
+            }
+            if let Some(v) = self.hover_opacity.get_mut(i) {
+                *v = None;
+            }
+            if let Some(v) = self.hover_color.get_mut(i) {
+                *v = None;
+            }
+            if let Some(v) = self.hover_border_color.get_mut(i) {
+                *v = None;
+            }
+            if let Some(v) = self.focus_ring_color.get_mut(i) {
+                *v = None;
+            }
+            if let Some(v) = self.hovered.get_mut(i) {
+                *v = false;
+            }
             if let Some(v) = self.solved_rect.get_mut(i) {
                 *v = LayoutRect::default();
             }
@@ -635,6 +934,13 @@ impl LayoutTable {
             self.flight_key.push(0);
             self.press_bg_color.push(None);
             self.press_look.push(PressLookState::default());
+            self.cursor_style.push(None);
+            self.hover_bg_color.push(None);
+            self.hover_opacity.push(None);
+            self.hover_color.push(None);
+            self.hover_border_color.push(None);
+            self.focus_ring_color.push(None);
+            self.hovered.push(false);
             self.solved_rect.push(LayoutRect::default());
             self.solved_content_rect.push(LayoutRect::default());
             self.style_queued.push(false);
@@ -1126,6 +1432,90 @@ impl LayoutTable {
             }
             return false;
         }
+        if key == PROP_APP_CURSOR_STYLE {
+            if let BorrowedValue::Text(s) = value {
+                let parsed = CursorStyle::from_css_keyword(s);
+                if let Some(slot) = self.cursor_style.get_mut(bi)
+                    && *slot != parsed
+                {
+                    *slot = parsed;
+                    return true;
+                }
+            }
+            return false;
+        }
+        if key == PROP_APP_HOVER_BACKGROUND_COLOR {
+            if let BorrowedValue::Color(v) = value {
+                let next = (v != 0).then_some(v);
+                if let Some(slot) = self.hover_bg_color.get_mut(bi)
+                    && *slot != next
+                {
+                    *slot = next;
+                    if next.is_some() {
+                        self.has_hover_looks = true;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if key == PROP_APP_HOVER_OPACITY {
+            if let BorrowedValue::Number(v) = value {
+                let next = (v.is_finite() && v >= 0.0).then_some(v.clamp(0.0, 1.0));
+                if let Some(slot) = self.hover_opacity.get_mut(bi)
+                    && *slot != next
+                {
+                    *slot = next;
+                    if next.is_some() {
+                        self.has_hover_looks = true;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if key == PROP_APP_HOVER_COLOR {
+            if let BorrowedValue::Color(v) = value {
+                let next = (v != 0).then_some(v);
+                if let Some(slot) = self.hover_color.get_mut(bi)
+                    && *slot != next
+                {
+                    *slot = next;
+                    if next.is_some() {
+                        self.has_hover_looks = true;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if key == PROP_APP_HOVER_BORDER_COLOR {
+            if let BorrowedValue::Color(v) = value {
+                let next = (v != 0).then_some(v);
+                if let Some(slot) = self.hover_border_color.get_mut(bi)
+                    && *slot != next
+                {
+                    *slot = next;
+                    if next.is_some() {
+                        self.has_hover_looks = true;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if key == PROP_APP_FOCUS_RING_COLOR {
+            if let BorrowedValue::Color(v) = value {
+                let next = (v != 0).then_some(v);
+                if let Some(slot) = self.focus_ring_color.get_mut(bi)
+                    && *slot != next
+                {
+                    *slot = next;
+                    return true;
+                }
+            }
+            return false;
+        }
 
         let Some(offset) = key.checked_sub(self.css_first_key) else {
             return false;
@@ -1238,6 +1628,10 @@ impl LayoutTable {
         if let Some(v) = self.box_path_dirty.get_mut(i) {
             *v = true;
         }
+        if let Some(v) = self.hovered.get_mut(i) {
+            *v = false;
+        }
+        self.hovered_boxes.retain(|&bid| bid != id);
         self.leaving_boxes.retain(|l| l.box_id != id);
         self.flight_size_overrides.retain(|(bid, _, _)| *bid != id);
         self.flight_corner_overrides.retain(|(bid, _)| *bid != id);

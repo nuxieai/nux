@@ -50,7 +50,7 @@ pub use id::{
     StackingCtxId, TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
 };
 pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
-pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
+pub use layout::{CursorStyle, LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
 pub use media::{ImageFit, MediaTable};
 pub use model3d::{
     Model3dAdvanceStats, Model3dEntry, Model3dEnvironmentPreset, Model3dTable, Model3dToneMapping,
