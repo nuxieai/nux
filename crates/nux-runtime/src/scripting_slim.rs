@@ -735,6 +735,10 @@ pub trait ScriptInstance {
     ) -> Result<ScriptedDrawablePointerResult, ScriptError> {
         Ok(ScriptedDrawablePointerResult::default())
     }
+    /// Update keyboard modifier bitmask (`SHIFT=1, CTRL=2, ALT=4, META=8`)
+    /// delivered on subsequent `call_scripted_drawable_pointer` calls.
+    fn set_pointer_modifiers(&mut self, _modifiers: u8) {}
+
     fn call_scripted_drawable_pointer(
         &mut self,
         _method: ScriptMethod,

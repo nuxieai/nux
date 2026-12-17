@@ -42,6 +42,7 @@ fn ensure_pointer_event_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Erro
             ("y", |e| f64::from(e.position.1)),
             ("dx", |e| f64::from(e.delta.0)),
             ("dy", |e| f64::from(e.delta.1)),
+            ("modifiers", |e| f64::from(e.modifiers)),
             ("timestamp", |e| f64::from(e.timestamp)),
         ],
     )?;
@@ -64,6 +65,7 @@ struct ScriptedPointerEvent {
     position: (f32, f32),
     previous_position: (f32, f32),
     delta: (f32, f32),
+    modifiers: u8,
     timestamp: f32,
     hit_result: ScriptedPointerHitResultHandle,
 }
@@ -75,6 +77,7 @@ pub(super) fn pointer_event_argument(
     y: f32,
     dx: f32,
     dy: f32,
+    modifiers: u8,
 ) -> Result<(crate::luau::AnyUserData, ScriptedPointerHitResultHandle)> {
     lua.with_vm(|vm| ensure_pointer_event_tag(vm).map_err(Error::from))?;
     let hit_result = Rc::new(Cell::new(ScriptedPointerHitResult::None));
@@ -84,6 +87,7 @@ pub(super) fn pointer_event_argument(
             position: (x, y),
             previous_position: (x - dx, y - dy),
             delta: (dx, dy),
+            modifiers,
             timestamp: 0.0,
             hit_result: hit_result.clone(),
         },
@@ -150,6 +154,31 @@ fn pointer_event_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
             ctx.push([x, y, 0.0_f32])?;
             Ok(1)
         }
+        b"modifiers" => {
+            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
+            ctx.push(f64::from(mods))?;
+            Ok(1)
+        }
+        b"shift" => {
+            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
+            ctx.push((mods & 1) != 0)?;
+            Ok(1)
+        }
+        b"ctrl" => {
+            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
+            ctx.push((mods & 2) != 0)?;
+            Ok(1)
+        }
+        b"alt" => {
+            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
+            ctx.push((mods & 4) != 0)?;
+            Ok(1)
+        }
+        b"meta" => {
+            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
+            ctx.push((mods & 8) != 0)?;
+            Ok(1)
+        }
         b"timestamp" => {
             let ts = borrow_tagged(&cell, "PointerEvent")?.timestamp;
             ctx.push(f64::from(ts))?;
@@ -187,6 +216,7 @@ fn pointer_event_hit(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
 fn pointer_event_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let id = get_arg::<i32>(ctx, 1)?;
     let position = ctx.get::<[f32; 3]>(2)?;
+    let modifiers = get_arg::<Option<i32>>(ctx, 3)?.unwrap_or(0).clamp(0, 255) as u8;
     ensure_pointer_event_tag(ctx)?;
     push_tagged_userdata(
         ctx,
@@ -196,6 +226,7 @@ fn pointer_event_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
             previous_position: (0.0, 0.0),
             delta: (0.0, 0.0),
             timestamp: 0.0,
+            modifiers,
             hit_result: Rc::new(Cell::new(ScriptedPointerHitResult::None)),
         },
         userdata_tags::POINTER_EVENT,

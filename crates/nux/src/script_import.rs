@@ -777,6 +777,10 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         self.host.borrow().set_pixel_ratio(scale);
     }
 
+    fn set_pointer_modifiers(&mut self, modifiers: u8) {
+        self.inner.set_pointer_modifiers(modifiers);
+    }
+
     fn has_advance_handler(&self) -> bool {
         self.inner
             .has_method(nux_runtime::ScriptMethod::Advance)

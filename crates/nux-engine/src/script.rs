@@ -234,6 +234,9 @@ pub trait ExternalScriptInstance {
     fn set_context_size(&mut self, _width: f32, _height: f32) {}
     /// Update the display pixel ratio reported by `context:pixelRatio()`.
     fn set_pixel_ratio(&mut self, _scale: f32) {}
+    /// Update the active keyboard modifier bitmask (`SHIFT=1, CTRL=2, ALT=4, META=8`)
+    /// delivered on subsequent `pointer_event` calls.
+    fn set_pointer_modifiers(&mut self, _modifiers: u8) {}
     /// Drain any outbound `context:emit(name, payload?)` events queued since the last drain.
     fn drain_emitted_events(&mut self) -> Vec<(String, ScriptEventPayload)> {
         Vec::new()
@@ -503,6 +506,7 @@ pub struct ScriptTable {
     pending_cursor_override: Option<(NodeIdx, Option<CursorStyle>)>,
     pixel_ratio: f32,
     pixel_ratio_cell: Rc<Cell<f32>>,
+    pointer_modifiers: u8,
     #[cfg(feature = "scripting-luau")]
     builtin_emits: Rc<RefCell<Vec<(ScriptId, String, ScriptEventPayload)>>>,
     #[cfg(feature = "scripting-luau")]
@@ -557,6 +561,7 @@ impl ScriptTable {
             pending_cursor_override: None,
             pixel_ratio: 1.0,
             pixel_ratio_cell: Rc::new(Cell::new(1.0)),
+            pointer_modifiers: 0,
             #[cfg(feature = "scripting-luau")]
             builtin_emits: Rc::new(RefCell::new(Vec::new())),
             #[cfg(feature = "scripting-luau")]
@@ -567,6 +572,11 @@ impl ScriptTable {
             #[cfg(feature = "scripting-luau")]
             raw_path_scratch: RawPath::default(),
         }
+    }
+
+    /// Update keyboard modifier bitmask forwarded onto Luau `PointerEvent`s.
+    pub fn set_pointer_modifiers(&mut self, modifiers: u8) {
+        self.pointer_modifiers = modifiers;
     }
 
     /// Attach an optional external script backend (e.g. `nux-scripting::ScriptVm`).
@@ -3180,6 +3190,7 @@ impl ScriptTable {
             .filter(|s| s.alive)
             .and_then(|s| s.external.take());
         if let Some(mut ext) = ext_opt {
+            ext.set_pointer_modifiers(self.pointer_modifiers);
             let (invoked, handled) = ext.pointer_wheel(local_x, local_y, dx, dy);
             self.drain_external_side_effects(script_id, ext.as_mut());
             if let Some(s) = self.scripts.get_mut(script_id.as_usize()) {
@@ -3214,6 +3225,12 @@ impl ScriptTable {
             let _ = ev.set(vm, "y", f64::from(local_y));
             let _ = ev.set(vm, "dx", f64::from(dx));
             let _ = ev.set(vm, "dy", f64::from(dy));
+            let mods = self.pointer_modifiers;
+            let _ = ev.set(vm, "modifiers", f64::from(mods));
+            let _ = ev.set(vm, "shift", (mods & 1) != 0);
+            let _ = ev.set(vm, "ctrl", (mods & 2) != 0);
+            let _ = ev.set(vm, "alt", (mods & 4) != 0);
+            let _ = ev.set(vm, "meta", (mods & 8) != 0);
             let c_flag = Rc::clone(&consumed);
             if let Ok(consume_fn) =
                 vm.create_function("WheelEvent.consume", move |_ctx, _: Value| {
@@ -3262,6 +3279,7 @@ impl ScriptTable {
             .filter(|s| s.alive)
             .and_then(|s| s.external.take());
         if let Some(mut ext) = ext_opt {
+            ext.set_pointer_modifiers(self.pointer_modifiers);
             let (invoked, consumed) =
                 ext.pointer_event(phase, pointer_id, local_x, local_y, dx, dy);
             self.drain_external_side_effects(script_id, ext.as_mut());
@@ -3302,6 +3320,12 @@ impl ScriptTable {
             let _ = ev.set(vm, "y", f64::from(local_y));
             let _ = ev.set(vm, "dx", f64::from(dx));
             let _ = ev.set(vm, "dy", f64::from(dy));
+            let mods = self.pointer_modifiers;
+            let _ = ev.set(vm, "modifiers", f64::from(mods));
+            let _ = ev.set(vm, "shift", (mods & 1) != 0);
+            let _ = ev.set(vm, "ctrl", (mods & 2) != 0);
+            let _ = ev.set(vm, "alt", (mods & 4) != 0);
+            let _ = ev.set(vm, "meta", (mods & 8) != 0);
             let c_flag = Rc::clone(&consumed);
             if let Ok(consume_fn) =
                 vm.create_function("PointerEvent.consume", move |_ctx, _: Value| {

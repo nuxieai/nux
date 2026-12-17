@@ -3543,6 +3543,16 @@ impl Scene {
         outcome
     }
 
+    /// Update keyboard modifier bitmask forwarded onto scripted Luau `PointerEvent`s.
+    pub fn set_pointer_modifiers(&mut self, modifiers: u8) {
+        self.scripts.set_pointer_modifiers(modifiers);
+    }
+
+    /// Snapshot currently active live `StateMachine` layer states for live editor readback.
+    pub fn active_state_machine_states(&self) -> Vec<crate::motion::ActiveStateMachineState> {
+        self.motions.active_state_machine_states()
+    }
+
     /// Clear desktop hover state and reset active cursor when the pointer leaves the surface.
     pub fn pointer_leave_with_id(&mut self, _pointer_id: i32) -> bool {
         let visual_changed = self.layout.set_hovered_chain(&self.tree, None);

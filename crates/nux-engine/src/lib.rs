@@ -57,9 +57,9 @@ pub use model3d::{
     RegisteredModel3dAsset,
 };
 pub use motion::{
-    InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart, MotionTable, MotionValue,
-    PropertyTransitionSpec, PropertyWrite, SmInputError, SpringTransition, StateChangeReport,
-    TransitionValue,
+    ActiveStateMachineState, InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart,
+    MotionTable, MotionValue, PropertyTransitionSpec, PropertyWrite, SmInputError,
+    SpringTransition, StateChangeReport, TransitionValue,
 };
 pub use nux_kernels::text::font_hb::HbFont;
 pub use nux_render_api::GpuCanvasShaderProvenance;
@@ -71,7 +71,7 @@ pub use player::{
     EngineArtboardDef, EngineDriver, EngineDriverRound, EngineFile, EngineFocusInput,
     EngineInputChange, EngineMotionMeta, EngineOrderedReport, EnginePlayer, EnginePlayerEvent,
     EnginePointerEvent, EngineStepInput, EngineStepOutput, EngineWriter, MAX_DRIVER_ROUNDS,
-    PlayerError,
+    POINTER_MOD_ALT, POINTER_MOD_CTRL, POINTER_MOD_META, POINTER_MOD_SHIFT, PlayerError,
 };
 pub use rig::{
     BoneEntry, ConstraintEntry, ConstraintKind, RigSolveStats, RigTable, SkinEntry, TendonEntry,

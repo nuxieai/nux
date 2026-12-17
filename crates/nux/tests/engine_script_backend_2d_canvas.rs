@@ -657,3 +657,166 @@ end
     assert!(s_next.owes_time);
     assert!(s_next.script_events.iter().any(|ev| ev.name == "tick"));
 }
+
+#[test]
+fn pointer_modifiers_forward_shift_ctrl_alt_meta_into_luau_pointer_event() {
+    use nux::engine::{
+        POINTER_MOD_ALT, POINTER_MOD_CTRL, POINTER_MOD_META, POINTER_MOD_SHIFT,
+    };
+
+    let script_bytes = compile_luau_envelope(
+        br#"
+return function(context)
+    return {
+        pointerDown = function(self, ev)
+            ev:hit()
+            local mask = ev.modifiers or 0
+            local flags = (ev.shift and "S" or "")
+                .. (ev.ctrl and "C" or "")
+                .. (ev.alt and "A" or "")
+                .. (ev.meta and "M" or "")
+            context:emit("mods", flags .. ":" .. tostring(mask))
+        end,
+        draw = function(self, renderer) end,
+    }
+end
+"#,
+    );
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("mods.luau", &script_bytes, f.as_mut())
+            .expect("register mods");
+    }
+    let mut file = EngineFile::new_empty(200.0, 120.0).expect("file");
+    file.register_script("mods.luau", script_bytes);
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+
+    let mut b = NxcbBuilder::new();
+    b.create(
+        1,
+        TYPE_LAYOUT_COMPONENT,
+        Some(nux::engine::ObjectRef::Loaded(0)),
+        None,
+    );
+    b.create(
+        2,
+        LAYOUT_CSS_STYLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    b.set_unsigned(nux::engine::ObjectRef::Id(2), WIDTH_KIND, 1);
+    b.set_number(nux::engine::ObjectRef::Id(2), WIDTH_KIND + 1, 200.0);
+    b.set_unsigned(nux::engine::ObjectRef::Id(2), HEIGHT_KIND, 1);
+    b.set_number(nux::engine::ObjectRef::Id(2), HEIGHT_KIND + 1, 120.0);
+    b.create(
+        3,
+        TYPE_SCRIPTED_DRAWABLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    b.set_asset(
+        nux::engine::ObjectRef::Id(3),
+        PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+        "mods.luau",
+    );
+    b.create(
+        4,
+        TYPE_SCENE3D_EVENT_SLOT,
+        Some(nux::engine::ObjectRef::Id(3)),
+        None,
+    );
+    b.set_text(nux::engine::ObjectRef::Id(4), PROP_COMPONENT_NAME, "mods");
+    b.set_unsigned(
+        nux::engine::ObjectRef::Id(4),
+        PROP_SCENE3D_EVENT_PAYLOAD_KIND,
+        3,
+    );
+    let init_batch = b.finish();
+
+    struct InitDriver(Option<Vec<u8>>);
+    impl EngineDriver for InitDriver {
+        fn drive(
+            &mut self,
+            _round: EngineDriverRound<'_>,
+            scene: &mut EngineWriter<'_>,
+        ) -> std::result::Result<(), String> {
+            if let Some(raw) = self.0.take() {
+                scene
+                    .apply_command_buffer(&raw)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            Ok(())
+        }
+    }
+    player.set_driver(Some(Box::new(InitDriver(Some(init_batch)))));
+
+    let _ = player
+        .step(&EngineStepInput {
+            dt: 0.0,
+            ..EngineStepInput::default()
+        })
+        .expect("init");
+
+    let combined = POINTER_MOD_SHIFT | POINTER_MOD_ALT | POINTER_MOD_META;
+    let out = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![
+                EnginePointerEvent::Modifiers(combined),
+                EnginePointerEvent::Down {
+                    x: 40.0,
+                    y: 40.0,
+                    pointer_id: 1,
+                },
+            ],
+            ..EngineStepInput::default()
+        })
+        .expect("pointer down with modifiers");
+    let emitted: Vec<String> = out
+        .script_events
+        .iter()
+        .filter(|e| e.name == "mods")
+        .filter_map(|e| match &e.payload {
+            ScriptEventPayload::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(emitted, vec![format!("SAM:{combined}")]);
+
+    let out_ctrl = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![
+                EnginePointerEvent::Modifiers(POINTER_MOD_CTRL),
+                EnginePointerEvent::Down {
+                    x: 40.0,
+                    y: 40.0,
+                    pointer_id: 2,
+                },
+            ],
+            ..EngineStepInput::default()
+        })
+        .expect("pointer down with ctrl");
+    let emitted_ctrl: Vec<String> = out_ctrl
+        .script_events
+        .iter()
+        .filter(|e| e.name == "mods")
+        .filter_map(|e| match &e.payload {
+            ScriptEventPayload::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(emitted_ctrl, vec![format!("C:{POINTER_MOD_CTRL}")]);
+}

@@ -871,9 +871,17 @@ pub enum EngineInputChange {
     Trigger { name: String },
 }
 
+/// Keyboard modifier bitflags forwarded via [`EnginePointerEvent::Modifiers`].
+pub const POINTER_MOD_SHIFT: u8 = 1 << 0;
+pub const POINTER_MOD_CTRL: u8 = 1 << 1;
+pub const POINTER_MOD_ALT: u8 = 1 << 2;
+pub const POINTER_MOD_META: u8 = 1 << 3;
+
 /// Pointer event delivered in [`EngineStepInput`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EnginePointerEvent {
+    /// Set active keyboard modifier bitmask (`POINTER_MOD_*`) for subsequent pointer events.
+    Modifiers(u8),
     Down {
         x: f32,
         y: f32,
@@ -1240,6 +1248,11 @@ impl EnginePlayer {
         self.scene.motions.end_motion(motion_id)
     }
 
+    /// Snapshot currently active live `StateMachine` layer states.
+    pub fn active_state_machine_states(&self) -> Vec<crate::motion::ActiveStateMachineState> {
+        self.scene.active_state_machine_states()
+    }
+
     pub fn set_driver(&mut self, driver: Option<Box<dyn EngineDriver>>) {
         self.driver = driver;
     }
@@ -1380,6 +1393,9 @@ impl EnginePlayer {
         let mut taken_pointer_ids: Vec<i32> = Vec::new();
         for ev in &input.pointer_events {
             match *ev {
+                EnginePointerEvent::Modifiers(flags) => {
+                    self.scene.set_pointer_modifiers(flags);
+                }
                 EnginePointerEvent::Down { x, y, pointer_id } => {
                     let out = self.scene.pointer_down_with_id(x, y, pointer_id);
                     pointer_hit |= out.hit.is_some()
