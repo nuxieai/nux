@@ -1677,6 +1677,7 @@ pub struct LuaScriptInstance {
     gpu_canvas_context: Option<crate::gpu_canvas::GpuCanvasContextBindings>,
     logging: LoggingScriptingContext,
     property_listener_owner: ScriptedPropertyListenerOwner,
+    pointer_modifiers: u8,
 }
 
 struct LuaScriptInstanceInit {
@@ -1738,6 +1739,7 @@ impl LuaScriptInstance {
             gpu_canvas_context: None,
             logging: LoggingScriptingContext::default(),
             property_listener_owner: ScriptedPropertyListenerOwner,
+            pointer_modifiers: 0,
         }
     }
 
@@ -1817,6 +1819,7 @@ impl LuaScriptInstance {
             gpu_canvas_context,
             logging,
             property_listener_owner,
+            pointer_modifiers: 0,
         }
     }
 
@@ -4380,6 +4383,10 @@ impl ScriptInstance for LuaScriptInstance {
         Ok(nux_runtime::ScriptedDrawablePointerResult { invoked: true, hit })
     }
 
+    fn set_pointer_modifiers(&mut self, modifiers: u8) {
+        self.pointer_modifiers = modifiers;
+    }
+
     fn call_scripted_drawable_pointer(
         &mut self,
         method: ScriptMethod,
@@ -4411,9 +4418,16 @@ impl ScriptInstance for LuaScriptInstance {
             return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
         };
         let lua = table.lua();
-        let (argument, hit_result) =
-            lua_input::pointer_event_argument(&lua, pointer_id, local_x, local_y, dx, dy)
-                .map_err(|error| self.script_error(error))?;
+        let (argument, hit_result) = lua_input::pointer_event_argument(
+            &lua,
+            pointer_id,
+            local_x,
+            local_y,
+            dx,
+            dy,
+            self.pointer_modifiers,
+        )
+        .map_err(|error| self.script_error(error))?;
         let _property_owner = self.enter_property_owner(&lua);
         let call_result = function.protected_call::<Value>((table, argument.clone()));
         let mut hit = match hit_result.get() {

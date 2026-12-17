@@ -267,6 +267,18 @@ pub struct StateChangeReport {
     pub state_index: usize,
 }
 
+/// Snapshot of a currently active `StateMachine` layer state for live editor readback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveStateMachineState {
+    pub motion_id: CommandId,
+    pub layer_index: usize,
+    pub layer_name: String,
+    pub state_index: usize,
+    /// 0-based ordinal among authored non-fixed states (`Animation` / `Blend1D` / `BlendDirect`)
+    /// within the layer, or `None` when in `Entry` / `Any` / `Exit`.
+    pub authored_state_index: Option<usize>,
+}
+
 /// Statistics returned by [`MotionTable::advance`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MotionAdvanceStats {
@@ -572,6 +584,7 @@ struct SmStateDef {
 
 #[derive(Clone, Debug)]
 struct SmLayerDef {
+    name: String,
     states: Vec<usize>,
     has_holds: bool,
     blend_mode: u8,
@@ -1531,6 +1544,59 @@ impl MotionTable {
         out.append(&mut self.state_changes);
     }
 
+    /// Snapshot all currently active live `StateMachine` layer states (non-asleep).
+    pub fn active_state_machine_states(&self) -> Vec<ActiveStateMachineState> {
+        let mut out = Vec::new();
+        for playing in &self.playing {
+            if !playing.alive || playing.asleep {
+                continue;
+            }
+            let PlayingKind::StateMachine { layers, .. } = &playing.kind else {
+                continue;
+            };
+            for (layer_index, layer_rt) in layers.iter().enumerate() {
+                let Some(cur_sid) = layer_rt.current_state else {
+                    continue;
+                };
+                let Some(layer_def) = self.sm_layers.get(layer_rt.layer_idx) else {
+                    continue;
+                };
+                let authored_state_index = if self
+                    .sm_states
+                    .get(cur_sid)
+                    .is_some_and(|st| st.kind.is_pose_state())
+                {
+                    let mut ord = 0usize;
+                    let mut found = None;
+                    for &sid in &layer_def.states {
+                        if sid == cur_sid {
+                            found = Some(ord);
+                            break;
+                        }
+                        if self
+                            .sm_states
+                            .get(sid)
+                            .is_some_and(|st| st.kind.is_pose_state())
+                        {
+                            ord = ord.saturating_add(1);
+                        }
+                    }
+                    found
+                } else {
+                    None
+                };
+                out.push(ActiveStateMachineState {
+                    motion_id: playing.motion_id,
+                    layer_index,
+                    layer_name: layer_def.name.clone(),
+                    state_index: cur_sid,
+                    authored_state_index,
+                });
+            }
+        }
+        out
+    }
+
     #[inline]
     pub fn active_property_transition_count(&self) -> usize {
         self.running_prop_transitions.len()
@@ -1767,6 +1833,7 @@ impl MotionTable {
                 };
                 let layer_idx = self.sm_layers.len();
                 self.sm_layers.push(SmLayerDef {
+                    name: String::new(),
                     states: Vec::new(),
                     has_holds: false,
                     blend_mode: 0,
@@ -2184,6 +2251,10 @@ impl MotionTable {
                     return false;
                 };
                 match (property, value) {
+                    (PROP_SM_COMPONENT_NAME, BorrowedValue::Text(s)) => {
+                        layer.name.clear();
+                        layer.name.push_str(s);
+                    }
                     (PROP_SM_LAYER_BLEND_MODE, BorrowedValue::Unsigned(v)) => {
                         layer.blend_mode = v as u8;
                     }
@@ -5318,5 +5389,49 @@ mod tests {
         assert!(table.has_property_transition_for(target, 37));
         table.retire_property_transition(id_a);
         assert!(!table.has_property_transition_for(target, 37));
+    }
+
+    #[test]
+    fn active_state_machine_states_reports_layer_name_and_authored_state_ordinal() {
+        let mut table = MotionTable::new();
+        assert!(table.create_part(1, MotionPart::Animation, None));
+        assert!(table.create_part(2, MotionPart::Animation, None));
+        assert!(table.create_part(10, MotionPart::StateMachine, None));
+        assert!(table.create_part(11, MotionPart::SmLayer, Some(10)));
+        assert!(table.set_part_property(
+            11,
+            PROP_SM_COMPONENT_NAME,
+            BorrowedValue::Text("main"),
+        ));
+        assert!(table.create_part(12, MotionPart::EntryState, Some(11)));
+        assert!(table.create_part(13, MotionPart::AnyState, Some(11)));
+        assert!(table.create_part(14, MotionPart::AnimState, Some(11)));
+        assert!(table.set_part_property(
+            14,
+            PROP_ANIM_STATE_ANIMATION_ID,
+            BorrowedValue::Id(crate::id::ObjectRef::Id(1)),
+        ));
+        assert!(table.create_part(15, MotionPart::AnimState, Some(11)));
+        assert!(table.set_part_property(
+            15,
+            PROP_ANIM_STATE_ANIMATION_ID,
+            BorrowedValue::Id(crate::id::ObjectRef::Id(2)),
+        ));
+        assert!(table.create_part(16, MotionPart::Transition, Some(12)));
+        assert!(table.set_part_property(
+            16,
+            PROP_TRANSITION_STATE_TO_ID,
+            BorrowedValue::Id(crate::id::ObjectRef::Id(15)),
+        ));
+        assert!(table.play(100, 10, Vec::new(), None));
+        let mut writes = Vec::new();
+        let mut exits = Vec::new();
+        let _ = table.advance(1.0 / 60.0, |_, _| None, &mut writes, &mut exits);
+        let active = table.active_state_machine_states();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].motion_id, 100);
+        assert_eq!(active[0].layer_index, 0);
+        assert_eq!(active[0].layer_name, "main");
+        assert_eq!(active[0].authored_state_index, Some(1));
     }
 }
