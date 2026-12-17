@@ -1,12 +1,6 @@
-use crate::records::ast_type::AstType;
+use crate::arena::TypeId;
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstTypeOptional {
-    pub base: AstType,
-    pub type_: *mut AstType,
-}
-
-impl crate::rtti::AstNodeClass for AstTypeOptional {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstTypeOptional");
+    pub type_: TypeId,
 }

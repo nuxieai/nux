@@ -60,13 +60,13 @@ use crate::records::ast_stat_return::AstStatReturn;
 use crate::records::ast_stat_type_alias::AstStatTypeAlias;
 use crate::records::ast_stat_type_function::AstStatTypeFunction;
 use crate::records::ast_stat_while::AstStatWhile;
-use crate::records::ast_type::AstType;
+use crate::records::ast_type::AstTypeNode;
 use crate::records::ast_type_error::AstTypeError;
 use crate::records::ast_type_function::AstTypeFunction;
 use crate::records::ast_type_group::AstTypeGroup;
 use crate::records::ast_type_intersection::AstTypeIntersection;
 use crate::records::ast_type_optional::AstTypeOptional;
-use crate::records::ast_type_pack::AstTypePack;
+use crate::records::ast_type_pack::AstTypePackNode;
 use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
 use crate::records::ast_type_pack_generic::AstTypePackGeneric;
 use crate::records::ast_type_pack_variadic::AstTypePackVariadic;
@@ -274,67 +274,87 @@ pub trait AstVisitor {
         self.visit_stat(&node.base)
     }
 
-    fn visit_type(&mut self, _node: &AstType) -> bool {
+    fn visit_type(&mut self, _node: &AstTypeNode) -> bool {
         false
     }
 
-    fn visit_type_reference(&mut self, node: &AstTypeReference) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_reference(&mut self, node: &AstTypeNode, _ty: &AstTypeReference) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_table(&mut self, node: &AstTypeTable) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_table(&mut self, node: &AstTypeNode, _ty: &AstTypeTable) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_function(&mut self, node: &AstTypeFunction) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_function(&mut self, node: &AstTypeNode, _ty: &AstTypeFunction) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_typeof(&mut self, node: &AstTypeTypeof) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_typeof(&mut self, node: &AstTypeNode, _ty: &AstTypeTypeof) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_optional(&mut self, node: &AstTypeOptional) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_optional(&mut self, node: &AstTypeNode, _ty: &AstTypeOptional) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_union(&mut self, node: &AstTypeUnion) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_union(&mut self, node: &AstTypeNode, _ty: &AstTypeUnion) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_intersection(&mut self, node: &AstTypeIntersection) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_intersection(&mut self, node: &AstTypeNode, _ty: &AstTypeIntersection) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_singleton_bool(&mut self, node: &AstTypeSingletonBool) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_singleton_bool(
+        &mut self,
+        node: &AstTypeNode,
+        _ty: &AstTypeSingletonBool,
+    ) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_singleton_string(&mut self, node: &AstTypeSingletonString) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_singleton_string(
+        &mut self,
+        node: &AstTypeNode,
+        _ty: &AstTypeSingletonString,
+    ) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_group(&mut self, node: &AstTypeGroup) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_group(&mut self, node: &AstTypeNode, _ty: &AstTypeGroup) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_error(&mut self, node: &AstTypeError) -> bool {
-        self.visit_type(&node.base)
+    fn visit_type_error(&mut self, node: &AstTypeNode, _ty: &AstTypeError) -> bool {
+        self.visit_type(node)
     }
 
-    fn visit_type_pack(&mut self, _node: &AstTypePack) -> bool {
+    fn visit_type_pack(&mut self, _node: &AstTypePackNode) -> bool {
         false
     }
 
-    fn visit_type_pack_explicit(&mut self, node: &AstTypePackExplicit) -> bool {
-        self.visit_type_pack(&node.base)
+    fn visit_type_pack_explicit(
+        &mut self,
+        node: &AstTypePackNode,
+        _pack: &AstTypePackExplicit,
+    ) -> bool {
+        self.visit_type_pack(node)
     }
 
-    fn visit_type_pack_variadic(&mut self, node: &AstTypePackVariadic) -> bool {
-        self.visit_type_pack(&node.base)
+    fn visit_type_pack_variadic(
+        &mut self,
+        node: &AstTypePackNode,
+        _pack: &AstTypePackVariadic,
+    ) -> bool {
+        self.visit_type_pack(node)
     }
 
-    fn visit_type_pack_generic(&mut self, node: &AstTypePackGeneric) -> bool {
-        self.visit_type_pack(&node.base)
+    fn visit_type_pack_generic(
+        &mut self,
+        node: &AstTypePackNode,
+        _pack: &AstTypePackGeneric,
+    ) -> bool {
+        self.visit_type_pack(node)
     }
 }

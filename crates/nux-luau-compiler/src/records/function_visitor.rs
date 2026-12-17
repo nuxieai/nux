@@ -36,7 +36,7 @@ impl<'a> AstVisitor for FunctionVisitor<'a> {
 
         for &arg_id in self.arena.locals(node.args) {
             if let Some(arg) = self.arena.local(arg_id) {
-                self.has_types |= !arg.annotation.is_null();
+                self.has_types |= arg.annotation.is_some();
             }
         }
 

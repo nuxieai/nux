@@ -1,11 +1,10 @@
-use crate::arena::{AstSlice, LocalId};
+use crate::arena::{AstSlice, LocalId, TypeId};
 use crate::records::ast_class_method::AstClassMethod;
 use crate::records::ast_class_property::AstClassProperty;
 use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_class::AstStatClass;
-use crate::records::ast_type::AstType;
 use crate::records::lexeme::{Lexeme, Type};
 use crate::records::location::Location;
 use crate::records::name::Name;
@@ -64,7 +63,7 @@ impl Parser<'_, '_> {
                 LocalId::NONE,
                 function_depth,
                 loop_depth,
-                core::ptr::null_mut(),
+                TypeId::NONE,
                 true,
             ))
         };
@@ -104,7 +103,7 @@ impl Parser<'_, '_> {
                     continue;
                 };
 
-                let mut prop_type: *mut AstType = core::ptr::null_mut();
+                let mut prop_type = TypeId::NONE;
                 let mut type_colon_location: Option<Location> = None;
 
                 if p.lexer.current().r#type == Type(':' as i32) {
@@ -130,7 +129,7 @@ impl Parser<'_, '_> {
                     class_member_namespace.insert(prop_name.name);
 
                     nux_luau_common::LUAU_ASSERT!(
-                        prop_type.is_null() == type_colon_location.is_none()
+                        prop_type.is_none() == type_colon_location.is_none()
                     );
                     p.scratch_push(
                         declarations,
@@ -169,10 +168,8 @@ impl Parser<'_, '_> {
                 };
                 let first_arg_info = first_arg_id.and_then(|id| {
                     let first_arg = p.arena.local(id)?;
-                    if !first_arg.annotation.is_null() {
-                        Some((first_arg.name, unsafe {
-                            (*first_arg.annotation).base.location
-                        }))
+                    if first_arg.annotation.is_some() {
+                        Some((first_arg.name, p.arena.type_location(first_arg.annotation)))
                     } else {
                         None
                     }

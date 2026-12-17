@@ -1,4 +1,4 @@
-use crate::records::ast_array::AstArray;
+use crate::arena::AstSlice;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_instantiate::AstExprInstantiate;
 use crate::records::ast_node::AstNode;
@@ -7,7 +7,7 @@ use crate::records::location::Location;
 use crate::rtti::AstNodeClass;
 
 impl AstExprInstantiate {
-    pub fn new(location: Location, expr: *mut AstExpr, types: AstArray<AstTypeOrPack>) -> Self {
+    pub fn new(location: Location, expr: *mut AstExpr, types: AstSlice<AstTypeOrPack>) -> Self {
         Self {
             base: AstExpr {
                 base: AstNode {
@@ -25,7 +25,7 @@ impl AstExprInstantiate {
 pub fn ast_expr_instantiate_ast_expr_instantiate(
     location: Location,
     expr: *mut AstExpr,
-    types: AstArray<AstTypeOrPack>,
+    types: AstSlice<AstTypeOrPack>,
 ) -> AstExprInstantiate {
     AstExprInstantiate::new(location, expr, types)
 }

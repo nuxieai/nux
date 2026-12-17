@@ -5,11 +5,10 @@
 //! variant produces an `AstExprCall` node; the parenthesised branch collects
 //! comma positions under `store_cst_data` and records CST open/close parens.
 
-use crate::records::ast_array::AstArray;
+use crate::arena::AstSlice;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_call::AstExprCall;
 use crate::records::ast_node::AstNode;
-use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -52,10 +51,7 @@ impl Parser<'_, '_> {
             let closing_paren_found = p.expect_match_and_consume(')', &match_paren, true)?;
 
             let args_array = p.copy_scratch(args);
-            let explicit_types: AstArray<AstTypeOrPack> = AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            };
+            let explicit_types = AstSlice::EMPTY;
 
             let func_begin = unsafe { (*func).base.location.begin };
             let node = p.alloc(AstExprCall::new(
@@ -88,10 +84,7 @@ impl Parser<'_, '_> {
             let arg_end = self.lexer.previous_location().end;
 
             let exprs = self.copy_slice(&[expr]);
-            let explicit_types: AstArray<AstTypeOrPack> = AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            };
+            let explicit_types = AstSlice::EMPTY;
 
             let loc =
                 unsafe { Location::new((*func).base.location.begin, (*expr).base.location.end) };
@@ -116,10 +109,7 @@ impl Parser<'_, '_> {
             let expr = self.parse_string()?;
 
             let exprs = self.copy_slice(&[expr]);
-            let explicit_types: AstArray<AstTypeOrPack> = AstArray {
-                data: core::ptr::null_mut(),
-                size: 0,
-            };
+            let explicit_types = AstSlice::EMPTY;
 
             let loc =
                 unsafe { Location::new((*func).base.location.begin, (*expr).base.location.end) };

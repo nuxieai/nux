@@ -1,14 +1,12 @@
-use crate::arena::{AstSlice, AttrId, LocalId};
+use crate::arena::{AstSlice, AttrId, GenericTypeId, GenericTypePackId, LocalId, TypeId};
 use crate::cst::{CstAttrList, CstExprTableItem, CstTypeTableItem};
 use crate::records::ast_array::AstArray;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_table;
-use crate::records::ast_generic_type::AstGenericType;
-use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_table_prop::AstTableProp;
-use crate::records::ast_type::AstType;
+use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::binding::Binding;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
@@ -65,7 +63,8 @@ define_scratch_slot!(
     scratch_cst_table_type_props,
     CstTypeTableItem
 );
-define_scratch_slot!(ScratchType, scratch_type, *mut AstType);
+define_scratch_slot!(ScratchType, scratch_type, TypeId);
+define_scratch_slot!(ScratchTypeOrPack, scratch_type_or_pack, AstTypeOrPack);
 define_scratch_slot!(
     ScratchDeclaredClassProps,
     scratch_declared_class_props,
@@ -79,15 +78,11 @@ define_scratch_slot!(
 define_scratch_slot!(ScratchItem, scratch_item, ast_expr_table::Item);
 define_scratch_slot!(ScratchCstItem, scratch_cst_item, CstExprTableItem);
 define_scratch_slot!(ScratchArgName, scratch_arg_name, AstArgumentName);
-define_scratch_slot!(
-    ScratchGenericTypes,
-    scratch_generic_types,
-    *mut AstGenericType
-);
+define_scratch_slot!(ScratchGenericTypes, scratch_generic_types, GenericTypeId);
 define_scratch_slot!(
     ScratchGenericTypePacks,
     scratch_generic_type_packs,
-    *mut AstGenericTypePack
+    GenericTypePackId
 );
 define_scratch_slot!(
     ScratchOptArgName,
@@ -477,6 +472,75 @@ impl<'src, 'names> Parser<'src, 'names> {
         self.arena.alloc_local_slice(data)
     }
 
+    #[inline(never)]
+    pub(crate) fn copy_scratch_types(
+        &mut self,
+        mark: ScratchMark<ScratchType>,
+    ) -> AstSlice<TypeId> {
+        let data = self.scratch_type.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_type_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_type_or_packs(
+        &mut self,
+        mark: ScratchMark<ScratchTypeOrPack>,
+    ) -> AstSlice<AstTypeOrPack> {
+        let data = self.scratch_type_or_pack.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_type_or_pack_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_generic_types(
+        &mut self,
+        mark: ScratchMark<ScratchGenericTypes>,
+    ) -> AstSlice<GenericTypeId> {
+        let data = self.scratch_generic_types.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_generic_type_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_generic_type_packs(
+        &mut self,
+        mark: ScratchMark<ScratchGenericTypePacks>,
+    ) -> AstSlice<GenericTypePackId> {
+        let data = self
+            .scratch_generic_type_packs
+            .get(mark.start..)
+            .unwrap_or(&[]);
+        self.arena.alloc_generic_type_pack_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_table_props(
+        &mut self,
+        mark: ScratchMark<ScratchTableTypeProps>,
+    ) -> AstSlice<AstTableProp> {
+        let data = self
+            .scratch_table_type_props
+            .get(mark.start..)
+            .unwrap_or(&[]);
+        self.arena.alloc_table_prop_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_opt_arg_names(
+        &mut self,
+        mark: ScratchMark<ScratchOptArgName>,
+    ) -> AstSlice<Option<AstArgumentName>> {
+        let data = self.scratch_opt_arg_name.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_opt_arg_name_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_arg_names(
+        &mut self,
+        mark: ScratchMark<ScratchArgName>,
+    ) -> AstSlice<AstArgumentName> {
+        let data = self.scratch_arg_name.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_arg_name_slice(data)
+    }
+
     #[inline]
     pub(crate) fn copy_scratch_range<S: ScratchSlot>(
         &mut self,
@@ -571,6 +635,7 @@ mod tests {
         assert!(parser.scratch_table_type_props.is_empty());
         assert!(parser.scratch_cst_table_type_props.is_empty());
         assert!(parser.scratch_type.is_empty());
+        assert!(parser.scratch_type_or_pack.is_empty());
         assert!(parser.scratch_declared_class_props.is_empty());
         assert!(parser.scratch_class_declarations.is_empty());
         assert!(parser.scratch_item.is_empty());

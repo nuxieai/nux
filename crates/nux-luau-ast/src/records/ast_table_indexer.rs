@@ -1,11 +1,11 @@
+use crate::arena::TypeId;
 use crate::enums::ast_table_access::AstTableAccess;
-use crate::records::ast_type::AstType;
 use crate::records::location::Location;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstTableIndexer {
-    pub index_type: *mut AstType,
-    pub result_type: *mut AstType,
+    pub index_type: TypeId,
+    pub result_type: TypeId,
     pub location: Location,
     pub access: AstTableAccess,
     pub access_location: Option<Location>,
@@ -14,8 +14,8 @@ pub struct AstTableIndexer {
 impl Default for AstTableIndexer {
     fn default() -> Self {
         Self {
-            index_type: std::ptr::null_mut(),
-            result_type: std::ptr::null_mut(),
+            index_type: TypeId::NONE,
+            result_type: TypeId::NONE,
             location: Location::default(),
             access: AstTableAccess::ReadWrite,
             access_location: None,

@@ -8,7 +8,7 @@
 //! parser methods (`parse_expr`, `parse_stat`, `parse_type`, `parse_function_body`)
 //! never spill [`CstNode`] enum temporaries onto their debug stack frames.
 
-use crate::arena::AttrId;
+use crate::arena::{AttrId, GenericTypeId, GenericTypePackId, TypeId, TypePackId};
 pub use crate::enums::quote_style_cst::QuoteStyle;
 use crate::records::ast_node::AstNode;
 use crate::records::parser::Parser;
@@ -150,24 +150,32 @@ impl CstArena {
 /// Key identifying a mapped CST entry in [`CstNodeMap`].
 ///
 /// Legacy raw-pointer AST nodes use [`CstNodeKey::Node`], while arena-backed
-/// attributes use [`CstNodeKey::Attr`].
+/// attributes and type-family nodes use their typed arena handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CstNodeKey {
     Node(*mut AstNode),
     Attr(AttrId),
+    Type(TypeId),
+    TypePack(TypePackId),
+    GenericType(GenericTypeId),
+    GenericTypePack(GenericTypePackId),
 }
 
 /// Safe mapping from parsed AST node pointers / arena handles to their owning
 /// [`CstNode`]s.
 ///
 /// Owns all CST payloads in an internal [`CstArena`] and indexes legacy nodes by
-/// `*mut AstNode` and arena-allocated attributes by [`AttrId`] via `DenseHashMap`,
-/// with zero raw CST pointers or RTTI casts.
+/// `*mut AstNode` and arena-allocated attributes/types by their typed handles via
+/// `DenseHashMap`, with zero raw CST pointers or RTTI casts.
 #[derive(Debug, Clone)]
 pub struct CstNodeMap {
     arena: CstArena,
     index: DenseHashMap<*mut AstNode, CstSlot>,
     attr_index: DenseHashMap<AttrId, CstSlot>,
+    type_index: DenseHashMap<TypeId, CstSlot>,
+    type_pack_index: DenseHashMap<TypePackId, CstSlot>,
+    generic_type_index: DenseHashMap<GenericTypeId, CstSlot>,
+    generic_type_pack_index: DenseHashMap<GenericTypePackId, CstSlot>,
 }
 
 impl Default for CstNodeMap {
@@ -182,7 +190,28 @@ impl CstNodeMap {
             arena: CstArena::new(),
             index: DenseHashMap::new(core::ptr::null_mut()),
             attr_index: DenseHashMap::new(AttrId::NONE),
+            type_index: DenseHashMap::new(TypeId::NONE),
+            type_pack_index: DenseHashMap::new(TypePackId::NONE),
+            generic_type_index: DenseHashMap::new(GenericTypeId::NONE),
+            generic_type_pack_index: DenseHashMap::new(GenericTypePackId::NONE),
         }
+    }
+
+    #[inline(never)]
+    fn try_insert_in_map<'a, K: Copy + Eq + core::hash::Hash>(
+        arena: &'a mut CstArena,
+        map: &mut DenseHashMap<K, CstSlot>,
+        key: K,
+        node: CstNode,
+    ) -> Option<(&'a mut CstNode, bool)> {
+        let next_id = CstId::from_index(arena.len())?;
+        let (slot, fresh) = map.try_insert(key, CstSlot(Some(next_id)))?;
+        if fresh {
+            arena.nodes.push(node);
+            return arena.get_mut(next_id).map(|inserted| (inserted, true));
+        }
+        let existing_id = slot.0?;
+        arena.get_mut(existing_id).map(|existing| (existing, false))
     }
 
     /// Inserts `node` for `key` if `key` is non-null and not already mapped,
@@ -196,16 +225,7 @@ impl CstNodeMap {
         if key.is_null() {
             return None;
         }
-        let next_id = CstId::from_index(self.arena.len())?;
-        let (slot, fresh) = self.index.try_insert(key, CstSlot(Some(next_id)))?;
-        if fresh {
-            self.arena.nodes.push(node);
-            return self.arena.get_mut(next_id).map(|inserted| (inserted, true));
-        }
-        let existing_id = slot.0?;
-        self.arena
-            .get_mut(existing_id)
-            .map(|existing| (existing, false))
+        Self::try_insert_in_map(&mut self.arena, &mut self.index, key, node)
     }
 
     /// Inserts `node` for `key` if `key` is valid (`AttrId::is_some`) and not
@@ -215,16 +235,64 @@ impl CstNodeMap {
         if key.is_none() {
             return None;
         }
-        let next_id = CstId::from_index(self.arena.len())?;
-        let (slot, fresh) = self.attr_index.try_insert(key, CstSlot(Some(next_id)))?;
-        if fresh {
-            self.arena.nodes.push(node);
-            return self.arena.get_mut(next_id).map(|inserted| (inserted, true));
+        Self::try_insert_in_map(&mut self.arena, &mut self.attr_index, key, node)
+    }
+
+    /// Inserts `node` for `key` if `key` is valid (`TypeId::is_some`) and not
+    /// already mapped, using a single hash-table probe.
+    #[inline(never)]
+    pub fn try_insert_type(&mut self, key: TypeId, node: CstNode) -> Option<(&mut CstNode, bool)> {
+        if key.is_none() {
+            return None;
         }
-        let existing_id = slot.0?;
-        self.arena
-            .get_mut(existing_id)
-            .map(|existing| (existing, false))
+        Self::try_insert_in_map(&mut self.arena, &mut self.type_index, key, node)
+    }
+
+    /// Inserts `node` for `key` if `key` is valid (`TypePackId::is_some`) and
+    /// not already mapped, using a single hash-table probe.
+    #[inline(never)]
+    pub fn try_insert_type_pack(
+        &mut self,
+        key: TypePackId,
+        node: CstNode,
+    ) -> Option<(&mut CstNode, bool)> {
+        if key.is_none() {
+            return None;
+        }
+        Self::try_insert_in_map(&mut self.arena, &mut self.type_pack_index, key, node)
+    }
+
+    /// Inserts `node` for `key` if `key` is valid (`GenericTypeId::is_some`)
+    /// and not already mapped, using a single hash-table probe.
+    #[inline(never)]
+    pub fn try_insert_generic_type(
+        &mut self,
+        key: GenericTypeId,
+        node: CstNode,
+    ) -> Option<(&mut CstNode, bool)> {
+        if key.is_none() {
+            return None;
+        }
+        Self::try_insert_in_map(&mut self.arena, &mut self.generic_type_index, key, node)
+    }
+
+    /// Inserts `node` for `key` if `key` is valid (`GenericTypePackId::is_some`)
+    /// and not already mapped, using a single hash-table probe.
+    #[inline(never)]
+    pub fn try_insert_generic_type_pack(
+        &mut self,
+        key: GenericTypePackId,
+        node: CstNode,
+    ) -> Option<(&mut CstNode, bool)> {
+        if key.is_none() {
+            return None;
+        }
+        Self::try_insert_in_map(
+            &mut self.arena,
+            &mut self.generic_type_pack_index,
+            key,
+            node,
+        )
     }
 
     #[inline]
@@ -241,6 +309,40 @@ impl CstNodeMap {
             return None;
         }
         self.attr_index.find(&key).and_then(|slot| slot.0)
+    }
+
+    #[inline]
+    fn find_type_id(&self, key: TypeId) -> Option<CstId> {
+        if key.is_none() {
+            return None;
+        }
+        self.type_index.find(&key).and_then(|slot| slot.0)
+    }
+
+    #[inline]
+    fn find_type_pack_id(&self, key: TypePackId) -> Option<CstId> {
+        if key.is_none() {
+            return None;
+        }
+        self.type_pack_index.find(&key).and_then(|slot| slot.0)
+    }
+
+    #[inline]
+    fn find_generic_type_id(&self, key: GenericTypeId) -> Option<CstId> {
+        if key.is_none() {
+            return None;
+        }
+        self.generic_type_index.find(&key).and_then(|slot| slot.0)
+    }
+
+    #[inline]
+    fn find_generic_type_pack_id(&self, key: GenericTypePackId) -> Option<CstId> {
+        if key.is_none() {
+            return None;
+        }
+        self.generic_type_pack_index
+            .find(&key)
+            .and_then(|slot| slot.0)
     }
 
     #[inline]
@@ -278,6 +380,54 @@ impl CstNodeMap {
     }
 
     #[inline]
+    pub fn find_type(&self, key: TypeId) -> Option<&CstNode> {
+        let id = self.find_type_id(key)?;
+        self.arena.get(id)
+    }
+
+    #[inline]
+    pub fn find_type_mut(&mut self, key: TypeId) -> Option<&mut CstNode> {
+        let id = self.find_type_id(key)?;
+        self.arena.get_mut(id)
+    }
+
+    #[inline]
+    pub fn find_type_pack(&self, key: TypePackId) -> Option<&CstNode> {
+        let id = self.find_type_pack_id(key)?;
+        self.arena.get(id)
+    }
+
+    #[inline]
+    pub fn find_type_pack_mut(&mut self, key: TypePackId) -> Option<&mut CstNode> {
+        let id = self.find_type_pack_id(key)?;
+        self.arena.get_mut(id)
+    }
+
+    #[inline]
+    pub fn find_generic_type(&self, key: GenericTypeId) -> Option<&CstNode> {
+        let id = self.find_generic_type_id(key)?;
+        self.arena.get(id)
+    }
+
+    #[inline]
+    pub fn find_generic_type_mut(&mut self, key: GenericTypeId) -> Option<&mut CstNode> {
+        let id = self.find_generic_type_id(key)?;
+        self.arena.get_mut(id)
+    }
+
+    #[inline]
+    pub fn find_generic_type_pack(&self, key: GenericTypePackId) -> Option<&CstNode> {
+        let id = self.find_generic_type_pack_id(key)?;
+        self.arena.get(id)
+    }
+
+    #[inline]
+    pub fn find_generic_type_pack_mut(&mut self, key: GenericTypePackId) -> Option<&mut CstNode> {
+        let id = self.find_generic_type_pack_id(key)?;
+        self.arena.get_mut(id)
+    }
+
+    #[inline]
     pub fn contains(&self, key: *mut AstNode) -> bool {
         self.find_id(key).is_some()
     }
@@ -293,8 +443,34 @@ impl CstNodeMap {
     }
 
     #[inline]
+    pub fn contains_type(&self, key: TypeId) -> bool {
+        self.find_type_id(key).is_some()
+    }
+
+    #[inline]
+    pub fn contains_type_pack(&self, key: TypePackId) -> bool {
+        self.find_type_pack_id(key).is_some()
+    }
+
+    #[inline]
+    pub fn contains_generic_type(&self, key: GenericTypeId) -> bool {
+        self.find_generic_type_id(key).is_some()
+    }
+
+    #[inline]
+    pub fn contains_generic_type_pack(&self, key: GenericTypePackId) -> bool {
+        self.find_generic_type_pack_id(key).is_some()
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
-        self.index.size().saturating_add(self.attr_index.size())
+        self.index
+            .size()
+            .saturating_add(self.attr_index.size())
+            .saturating_add(self.type_index.size())
+            .saturating_add(self.type_pack_index.size())
+            .saturating_add(self.generic_type_index.size())
+            .saturating_add(self.generic_type_pack_index.size())
     }
 
     #[inline]
@@ -304,7 +480,12 @@ impl CstNodeMap {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty() && self.attr_index.is_empty()
+        self.index.is_empty()
+            && self.attr_index.is_empty()
+            && self.type_index.is_empty()
+            && self.type_pack_index.is_empty()
+            && self.generic_type_index.is_empty()
+            && self.generic_type_pack_index.is_empty()
     }
 
     #[inline]
@@ -316,6 +497,10 @@ impl CstNodeMap {
     pub fn clear(&mut self) {
         self.index.clear();
         self.attr_index.clear();
+        self.type_index.clear();
+        self.type_pack_index.clear();
+        self.generic_type_index.clear();
+        self.generic_type_pack_index.clear();
         self.arena.clear();
     }
 
@@ -329,14 +514,30 @@ impl CstNodeMap {
         self.arena.as_slice()
     }
 
-    /// Iterates over every mapped CST entry (both legacy pointer-keyed nodes
-    /// and arena-backed attribute entries), matching [`Self::len`].
+    /// Iterates over every mapped CST entry across all node key families,
+    /// matching [`Self::len`].
     pub fn iter(&self) -> impl Iterator<Item = (CstNodeKey, &CstNode)> {
         self.iter_nodes()
             .map(|(key, node)| (CstNodeKey::Node(key), node))
             .chain(
                 self.iter_attrs()
                     .map(|(key, node)| (CstNodeKey::Attr(key), node)),
+            )
+            .chain(
+                self.iter_types()
+                    .map(|(key, node)| (CstNodeKey::Type(key), node)),
+            )
+            .chain(
+                self.iter_type_packs()
+                    .map(|(key, node)| (CstNodeKey::TypePack(key), node)),
+            )
+            .chain(
+                self.iter_generic_types()
+                    .map(|(key, node)| (CstNodeKey::GenericType(key), node)),
+            )
+            .chain(
+                self.iter_generic_type_packs()
+                    .map(|(key, node)| (CstNodeKey::GenericTypePack(key), node)),
             )
     }
 
@@ -354,6 +555,40 @@ impl CstNodeMap {
             let node = self.arena.get(id)?;
             Some((key, node))
         })
+    }
+
+    pub fn iter_types(&self) -> impl Iterator<Item = (TypeId, &CstNode)> {
+        self.type_index.iter().filter_map(|(&key, slot)| {
+            let id = slot.0?;
+            let node = self.arena.get(id)?;
+            Some((key, node))
+        })
+    }
+
+    pub fn iter_type_packs(&self) -> impl Iterator<Item = (TypePackId, &CstNode)> {
+        self.type_pack_index.iter().filter_map(|(&key, slot)| {
+            let id = slot.0?;
+            let node = self.arena.get(id)?;
+            Some((key, node))
+        })
+    }
+
+    pub fn iter_generic_types(&self) -> impl Iterator<Item = (GenericTypeId, &CstNode)> {
+        self.generic_type_index.iter().filter_map(|(&key, slot)| {
+            let id = slot.0?;
+            let node = self.arena.get(id)?;
+            Some((key, node))
+        })
+    }
+
+    pub fn iter_generic_type_packs(&self) -> impl Iterator<Item = (GenericTypePackId, &CstNode)> {
+        self.generic_type_pack_index
+            .iter()
+            .filter_map(|(&key, slot)| {
+                let id = slot.0?;
+                let node = self.arena.get(id)?;
+                Some((key, node))
+            })
     }
 }
 
@@ -1672,10 +1907,10 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_generic_type(
         &mut self,
-        node: *mut AstNode,
+        node: GenericTypeId,
         default_equals_position: Position,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_generic_type(
             node,
             CstNode::GenericType(CstGenericType::new(default_equals_position)),
         );
@@ -1684,11 +1919,11 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_generic_type_pack(
         &mut self,
-        node: *mut AstNode,
+        node: GenericTypePackId,
         ellipsis_position: Position,
         default_equals_position: Position,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_generic_type_pack(
             node,
             CstNode::GenericTypePack(CstGenericTypePack::new(
                 ellipsis_position,
@@ -1740,14 +1975,14 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_type_reference(
         &mut self,
-        node: *mut AstNode,
+        node: TypeId,
         prefix_point_position: Position,
         open_parameters_position: Position,
         parameters_comma_positions: ScratchMark<ScratchPosition>,
         close_parameters_position: Position,
     ) {
         let copied_commas = self.copy_scratch_boxed(parameters_comma_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_type(
             node,
             CstNode::TypeReference(CstTypeReference::new(
                 prefix_point_position,
@@ -1759,8 +1994,8 @@ impl Parser<'_, '_> {
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_type_table_array(&mut self, node: *mut AstNode) {
-        self.cst_node_map.try_insert(
+    pub(crate) fn record_cst_type_table_array(&mut self, node: TypeId) {
+        self.cst_node_map.try_insert_type(
             node,
             CstNode::TypeTable(CstTypeTable::new(Box::default(), true)),
         );
@@ -1769,11 +2004,11 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_type_table(
         &mut self,
-        node: *mut AstNode,
+        node: TypeId,
         items: ScratchMark<ScratchCstTableTypeProps>,
     ) {
         let copied_items = self.take_scratch_boxed(items);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_type(
             node,
             CstNode::TypeTable(CstTypeTable::new(copied_items, false)),
         );
@@ -1783,7 +2018,7 @@ impl Parser<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_cst_type_function(
         &mut self,
-        node: *mut AstNode,
+        node: TypeId,
         open_generics_position: Position,
         generics_comma_positions: Box<[Position]>,
         close_generics_position: Position,
@@ -1795,7 +2030,7 @@ impl Parser<'_, '_> {
     ) {
         let names_colon = self.copy_scratch_boxed(argument_name_colon_positions);
         let args_comma = self.copy_scratch_boxed(arguments_comma_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_type(
             node,
             CstNode::TypeFunction(Box::new(CstTypeFunction::new(
                 open_generics_position,
@@ -1813,11 +2048,11 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_type_typeof(
         &mut self,
-        node: *mut AstNode,
+        node: TypeId,
         open_position: Position,
         close_position: Position,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_type(
             node,
             CstNode::TypeTypeof(CstTypeTypeof::new(open_position, close_position)),
         );
@@ -1826,12 +2061,12 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_type_union(
         &mut self,
-        node: *mut AstNode,
+        node: TypeId,
         leading_position: Position,
         separator_positions: ScratchMark<ScratchPosition>,
     ) {
         let copied_seps = self.copy_scratch_boxed(separator_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_type(
             node,
             CstNode::TypeUnion(CstTypeUnion::new(leading_position, copied_seps)),
         );
@@ -1840,12 +2075,12 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_type_intersection(
         &mut self,
-        node: *mut AstNode,
+        node: TypeId,
         leading_position: Position,
         separator_positions: ScratchMark<ScratchPosition>,
     ) {
         let copied_seps = self.copy_scratch_boxed(separator_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_type(
             node,
             CstNode::TypeIntersection(CstTypeIntersection::new(leading_position, copied_seps)),
         );
@@ -1854,12 +2089,12 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_type_singleton_string(
         &mut self,
-        node: *mut AstNode,
+        node: TypeId,
         source_string: Box<[u8]>,
         quote_style: QuoteStyle,
         block_depth: u32,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_type(
             node,
             CstNode::TypeSingletonString(CstTypeSingletonString::new(
                 source_string,
@@ -1870,27 +2105,29 @@ impl Parser<'_, '_> {
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_type_group(&mut self, node: *mut AstNode, close_position: Position) {
+    pub(crate) fn record_cst_type_group(&mut self, node: TypeId, close_position: Position) {
         self.cst_node_map
-            .try_insert(node, CstNode::TypeGroup(CstTypeGroup::new(close_position)));
+            .try_insert_type(node, CstNode::TypeGroup(CstTypeGroup::new(close_position)));
     }
 
     #[inline(never)]
     pub(crate) fn record_cst_type_group_from_pack(
         &mut self,
-        explicit_type_pack: *mut AstNode,
-        type_group: *mut AstNode,
+        explicit_type_pack: TypePackId,
+        type_group: TypeId,
     ) {
-        if let Some(CstNode::TypePackExplicit(pack)) = self.cst_node_map.find(explicit_type_pack) {
+        if let Some(CstNode::TypePackExplicit(pack)) =
+            self.cst_node_map.find_type_pack(explicit_type_pack)
+        {
             let close_pos = pack.close_parentheses_position;
             self.cst_node_map
-                .try_insert(type_group, CstNode::TypeGroup(CstTypeGroup::new(close_pos)));
+                .try_insert_type(type_group, CstNode::TypeGroup(CstTypeGroup::new(close_pos)));
         }
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_type_pack_explicit_empty(&mut self, node: *mut AstNode) {
-        self.cst_node_map.try_insert(
+    pub(crate) fn record_cst_type_pack_explicit_empty(&mut self, node: TypePackId) {
+        self.cst_node_map.try_insert_type_pack(
             node,
             CstNode::TypePackExplicit(CstTypePackExplicit::new_empty()),
         );
@@ -1899,13 +2136,13 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_type_pack_explicit(
         &mut self,
-        node: *mut AstNode,
+        node: TypePackId,
         open_parentheses_position: Position,
         close_parentheses_position: Position,
         comma_positions: ScratchMark<ScratchPosition>,
     ) {
         let copied_commas = self.copy_scratch_boxed(comma_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_type_pack(
             node,
             CstNode::TypePackExplicit(CstTypePackExplicit::new(
                 open_parentheses_position,
@@ -1918,10 +2155,10 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_type_pack_generic(
         &mut self,
-        node: *mut AstNode,
+        node: TypePackId,
         ellipsis_position: Position,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_type_pack(
             node,
             CstNode::TypePackGeneric(CstTypePackGeneric::new(ellipsis_position)),
         );
@@ -2091,13 +2328,30 @@ type function Tf(a) return a end
         assert_eq!(cst_map.len(), nodes.len());
         assert_eq!(cst_map.iter().count(), nodes.len());
         assert_eq!(
-            cst_map.iter_nodes().count() + cst_map.iter_attrs().count(),
+            cst_map.iter_nodes().count()
+                + cst_map.iter_attrs().count()
+                + cst_map.iter_types().count()
+                + cst_map.iter_type_packs().count()
+                + cst_map.iter_generic_types().count()
+                + cst_map.iter_generic_type_packs().count(),
             nodes.len()
         );
         assert!(cst_map.iter().any(|(key, n)| matches!(
             (key, n),
             (CstNodeKey::Attr(id), CstNode::Attr(_)) if id.is_some()
         )));
+        assert!(cst_map.iter_types().any(|(id, n)| id.is_some()
+            && cst_map.find_type(id) == Some(n)
+            && matches!(n, CstNode::TypeReference(_))));
+        assert!(cst_map.iter_type_packs().any(|(id, n)| id.is_some()
+            && cst_map.find_type_pack(id) == Some(n)
+            && matches!(n, CstNode::TypePackExplicit(_))));
+        assert!(cst_map.iter_generic_types().any(|(id, n)| id.is_some()
+            && cst_map.find_generic_type(id) == Some(n)
+            && matches!(n, CstNode::GenericType(_))));
+        assert!(cst_map.iter_generic_type_packs().any(|(id, n)| id.is_some()
+            && cst_map.find_generic_type_pack(id) == Some(n)
+            && matches!(n, CstNode::GenericTypePack(_))));
         assert!(cst_map.iter_attrs().any(|(id, n)| id.is_some()
             && cst_map.find_attr(id) == Some(n)
             && matches!(n, CstNode::Attr(a) if a.has_at)));

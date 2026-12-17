@@ -18,7 +18,7 @@
 
 use core::ffi::c_void;
 
-use crate::arena::{AstArena, AstSlice, LocalId};
+use crate::arena::{AstArena, AstSlice, LocalId, TypeId, TypePackId};
 use crate::records::allocator::Allocator;
 use crate::records::ast_name::AstName;
 use crate::records::ast_name_table::AstNameTable;
@@ -37,9 +37,11 @@ use crate::records::ast_stat_expr::AstStatExpr;
 use crate::records::ast_stat_function::AstStatFunction;
 use crate::records::ast_stat_local::AstStatLocal;
 use crate::records::ast_stat_type_alias::AstStatTypeAlias;
+use crate::records::ast_type::AstTypeKind;
 use crate::records::ast_type_function::AstTypeFunction;
 use crate::records::ast_type_group::AstTypeGroup;
 use crate::records::ast_type_intersection::AstTypeIntersection;
+use crate::records::ast_type_pack::AstTypePackKind;
 use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
 use crate::records::ast_type_reference::AstTypeReference;
 use crate::records::ast_type_table::AstTypeTable;
@@ -91,21 +93,33 @@ fn type_pack_explicit_with_cst() {
     };
     let result = fixture.parse_result("type T = () -> (number, ...string)", options);
     assert!(result.errors.is_empty());
-    let key = unsafe {
+    let pack_id = unsafe {
         assert!(!result.root.is_null());
         assert_eq!((*result.root).body.size, 1);
         let alias = as_node::<AstStatTypeAlias>((*(*result.root).body.data).cast());
         assert!(!alias.is_null());
-        let function = as_node::<AstTypeFunction>((*alias).type_ptr.cast());
-        assert!(!function.is_null());
-        let pack = as_node::<AstTypePackExplicit>((*function).return_types.cast());
-        assert!(!pack.is_null());
-        let pack = &*pack;
-        assert_eq!(pack.type_list.types.size, 1);
-        assert!(!pack.type_list.tail_type.is_null());
-        pack as *const AstTypePackExplicit as *mut AstNode
+        let Some(AstTypeKind::Function(fn_id)) =
+            result.arena.type_node((*alias).type_ptr).map(|n| &n.kind)
+        else {
+            panic!("expected AstTypeFunction");
+        };
+        let function = result
+            .arena
+            .type_function(*fn_id)
+            .expect("expected AstTypeFunction payload");
+        let pack_id = function.return_types;
+        let Some(AstTypePackKind::Explicit(pack)) =
+            result.arena.type_pack(pack_id).map(|n| &n.kind)
+        else {
+            panic!("expected AstTypePackExplicit");
+        };
+        assert_eq!(pack.type_list.types.len(), 1);
+        assert!(pack.type_list.tail_type.is_some());
+        pack_id
     };
-    let Some(crate::cst::CstNode::TypePackExplicit(cst)) = result.cst_node_map.find(key) else {
+    let Some(crate::cst::CstNode::TypePackExplicit(cst)) =
+        result.cst_node_map.find_type_pack(pack_id)
+    else {
         panic!("expected CstNode::TypePackExplicit");
     };
     assert_eq!(cst.open_parentheses_position, Position::new(0, 15));
@@ -131,6 +145,48 @@ impl Fixture {
     ) -> &crate::records::ast_local::AstLocal {
         let id = self.arena.locals(vars)[idx];
         self.arena.local(id).expect("expected valid LocalId")
+    }
+
+    fn as_type_ref(&self, id: TypeId) -> Option<&AstTypeReference> {
+        match self.arena.type_node(id)?.kind {
+            AstTypeKind::Reference(r) => self.arena.type_reference(r),
+            _ => None,
+        }
+    }
+
+    fn as_type_table(&self, id: TypeId) -> Option<&AstTypeTable> {
+        match &self.arena.type_node(id)?.kind {
+            AstTypeKind::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn as_type_function(&self, id: TypeId) -> Option<&AstTypeFunction> {
+        match self.arena.type_node(id)?.kind {
+            AstTypeKind::Function(f) => self.arena.type_function(f),
+            _ => None,
+        }
+    }
+
+    fn as_type_intersection(&self, id: TypeId) -> Option<&AstTypeIntersection> {
+        match &self.arena.type_node(id)?.kind {
+            AstTypeKind::Intersection(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn as_type_group(&self, id: TypeId) -> Option<&AstTypeGroup> {
+        match &self.arena.type_node(id)?.kind {
+            AstTypeKind::Group(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    fn as_type_pack_explicit(&self, id: TypePackId) -> Option<&AstTypePackExplicit> {
+        match &self.arena.type_pack(id)?.kind {
+            AstTypePackKind::Explicit(e) => Some(e),
+            _ => None,
+        }
     }
 
     fn parse_result(&mut self, source: &str, options: ParseOptions) -> ParseResult {
@@ -416,7 +472,7 @@ fn local_with_annotation() {
         assert_eq!((*local).vars.len(), 1);
 
         let l = f.local_at((*local).vars, 0);
-        assert!(!l.annotation.is_null());
+        assert!(l.annotation.is_some());
 
         assert_eq!((*local).values.size, 1);
 
@@ -444,11 +500,12 @@ fn functions_can_have_return_annotations() {
         assert!(!stat_function.is_null());
 
         let func = (*stat_function).func;
-        assert!(!(*func).return_annotation.is_null());
-        let type_pack = as_node::<AstTypePackExplicit>((*func).return_annotation.cast());
-        assert!(!type_pack.is_null());
-        assert_eq!((*type_pack).type_list.types.size, 1);
-        assert!((*type_pack).type_list.tail_type.is_null());
+        assert!((*func).return_annotation.is_some());
+        let type_pack = f
+            .as_type_pack_explicit((*func).return_annotation)
+            .expect("expected AstTypePackExplicit");
+        assert_eq!(type_pack.type_list.types.len(), 1);
+        assert!(type_pack.type_list.tail_type.is_none());
     }
 }
 
@@ -465,16 +522,16 @@ fn functions_can_have_a_function_type_annotation() {
         assert!(!stat_func.is_null());
 
         let func = (*stat_func).func;
-        assert!(!(*func).return_annotation.is_null());
-        let type_pack = as_node::<AstTypePackExplicit>((*func).return_annotation.cast());
-        assert!(!type_pack.is_null());
-        assert!((*type_pack).type_list.tail_type.is_null());
+        assert!((*func).return_annotation.is_some());
+        let type_pack = f
+            .as_type_pack_explicit((*func).return_annotation)
+            .expect("expected AstTypePackExplicit");
+        assert!(type_pack.type_list.tail_type.is_none());
 
-        let ret_types = &(*type_pack).type_list.types;
-        assert_eq!(ret_types.size, 1);
+        let ret_types = f.arena.types(type_pack.type_list.types);
+        assert_eq!(ret_types.len(), 1);
 
-        let fun_ty = as_node::<AstTypeFunction>(at(ret_types, 0).cast());
-        assert!(!fun_ty.is_null());
+        assert!(f.as_type_function(ret_types[0]).is_some());
     }
 }
 
@@ -491,21 +548,24 @@ fn function_return_type_should_disambiguate_from_function_type_and_multiple_retu
         assert!(!stat_func.is_null());
 
         let func = (*stat_func).func;
-        assert!(!(*func).return_annotation.is_null());
-        let type_pack = as_node::<AstTypePackExplicit>((*func).return_annotation.cast());
-        assert!(!type_pack.is_null());
-        assert!((*type_pack).type_list.tail_type.is_null());
+        assert!((*func).return_annotation.is_some());
+        let type_pack = f
+            .as_type_pack_explicit((*func).return_annotation)
+            .expect("expected AstTypePackExplicit");
+        assert!(type_pack.type_list.tail_type.is_none());
 
-        let ret_types = &(*type_pack).type_list.types;
-        assert_eq!(ret_types.size, 2);
+        let ret_types = f.arena.types(type_pack.type_list.types);
+        assert_eq!(ret_types.len(), 2);
 
-        let ty0 = as_node::<AstTypeReference>(at(ret_types, 0).cast());
-        assert!(!ty0.is_null());
-        assert_eq!(name_str(&f.names, (*ty0).name), "number");
+        let ty0 = f
+            .as_type_ref(ret_types[0])
+            .expect("expected AstTypeReference");
+        assert_eq!(name_str(&f.names, ty0.name), "number");
 
-        let ty1 = as_node::<AstTypeReference>(at(ret_types, 1).cast());
-        assert!(!ty1.is_null());
-        assert_eq!(name_str(&f.names, (*ty1).name), "string");
+        let ty1 = f
+            .as_type_ref(ret_types[1])
+            .expect("expected AstTypeReference");
+        assert_eq!(name_str(&f.names, ty1.name), "string");
     }
 }
 
@@ -522,26 +582,30 @@ fn function_return_type_should_parse_as_function_type_annotation_with_no_args() 
         assert!(!stat_func.is_null());
 
         let func = (*stat_func).func;
-        assert!(!(*func).return_annotation.is_null());
-        let type_pack = as_node::<AstTypePackExplicit>((*func).return_annotation.cast());
-        assert!(!type_pack.is_null());
-        assert!((*type_pack).type_list.tail_type.is_null());
+        assert!((*func).return_annotation.is_some());
+        let type_pack = f
+            .as_type_pack_explicit((*func).return_annotation)
+            .expect("expected AstTypePackExplicit");
+        assert!(type_pack.type_list.tail_type.is_none());
 
-        let ret_types = &(*type_pack).type_list.types;
-        assert_eq!(ret_types.size, 1);
+        let ret_types = f.arena.types(type_pack.type_list.types);
+        assert_eq!(ret_types.len(), 1);
 
-        let fun_ty = as_node::<AstTypeFunction>(at(ret_types, 0).cast());
-        assert!(!fun_ty.is_null());
-        assert_eq!((*fun_ty).arg_types.types.size, 0);
-        assert!((*fun_ty).arg_types.tail_type.is_null());
+        let fun_ty = f
+            .as_type_function(ret_types[0])
+            .expect("expected AstTypeFunction");
+        assert_eq!(fun_ty.arg_types.types.len(), 0);
+        assert!(fun_ty.arg_types.tail_type.is_none());
 
-        let fun_return_pack = as_node::<AstTypePackExplicit>((*fun_ty).return_types.cast());
-        assert!(!fun_return_pack.is_null());
-        assert!((*fun_return_pack).type_list.tail_type.is_null());
+        let fun_return_pack = f
+            .as_type_pack_explicit(fun_ty.return_types)
+            .expect("expected AstTypePackExplicit");
+        assert!(fun_return_pack.type_list.tail_type.is_none());
 
-        let ty = as_node::<AstTypeReference>(at(&(*fun_return_pack).type_list.types, 0).cast());
-        assert!(!ty.is_null());
-        assert_eq!(name_str(&f.names, (*ty).name), "nil");
+        let ty = f
+            .as_type_ref(f.arena.types(fun_return_pack.type_list.types)[0])
+            .expect("expected AstTypeReference");
+        assert_eq!(name_str(&f.names, ty.name), "nil");
     }
 }
 
@@ -630,11 +694,12 @@ fn intersection_of_two_function_types_if_no_returns() {
 
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        let annotation =
-            as_node::<AstTypeIntersection>(f.local_at((*local).vars, 0).annotation.cast());
-        assert!(!annotation.is_null());
-        assert!(!as_node::<AstTypeFunction>(at(&(*annotation).types, 0).cast()).is_null());
-        assert!(!as_node::<AstTypeFunction>(at(&(*annotation).types, 1).cast()).is_null());
+        let annotation = f
+            .as_type_intersection(f.local_at((*local).vars, 0).annotation)
+            .expect("expected AstTypeIntersection");
+        let members = f.arena.types(annotation.types);
+        assert!(f.as_type_function(members[0]).is_some());
+        assert!(f.as_type_function(members[1]).is_some());
     }
 }
 
@@ -648,11 +713,12 @@ fn intersection_of_two_function_types_if_two_or_more_returns() {
 
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        let annotation =
-            as_node::<AstTypeIntersection>(f.local_at((*local).vars, 0).annotation.cast());
-        assert!(!annotation.is_null());
-        assert!(!as_node::<AstTypeFunction>(at(&(*annotation).types, 0).cast()).is_null());
-        assert!(!as_node::<AstTypeFunction>(at(&(*annotation).types, 1).cast()).is_null());
+        let annotation = f
+            .as_type_intersection(f.local_at((*local).vars, 0).annotation)
+            .expect("expected AstTypeIntersection");
+        let members = f.arena.types(annotation.types);
+        assert!(f.as_type_function(members[0]).is_some());
+        assert!(f.as_type_function(members[1]).is_some());
     }
 }
 
@@ -664,16 +730,19 @@ fn return_type_is_an_intersection_type_if_led_with_one_parenthesized_type() {
 
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*block).body, 0).cast());
-        let annotation = as_node::<AstTypeFunction>(f.local_at((*local).vars, 0).annotation.cast());
-        assert!(!annotation.is_null());
+        let annotation = f
+            .as_type_function(f.local_at((*local).vars, 0).annotation)
+            .expect("expected AstTypeFunction");
 
-        let return_type_pack = as_node::<AstTypePackExplicit>((*annotation).return_types.cast());
-        assert!(!return_type_pack.is_null());
-        let return_annotation =
-            as_node::<AstTypeIntersection>(at(&(*return_type_pack).type_list.types, 0).cast());
-        assert!(!return_annotation.is_null());
-        assert!(!as_node::<AstTypeGroup>(at(&(*return_annotation).types, 0).cast()).is_null());
-        assert!(!as_node::<AstTypeFunction>(at(&(*return_annotation).types, 1).cast()).is_null());
+        let return_type_pack = f
+            .as_type_pack_explicit(annotation.return_types)
+            .expect("expected AstTypePackExplicit");
+        let return_annotation = f
+            .as_type_intersection(f.arena.types(return_type_pack.type_list.types)[0])
+            .expect("expected AstTypeIntersection");
+        let members = f.arena.types(return_annotation.types);
+        assert!(f.as_type_group(members[0]).is_some());
+        assert!(f.as_type_function(members[1]).is_some());
     }
 }
 
@@ -2104,27 +2173,23 @@ fn short_array_types() {
     assert!(!stat.is_null());
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*stat).body, 0).cast());
-        let annotation = as_node::<AstTypeTable>(f.local_at((*local).vars, 0).annotation.cast());
-        assert!(!annotation.is_null());
-        assert_eq!((*annotation).props.size, 0);
-        assert!(!(*annotation).indexer.is_null());
-        let indexer = (*annotation).indexer;
-        assert!(!as_node::<AstTypeReference>((*indexer).index_type.cast()).is_null());
-        assert_eq!(
-            name_str(
-                &f.names,
-                (*as_node::<AstTypeReference>((*indexer).index_type.cast())).name
-            ),
-            "number"
-        );
-        assert!(!as_node::<AstTypeReference>((*indexer).result_type.cast()).is_null());
-        assert_eq!(
-            name_str(
-                &f.names,
-                (*as_node::<AstTypeReference>((*indexer).result_type.cast())).name
-            ),
-            "string"
-        );
+        let annotation = f
+            .as_type_table(f.local_at((*local).vars, 0).annotation)
+            .expect("expected AstTypeTable");
+        assert_eq!(annotation.props.len(), 0);
+        assert!(annotation.indexer.is_some());
+        let indexer = f
+            .arena
+            .table_indexer(annotation.indexer)
+            .expect("expected AstTableIndexer");
+        let index_ref = f
+            .as_type_ref(indexer.index_type)
+            .expect("expected index AstTypeReference");
+        assert_eq!(name_str(&f.names, index_ref.name), "number");
+        let result_ref = f
+            .as_type_ref(indexer.result_type)
+            .expect("expected result AstTypeReference");
+        assert_eq!(name_str(&f.names, result_ref.name), "string");
     }
 }
 
@@ -2157,20 +2222,17 @@ fn short_array_types_do_not_break_field_names() {
     assert!(!stat.is_null());
     unsafe {
         let local = as_node::<AstStatLocal>(at(&(*stat).body, 0).cast());
-        let annotation = as_node::<AstTypeTable>(f.local_at((*local).vars, 0).annotation.cast());
-        assert!(!annotation.is_null());
-        assert_eq!((*annotation).props.size, 1);
-        assert!((*annotation).indexer.is_null());
-        let prop = &(*annotation).props.as_slice()[0];
+        let annotation = f
+            .as_type_table(f.local_at((*local).vars, 0).annotation)
+            .expect("expected AstTypeTable");
+        assert_eq!(annotation.props.len(), 1);
+        assert!(annotation.indexer.is_none());
+        let prop = &f.arena.table_props(annotation.props)[0];
         assert_eq!(name_str(&f.names, prop.name), "string");
-        assert!(!as_node::<AstTypeReference>(prop.r#type.cast()).is_null());
-        assert_eq!(
-            name_str(
-                &f.names,
-                (*as_node::<AstTypeReference>(prop.r#type.cast())).name
-            ),
-            "number"
-        );
+        let prop_ty = f
+            .as_type_ref(prop.r#type)
+            .expect("expected prop AstTypeReference");
+        assert_eq!(name_str(&f.names, prop_ty.name), "number");
     }
 }
 
@@ -2669,11 +2731,14 @@ fn table_type_recovers_array_element_after_rejected_string_property() {
         let alias =
             ast_node_as::<AstStatTypeAlias>((*result.root).body.as_slice()[0] as *mut AstNode);
         assert!(!alias.is_null());
-        let table = ast_node_as::<AstTypeTable>((*alias).type_ptr as *mut AstNode);
-        assert!(!table.is_null());
-        assert_eq!((*table).props.size, 0);
+        let Some(AstTypeKind::Table(table)) =
+            result.arena.type_node((*alias).type_ptr).map(|n| &n.kind)
+        else {
+            panic!("expected AstTypeTable");
+        };
+        assert_eq!(table.props.len(), 0);
         assert!(
-            !(*table).indexer.is_null(),
+            table.indexer.is_some(),
             "expected recovered array indexer after rejected string property"
         );
     }

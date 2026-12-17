@@ -1,16 +1,10 @@
-use crate::arena::LocalId;
+use crate::arena::{AstSlice, LocalId, TableIndexerId, TypeId};
 use crate::cst::{
     CstExprConstantString, CstExprTableSeparator, CstTypeTableItem, CstTypeTableItemKind,
 };
 use crate::enums::ast_table_access::AstTableAccess;
-use crate::records::ast_array::AstArray;
-use crate::records::ast_name::AstName;
-use crate::records::ast_node::AstNode;
 use crate::records::ast_table_indexer::AstTableIndexer;
 use crate::records::ast_table_prop::AstTableProp;
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_reference::AstTypeReference;
-use crate::records::ast_type_table::AstTypeTable;
 use crate::records::lexeme::{Lexeme, Type};
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
@@ -46,24 +40,21 @@ impl Parser<'_, '_> {
         match_brace: MatchLexeme,
         access: AstTableAccess,
         access_location: Option<Location>,
-        elem_type: *mut AstType,
-    ) -> Result<*mut AstType, crate::records::parser::ParseAbort> {
+        elem_type: TypeId,
+    ) -> Result<TypeId, crate::records::parser::ParseAbort> {
         let null_type_location = Location::with_length(start.begin, 0);
-        let index = {
-            let __alloc_val = AstTypeReference::new(
-                null_type_location,
-                None,
-                self.name_number,
-                None,
-                null_type_location,
-                false,
-                AstArray::default(),
-                LocalId::NONE,
-            );
-            self.alloc(__alloc_val)
-        } as *mut AstType;
-        let type_loc = unsafe { (*elem_type).base.location };
-        let indexer = self.alloc(AstTableIndexer {
+        let index = self.arena.alloc_type_reference(
+            null_type_location,
+            None,
+            self.name_number,
+            None,
+            null_type_location,
+            false,
+            AstSlice::EMPTY,
+            LocalId::NONE,
+        );
+        let type_loc = self.arena.type_location(elem_type);
+        let indexer = self.arena.alloc_table_indexer(AstTableIndexer {
             index_type: index,
             result_type: elem_type,
             location: type_loc,
@@ -76,15 +67,15 @@ impl Parser<'_, '_> {
             end = *self.lexer.previous_location();
         }
 
-        let node = self.alloc(AstTypeTable::new(
+        let node = self.arena.alloc_type_table(
             Location::new(start.begin, end.end),
-            AstArray::default(),
+            AstSlice::EMPTY,
             indexer,
-        ));
+        );
         if self.options.store_cst_data {
-            self.record_cst_type_table_array(node as *mut AstNode);
+            self.record_cst_type_table_array(node);
         }
-        Ok(node as *mut AstType)
+        Ok(node)
     }
 
     #[inline(never)]
@@ -202,13 +193,16 @@ impl Parser<'_, '_> {
         begin: Lexeme,
         access: AstTableAccess,
         access_location: Option<Location>,
-        indexer: &mut *mut AstTableIndexer,
+        indexer: &mut TableIndexerId,
     ) -> Result<(), crate::records::parser::ParseAbort> {
-        if !(*indexer).is_null() {
+        if indexer.is_some() {
             let table_indexer_result = self.parse_table_indexer(access, access_location, begin)?;
-            let bad_indexer = table_indexer_result.node;
+            let bad_loc = self
+                .arena
+                .table_indexer(table_indexer_result.node)
+                .map_or(begin.location, |idx| idx.location);
             self.report_location_c_char_item(
-                unsafe { (*bad_indexer).location },
+                bad_loc,
                 format_args!("Cannot have more than one table indexer"),
             )?;
         } else {
@@ -283,11 +277,11 @@ impl Parser<'_, '_> {
         start: Location,
         match_brace: MatchLexeme,
         mut first_access: Option<(AstTableAccess, Option<Location>)>,
-    ) -> Result<*mut AstType, crate::records::parser::ParseAbort> {
+    ) -> Result<TypeId, crate::records::parser::ParseAbort> {
         let mut guard = self.scratch_guard2::<ScratchTableTypeProps, ScratchCstTableTypeProps>();
         let (props, cst_items) = guard.marks();
         let p = guard.parser();
-        let mut indexer: *mut AstTableIndexer = core::ptr::null_mut();
+        let mut indexer = TableIndexerId::NONE;
 
         while first_access.is_some() || p.lexer.current().r#type != Type('}' as i32) {
             let (access, access_location) = match first_access.take() {
@@ -313,7 +307,7 @@ impl Parser<'_, '_> {
                     )?;
                 }
             } else if p.scratch_is_empty(props)
-                && indexer.is_null()
+                && indexer.is_none()
                 && !(p.lexer.current().r#type == Type::Name
                     && p.lexer.lookahead().r#type == Type(':' as i32))
             {
@@ -347,24 +341,22 @@ impl Parser<'_, '_> {
             end = *p.lexer.previous_location();
         }
 
-        let props_array = p.copy_scratch(props);
-        let node = p.alloc(AstTypeTable::new(
-            Location::new(start.begin, end.end),
-            props_array,
-            indexer,
-        ));
+        let props_array = p.copy_scratch_table_props(props);
+        let node =
+            p.arena
+                .alloc_type_table(Location::new(start.begin, end.end), props_array, indexer);
 
         if p.options.store_cst_data {
-            p.record_cst_type_table(node as *mut AstNode, cst_items);
+            p.record_cst_type_table(node, cst_items);
         }
 
-        Ok(node as *mut AstType)
+        Ok(node)
     }
 
     pub fn parse_table_type(
         &mut self,
         in_declaration_context: bool,
-    ) -> Result<*mut AstType, crate::records::parser::ParseAbort> {
+    ) -> Result<TypeId, crate::records::parser::ParseAbort> {
         self.increment_recursion_counter("type annotation")?;
 
         let start = self.lexer.current().location;

@@ -1,5 +1,5 @@
+use crate::arena::AstSlice;
 use crate::cst::CstInstantiationSlot;
-use crate::records::ast_array::AstArray;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
@@ -14,7 +14,7 @@ impl Parser<'_, '_> {
         store_cst: bool,
         end_location_out: Option<&mut Location>,
     ) -> Result<
-        (AstArray<AstTypeOrPack>, Option<CstInstantiationSlot>),
+        (AstSlice<AstTypeOrPack>, Option<CstInstantiationSlot>),
         crate::records::parser::ParseAbort,
     > {
         LUAU_ASSERT!(

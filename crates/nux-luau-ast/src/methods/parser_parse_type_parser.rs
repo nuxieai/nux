@@ -1,6 +1,6 @@
+use crate::arena::TypeId;
 use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
-use crate::records::ast_type::AstType;
 use crate::records::parse_node_result::ParseNodeResult;
 use crate::records::parse_options::ParseOptions;
 use crate::records::parser::Parser;
@@ -11,18 +11,13 @@ impl Parser<'static, 'static> {
     pub fn parse_type_c_char_usize_ast_name_table_allocator_parse_options(
         buffer: &str,
         names: &mut AstNameTable,
-        allocator: *mut Allocator,
+        allocator: &mut Allocator,
         options: ParseOptions,
-    ) -> ParseNodeResult<AstType> {
+    ) -> ParseNodeResult<TypeId> {
         LUAU_TIMETRACE_SCOPE!("Parser::parseType", "Parser");
 
-        Parser::run_parse::<AstType, _>(
-            buffer,
-            buffer.len(),
-            names,
-            unsafe { &mut *allocator },
-            options,
-            |parser| parser.parse_type_bool(false),
-        )
+        Parser::run_parse::<TypeId, _>(buffer, buffer.len(), names, allocator, options, |parser| {
+            parser.parse_type_bool(false)
+        })
     }
 }

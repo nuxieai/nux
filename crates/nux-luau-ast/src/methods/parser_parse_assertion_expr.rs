@@ -16,7 +16,7 @@ impl Parser<'_, '_> {
         self.next_lexeme();
         let annotation = self.parse_type_bool(false)?;
 
-        let ann_end = unsafe { (*annotation).base.location.end };
+        let ann_end = self.arena.type_location(annotation).end;
         let node = self.alloc(AstExprTypeAssertion::new(
             Location::new(start, ann_end),
             expr,

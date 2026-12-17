@@ -1,9 +1,9 @@
+use crate::arena::TableIndexerId;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_declare_extern_type::AstStatDeclareExternType;
-use crate::records::ast_table_indexer::AstTableIndexer;
 use crate::records::location::Location;
 use crate::rtti::AstNodeClass;
 
@@ -13,7 +13,7 @@ impl AstStatDeclareExternType {
         name: AstName,
         super_name: Option<AstName>,
         props: AstArray<AstDeclaredExternTypeProperty>,
-        indexer: *mut AstTableIndexer,
+        indexer: TableIndexerId,
     ) -> Self {
         Self {
             base: AstStat {
@@ -37,7 +37,7 @@ pub fn ast_stat_declare_extern_type_ast_stat_declare_extern_type(
     name: AstName,
     super_name: Option<AstName>,
     props: AstArray<AstDeclaredExternTypeProperty>,
-    indexer: *mut AstTableIndexer,
+    indexer: TableIndexerId,
 ) -> AstStatDeclareExternType {
     AstStatDeclareExternType::new(location, name, super_name, props, indexer)
 }

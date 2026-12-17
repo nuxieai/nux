@@ -77,13 +77,6 @@ impl AstNodeRef for *const AstNode {
     }
 }
 
-impl AstNodeRef for &crate::records::ast_type::AstType {
-    #[inline]
-    fn class_index(self) -> Option<i32> {
-        Some(self.base.class_index)
-    }
-}
-
 impl AstNodeRef for &crate::records::ast_expr::AstExpr {
     #[inline]
     fn class_index(self) -> Option<i32> {
@@ -92,13 +85,6 @@ impl AstNodeRef for &crate::records::ast_expr::AstExpr {
 }
 
 impl AstNodeRef for &crate::records::ast_stat::AstStat {
-    #[inline]
-    fn class_index(self) -> Option<i32> {
-        Some(self.base.class_index)
-    }
-}
-
-impl AstNodeRef for &crate::records::ast_type_pack::AstTypePack {
     #[inline]
     fn class_index(self) -> Option<i32> {
         Some(self.base.class_index)
@@ -137,8 +123,6 @@ mod tests {
     /// scheme must be checked. If a future node collides, add a salt to its name
     /// here and in its `impl AstNodeClass`.
     const RTTI_NAMES: &[&str] = &[
-        "AstGenericType",
-        "AstGenericTypePack",
         "AstExprGroup",
         "AstExprConstantNil",
         "AstExprConstantBool",
@@ -179,20 +163,6 @@ mod tests {
         "AstStatDeclareFunction",
         "AstStatDeclareExternType",
         "AstStatError",
-        "AstTypeReference",
-        "AstTypeTable",
-        "AstTypeFunction",
-        "AstTypeTypeof",
-        "AstTypeOptional",
-        "AstTypeUnion",
-        "AstTypeIntersection",
-        "AstTypeSingletonBool",
-        "AstTypeSingletonString",
-        "AstTypeGroup",
-        "AstTypeError",
-        "AstTypePackExplicit",
-        "AstTypePackVariadic",
-        "AstTypePackGeneric",
     ];
 
     #[test]

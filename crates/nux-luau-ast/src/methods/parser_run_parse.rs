@@ -5,30 +5,29 @@ use crate::records::ast_name_table::AstNameTable;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parse_error::ParseError;
-use crate::records::parse_node_result::ParseNodeResult;
+use crate::records::parse_node_result::{ParseNodeResult, ParseRoot};
 use crate::records::parse_options::ParseOptions;
 use crate::records::parser::Parser;
 use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 
 impl Parser<'static, 'static> {
-    pub fn run_parse<'src, 'names, Node, F>(
+    pub fn run_parse<'src, 'names, Root, F>(
         buffer: &'src str,
         buffer_size: usize,
         names: &'names mut AstNameTable,
         allocator: &mut Allocator,
         options: ParseOptions,
         f: F,
-    ) -> ParseNodeResult<Node>
+    ) -> ParseNodeResult<Root>
     where
-        F: FnOnce(
-            &mut Parser<'src, 'names>,
-        ) -> Result<*mut Node, crate::records::parser::ParseAbort>,
+        Root: ParseRoot,
+        F: FnOnce(&mut Parser<'src, 'names>) -> Result<Root, crate::records::parser::ParseAbort>,
     {
         LUAU_TIMETRACE_SCOPE!("Parser::parse", "Parser");
 
         if u32::try_from(buffer.len()).is_err() {
             return ParseNodeResult {
-                root: core::ptr::null_mut(),
+                root: Root::empty(),
                 lines: 0,
                 hotcomments: Vec::new(),
                 errors: alloc::vec![ParseError::new(
@@ -61,7 +60,7 @@ impl Parser<'static, 'static> {
                 let mut root = expr;
 
                 if eof.r#type != Type::Eof {
-                    root = core::ptr::null_mut();
+                    root = Root::empty();
                     p.parse_errors.push(ParseError::new(
                         eof.location,
                         "Expected end of file".to_string(),
@@ -79,7 +78,7 @@ impl Parser<'static, 'static> {
                 }
             }
             Err(crate::records::parser::ParseAbort) => ParseNodeResult {
-                root: core::ptr::null_mut(),
+                root: Root::empty(),
                 lines: 0,
                 hotcomments: Vec::new(),
                 errors: std::mem::take(&mut p.parse_errors),

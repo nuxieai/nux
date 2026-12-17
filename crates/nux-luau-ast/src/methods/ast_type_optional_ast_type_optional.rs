@@ -1,24 +1,21 @@
-use crate::records::ast_node::AstNode;
-use crate::records::ast_type::AstType;
+use crate::arena::TypeId;
 use crate::records::ast_type_optional::AstTypeOptional;
-use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstTypeOptional {
-    pub fn new(location: Location) -> Self {
+    pub fn new() -> Self {
         Self {
-            base: AstType {
-                base: AstNode {
-                    class_index: <Self as AstNodeClass>::CLASS_INDEX,
-                    location,
-                },
-            },
-            type_: core::ptr::null_mut(),
+            type_: TypeId::NONE,
         }
     }
 }
 
+impl Default for AstTypeOptional {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[allow(non_snake_case)]
-pub fn ast_type_optional_ast_type_optional(location: Location) -> AstTypeOptional {
-    AstTypeOptional::new(location)
+pub fn ast_type_optional_ast_type_optional() -> AstTypeOptional {
+    AstTypeOptional::new()
 }

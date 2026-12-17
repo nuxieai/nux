@@ -1,13 +1,6 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_type::AstType;
+use crate::arena::{AstSlice, TypeId};
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstTypeIntersection {
-    pub base: AstType,
-    pub types: AstArray<*mut AstType>,
-}
-
-impl crate::rtti::AstNodeClass for AstTypeIntersection {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstTypeIntersection");
+    pub types: AstSlice<TypeId>,
 }

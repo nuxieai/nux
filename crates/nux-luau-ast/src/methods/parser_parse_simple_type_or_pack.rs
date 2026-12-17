@@ -1,6 +1,5 @@
 use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::parser::Parser;
-use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl Parser<'_, '_> {
     pub fn parse_simple_type_or_pack(
@@ -12,16 +11,14 @@ impl Parser<'_, '_> {
 
         let result = self.parse_simple_type(true, false)?;
 
-        if !result.type_pack.is_null() {
-            LUAU_ASSERT!(result.r#type.is_null());
+        if result.type_pack_id().is_some() {
             return Ok(result);
         }
 
         self.recursion_counter = old_recursion_count;
 
-        Ok(AstTypeOrPack {
-            r#type: self.parse_type_suffix(result.r#type, &begin)?,
-            type_pack: core::ptr::null_mut(),
-        })
+        Ok(AstTypeOrPack::Type(
+            self.parse_type_suffix(result.type_id(), &begin)?,
+        ))
     }
 }

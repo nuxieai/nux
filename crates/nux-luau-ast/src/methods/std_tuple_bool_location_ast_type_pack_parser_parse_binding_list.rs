@@ -1,4 +1,4 @@
-use crate::records::ast_type_pack::AstTypePack;
+use crate::arena::TypePackId;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
@@ -14,7 +14,7 @@ impl Parser<'_, '_> {
         initial_comma_position: Option<Position>,
         vararg_annotation_colon_position: Option<&mut Position>,
         is_const: bool,
-    ) -> Result<(bool, Location, *mut AstTypePack), crate::records::parser::ParseAbort> {
+    ) -> Result<(bool, Location, TypePackId), crate::records::parser::ParseAbort> {
         let mut guard = self.scratch_guard::<ScratchPosition>();
         let local_comma_positions = guard.mark();
         let p = guard.parser();
@@ -30,7 +30,7 @@ impl Parser<'_, '_> {
                 let vararg_location = p.lexer.current().location;
                 p.next_lexeme();
 
-                let mut tail_annotation: *mut AstTypePack = core::ptr::null_mut();
+                let mut tail_annotation = TypePackId::NONE;
                 if p.lexer.current().r#type == crate::records::lexeme::Type::Colon {
                     if let Some(colon_pos) = vararg_annotation_colon_position {
                         *colon_pos = p.lexer.current().location.begin;
@@ -66,6 +66,6 @@ impl Parser<'_, '_> {
             *commas_out = p.copy_scratch_boxed(local_comma_positions);
         }
 
-        Ok((false, Location::default(), core::ptr::null_mut()))
+        Ok((false, Location::default(), TypePackId::NONE))
     }
 }

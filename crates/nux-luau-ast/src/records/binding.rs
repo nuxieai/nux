@@ -1,11 +1,11 @@
-use crate::records::ast_type::AstType;
+use crate::arena::TypeId;
 use crate::records::name::Name;
 use crate::records::position::Position;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Binding {
     pub name: Name,
-    pub annotation: *mut AstType,
+    pub annotation: TypeId,
     pub colon_position: Position,
     pub is_const: bool,
 }
@@ -14,7 +14,7 @@ impl Default for Binding {
     fn default() -> Self {
         Self {
             name: Name::default(),
-            annotation: core::ptr::null_mut(),
+            annotation: TypeId::NONE,
             colon_position: Position::default(),
             is_const: false,
         }
@@ -31,7 +31,7 @@ mod tests {
         let binding = Binding::default();
         assert!(binding.name.name.is_empty());
         assert_eq!(binding.name.location, Location::default());
-        assert!(binding.annotation.is_null());
+        assert!(binding.annotation.is_none());
         assert_eq!(binding.colon_position, Position { line: 0, column: 0 });
         assert!(!binding.is_const);
     }

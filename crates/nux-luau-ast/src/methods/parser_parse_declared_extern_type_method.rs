@@ -6,17 +6,10 @@
 //! result is an `AstTypeFunction` wrapped in an `AstDeclaredExternTypeProperty`
 //! (generic method declarations are not yet supported, matching the C++ TODO).
 
-use crate::arena::{AstSlice, AttrId};
+use crate::arena::{AstSlice, AttrId, TypePackId};
 use crate::enums::ast_table_access::AstTableAccess;
-use crate::records::ast_array::AstArray;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
-use crate::records::ast_generic_type::AstGenericType;
-use crate::records::ast_generic_type_pack::AstGenericTypePack;
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_function::AstTypeFunction;
 use crate::records::ast_type_list::AstTypeList;
-use crate::records::ast_type_pack::AstTypePack;
-use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
@@ -35,14 +28,8 @@ impl Parser<'_, '_> {
         let fn_name = self.parse_name("function name")?;
 
         // TODO: generic method declarations CLI-39909
-        let generics: AstArray<*mut AstGenericType> = AstArray {
-            data: core::ptr::null_mut(),
-            size: 0,
-        };
-        let generic_packs: AstArray<*mut AstGenericTypePack> = AstArray {
-            data: core::ptr::null_mut(),
-            size: 0,
-        };
+        let generics = AstSlice::EMPTY;
+        let generic_packs = AstSlice::EMPTY;
 
         let match_paren = *self.lexer.current();
         self.expect_and_consume_char('(', "function parameter list start")?;
@@ -52,7 +39,7 @@ impl Parser<'_, '_> {
         let p = args_guard.parser();
 
         let mut vararg = false;
-        let mut vararg_annotation: *mut AstTypePack = core::ptr::null_mut();
+        let mut vararg_annotation = TypePackId::NONE;
         if p.lexer.current().r#type != Type(b')' as i32) {
             let (v, _vl, va) = p.parse_binding_list(args, true, None, None, None, false)?;
             vararg = v;
@@ -62,16 +49,11 @@ impl Parser<'_, '_> {
         p.expect_match_and_consume(')', &MatchLexeme::new(&match_paren), false)?;
 
         let mut ret_types = p.parse_optional_return_type(None)?;
-        if ret_types.is_null() {
+        if ret_types.is_none() {
             let loc = p.lexer.current().location;
-            let type_list = AstTypeList {
-                types: AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
-                tail_type: core::ptr::null_mut(),
-            };
-            ret_types = p.alloc(AstTypePackExplicit::new(loc, type_list)) as *mut AstTypePack;
+            ret_types = p
+                .arena
+                .alloc_type_pack_explicit(loc, AstTypeList::default());
         }
         let end = *p.lexer.previous_location();
 
@@ -82,22 +64,19 @@ impl Parser<'_, '_> {
         let invalid_first_param = match p.scratch_first(args) {
             None => true,
             Some(first) => {
-                !p.lexer.names().eq_str(first.name.name, "self") || !first.annotation.is_null()
+                !p.lexer.names().eq_str(first.name.name, "self") || first.annotation.is_some()
             }
         };
         if invalid_first_param {
             let err = p.report_type_error(
                 Location::new(start.begin, end.end),
-                AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
+                AstSlice::EMPTY,
                 format_args!("'self' must be present as the unannotated first parameter"),
             )?;
             return Ok(AstDeclaredExternTypeProperty {
                 name: fn_name.name,
                 name_location: fn_name.location,
-                ty: err as *mut AstType,
+                ty: err,
                 is_method: true,
                 location: Location::default(),
                 access: AstTableAccess::ReadWrite,
@@ -115,22 +94,19 @@ impl Parser<'_, '_> {
             };
             p.scratch_push(var_names, Some(arg_name));
 
-            if !annotation.is_null() {
+            if annotation.is_some() {
                 p.scratch_push(vars, annotation);
             } else {
                 let err = p.report_type_error(
                     Location::new(start.begin, end.end),
-                    AstArray {
-                        data: core::ptr::null_mut(),
-                        size: 0,
-                    },
+                    AstSlice::EMPTY,
                     format_args!("All declaration parameters aside from 'self' must be annotated"),
                 )?;
-                p.scratch_push(vars, err as *mut AstType);
+                p.scratch_push(vars, err);
             }
         }
 
-        if vararg && vararg_annotation.is_null() {
+        if vararg && vararg_annotation.is_none() {
             p.report(
                 start,
                 format_args!("All declaration parameters aside from 'self' must be annotated"),
@@ -138,20 +114,20 @@ impl Parser<'_, '_> {
         }
 
         let arg_types = AstTypeList {
-            types: p.copy_scratch(vars),
+            types: p.copy_scratch_types(vars),
             tail_type: vararg_annotation,
         };
-        let arg_names = p.copy_scratch(var_names);
+        let arg_names = p.copy_scratch_opt_arg_names(var_names);
 
-        let fn_type = p.alloc(AstTypeFunction::ast_type_function_location_ast_array_ast_attr_ast_array_ast_generic_type_ast_array_ast_generic_type_pack_ast_type_list_ast_array_optional_ast_argument_name_ast_type_pack(
-                Location::new(start.begin, end.end),
-                attributes,
-                generics,
-                generic_packs,
-                arg_types,
-                arg_names,
-                ret_types,
-            )) as *mut AstType;
+        let fn_type = p.arena.alloc_type_function(
+            Location::new(start.begin, end.end),
+            attributes,
+            generics,
+            generic_packs,
+            arg_types,
+            arg_names,
+            ret_types,
+        );
 
         Ok(AstDeclaredExternTypeProperty {
             name: fn_name.name,

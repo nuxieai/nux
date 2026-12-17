@@ -1,4 +1,4 @@
-use crate::arena::{AstSlice, AttrId};
+use crate::arena::{AstSlice, AttrId, TableIndexerId, TypePackId};
 use crate::enums::ast_table_access::AstTableAccess;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
@@ -8,14 +8,12 @@ use crate::records::ast_stat_declare_extern_type::AstStatDeclareExternType;
 use crate::records::ast_stat_declare_function::AstStatDeclareFunction;
 use crate::records::ast_stat_declare_global::AstStatDeclareGlobal;
 use crate::records::ast_type_list::AstTypeList;
-use crate::records::ast_type_pack_explicit::AstTypePackExplicit;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::scratch::{ScratchArgName, ScratchBinding, ScratchDeclaredClassProps, ScratchType};
-use crate::type_aliases::ast_argument_name::AstArgumentName;
 use nux_luau_common::FFlag;
 
 impl Parser<'_, '_> {
@@ -60,7 +58,7 @@ impl Parser<'_, '_> {
 
             let mut vararg = false;
             let mut vararg_location = Location::default();
-            let mut vararg_annotation = core::ptr::null_mut();
+            let mut vararg_annotation = TypePackId::NONE;
 
             if p.lexer.current().r#type != Type(')' as i32) {
                 let res = p.parse_binding_list(args, true, None, None, None, false)?;
@@ -72,10 +70,11 @@ impl Parser<'_, '_> {
             p.expect_match_and_consume(')', &match_paren, false)?;
 
             let mut ret_types = p.parse_optional_return_type(None)?;
-            if ret_types.is_null() {
+            if ret_types.is_none() {
                 let loc = p.lexer.current().location;
-                ret_types = p.alloc(AstTypePackExplicit::new(loc, AstTypeList::default()))
-                    as *mut crate::records::ast_type_pack::AstTypePack;
+                ret_types = p
+                    .arena
+                    .alloc_type_pack_explicit(loc, AstTypeList::default());
             }
             let end = p.lexer.current().location;
 
@@ -91,7 +90,7 @@ impl Parser<'_, '_> {
                 else {
                     continue;
                 };
-                if annotation.is_null() {
+                if annotation.is_none() {
                     return Ok(p.report_stat_error(
                         Location::new(start.begin, end.end),
                         AstArray::default(),
@@ -104,7 +103,7 @@ impl Parser<'_, '_> {
                 p.scratch_push(var_names, (name_val, name_loc));
             }
 
-            if vararg && vararg_annotation.is_null() {
+            if vararg && vararg_annotation.is_none() {
                 return Ok(p.report_stat_error(
                     Location::new(start.begin, end.end),
                     AstArray::default(),
@@ -113,8 +112,8 @@ impl Parser<'_, '_> {
                 )? as *mut AstStat);
             }
 
-            let param_types = p.copy_scratch(vars);
-            let param_names = p.copy_scratch(var_names);
+            let param_types = p.copy_scratch_types(vars);
+            let param_names = p.copy_scratch_arg_names(var_names);
             p.alloc(AstStatDeclareFunction {
                 base: crate::records::ast_stat::AstStat::new(
                     <AstStatDeclareFunction as crate::rtti::AstNodeClass>::CLASS_INDEX,
@@ -220,8 +219,7 @@ impl Parser<'_, '_> {
             let mut props_guard = self.scratch_guard::<ScratchDeclaredClassProps>();
             let props = props_guard.mark();
             let p = props_guard.parser();
-            let mut indexer: *mut crate::records::ast_table_indexer::AstTableIndexer =
-                core::ptr::null_mut();
+            let mut indexer = TableIndexerId::NONE;
 
             while p.lexer.current().r#type != Type::ReservedEnd {
                 let mut attributes = AstSlice::<AttrId>::EMPTY;
@@ -305,12 +303,15 @@ impl Parser<'_, '_> {
                                 ),
                             )?;
                         }
-                    } else if !indexer.is_null() {
+                    } else if indexer.is_some() {
                         let bad_indexer_res =
                             p.parse_table_indexer(AstTableAccess::ReadWrite, None, begin)?;
-                        let bad_indexer = bad_indexer_res.node;
+                        let bad_loc = p
+                            .arena
+                            .table_indexer(bad_indexer_res.node)
+                            .map_or(begin.location, |idx| idx.location);
                         p.report(
-                            unsafe { (*bad_indexer).location },
+                            bad_loc,
                             format_args!("Cannot have more than one indexer on an extern type"),
                         )?;
                     } else {
@@ -383,7 +384,7 @@ impl Parser<'_, '_> {
             self.expect_and_consume_char(':', "global variable declaration")?;
 
             let ty = self.parse_type_bool(true)?;
-            let ty_end = unsafe { (*ty).base.location.end };
+            let ty_end = self.arena.type_location(ty).end;
             self.alloc(AstStatDeclareGlobal::new(
                 Location::new(start.begin, ty_end),
                 global_name.name,

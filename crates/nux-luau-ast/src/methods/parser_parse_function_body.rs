@@ -1,8 +1,7 @@
-use crate::arena::{AstSlice, AttrId, LocalId};
+use crate::arena::{AstSlice, AttrId, LocalId, TypeId, TypePackId};
 use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
-use crate::records::ast_type_pack::AstTypePack;
 use crate::records::binding::Binding;
 use crate::records::function::Function;
 use crate::records::lexeme::{Lexeme, Type};
@@ -82,7 +81,7 @@ impl Parser<'_, '_> {
 
         let mut vararg = false;
         let mut vararg_location = Location::default();
-        let mut vararg_annotation: *mut AstTypePack = core::ptr::null_mut();
+        let mut vararg_annotation = TypePackId::NONE;
 
         if p.lexer.current().r#type != Type(')' as i32) {
             if let Some(id) = cst_id {
@@ -132,12 +131,7 @@ impl Parser<'_, '_> {
         })?;
         let mut fun_local: LocalId = LocalId::NONE;
         if let Some(local_name) = local_name {
-            let binding = Binding::new(
-                *local_name,
-                core::ptr::null_mut(),
-                Position::new(0, 0),
-                is_const,
-            );
+            let binding = Binding::new(*local_name, TypeId::NONE, Position::new(0, 0), is_const);
             fun_local = p.push_local(&binding);
         }
 

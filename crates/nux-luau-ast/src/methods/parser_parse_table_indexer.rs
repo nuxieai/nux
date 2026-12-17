@@ -31,10 +31,11 @@ impl Parser<'_, '_> {
 
         let result = self.parse_type_bool(false)?;
 
-        let node = self.alloc(AstTableIndexer {
+        let result_end = self.arena.type_location(result).end;
+        let node = self.arena.alloc_table_indexer(AstTableIndexer {
             index_type: index,
             result_type: result,
-            location: Location::new(begin.location.begin, unsafe { (*result).base.location.end }),
+            location: Location::new(begin.location.begin, result_end),
             access,
             access_location,
         });

@@ -1,18 +1,45 @@
-use crate::records::ast_type::AstType;
-use crate::records::ast_type_pack::AstTypePack;
+use crate::arena::{TypeId, TypePackId};
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AstTypeOrPack {
-    pub r#type: *mut AstType,
-    pub type_pack: *mut AstTypePack,
+/// Compact 8-byte `Copy` handle representing either a type annotation, a type
+/// pack annotation, or an absent slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AstTypeOrPack {
+    #[default]
+    None,
+    Type(TypeId),
+    Pack(TypePackId),
 }
 
-impl Default for AstTypeOrPack {
-    fn default() -> Self {
-        Self {
-            r#type: core::ptr::null_mut(),
-            type_pack: core::ptr::null_mut(),
+impl AstTypeOrPack {
+    #[inline]
+    pub const fn as_type(self) -> Option<TypeId> {
+        match self {
+            Self::Type(id) if id.is_some() => Some(id),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_type_pack(self) -> Option<TypePackId> {
+        match self {
+            Self::Pack(id) if id.is_some() => Some(id),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn type_id(self) -> TypeId {
+        match self {
+            Self::Type(id) => id,
+            _ => TypeId::NONE,
+        }
+    }
+
+    #[inline]
+    pub const fn type_pack_id(self) -> TypePackId {
+        match self {
+            Self::Pack(id) => id,
+            _ => TypePackId::NONE,
         }
     }
 }
