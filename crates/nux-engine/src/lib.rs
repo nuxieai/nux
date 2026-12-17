@@ -95,8 +95,14 @@ pub use script::{
     ScriptInputValue, ScriptPointerPhase, ScriptProtocol, ScriptTable,
 };
 pub use scroll::{
-    DragEntry, SWIPE_PAST_RESISTANCE, SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats, ScrollDirection,
-    ScrollEntry, ScrollPhysicsKind, ScrollTable, SwipeDirection, SwipeReport, held_displacement,
+    DragEntry, IOS_BOUNCE_DECAY_RATE, IOS_BOUNCE_SETTLE_BAND_PT, IOS_CAN_SCROLL_EPSILON,
+    IOS_CONTENT_OFFSET_ANIM_DURATION_S, IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ,
+    IOS_DECELERATION_RATE_FAST, IOS_DECELERATION_RATE_NORMAL, IOS_FAST_FLICK_CHAIN_WINDOW_S,
+    IOS_FAST_FLICK_MAX_MULTIPLIER, IOS_RELEASE_MIN_SPEED_PT_PER_MS_SQ, IOS_RUBBER_BAND_COEFF_TOUCH,
+    IOS_SINGLE_AXIS_ANGLE_TAN, SWIPE_PAST_RESISTANCE, SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats,
+    ScrollDirection, ScrollEntry, ScrollPhysicsKind, ScrollTable, SwipeDirection, SwipeReport,
+    VelocityEstimator, held_displacement, inverse_rubber_band, ios_content_offset_curve,
+    ios_exp_decay, round_px, rubber_band, snap_ios_deceleration_rate,
 };
 pub use semantics::{SemanticEntry, SemanticNodeSnapshot, SemanticsTable};
 pub use shader::{

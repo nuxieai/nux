@@ -2554,7 +2554,14 @@ mod tests {
             .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 80.0)
             .set_unsigned(ObjectRef::Id(2), css_keys::PRESSABLE, 1)
             .create(3, 521, Some(ObjectRef::Id(1)), None)
-            .set_bool(ObjectRef::Id(3), PROP_SCROLL_INTERACTIVE, true);
+            .set_bool(ObjectRef::Id(3), PROP_SCROLL_INTERACTIVE, true)
+            // Overflowing child so the scroll container has room to scroll.
+            .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, 300.0);
         player.apply_command_buffer(&b.finish()).expect("apply");
         player.refresh_layout();
 
