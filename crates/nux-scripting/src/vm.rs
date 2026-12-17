@@ -1665,6 +1665,9 @@ pub struct LuaScriptInstance {
     context_alive: Option<Rc<Cell<bool>>>,
     context_missing_requested_data: Rc<Cell<bool>>,
     context_mark_needs_update_requested: Rc<Cell<bool>>,
+    context_emitted_events: Rc<RefCell<Vec<(String, ScriptValue)>>>,
+    context_pending_cursor: Rc<RefCell<Option<Option<String>>>>,
+    context_logical_size: Rc<Cell<(f32, f32)>>,
     context_view_model_is_resolved: bool,
     context_parent_view_models: Vec<Option<ScriptViewModel>>,
     generator: Option<Function>,
@@ -1722,6 +1725,9 @@ impl LuaScriptInstance {
             context_alive: None,
             context_missing_requested_data: Rc::new(Cell::new(false)),
             context_mark_needs_update_requested: Rc::new(Cell::new(false)),
+            context_emitted_events: Rc::new(RefCell::new(Vec::new())),
+            context_pending_cursor: Rc::new(RefCell::new(None)),
+            context_logical_size: Rc::new(Cell::new((0.0, 0.0))),
             context_view_model_is_resolved: false,
             context_parent_view_models: Vec::new(),
             generator: None,
@@ -1758,6 +1764,21 @@ impl LuaScriptInstance {
             .and_then(|context| context.borrow::<ScriptedContext>().ok())
             .map(|context| context.mark_needs_update_requested())
             .unwrap_or_else(|| Rc::new(Cell::new(false)));
+        let context_emitted_events = context
+            .as_ref()
+            .and_then(|context| context.borrow::<ScriptedContext>().ok())
+            .map(|context| context.emitted_events())
+            .unwrap_or_else(|| Rc::new(RefCell::new(Vec::new())));
+        let context_pending_cursor = context
+            .as_ref()
+            .and_then(|context| context.borrow::<ScriptedContext>().ok())
+            .map(|context| context.pending_cursor())
+            .unwrap_or_else(|| Rc::new(RefCell::new(None)));
+        let context_logical_size = context
+            .as_ref()
+            .and_then(|context| context.borrow::<ScriptedContext>().ok())
+            .map(|context| context.logical_size())
+            .unwrap_or_else(|| Rc::new(Cell::new((0.0, 0.0))));
         let property_listener_owner = context
             .as_ref()
             .and_then(|context| context.borrow::<ScriptedContext>().ok())
@@ -1783,6 +1804,9 @@ impl LuaScriptInstance {
             context_alive,
             context_missing_requested_data,
             context_mark_needs_update_requested,
+            context_emitted_events,
+            context_pending_cursor,
+            context_logical_size,
             context_view_model_is_resolved: false,
             context_parent_view_models,
             generator,
@@ -2141,12 +2165,32 @@ impl LuaScriptInstance {
 
         self.table = Some(table);
         self.context = Some(context);
+        let prev_size = self.context_logical_size.get();
         self.context_mark_needs_update_requested = self
             .context
             .as_ref()
             .and_then(|context| context.borrow::<ScriptedContext>().ok())
             .map(|context| context.mark_needs_update_requested())
             .unwrap_or_else(|| Rc::new(Cell::new(false)));
+        self.context_emitted_events = self
+            .context
+            .as_ref()
+            .and_then(|context| context.borrow::<ScriptedContext>().ok())
+            .map(|context| context.emitted_events())
+            .unwrap_or_else(|| Rc::new(RefCell::new(Vec::new())));
+        self.context_pending_cursor = self
+            .context
+            .as_ref()
+            .and_then(|context| context.borrow::<ScriptedContext>().ok())
+            .map(|context| context.pending_cursor())
+            .unwrap_or_else(|| Rc::new(RefCell::new(None)));
+        self.context_logical_size = self
+            .context
+            .as_ref()
+            .and_then(|context| context.borrow::<ScriptedContext>().ok())
+            .map(|context| context.logical_size())
+            .unwrap_or_else(|| Rc::new(Cell::new((0.0, 0.0))));
+        self.context_logical_size.set(prev_size);
         self.property_listener_owner = self
             .context
             .as_ref()
@@ -4806,6 +4850,24 @@ impl ScriptInstance for LuaScriptInstance {
         table
             .set(name, value)
             .map_err(|error| self.script_error(error))
+    }
+
+    fn drain_emitted_events(&mut self) -> Vec<(String, ScriptValue)> {
+        self.context_emitted_events
+            .try_borrow_mut()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    fn take_cursor_override(&mut self) -> Option<Option<String>> {
+        self.context_pending_cursor
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    fn set_context_size(&mut self, width: f32, height: f32) {
+        self.context_logical_size.set((width, height));
     }
 }
 

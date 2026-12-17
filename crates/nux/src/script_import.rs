@@ -426,6 +426,7 @@ fn mint_shader_provenance(
 /// trusted native Metal MSL / Android Vulkan WGSL shaders, and `Input<Artboard>`).
 pub struct EngineScriptHost {
     vm: Option<ScriptVm>,
+    pixel_ratio: f32,
     shaders: HashMap<String, (Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
     programs: HashMap<String, nux_scripting::vm::ScriptProgram>,
 }
@@ -434,8 +435,22 @@ impl EngineScriptHost {
     pub fn new() -> Self {
         Self {
             vm: None,
+            pixel_ratio: 1.0,
             shaders: HashMap::new(),
             programs: HashMap::new(),
+        }
+    }
+
+    /// Update the display pixel ratio reported by `context:pixelRatio()`.
+    pub fn set_pixel_ratio(&mut self, ratio: f32) {
+        let clamped = if ratio.is_finite() && ratio > 0.0 {
+            ratio.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        self.pixel_ratio = clamped;
+        if let Some(vm) = self.vm.as_ref() {
+            vm.set_pixel_ratio(clamped);
         }
     }
 
@@ -478,6 +493,7 @@ impl EngineScriptHost {
         if self.vm.is_none() {
             let vm = ScriptVm::new_with_execution_limits(ScriptExecutionLimits::new())
                 .map_err(|e| ScriptError::new(e.to_string()))?;
+            vm.set_pixel_ratio(self.pixel_ratio);
             vm.install_render_factory(factory)?;
             for (shader_name, (shader_bytes, provenance)) in &self.shaders {
                 vm.upsert_gpu_canvas_shader_asset(shader_name, shader_bytes, provenance.clone())?;
@@ -696,6 +712,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     }
 
     fn resize(&mut self, width: f32, height: f32) {
+        self.inner.set_context_size(width, height);
         let mut host = nux_runtime::NoopScriptHost;
         let args = [nux_runtime::ScriptValue::Vec2 {
             x: width,
@@ -704,6 +721,41 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         let _ =
             self.inner
                 .call_optional_method(nux_runtime::ScriptMethod::Resize, &args, &mut host);
+    }
+
+    fn set_context_size(&mut self, width: f32, height: f32) {
+        self.inner.set_context_size(width, height);
+    }
+
+    fn set_pixel_ratio(&mut self, scale: f32) {
+        self.host.borrow_mut().set_pixel_ratio(scale);
+    }
+
+    fn drain_emitted_events(&mut self) -> Vec<(String, nux_engine::ScriptEventPayload)> {
+        self.inner
+            .drain_emitted_events()
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let payload = match value {
+                    nux_runtime::ScriptValue::Nil => nux_engine::ScriptEventPayload::None,
+                    nux_runtime::ScriptValue::Number(n) => {
+                        nux_engine::ScriptEventPayload::Number(n)
+                    }
+                    nux_runtime::ScriptValue::Bool(b) => nux_engine::ScriptEventPayload::Bool(b),
+                    nux_runtime::ScriptValue::String(s) => {
+                        nux_engine::ScriptEventPayload::String(s)
+                    }
+                    _ => return None,
+                };
+                Some((name, payload))
+            })
+            .collect()
+    }
+
+    fn take_cursor_override(&mut self) -> Option<Option<nux_engine::CursorStyle>> {
+        self.inner.take_cursor_override().map(|opt| {
+            opt.and_then(|kw| nux_engine::CursorStyle::from_css_keyword(&kw))
+        })
     }
 
     fn has_pointer_handler(&self) -> bool {

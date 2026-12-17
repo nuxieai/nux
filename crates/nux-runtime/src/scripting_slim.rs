@@ -818,6 +818,19 @@ pub trait ScriptInstance {
             "script draw requires a backend renderer binding",
         ))
     }
+    /// Drain outbound `context:emit(name, payload?)` events queued by this instance.
+    /// Payload values are `ScriptValue::Nil`, `Number`, `Bool`, or `String`.
+    fn drain_emitted_events(&mut self) -> Vec<(String, ScriptValue)> {
+        Vec::new()
+    }
+    /// Take any pending desktop cursor override requested via `context:setCursor(keyword?)`.
+    /// `Some(Some(keyword))` sets an explicit cursor; `Some(None)` clears back to CSS resolution;
+    /// `None` means the script did not change the cursor since the last drain.
+    fn take_cursor_override(&mut self) -> Option<Option<String>> {
+        None
+    }
+    /// Update the logical box dimensions reported by `context:size()`.
+    fn set_context_size(&mut self, _width: f32, _height: f32) {}
     fn transition_manages_to(&self) -> bool {
         true
     }
