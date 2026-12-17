@@ -2320,7 +2320,7 @@ impl DrawOrder {
             .find(|c| c.canvas.is_some())
             .map_or(1.0, |c| c.world_opacity);
         let node_opacity = |n: NodeIdx| -> f32 {
-            let raw = transforms.render_opacity(n);
+            let raw = transforms.render_opacity(n) * layout.effective_hover_opacity(tree, n);
             if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
                 (raw / capture_opacity_divisor).clamp(0.0, 1.0)
             } else {
@@ -2353,28 +2353,21 @@ impl DrawOrder {
                 } else {
                     1.0
                 };
-                let hover_opacity = if press_amount == 0.0
-                    && hovered
-                    && let Some(ho) = layout.hover_opacity(box_id)
-                {
-                    ho
-                } else {
-                    1.0
-                };
                 let flight_override = flights.render_override(node);
                 let base_opacity = if let Some(fo) = flight_override.and_then(|o| o.opacity) {
-                    fo
+                    fo * layout.effective_hover_opacity(tree, node)
                 } else if layout.fade_outside(box_id) >= 2 {
                     transforms
                         .opacity
                         .get(node.as_usize())
                         .copied()
                         .unwrap_or(1.0)
+                        * layout.effective_hover_opacity(tree, node)
                 } else {
                     node_opacity(node)
                 };
                 let flight_shadow = flight_override.and_then(|o| o.shadow);
-                let opacity = base_opacity * press_opacity * hover_opacity;
+                let opacity = base_opacity * press_opacity;
                 if opacity <= 0.0 {
                     return;
                 }
@@ -2388,7 +2381,10 @@ impl DrawOrder {
                 } else {
                     None
                 };
-                let focus_ring = if input.focused_node() == Some(node) {
+                let focus_ring = if input.focused_node().is_some_and(|focused| {
+                    focused == node
+                        || (tree.is_idx_alive(focused) && tree.parent(focused) == node)
+                }) {
                     layout.focus_ring_color(box_id)
                 } else {
                     None
