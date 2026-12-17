@@ -1,5 +1,4 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
@@ -10,8 +9,7 @@ impl Parser<'_, '_> {
         &mut self,
         comma_positions: Option<PositionScratch>,
         close_paren_position: Option<&mut Position>,
-    ) -> Result<(AstArray<*mut AstExpr>, Location, Location), crate::records::parser::ParseAbort>
-    {
+    ) -> Result<(AstSlice<ExprId>, Location, Location), crate::records::parser::ParseAbort> {
         let current_type = self.lexer.current().r#type;
         nux_luau_common::LUAU_ASSERT!(
             current_type == crate::records::lexeme::Type('(' as i32)
@@ -44,7 +42,7 @@ impl Parser<'_, '_> {
                     *pos = end.begin;
                 }
 
-                let args_array = p.copy_scratch(args);
+                let args_array = p.copy_scratch_exprs(args);
                 (
                     args_array,
                     Location::new(arg_start, arg_end),
@@ -55,15 +53,15 @@ impl Parser<'_, '_> {
                 let expr = self.parse_table_constructor()?;
                 let arg_end = self.lexer.previous_location().end;
 
-                let expr_array = self.copy_slice(&[expr]);
-                (expr_array, Location::new(arg_start, arg_end), unsafe {
-                    (*expr).base.location
-                })
+                let expr_array = self.arena.alloc_expr_slice(&[expr]);
+                let expr_loc = self.arena.expr_location(expr);
+                (expr_array, Location::new(arg_start, arg_end), expr_loc)
             } else {
                 let arg_location = self.lexer.current().location;
                 let expr = self.parse_string()?;
-                let expr_array = self.copy_slice(&[expr]);
-                (expr_array, arg_location, unsafe { (*expr).base.location })
+                let expr_array = self.arena.alloc_expr_slice(&[expr]);
+                let expr_loc = self.arena.expr_location(expr);
+                (expr_array, arg_location, expr_loc)
             },
         )
     }

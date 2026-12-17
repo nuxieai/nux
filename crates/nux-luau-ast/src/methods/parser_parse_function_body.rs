@@ -1,7 +1,6 @@
-use crate::arena::{AstSlice, AttrId, LocalId, TypeId, TypePackId};
+use crate::arena::{AstSlice, AttrId, FuncId, LocalId, TypeId, TypePackId};
 use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_name::AstName;
-use crate::records::ast_node::AstNode;
 use crate::records::binding::Binding;
 use crate::records::function::Function;
 use crate::records::lexeme::{Lexeme, Type};
@@ -24,7 +23,7 @@ impl Parser<'_, '_> {
         attributes: AstSlice<AttrId>,
         is_const: bool,
         cst_attr_lists: Option<ScratchMark<ScratchCstAttrList>>,
-    ) -> Result<(*mut AstExprFunction, LocalId), crate::records::parser::ParseAbort> {
+    ) -> Result<(FuncId, LocalId), crate::records::parser::ParseAbort> {
         let mut start = match_function.location;
         if let Some(first_attr) = self
             .arena
@@ -159,7 +158,7 @@ impl Parser<'_, '_> {
         }
 
         let function_depth = p.function_stack.len();
-        let node = p.alloc(AstExprFunction::new(
+        let func_id = p.arena.alloc_func(AstExprFunction::new(
             Location::new(start.begin, end.end),
             attributes,
             generics,
@@ -178,7 +177,7 @@ impl Parser<'_, '_> {
 
         if let Some(id) = cst_id {
             p.finish_cst_expr_function(
-                node as *mut AstNode,
+                func_id,
                 id,
                 match_function.location.begin,
                 args,
@@ -186,6 +185,6 @@ impl Parser<'_, '_> {
             );
         }
 
-        Ok((node, fun_local))
+        Ok((func_id, fun_local))
     }
 }

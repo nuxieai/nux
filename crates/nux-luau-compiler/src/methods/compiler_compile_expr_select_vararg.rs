@@ -1,15 +1,13 @@
 use crate::records::compiler::Compiler;
+use nux_luau_ast::records::ast_expr::AstExprKind;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
-use nux_luau_ast::records::ast_node::AstNode;
-use nux_luau_ast::rtti;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_expr_select_vararg(
         &mut self,
-        expr: *mut AstExprCall,
+        expr_ref: &AstExprCall,
         target: u8,
         target_count: u8,
         target_top: bool,
@@ -17,15 +15,15 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         regs: u8,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         LUAU_ASSERT!(target_count == 1);
-        let expr_ref = unsafe { &*expr };
         LUAU_ASSERT!(!expr_ref.self_);
-        let [arg, arg_varargs] = *expr_ref.args.as_slice() else {
+        let [arg, arg_varargs] = *self.arena.exprs(expr_ref.args) else {
             LUAU_ASSERT!(false, "select(_, ...) expects 2 arguments");
             return Ok(());
         };
-        LUAU_ASSERT!(
-            !unsafe { rtti::ast_node_as::<AstExprVarargs>(arg_varargs as *mut AstNode) }.is_null()
-        );
+        LUAU_ASSERT!(matches!(
+            self.arena.expr(arg_varargs).map(|n| n.kind),
+            Some(AstExprKind::Varargs(_))
+        ));
 
         let reg = self.get_expr_local_reg(arg);
         let argreg = if reg >= 0 {
@@ -58,7 +56,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         let call_label = self.bytecode.emit_label();
         if !self.bytecode.patch_skip_c(fastcall_label, call_label) {
-            let loc = unsafe { (*expr_ref.func).base.location };
+            let loc = self.arena.expr_location(expr_ref.func);
             return Err(self.abort_compile(
                 loc,
                 core::format_args!("Exceeded jump distance limit; simplify the code to compile"),

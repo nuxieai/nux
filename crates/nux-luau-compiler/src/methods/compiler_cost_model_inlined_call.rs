@@ -5,21 +5,22 @@ use crate::functions::undo_changes_constant_folding::undo_changes_dense_hash_map
 use crate::functions::undo_changes_constant_folding_alt_b::undo_changes_dense_hash_map_ast_local_constant_local_constant_change_log;
 use crate::records::compiler::Compiler;
 use crate::records::constant::{Constant, ConstantData};
+use nux_luau_ast::arena::ExprId;
 use nux_luau_ast::records::ast_expr_call::AstExprCall;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn cost_model_inlined_call(
         &mut self,
-        expr: *mut AstExprCall,
-        func: *mut AstExprFunction,
+        expr_ref: &AstExprCall,
+        func_ref: &AstExprFunction,
     ) -> Result<u64, crate::records::compiler::CompileAbort> {
-        let (func_ref, expr_ref) = unsafe { (&*func, &*expr) };
-        let func_args = self.arena.locals(func_ref.args);
-        let expr_args = expr_ref.args.as_slice();
+        let arena = self.arena;
+        let func_args = arena.locals(func_ref.args);
+        let expr_args = arena.exprs(expr_ref.args);
 
         for (i, &var) in func_args.iter().enumerate() {
-            let arg = expr_args.get(i).copied().unwrap_or(core::ptr::null_mut());
+            let arg = expr_args.get(i).copied().unwrap_or(ExprId::NONE);
 
             if i.saturating_add(1) == expr_args.len()
                 && func_args.len() > expr_args.len()
@@ -32,7 +33,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 continue;
             }
 
-            if arg.is_null() {
+            if arg.is_none() {
                 self.locstants.set(
                     var,
                     Constant {
@@ -51,7 +52,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         self.local_changes.clear();
 
         fold_constants(
-            self.arena,
+            arena,
             &mut self.constants,
             &mut self.variables,
             &mut self.locstants,
@@ -69,7 +70,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         .map_err(|e| self.abort_with_error(e))?;
 
         let cost = model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant(
-            self.arena,
+            arena,
             func_ref.body,
             func_args,
             &self.builtins,

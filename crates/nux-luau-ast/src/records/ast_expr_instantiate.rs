@@ -1,15 +1,8 @@
-use crate::arena::AstSlice;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::ast_type_or_pack::AstTypeOrPack;
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstExprInstantiate {
-    pub base: AstExpr,
-    pub expr: *mut AstExpr,
+    pub expr: ExprId,
     pub type_arguments: AstSlice<AstTypeOrPack>,
-}
-
-impl crate::rtti::AstNodeClass for AstExprInstantiate {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstExprInstantiate");
 }

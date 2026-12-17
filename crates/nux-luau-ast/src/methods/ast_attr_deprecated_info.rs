@@ -1,36 +1,30 @@
 //! `AstAttr::deprecatedInfo` (`Ast/src/Ast.cpp`).
 //!
 //! When the attribute is `@deprecated` and its first arg is a table literal,
-//! pulls the `use`/`reason` string fields out of that table. `value` is a byte
-//! array stored as `AstArray<char>`, so each string is rebuilt from the scalars'
-//! low bytes.
+//! pulls the `use`/`reason` string fields out of that table.
 
 use alloc::string::String;
 
+use crate::arena::AstArena;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
-use crate::records::ast_expr_constant_string::AstExprConstantString;
+use crate::records::ast_expr::AstExprKind;
 use crate::records::ast_expr_table::AstExprTable;
-use crate::records::ast_node::AstNode;
 use crate::records::deprecated_info::DeprecatedInfo;
 
 impl AstAttr {
-    pub fn deprecated_info(&self) -> DeprecatedInfo {
+    pub fn deprecated_info(&self, arena: &AstArena) -> DeprecatedInfo {
         let mut info = DeprecatedInfo {
             deprecated: self.r#type == AstAttrType::Deprecated,
             ..Default::default()
         };
 
         if info.deprecated && !self.args.is_empty() {
-            let Some(&arg0) = self.args.as_slice().first() else {
+            let Some(&arg0) = arena.exprs(self.args).first() else {
                 return DeprecatedInfo::default();
             };
-            if !arg0.is_null()
-                && crate::rtti::ast_node_is::<AstExprTable>(unsafe { &*(arg0 as *mut AstNode) })
-            {
-                let table =
-                    unsafe { &*crate::rtti::ast_node_as::<AstExprTable>(arg0 as *mut AstNode) };
-                info.use_ = string_field(table, b"use\0");
-                info.reason = string_field(table, b"reason\0");
+            if let Some(AstExprKind::Table(table)) = arena.expr(arg0).map(|node| node.kind) {
+                info.use_ = string_field(arena, &table, b"use");
+                info.reason = string_field(arena, &table, b"reason");
             }
         }
 
@@ -39,20 +33,11 @@ impl AstAttr {
 }
 
 /// Looks up `key` in the table and, when its value is a string literal, returns
-/// it as a `String` (rebuilt from the byte-valued `char` array).
-fn string_field(table: &AstExprTable, key: &[u8]) -> Option<String> {
-    let value = table.get_record(key.as_ptr() as *const core::ffi::c_char)?;
-    if value.is_null()
-        || !crate::rtti::ast_node_is::<AstExprConstantString>(unsafe { &*(value as *mut AstNode) })
-    {
+/// it as a `String`.
+fn string_field(arena: &AstArena, table: &AstExprTable, key: &[u8]) -> Option<String> {
+    let value = table.get_record(arena, key)?;
+    let AstExprKind::ConstantString(s) = arena.expr(value)?.kind else {
         return None;
-    }
-    let s = unsafe { &*crate::rtti::ast_node_as::<AstExprConstantString>(value as *mut AstNode) };
-    Some(
-        s.value
-            .as_slice()
-            .iter()
-            .map(|&c| c as u8 as char)
-            .collect(),
-    )
+    };
+    Some(arena.bytes(s.value).iter().map(|&b| b as char).collect())
 }

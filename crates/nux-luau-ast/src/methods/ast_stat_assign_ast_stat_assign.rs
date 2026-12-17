@@ -1,17 +1,16 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::ast_stat_assign::AstStatAssign;
 
 impl AstStatAssign {
-    pub fn new(vars: AstArray<*mut AstExpr>, values: AstArray<*mut AstExpr>) -> Self {
+    pub const fn new(vars: AstSlice<ExprId>, values: AstSlice<ExprId>) -> Self {
         Self { vars, values }
     }
 }
 
 #[allow(non_snake_case)]
-pub fn ast_stat_assign_ast_stat_assign(
-    vars: AstArray<*mut AstExpr>,
-    values: AstArray<*mut AstExpr>,
+pub const fn ast_stat_assign_ast_stat_assign(
+    vars: AstSlice<ExprId>,
+    values: AstSlice<ExprId>,
 ) -> AstStatAssign {
     AstStatAssign::new(vars, values)
 }

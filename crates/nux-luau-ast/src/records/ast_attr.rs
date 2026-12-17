@@ -7,8 +7,7 @@
 //! in their owner's record file). `DeprecatedInfo` is its own already-translated
 //! record; the `deprecatedInfo()`/`visit`/`as_attr` methods are separate items.
 
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::ast_name::AstName;
 use crate::records::ast_node::AstNode;
 
@@ -27,6 +26,6 @@ pub enum AstAttrType {
 pub struct AstAttr {
     pub base: AstNode,
     pub r#type: AstAttrType,
-    pub args: AstArray<*mut AstExpr>,
+    pub args: AstSlice<ExprId>,
     pub name: AstName,
 }

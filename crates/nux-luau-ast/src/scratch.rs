@@ -1,8 +1,9 @@
-use crate::arena::{AstSlice, AttrId, GenericTypeId, GenericTypePackId, LocalId, StatId, TypeId};
+use crate::arena::{
+    AstSlice, AttrId, ExprId, GenericTypeId, GenericTypePackId, LocalId, StatId, TypeId,
+};
 use crate::cst::{CstAttrList, CstExprTableItem, CstTypeTableItem};
 use crate::records::ast_array::AstArray;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;
-use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_table;
 use crate::records::ast_table_prop::AstTableProp;
 use crate::records::ast_type_or_pack::AstTypeOrPack;
@@ -46,10 +47,10 @@ macro_rules! define_scratch_slot {
 
 define_scratch_slot!(ScratchAttr, scratch_attr, AttrId);
 define_scratch_slot!(ScratchStat, scratch_stat, StatId);
-define_scratch_slot!(ScratchString, scratch_string, AstArray<core::ffi::c_char>);
+define_scratch_slot!(ScratchString, scratch_string, AstSlice<u8>);
 define_scratch_slot!(ScratchString2, scratch_string_2, Box<[u8]>);
-define_scratch_slot!(ScratchExpr, scratch_expr, *mut AstExpr);
-define_scratch_slot!(ScratchExprAux, scratch_expr_aux, *mut AstExpr);
+define_scratch_slot!(ScratchExpr, scratch_expr, ExprId);
+define_scratch_slot!(ScratchExprAux, scratch_expr_aux, ExprId);
 define_scratch_slot!(ScratchBinding, scratch_binding, Binding);
 define_scratch_slot!(ScratchLocal, scratch_local, LocalId);
 define_scratch_slot!(
@@ -573,6 +574,42 @@ impl<'src, 'names> Parser<'src, 'names> {
         self.arena.alloc_class_member_slice(data)
     }
 
+    #[inline(never)]
+    pub(crate) fn copy_scratch_exprs(
+        &mut self,
+        mark: ScratchMark<ScratchExpr>,
+    ) -> AstSlice<ExprId> {
+        let data = self.scratch_expr.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_expr_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_exprs_aux(
+        &mut self,
+        mark: ScratchMark<ScratchExprAux>,
+    ) -> AstSlice<ExprId> {
+        let data = self.scratch_expr_aux.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_expr_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_items(
+        &mut self,
+        mark: ScratchMark<ScratchItem>,
+    ) -> AstSlice<ast_expr_table::Item> {
+        let data = self.scratch_item.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_table_item_slice(data)
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_scratch_strings(
+        &mut self,
+        mark: ScratchMark<ScratchString>,
+    ) -> AstSlice<AstSlice<u8>> {
+        let data = self.scratch_string.get(mark.start..).unwrap_or(&[]);
+        self.arena.alloc_string_slice(data)
+    }
+
     #[inline]
     pub(crate) fn copy_scratch_range<S: ScratchSlot>(
         &mut self,
@@ -630,7 +667,7 @@ impl<'src, 'names> Parser<'src, 'names> {
     }
 
     #[inline]
-    pub(crate) fn push_expr_scratch(&mut self, slot: ExprScratch, expr: *mut AstExpr) {
+    pub(crate) fn push_expr_scratch(&mut self, slot: ExprScratch, expr: ExprId) {
         match slot {
             ExprScratch::Primary => self.scratch_expr.push(expr),
             ExprScratch::Aux => self.scratch_expr_aux.push(expr),

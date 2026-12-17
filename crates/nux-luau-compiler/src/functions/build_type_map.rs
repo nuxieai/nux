@@ -1,8 +1,5 @@
 use alloc::vec::Vec;
-use nux_luau_ast::arena::{AstArena, BlockId, LocalId};
-use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_expr_function::AstExprFunction;
+use nux_luau_ast::arena::{AstArena, BlockId, ExprId, FuncId, LocalId};
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
@@ -18,14 +15,14 @@ use crate::type_aliases::library_member_type_callback::LibraryMemberTypeCallback
 #[allow(clippy::too_many_arguments)]
 pub fn build_type_map(
     arena: &AstArena,
-    function_types: &mut DenseHashMap<*mut AstExprFunction, Vec<u8>>,
+    function_types: &mut DenseHashMap<FuncId, Vec<u8>>,
     local_types: &mut DenseHashMap<LocalId, LuauBytecodeType>,
-    expr_types: &mut DenseHashMap<*mut AstExpr, LuauBytecodeType>,
+    expr_types: &mut DenseHashMap<ExprId, LuauBytecodeType>,
     root: BlockId,
     host_vector_type: HostVectorType,
     userdata_types: &DenseHashMap<AstName, u8>,
     builtin_types: &BuiltinAstTypes,
-    builtin_calls: &DenseHashMap<*mut AstExprCall, i32>,
+    builtin_calls: &DenseHashMap<ExprId, i32>,
     globals: &DenseHashMap<AstName, Global>,
     names: &AstNameTable,
     library_member_type_cb: LibraryMemberTypeCallback,

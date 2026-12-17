@@ -1,12 +1,6 @@
-use crate::records::ast_expr::AstExpr;
+use crate::arena::ExprId;
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstExprGroup {
-    pub base: AstExpr,
-    pub expr: *mut AstExpr,
-}
-
-impl crate::rtti::AstNodeClass for AstExprGroup {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstExprGroup");
+    pub expr: ExprId,
 }

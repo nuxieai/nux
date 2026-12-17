@@ -1,8 +1,7 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AstStatAssign {
-    pub vars: AstArray<*mut AstExpr>,
-    pub values: AstArray<*mut AstExpr>,
+    pub vars: AstSlice<ExprId>,
+    pub values: AstSlice<ExprId>,
 }

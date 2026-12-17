@@ -1,5 +1,4 @@
-use crate::arena::{AstSlice, LocalId};
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId, LocalId};
 use crate::records::ast_stat_class::AstStatClass;
 use crate::type_aliases::ast_class_member::AstClassMember;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
@@ -7,7 +6,7 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 impl AstStatClass {
     pub fn new(
         name: LocalId,
-        super_: *mut AstExpr,
+        super_: ExprId,
         members: AstSlice<AstClassMember>,
         exported: bool,
     ) -> Self {
@@ -21,10 +20,10 @@ impl AstStatClass {
     }
 }
 
-#[export_name = "luaur_ast_stat_class_ast_stat_class"]
-pub extern "C" fn ast_stat_class_ast_stat_class(
+#[allow(non_snake_case)]
+pub fn ast_stat_class_ast_stat_class(
     name: LocalId,
-    super_: *mut AstExpr,
+    super_: ExprId,
     members: AstSlice<AstClassMember>,
     exported: bool,
 ) -> AstStatClass {

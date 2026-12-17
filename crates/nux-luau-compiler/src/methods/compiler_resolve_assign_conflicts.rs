@@ -1,8 +1,7 @@
 use crate::enums::kind::Kind;
 use crate::records::assignment::Assignment;
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_array::AstArray;
-use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::arena::{AstSlice, ExprId};
 use nux_luau_ast::records::location::Location;
 use nux_luau_ast::visit::ast_expr_visit;
 
@@ -26,19 +25,17 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         &mut self,
         location: Location,
         vars: &mut [Assignment],
-        values: &AstArray<*mut AstExpr>,
+        values: AstSlice<ExprId>,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         let arena = self.arena;
-        let values_slice = values.as_slice();
+        let values_slice = arena.exprs(values);
         let mut visitor = self.visitor_visitor();
 
         for (i, var) in vars.iter().enumerate() {
             let li = &var.lvalue;
             if li.kind == Kind::Kind_Local {
                 if let Some(&val) = values_slice.get(i) {
-                    unsafe {
-                        ast_expr_visit(arena, val, &mut visitor);
-                    }
+                    ast_expr_visit(arena, val, &mut visitor);
                 }
                 set_reg_bit(&mut visitor.assigned, li.reg);
             }
@@ -47,17 +44,13 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         for (i, var) in vars.iter().enumerate() {
             if var.lvalue.kind != Kind::Kind_Local {
                 if let Some(&val) = values_slice.get(i) {
-                    unsafe {
-                        ast_expr_visit(arena, val, &mut visitor);
-                    }
+                    ast_expr_visit(arena, val, &mut visitor);
                 }
             }
         }
 
         for &val in values_slice.get(vars.len()..).unwrap_or(&[]) {
-            unsafe {
-                ast_expr_visit(arena, val, &mut visitor);
-            }
+            ast_expr_visit(arena, val, &mut visitor);
         }
 
         for var in vars.iter() {

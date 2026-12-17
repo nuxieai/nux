@@ -1,23 +1,15 @@
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstArena, AstSlice, ExprId};
 use crate::records::location::Location;
 
 #[allow(non_snake_case)]
-pub fn get_location<T>(array: AstArray<*mut T>) -> Location
-where
-    T: AsRef<crate::records::ast_node::AstNode>,
-{
-    if array.size == 0 {
+pub fn get_location(arena: &AstArena, array: AstSlice<ExprId>) -> Location {
+    let items = arena.exprs(array);
+    let (Some(&first), Some(&last)) = (items.first(), items.last()) else {
         return Location::default();
-    }
-
-    unsafe {
-        let first = *array.data;
-        let last = *array.data.add(array.size.saturating_sub(1));
-
-        Location {
-            begin: (*first).as_ref().location.begin,
-            end: (*last).as_ref().location.end,
-        }
+    };
+    Location {
+        begin: arena.expr_location(first).begin,
+        end: arena.expr_location(last).end,
     }
 }
 

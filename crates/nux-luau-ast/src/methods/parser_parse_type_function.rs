@@ -44,7 +44,7 @@ impl Parser<'_, '_> {
 
         let has_errors = self.parse_errors.len() > errors_at_start;
 
-        let body_end = unsafe { (*body).base.base.location.end };
+        let body_end = self.arena.func_location(body).end;
         let node = self.arena.alloc_stat_type_function(
             Location::new(start.begin, body_end),
             fn_name.name,

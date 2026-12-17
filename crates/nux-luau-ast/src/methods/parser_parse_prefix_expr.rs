@@ -1,7 +1,5 @@
+use crate::arena::ExprId;
 use crate::enums::type_lexer::Type;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_group::AstExprGroup;
-use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
 use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::{ParseAbort, Parser};
@@ -9,11 +7,7 @@ use crate::records::position::Position;
 
 impl Parser<'_, '_> {
     #[inline(never)]
-    fn finish_prefix_group(
-        &mut self,
-        start: Position,
-        expr: *mut AstExpr,
-    ) -> Result<*mut AstExpr, ParseAbort> {
+    fn finish_prefix_group(&mut self, start: Position, expr: ExprId) -> Result<ExprId, ParseAbort> {
         let mut end = self.lexer.current().location.end;
         let mut close_paren_found = false;
 
@@ -34,7 +28,7 @@ impl Parser<'_, '_> {
             self.next_lexeme();
         }
 
-        let expr_group = self.alloc(AstExprGroup::new(Location::new(start, end), expr));
+        let expr_group = self.arena.alloc_expr_group(Location::new(start, end), expr);
 
         if self.options.store_cst_data {
             let close_pos = if close_paren_found {
@@ -42,13 +36,13 @@ impl Parser<'_, '_> {
             } else {
                 Position::missing()
             };
-            self.record_cst_expr_group(expr_group as *mut AstNode, close_pos);
+            self.record_cst_expr_group(expr_group, close_pos);
         }
 
-        Ok(expr_group as *mut AstExpr)
+        Ok(expr_group)
     }
 
-    pub fn parse_prefix_expr(&mut self) -> Result<*mut AstExpr, ParseAbort> {
+    pub fn parse_prefix_expr(&mut self) -> Result<ExprId, ParseAbort> {
         if self.lexer.current().r#type == Type('(' as i32) {
             let start = self.lexer.current().location.begin;
             self.next_lexeme();

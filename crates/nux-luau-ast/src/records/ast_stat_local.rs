@@ -1,12 +1,10 @@
-use crate::arena::{AstSlice, LocalId};
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId, LocalId};
 use crate::records::location::Location;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AstStatLocal {
     pub vars: AstSlice<LocalId>,
-    pub values: AstArray<*mut AstExpr>,
+    pub values: AstSlice<ExprId>,
     pub is_const: bool,
     pub is_exported: bool,
     pub keyword_location: Option<Location>,

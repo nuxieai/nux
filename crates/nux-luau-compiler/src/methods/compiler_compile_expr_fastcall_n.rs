@@ -7,7 +7,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
     #[allow(clippy::too_many_arguments)]
     pub fn compile_expr_fastcall_n(
         &mut self,
-        expr: *mut AstExprCall,
+        expr_ref: &AstExprCall,
         target: u8,
         target_count: u8,
         target_top: bool,
@@ -16,8 +16,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         bfid: i32,
         bf_k: i32,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let expr_ref = unsafe { &*expr };
-        let call_args = expr_ref.args.as_slice();
+        let call_args = self.arena.exprs(expr_ref.args);
         LUAU_ASSERT!(!expr_ref.self_);
         LUAU_ASSERT!(!call_args.is_empty());
         LUAU_ASSERT!(call_args.len() <= 3);
@@ -48,7 +47,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             if i > 0 && opc == LuauOpcode::LOP_FASTCALL2K {
                 let cid = self.get_constant_index(arg_expr)?;
                 if cid < 0 {
-                    let location = unsafe { (*arg_expr).base.location };
+                    let location = self.arena.expr_location(arg_expr);
                     return Err(self.abort_compile(
                         location,
                         core::format_args!("Exceeded constant limit; simplify the code to compile"),
@@ -92,7 +91,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let call_label = self.bytecode.emit_label();
 
         if !self.bytecode.patch_skip_c(fastcall_label, call_label) {
-            let location = unsafe { (*expr_ref.func).base.location };
+            let location = self.arena.expr_location(expr_ref.func);
             return Err(self.abort_compile(
                 location,
                 core::format_args!("Exceeded jump distance limit; simplify the code to compile"),

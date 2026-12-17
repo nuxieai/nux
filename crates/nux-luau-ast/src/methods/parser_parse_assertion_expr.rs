@@ -1,6 +1,4 @@
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_type_assertion::AstExprTypeAssertion;
-use crate::records::ast_node::AstNode;
+use crate::arena::ExprId;
 use crate::records::location::Location;
 use crate::records::parser::{ParseAbort, Parser};
 use crate::records::position::Position;
@@ -10,27 +8,25 @@ impl Parser<'_, '_> {
     fn parse_assertion_expr_tail(
         &mut self,
         start: Position,
-        expr: *mut AstExpr,
-    ) -> Result<*mut AstExpr, ParseAbort> {
+        expr: ExprId,
+    ) -> Result<ExprId, ParseAbort> {
         let op_position = self.lexer.current().location.begin;
         self.next_lexeme();
         let annotation = self.parse_type_bool(false)?;
 
         let ann_end = self.arena.type_location(annotation).end;
-        let node = self.alloc(AstExprTypeAssertion::new(
-            Location::new(start, ann_end),
-            expr,
-            annotation,
-        ));
+        let node =
+            self.arena
+                .alloc_expr_type_assertion(Location::new(start, ann_end), expr, annotation);
 
         if self.options.store_cst_data {
-            self.record_cst_expr_type_assertion(node as *mut AstNode, op_position);
+            self.record_cst_expr_type_assertion(node, op_position);
         }
 
-        Ok(node as *mut AstExpr)
+        Ok(node)
     }
 
-    pub fn parse_assertion_expr(&mut self) -> Result<*mut AstExpr, ParseAbort> {
+    pub fn parse_assertion_expr(&mut self) -> Result<ExprId, ParseAbort> {
         let start = self.lexer.current().location.begin;
         let expr = self.parse_simple_expr()?;
 

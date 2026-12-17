@@ -1,18 +1,14 @@
 //! Strongly typed AST visitor trait (`Ast/include/Luau/Ast.h`).
 //!
-//! Each concrete node method receives a typed `&AstX` reference and delegates
-//! up the C++ inheritance hierarchy (`visit_expr_* -> visit_expr -> visit_node`,
-//! `visit_stat_* -> visit_stat`, `visit_type_* -> visit_type`,
-//! `visit_type_pack_* -> visit_type_pack`, and
+//! Each concrete node method receives a typed reference (plus arena handle IDs
+//! for expressions and functions) and delegates up the Luau AST hierarchy
+//! (`visit_expr_* -> visit_expr`, `visit_stat_* -> visit_stat`,
+//! `visit_type_* -> visit_type`, `visit_type_pack_* -> visit_type_pack`, and
 //! `visit_attr`/`visit_generic_type`/`visit_generic_type_pack` -> `visit_node`).
-//!
-//! Base fallback hooks (`visit_node`, `visit_expr`, `visit_stat`, `visit_type`,
-//! `visit_type_pack`) receive a reference to the shared base subobject only
-//! (`&node.base`); visitors that inspect concrete node fields must override the
-//! corresponding typed `visit_*` hooks rather than downcasting a base reference.
 
+use crate::arena::{ExprId, FuncId};
 use crate::records::ast_attr::AstAttr;
-use crate::records::ast_expr::AstExpr;
+use crate::records::ast_expr::AstExprNode;
 use crate::records::ast_expr_binary::AstExprBinary;
 use crate::records::ast_expr_call::AstExprCall;
 use crate::records::ast_expr_constant_bool::AstExprConstantBool;
@@ -94,92 +90,158 @@ pub trait AstVisitor {
         self.visit_node(&node.base)
     }
 
-    fn visit_expr(&mut self, node: &AstExpr) -> bool {
-        self.visit_node(&node.base)
+    fn visit_expr(&mut self, _id: ExprId, _node: &AstExprNode) -> bool {
+        true
     }
 
-    fn visit_expr_group(&mut self, node: &AstExprGroup) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_group(&mut self, id: ExprId, node: &AstExprNode, _expr: &AstExprGroup) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_constant_nil(&mut self, node: &AstExprConstantNil) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_constant_nil(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprConstantNil,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_constant_bool(&mut self, node: &AstExprConstantBool) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_constant_bool(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprConstantBool,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_constant_number(&mut self, node: &AstExprConstantNumber) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_constant_number(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprConstantNumber,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_constant_integer(&mut self, node: &AstExprConstantInteger) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_constant_integer(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprConstantInteger,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_constant_string(&mut self, node: &AstExprConstantString) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_constant_string(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprConstantString,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_local(&mut self, node: &AstExprLocal) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_local(&mut self, id: ExprId, node: &AstExprNode, _expr: &AstExprLocal) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_global(&mut self, node: &AstExprGlobal) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_global(&mut self, id: ExprId, node: &AstExprNode, _expr: &AstExprGlobal) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_varargs(&mut self, node: &AstExprVarargs) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_varargs(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprVarargs,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_call(&mut self, node: &AstExprCall) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_call(&mut self, id: ExprId, node: &AstExprNode, _expr: &AstExprCall) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_index_name(&mut self, node: &AstExprIndexName) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_index_name(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprIndexName,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_index_expr(&mut self, node: &AstExprIndexExpr) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_index_expr(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprIndexExpr,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_function(&mut self, node: &AstExprFunction) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_function(
+        &mut self,
+        id: ExprId,
+        _func_id: FuncId,
+        node: &AstExprNode,
+        _func: &AstExprFunction,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_table(&mut self, node: &AstExprTable) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_table(&mut self, id: ExprId, node: &AstExprNode, _expr: &AstExprTable) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_unary(&mut self, node: &AstExprUnary) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_unary(&mut self, id: ExprId, node: &AstExprNode, _expr: &AstExprUnary) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_binary(&mut self, node: &AstExprBinary) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_binary(&mut self, id: ExprId, node: &AstExprNode, _expr: &AstExprBinary) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_type_assertion(&mut self, node: &AstExprTypeAssertion) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_type_assertion(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprTypeAssertion,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_if_else(&mut self, node: &AstExprIfElse) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_if_else(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprIfElse,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_interp_string(&mut self, node: &AstExprInterpString) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_interp_string(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprInterpString,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_instantiate(&mut self, node: &AstExprInstantiate) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_instantiate(
+        &mut self,
+        id: ExprId,
+        node: &AstExprNode,
+        _expr: &AstExprInstantiate,
+    ) -> bool {
+        self.visit_expr(id, node)
     }
 
-    fn visit_expr_error(&mut self, node: &AstExprError) -> bool {
-        self.visit_expr(&node.base)
+    fn visit_expr_error(&mut self, id: ExprId, node: &AstExprNode, _expr: &AstExprError) -> bool {
+        self.visit_expr(id, node)
     }
 
     fn visit_stat(&mut self, _node: &AstStatNode) -> bool {

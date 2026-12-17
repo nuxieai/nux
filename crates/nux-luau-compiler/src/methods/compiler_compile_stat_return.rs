@@ -9,7 +9,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         location: Location,
         stat_ref: &AstStatReturn,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let list = stat_ref.list.as_slice();
+        let list = self.arena.exprs(stat_ref.list);
         if list.len() >= 255 {
             return Err(self.abort_compile(
                 location,

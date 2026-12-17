@@ -14,7 +14,7 @@ use crate::records::compile_options::{
 use crate::records::compiler::Compiler;
 use crate::records::fenv_visitor::FenvVisitor;
 use crate::records::function_visitor::FunctionVisitor;
-use nux_luau_ast::arena::{AstSlice, LocalId, TypePackId};
+use nux_luau_ast::arena::{AstSlice, FuncId, LocalId, TypePackId};
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
@@ -102,7 +102,7 @@ fn compile_or_throw_inner(
     let root = parse_result.root;
     let arena = &parse_result.arena;
 
-    let mut functions = Vec::<*mut AstExprFunction>::new();
+    let mut functions = Vec::<FuncId>::new();
     let root_location = {
         let mut function_visitor = FunctionVisitor::new(arena, &mut functions);
         nux_luau_ast::visit::ast_stat_block_visit(arena, root, &mut function_visitor);
@@ -254,10 +254,13 @@ fn compile_or_throw_inner(
         );
     }
 
-    for expr in functions {
+    for func_id in functions {
+        let Some(func) = arena.func(func_id) else {
+            continue;
+        };
         let mut protoflags = 0u8;
         compiler
-            .compile_function(expr, &mut protoflags)
+            .compile_function(func_id, func, &mut protoflags)
             .map_err(|_| compiler.take_error())?;
 
         if (protoflags & LuauProtoFlag::LPF_NATIVE_FUNCTION as u8) != 0
@@ -267,7 +270,7 @@ fn compile_or_throw_inner(
         }
     }
 
-    let mut main = AstExprFunction::new(
+    let main = AstExprFunction::new(
         root_location,
         AstSlice::EMPTY,
         AstSlice::EMPTY,
@@ -285,11 +288,10 @@ fn compile_or_throw_inner(
     );
 
     let mainid = compiler
-        .compile_function(&mut main, &mut main_flags)
+        .compile_function(FuncId::SYNTHETIC_MAIN, &main, &mut main_flags)
         .map_err(|_| compiler.take_error())?;
 
-    let main_ptr = &mut main as *mut AstExprFunction;
-    let mainf = compiler.functions.find(&main_ptr);
+    let mainf = compiler.functions.find(&FuncId::SYNTHETIC_MAIN);
     LUAU_ASSERT!(mainf.is_some_and(|f| f.upvals.is_empty()));
 
     compiler.bytecode.set_main_function(mainid);

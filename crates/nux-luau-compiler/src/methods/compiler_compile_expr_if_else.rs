@@ -1,18 +1,17 @@
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_expr::AstExpr;
+use alloc::vec::Vec;
 use nux_luau_ast::records::ast_expr_if_else::AstExprIfElse;
-use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_expr_if_else(
         &mut self,
-        expr: *mut AstExprIfElse,
+        location: Location,
+        expr_ref: &AstExprIfElse,
         target: u8,
         target_temp: bool,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let expr_ref = unsafe { &*expr };
-
         if self.is_constant(expr_ref.condition) {
             if self.is_constant_true(expr_ref.condition) {
                 self.compile_expr(expr_ref.true_expr, target, target_temp)?;
@@ -45,12 +44,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
 
             let mut else_jump = Vec::new();
-            self.compile_condition_value(
-                expr_ref.condition,
-                core::ptr::null(),
-                &mut else_jump,
-                false,
-            )?;
+            self.compile_condition_value(expr_ref.condition, None, &mut else_jump, false)?;
             self.compile_expr(expr_ref.true_expr, target, target_temp)?;
 
             let then_label = self.bytecode.emit_label();
@@ -60,8 +54,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             self.compile_expr(expr_ref.false_expr, target, target_temp)?;
             let end_label = self.bytecode.emit_label();
 
-            self.patch_jumps(expr as *mut AstNode, &else_jump, else_label)?;
-            self.patch_jump(expr as *mut AstNode, then_label, end_label)?;
+            self.patch_jumps_loc(location, &else_jump, else_label)?;
+            self.patch_jump_loc(location, then_label, end_label)?;
         }
 
         Ok(())

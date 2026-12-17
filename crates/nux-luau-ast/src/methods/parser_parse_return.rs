@@ -24,10 +24,10 @@ impl Parser<'_, '_> {
 
         let end = match p.scratch_last(list).copied() {
             None => start,
-            Some(last) => unsafe { (*last).base.location },
+            Some(last) => p.arena.expr_location(last),
         };
 
-        let list_array = p.copy_scratch(list);
+        let list_array = p.copy_scratch_exprs(list);
         let location = Location::new(start.begin, end.end);
         let node = p.arena.alloc_stat_return(location, list_array);
 

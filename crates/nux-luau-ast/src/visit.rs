@@ -1,46 +1,15 @@
-//! AST visitor dispatch — the faithful Rust form of Luau's virtual
-//! `AstNode::visit(AstVisitor*)` traversal (`Ast/src/Ast.cpp`).
-//!
-//! In C++ each concrete node overrides `visit(AstVisitor*)`: it calls the typed
-//! `visitor->visit(this)` (compile-time overload on `this`'s static type) and,
-//! if that returns `true`, recurses into its children with `child->visit(v)` —
-//! a *virtual* call dispatched on the child's dynamic type.
-//!
-//! Rust has no vtable here (legacy expression nodes are thin `*mut AstExpr`
-//! while migrated nodes live in [`AstArena`]), so the per-node override becomes
-//! `impl AstVisitable for X` for legacy nodes, and exhaustive matches over
-//! arena-backed enums (`ast_stat_visit`, `ast_stat_block_visit`,
-//! `ast_type_visit`, `ast_type_pack_visit`).
+//! Safe AST visitor dispatch — exhaustive arena-backed traversal matching
+//! Luau's `AstNode::visit(AstVisitor*)` (`Ast/src/Ast.cpp`).
 
 use crate::arena::{
-    AstArena, AttrId, BlockId, GenericTypeId, GenericTypePackId, StatId, TypeId, TypePackId,
+    AstArena, AttrId, BlockId, ExprId, FuncId, GenericTypeId, GenericTypePackId, StatId, TypeId,
+    TypePackId,
 };
 use crate::functions::visit_type_or_pack_array::visit_type_or_pack_array;
 use crate::records::ast_attr::AstAttr;
 use crate::records::ast_class_method::AstClassMethod;
 use crate::records::ast_class_property::AstClassProperty;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_binary::AstExprBinary;
-use crate::records::ast_expr_call::AstExprCall;
-use crate::records::ast_expr_constant_bool::AstExprConstantBool;
-use crate::records::ast_expr_constant_integer::AstExprConstantInteger;
-use crate::records::ast_expr_constant_nil::AstExprConstantNil;
-use crate::records::ast_expr_constant_number::AstExprConstantNumber;
-use crate::records::ast_expr_constant_string::AstExprConstantString;
-use crate::records::ast_expr_error::AstExprError;
-use crate::records::ast_expr_function::AstExprFunction;
-use crate::records::ast_expr_global::AstExprGlobal;
-use crate::records::ast_expr_group::AstExprGroup;
-use crate::records::ast_expr_if_else::AstExprIfElse;
-use crate::records::ast_expr_index_expr::AstExprIndexExpr;
-use crate::records::ast_expr_index_name::AstExprIndexName;
-use crate::records::ast_expr_instantiate::AstExprInstantiate;
-use crate::records::ast_expr_interp_string::AstExprInterpString;
-use crate::records::ast_expr_local::AstExprLocal;
-use crate::records::ast_expr_table::AstExprTable;
-use crate::records::ast_expr_type_assertion::AstExprTypeAssertion;
-use crate::records::ast_expr_unary::AstExprUnary;
-use crate::records::ast_expr_varargs::AstExprVarargs;
+use crate::records::ast_expr::{AstExprKind, AstExprNode};
 use crate::records::ast_generic_type::AstGenericType;
 use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_stat::{AstStatKind, AstStatNode};
@@ -50,9 +19,6 @@ use crate::records::ast_visitor::AstVisitor;
 use nux_luau_common::records::variant::Variant2;
 
 /// Exhaustive block visit dispatch through [`AstArena`].
-///
-/// Callers must pass the [`AstArena`] produced by the same parse (with its
-/// legacy `Allocator` still live while child `*mut AstExpr` fields remain).
 pub fn ast_stat_block_visit(arena: &AstArena, block_id: BlockId, visitor: &mut dyn AstVisitor) {
     let Some(block) = arena.block(block_id) else {
         return;
@@ -98,37 +64,171 @@ pub fn ast_generic_type_pack_visit(
     }
 }
 
-/// C++ `AstX::visit(AstVisitor*)` override. Implemented once per concrete node
-/// by that node's `visit` method item. `&self` is enough — `visit` never mutates
-/// the node (it only feeds `self` to the visitor and recurses).
-///
-/// Callers must pass the [`AstArena`] produced by the same parse as `self`.
+/// Per-node visit helper for standalone arena-stored records (`AstAttr`,
+/// `AstGenericType`, `AstGenericTypePack`).
 pub trait AstVisitable {
     fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor);
 }
 
-/// `expr->visit(visitor)` where `expr` is a base `*mut AstExpr` — dispatch to the
-/// concrete override by RTTI class index.
-///
-/// # Safety
-/// `expr` must be null or point to a live `AstExpr`-prefixed node from the same
-/// parse as `arena`, and that parse's legacy `Allocator` must remain live.
-pub unsafe fn ast_expr_visit(
+fn ast_func_visit_inner(
     arena: &AstArena,
-    expr: *mut crate::records::ast_expr::AstExpr,
+    expr_id: ExprId,
+    func_id: FuncId,
+    node: &AstExprNode,
     visitor: &mut dyn AstVisitor,
 ) {
-    dispatch_node(
-        arena,
-        expr as *mut crate::records::ast_node::AstNode,
-        visitor,
-    );
+    let Some(func) = arena.func(func_id) else {
+        return;
+    };
+    if visitor.visit_expr_function(expr_id, func_id, node, func) {
+        for &arg_id in arena.locals(func.args) {
+            if let Some(arg) = arena.local(arg_id) {
+                if arg.annotation.is_some() {
+                    ast_type_visit(arena, arg.annotation, visitor);
+                }
+            }
+        }
+
+        if func.vararg_annotation.is_some() {
+            ast_type_pack_visit(arena, func.vararg_annotation, visitor);
+        }
+
+        if func.return_annotation.is_some() {
+            ast_type_pack_visit(arena, func.return_annotation, visitor);
+        }
+
+        ast_stat_block_visit(arena, func.body, visitor);
+    }
 }
 
-/// Exhaustive statement visit dispatch through [`AstArena`].
-///
-/// Callers must pass the [`AstArena`] produced by the same parse (with its
-/// legacy `Allocator` still live while child `*mut AstExpr` fields remain).
+/// Safe exhaustive function visit dispatch through [`AstArena`].
+pub fn ast_func_visit(arena: &AstArena, func_id: FuncId, visitor: &mut dyn AstVisitor) {
+    let Some(func) = arena.func(func_id) else {
+        return;
+    };
+    let node = AstExprNode::new(func.location, AstExprKind::Function(func_id));
+    ast_func_visit_inner(arena, ExprId::NONE, func_id, &node, visitor);
+}
+
+/// Safe exhaustive expression visit dispatch through [`AstArena`].
+pub fn ast_expr_visit(arena: &AstArena, expr: ExprId, visitor: &mut dyn AstVisitor) {
+    let Some(node) = arena.expr(expr) else {
+        return;
+    };
+    match &node.kind {
+        AstExprKind::Group(group) => {
+            if visitor.visit_expr_group(expr, node, group) {
+                ast_expr_visit(arena, group.expr, visitor);
+            }
+        }
+        AstExprKind::ConstantNil(val) => {
+            visitor.visit_expr_constant_nil(expr, node, val);
+        }
+        AstExprKind::ConstantBool(val) => {
+            visitor.visit_expr_constant_bool(expr, node, val);
+        }
+        AstExprKind::ConstantNumber(val) => {
+            visitor.visit_expr_constant_number(expr, node, val);
+        }
+        AstExprKind::ConstantInteger(val) => {
+            visitor.visit_expr_constant_integer(expr, node, val);
+        }
+        AstExprKind::ConstantString(val) => {
+            visitor.visit_expr_constant_string(expr, node, val);
+        }
+        AstExprKind::Local(local) => {
+            visitor.visit_expr_local(expr, node, local);
+        }
+        AstExprKind::Global(global) => {
+            visitor.visit_expr_global(expr, node, global);
+        }
+        AstExprKind::Varargs(varargs) => {
+            visitor.visit_expr_varargs(expr, node, varargs);
+        }
+        AstExprKind::Call(call_id) => {
+            if let Some(call) = arena.expr_call(*call_id) {
+                if visitor.visit_expr_call(expr, node, call) {
+                    ast_expr_visit(arena, call.func, visitor);
+                    for &arg in arena.exprs(call.args) {
+                        ast_expr_visit(arena, arg, visitor);
+                    }
+                }
+            }
+        }
+        AstExprKind::IndexName(idx_id) => {
+            if let Some(idx) = arena.expr_index_name(*idx_id) {
+                if visitor.visit_expr_index_name(expr, node, idx) {
+                    ast_expr_visit(arena, idx.expr, visitor);
+                }
+            }
+        }
+        AstExprKind::IndexExpr(idx) => {
+            if visitor.visit_expr_index_expr(expr, node, idx) {
+                ast_expr_visit(arena, idx.expr, visitor);
+                ast_expr_visit(arena, idx.index, visitor);
+            }
+        }
+        AstExprKind::Function(func_id) => {
+            ast_func_visit_inner(arena, expr, *func_id, node, visitor);
+        }
+        AstExprKind::Table(table) => {
+            if visitor.visit_expr_table(expr, node, table) {
+                for item in arena.table_items(table.items) {
+                    if item.key.is_some() {
+                        ast_expr_visit(arena, item.key, visitor);
+                    }
+                    ast_expr_visit(arena, item.value, visitor);
+                }
+            }
+        }
+        AstExprKind::Unary(unary) => {
+            if visitor.visit_expr_unary(expr, node, unary) {
+                ast_expr_visit(arena, unary.expr, visitor);
+            }
+        }
+        AstExprKind::Binary(binary) => {
+            if visitor.visit_expr_binary(expr, node, binary) {
+                ast_expr_visit(arena, binary.left, visitor);
+                ast_expr_visit(arena, binary.right, visitor);
+            }
+        }
+        AstExprKind::TypeAssertion(assertion) => {
+            if visitor.visit_expr_type_assertion(expr, node, assertion) {
+                ast_expr_visit(arena, assertion.expr, visitor);
+                ast_type_visit(arena, assertion.annotation, visitor);
+            }
+        }
+        AstExprKind::IfElse(if_else) => {
+            if visitor.visit_expr_if_else(expr, node, if_else) {
+                ast_expr_visit(arena, if_else.condition, visitor);
+                ast_expr_visit(arena, if_else.true_expr, visitor);
+                ast_expr_visit(arena, if_else.false_expr, visitor);
+            }
+        }
+        AstExprKind::InterpString(interp) => {
+            if visitor.visit_expr_interp_string(expr, node, interp) {
+                for &inner in arena.exprs(interp.expressions) {
+                    ast_expr_visit(arena, inner, visitor);
+                }
+            }
+        }
+        AstExprKind::Instantiate(inst) => {
+            if visitor.visit_expr_instantiate(expr, node, inst) {
+                ast_expr_visit(arena, inst.expr, visitor);
+                visit_type_or_pack_array(arena, visitor, inst.type_arguments);
+            }
+        }
+        AstExprKind::Error(err) => {
+            if visitor.visit_expr_error(expr, node, err) {
+                for &inner in arena.exprs(err.expressions) {
+                    ast_expr_visit(arena, inner, visitor);
+                }
+            }
+        }
+    }
+}
+
+/// Safe exhaustive statement visit dispatch through [`AstArena`].
 pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisitor) {
     let Some(node) = arena.stat(stat) else {
         return;
@@ -146,9 +246,7 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
         AstStatKind::If(if_id) => {
             if let Some(stat_if) = arena.stat_if(*if_id) {
                 if visitor.visit_stat_if(node, stat_if) {
-                    unsafe {
-                        ast_expr_visit(arena, stat_if.condition, visitor);
-                    }
+                    ast_expr_visit(arena, stat_if.condition, visitor);
                     ast_stat_block_visit(arena, stat_if.thenbody, visitor);
                     if stat_if.elsebody.is_some() {
                         ast_stat_visit(arena, stat_if.elsebody, visitor);
@@ -159,9 +257,7 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
         AstStatKind::While(while_id) => {
             if let Some(stat_while) = arena.stat_while(*while_id) {
                 if visitor.visit_stat_while(node, stat_while) {
-                    unsafe {
-                        ast_expr_visit(arena, stat_while.condition, visitor);
-                    }
+                    ast_expr_visit(arena, stat_while.condition, visitor);
                     ast_stat_block_visit(arena, stat_while.body, visitor);
                 }
             }
@@ -169,9 +265,7 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
         AstStatKind::Repeat(stat_repeat) => {
             if visitor.visit_stat_repeat(node, stat_repeat) {
                 ast_stat_block_visit(arena, stat_repeat.body, visitor);
-                unsafe {
-                    ast_expr_visit(arena, stat_repeat.condition, visitor);
-                }
+                ast_expr_visit(arena, stat_repeat.condition, visitor);
             }
         }
         AstStatKind::Break(stat_break) => {
@@ -182,18 +276,14 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
         }
         AstStatKind::Return(stat_return) => {
             if visitor.visit_stat_return(node, stat_return) {
-                for &expr in stat_return.list.iter() {
-                    unsafe {
-                        ast_expr_visit(arena, expr, visitor);
-                    }
+                for &expr in arena.exprs(stat_return.list) {
+                    ast_expr_visit(arena, expr, visitor);
                 }
             }
         }
         AstStatKind::Expr(stat_expr) => {
             if visitor.visit_stat_expr(node, stat_expr) {
-                unsafe {
-                    ast_expr_visit(arena, stat_expr.expr, visitor);
-                }
+                ast_expr_visit(arena, stat_expr.expr, visitor);
             }
         }
         AstStatKind::Local(local_id) => {
@@ -207,10 +297,8 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
                         }
                     }
 
-                    for &expr_ptr in stat_local.values.iter() {
-                        unsafe {
-                            ast_expr_visit(arena, expr_ptr, visitor);
-                        }
+                    for &expr_id in arena.exprs(stat_local.values) {
+                        ast_expr_visit(arena, expr_id, visitor);
                     }
                 }
             }
@@ -224,13 +312,11 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
                         }
                     }
 
-                    unsafe {
-                        ast_expr_visit(arena, stat_for.from, visitor);
-                        ast_expr_visit(arena, stat_for.to, visitor);
+                    ast_expr_visit(arena, stat_for.from, visitor);
+                    ast_expr_visit(arena, stat_for.to, visitor);
 
-                        if !stat_for.step.is_null() {
-                            ast_expr_visit(arena, stat_for.step, visitor);
-                        }
+                    if stat_for.step.is_some() {
+                        ast_expr_visit(arena, stat_for.step, visitor);
                     }
 
                     ast_stat_block_visit(arena, stat_for.body, visitor);
@@ -248,10 +334,8 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
                         }
                     }
 
-                    for &expr in stat_for_in.values.as_slice() {
-                        unsafe {
-                            ast_expr_visit(arena, expr, visitor);
-                        }
+                    for &expr in arena.exprs(stat_for_in.values) {
+                        ast_expr_visit(arena, expr, visitor);
                     }
 
                     ast_stat_block_visit(arena, stat_for_in.body, visitor);
@@ -261,16 +345,12 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
         AstStatKind::Assign(assign_id) => {
             if let Some(stat_assign) = arena.stat_assign(*assign_id) {
                 if visitor.visit_stat_assign(node, stat_assign) {
-                    for &lvalue in stat_assign.vars.iter() {
-                        unsafe {
-                            ast_expr_visit(arena, lvalue, visitor);
-                        }
+                    for &lvalue in arena.exprs(stat_assign.vars) {
+                        ast_expr_visit(arena, lvalue, visitor);
                     }
 
-                    for &expr in stat_assign.values.iter() {
-                        unsafe {
-                            ast_expr_visit(arena, expr, visitor);
-                        }
+                    for &expr in arena.exprs(stat_assign.values) {
+                        ast_expr_visit(arena, expr, visitor);
                     }
                 }
             }
@@ -278,27 +358,21 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
         AstStatKind::CompoundAssign(compound_id) => {
             if let Some(stat_compound) = arena.stat_compound_assign(*compound_id) {
                 if visitor.visit_stat_compound_assign(node, stat_compound) {
-                    unsafe {
-                        ast_expr_visit(arena, stat_compound.var, visitor);
-                        ast_expr_visit(arena, stat_compound.value, visitor);
-                    }
+                    ast_expr_visit(arena, stat_compound.var, visitor);
+                    ast_expr_visit(arena, stat_compound.value, visitor);
                 }
             }
         }
         AstStatKind::Function(stat_fn) => {
             if visitor.visit_stat_function(node, stat_fn) {
-                unsafe {
-                    ast_expr_visit(arena, stat_fn.name, visitor);
-                    ast_expr_visit(arena, stat_fn.func as *mut AstExpr, visitor);
-                }
+                ast_expr_visit(arena, stat_fn.name, visitor);
+                ast_func_visit(arena, stat_fn.func, visitor);
             }
         }
         AstStatKind::LocalFunction(local_fn_id) => {
             if let Some(stat_local_fn) = arena.stat_local_function(*local_fn_id) {
                 if visitor.visit_stat_local_function(node, stat_local_fn) {
-                    unsafe {
-                        ast_expr_visit(arena, stat_local_fn.func as *mut AstExpr, visitor);
-                    }
+                    ast_func_visit(arena, stat_local_fn.func, visitor);
                 }
             }
         }
@@ -320,9 +394,7 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
         AstStatKind::TypeFunction(type_fn_id) => {
             if let Some(stat_type_fn) = arena.stat_type_function(*type_fn_id) {
                 if visitor.visit_stat_type_function(node, stat_type_fn) {
-                    unsafe {
-                        ast_expr_visit(arena, stat_type_fn.body as *mut AstExpr, visitor);
-                    }
+                    ast_func_visit(arena, stat_type_fn.body, visitor);
                 }
             }
         }
@@ -364,10 +436,8 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
                 );
 
                 if visitor.visit_stat_class(node, stat_class) {
-                    if !stat_class.super_.is_null() {
-                        unsafe {
-                            ast_expr_visit(arena, stat_class.super_, visitor);
-                        }
+                    if stat_class.super_.is_some() {
+                        ast_expr_visit(arena, stat_class.super_, visitor);
                     }
 
                     for member in arena.class_members(stat_class.members) {
@@ -380,9 +450,7 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
                             }
                             Variant2::V1(method) => {
                                 let method: &AstClassMethod = method;
-                                unsafe {
-                                    ast_expr_visit(arena, method.function as *mut _, visitor);
-                                }
+                                ast_func_visit(arena, method.function, visitor);
                             }
                         }
                     }
@@ -392,10 +460,8 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
         AstStatKind::Error(err_id) => {
             if let Some(stat_err) = arena.stat_error(*err_id) {
                 if visitor.visit_stat_error(node, stat_err) {
-                    for &expression in stat_err.expressions.iter() {
-                        unsafe {
-                            ast_expr_visit(arena, expression, visitor);
-                        }
+                    for &expression in arena.exprs(stat_err.expressions) {
+                        ast_expr_visit(arena, expression, visitor);
                     }
 
                     for &statement in arena.stats(stat_err.statements) {
@@ -407,11 +473,7 @@ pub fn ast_stat_visit(arena: &AstArena, stat: StatId, visitor: &mut dyn AstVisit
     }
 }
 
-/// Exhaustive type visit dispatch through [`AstArena`].
-///
-/// Callers must pass the [`AstArena`] produced by the same parse (with its
-/// legacy `Allocator` still live while `AstTypeTypeof::expr` remains a raw
-/// pointer).
+/// Safe exhaustive type visit dispatch through [`AstArena`].
 pub fn ast_type_visit(arena: &AstArena, ty: TypeId, visitor: &mut dyn AstVisitor) {
     let Some(node) = arena.type_node(ty) else {
         return;
@@ -451,9 +513,7 @@ pub fn ast_type_visit(arena: &AstArena, ty: TypeId, visitor: &mut dyn AstVisitor
         }
         AstTypeKind::Typeof(typeof_node) => {
             if visitor.visit_type_typeof(node, typeof_node) {
-                unsafe {
-                    ast_expr_visit(arena, typeof_node.expr, visitor);
-                }
+                ast_expr_visit(arena, typeof_node.expr, visitor);
             }
         }
         AstTypeKind::Optional(opt_node) => {
@@ -523,338 +583,9 @@ pub fn ast_type_pack_visit(arena: &AstArena, pack: TypePackId, visitor: &mut dyn
     }
 }
 
-/// `node->visit(visitor)` for any base `*mut AstNode`.
-///
-/// # Safety
-/// `node` must be null or point to a live AST node.
-pub unsafe fn ast_node_visit(
-    arena: &AstArena,
-    node: *mut crate::records::ast_node::AstNode,
-    visitor: &mut dyn AstVisitor,
-) {
-    dispatch_node(arena, node, visitor);
-}
-
-// The central class-index dispatcher — the analog of the C++ vtable. One arm
-// per remaining legacy expression node type; each downcast is sound for the
-// same reason as `ast_node_as` (standard-layout, base at offset 0).
-//
-/// # Safety
-/// `node` must be null or point to a live AST node.
-pub unsafe fn dispatch_node(
-    arena: &AstArena,
-    node: *mut crate::records::ast_node::AstNode,
-    visitor: &mut dyn AstVisitor,
-) {
-    use crate::rtti::AstNodeClass;
-    use crate::visit::AstVisitable;
-    if node.is_null() {
-        return;
-    }
-    match (*node).class_index {
-        x if x == crate::records::ast_expr_binary::AstExprBinary::CLASS_INDEX => (&*(node
-            as *const crate::records::ast_expr_binary::AstExprBinary))
-            .visit(arena, visitor),
-        x if x == crate::records::ast_expr_call::AstExprCall::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_call::AstExprCall)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_constant_bool::AstExprConstantBool::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_constant_bool::AstExprConstantBool))
-                .visit(arena, visitor)
-        }
-        x if x
-            == crate::records::ast_expr_constant_integer::AstExprConstantInteger::CLASS_INDEX =>
-        {
-            (&*(node as *const crate::records::ast_expr_constant_integer::AstExprConstantInteger))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_constant_nil::AstExprConstantNil::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_constant_nil::AstExprConstantNil))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_constant_number::AstExprConstantNumber::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_constant_number::AstExprConstantNumber))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_constant_string::AstExprConstantString::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_constant_string::AstExprConstantString))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_error::AstExprError::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_error::AstExprError)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_function::AstExprFunction::CLASS_INDEX => (&*(node
-            as *const crate::records::ast_expr_function::AstExprFunction))
-            .visit(arena, visitor),
-        x if x == crate::records::ast_expr_global::AstExprGlobal::CLASS_INDEX => (&*(node
-            as *const crate::records::ast_expr_global::AstExprGlobal))
-            .visit(arena, visitor),
-        x if x == crate::records::ast_expr_group::AstExprGroup::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_group::AstExprGroup)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_if_else::AstExprIfElse::CLASS_INDEX => (&*(node
-            as *const crate::records::ast_expr_if_else::AstExprIfElse))
-            .visit(arena, visitor),
-        x if x == crate::records::ast_expr_index_expr::AstExprIndexExpr::CLASS_INDEX => (&*(node
-            as *const crate::records::ast_expr_index_expr::AstExprIndexExpr))
-            .visit(arena, visitor),
-        x if x == crate::records::ast_expr_index_name::AstExprIndexName::CLASS_INDEX => (&*(node
-            as *const crate::records::ast_expr_index_name::AstExprIndexName))
-            .visit(arena, visitor),
-        x if x == crate::records::ast_expr_instantiate::AstExprInstantiate::CLASS_INDEX => (&*(node
-            as *const crate::records::ast_expr_instantiate::AstExprInstantiate))
-            .visit(arena, visitor),
-        x if x == crate::records::ast_expr_interp_string::AstExprInterpString::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_interp_string::AstExprInterpString))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_local::AstExprLocal::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_local::AstExprLocal)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_table::AstExprTable::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_table::AstExprTable)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_type_assertion::AstExprTypeAssertion::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_type_assertion::AstExprTypeAssertion))
-                .visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_unary::AstExprUnary::CLASS_INDEX => {
-            (&*(node as *const crate::records::ast_expr_unary::AstExprUnary)).visit(arena, visitor)
-        }
-        x if x == crate::records::ast_expr_varargs::AstExprVarargs::CLASS_INDEX => (&*(node
-            as *const crate::records::ast_expr_varargs::AstExprVarargs))
-            .visit(arena, visitor),
-        _ => {
-            // C++ cannot reach here: every concrete AstNode subclass overrides
-            // visit. An unknown class index means arena corruption.
-            nux_luau_common::LUAU_ASSERT!(false, "dispatch_node: unknown AST class index");
-        }
-    }
-}
-
 impl AstVisitable for AstAttr {
     fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
         visitor.visit_attr(self);
-    }
-}
-
-impl AstVisitable for AstExprBinary {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_binary(self) {
-            unsafe {
-                ast_expr_visit(arena, self.left, visitor);
-                ast_expr_visit(arena, self.right, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprCall {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_call(self) {
-            unsafe {
-                ast_expr_visit(arena, self.func, visitor);
-
-                for &arg in self.args.iter() {
-                    ast_expr_visit(arena, arg, visitor);
-                }
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprConstantBool {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_bool(self);
-    }
-}
-
-impl AstVisitable for AstExprConstantInteger {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_integer(self);
-    }
-}
-
-impl AstVisitable for AstExprConstantNil {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_nil(self);
-    }
-}
-
-impl AstVisitable for AstExprConstantNumber {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_number(self);
-    }
-}
-
-impl AstVisitable for AstExprConstantString {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_constant_string(self);
-    }
-}
-
-impl AstVisitable for AstExprError {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_error(self) {
-            for &expression in self.expressions.as_slice() {
-                unsafe {
-                    ast_expr_visit(arena, expression, visitor);
-                }
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprFunction {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_function(self) {
-            for &arg_id in arena.locals(self.args) {
-                if let Some(arg) = arena.local(arg_id) {
-                    if arg.annotation.is_some() {
-                        ast_type_visit(arena, arg.annotation, visitor);
-                    }
-                }
-            }
-
-            if self.vararg_annotation.is_some() {
-                ast_type_pack_visit(arena, self.vararg_annotation, visitor);
-            }
-
-            if self.return_annotation.is_some() {
-                ast_type_pack_visit(arena, self.return_annotation, visitor);
-            }
-
-            ast_stat_block_visit(arena, self.body, visitor);
-        }
-    }
-}
-
-impl AstVisitable for AstExprGlobal {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_global(self) {
-            // AstExprGlobal has no children to recurse into (it only contains an AstName which is a value type).
-        }
-    }
-}
-
-impl AstVisitable for AstExprGroup {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_group(self) {
-            unsafe {
-                ast_expr_visit(arena, self.expr, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprIfElse {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_if_else(self) {
-            unsafe {
-                ast_expr_visit(arena, self.condition, visitor);
-                ast_expr_visit(arena, self.true_expr, visitor);
-                ast_expr_visit(arena, self.false_expr, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprIndexExpr {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_index_expr(self) {
-            unsafe {
-                ast_expr_visit(arena, self.expr, visitor);
-                ast_expr_visit(arena, self.index, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprIndexName {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_index_name(self) {
-            unsafe {
-                ast_expr_visit(arena, self.expr, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprInstantiate {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_instantiate(self) {
-            unsafe {
-                ast_expr_visit(arena, self.expr, visitor);
-            }
-            crate::functions::visit_type_or_pack_array::visit_type_or_pack_array(
-                arena,
-                visitor,
-                self.type_arguments,
-            );
-        }
-    }
-}
-
-impl AstVisitable for AstExprInterpString {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_interp_string(self) {
-            for &expr in self.expressions.iter() {
-                unsafe {
-                    ast_expr_visit(arena, expr, visitor);
-                }
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprLocal {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_local(self);
-    }
-}
-
-impl AstVisitable for AstExprTable {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_table(self) {
-            for item in self.items.iter() {
-                if !item.key.is_null() {
-                    unsafe {
-                        ast_expr_visit(arena, item.key, visitor);
-                    }
-                }
-
-                unsafe {
-                    ast_expr_visit(arena, item.value, visitor);
-                }
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprTypeAssertion {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_type_assertion(self) {
-            unsafe {
-                ast_expr_visit(arena, self.expr, visitor);
-            }
-            ast_type_visit(arena, self.annotation, visitor);
-        }
-    }
-}
-
-impl AstVisitable for AstExprUnary {
-    fn visit(&self, arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        if visitor.visit_expr_unary(self) {
-            unsafe {
-                ast_expr_visit(arena, self.expr, visitor);
-            }
-        }
-    }
-}
-
-impl AstVisitable for AstExprVarargs {
-    fn visit(&self, _arena: &AstArena, visitor: &mut dyn AstVisitor) {
-        visitor.visit_expr_varargs(self);
     }
 }
 

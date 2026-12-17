@@ -1,5 +1,5 @@
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::arena::ExprId;
 use nux_luau_ast::records::location::Location;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
@@ -16,16 +16,13 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         Ok(())
     }
 
-    pub fn patch_jumps(
+    pub fn patch_jumps_expr(
         &mut self,
-        node: *mut AstNode,
+        expr: ExprId,
         labels: &[usize],
         target: usize,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        for l in labels.iter().copied() {
-            self.patch_jump(node, l, target)?;
-        }
-
-        Ok(())
+        let location = self.arena.expr_location(expr);
+        self.patch_jumps_loc(location, labels, target)
     }
 }

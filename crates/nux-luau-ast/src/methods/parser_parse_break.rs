@@ -1,5 +1,4 @@
 use crate::arena::{AstSlice, StatId};
-use crate::records::ast_array::AstArray;
 use crate::records::parser::Parser;
 
 impl Parser<'_, '_> {
@@ -11,7 +10,7 @@ impl Parser<'_, '_> {
         if self.current_loop_depth() == 0 {
             return self.report_stat_error(
                 start,
-                AstArray::default(),
+                AstSlice::EMPTY,
                 AstSlice::EMPTY,
                 format_args!("break statement must be inside a loop"),
             );

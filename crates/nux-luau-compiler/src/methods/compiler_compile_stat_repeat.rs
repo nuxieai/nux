@@ -1,8 +1,8 @@
 use crate::enums::type_compiler::Type;
 use crate::records::compiler::Compiler;
 use crate::records::loop_jump::LoopJump;
+use alloc::vec::Vec;
 use nux_luau_ast::arena::StatId;
-use nux_luau_ast::records::ast_node::AstNode;
 use nux_luau_ast::records::ast_stat_repeat::AstStatRepeat;
 use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
@@ -69,19 +69,14 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let cont_label = self.bytecode.emit_label();
         let end_label;
 
-        self.set_debug_line_ast_node(stat_ref.condition as *mut AstNode);
+        self.set_debug_line_expr(stat_ref.condition);
 
         if self.is_constant_true(stat_ref.condition) {
             self.close_locals(old_locals);
             end_label = self.bytecode.emit_label();
         } else {
             let mut skip_jump = Vec::new();
-            self.compile_condition_value(
-                stat_ref.condition,
-                core::ptr::null(),
-                &mut skip_jump,
-                true,
-            )?;
+            self.compile_condition_value(stat_ref.condition, None, &mut skip_jump, true)?;
 
             self.close_locals(old_locals);
 

@@ -1,4 +1,4 @@
-use crate::arena::{AstSlice, LocalId, StatId, TypeId};
+use crate::arena::{AstSlice, ExprId, LocalId, StatId, TypeId};
 use crate::records::ast_class_method::AstClassMethod;
 use crate::records::ast_class_property::AstClassProperty;
 use crate::records::ast_local::AstLocal;
@@ -65,7 +65,7 @@ impl Parser<'_, '_> {
             ))
         };
 
-        let mut super_ = core::ptr::null_mut();
+        let mut super_ = ExprId::NONE;
         if self.lexer.current().r#type == Type::Name
             && self
                 .lexer
@@ -159,10 +159,10 @@ impl Parser<'_, '_> {
 
                 p.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
-                let first_arg_id = {
-                    let body_args = unsafe { (*body).args };
-                    p.arena.locals(body_args).first().copied()
-                };
+                let first_arg_id = p
+                    .arena
+                    .func(body)
+                    .and_then(|f| p.arena.locals(f.args).first().copied());
                 let first_arg_info = first_arg_id.and_then(|id| {
                     let first_arg = p.arena.local(id)?;
                     if first_arg.annotation.is_some() {
@@ -265,12 +265,11 @@ impl Parser<'_, '_> {
                 .alloc_stat_class(location, name_local, super_, copied_declarations, exported);
 
         if p.classes_within_module.contains(&name_local_name) {
-            let expressions = p.copy_initializer_list_t(&[]);
             let statements = p.arena.alloc_stat_slice(&[cls]);
             let cls_name = p.lexer.names().as_str_lossy(name_local_name).into_owned();
             return p.report_stat_error(
                 name_local_loc,
-                expressions,
+                AstSlice::EMPTY,
                 statements,
                 format_args!(
                     "A class named '{}' has already been declared in this module",

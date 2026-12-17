@@ -1,6 +1,4 @@
-use nux_luau_ast::arena::{AstArena, BlockId, LocalId};
-use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_expr_call::AstExprCall;
+use nux_luau_ast::arena::{AstArena, BlockId, ExprId, LocalId};
 use nux_luau_ast::visit::ast_stat_block_visit;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
@@ -11,8 +9,8 @@ pub fn model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dens
     arena: &AstArena,
     root: BlockId,
     vars: &[LocalId],
-    builtins: &DenseHashMap<*mut AstExprCall, i32>,
-    constants: &DenseHashMap<*mut AstExpr, Constant>,
+    builtins: &DenseHashMap<ExprId, i32>,
+    constants: &DenseHashMap<ExprId, Constant>,
 ) -> u64 {
     let mut visitor = CostVisitor::cost_visitor(arena, builtins, constants);
 

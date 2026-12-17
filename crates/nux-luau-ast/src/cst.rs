@@ -8,9 +8,10 @@
 //! parser methods (`parse_expr`, `parse_stat`, `parse_type`, `parse_function_body`)
 //! never spill [`CstNode`] enum temporaries onto their debug stack frames.
 
-use crate::arena::{AttrId, BlockId, GenericTypeId, GenericTypePackId, StatId, TypeId, TypePackId};
+use crate::arena::{
+    AttrId, BlockId, ExprId, FuncId, GenericTypeId, GenericTypePackId, StatId, TypeId, TypePackId,
+};
 pub use crate::enums::quote_style_cst::QuoteStyle;
-use crate::records::ast_node::AstNode;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::scratch::{
@@ -149,11 +150,11 @@ impl CstArena {
 
 /// Key identifying a mapped CST entry in [`CstNodeMap`].
 ///
-/// Legacy raw-pointer AST nodes use [`CstNodeKey::Node`], while arena-backed
-/// attributes and type-family nodes use their typed arena handles.
+/// Every CST entry is keyed by its typed arena handle with zero raw pointers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CstNodeKey {
-    Node(*mut AstNode),
+    Expr(ExprId),
+    Func(FuncId),
     Attr(AttrId),
     Stat(StatId),
     Block(BlockId),
@@ -163,17 +164,16 @@ pub enum CstNodeKey {
     GenericTypePack(GenericTypePackId),
 }
 
-/// Safe mapping from parsed AST node pointers / arena handles to their owning
-/// [`CstNode`]s.
+/// Safe mapping from parsed AST arena handles to their owning [`CstNode`]s.
 ///
-/// Owns all CST payloads in an internal [`CstArena`] and indexes legacy nodes by
-/// `*mut AstNode` and arena-allocated attributes/statements/blocks/types by
-/// their typed handles via `DenseHashMap`, with zero raw CST pointers or RTTI
-/// casts.
+/// Owns all CST payloads in an internal [`CstArena`] and indexes every node
+/// family by its typed handle via `DenseHashMap`, with zero raw pointers or
+/// RTTI casts.
 #[derive(Debug, Clone)]
 pub struct CstNodeMap {
     arena: CstArena,
-    index: DenseHashMap<*mut AstNode, CstSlot>,
+    expr_index: DenseHashMap<ExprId, CstSlot>,
+    func_index: DenseHashMap<FuncId, CstSlot>,
     attr_index: DenseHashMap<AttrId, CstSlot>,
     stat_index: DenseHashMap<StatId, CstSlot>,
     block_index: DenseHashMap<BlockId, CstSlot>,
@@ -193,7 +193,8 @@ impl CstNodeMap {
     pub fn new() -> Self {
         Self {
             arena: CstArena::new(),
-            index: DenseHashMap::new(core::ptr::null_mut()),
+            expr_index: DenseHashMap::new(ExprId::NONE),
+            func_index: DenseHashMap::new(FuncId::NONE),
             attr_index: DenseHashMap::new(AttrId::NONE),
             stat_index: DenseHashMap::new(StatId::NONE),
             block_index: DenseHashMap::new(BlockId::NONE),
@@ -221,18 +222,28 @@ impl CstNodeMap {
         arena.get_mut(existing_id).map(|existing| (existing, false))
     }
 
-    /// Inserts `node` for `key` if `key` is non-null and not already mapped,
-    /// using a single hash-table probe.
+    /// Inserts `node` for `key` if `key` is valid (`ExprId::is_some`) and not
+    /// already mapped, using a single hash-table probe.
     ///
     /// Preserves `DenseHashMap::try_insert` semantics: an existing entry keeps
     /// its value without appending to the arena and returns
     /// `Some((existing, false))`.
     #[inline(never)]
-    pub fn try_insert(&mut self, key: *mut AstNode, node: CstNode) -> Option<(&mut CstNode, bool)> {
-        if key.is_null() {
+    pub fn try_insert_expr(&mut self, key: ExprId, node: CstNode) -> Option<(&mut CstNode, bool)> {
+        if key.is_none() {
             return None;
         }
-        Self::try_insert_in_map(&mut self.arena, &mut self.index, key, node)
+        Self::try_insert_in_map(&mut self.arena, &mut self.expr_index, key, node)
+    }
+
+    /// Inserts `node` for `key` if `key` is valid (`FuncId::is_some`) and not
+    /// already mapped, using a single hash-table probe.
+    #[inline(never)]
+    pub fn try_insert_func(&mut self, key: FuncId, node: CstNode) -> Option<(&mut CstNode, bool)> {
+        if key.is_none() {
+            return None;
+        }
+        Self::try_insert_in_map(&mut self.arena, &mut self.func_index, key, node)
     }
 
     /// Inserts `node` for `key` if `key` is valid (`AttrId::is_some`) and not
@@ -327,11 +338,19 @@ impl CstNodeMap {
     }
 
     #[inline]
-    fn find_id(&self, key: *mut AstNode) -> Option<CstId> {
-        if key.is_null() {
+    fn find_expr_id(&self, key: ExprId) -> Option<CstId> {
+        if key.is_none() {
             return None;
         }
-        self.index.find(&key).and_then(|slot| slot.0)
+        self.expr_index.find(&key).and_then(|slot| slot.0)
+    }
+
+    #[inline]
+    fn find_func_id(&self, key: FuncId) -> Option<CstId> {
+        if key.is_none() {
+            return None;
+        }
+        self.func_index.find(&key).and_then(|slot| slot.0)
     }
 
     #[inline]
@@ -393,25 +412,27 @@ impl CstNodeMap {
     }
 
     #[inline]
-    pub fn find(&self, key: *mut AstNode) -> Option<&CstNode> {
-        let id = self.find_id(key)?;
+    pub fn find_expr(&self, key: ExprId) -> Option<&CstNode> {
+        let id = self.find_expr_id(key)?;
         self.arena.get(id)
     }
 
     #[inline]
-    pub fn get(&self, key: *mut AstNode) -> Option<&CstNode> {
-        self.find(key)
-    }
-
-    #[inline]
-    pub fn find_mut(&mut self, key: *mut AstNode) -> Option<&mut CstNode> {
-        let id = self.find_id(key)?;
+    pub fn find_expr_mut(&mut self, key: ExprId) -> Option<&mut CstNode> {
+        let id = self.find_expr_id(key)?;
         self.arena.get_mut(id)
     }
 
     #[inline]
-    pub fn get_mut(&mut self, key: *mut AstNode) -> Option<&mut CstNode> {
-        self.find_mut(key)
+    pub fn find_func(&self, key: FuncId) -> Option<&CstNode> {
+        let id = self.find_func_id(key)?;
+        self.arena.get(id)
+    }
+
+    #[inline]
+    pub fn find_func_mut(&mut self, key: FuncId) -> Option<&mut CstNode> {
+        let id = self.find_func_id(key)?;
+        self.arena.get_mut(id)
     }
 
     #[inline]
@@ -499,13 +520,13 @@ impl CstNodeMap {
     }
 
     #[inline]
-    pub fn contains(&self, key: *mut AstNode) -> bool {
-        self.find_id(key).is_some()
+    pub fn contains_expr(&self, key: ExprId) -> bool {
+        self.find_expr_id(key).is_some()
     }
 
     #[inline]
-    pub fn contains_key(&self, key: *mut AstNode) -> bool {
-        self.contains(key)
+    pub fn contains_func(&self, key: FuncId) -> bool {
+        self.find_func_id(key).is_some()
     }
 
     #[inline]
@@ -545,8 +566,9 @@ impl CstNodeMap {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.index
+        self.expr_index
             .size()
+            .saturating_add(self.func_index.size())
             .saturating_add(self.attr_index.size())
             .saturating_add(self.stat_index.size())
             .saturating_add(self.block_index.size())
@@ -563,7 +585,8 @@ impl CstNodeMap {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.expr_index.is_empty()
+            && self.func_index.is_empty()
             && self.attr_index.is_empty()
             && self.stat_index.is_empty()
             && self.block_index.is_empty()
@@ -580,7 +603,8 @@ impl CstNodeMap {
 
     #[inline]
     pub fn clear(&mut self) {
-        self.index.clear();
+        self.expr_index.clear();
+        self.func_index.clear();
         self.attr_index.clear();
         self.stat_index.clear();
         self.block_index.clear();
@@ -604,8 +628,12 @@ impl CstNodeMap {
     /// Iterates over every mapped CST entry across all node key families,
     /// matching [`Self::len`].
     pub fn iter(&self) -> impl Iterator<Item = (CstNodeKey, &CstNode)> {
-        self.iter_nodes()
-            .map(|(key, node)| (CstNodeKey::Node(key), node))
+        self.iter_exprs()
+            .map(|(key, node)| (CstNodeKey::Expr(key), node))
+            .chain(
+                self.iter_funcs()
+                    .map(|(key, node)| (CstNodeKey::Func(key), node)),
+            )
             .chain(
                 self.iter_attrs()
                     .map(|(key, node)| (CstNodeKey::Attr(key), node)),
@@ -636,8 +664,16 @@ impl CstNodeMap {
             )
     }
 
-    pub fn iter_nodes(&self) -> impl Iterator<Item = (*mut AstNode, &CstNode)> {
-        self.index.iter().filter_map(|(&key, slot)| {
+    pub fn iter_exprs(&self) -> impl Iterator<Item = (ExprId, &CstNode)> {
+        self.expr_index.iter().filter_map(|(&key, slot)| {
+            let id = slot.0?;
+            let node = self.arena.get(id)?;
+            Some((key, node))
+        })
+    }
+
+    pub fn iter_funcs(&self) -> impl Iterator<Item = (FuncId, &CstNode)> {
+        self.func_index.iter().filter_map(|(&key, slot)| {
             let id = slot.0?;
             let node = self.arena.get(id)?;
             Some((key, node))
@@ -1560,26 +1596,22 @@ impl Parser<'_, '_> {
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_expr_group(&mut self, node: *mut AstNode, close_position: Position) {
+    pub(crate) fn record_cst_expr_group(&mut self, node: ExprId, close_position: Position) {
         self.cst_node_map
-            .try_insert(node, CstNode::ExprGroup(CstExprGroup::new(close_position)));
+            .try_insert_expr(node, CstNode::ExprGroup(CstExprGroup::new(close_position)));
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_expr_constant_number(&mut self, node: *mut AstNode, value: Box<[u8]>) {
-        self.cst_node_map.try_insert(
+    pub(crate) fn record_cst_expr_constant_number(&mut self, node: ExprId, value: Box<[u8]>) {
+        self.cst_node_map.try_insert_expr(
             node,
             CstNode::ExprConstantNumber(CstExprConstantNumber::new(value)),
         );
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_expr_constant_integer(
-        &mut self,
-        node: *mut AstNode,
-        value: Box<[u8]>,
-    ) {
-        self.cst_node_map.try_insert(
+    pub(crate) fn record_cst_expr_constant_integer(&mut self, node: ExprId, value: Box<[u8]>) {
+        self.cst_node_map.try_insert_expr(
             node,
             CstNode::ExprConstantInteger(CstExprConstantInteger::new(value)),
         );
@@ -1588,12 +1620,12 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_expr_constant_string(
         &mut self,
-        node: *mut AstNode,
+        node: ExprId,
         source_string: Box<[u8]>,
         quote_style: QuoteStyle,
         block_depth: u32,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_expr(
             node,
             CstNode::ExprConstantString(CstExprConstantString::new(
                 source_string,
@@ -1606,21 +1638,21 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_expr_call(
         &mut self,
-        node: *mut AstNode,
+        node: ExprId,
         open_parens: Position,
         close_parens: Position,
         comma_positions: ScratchMark<ScratchPosition>,
     ) {
         let copied_commas = self.copy_scratch_boxed(comma_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_expr(
             node,
             CstNode::ExprCall(CstExprCall::new(open_parens, close_parens, copied_commas)),
         );
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_expr_call_empty(&mut self, node: *mut AstNode) {
-        self.cst_node_map.try_insert(
+    pub(crate) fn record_cst_expr_call_empty(&mut self, node: ExprId) {
+        self.cst_node_map.try_insert_expr(
             node,
             CstNode::ExprCall(CstExprCall::new(
                 Position::missing(),
@@ -1671,13 +1703,13 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn set_cst_expr_call_explicit_types(
         &mut self,
-        node: *mut AstNode,
+        node: ExprId,
         slot: CstInstantiationSlot,
     ) {
         let Some(instantiation) = self.take_cst_type_instantiation(slot) else {
             return;
         };
-        if let Some(cst_node) = self.cst_node_map.find_mut(node) {
+        if let Some(cst_node) = self.cst_node_map.find_expr_mut(node) {
             if let CstNode::ExprCall(call) = cst_node {
                 call.explicit_types = Some(Box::new(instantiation));
             } else {
@@ -1689,11 +1721,11 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_expr_index_expr(
         &mut self,
-        node: *mut AstNode,
+        node: ExprId,
         open_bracket_position: Position,
         close_bracket_position: Position,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_expr(
             node,
             CstNode::ExprIndexExpr(CstExprIndexExpr::new(
                 open_bracket_position,
@@ -1762,7 +1794,7 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn finish_cst_expr_function(
         &mut self,
-        node: *mut AstNode,
+        func: FuncId,
         slot: CstFunctionSlot,
         function_keyword_position: Position,
         args: ScratchMark<ScratchBinding>,
@@ -1774,34 +1806,30 @@ impl Parser<'_, '_> {
             cst_fn.args_annotation_colon_positions = args_annotation_colon_positions;
             cst_fn.return_specifier_position = return_specifier_position;
             self.cst_node_map
-                .try_insert(node, CstNode::ExprFunction(cst_fn));
+                .try_insert_func(func, CstNode::ExprFunction(cst_fn));
         }
     }
 
     #[inline(never)]
     pub(crate) fn record_cst_expr_table(
         &mut self,
-        node: *mut AstNode,
+        node: ExprId,
         items: ScratchMark<ScratchCstItem>,
     ) {
         let copied_items = self.take_scratch_boxed(items);
         self.cst_node_map
-            .try_insert(node, CstNode::ExprTable(CstExprTable::new(copied_items)));
+            .try_insert_expr(node, CstNode::ExprTable(CstExprTable::new(copied_items)));
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_expr_op(&mut self, node: *mut AstNode, op_position: Position) {
+    pub(crate) fn record_cst_expr_op(&mut self, node: ExprId, op_position: Position) {
         self.cst_node_map
-            .try_insert(node, CstNode::ExprOp(CstExprOp::new(op_position)));
+            .try_insert_expr(node, CstNode::ExprOp(CstExprOp::new(op_position)));
     }
 
     #[inline(never)]
-    pub(crate) fn record_cst_expr_type_assertion(
-        &mut self,
-        node: *mut AstNode,
-        op_position: Position,
-    ) {
-        self.cst_node_map.try_insert(
+    pub(crate) fn record_cst_expr_type_assertion(&mut self, node: ExprId, op_position: Position) {
+        self.cst_node_map.try_insert_expr(
             node,
             CstNode::ExprTypeAssertion(CstExprTypeAssertion::new(op_position)),
         );
@@ -1810,12 +1838,12 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_expr_if_else(
         &mut self,
-        node: *mut AstNode,
+        node: ExprId,
         then_position: Position,
         else_position: Position,
         is_else_if: bool,
     ) {
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_expr(
             node,
             CstNode::ExprIfElse(CstExprIfElse::new(then_position, else_position, is_else_if)),
         );
@@ -1824,13 +1852,13 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_expr_interp_string(
         &mut self,
-        node: *mut AstNode,
+        node: ExprId,
         source_strings: ScratchMark<ScratchString2>,
         string_positions: ScratchMark<ScratchPosition>,
     ) {
         let copied_strings = self.take_scratch_boxed(source_strings);
         let copied_positions = self.copy_scratch_boxed(string_positions);
-        self.cst_node_map.try_insert(
+        self.cst_node_map.try_insert_expr(
             node,
             CstNode::ExprInterpString(CstExprInterpString::new(copied_strings, copied_positions)),
         );
@@ -1839,11 +1867,11 @@ impl Parser<'_, '_> {
     #[inline(never)]
     pub(crate) fn record_cst_expr_explicit_type_instantiation(
         &mut self,
-        node: *mut AstNode,
+        node: ExprId,
         slot: CstInstantiationSlot,
     ) {
         if let Some(instantiation) = self.take_cst_type_instantiation(slot) {
-            self.cst_node_map.try_insert(
+            self.cst_node_map.try_insert_expr(
                 node,
                 CstNode::ExprExplicitTypeInstantiation(CstExprExplicitTypeInstantiation::new(
                     instantiation,
@@ -2299,29 +2327,42 @@ mod tests {
         let mut map = CstNodeMap::new();
         assert!(map.is_empty());
         assert_eq!(map.len(), 0);
-        assert!(map.find(core::ptr::null_mut()).is_none());
+        assert!(map.find_expr(ExprId::NONE).is_none());
+        assert!(map.find_func(FuncId::NONE).is_none());
         assert!(map
-            .try_insert(
-                core::ptr::null_mut(),
+            .try_insert_expr(
+                ExprId::NONE,
                 CstNode::ExprOp(CstExprOp::new(Position::new(0, 1)))
             )
+            .is_none());
+        assert!(map
+            .try_insert_func(FuncId::NONE, CstNode::ExprFunction(Box::default()))
             .is_none());
         assert!(map.is_empty());
         assert!(map.arena().is_empty());
 
-        let mut dummy_a = AstNode {
-            class_index: 1,
-            location: crate::records::location::Location::default(),
-        };
-        let mut dummy_b = AstNode {
-            class_index: 2,
-            location: crate::records::location::Location::default(),
-        };
-        let key_a: *mut AstNode = &mut dummy_a;
-        let key_b: *mut AstNode = &mut dummy_b;
+        let mut ast_arena = crate::arena::AstArena::new();
+        let key_a =
+            ast_arena.alloc_expr_constant_nil(crate::records::location::Location::default());
+        let key_b = ast_arena.alloc_func(crate::records::ast_expr_function::AstExprFunction::new(
+            crate::records::location::Location::default(),
+            crate::arena::AstSlice::EMPTY,
+            crate::arena::AstSlice::EMPTY,
+            crate::arena::AstSlice::EMPTY,
+            crate::arena::LocalId::NONE,
+            crate::arena::AstSlice::EMPTY,
+            false,
+            crate::records::location::Location::default(),
+            BlockId::NONE,
+            0,
+            crate::records::ast_name::AstName::NONE,
+            TypePackId::NONE,
+            TypePackId::NONE,
+            None,
+        ));
 
         let (inserted_a, fresh_a) = map
-            .try_insert(key_a, CstNode::ExprOp(CstExprOp::new(Position::new(1, 2))))
+            .try_insert_expr(key_a, CstNode::ExprOp(CstExprOp::new(Position::new(1, 2))))
             .expect("insert key_a");
         assert!(fresh_a);
         assert_eq!(
@@ -2329,12 +2370,12 @@ mod tests {
             CstNode::ExprOp(CstExprOp::new(Position::new(1, 2)))
         );
         assert_eq!(map.len(), 1);
-        assert!(map.contains(key_a));
-        assert!(!map.contains(key_b));
+        assert!(map.contains_expr(key_a));
+        assert!(!map.contains_func(key_b));
 
         // Duplicate key preserves existing value without growing the arena.
         let (dup_node, fresh_dup) = map
-            .try_insert(key_a, CstNode::ExprOp(CstExprOp::new(Position::new(9, 9))))
+            .try_insert_expr(key_a, CstNode::ExprOp(CstExprOp::new(Position::new(9, 9))))
             .expect("duplicate insert returns existing");
         assert!(!fresh_dup);
         assert_eq!(
@@ -2343,13 +2384,13 @@ mod tests {
         );
         assert_eq!(map.arena().len(), 1);
         assert_eq!(
-            map.find(key_a),
+            map.find_expr(key_a),
             Some(&CstNode::ExprOp(CstExprOp::new(Position::new(1, 2))))
         );
 
-        // Insert second entry and mutate via `find_mut`.
+        // Insert second entry and mutate via `find_func_mut`.
         let (inserted_b, fresh_b) = map
-            .try_insert(key_b, CstNode::ExprFunction(Box::default()))
+            .try_insert_func(key_b, CstNode::ExprFunction(Box::default()))
             .expect("insert key_b");
         assert!(fresh_b);
         if let CstNode::ExprFunction(f) = inserted_b {
@@ -2361,7 +2402,7 @@ mod tests {
         assert_eq!(map.nodes().len(), 2);
         assert_eq!(map.iter().count(), 2);
 
-        if let Some(CstNode::ExprFunction(f)) = map.find(key_b) {
+        if let Some(CstNode::ExprFunction(f)) = map.find_func(key_b) {
             assert_eq!(f.function_keyword_position, Position::new(3, 4));
         } else {
             panic!("expected ExprFunction for key_b");
@@ -2374,7 +2415,7 @@ mod tests {
         assert!(map.arena().is_empty());
         assert_eq!(cloned.len(), 2);
         assert_eq!(
-            cloned.find(key_a),
+            cloned.find_expr(key_a),
             Some(&CstNode::ExprOp(CstExprOp::new(Position::new(1, 2))))
         );
     }
@@ -2435,7 +2476,8 @@ type function Tf(a) return a end
         assert_eq!(cst_map.len(), nodes.len());
         assert_eq!(cst_map.iter().count(), nodes.len());
         assert_eq!(
-            cst_map.iter_nodes().count()
+            cst_map.iter_exprs().count()
+                + cst_map.iter_funcs().count()
                 + cst_map.iter_attrs().count()
                 + cst_map.iter_stats().count()
                 + cst_map.iter_blocks().count()
@@ -2445,6 +2487,12 @@ type function Tf(a) return a end
                 + cst_map.iter_generic_type_packs().count(),
             nodes.len()
         );
+        assert!(cst_map.iter_exprs().any(|(id, n)| id.is_some()
+            && cst_map.find_expr(id) == Some(n)
+            && matches!(n, CstNode::ExprOp(_))));
+        assert!(cst_map.iter_funcs().any(|(id, n)| id.is_some()
+            && cst_map.find_func(id) == Some(n)
+            && matches!(n, CstNode::ExprFunction(_))));
         assert!(cst_map.iter().any(|(key, n)| matches!(
             (key, n),
             (CstNodeKey::Attr(id), CstNode::Attr(_)) if id.is_some()
@@ -2472,7 +2520,7 @@ type function Tf(a) return a end
             && matches!(n, CstNode::Attr(a) if a.has_at)));
 
         // Regression check: `@native function f() end` produces 3 CST entries
-        // (1 pointer-keyed ExprFunction + 1 StatFunction + 1 Attr) and `iter()` yields all 3.
+        // (1 FuncId-keyed ExprFunction + 1 StatFunction + 1 Attr) and `iter()` yields all 3.
         let mut allocator = Allocator::allocator();
         let mut names = AstNameTable::new();
         let attr_src = "@native function f() end";
@@ -2490,9 +2538,12 @@ type function Tf(a) return a end
         assert_eq!(attr_res.cst_node_map.len(), 3);
         assert_eq!(attr_res.cst_node_map.nodes().len(), 3);
         assert_eq!(attr_res.cst_node_map.iter().count(), 3);
-        assert_eq!(attr_res.cst_node_map.iter_nodes().count(), 1);
+        assert_eq!(attr_res.cst_node_map.iter_funcs().count(), 1);
         assert_eq!(attr_res.cst_node_map.iter_stats().count(), 1);
         assert_eq!(attr_res.cst_node_map.iter_attrs().count(), 1);
+        assert!(attr_res.cst_node_map.iter().any(|(key, node)| {
+            matches!((key, node), (CstNodeKey::Func(id), CstNode::ExprFunction(_)) if id.is_some())
+        }));
         assert!(attr_res.cst_node_map.iter().any(|(key, node)| {
             matches!((key, node), (CstNodeKey::Attr(id), CstNode::Attr(_)) if id.is_some())
         }));

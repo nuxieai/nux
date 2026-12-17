@@ -1,75 +1,66 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_constant_string::AstExprConstantString;
-use crate::records::ast_expr_table::{AstExprTable, ItemKind};
+use crate::arena::{AstArena, AstSlice, ExprId};
+use crate::records::ast_expr::AstExprKind;
+use crate::records::ast_expr_table::ItemKind;
 use crate::records::location::Location;
 use alloc::string::String;
 use alloc::vec::Vec;
 use nux_luau_common::functions::format::format;
 
 pub fn deprecated_args_validator(
+    arena: &AstArena,
     attr_loc: Location,
-    args: AstArray<*mut AstExpr>,
+    args: AstSlice<ExprId>,
 ) -> Vec<(Location, String)> {
-    if args.is_empty() {
+    let args_slice = arena.exprs(args);
+    if args_slice.is_empty() {
         return Vec::new();
     }
 
-    if args.len() > 1 {
+    if args_slice.len() > 1 {
         return vec![(
             attr_loc,
             String::from("@deprecated can be parametrized only by 1 argument"),
         )];
     }
 
-    let Some(&first_arg) = args.as_slice().first() else {
+    let Some(&first_arg) = args_slice.first() else {
         return Vec::new();
     };
-    let Some(first_expr) = (unsafe { first_arg.as_ref() }) else {
+    let Some(first_expr) = arena.expr(first_arg) else {
         return Vec::new();
     };
 
-    if !crate::rtti::ast_node_is::<AstExprTable>(&first_expr.base) {
+    let AstExprKind::Table(table) = first_expr.kind else {
         return vec![(
-            first_expr.base.location,
+            first_expr.location,
             String::from("Unknown argument type for @deprecated"),
         )];
-    }
-
-    let Some(table) = (unsafe {
-        crate::rtti::ast_node_as::<AstExprTable>(
-            first_arg as *mut crate::records::ast_node::AstNode,
-        )
-        .as_ref()
-    }) else {
-        return Vec::new();
     };
+
     let mut errors = Vec::new();
 
-    for item in table.items.iter() {
+    for item in arena.table_items(table.items) {
         if item.kind == ItemKind::Record {
-            let Some(key_expr) = (unsafe {
-                crate::rtti::ast_node_as::<AstExprConstantString>(
-                    item.key as *mut crate::records::ast_node::AstNode,
-                )
-                .as_ref()
-            }) else {
+            let Some(key_node) = arena.expr(item.key) else {
                 continue;
             };
-            let key = String::from_iter(key_expr.value.iter().map(|&c| c as u8 as char));
+            let AstExprKind::ConstantString(key_expr) = key_node.kind else {
+                continue;
+            };
+            let key = String::from_iter(arena.bytes(key_expr.value).iter().map(|&b| b as char));
 
             if key != "use" && key != "reason" {
                 errors.push((
-                    key_expr.base.base.location,
+                    key_node.location,
                     format(format_args!(
                         "Unknown argument '{}' for @deprecated. Only string constants for 'use' and 'reason' are allowed",
                         key
                     )),
                 ));
-            } else if let Some(val_expr) = unsafe { item.value.as_ref() } {
-                if !crate::rtti::ast_node_is::<AstExprConstantString>(&val_expr.base) {
+            } else if let Some(val_node) = arena.expr(item.value) {
+                if !matches!(val_node.kind, AstExprKind::ConstantString(_)) {
                     errors.push((
-                        val_expr.base.location,
+                        val_node.location,
                         format(format_args!(
                             "Only constant string allowed as value for '{}'",
                             key
@@ -77,9 +68,9 @@ pub fn deprecated_args_validator(
                     ));
                 }
             }
-        } else if let Some(val_expr) = unsafe { item.value.as_ref() } {
+        } else if let Some(val_node) = arena.expr(item.value) {
             errors.push((
-                val_expr.base.location,
+                val_node.location,
                 String::from(
                     "Only constants keys 'use' and 'reason' are allowed for @deprecated attribute",
                 ),

@@ -6,9 +6,8 @@
 //! `@deprecated` has one). The C++ static tables are inlined here as a `match`
 //! rather than a sentinel-terminated array.
 
-use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::{AstAttr, AstAttrType};
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId};
+use crate::records::ast_attr::AstAttrType;
 use crate::records::ast_name::AstName;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -21,7 +20,7 @@ impl Parser<'_, '_> {
         loc: Location,
         attribute_name: AstName,
         attributes: ScratchMark<ScratchAttr>,
-        args: &AstArray<*mut AstExpr>,
+        args: AstSlice<ExprId>,
     ) -> Result<Option<AstAttrType>, crate::records::parser::ParseAbort> {
         // kAttributeEntries (Parser.cpp): name -> (type, optional args validator).
         // Only "deprecated" carries a validator (deprecatedArgsValidator).
@@ -65,7 +64,9 @@ impl Parser<'_, '_> {
             if has_deprecated_validator {
                 let errors_to_report =
                     crate::functions::deprecated_args_validator::deprecated_args_validator(
-                        loc, *args,
+                        &self.arena,
+                        loc,
+                        args,
                     );
                 for (error_loc, msg) in errors_to_report {
                     self.report(error_loc, format_args!("{}", msg))?;
@@ -89,7 +90,7 @@ pub(crate) fn parser_validate_attribute(
     loc: Location,
     attribute_name: AstName,
     attributes: ScratchMark<ScratchAttr>,
-    args: &AstArray<*mut AstExpr>,
+    args: AstSlice<ExprId>,
 ) -> Result<Option<AstAttrType>, crate::records::parser::ParseAbort> {
     parser.validate_attribute(loc, attribute_name, attributes, args)
 }

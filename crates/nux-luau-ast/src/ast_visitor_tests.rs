@@ -10,9 +10,9 @@
 
 #![cfg(test)]
 
-use crate::arena::{AstArena, BlockId};
+use crate::arena::{AstArena, BlockId, ExprId};
 use crate::records::allocator::Allocator;
-use crate::records::ast_expr::AstExpr;
+use crate::records::ast_expr::{AstExprKind, AstExprNode};
 use crate::records::ast_expr_constant_number::AstExprConstantNumber;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::ast_node::AstNode;
@@ -22,11 +22,11 @@ use crate::records::ast_type_pack::AstTypePackNode;
 use crate::records::ast_visitor::AstVisitor;
 use crate::records::parse_options::ParseOptions;
 use crate::records::parser::Parser;
-use crate::rtti::AstNodeClass;
 use crate::visit::ast_stat_block_visit;
 
 enum VisitedEntry {
     Node(AstNode),
+    Expr(AstExprNode),
     Stat(AstStatNode),
     Type(AstTypeNode),
 }
@@ -39,6 +39,11 @@ struct Tracking {
 impl AstVisitor for Tracking {
     fn visit_node(&mut self, node: &AstNode) -> bool {
         self.nodes.push(VisitedEntry::Node(node.clone()));
+        true
+    }
+
+    fn visit_expr(&mut self, _id: ExprId, node: &AstExprNode) -> bool {
+        self.nodes.push(VisitedEntry::Expr(*node));
         true
     }
 
@@ -59,6 +64,11 @@ impl AstVisitor for TrackingWiths {
         true
     }
 
+    fn visit_expr(&mut self, _id: ExprId, node: &AstExprNode) -> bool {
+        self.nodes.push(VisitedEntry::Expr(*node));
+        true
+    }
+
     fn visit_stat(&mut self, node: &AstStatNode) -> bool {
         self.nodes.push(VisitedEntry::Stat(*node));
         true
@@ -70,8 +80,11 @@ impl AstVisitor for TrackingWiths {
     }
 }
 
-fn entry_is_node<T: AstNodeClass>(entry: &VisitedEntry) -> bool {
-    matches!(entry, VisitedEntry::Node(node) if node.is::<T>())
+fn entry_is_expr_number(entry: &VisitedEntry) -> bool {
+    matches!(
+        entry,
+        VisitedEntry::Expr(node) if matches!(node.kind, AstExprKind::ConstantNumber(_))
+    )
 }
 
 fn entry_is_stat_block(entry: &VisitedEntry) -> bool {
@@ -179,8 +192,8 @@ fn local_two_annotated_bindings_with_two_values() {
         assert!(entry_is_type_ref(&v.nodes[2]));
         assert!(entry_is_type_ref(&v.nodes[3]));
         assert!(entry_is_type_ref(&v.nodes[4]));
-        assert!(entry_is_node::<AstExprConstantNumber>(&v.nodes[5]));
-        assert!(entry_is_node::<AstExprConstantNumber>(&v.nodes[6]));
+        assert!(entry_is_expr_number(&v.nodes[5]));
+        assert!(entry_is_expr_number(&v.nodes[6]));
     });
 }
 
@@ -201,14 +214,19 @@ fn typed_fallback_chains_reach_category_hooks() {
             true
         }
 
-        fn visit_expr(&mut self, _node: &AstExpr) -> bool {
+        fn visit_expr(&mut self, _id: ExprId, _node: &AstExprNode) -> bool {
             self.exprs += 1;
             true
         }
 
-        fn visit_expr_constant_number(&mut self, node: &AstExprConstantNumber) -> bool {
-            self.numbers.push(node.value);
-            self.visit_expr(&node.base)
+        fn visit_expr_constant_number(
+            &mut self,
+            id: ExprId,
+            node: &AstExprNode,
+            expr: &AstExprConstantNumber,
+        ) -> bool {
+            self.numbers.push(expr.value);
+            self.visit_expr(id, node)
         }
 
         fn visit_type(&mut self, _node: &AstTypeNode) -> bool {
@@ -312,13 +330,23 @@ fn fragment_resume_preserves_inherited_locals_without_id_collision() {
     }
 
     impl AstVisitor for NameRefCollector {
-        fn visit_expr_local(&mut self, node: &AstExprLocal) -> bool {
-            self.locals.push(node.local);
+        fn visit_expr_local(
+            &mut self,
+            _id: ExprId,
+            _node: &AstExprNode,
+            expr: &AstExprLocal,
+        ) -> bool {
+            self.locals.push(expr.local);
             false
         }
 
-        fn visit_expr_global(&mut self, node: &AstExprGlobal) -> bool {
-            self.globals.push(node.name);
+        fn visit_expr_global(
+            &mut self,
+            _id: ExprId,
+            _node: &AstExprNode,
+            expr: &AstExprGlobal,
+        ) -> bool {
+            self.globals.push(expr.name);
             false
         }
     }

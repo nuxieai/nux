@@ -1,6 +1,8 @@
 use crate::enums::kind::Kind;
 use crate::records::assignment::Assignment;
 use crate::records::compiler::Compiler;
+use alloc::vec::Vec;
+use nux_luau_ast::arena::ExprId;
 use nux_luau_ast::records::ast_stat_assign::AstStatAssign;
 use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
@@ -12,8 +14,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         location: Location,
         stat_ref: &AstStatAssign,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let stat_vars = stat_ref.vars.as_slice();
-        let stat_values = stat_ref.values.as_slice();
+        let stat_vars = self.arena.exprs(stat_ref.vars);
+        let stat_values = self.arena.exprs(stat_ref.values);
         let saved_reg_top = self.reg_top;
 
         'reg_scope: {
@@ -23,9 +25,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     self.compile_expr(*val_expr, var.reg, false)?;
                 } else {
                     let reg = self.compile_expr_auto(*val_expr)?;
-                    self.set_debug_line_ast_node(
-                        *var_expr as *mut nux_luau_ast::records::ast_node::AstNode,
-                    );
+                    self.set_debug_line_expr(*var_expr);
                     self.compile_assign(&var, reg, *var_expr)?;
                 }
                 break 'reg_scope;
@@ -40,7 +40,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 });
             }
 
-            self.resolve_assign_conflicts(location, &mut vars, &stat_ref.values)?;
+            self.resolve_assign_conflicts(location, &mut vars, stat_ref.values)?;
 
             let paired = stat_vars.len().min(stat_values.len());
             for (i, &value) in stat_values.iter().take(paired).enumerate() {
@@ -78,7 +78,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 LUAU_ASSERT!(var.value_reg != Assignment::kInvalidReg);
                 if var.lvalue.kind != Kind::Kind_Local {
                     self.set_debug_line_location(&var.lvalue.location);
-                    let target_expr = stat_vars.get(i).copied().unwrap_or(core::ptr::null_mut());
+                    let target_expr = stat_vars.get(i).copied().unwrap_or(ExprId::NONE);
                     self.compile_assign(&var.lvalue, var.value_reg, target_expr)?;
                 }
             }

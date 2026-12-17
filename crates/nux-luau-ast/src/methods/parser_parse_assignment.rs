@@ -6,8 +6,7 @@
 //! target and value lists are gathered in scratch arenas (vars/values share the
 //! comma-position arena, stack-disciplined) and copied into the node.
 
-use crate::arena::StatId;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{ExprId, StatId};
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
@@ -17,18 +16,19 @@ use crate::scratch::{ExprScratch, PositionScratch, ScratchExpr, ScratchExprAux, 
 impl Parser<'_, '_> {
     pub fn parse_assignment(
         &mut self,
-        mut initial: *mut AstExpr,
+        mut initial: ExprId,
     ) -> Result<StatId, crate::records::parser::ParseAbort> {
         if !self.is_expr_l_value(initial) {
             initial = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                self.report_l_value_error(initial)? as *mut AstExpr
+                self.report_l_value_error(initial)?
             } else {
-                let expressions = self.copy_initializer_list_t(&[initial]);
+                let loc = self.arena.expr_location(initial);
+                let expressions = self.arena.alloc_expr_slice(&[initial]);
                 self.report_expr_error(
-                    unsafe { (*initial).base.location },
+                    loc,
                     expressions,
                     format_args!("Assigned expression must be a variable or a field"),
-                )? as *mut AstExpr
+                )?
             };
         }
 
@@ -48,14 +48,15 @@ impl Parser<'_, '_> {
 
             if !p.is_expr_l_value(expr) {
                 expr = if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-                    p.report_l_value_error(expr)? as *mut AstExpr
+                    p.report_l_value_error(expr)?
                 } else {
-                    let expressions = p.copy_initializer_list_t(&[expr]);
+                    let loc = p.arena.expr_location(expr);
+                    let expressions = p.arena.alloc_expr_slice(&[expr]);
                     p.report_expr_error(
-                        unsafe { (*expr).base.location },
+                        loc,
                         expressions,
                         format_args!("Assigned expression must be a variable or a field"),
-                    )? as *mut AstExpr
+                    )?
                 };
             }
 
@@ -81,15 +82,13 @@ impl Parser<'_, '_> {
         };
         p.parse_expr_list(ExprScratch::Aux, comma_slot)?;
 
-        let vars_array = p.copy_scratch(vars);
-        let values_array = p.copy_scratch(values);
+        let vars_array = p.copy_scratch_exprs(vars);
+        let values_array = p.copy_scratch_exprs_aux(values);
         let last_value = p.scratch_last(values).copied();
 
-        let location = unsafe {
-            let begin = (*initial).base.location.begin;
-            let end = last_value.map_or(Position::default(), |expr| (*expr).base.location.end);
-            Location::new(begin, end)
-        };
+        let begin = p.arena.expr_location(initial).begin;
+        let end = last_value.map_or(Position::default(), |expr| p.arena.expr_location(expr).end);
+        let location = Location::new(begin, end);
         let node = p
             .arena
             .alloc_stat_assign(location, vars_array, values_array);

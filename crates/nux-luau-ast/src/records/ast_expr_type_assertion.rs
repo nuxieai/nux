@@ -1,14 +1,7 @@
-use crate::arena::TypeId;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{ExprId, TypeId};
 
-#[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct AstExprTypeAssertion {
-    pub base: AstExpr,
-    pub expr: *mut AstExpr,
+    pub expr: ExprId,
     pub annotation: TypeId,
-}
-
-impl crate::rtti::AstNodeClass for AstExprTypeAssertion {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstExprTypeAssertion");
 }

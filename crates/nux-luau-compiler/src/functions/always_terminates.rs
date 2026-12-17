@@ -1,5 +1,4 @@
-use nux_luau_ast::arena::{AstArena, BlockId, StatId};
-use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::arena::{AstArena, BlockId, ExprId, StatId};
 use nux_luau_ast::records::ast_stat::AstStatKind;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
@@ -9,7 +8,7 @@ use crate::records::constant::Constant;
 
 pub fn always_terminates_block(
     arena: &AstArena,
-    constants: &DenseHashMap<*mut AstExpr, Constant>,
+    constants: &DenseHashMap<ExprId, Constant>,
     block_id: BlockId,
 ) -> bool {
     let Some(block) = arena.block(block_id) else {
@@ -25,7 +24,7 @@ pub fn always_terminates_block(
 
 pub fn always_terminates(
     arena: &AstArena,
-    constants: &DenseHashMap<*mut AstExpr, Constant>,
+    constants: &DenseHashMap<ExprId, Constant>,
     stat_id: StatId,
 ) -> bool {
     let Some(node) = arena.stat(stat_id) else {

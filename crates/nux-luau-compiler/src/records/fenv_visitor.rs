@@ -1,3 +1,5 @@
+use nux_luau_ast::arena::ExprId;
+use nux_luau_ast::records::ast_expr::AstExprNode;
 use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_visitor::AstVisitor;
@@ -28,7 +30,12 @@ impl<'a> FenvVisitor<'a> {
 }
 
 impl<'a> AstVisitor for FenvVisitor<'a> {
-    fn visit_expr_global(&mut self, node: &AstExprGlobal) -> bool {
+    fn visit_expr_global(
+        &mut self,
+        _id: ExprId,
+        _node: &AstExprNode,
+        node: &AstExprGlobal,
+    ) -> bool {
         if !self.getfenv_name.is_empty() && node.name == self.getfenv_name {
             *self.getfenv_used = true;
         }

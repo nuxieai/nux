@@ -1,18 +1,13 @@
+use crate::arena::{AstSlice, ExprId};
 use crate::enums::constant_number_parse_result::ConstantNumberParseResult;
 use crate::functions::parse_double::parse_double;
 use crate::functions::parse_integer_64::parse_integer_64;
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_constant_integer::AstExprConstantInteger;
-use crate::records::ast_expr_constant_number::AstExprConstantNumber;
-use crate::records::ast_node::AstNode;
 use crate::records::parser::Parser;
 use alloc::boxed::Box;
 use nux_luau_common::FFlag;
 
 impl Parser<'_, '_> {
-    pub fn parse_number(&mut self) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
-        // scratchData.assign(lexer.current().data, lexer.current().getLength());
+    pub fn parse_number(&mut self) -> Result<ExprId, crate::records::parser::ParseAbort> {
         let current = *self.lexer.current();
         let start = current.location;
         let bytes = current.data_bytes(self.lexer.source()).unwrap_or(&[]);
@@ -50,38 +45,28 @@ impl Parser<'_, '_> {
                 self.next_lexeme();
 
                 if result == ConstantNumberParseResult::Malformed {
-                    return Ok(self.report_expr_error(
+                    return self.report_expr_error(
                         start,
-                        AstArray::default(),
+                        AstSlice::EMPTY,
                         format_args!("Malformed integer"),
-                    )? as *mut AstExpr);
+                    );
                 }
 
                 if result != ConstantNumberParseResult::Ok {
-                    return Ok(self.report_expr_error(
+                    return self.report_expr_error(
                         start,
-                        AstArray::default(),
+                        AstSlice::EMPTY,
                         format_args!("Integer overflow"),
-                    )? as *mut AstExpr);
+                    );
                 }
 
-                let node = self.alloc(AstExprConstantInteger {
-                    base: AstExpr {
-                        base: crate::records::ast_node::AstNode {
-                            class_index:
-                                <AstExprConstantInteger as crate::rtti::AstNodeClass>::CLASS_INDEX,
-                            location: start,
-                        },
-                    },
-                    value,
-                    parse_result: result,
-                });
+                let node = self.arena.alloc_expr_constant_integer(start, value, result);
 
                 if self.options.store_cst_data {
-                    self.record_cst_expr_constant_integer(node as *mut AstNode, source_data);
+                    self.record_cst_expr_constant_integer(node, source_data);
                 }
 
-                node as *mut AstExpr
+                node
             } else {
                 let mut value: f64 = 0.0;
                 let num_str = core::str::from_utf8(&self.scratch_data).unwrap_or("");
@@ -90,30 +75,20 @@ impl Parser<'_, '_> {
                 self.next_lexeme();
 
                 if result == ConstantNumberParseResult::Malformed {
-                    return Ok(self.report_expr_error(
+                    return self.report_expr_error(
                         start,
-                        AstArray::default(),
+                        AstSlice::EMPTY,
                         format_args!("Malformed number"),
-                    )? as *mut AstExpr);
+                    );
                 }
 
-                let node = self.alloc(AstExprConstantNumber {
-                    base: AstExpr {
-                        base: crate::records::ast_node::AstNode {
-                            class_index:
-                                <AstExprConstantNumber as crate::rtti::AstNodeClass>::CLASS_INDEX,
-                            location: start,
-                        },
-                    },
-                    value,
-                    parse_result: result,
-                });
+                let node = self.arena.alloc_expr_constant_number(start, value, result);
 
                 if self.options.store_cst_data {
-                    self.record_cst_expr_constant_number(node as *mut AstNode, source_data);
+                    self.record_cst_expr_constant_number(node, source_data);
                 }
 
-                node as *mut AstExpr
+                node
             },
         )
     }

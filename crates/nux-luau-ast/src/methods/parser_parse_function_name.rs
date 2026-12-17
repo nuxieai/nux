@@ -1,18 +1,15 @@
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_index_name::AstExprIndexName;
+use crate::arena::ExprId;
 use crate::records::ast_name::AstName;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
-use crate::records::name::Name;
 use crate::records::parser::Parser;
-use crate::records::position::Position;
 
 impl Parser<'_, '_> {
     pub fn parse_function_name(
         &mut self,
         hasself: &mut bool,
         debugname: &mut AstName,
-    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+    ) -> Result<ExprId, crate::records::parser::ParseAbort> {
         let current = self.lexer.current();
         if current.r#type == Type::Name {
             *debugname = current.data.as_name();
@@ -32,20 +29,15 @@ impl Parser<'_, '_> {
             // while we could concatenate the name chain, for now let's just write the short name
             *debugname = name.name;
 
-            let location = unsafe { Location::new((*expr).base.location.begin, name.location.end) };
-            expr = self.alloc(AstExprIndexName {
-                base: AstExpr {
-                    base: crate::records::ast_node::AstNode {
-                        class_index: <AstExprIndexName as crate::rtti::AstNodeClass>::CLASS_INDEX,
-                        location,
-                    },
-                },
+            let location = Location::new(self.arena.expr_location(expr).begin, name.location.end);
+            expr = self.arena.alloc_expr_index_name(
+                location,
                 expr,
-                index: name.name,
-                index_location: name.location,
+                name.name,
+                name.location,
                 op_position,
-                op: '.' as core::ffi::c_char,
-            }) as *mut AstExpr;
+                '.' as core::ffi::c_char,
+            );
 
             // note: while the parser isn't recursive here, we're generating recursive structures of unbounded depth
             self.increment_recursion_counter("function name")?;
@@ -63,20 +55,15 @@ impl Parser<'_, '_> {
             // while we could concatenate the name chain, for now let's just write the short name
             *debugname = name.name;
 
-            let location = unsafe { Location::new((*expr).base.location.begin, name.location.end) };
-            expr = self.alloc(AstExprIndexName {
-                base: AstExpr {
-                    base: crate::records::ast_node::AstNode {
-                        class_index: <AstExprIndexName as crate::rtti::AstNodeClass>::CLASS_INDEX,
-                        location,
-                    },
-                },
+            let location = Location::new(self.arena.expr_location(expr).begin, name.location.end);
+            expr = self.arena.alloc_expr_index_name(
+                location,
                 expr,
-                index: name.name,
-                index_location: name.location,
+                name.name,
+                name.location,
                 op_position,
-                op: ':' as core::ffi::c_char,
-            }) as *mut AstExpr;
+                ':' as core::ffi::c_char,
+            );
 
             *hasself = true;
         }

@@ -1,4 +1,4 @@
-use crate::arena::{AstArena, BlockId, StatId, TypeId};
+use crate::arena::{AstArena, BlockId, ExprId, StatId, TypeId};
 use crate::records::ast_node::AstNode;
 use crate::records::comment::Comment;
 use crate::records::hot_comment::HotComment;
@@ -15,6 +15,13 @@ impl<T> ParseRoot for *mut T {
     #[inline]
     fn empty() -> Self {
         core::ptr::null_mut()
+    }
+}
+
+impl ParseRoot for ExprId {
+    #[inline]
+    fn empty() -> Self {
+        ExprId::NONE
     }
 }
 

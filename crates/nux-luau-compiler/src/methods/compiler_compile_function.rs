@@ -1,7 +1,8 @@
 use crate::functions::model_cost_cost_model::model_cost_ast_node_ast_local_usize_dense_hash_map_ast_expr_call_i32_dense_hash_map_ast_expr_constant;
 use crate::records::compiler::Compiler;
+use nux_luau_ast::arena::FuncId;
 use nux_luau_ast::records::ast_expr_function::AstExprFunction;
-use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_bytecode_type::LBC_TYPE_ANY;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::enums::luau_proto_flag::LuauProtoFlag;
@@ -12,16 +13,16 @@ use nux_luau_common::macros::luau_timetrace_scope::LUAU_TIMETRACE_SCOPE;
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_function(
         &mut self,
-        func: *mut AstExprFunction,
+        func_id: FuncId,
+        func_ref: &AstExprFunction,
         protoflags: &mut u8,
     ) -> Result<u32, crate::records::compiler::CompileAbort> {
         LUAU_TIMETRACE_SCOPE!("Compiler::compileFunction", "Compiler");
-        let func_ref = unsafe { &*func };
         if !func_ref.debugname.is_empty() {
             LUAU_TIMETRACE_ARGUMENT!("name", self.names.as_str_lossy(func_ref.debugname));
         }
 
-        LUAU_ASSERT!(!self.functions.contains(&func));
+        LUAU_ASSERT!(!self.functions.contains(&func_id));
         LUAU_ASSERT!(
             self.reg_top == 0
                 && self.stack_size == 0
@@ -29,7 +30,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 && self.upvals.is_empty()
         );
         if nux_luau_common::FFlag::LuauExportValueSyntax.get() {
-            self.current_function = func;
+            self.current_function = func_id;
+            self.current_function_depth = func_ref.function_depth;
+            self.current_function_location = func_ref.location;
         }
 
         if nux_luau_common::FFlag::LuauExportValueSyntax.get()
@@ -46,7 +49,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             .bytecode
             .begin_function(self_.saturating_add(func_args.len()) as u8, func_ref.vararg);
 
-        self.set_debug_line_ast_node(func as *mut AstNode);
+        self.set_debug_line_location(&func_ref.location);
 
         if func_ref.vararg {
             self.bytecode.emit_abc(
@@ -57,8 +60,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             );
         }
 
-        let args = self.alloc_reg(
-            func as *mut AstNode,
+        let args = self.alloc_reg_loc(
+            func_ref.location,
             self_.saturating_add(func_args.len()) as u32,
         )?;
         if func_ref.self_.is_some() {
@@ -71,7 +74,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         self.arg_count = self.local_stack.len();
         let stat = func_ref.body;
         let mut terminates_early = false;
-        self.current_function = func;
+        self.current_function = func_id;
+        self.current_function_depth = func_ref.function_depth;
+        self.current_function_location = func_ref.location;
 
         if nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get() && self.at_top_level() {
             self.preallocate_hoisted_classes(stat)?;
@@ -103,11 +108,11 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         if self.options.optimization_level >= 1 && self.options.debug_level >= 2 {
-            self.gather_const_upvals(func)?;
+            self.gather_const_upvals(func_ref)?;
         }
 
         self.bytecode.set_debug_function_line_defined(
-            (func_ref.base.base.location.begin.line as i32).saturating_add(1),
+            (func_ref.location.begin.line as i32).saturating_add(1),
         );
 
         if self.options.debug_level >= 1 && !func_ref.debugname.is_empty() {
@@ -144,14 +149,14 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
 
         if self.bytecode.get_instruction_count() > 1000000 {
             return Err(self.abort_compile(
-                func_ref.base.base.location,
+                func_ref.location,
                 format_args!(
                     "Exceeded function instruction limit; split the function into parts to compile"
                 ),
             ));
         }
 
-        if let Some(func_type) = self.function_types.find(&func) {
+        if let Some(func_type) = self.function_types.find(&func_id) {
             self.bytecode.set_function_type_info(func_type.clone());
         }
 
@@ -194,7 +199,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             cost_model,
         );
 
-        if let Some(f) = self.functions.get_or_insert(func) {
+        if let Some(f) = self.functions.get_or_insert(func_id) {
             f.id = fid;
             f.upvals = self.upvals.clone();
         }
@@ -225,7 +230,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 None
             };
 
-            if let Some(f) = self.functions.get_or_insert(func) {
+            if let Some(f) = self.functions.get_or_insert(func_id) {
                 // C++: `f.canInline = !(DebugLuauNoInline && func->hasAttribute(DebugNoinline))`.
                 f.can_inline = !nux_luau_common::FFlag::DebugLuauNoInline.get()
                     || func_ref
@@ -247,7 +252,9 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         self.arg_count = 0;
         self.has_loops = false;
         self.has_multi_ret = false;
-        self.current_function = core::ptr::null_mut();
+        self.current_function = FuncId::NONE;
+        self.current_function_depth = 0;
+        self.current_function_location = Location::default();
         self.reg_top = saved_reg_top;
         Ok(fid)
     }

@@ -1,14 +1,12 @@
-use crate::arena::{AstSlice, BlockId, LocalId};
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, BlockId, ExprId, LocalId};
 use crate::records::ast_stat_for_in::AstStatForIn;
 use crate::records::location::Location;
 
 impl AstStatForIn {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub const fn new(
         vars: AstSlice<LocalId>,
-        values: AstArray<*mut AstExpr>,
+        values: AstSlice<ExprId>,
         body: BlockId,
         has_in: bool,
         in_location: Location,
@@ -29,9 +27,9 @@ impl AstStatForIn {
 
 #[allow(non_snake_case)]
 #[allow(clippy::too_many_arguments)]
-pub fn ast_stat_for_in_ast_stat_for_in(
+pub const fn ast_stat_for_in_ast_stat_for_in(
     vars: AstSlice<LocalId>,
-    values: AstArray<*mut AstExpr>,
+    values: AstSlice<ExprId>,
     body: BlockId,
     has_in: bool,
     in_location: Location,

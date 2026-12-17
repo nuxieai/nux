@@ -1,31 +1,40 @@
-use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_expr_group::AstExprGroup;
-use nux_luau_ast::records::ast_expr_type_assertion::AstExprTypeAssertion;
-use nux_luau_ast::records::ast_node::AstNode;
-use nux_luau_ast::rtti::{ast_node_as, AstNodeClass};
+use nux_luau_ast::arena::{AstArena, ExprId, FuncId};
+use nux_luau_ast::records::ast_expr::AstExprKind;
+use nux_luau_ast::records::ast_expr_local::AstExprLocal;
+use nux_luau_ast::records::ast_expr_table::AstExprTable;
 
-pub fn unwrap_expr_of_type<T>(node: *mut AstExpr) -> *mut T
-where
-    T: AstNodeClass,
-{
-    if node.is_null() {
-        return core::ptr::null_mut();
+/// Unwrap surrounding `AstExprGroup` and `AstExprTypeAssertion` nodes.
+pub fn unwrap_expr(arena: &AstArena, mut node: ExprId) -> ExprId {
+    while let Some(expr) = arena.expr(node) {
+        match expr.kind {
+            AstExprKind::Group(group) => node = group.expr,
+            AstExprKind::TypeAssertion(assertion) => node = assertion.expr,
+            _ => break,
+        }
     }
+    node
+}
 
-    let expr = unsafe { ast_node_as::<T>(node as *mut AstNode) };
-    if !expr.is_null() {
-        return expr;
+pub fn unwrap_expr_table(arena: &AstArena, node: ExprId) -> Option<(ExprId, AstExprTable)> {
+    let unwrapped = unwrap_expr(arena, node);
+    match arena.expr(unwrapped)?.kind {
+        AstExprKind::Table(table) => Some((unwrapped, table)),
+        _ => None,
     }
+}
 
-    if let Some(group) = unsafe { ast_node_as::<AstExprGroup>(node as *mut AstNode).as_ref() } {
-        return unwrap_expr_of_type::<T>(group.expr);
+pub fn unwrap_expr_local(arena: &AstArena, node: ExprId) -> Option<(ExprId, AstExprLocal)> {
+    let unwrapped = unwrap_expr(arena, node);
+    match arena.expr(unwrapped)?.kind {
+        AstExprKind::Local(local) => Some((unwrapped, local)),
+        _ => None,
     }
+}
 
-    if let Some(assertion) =
-        unsafe { ast_node_as::<AstExprTypeAssertion>(node as *mut AstNode).as_ref() }
-    {
-        return unwrap_expr_of_type::<T>(assertion.expr);
+pub fn unwrap_expr_function(arena: &AstArena, node: ExprId) -> Option<FuncId> {
+    let unwrapped = unwrap_expr(arena, node);
+    match arena.expr(unwrapped)?.kind {
+        AstExprKind::Function(func_id) => Some(func_id),
+        _ => None,
     }
-
-    core::ptr::null_mut()
 }

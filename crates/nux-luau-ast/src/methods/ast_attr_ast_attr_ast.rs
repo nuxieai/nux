@@ -1,6 +1,5 @@
-use crate::records::ast_array::AstArray;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::ast_attr::{AstAttr, AstAttrType};
-use crate::records::ast_expr::AstExpr;
 use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
 
@@ -8,7 +7,7 @@ impl AstAttr {
     pub fn ast_attr_location_type_item_ast_array_ast_expr(
         location: Location,
         r#type: AstAttrType,
-        args: AstArray<*mut AstExpr>,
+        args: AstSlice<ExprId>,
     ) -> Self {
         Self {
             base: AstNode {

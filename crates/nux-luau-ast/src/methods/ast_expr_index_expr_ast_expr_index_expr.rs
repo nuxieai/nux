@@ -1,29 +1,16 @@
-use crate::records::ast_expr::AstExpr;
+use crate::arena::ExprId;
 use crate::records::ast_expr_index_expr::AstExprIndexExpr;
-use crate::records::ast_node::AstNode;
-use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstExprIndexExpr {
-    pub fn new(location: Location, expr: *mut AstExpr, index: *mut AstExpr) -> Self {
-        Self {
-            base: AstExpr {
-                base: AstNode {
-                    class_index: <Self as AstNodeClass>::CLASS_INDEX,
-                    location,
-                },
-            },
-            expr,
-            index,
-        }
+    pub const fn new(expr: ExprId, index: ExprId) -> Self {
+        Self { expr, index }
     }
 }
 
 #[allow(non_snake_case)]
-pub fn ast_expr_index_expr_ast_expr_index_expr(
-    location: Location,
-    expr: *mut AstExpr,
-    index: *mut AstExpr,
+pub const fn ast_expr_index_expr_ast_expr_index_expr(
+    expr: ExprId,
+    index: ExprId,
 ) -> AstExprIndexExpr {
-    AstExprIndexExpr::new(location, expr, index)
+    AstExprIndexExpr::new(expr, index)
 }

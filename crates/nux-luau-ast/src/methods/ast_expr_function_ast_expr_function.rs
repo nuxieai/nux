@@ -1,16 +1,13 @@
 use crate::arena::{
     AstSlice, AttrId, BlockId, GenericTypeId, GenericTypePackId, LocalId, TypePackId,
 };
-use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_name::AstName;
-use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstExprFunction {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub const fn new(
         location: Location,
         attributes: AstSlice<AttrId>,
         generics: AstSlice<GenericTypeId>,
@@ -27,12 +24,7 @@ impl AstExprFunction {
         arg_location: Option<Location>,
     ) -> Self {
         Self {
-            base: AstExpr {
-                base: AstNode {
-                    class_index: <Self as AstNodeClass>::CLASS_INDEX,
-                    location,
-                },
-            },
+            location,
             attributes,
             generics,
             generic_packs,

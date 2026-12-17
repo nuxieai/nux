@@ -2,15 +2,15 @@ use crate::enums::kind::Kind;
 use crate::enums::type_constant_folding::Type;
 use crate::records::compiler::Compiler;
 use crate::records::l_value::{LValue, LValueName};
-use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::arena::ExprId;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_l_value_index(
         &mut self,
         reg: u8,
-        index: *mut AstExpr,
+        index: ExprId,
     ) -> Result<LValue, crate::records::compiler::CompileAbort> {
-        let location = unsafe { (*index).base.location };
+        let location = self.arena.expr_location(index);
         let cv = self.get_constant(index);
         Ok(
             if cv.r#type == Type::Type_Number && {

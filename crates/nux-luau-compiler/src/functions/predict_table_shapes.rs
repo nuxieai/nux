@@ -1,5 +1,4 @@
-use nux_luau_ast::arena::{AstArena, BlockId};
-use nux_luau_ast::records::ast_expr_table::AstExprTable;
+use nux_luau_ast::arena::{AstArena, BlockId, ExprId};
 use nux_luau_ast::records::ast_name_table::AstNameTable;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
@@ -8,7 +7,7 @@ use crate::records::table_shape::TableShape;
 
 pub fn predict_table_shapes(
     arena: &AstArena,
-    shapes: &mut DenseHashMap<*mut AstExprTable, TableShape>,
+    shapes: &mut DenseHashMap<ExprId, TableShape>,
     root: BlockId,
     names: &AstNameTable,
 ) {

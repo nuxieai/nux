@@ -1,10 +1,10 @@
 use crate::records::constant::Constant;
 use crate::type_aliases::expr_constant_change_log::ExprConstantChangeLog;
-use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::arena::ExprId;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
 
 pub fn undo_changes_dense_hash_map_ast_expr_constant_expr_constant_change_log(
-    constants: &mut DenseHashMap<*mut AstExpr, Constant>,
+    constants: &mut DenseHashMap<ExprId, Constant>,
     changes: &ExprConstantChangeLog,
 ) {
     for it in changes.iter().rev() {

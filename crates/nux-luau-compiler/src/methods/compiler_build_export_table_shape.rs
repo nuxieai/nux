@@ -1,4 +1,3 @@
-use crate::records::compile_error::CompileError;
 use crate::records::compiler::Compiler;
 use nux_luau_bytecode::records::table_shape::TableShape;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
@@ -43,7 +42,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 *c_slot = -1;
             }
             if variable.constant && !variable.written {
-                let value_cid = self.get_constant_index(variable.init)?;
+                let value_cid = match variable.init.as_expr() {
+                    Some(init_expr) => self.get_constant_index(init_expr)?,
+                    None => -1,
+                };
                 if value_cid < 0 {
                     return Ok(());
                 }

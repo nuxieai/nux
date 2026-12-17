@@ -1,8 +1,5 @@
-use crate::arena::AstSlice;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_call::AstExprCall;
-use crate::records::ast_expr_index_name::AstExprIndexName;
-use crate::records::ast_node::AstNode;
+use crate::arena::{AstSlice, ExprId};
+use crate::records::ast_expr::AstExprKind;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::name::Name;
@@ -13,21 +10,21 @@ impl Parser<'_, '_> {
     pub fn parse_method_call(
         &mut self,
         start: Position,
-        mut expr: *mut AstExpr,
-    ) -> Result<*mut AstExpr, crate::records::parser::ParseAbort> {
+        mut expr: ExprId,
+    ) -> Result<ExprId, crate::records::parser::ParseAbort> {
         let op_position = self.lexer.current().location.begin;
         self.next_lexeme();
 
         let index: Name = self.parse_index_name("method name", &op_position)?;
 
-        let func = self.alloc(AstExprIndexName::new(
+        let func = self.arena.alloc_expr_index_name(
             Location::new(start, index.location.end),
             expr,
             index.name,
             index.location,
             op_position,
             ':' as core::ffi::c_char,
-        ));
+        );
 
         let (type_arguments, cst_slot) = if self.lexer.current().r#type == Type('<' as i32)
             && self.lexer.lookahead().r#type == Type('<' as i32)
@@ -37,21 +34,16 @@ impl Parser<'_, '_> {
             (AstSlice::EMPTY, None)
         };
 
-        expr = self.parse_function_args(func as *mut AstExpr, true)?;
+        expr = self.parse_function_args(func, true)?;
 
         if let Some(slot) = cst_slot {
-            self.set_cst_expr_call_explicit_types(expr as *mut AstNode, slot);
+            self.set_cst_expr_call_explicit_types(expr, slot);
         }
 
-        if !expr.is_null() && !type_arguments.is_empty() {
-            let call = unsafe {
-                crate::rtti::ast_node_as::<AstExprCall>(
-                    expr as *mut crate::records::ast_node::AstNode,
-                )
-            };
-            if !call.is_null() {
-                unsafe {
-                    (*call).type_arguments = type_arguments;
+        if expr.is_some() && !type_arguments.is_empty() {
+            if let Some(AstExprKind::Call(call_id)) = self.arena.expr(expr).map(|node| node.kind) {
+                if let Some(call) = self.arena.expr_call_mut(call_id) {
+                    call.type_arguments = type_arguments;
                 }
             }
         }

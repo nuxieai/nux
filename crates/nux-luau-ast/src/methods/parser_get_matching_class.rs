@@ -1,15 +1,12 @@
-use crate::arena::StatId;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_global::AstExprGlobal;
-use crate::records::ast_node::AstNode;
+use crate::arena::{ExprId, StatId};
+use crate::records::ast_expr::AstExprKind;
 use crate::records::parser::Parser;
 
 impl Parser<'_, '_> {
-    pub fn get_matching_class(&self, expr: *mut AstExpr) -> StatId {
+    pub fn get_matching_class(&self, expr: ExprId) -> StatId {
         nux_luau_common::LUAU_ASSERT!(nux_luau_common::FFlag::DebugLuauUserDefinedClasses.get());
-        let global = unsafe { crate::rtti::ast_node_as::<AstExprGlobal>(expr as *mut AstNode) };
-        if !global.is_null() {
-            if let Some(&class_decl) = self.classes_within_module.find(unsafe { &(*global).name }) {
+        if let Some(AstExprKind::Global(global)) = self.arena.expr(expr).map(|node| node.kind) {
+            if let Some(&class_decl) = self.classes_within_module.find(&global.name) {
                 return class_decl;
             }
         }

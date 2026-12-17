@@ -1,7 +1,6 @@
 use crate::arena::{AstSlice, AttrId, StatId};
 use crate::enums::type_lexer::Type;
 use crate::functions::is_enough_values::is_enough_values;
-use crate::records::ast_array::AstArray;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
@@ -55,7 +54,7 @@ impl Parser<'_, '_> {
 
             self.pop_match_recovery_stop(Type::ReservedEnd.0 as usize);
 
-            let location = Location::new(start.begin, unsafe { (*body).base.base.location.end });
+            let location = Location::new(start.begin, self.arena.func_location(body).end);
 
             let node = self.arena.alloc_stat_local_function(
                 location,
@@ -88,7 +87,7 @@ impl Parser<'_, '_> {
                     .to_string(self.lexer.source(), self.lexer.names());
                 return self.report_stat_error(
                     loc,
-                    AstArray::default(),
+                    AstSlice::EMPTY,
                     AstSlice::EMPTY,
                     format_args!(
                         "Expected 'function' after local declaration with attribute, but got {} instead",
@@ -144,11 +143,11 @@ impl Parser<'_, '_> {
 
             let end = match p.scratch_last(values).copied() {
                 None => *p.lexer.previous_location(),
-                Some(last) => unsafe { (*last).base.location },
+                Some(last) => p.arena.expr_location(last),
             };
 
             let vars_array = p.copy_scratch_locals(vars);
-            let values_array = p.copy_scratch(values);
+            let values_array = p.copy_scratch_exprs(values);
             let location = Location::new(start.begin, end.end);
             let node = p.arena.alloc_stat_local(
                 location,
@@ -164,7 +163,8 @@ impl Parser<'_, '_> {
                 p.record_cst_stat_local(node, names, vars_comma_positions, values_comma_positions);
             }
 
-            if is_const && !is_enough_values(p.scratch_slice(values), p.scratch_len(vars)) {
+            if is_const && !is_enough_values(&p.arena, p.scratch_slice(values), p.scratch_len(vars))
+            {
                 p.report(
                     location,
                     format_args!("Missing initializer in const declaration"),

@@ -1,22 +1,23 @@
 use crate::enums::type_compiler::Type;
 use crate::records::compiler::Compiler;
 use crate::records::loop_jump::LoopJump;
-use nux_luau_ast::records::ast_expr_binary::{AstExprBinary, AstExprBinary_Op};
-use nux_luau_ast::records::ast_node::AstNode;
+use alloc::vec::Vec;
+use nux_luau_ast::arena::ExprId;
+use nux_luau_ast::records::ast_expr::AstExprKind;
+use nux_luau_ast::records::ast_expr_binary::AstExprBinary_Op;
 use nux_luau_ast::records::ast_stat_if::AstStatIf;
 use nux_luau_ast::records::location::Location;
-use nux_luau_ast::rtti::ast_node_as;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     #[inline(never)]
     fn compile_stat_if_loop_jump(
         &mut self,
-        condition: *mut nux_luau_ast::records::ast_expr::AstExpr,
+        condition: ExprId,
         jump_type: Type,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
         let mut else_jump = Vec::new();
-        self.compile_condition_value(condition, core::ptr::null(), &mut else_jump, true)?;
+        self.compile_condition_value(condition, None, &mut else_jump, true)?;
         for jump in else_jump {
             self.loop_jumps.push(LoopJump {
                 r#type: jump_type,
@@ -38,9 +39,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             return Ok(());
         }
 
-        let cand = unsafe { ast_node_as::<AstExprBinary>(stat.condition as *mut AstNode) };
-        if !cand.is_null() {
-            let cand = unsafe { &*cand };
+        if let Some(AstExprKind::Binary(cand)) = self.arena.expr(stat.condition).map(|n| n.kind) {
             if cand.op == AstExprBinary_Op::And && self.is_constant_false(cand.right) {
                 self.compile_expr_side(cand.left)?;
                 if stat.elsebody.is_some() {
@@ -77,7 +76,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
 
         let mut else_jump = Vec::new();
-        self.compile_condition_value(stat.condition, core::ptr::null(), &mut else_jump, false)?;
+        self.compile_condition_value(stat.condition, None, &mut else_jump, false)?;
         self.compile_stat_block(stat.thenbody)?;
 
         if stat.elsebody.is_some() && !else_jump.is_empty() {

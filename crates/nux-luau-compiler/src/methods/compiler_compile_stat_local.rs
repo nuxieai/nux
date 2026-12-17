@@ -20,12 +20,10 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let stat_vars = self.arena.locals(stat_ref.vars);
 
         if self.options.optimization_level >= 1 {
-            if let (&[local], &[value]) = (stat_vars, stat_ref.values.as_slice()) {
-                let re = self.get_expr_local(value);
-
-                if !re.is_null() {
+            if let (&[local], &[value]) = (stat_vars, self.arena.exprs(stat_ref.values)) {
+                if let Some(re) = self.get_expr_local(value) {
                     let lv_written = self.variables.find(&local).is_some_and(|lv| lv.written);
-                    let rv_local = unsafe { (*re).local };
+                    let rv_local = re.local;
                     let rv_written = self.variables.find(&rv_local).is_some_and(|rv| rv.written);
                     let reg = self.get_expr_local_reg(value);
                     let lv_exported = self
@@ -49,7 +47,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         let vars = self.alloc_reg_loc(location, stat_vars.len() as u32)?;
         let allocpc = self.bytecode.get_debug_pc();
 
-        self.compile_expr_list_temp(&stat_ref.values, vars, stat_vars.len() as u8, true)?;
+        self.compile_expr_list_temp(stat_ref.values, vars, stat_vars.len() as u8, true)?;
 
         for (i, &local) in stat_vars.iter().enumerate() {
             let local_variable = self.variables.find(&local).copied().unwrap_or_default();

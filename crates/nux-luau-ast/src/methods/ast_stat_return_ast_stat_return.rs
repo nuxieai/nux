@@ -1,14 +1,13 @@
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::ast_stat_return::AstStatReturn;
 
 impl AstStatReturn {
-    pub fn new(list: AstArray<*mut AstExpr>) -> Self {
+    pub const fn new(list: AstSlice<ExprId>) -> Self {
         Self { list }
     }
 }
 
 #[allow(non_snake_case)]
-pub fn ast_stat_return_ast_stat_return(list: AstArray<*mut AstExpr>) -> AstStatReturn {
+pub const fn ast_stat_return_ast_stat_return(list: AstSlice<ExprId>) -> AstStatReturn {
     AstStatReturn::new(list)
 }

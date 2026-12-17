@@ -1,6 +1,6 @@
-use crate::records::ast_expr::AstExpr;
+use crate::arena::ExprId;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AstTypeTypeof {
-    pub expr: *mut AstExpr,
+    pub expr: ExprId,
 }

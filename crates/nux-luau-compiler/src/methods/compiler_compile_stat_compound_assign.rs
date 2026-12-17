@@ -1,4 +1,5 @@
 use crate::records::compiler::Compiler;
+use alloc::vec;
 use nux_luau_ast::records::ast_expr_binary::AstExprBinaryOp;
 use nux_luau_ast::records::ast_stat_compound_assign::AstStatCompoundAssign;
 use nux_luau_ast::records::location::Location;

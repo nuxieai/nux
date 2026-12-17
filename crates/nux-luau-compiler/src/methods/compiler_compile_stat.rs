@@ -1,8 +1,7 @@
 use crate::records::compiler::Compiler;
 use nux_luau_ast::arena::{BlockId, StatId};
-use nux_luau_ast::records::ast_node::AstNode;
+use nux_luau_ast::records::ast_expr::AstExprKind;
 use nux_luau_ast::records::ast_stat::{AstStatKind, AstStatNode};
-use nux_luau_ast::rtti;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 
@@ -83,15 +82,22 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             }
 
             AstStatKind::Expr(stat) => {
-                let expr = unsafe {
-                    rtti::ast_node_as::<nux_luau_ast::records::ast_expr_call::AstExprCall>(
-                        stat.expr as *mut AstNode,
-                    )
-                };
-                if !expr.is_null() {
-                    self.compile_expr_call(expr, self.reg_top as u8, 0, false, false)?;
-                } else {
-                    self.compile_expr_side(stat.expr)?;
+                if let Some(&expr_node) = self.arena.expr(stat.expr) {
+                    if let AstExprKind::Call(call_id) = expr_node.kind {
+                        if let Some(&call_ref) = self.arena.expr_call(call_id) {
+                            self.compile_expr_call(
+                                stat.expr,
+                                expr_node.location,
+                                &call_ref,
+                                self.reg_top as u8,
+                                0,
+                                false,
+                                false,
+                            )?;
+                        }
+                    } else {
+                        self.compile_expr_side(stat.expr)?;
+                    }
                 }
             }
 

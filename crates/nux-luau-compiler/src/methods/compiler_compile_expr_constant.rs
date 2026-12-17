@@ -1,17 +1,16 @@
 use crate::enums::type_constant_folding::Type;
 use crate::records::compiler::Compiler;
 use crate::records::constant::Constant;
-use nux_luau_ast::records::ast_expr::AstExpr;
+use nux_luau_ast::records::location::Location;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_expr_constant(
         &mut self,
-        node: *mut AstExpr,
+        location: Location,
         cv: &Constant,
         target: u8,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let location = unsafe { (*node).base.location };
         match cv.r#type {
             Type::Type_Nil => {
                 self.bytecode

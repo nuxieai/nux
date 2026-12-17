@@ -18,7 +18,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
             return Ok(());
         };
 
-        self.compile_expr_list_temp(&stat_ref.list, frame.target, frame.target_count, false)?;
+        self.compile_expr_list_temp(stat_ref.list, frame.target, frame.target_count, false)?;
 
         self.close_locals(frame.local_offset);
 

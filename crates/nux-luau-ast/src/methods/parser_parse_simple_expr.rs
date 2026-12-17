@@ -1,9 +1,4 @@
-use crate::arena::AstSlice;
-use crate::records::ast_array::AstArray;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_constant_bool::AstExprConstantBool;
-use crate::records::ast_expr_constant_nil::AstExprConstantNil;
-use crate::records::ast_expr_varargs::AstExprVarargs;
+use crate::arena::{AstSlice, ExprId};
 use crate::records::ast_name::AstName;
 use crate::records::lexeme::Type;
 use crate::records::parser::{ParseAbort, Parser};
@@ -14,7 +9,7 @@ impl Parser<'_, '_> {
     /// parse_simple_expr -> parse_primary_expr -> parse_prefix_expr`) stays
     /// within a minimal stack frame even in unoptimized debug builds.
     #[inline(never)]
-    fn parse_simple_expr_other(&mut self) -> Result<*mut AstExpr, ParseAbort> {
+    fn parse_simple_expr_other(&mut self) -> Result<ExprId, ParseAbort> {
         let start = self.lexer.current().location;
         let ty = self.lexer.current().r#type;
 
@@ -24,74 +19,65 @@ impl Parser<'_, '_> {
 
         if ty == Type::ReservedNil {
             self.next_lexeme();
-            return Ok(self.alloc(AstExprConstantNil::new(start)) as *mut AstExpr);
+            return Ok(self.arena.alloc_expr_constant_nil(start));
         }
         if ty == Type::ReservedTrue {
             self.next_lexeme();
-            return Ok(self.alloc(AstExprConstantBool::new(start, true)) as *mut AstExpr);
+            return Ok(self.arena.alloc_expr_constant_bool(start, true));
         }
         if ty == Type::ReservedFalse {
             self.next_lexeme();
-            return Ok(self.alloc(AstExprConstantBool::new(start, false)) as *mut AstExpr);
+            return Ok(self.arena.alloc_expr_constant_bool(start, false));
         }
         if ty == Type::ReservedFunction {
             let match_function = *self.lexer.current();
             self.next_lexeme();
 
-            return Ok(self
-                .parse_function_body(
-                    false,
-                    &match_function,
-                    &AstName::new(),
-                    None,
-                    AstSlice::EMPTY,
-                    false,
-                    None,
-                )?
-                .0 as *mut AstExpr);
+            let (func_id, _) = self.parse_function_body(
+                false,
+                &match_function,
+                &AstName::new(),
+                None,
+                AstSlice::EMPTY,
+                false,
+                None,
+            )?;
+            let loc = self.arena.func_location(func_id);
+            return Ok(self.arena.alloc_expr_function(loc, func_id));
         }
         if ty == Type::BrokenString {
             self.next_lexeme();
-            return Ok(self.report_expr_error(
+            return self.report_expr_error(
                 start,
-                AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
+                AstSlice::EMPTY,
                 format_args!("Malformed string; did you forget to finish it?"),
-            )? as *mut AstExpr);
+            );
         }
         if ty == Type::BrokenInterpDoubleBrace {
             self.next_lexeme();
-            return Ok(self.report_expr_error(
+            return self.report_expr_error(
                 start,
-                AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
+                AstSlice::EMPTY,
                 format_args!("Double braces are not permitted within interpolated strings; did you mean '\\{{'?"),
-            )? as *mut AstExpr);
+            );
         }
         if ty == Type::Dot3 {
             if self.function_stack.last().is_some_and(|f| f.vararg) {
                 self.next_lexeme();
-                return Ok(self.alloc(AstExprVarargs::new(start)) as *mut AstExpr);
+                return Ok(self.arena.alloc_expr_varargs(start));
             }
             self.next_lexeme();
-            return Ok(self.report_expr_error(
+            return self.report_expr_error(
                 start,
-                AstArray {
-                    data: core::ptr::null_mut(),
-                    size: 0,
-                },
+                AstSlice::EMPTY,
                 format_args!("Cannot use '...' outside of a vararg function"),
-            )? as *mut AstExpr);
+            );
         }
 
         self.parse_primary_expr(false)
     }
 
-    pub fn parse_simple_expr(&mut self) -> Result<*mut AstExpr, ParseAbort> {
+    pub fn parse_simple_expr(&mut self) -> Result<ExprId, ParseAbort> {
         let ty = self.lexer.current().r#type;
         if ty == Type::Name || ty == Type('(' as i32) {
             return self.parse_primary_expr(false);

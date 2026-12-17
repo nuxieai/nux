@@ -14,14 +14,11 @@ use crate::records::table_shape::TableShape;
 use crate::records::variable::Variable;
 use alloc::string::String;
 use alloc::vec::Vec;
-use nux_luau_ast::arena::{AstArena, LocalId};
-use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_expr_function::AstExprFunction;
-use nux_luau_ast::records::ast_expr_table::AstExprTable;
+use nux_luau_ast::arena::{AstArena, ExprId, FuncId, LocalId};
 use nux_luau_ast::records::ast_local::AstLocal;
 use nux_luau_ast::records::ast_name::AstName;
 use nux_luau_ast::records::ast_name_table::AstNameTable;
+use nux_luau_ast::records::location::Location;
 use nux_luau_bytecode::records::bytecode_builder::BytecodeBuilder;
 use nux_luau_common::enums::luau_bytecode_type::LuauBytecodeType;
 use nux_luau_common::records::dense_hash_map::DenseHashMap;
@@ -41,23 +38,23 @@ pub struct Compiler<'a, 'enc> {
     pub bytecode: &'a mut BytecodeBuilder<'enc>,
     pub(crate) options: &'a ResolvedCompileOptions<'a>,
     pub(crate) arena: &'a AstArena,
-    pub functions: DenseHashMap<*mut AstExprFunction, Function>,
+    pub functions: DenseHashMap<FuncId, Function>,
     pub locals: DenseHashMap<LocalId, Local>,
     pub globals: DenseHashMap<AstName, Global>,
     pub variables: DenseHashMap<LocalId, Variable>,
-    pub constants: DenseHashMap<*mut AstExpr, Constant>,
+    pub constants: DenseHashMap<ExprId, Constant>,
     pub locstants: DenseHashMap<LocalId, Constant>,
     pub(crate) const_strings: ConstStringPool<'a>,
     pub table_constants: DenseHashMap<LocalId, TableConstantKind>,
-    pub table_shapes: DenseHashMap<*mut AstExprTable, TableShape>,
-    pub builtins: DenseHashMap<*mut AstExprCall, i32>,
+    pub table_shapes: DenseHashMap<ExprId, TableShape>,
+    pub builtins: DenseHashMap<ExprId, i32>,
     pub userdata_types: DenseHashMap<AstName, u8>,
-    pub function_types: DenseHashMap<*mut AstExprFunction, Vec<u8>>,
+    pub function_types: DenseHashMap<FuncId, Vec<u8>>,
     pub local_types: DenseHashMap<LocalId, LuauBytecodeType>,
-    pub expr_types: DenseHashMap<*mut AstExpr, LuauBytecodeType>,
+    pub expr_types: DenseHashMap<ExprId, LuauBytecodeType>,
     pub class_locals: DenseHashMap<AstName, LocalId>,
-    pub inline_builtins: DenseHashMap<*mut AstExprCall, i32>,
-    pub inline_builtins_backup: DenseHashMap<*mut AstExprCall, i32>,
+    pub inline_builtins: DenseHashMap<ExprId, i32>,
+    pub inline_builtins_backup: DenseHashMap<ExprId, i32>,
     pub expr_changes: Vec<crate::records::expr_constant_change::ExprConstantChange>,
     pub local_changes: Vec<crate::records::local_constant_change::LocalConstantChange>,
     pub builtin_types: BuiltinAstTypes,
@@ -70,7 +67,9 @@ pub struct Compiler<'a, 'enc> {
     pub arg_count: usize,
     pub has_loops: bool,
     pub has_multi_ret: bool,
-    pub current_function: *mut AstExprFunction,
+    pub current_function: FuncId,
+    pub current_function_depth: usize,
+    pub current_function_location: Location,
     pub block_depth: usize,
     pub getfenv_used: bool,
     pub setfenv_used: bool,

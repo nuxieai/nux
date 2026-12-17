@@ -4,14 +4,14 @@ pub struct Hasher;
 
 impl
     nux_luau_common::records::dense_hash_table::DenseHasher<(
-        *mut nux_luau_ast::records::ast_expr_table::AstExprTable,
+        nux_luau_ast::arena::ExprId,
         nux_luau_ast::records::ast_name::AstName,
     )> for Hasher
 {
     fn hash(
         &self,
         key: &(
-            *mut nux_luau_ast::records::ast_expr_table::AstExprTable,
+            nux_luau_ast::arena::ExprId,
             nux_luau_ast::records::ast_name::AstName,
         ),
     ) -> usize {

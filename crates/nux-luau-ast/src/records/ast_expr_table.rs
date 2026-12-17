@@ -1,17 +1,16 @@
-#[repr(C)]
-#[derive(Debug, Clone)]
+use crate::arena::{AstSlice, ExprId};
+
+#[derive(Debug, Clone, Copy)]
 #[allow(non_camel_case_types)]
 pub struct AstExprTable {
-    pub base: crate::records::ast_expr::AstExpr,
-    pub items: crate::records::ast_array::AstArray<crate::records::ast_expr_table::Item>,
+    pub items: AstSlice<Item>,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Item {
     pub kind: ItemKind,
-    pub key: *mut crate::records::ast_expr::AstExpr,
-    pub value: *mut crate::records::ast_expr::AstExpr,
+    pub key: ExprId,
+    pub value: ExprId,
 }
 
 #[repr(i32)]
@@ -20,10 +19,6 @@ pub enum ItemKind {
     List = 0,
     Record = 1,
     General = 2,
-}
-
-impl crate::rtti::AstNodeClass for AstExprTable {
-    const CLASS_INDEX: i32 = crate::rtti::ast_rtti_index("AstExprTable");
 }
 
 pub mod Item_ {

@@ -1,6 +1,6 @@
 use crate::arena::{AstSlice, StatId};
 use crate::functions::get_identifier::get_identifier;
-use crate::records::ast_expr_call::AstExprCall;
+use crate::records::ast_expr::AstExprKind;
 use crate::records::lexeme::Type;
 use crate::records::parser::Parser;
 
@@ -9,9 +9,12 @@ impl Parser<'_, '_> {
     fn parse_stat_after_keywords(&mut self) -> Result<StatId, crate::records::parser::ParseAbort> {
         let start = self.lexer.current().location;
         let expr = self.parse_primary_expr(true)?;
-        let expr_loc = unsafe { (*expr).base.location };
+        let expr_loc = self.arena.expr_location(expr);
 
-        if unsafe { crate::rtti::ast_node_is::<AstExprCall>(&(*expr).base) } {
+        if matches!(
+            self.arena.expr(expr).map(|node| node.kind),
+            Some(AstExprKind::Call(_))
+        ) {
             return Ok(self.arena.alloc_stat_expr(expr_loc, expr));
         }
 
@@ -100,7 +103,7 @@ impl Parser<'_, '_> {
             self.next_lexeme();
         }
 
-        let exprs = self.copy_initializer_list_t(&[expr]);
+        let exprs = self.arena.alloc_expr_slice(&[expr]);
 
         self.report_stat_error(
             expr_loc,

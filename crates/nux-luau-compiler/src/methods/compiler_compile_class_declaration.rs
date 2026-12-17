@@ -31,7 +31,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         // C++ `RegScope _(this)` after pushLocal: reclaims the transient `temp` register on
         // scope exit so it doesn't leak past the declaration (the port had dropped this).
         let saved_reg_top = self.reg_top;
-        if !decl.super_.is_null() {
+        if decl.super_.is_some() {
             let super_reg = self.get_expr_local_reg(decl.super_);
             let super_dest = self.alloc_reg_loc(location, if super_reg < 0 { 1 } else { 0 })?;
 
@@ -74,7 +74,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     let cid = self
                         .bytecode
                         .add_constant_string_bytes(self.names.as_bytes(method.function_name));
-                    let method_loc = unsafe { (*method.function).base.base.location };
+                    let method_loc = self.arena.func_location(method.function);
                     self.check_constant(cid, &method_loc)?;
                     shape.methodNames.push(cid);
                     self.bytecode

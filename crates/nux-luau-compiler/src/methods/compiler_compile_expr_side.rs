@@ -1,41 +1,34 @@
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_expr::AstExpr;
-use nux_luau_ast::records::ast_expr_call::AstExprCall;
-use nux_luau_ast::records::ast_expr_function::AstExprFunction;
-use nux_luau_ast::records::ast_expr_global::AstExprGlobal;
-use nux_luau_ast::records::ast_expr_local::AstExprLocal;
-use nux_luau_ast::records::ast_expr_varargs::AstExprVarargs;
-use nux_luau_ast::rtti;
+use nux_luau_ast::arena::ExprId;
+use nux_luau_ast::records::ast_expr::AstExprKind;
 
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_expr_side(
         &mut self,
-        node: *mut AstExpr,
+        node: ExprId,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        unsafe {
-            let ast_node = &*(node as *mut nux_luau_ast::records::ast_node::AstNode);
-            if rtti::ast_node_is::<AstExprLocal>(ast_node)
-                || rtti::ast_node_is::<AstExprGlobal>(ast_node)
-                || rtti::ast_node_is::<AstExprVarargs>(ast_node)
-                || rtti::ast_node_is::<AstExprFunction>(ast_node)
-                || self.is_constant(node)
-            {
-                return Ok(());
-            }
-
-            if rtti::ast_node_as::<AstExprCall>(
-                node as *mut nux_luau_ast::records::ast_node::AstNode,
-            )
-            .is_null()
-            {
-                self.bytecode
-                    .add_debug_remark(format_args!("expression only compiled for side effects"));
-            }
-
-            let saved_reg_top = self.reg_top;
-            self.compile_expr_auto(node)?;
-            self.reg_top = saved_reg_top;
+        let Some(kind) = self.arena.expr(node).map(|n| n.kind) else {
+            return Ok(());
+        };
+        if matches!(
+            kind,
+            AstExprKind::Local(_)
+                | AstExprKind::Global(_)
+                | AstExprKind::Varargs(_)
+                | AstExprKind::Function(_)
+        ) || self.is_constant(node)
+        {
+            return Ok(());
         }
+
+        if !matches!(kind, AstExprKind::Call(_)) {
+            self.bytecode
+                .add_debug_remark(format_args!("expression only compiled for side effects"));
+        }
+
+        let saved_reg_top = self.reg_top;
+        self.compile_expr_auto(node)?;
+        self.reg_top = saved_reg_top;
 
         Ok(())
     }

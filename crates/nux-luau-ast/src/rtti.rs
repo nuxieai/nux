@@ -77,13 +77,6 @@ impl AstNodeRef for *const AstNode {
     }
 }
 
-impl AstNodeRef for &crate::records::ast_expr::AstExpr {
-    #[inline]
-    fn class_index(self) -> Option<i32> {
-        Some(self.base.class_index)
-    }
-}
-
 #[inline]
 pub fn ast_node_is<T: AstNodeClass>(node: impl AstNodeRef) -> bool {
     node.class_index() == Some(T::CLASS_INDEX)

@@ -35,7 +35,7 @@ impl Parser<'_, '_> {
 
         self.restore_locals(locals_begin);
 
-        let cond_end = unsafe { (*cond).base.location.end };
+        let cond_end = self.arena.expr_location(cond).end;
         let node = self.arena.alloc_stat_repeat(
             Location::new(start.begin, cond_end),
             cond,

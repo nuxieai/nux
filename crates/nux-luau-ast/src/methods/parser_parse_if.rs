@@ -6,7 +6,7 @@
 //! the `else` keyword. `hasEnd` is propagated onto whichever block terminates
 //! the chain so the pretty-printer / CST consumers see the real end span.
 
-use crate::arena::{BlockId, StatId};
+use crate::arena::{BlockId, ExprId, StatId};
 use crate::records::ast_stat::AstStatKind;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
@@ -18,7 +18,7 @@ impl Parser<'_, '_> {
     fn parse_if_tail(
         &mut self,
         start: Location,
-        cond: *mut crate::records::ast_expr::AstExpr,
+        cond: ExprId,
         match_then: MatchLexeme,
         then_location: Option<Location>,
         thenbody: BlockId,

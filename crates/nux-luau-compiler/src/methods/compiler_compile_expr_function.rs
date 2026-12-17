@@ -1,5 +1,5 @@
 use crate::records::compiler::Compiler;
-use nux_luau_ast::records::ast_expr_function::AstExprFunction;
+use nux_luau_ast::arena::FuncId;
 use nux_luau_common::enums::luau_capture_type::LuauCaptureType;
 use nux_luau_common::enums::luau_opcode::LuauOpcode;
 use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
@@ -7,23 +7,19 @@ use nux_luau_common::macros::luau_assert::LUAU_ASSERT;
 impl<'a, 'enc> Compiler<'a, 'enc> {
     pub fn compile_expr_function(
         &mut self,
-        expr: *mut AstExprFunction,
+        func_id: FuncId,
         target: u8,
     ) -> Result<(), crate::records::compiler::CompileAbort> {
-        let Some(f) = self.functions.find(&expr) else {
+        let Some(f) = self.functions.find(&func_id) else {
             LUAU_ASSERT!(false);
             return Ok(());
         };
         let fid = f.id;
         let upvals = f.upvals.clone();
+        let loc = self.arena.func_location(func_id);
         let pid = self.bytecode.add_child_function(fid);
         if pid < 0 {
-            unsafe {
-                return Err(self.abort_compile(
-                    (*expr).base.base.location,
-                    format_args!("Exceeded closure limit"),
-                ));
-            }
+            return Err(self.abort_compile(loc, format_args!("Exceeded closure limit")));
         }
         self.captures.clear();
         for uv in upvals {
@@ -40,8 +36,8 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                     data: reg as u8,
                 });
             } else if let Some(uc) = self.locstants.find(&uv).copied() {
-                let reg = self.alloc_reg(expr as *mut _, 1)?;
-                self.compile_expr_constant(expr as *mut _, &uc, reg)?;
+                let reg = self.alloc_reg_loc(loc, 1)?;
+                self.compile_expr_constant(loc, &uc, reg)?;
                 self.captures.push(crate::records::capture::Capture {
                     r#type: LuauCaptureType::LCT_VAL,
                     data: reg,
@@ -56,7 +52,7 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
         }
         let mut shared = -1i16;
         if self.options.optimization_level >= 1
-            && self.should_share_closure(expr)
+            && self.should_share_closure(func_id)
             && !self.setfenv_used
         {
             let cid = self.bytecode.add_constant_closure(fid);
@@ -64,18 +60,16 @@ impl<'a, 'enc> Compiler<'a, 'enc> {
                 shared = cid as i16;
             }
         }
-        {
-            if shared >= 0 {
-                self.bytecode
-                    .emit_ad(LuauOpcode::LOP_DUPCLOSURE, target, shared);
-            } else {
-                self.bytecode
-                    .emit_ad(LuauOpcode::LOP_NEWCLOSURE, target, pid);
-            }
-            for c in &self.captures {
-                self.bytecode
-                    .emit_abc(LuauOpcode::LOP_CAPTURE, c.r#type as u8, c.data, 0);
-            }
+        if shared >= 0 {
+            self.bytecode
+                .emit_ad(LuauOpcode::LOP_DUPCLOSURE, target, shared);
+        } else {
+            self.bytecode
+                .emit_ad(LuauOpcode::LOP_NEWCLOSURE, target, pid);
+        }
+        for c in &self.captures {
+            self.bytecode
+                .emit_abc(LuauOpcode::LOP_CAPTURE, c.r#type as u8, c.data, 0);
         }
 
         Ok(())
