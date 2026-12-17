@@ -1019,8 +1019,10 @@ impl Scene {
     }
 
     /// Update the active display pixel ratio (artboard-to-surface scale) for
-    /// high-DPI offscreen rendering in `<scene3d>`. Returns `true` when changed.
+    /// high-DPI offscreen rendering in `<scene3d>` and pixel-aligned scroll
+    /// presentation. Returns `true` when `<scene3d>` changed.
     pub fn set_pixel_ratio(&mut self, pixel_ratio: f32) -> bool {
+        self.scrolls.set_pixel_scale(pixel_ratio);
         if self.scene3d.set_pixel_ratio(pixel_ratio) {
             self.revision = self.revision.saturating_add(1);
             true
@@ -3525,7 +3527,7 @@ impl Scene {
         if let Some(ref nodes) = declined_for_up {
             self.set_overlay_interactive_flags(nodes, false);
         }
-        let mut outcome = self.input.pointer_up_with_id(
+        let mut outcome = self.input.pointer_up_with_id_and_idle(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -3534,6 +3536,7 @@ impl Scene {
             x,
             y,
             pointer_id,
+            release_idle_dt,
         );
         if let Some(ref nodes) = declined_for_up {
             self.set_overlay_interactive_flags(nodes, true);
@@ -4052,15 +4055,14 @@ impl Scene {
             return;
         }
         let max_x = (shaped.width + 1.0 - vp_w).max(0.0);
-        if let Some(s) = self.scrolls.scroll_mut(sid) {
-            let mut next = s.offset_x.clamp(0.0, max_x);
+        if let Some((cur_x, cur_y)) = self.scrolls.scroll(sid).map(|s| (s.offset_x, s.offset_y)) {
+            let mut next = cur_x.clamp(0.0, max_x);
             if caret_x + 1.0 > next + vp_w {
                 next = (caret_x + 1.0 - vp_w).clamp(0.0, max_x);
             } else if caret_x < next {
                 next = caret_x.clamp(0.0, max_x);
             }
-            s.offset_x = next;
-            s.velocity_x = 0.0;
+            let _ = self.scrolls.set_content_offset(sid, next, cur_y);
         }
     }
 
@@ -5118,7 +5120,9 @@ impl Scene {
 
     /// Move `scroll_id` by `(dx, dy)` in wheel-delta sense, clamped to scroll range.
     pub fn scroll_region_by(&mut self, scroll_id: ScrollId, dx: f32, dy: f32) -> bool {
-        let moved = self.scrolls.scroll_by_clamped(scroll_id, dx, dy);
+        let moved = self
+            .scrolls
+            .scroll_by_clamped(scroll_id, dx, dy, self.reduce_motion);
         if moved {
             self.tree
                 .mark_dirty(NodeIdx::ROOT, DirtyBits::WORLD_TRANSFORM);
@@ -10001,20 +10005,20 @@ mod tests {
             .expect("scroll id");
         assert!((scene.scrolls.scroll(sid).unwrap().max_scroll_y() - 300.0).abs() < 1e-3);
 
-        // Drag upward by 60px over 0.05s -> offset_y = 60, velocity_y = 1200 px/s.
+        // Drag upward by 60px over 0.05s -> 10px slop removed => offset_y = 50, velocity_y = 1200 px/s.
         scene.pointer_down(50.0, 80.0);
         let mv = scene.pointer_move(50.0, 20.0, 0.05);
         assert_eq!(mv.scroll_active, Some(sid));
         scene.advance(0.016);
         let offset_after_drag = scene.scrolls.scroll(sid).unwrap().offset_y;
-        assert!((offset_after_drag - 60.0).abs() < 1e-2);
-        assert!((scene.transforms.world(first_row)[5] + 60.0).abs() < 1e-2);
+        assert!((offset_after_drag - 50.0).abs() < 1e-2);
+        assert!((scene.transforms.world(first_row)[5] + 50.0).abs() < 1e-2);
         assert!(
-            (scene.transforms.world(indicator)[4] - 60.0).abs() < 1e-2,
+            (scene.transforms.world(indicator)[4] - 50.0).abs() < 1e-2,
             "AnimationFollow must sample live ScrollConstraint directly"
         );
 
-        // Release -> inertia glides forward (0.25x Rive flick velocity scale) and reports owes_time = true.
+        // Release -> iOS 0.998/ms inertia glides forward and reports owes_time = true.
         scene.pointer_up(50.0, 20.0);
         let glide = scene.advance(0.05);
         assert!(glide.owes_time);
@@ -11749,11 +11753,12 @@ mod tests {
             "expected bounce-back to 0, got {settled_y}"
         );
 
-        // 2. Drag UP to offset ~65 (past halfway to child 1 at y=100) and release -> snaps to 100!
+        // 2. Drag UP slowly to offset ~65 (75px total minus 10px slop, past halfway to child 1 at y=100)
+        // and release -> snaps to 100!
         scene.pointer_down(50.0, 80.0);
-        scene.pointer_move(50.0, 74.0, 0.016); // start drag
-        scene.pointer_move(50.0, 15.0, 1.0); // slow drag so velocity is small, offset ~ 65
-        scene.pointer_up(50.0, 15.0);
+        scene.pointer_move(50.0, 74.0, 0.1); // slow pre-slop move (60 pt/s < 250 pt/s coast floor)
+        scene.pointer_move(50.0, 5.0, 1.0); // slow drag so velocity is below coast floor, offset = 65
+        scene.pointer_up(50.0, 5.0);
         for _ in 0..60 {
             scene.advance(0.03);
         }
@@ -11848,13 +11853,13 @@ mod tests {
         assert!((scene.scrolls.scroll(inner_sid).expect("i").offset_y - 50.0).abs() < 1e-3);
         assert!((scene.scrolls.scroll(outer_sid).expect("o").offset_y - 30.0).abs() < 1e-3);
 
-        // Pointer drag continuing UP by another 40px: inner is pinned at 50, outer consumes all 40 -> 70!
+        // Pointer drag continuing UP by another 40px: inner is pinned at 50, outer consumes 40 - 10 slop = 30 -> 60!
         scene.pointer_down(50.0, 80.0);
-        scene.pointer_move(50.0, 74.0, 0.016); // 6px consumed by outer -> 36
-        scene.pointer_move(50.0, 40.0, 0.016); // +34px consumed by outer -> 70
+        scene.pointer_move(50.0, 74.0, 0.016); // 6px under 10px slop
+        scene.pointer_move(50.0, 40.0, 0.016); // crosses slop -> +30px consumed by outer -> 60
         scene.pointer_up(50.0, 40.0);
         assert!((scene.scrolls.scroll(inner_sid).expect("i").offset_y - 50.0).abs() < 1e-3);
-        assert!((scene.scrolls.scroll(outer_sid).expect("o").offset_y - 70.0).abs() < 1e-3);
+        assert!((scene.scrolls.scroll(outer_sid).expect("o").offset_y - 60.0).abs() < 1e-3);
     }
 
     #[test]
@@ -20528,5 +20533,286 @@ mod tests {
         let mut renderer = factory.make_renderer();
         scene.draw(&mut renderer, &mut factory);
         assert!(scene.models.model(mid).unwrap().last_error.is_none());
+    }
+
+    #[test]
+    fn ios_scroll_slop_angle_gate_fit_behavior_and_hold_then_lift() {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_SCROLL_PHYSICS_TYPE, TYPE_SCROLL_CONSTRAINT,
+        };
+
+        let make_vertical_scroller = |viewport_h: f32, content_h: f32| {
+            let mut scene = Scene::with_size(390.0, viewport_h);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 390.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, viewport_h)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+                .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+                .set_unsigned(ObjectRef::Id(3), PROP_SCROLL_PHYSICS_TYPE, 0)
+                .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+                .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 390.0)
+                .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, content_h)
+                .set_number(ObjectRef::Id(5), css_keys::FLEX_SHRINK, 0.0);
+            scene.apply_command_buffer(&b.finish()).expect("scroll");
+            scene.advance(0.0);
+            let owner = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+            let sid = scene.scrolls.scroll_for_node(owner).unwrap();
+            (scene, sid)
+        };
+
+        // 1. Content that fits (nothing to scroll) stays completely still (no stretch).
+        let (mut short_scene, short_sid) = make_vertical_scroller(844.0, 500.0);
+        short_scene.pointer_down(200.0, 400.0);
+        let mv = short_scene.pointer_move(200.0, 200.0, 0.05);
+        assert_eq!(mv.scroll_active, None, "non-scrollable box must stay still");
+        assert_eq!(short_scene.scrolls.scroll(short_sid).unwrap().offset_y, 0.0);
+        short_scene.pointer_up(200.0, 200.0);
+
+        // 2. Single-axis 60° gate: 65° off vertical is refused; 55° off vertical scrolls.
+        let (mut scene, sid) = make_vertical_scroller(844.0, 4000.0);
+        scene.pointer_down(100.0, 400.0);
+        // 65° off vertical: dx = 25.0, dy = -10.0 (atan(25/10) = 68.2° > 60°) -> refused!
+        let refused = scene.pointer_move(125.0, 390.0, 0.016);
+        assert_eq!(
+            refused.scroll_active, None,
+            "65° off-axis drag must be refused"
+        );
+        assert_eq!(scene.scrolls.scroll(sid).unwrap().offset_y, 0.0);
+        scene.pointer_up(125.0, 390.0);
+
+        // 55° off vertical: dx = 14.0, dy = -12.0 (atan(14/12) = 49.4° < 60°) -> starts & trails by 10 pt slop!
+        scene.pointer_down(100.0, 400.0);
+        let accepted = scene.pointer_move(114.0, 388.0, 0.016);
+        assert_eq!(accepted.scroll_active, Some(sid));
+        let off = scene.scrolls.scroll(sid).unwrap().offset_y;
+        assert!(
+            (off - 2.0).abs() < 1e-3,
+            "12 pt move minus 10 pt slop must trail at 2.0 pt, got {off}"
+        );
+        scene.pointer_up(114.0, 388.0);
+        scene.advance(0.016);
+
+        // 3. Hold-then-lift via `pointer_up_with_id_and_idle` zeroes coast velocity.
+        let (mut hold_scene, hold_sid) = make_vertical_scroller(844.0, 4000.0);
+        hold_scene.pointer_down(200.0, 600.0);
+        hold_scene.pointer_move(200.0, 560.0, 0.016);
+        hold_scene.pointer_move(200.0, 520.0, 0.016);
+        let off_before_up = hold_scene.scrolls.scroll(hold_sid).unwrap().offset_y;
+        hold_scene.pointer_up_with_id_and_idle(200.0, 520.0, 0, 0.15);
+        let st = hold_scene.advance(0.05);
+        assert!(!st.owes_time, "150ms hold before lift must not coast");
+        assert!(
+            (hold_scene.scrolls.scroll(hold_sid).unwrap().offset_y - off_before_up).abs() < 1e-3
+        );
+    }
+
+    #[test]
+    fn ios_scroll_fast_flick_chain_catch_to_stop_and_content_shrink() {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_SCROLL_PHYSICS_TYPE, TYPE_SCROLL_CONSTRAINT,
+        };
+
+        let mut scene = Scene::with_size(390.0, 844.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 844.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            .set_unsigned(ObjectRef::Id(3), PROP_SCROLL_PHYSICS_TYPE, 0)
+            .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, 25_000.0)
+            .set_number(ObjectRef::Id(5), css_keys::FLEX_SHRINK, 0.0);
+        scene.apply_command_buffer(&b.finish()).expect("scroll");
+        scene.advance(0.0);
+        let owner = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let sid = scene.scrolls.scroll_for_node(owner).unwrap();
+
+        let do_fast_flick = |scene: &mut Scene| {
+            scene.pointer_down(200.0, 600.0);
+            for i in 1..=6 {
+                scene.pointer_move(200.0, 600.0 - (i as f32) * 32.0, 0.016);
+                scene.advance(0.016);
+            }
+            scene.pointer_up(200.0, 600.0 - 192.0);
+            scene.advance(0.016);
+        };
+
+        // Flicks 1..=3 keep multiplier == 1.0, incrementing fast_flick_count to 3.
+        for expected_count in 1..=3 {
+            do_fast_flick(&mut scene);
+            let s = scene.scrolls.scroll(sid).unwrap();
+            assert_eq!(s.fast_flick_count(), expected_count);
+            assert!((s.fast_flick_multiplier() - 1.0).abs() < 1e-6);
+            scene.advance(0.1);
+        }
+
+        // Flick 4 within 1.0 s ramps multiplier > 1.0 and coasts farther!
+        let start_y4 = scene.scrolls.scroll(sid).unwrap().offset_y;
+        do_fast_flick(&mut scene);
+        let mult4 = scene.scrolls.scroll(sid).unwrap().fast_flick_multiplier();
+        assert!(
+            mult4 > 1.5,
+            "4th rapid flick must ramp fast_flick_multiplier > 1.5, got {mult4}"
+        );
+        let after_drag4 = scene.scrolls.scroll(sid).unwrap().offset_y;
+        scene.advance(0.2);
+        let coast4 = scene.scrolls.scroll(sid).unwrap().offset_y - after_drag4;
+        assert!(coast4 > 300.0 && after_drag4 > start_y4);
+
+        // Touch down catches the coasting scroll and stops inertia immediately.
+        scene.pointer_down(200.0, 400.0);
+        assert!(!scene.scrolls.scroll(sid).unwrap().is_decelerating());
+        scene.pointer_up(200.0, 400.0);
+        assert!(!scene.advance(0.016).owes_time);
+
+        // Waiting > 1.0 s resets the fast-flick chain on the next drag.
+        scene.advance(1.2);
+        do_fast_flick(&mut scene);
+        assert_eq!(scene.scrolls.scroll(sid).unwrap().fast_flick_count(), 1);
+        assert!((scene.scrolls.scroll(sid).unwrap().fast_flick_multiplier() - 1.0).abs() < 1e-6);
+
+        // Stop scroll, settle at y=2000, then shrink content height to 1200 (max=356):
+        // stationary scroll must clamp cleanly to 356 instead of staying stranded at 2000.
+        scene.scrolls.set_content_offset(sid, 0.0, 2000.0);
+        scene.advance(0.016);
+        let mut shrink = NxcbBuilder::new();
+        shrink.set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, 1200.0);
+        scene
+            .apply_command_buffer(&shrink.finish())
+            .expect("shrink");
+        scene.advance(0.016);
+        let clamped_y = scene.scrolls.scroll(sid).unwrap().offset_y;
+        assert!(
+            (clamped_y - 356.0).abs() < 0.5,
+            "shrinking content must clamp stationary scroll to 356, got {clamped_y}"
+        );
+    }
+
+    #[test]
+    fn ios_scroll_reveal_curve_univ_7080_and_retina_pixel_snap() {
+        use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
+        use crate::semantics::{PROP_SEMANTIC_LABEL, PROP_SEMANTIC_ROLE, TYPE_SEMANTIC_DATA};
+
+        let mut scene = Scene::with_size(300.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, 400.0)
+            .set_number(ObjectRef::Id(5), css_keys::FLEX_SHRINK, 0.0)
+            .create(
+                6,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(4)),
+            )
+            .create(7, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(6)), None)
+            .set_unsigned(ObjectRef::Id(7), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(7), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_number(ObjectRef::Id(7), css_keys::FLEX_SHRINK, 0.0)
+            .create(8, TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(6)), None)
+            .set_unsigned(ObjectRef::Id(8), PROP_SEMANTIC_ROLE, 1)
+            .set_text(ObjectRef::Id(8), PROP_SEMANTIC_LABEL, "Mid")
+            .create(
+                9,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(6)),
+            )
+            .create(10, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(9)), None)
+            .set_unsigned(ObjectRef::Id(10), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(10), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(10), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(10), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_number(ObjectRef::Id(10), css_keys::FLEX_SHRINK, 0.0)
+            .create(11, TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(9)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_SEMANTIC_ROLE, 1)
+            .set_text(ObjectRef::Id(11), PROP_SEMANTIC_LABEL, "Bottom");
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let mid_sem = scene.semantic_id_for_object(ObjectRef::Id(6)).unwrap();
+        let bot_sem = scene.semantic_id_for_object(ObjectRef::Id(9)).unwrap();
+        let owner = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let sid = scene.scrolls.scroll_for_node(owner).unwrap();
+        let spacer = scene.resolve_ref(ObjectRef::Id(4)).unwrap();
+
+        // Screen reader page scroll animates on 0.3 s sin^2(pi*t/2): at t=0.15 s it is at 50%.
+        assert!(scene.scroll_region_by(sid, 0.0, -200.0));
+        let mid_step = scene.advance(0.15);
+        assert!(mid_step.owes_time);
+        let at_half = scene.scrolls.scroll(sid).unwrap().offset_y;
+        assert!(
+            (at_half - 100.0).abs() < 0.5,
+            "at 0.15 s of 0.3 s sin^2 curve expected 100.0, got {at_half}"
+        );
+        let done_step = scene.advance(0.15);
+        assert!(!done_step.owes_time);
+        assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 200.0).abs() < 1e-3);
+
+        // UNIV-7080: second reveal while first reveal is mid-animation must NOT overshoot target (280).
+        scene.scrolls.set_content_offset(sid, 0.0, 0.0);
+        scene.advance(0.0);
+        assert_eq!(scene.reveal_semantic_node(mid_sem), Some(true));
+        scene.advance(0.1);
+        assert_eq!(scene.reveal_semantic_node(bot_sem), Some(true));
+        let mut max_seen = 0.0f32;
+        for _ in 0..30 {
+            let st = scene.advance(1.0 / 60.0);
+            max_seen = max_seen.max(scene.scrolls.scroll(sid).unwrap().offset_y);
+            if !st.owes_time {
+                break;
+            }
+        }
+        assert!(
+            max_seen <= 280.1 && (scene.scrolls.scroll(sid).unwrap().offset_y - 280.0).abs() < 0.5,
+            "second mid-animation reveal must not overshoot 280 (max_seen={max_seen})"
+        );
+
+        // Retina pixel scale (3x) snaps drawn child transform to 1/3 pt pixels.
+        scene.set_pixel_ratio(3.0);
+        scene.scrolls.set_content_offset(sid, 0.0, 10.2);
+        scene.advance(0.0);
+        let drawn_y = -scene.transforms.world(spacer)[5];
+        assert!(
+            (drawn_y - (10.0 + 1.0 / 3.0)).abs() < 1e-3,
+            "3x pixel scale should snap drawn offset 10.2 -> 10.333, got {drawn_y}"
+        );
     }
 }

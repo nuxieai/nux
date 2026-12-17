@@ -936,7 +936,10 @@ pub(crate) fn run_engine_step(
                         }
                         _ => 0.0,
                     };
-                    if prev_ts.is_some() && ev.timestamp_seconds.is_finite() {
+                    if let Some(prev) = prev_ts
+                        && ev.timestamp_seconds.is_finite()
+                        && ev.timestamp_seconds >= prev
+                    {
                         ts_map.insert(ev.pointer_id, ev.timestamp_seconds);
                     }
                     pointer_events.push(EnginePointerEvent::Move {
