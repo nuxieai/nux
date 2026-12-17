@@ -923,6 +923,7 @@ impl InputTable {
         for &sid in &self.scroll_chain {
             if let Some(s) = scrolls.scroll_mut(sid) {
                 s.active_drag = false;
+                s.touch_holding = false;
             }
         }
         if let Some(did) = self.active_drag.take()
@@ -977,6 +978,7 @@ impl InputTable {
         for &sid in &self.scroll_chain {
             if let Some(s) = scrolls.scroll_mut(sid) {
                 s.active_drag = false;
+                s.touch_holding = false;
             }
         }
         if let Some(did) = self.active_drag.take()
@@ -1183,11 +1185,12 @@ impl InputTable {
                 if let Some(sid) = scrolls.scroll_for_node(cursor)
                     && scrolls.scroll(sid).is_some_and(|s| s.interactive)
                 {
-                    if let Some(s) = scrolls.scroll_mut(sid)
-                        && s.is_decelerating()
-                    {
-                        caught_moving_scroll = true;
-                        s.stop_motion_on_touch_down();
+                    if let Some(s) = scrolls.scroll_mut(sid) {
+                        s.touch_holding = true;
+                        if s.is_decelerating() {
+                            caught_moving_scroll = true;
+                            s.stop_motion_on_touch_down();
+                        }
                     }
                     if self.active_scroll.is_none() {
                         self.active_scroll = Some(sid);
@@ -1721,6 +1724,7 @@ impl InputTable {
             let was_dragging = scrolls.scroll(sid).is_some_and(|s| s.active_drag);
             if was_dragging {
                 if let Some(s) = scrolls.scroll_mut(sid) {
+                    s.touch_holding = false;
                     s.end_drag_for_platform(
                         platform,
                         clock_s,
@@ -1730,6 +1734,7 @@ impl InputTable {
                 }
                 scrolls.latch_snap_target(sid, tree, layout);
             } else if let Some(s) = scrolls.scroll_mut(sid) {
+                s.touch_holding = false;
                 s.resume_bounce_if_overscrolled();
             }
         }
@@ -1805,6 +1810,7 @@ impl InputTable {
         for &sid in &self.scroll_chain {
             if let Some(s) = scrolls.scroll_mut(sid) {
                 s.active_drag = false;
+                s.touch_holding = false;
                 s.stop_motion_on_touch_down();
                 s.resume_bounce_if_overscrolled();
             }

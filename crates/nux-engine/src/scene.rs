@@ -4038,7 +4038,12 @@ impl Scene {
             if !cursor.is_some() {
                 break;
             }
-            if let Some(sid) = self.scrolls.scroll_for_node(cursor) {
+            if let Some(sid) = self.scrolls.scroll_for_node(cursor)
+                && self
+                    .scrolls
+                    .scroll(sid)
+                    .is_some_and(|s| s.direction.allows_x())
+            {
                 scroll_id = Some((sid, cursor));
                 break;
             }
@@ -4066,14 +4071,14 @@ impl Scene {
             return;
         }
         let max_x = (shaped.width + 1.0 - vp_w).max(0.0);
-        if let Some((cur_x, cur_y)) = self.scrolls.scroll(sid).map(|s| (s.offset_x, s.offset_y)) {
+        if let Some(cur_x) = self.scrolls.scroll(sid).map(|s| s.offset_x) {
             let mut next = cur_x.clamp(0.0, max_x);
             if caret_x + 1.0 > next + vp_w {
                 next = (caret_x + 1.0 - vp_w).clamp(0.0, max_x);
             } else if caret_x < next {
                 next = caret_x.clamp(0.0, max_x);
             }
-            let _ = self.scrolls.set_content_offset(sid, next, cur_y);
+            let _ = self.scrolls.set_content_offset_x(sid, next);
         }
     }
 
@@ -20137,10 +20142,13 @@ mod tests {
 
     #[test]
     fn univ_8588_reveal_clamps_on_content_shrink_and_cancels_on_visible_refocus() {
-        use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_SCROLL_PHYSICS_TYPE, ScrollPlatform, TYPE_SCROLL_CONSTRAINT,
+        };
         use crate::semantics::{PROP_SEMANTIC_LABEL, PROP_SEMANTIC_ROLE, TYPE_SEMANTIC_DATA};
 
         let mut scene = Scene::with_size(300.0, 200.0);
+        scene.set_scroll_platform(ScrollPlatform::Ios);
         let mut b = NxcbBuilder::new();
         b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
             .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
@@ -20153,6 +20161,7 @@ mod tests {
             .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
             .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
             .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            .set_unsigned(ObjectRef::Id(3), PROP_SCROLL_PHYSICS_TYPE, 0)
             // Top visible button at y = 0..40.
             .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
             .create(
@@ -20554,6 +20563,7 @@ mod tests {
 
         let make_vertical_scroller = |viewport_h: f32, content_h: f32| {
             let mut scene = Scene::with_size(390.0, viewport_h);
+            scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
             let mut b = NxcbBuilder::new();
             b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
                 .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
@@ -20634,6 +20644,7 @@ mod tests {
         };
 
         let mut scene = Scene::with_size(390.0, 844.0);
+        scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
         let mut b = NxcbBuilder::new();
         b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
             .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
@@ -20722,10 +20733,13 @@ mod tests {
 
     #[test]
     fn ios_scroll_reveal_curve_univ_7080_and_retina_pixel_snap() {
-        use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_SCROLL_PHYSICS_TYPE, ScrollPlatform, TYPE_SCROLL_CONSTRAINT,
+        };
         use crate::semantics::{PROP_SEMANTIC_LABEL, PROP_SEMANTIC_ROLE, TYPE_SEMANTIC_DATA};
 
         let mut scene = Scene::with_size(300.0, 200.0);
+        scene.set_scroll_platform(ScrollPlatform::Ios);
         let mut b = NxcbBuilder::new();
         b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
             .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
@@ -20738,6 +20752,7 @@ mod tests {
             .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
             .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
             .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            .set_unsigned(ObjectRef::Id(3), PROP_SCROLL_PHYSICS_TYPE, 0)
             .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
             .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
             .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
@@ -21063,5 +21078,127 @@ mod tests {
         assert!(scene.scroll_region_by(sid, 0.0, -100.0));
         assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 300.0).abs() < 1e-3);
         assert!(!scene.advance(0.0).owes_time);
+    }
+
+    #[test]
+    fn scroll_codex_round1_regressions() {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_SCROLL_DRAG_MULTIPLIER, PROP_SCROLL_OFFSET_X,
+            PROP_SCROLL_VELOCITY_X, PROP_SCROLL_VELOCITY_Y, ScrollPlatform, round_px,
+        };
+
+        // 1. Fractional pixel scale rounding is strictly monotonic (e.g. Android 2.625x).
+        assert!(round_px(10.99, 2.625) <= round_px(11.0, 2.625));
+
+        // 2. iOS hold-then-jitter discards stale velocity history.
+        let mut est = crate::scroll::VelocityEstimator::default();
+        est.record_drag_update(0.0, 40.0, 0.016); // fast 2500 pt/s
+        est.record_idle_frame(1.0); // 1 s hold
+        est.record_drag_update(0.0, 1.0, 0.016); // tiny 1 pt micro-jitter (62.5 pt/s < 250 floor)
+        let (_, vy_jitter, _) = est.release_velocity(false, 0.0);
+        assert_eq!(
+            vy_jitter, 0.0,
+            "hold-then-jitter must not revive stale pre-hold fling velocity: {vy_jitter}"
+        );
+
+        // 3. Catching a bouncing iOS scroller holds overscroll under the finger until lift.
+        let mut catch_scene = build_vertical_scroll_scene(200.0, 600.0, true);
+        catch_scene.set_scroll_platform(ScrollPlatform::Ios);
+        let catch_owner = catch_scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let catch_sid = catch_scene.scrolls.scroll_for_node(catch_owner).unwrap();
+        catch_scene.pointer_down(100.0, 50.0);
+        catch_scene.pointer_move(100.0, 130.0, 0.016); // overscroll past top
+        catch_scene.pointer_up(100.0, 130.0);
+        catch_scene.advance(0.016);
+        let caught_offset = catch_scene.scrolls.scroll(catch_sid).unwrap().offset_y;
+        assert!(
+            caught_offset < -10.0,
+            "expected overscroll < -10, got {caught_offset}"
+        );
+        catch_scene.pointer_down(100.0, 130.0);
+        catch_scene.advance(0.016);
+        assert!(
+            (catch_scene.scrolls.scroll(catch_sid).unwrap().offset_y - caught_offset).abs() < 1e-3,
+            "touching a bouncing scroller must hold overscroll under the finger instead of snapping to 0"
+        );
+        catch_scene.pointer_up(100.0, 130.0);
+        assert!(
+            catch_scene
+                .scrolls
+                .scroll(catch_sid)
+                .unwrap()
+                .is_decelerating()
+        );
+
+        // 4. Disabled-axis Android fling aborts cleanly; pre-layout Android velocity projects after layout;
+        //    writing PROP_SCROLL_OFFSET_X preserves active vertical fling.
+        let mut a_scene = build_vertical_scroll_scene(200.0, 1000.0, true);
+        a_scene.set_scroll_platform(ScrollPlatform::Android);
+        let a_owner = a_scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let a_sid = a_scene.scrolls.scroll_for_node(a_owner).unwrap();
+        // Writing X velocity on a vertical scroller must not schedule forever.
+        a_scene.scrolls.set_scroll_property(
+            a_sid,
+            PROP_SCROLL_VELOCITY_X,
+            BorrowedValue::Number(1000.0),
+        );
+        assert!(!a_scene.advance(0.016).owes_time);
+        // Writing Y velocity projects after layout and writing OFFSET_X preserves Y fling.
+        a_scene.scrolls.set_scroll_property(
+            a_sid,
+            PROP_SCROLL_VELOCITY_Y,
+            BorrowedValue::Number(1000.0),
+        );
+        a_scene.scrolls.set_scroll_property(
+            a_sid,
+            PROP_SCROLL_OFFSET_X,
+            BorrowedValue::Number(0.0),
+        );
+        assert!(a_scene.scrolls.scroll(a_sid).unwrap().is_decelerating());
+        for _ in 0..80 {
+            a_scene.advance(0.016);
+        }
+        assert!(
+            (a_scene.scrolls.scroll(a_sid).unwrap().offset_y - 194.31).abs() < 2.0,
+            "Android velocity write should project ~194.3 dp even after OFFSET_X write, got {}",
+            a_scene.scrolls.scroll(a_sid).unwrap().offset_y
+        );
+        // Switching direction mid-fling aborts the now-disabled axis cleanly.
+        a_scene.scrolls.set_content_offset(a_sid, 0.0, 0.0);
+        a_scene.scrolls.set_scroll_property(
+            a_sid,
+            PROP_SCROLL_VELOCITY_Y,
+            BorrowedValue::Number(1000.0),
+        );
+        a_scene.advance(0.016);
+        a_scene
+            .scrolls
+            .set_scroll_property(a_sid, PROP_DRAG_DIRECTION, BorrowedValue::Unsigned(0)); // horizontal only
+        assert!(!a_scene.advance(0.016).owes_time);
+
+        // 5. Zero drag_multiplier scales pre-slop samples so lift does not launch a phantom fling.
+        let mut zero_mult = build_vertical_scroll_scene(200.0, 1000.0, true);
+        zero_mult.set_scroll_platform(ScrollPlatform::Android);
+        let z_owner = zero_mult.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let z_sid = zero_mult.scrolls.scroll_for_node(z_owner).unwrap();
+        zero_mult.scrolls.set_scroll_property(
+            z_sid,
+            PROP_SCROLL_DRAG_MULTIPLIER,
+            BorrowedValue::Number(0.0),
+        );
+        zero_mult.pointer_down(100.0, 150.0);
+        zero_mult.pointer_move(100.0, 143.0, 0.016);
+        zero_mult.pointer_move(100.0, 130.0, 0.016);
+        zero_mult.pointer_up(100.0, 130.0);
+        assert!(!zero_mult.scrolls.scroll(z_sid).unwrap().is_decelerating());
+
+        // 6. Clamped scroll_region_by moves immediately (preserving C ABI contract).
+        let mut clamped = build_vertical_scroll_scene(200.0, 1000.0, false);
+        clamped.set_scroll_platform(ScrollPlatform::Ios);
+        let c_owner = clamped.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let c_sid = clamped.scrolls.scroll_for_node(c_owner).unwrap();
+        assert!(clamped.scroll_region_by(c_sid, 0.0, -120.0));
+        assert!((clamped.scrolls.scroll(c_sid).unwrap().offset_y - 120.0).abs() < 1e-3);
+        assert!(!clamped.advance(0.0).owes_time);
     }
 }

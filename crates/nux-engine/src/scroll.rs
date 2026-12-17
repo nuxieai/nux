@@ -392,6 +392,17 @@ impl ImpulseVelocityTracker {
         *self = Self::new();
     }
 
+    /// Scale all stored positions by `(sx, sy)` when latching a scroller with a
+    /// custom `drag_multiplier` or restricted axis set.
+    pub fn scale(&mut self, sx: f64, sy: f64) {
+        for s in &mut self.samples {
+            s.x *= sx;
+            s.y *= sy;
+        }
+        self.cur_x *= sx;
+        self.cur_y *= sy;
+    }
+
     fn push_sample(&mut self, sample: ImpulseSample) {
         if self.len < ANDROID_VT_HISTORY_SIZE {
             let slot = (self.start + self.len) % ANDROID_VT_HISTORY_SIZE;
@@ -856,7 +867,10 @@ fn consume_android_fling_in_stretch(
 // Pure UIKit physics helpers
 // ---------------------------------------------------------------------------
 
-/// Pixel-aligned rounding matching UIKit's `round_px(v) = floor(v) + round(frac(v) * scale) / scale`.
+/// Pixel-aligned rounding: `(v * scale).round() / scale`.
+/// Matches UIKit's `floor(v) + round(frac(v) * scale) / scale` identically for
+/// integer display scales (`1x`, `2x`, `3x`) and remains strictly monotonic at
+/// fractional Android densities (e.g. `2.625x`, `2.75x`).
 #[inline]
 pub fn round_px(v: f64, scale: f64) -> f64 {
     let scale = if scale.is_finite() && scale > 0.0 {
@@ -867,8 +881,7 @@ pub fn round_px(v: f64, scale: f64) -> f64 {
     if (scale - 1.0).abs() < 1e-6 {
         v.round()
     } else {
-        let f = v.floor();
-        f + ((v - f) * scale).round() / scale
+        (v * scale).round() / scale
     }
 }
 
@@ -965,12 +978,50 @@ impl VelocityEstimator {
         *self = Self::default();
     }
 
+    /// Scale all stored velocities by `(sx, sy)` when latching a scroller with a
+    /// custom `drag_multiplier` or restricted axis set.
+    pub fn scale(&mut self, sx: f64, sy: f64) {
+        self.prev_sample_vx *= sx;
+        self.prev_sample_vy *= sy;
+        self.curr_sample_vx *= sx;
+        self.curr_sample_vy *= sy;
+        self.prev_update_vx *= sx;
+        self.prev_update_vy *= sy;
+        self.curr_update_vx *= sx;
+        self.curr_update_vy *= sy;
+    }
+
+    fn clear_velocity_history(&mut self) {
+        self.prev_sample_vx = 0.0;
+        self.prev_sample_vy = 0.0;
+        self.prev_sample_dt = 0.0;
+        self.curr_sample_vx = 0.0;
+        self.curr_sample_vy = 0.0;
+        self.curr_sample_dt = 0.0;
+        self.has_sample = false;
+        self.prev_update_vx = 0.0;
+        self.prev_update_vy = 0.0;
+        self.curr_update_vx = 0.0;
+        self.curr_update_vy = 0.0;
+    }
+
     /// Record a raw pan recognizer movement sample (in scroll-offset delta points)
     /// without advancing the scroll-view update blend (used while a touch moves
     /// before crossing the 10 pt slop threshold).
     pub fn record_pan_sample(&mut self, delta_x: f64, delta_y: f64, dt_s: f64) -> (f64, f64) {
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return self.current_pan_velocity_ms();
+        }
+        // Expire stale velocity history after a stationary hold >= 100 ms so a tiny
+        // micro-jitter right before lift cannot blend with an earlier fast drag.
+        if dt_s >= IOS_HOLD_STILL_ZERO_VELOCITY_S
+            || self.idle_since_move_s >= IOS_HOLD_STILL_ZERO_VELOCITY_S
+        {
+            self.clear_velocity_history();
+            self.idle_since_move_s = 0.0;
+            if dt_s >= IOS_HOLD_STILL_ZERO_VELOCITY_S {
+                return (0.0, 0.0);
+            }
         }
         if self.has_sample {
             self.prev_sample_vx = self.curr_sample_vx;
@@ -1309,6 +1360,10 @@ pub struct ScrollEntry {
     pub threshold: f32,
     pub drag_multiplier: f32,
     pub active_drag: bool,
+    /// `true` while a touch is held down on this scroller (including before slop is crossed),
+    /// so catching a bouncing iOS scroller holds its overscroll under the finger instead of
+    /// snapping back to bounds on the next advance.
+    pub touch_holding: bool,
     pub moved_this_frame: bool,
     last_applied_x: f32,
     last_applied_y: f32,
@@ -1336,6 +1391,8 @@ pub struct ScrollEntry {
     impulse_tracker: ImpulseVelocityTracker,
     android_fling_x: AndroidSplineFling,
     android_fling_y: AndroidSplineFling,
+    pending_android_vel_x: Option<f64>,
+    pending_android_vel_y: Option<f64>,
     edge_left: AndroidEdgeEffect,
     edge_right: AndroidEdgeEffect,
     edge_top: AndroidEdgeEffect,
@@ -1368,6 +1425,7 @@ impl ScrollEntry {
             threshold: 10.0,
             drag_multiplier: 1.0,
             active_drag: false,
+            touch_holding: false,
             moved_this_frame: false,
             last_applied_x: f32::NAN,
             last_applied_y: f32::NAN,
@@ -1391,6 +1449,8 @@ impl ScrollEntry {
             impulse_tracker: ImpulseVelocityTracker::new(),
             android_fling_x: AndroidSplineFling::default(),
             android_fling_y: AndroidSplineFling::default(),
+            pending_android_vel_x: None,
+            pending_android_vel_y: None,
             edge_left: AndroidEdgeEffect::default(),
             edge_right: AndroidEdgeEffect::default(),
             edge_top: AndroidEdgeEffect::default(),
@@ -1479,10 +1539,44 @@ impl ScrollEntry {
     fn reset_android_state(&mut self) {
         self.android_fling_x.abort();
         self.android_fling_y.abort();
+        self.pending_android_vel_x = None;
+        self.pending_android_vel_y = None;
         self.edge_left.reset();
         self.edge_right.reset();
         self.edge_top.reset();
         self.edge_bottom.reset();
+    }
+
+    /// Recompute `is_decelerating` from both axes so modifying one axis does not
+    /// stall active motion on the perpendicular axis.
+    fn recompute_decelerating(&mut self, platform: ScrollPlatform) {
+        if platform == ScrollPlatform::Android {
+            let x_active = self.direction.allows_x()
+                && (self.android_fling_x.active || self.pending_android_vel_x.is_some());
+            let y_active = self.direction.allows_y()
+                && (self.android_fling_y.active || self.pending_android_vel_y.is_some());
+            self.is_decelerating = x_active || y_active;
+        } else {
+            let vx = if self.direction.allows_x() {
+                self.vel_ms_x
+            } else {
+                0.0
+            };
+            let vy = if self.direction.allows_y() {
+                self.vel_ms_y
+            } else {
+                0.0
+            };
+            let max_x = f64::from(self.max_scroll_x());
+            let max_y = f64::from(self.max_scroll_y());
+            let outside = self.is_elastic()
+                && (self.precise_offset_x < 0.0
+                    || self.precise_offset_x > max_x
+                    || self.precise_offset_y < 0.0
+                    || self.precise_offset_y > max_y);
+            self.is_decelerating =
+                outside || (vx * vx + vy * vy >= IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ);
+        }
     }
 
     /// Configured deceleration rate per ms (`0.998` normal or `0.99` fast).
@@ -1562,6 +1656,8 @@ impl ScrollEntry {
         self.is_decelerating = false;
         self.android_fling_x.abort();
         self.android_fling_y.abort();
+        self.pending_android_vel_x = None;
+        self.pending_android_vel_y = None;
         self.snap_target_x = None;
         self.snap_target_y = None;
         self.reveal = None;
@@ -1610,13 +1706,22 @@ impl ScrollEntry {
         platform: ScrollPlatform,
         clock_s: f64,
         pixel_scale: f64,
-        seeded_estimator: VelocityEstimator,
-        seeded_impulse: ImpulseVelocityTracker,
+        mut seeded_estimator: VelocityEstimator,
+        mut seeded_impulse: ImpulseVelocityTracker,
     ) {
+        let mult = f64::from(self.drag_multiplier);
+        let sx = if self.direction.allows_x() { mult } else { 0.0 };
+        let sy = if self.direction.allows_y() { mult } else { 0.0 };
+        seeded_estimator.scale(sx, sy);
+        seeded_impulse.scale(sx, sy);
+
         self.active_drag = true;
+        self.touch_holding = true;
         self.is_decelerating = false;
         self.android_fling_x.abort();
         self.android_fling_y.abort();
+        self.pending_android_vel_x = None;
+        self.pending_android_vel_y = None;
         self.snap_target_x = None;
         self.snap_target_y = None;
         self.reveal = None;
@@ -1739,6 +1844,8 @@ impl ScrollEntry {
                     let can_fling =
                         (offset > 0.0 || v_dp_s > 0.0) && (offset < max_scroll || v_dp_s < 0.0);
                     if can_fling {
+                        let mut fling_min = 0.0;
+                        let mut fling_max = max_scroll;
                         if !edge_start.is_finished() && v_dp_s > 0.0 {
                             let stretch_dist = edge_start.distance * viewport;
                             if android_spline_fling_distance(v_dp_s) < stretch_dist {
@@ -1746,6 +1853,8 @@ impl ScrollEntry {
                                 edge_end.on_release();
                                 return 0.0;
                             }
+                            // Account for spline travel consumed destretching `edge_start`.
+                            fling_max = max_scroll + stretch_dist / ANDROID_FLING_DESTRETCH_FACTOR;
                         } else if !edge_end.is_finished() && v_dp_s < 0.0 {
                             let stretch_dist = edge_end.distance * viewport;
                             if android_spline_fling_distance(-v_dp_s) < stretch_dist {
@@ -1753,10 +1862,16 @@ impl ScrollEntry {
                                 edge_start.on_release();
                                 return 0.0;
                             }
+                            // Account for spline travel consumed destretching `edge_end`.
+                            fling_min = -(stretch_dist / ANDROID_FLING_DESTRETCH_FACTOR);
                         }
-                        fling.start(offset, v_dp_s, 0.0, max_scroll);
-                        edge_start.on_release();
-                        edge_end.on_release();
+                        fling.start(offset, v_dp_s, fling_min, fling_max);
+                        if v_dp_s <= 0.0 || edge_start.is_finished() {
+                            edge_start.on_release();
+                        }
+                        if v_dp_s >= 0.0 || edge_end.is_finished() {
+                            edge_end.on_release();
+                        }
                         return if fling.active { v_dp_s * 0.001 } else { 0.0 };
                     }
                     if elastic {
@@ -2600,6 +2715,19 @@ impl ScrollTable {
         match (property, value) {
             (PROP_DRAG_DIRECTION, BorrowedValue::Unsigned(v)) => {
                 entry.direction = ScrollDirection::from_u32(v);
+                if !entry.direction.allows_x() {
+                    entry.android_fling_x.abort();
+                    entry.pending_android_vel_x = None;
+                    entry.vel_ms_x = 0.0;
+                    entry.velocity_x = 0.0;
+                }
+                if !entry.direction.allows_y() {
+                    entry.android_fling_y.abort();
+                    entry.pending_android_vel_y = None;
+                    entry.vel_ms_y = 0.0;
+                    entry.velocity_y = 0.0;
+                }
+                entry.recompute_decelerating(self.platform);
                 true
             }
             (PROP_SCROLL_OFFSET_X, BorrowedValue::Number(v)) => {
@@ -2608,11 +2736,12 @@ impl ScrollTable {
                 entry.offset_x = v;
                 entry.vel_ms_x = 0.0;
                 entry.velocity_x = 0.0;
-                entry.is_decelerating = false;
                 entry.reveal = None;
                 entry.android_fling_x.abort();
+                entry.pending_android_vel_x = None;
                 entry.edge_left.reset();
                 entry.edge_right.reset();
+                entry.recompute_decelerating(self.platform);
                 true
             }
             (PROP_SCROLL_OFFSET_Y, BorrowedValue::Number(v)) => {
@@ -2621,11 +2750,12 @@ impl ScrollTable {
                 entry.offset_y = v;
                 entry.vel_ms_y = 0.0;
                 entry.velocity_y = 0.0;
-                entry.is_decelerating = false;
                 entry.reveal = None;
                 entry.android_fling_y.abort();
+                entry.pending_android_vel_y = None;
                 entry.edge_top.reset();
                 entry.edge_bottom.reset();
+                entry.recompute_decelerating(self.platform);
                 true
             }
             (PROP_SCROLL_PERCENT_X, BorrowedValue::Number(p)) => {
@@ -2635,11 +2765,12 @@ impl ScrollTable {
                 entry.offset_x = next;
                 entry.vel_ms_x = 0.0;
                 entry.velocity_x = 0.0;
-                entry.is_decelerating = false;
                 entry.reveal = None;
                 entry.android_fling_x.abort();
+                entry.pending_android_vel_x = None;
                 entry.edge_left.reset();
                 entry.edge_right.reset();
+                entry.recompute_decelerating(self.platform);
                 true
             }
             (PROP_SCROLL_PERCENT_Y, BorrowedValue::Number(p)) => {
@@ -2649,11 +2780,12 @@ impl ScrollTable {
                 entry.offset_y = next;
                 entry.vel_ms_y = 0.0;
                 entry.velocity_y = 0.0;
-                entry.is_decelerating = false;
                 entry.reveal = None;
                 entry.android_fling_y.abort();
+                entry.pending_android_vel_y = None;
                 entry.edge_top.reset();
                 entry.edge_bottom.reset();
+                entry.recompute_decelerating(self.platform);
                 true
             }
             (PROP_SCROLL_INTERACTIVE, BorrowedValue::Bool(b)) => {
@@ -2692,17 +2824,17 @@ impl ScrollTable {
                 entry.vel_ms_x = f64::from(v) * 0.001;
                 entry.velocity_x = v;
                 if self.platform == ScrollPlatform::Android {
-                    let max_x = f64::from(entry.max_scroll_x());
-                    entry
-                        .android_fling_x
-                        .start(entry.precise_offset_x, f64::from(v), 0.0, max_x);
-                    entry.is_decelerating =
-                        entry.android_fling_x.active || entry.android_fling_y.active;
-                } else {
-                    entry.is_decelerating = entry.vel_ms_x * entry.vel_ms_x
-                        + entry.vel_ms_y * entry.vel_ms_y
-                        >= IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ;
+                    entry.android_fling_x.abort();
+                    if entry.direction.allows_x()
+                        && f64::from(v).abs() > ANDROID_MIN_FLING_VELOCITY_DP_S
+                    {
+                        // Defer spline projection to `sync_and_advance` after layout bounds refresh.
+                        entry.pending_android_vel_x = Some(f64::from(v));
+                    } else {
+                        entry.pending_android_vel_x = None;
+                    }
                 }
+                entry.recompute_decelerating(self.platform);
                 entry.reveal = None;
                 true
             }
@@ -2710,17 +2842,17 @@ impl ScrollTable {
                 entry.vel_ms_y = f64::from(v) * 0.001;
                 entry.velocity_y = v;
                 if self.platform == ScrollPlatform::Android {
-                    let max_y = f64::from(entry.max_scroll_y());
-                    entry
-                        .android_fling_y
-                        .start(entry.precise_offset_y, f64::from(v), 0.0, max_y);
-                    entry.is_decelerating =
-                        entry.android_fling_x.active || entry.android_fling_y.active;
-                } else {
-                    entry.is_decelerating = entry.vel_ms_x * entry.vel_ms_x
-                        + entry.vel_ms_y * entry.vel_ms_y
-                        >= IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ;
+                    entry.android_fling_y.abort();
+                    if entry.direction.allows_y()
+                        && f64::from(v).abs() > ANDROID_MIN_FLING_VELOCITY_DP_S
+                    {
+                        // Defer spline projection to `sync_and_advance` after layout bounds refresh.
+                        entry.pending_android_vel_y = Some(f64::from(v));
+                    } else {
+                        entry.pending_android_vel_y = None;
+                    }
                 }
+                entry.recompute_decelerating(self.platform);
                 entry.reveal = None;
                 true
             }
@@ -3006,12 +3138,34 @@ impl ScrollTable {
                     s.sync_public_offset();
                     s.sync_public_velocity();
                 } else if s.is_decelerating && platform == ScrollPlatform::Android {
+                    // Materialize any deferred `PROP_SCROLL_VELOCITY_*` flings now that layout
+                    // extents (`max_x`, `max_y`) have been refreshed.
+                    if let Some(vx) = s.pending_android_vel_x.take() {
+                        if s.direction.allows_x() && max_x > IOS_CAN_SCROLL_EPSILON {
+                            s.android_fling_x.start(s.precise_offset_x, vx, 0.0, max_x);
+                        } else {
+                            s.android_fling_x.abort();
+                            s.vel_ms_x = 0.0;
+                        }
+                    }
+                    if let Some(vy) = s.pending_android_vel_y.take() {
+                        if s.direction.allows_y() && max_y > IOS_CAN_SCROLL_EPSILON {
+                            s.android_fling_y.start(s.precise_offset_y, vy, 0.0, max_y);
+                        } else {
+                            s.android_fling_y.abort();
+                            s.vel_ms_y = 0.0;
+                        }
+                    }
+
                     let dt_s = f64::from(dt_pos);
                     if dt_s > 0.0 {
                         let elastic = s.is_elastic();
                         if s.direction.allows_x() && s.android_fling_x.active {
-                            let (delta_x, vel_dp_s, impact) =
-                                s.android_fling_x.step(dt_s, 0.0, max_x);
+                            let (delta_x, vel_dp_s, impact) = s.android_fling_x.step(
+                                dt_s,
+                                s.android_fling_x.final_pos.min(0.0),
+                                s.android_fling_x.final_pos.max(max_x),
+                            );
                             let rem_x = consume_android_fling_in_stretch(
                                 delta_x,
                                 f64::from(s.viewport_width),
@@ -3025,19 +3179,27 @@ impl ScrollTable {
                                 && elastic
                                 && max_x > IOS_CAN_SCROLL_EPSILON
                             {
-                                if edge_sign < 0 {
+                                if edge_sign < 0 && s.precise_offset_x <= 1e-3 {
                                     s.edge_left.on_absorb(impact_speed, pixel_scale);
-                                } else if edge_sign > 0 {
+                                } else if edge_sign > 0 && s.precise_offset_x >= max_x - 1e-3 {
                                     s.edge_right.on_absorb(impact_speed, pixel_scale);
                                 }
                             }
+                            if !s.android_fling_x.active {
+                                s.edge_left.on_release();
+                                s.edge_right.on_release();
+                            }
                         } else {
+                            s.android_fling_x.abort();
                             s.vel_ms_x = 0.0;
                         }
 
                         if s.direction.allows_y() && s.android_fling_y.active {
-                            let (delta_y, vel_dp_s, impact) =
-                                s.android_fling_y.step(dt_s, 0.0, max_y);
+                            let (delta_y, vel_dp_s, impact) = s.android_fling_y.step(
+                                dt_s,
+                                s.android_fling_y.final_pos.min(0.0),
+                                s.android_fling_y.final_pos.max(max_y),
+                            );
                             let rem_y = consume_android_fling_in_stretch(
                                 delta_y,
                                 f64::from(s.viewport_height),
@@ -3051,13 +3213,18 @@ impl ScrollTable {
                                 && elastic
                                 && max_y > IOS_CAN_SCROLL_EPSILON
                             {
-                                if edge_sign < 0 {
+                                if edge_sign < 0 && s.precise_offset_y <= 1e-3 {
                                     s.edge_top.on_absorb(impact_speed, pixel_scale);
-                                } else if edge_sign > 0 {
+                                } else if edge_sign > 0 && s.precise_offset_y >= max_y - 1e-3 {
                                     s.edge_bottom.on_absorb(impact_speed, pixel_scale);
                                 }
                             }
+                            if !s.android_fling_y.active {
+                                s.edge_top.on_release();
+                                s.edge_bottom.on_release();
+                            }
                         } else {
+                            s.android_fling_y.abort();
                             s.vel_ms_y = 0.0;
                         }
 
@@ -3066,7 +3233,10 @@ impl ScrollTable {
                             stats.owes_time = true;
                         }
                     } else {
-                        stats.owes_time = true;
+                        s.is_decelerating = s.android_fling_x.active || s.android_fling_y.active;
+                        if s.is_decelerating {
+                            stats.owes_time = true;
+                        }
                     }
                     s.sync_public_offset();
                     s.sync_public_velocity();
@@ -3156,9 +3326,10 @@ impl ScrollTable {
                     }
                     s.sync_public_offset();
                     s.sync_public_velocity();
-                } else {
+                } else if !s.touch_holding {
                     // Stationary scroll: re-clamp cleanly if content shrank so the page
-                    // is never left stranded past its end.
+                    // is never left stranded past its end (skipped while a finger holds
+                    // a caught overscrolled view before slop or lift).
                     let clamped_x = s.precise_offset_x.clamp(0.0, max_x);
                     let clamped_y = s.precise_offset_y.clamp(0.0, max_y);
                     if clamped_x.to_bits() != s.precise_offset_x.to_bits()
@@ -3331,6 +3502,31 @@ impl ScrollTable {
         Some(true)
     }
 
+    /// Update only the horizontal content offset `offset_x` without cancelling
+    /// perpendicular vertical flings or reveals (used by single-line text caret tracking).
+    pub fn set_content_offset_x(&mut self, id: ScrollId, offset_x: f32) -> Option<bool> {
+        let platform = self.platform;
+        let s = self.scrolls.get_mut(id.as_usize()).filter(|s| s.alive)?;
+        if !s.direction.allows_x() {
+            return Some(false);
+        }
+        if (s.offset_x - offset_x).abs() <= 1e-4 {
+            return Some(false);
+        }
+        s.precise_offset_x = f64::from(offset_x);
+        s.raw_offset_x = f64::from(offset_x);
+        s.offset_x = offset_x;
+        s.vel_ms_x = 0.0;
+        s.velocity_x = 0.0;
+        s.android_fling_x.abort();
+        s.pending_android_vel_x = None;
+        s.edge_left.reset();
+        s.edge_right.reset();
+        s.snap_target_x = None;
+        s.recompute_decelerating(platform);
+        Some(true)
+    }
+
     /// Snap any active reveal animations directly to their target offsets (used
     /// when `reduce_motion` is turned on while a reveal is in flight).
     pub fn snap_active_reveals(&mut self) -> bool {
@@ -3404,7 +3600,8 @@ impl ScrollTable {
             s.is_decelerating = false;
             s.snap_target_x = None;
             s.snap_target_y = None;
-            if reduce_motion {
+            s.reset_android_state();
+            if reduce_motion || !s.is_elastic() {
                 s.precise_offset_x = f64::from(target_x);
                 s.precise_offset_y = f64::from(target_y);
                 s.raw_offset_x = f64::from(target_x);
