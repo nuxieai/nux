@@ -643,6 +643,7 @@ fn decode_portable_png_rgba(
     policy: Option<ImageAdmissionPolicy>,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png_decoder_with_limit(data, max_decoded_bytes);
+    decoder.ignore_checksums(false);
     let header = decoder.read_header_info().ok()?;
     let expected = DecodedImageDimensions {
         width: header.width,
@@ -811,6 +812,17 @@ fn is_complete_jpeg_container(data: &[u8]) -> bool {
         let marker = if let Some(marker) = pending_marker.take() {
             marker
         } else {
+            // Match vendored `jpeg-decoder` and Apple ImageIO by skipping
+            // non-marker padding bytes between segments until the next `0xFF`.
+            while let Some(&byte) = data.get(offset) {
+                if byte == 0xff {
+                    break;
+                }
+                let Some(next) = offset.checked_add(1) else {
+                    return false;
+                };
+                offset = next;
+            }
             if data.get(offset) != Some(&0xff) {
                 return false;
             }
@@ -964,6 +976,7 @@ fn verify_webp_inner_frame_dimensions(
     }
     let is_animated = (*data.get(20)? & 0x02) != 0;
     let mut offset = first_end;
+    let mut expect_vp8_after_alph = false;
     while offset < riff_end {
         let sub_header: &[u8; 8] = data.get(offset..)?.get(..8)?.try_into().ok()?;
         let [sc0, sc1, sc2, sc3, sn0, sn1, sn2, sn3] = *sub_header;
@@ -974,63 +987,100 @@ fn verify_webp_inner_frame_dimensions(
             return None;
         }
         let sub_payload = data.get(sub_start..sub_end)?;
-        match &[sc0, sc1, sc2, sc3] {
-            b"VP8 " if !is_animated => {
-                if parse_vp8_keyframe_dimensions(sub_payload)? != (canvas_width, canvas_height) {
-                    return None;
-                }
+        if expect_vp8_after_alph {
+            if &[sc0, sc1, sc2, sc3] != b"VP8 " {
+                return None;
             }
-            b"VP8L" if !is_animated => {
-                if parse_vp8l_header_dimensions(sub_payload)? != (canvas_width, canvas_height) {
-                    return None;
-                }
+            if parse_vp8_keyframe_dimensions(sub_payload)? != (canvas_width, canvas_height) {
+                return None;
             }
-            b"ANMF" if is_animated => {
-                let anmf_header: &[u8; 16] = sub_payload.get(..16)?.try_into().ok()?;
-                let [x0, x1, x2, y0, y1, y2, w0, w1, w2, h0, h1, h2, _, _, _, _] = *anmf_header;
-                let frame_x = u32::from_le_bytes([x0, x1, x2, 0]).checked_mul(2)?;
-                let frame_y = u32::from_le_bytes([y0, y1, y2, 0]).checked_mul(2)?;
-                let frame_w = u32::from_le_bytes([w0, w1, w2, 0]).checked_add(1)?;
-                let frame_h = u32::from_le_bytes([h0, h1, h2, 0]).checked_add(1)?;
-                if frame_x.checked_add(frame_w)? > canvas_width
-                    || frame_y.checked_add(frame_h)? > canvas_height
-                {
-                    return None;
+            expect_vp8_after_alph = false;
+        } else {
+            match &[sc0, sc1, sc2, sc3] {
+                b"ALPH" if !is_animated => {
+                    expect_vp8_after_alph = true;
                 }
-                let frame_chunks = sub_payload.get(16..)?;
-                let mut f_off = 0usize;
-                while f_off < frame_chunks.len() {
-                    let fh: &[u8; 8] = frame_chunks.get(f_off..)?.get(..8)?.try_into().ok()?;
-                    let [fc0, fc1, fc2, fc3, fn0, fn1, fn2, fn3] = *fh;
-                    let f_size = usize::try_from(u32::from_le_bytes([fn0, fn1, fn2, fn3])).ok()?;
-                    let f_start = f_off.checked_add(8)?;
-                    let f_end = f_start.checked_add(f_size)?;
-                    let f_payload = frame_chunks.get(f_start..f_end)?;
-                    match &[fc0, fc1, fc2, fc3] {
-                        b"VP8 " => {
+                b"VP8 " if !is_animated => {
+                    if parse_vp8_keyframe_dimensions(sub_payload)? != (canvas_width, canvas_height)
+                    {
+                        return None;
+                    }
+                }
+                b"VP8L" if !is_animated => {
+                    if parse_vp8l_header_dimensions(sub_payload)? != (canvas_width, canvas_height)
+                    {
+                        return None;
+                    }
+                }
+                b"ANMF" if is_animated => {
+                    let anmf_header: &[u8; 16] = sub_payload.get(..16)?.try_into().ok()?;
+                    let [x0, x1, x2, y0, y1, y2, w0, w1, w2, h0, h1, h2, _, _, _, _] = *anmf_header;
+                    let frame_x = u32::from_le_bytes([x0, x1, x2, 0]).checked_mul(2)?;
+                    let frame_y = u32::from_le_bytes([y0, y1, y2, 0]).checked_mul(2)?;
+                    let frame_w = u32::from_le_bytes([w0, w1, w2, 0]).checked_add(1)?;
+                    let frame_h = u32::from_le_bytes([h0, h1, h2, 0]).checked_add(1)?;
+                    if frame_x.checked_add(frame_w)? > canvas_width
+                        || frame_y.checked_add(frame_h)? > canvas_height
+                    {
+                        return None;
+                    }
+                    let frame_chunks = sub_payload.get(16..)?;
+                    let mut f_off = 0usize;
+                    let mut frame_expect_vp8 = false;
+                    while f_off < frame_chunks.len() {
+                        let fh: &[u8; 8] = frame_chunks.get(f_off..)?.get(..8)?.try_into().ok()?;
+                        let [fc0, fc1, fc2, fc3, fn0, fn1, fn2, fn3] = *fh;
+                        let f_size =
+                            usize::try_from(u32::from_le_bytes([fn0, fn1, fn2, fn3])).ok()?;
+                        let f_start = f_off.checked_add(8)?;
+                        let f_end = f_start.checked_add(f_size)?;
+                        let f_payload = frame_chunks.get(f_start..f_end)?;
+                        if frame_expect_vp8 {
+                            if &[fc0, fc1, fc2, fc3] != b"VP8 " {
+                                return None;
+                            }
                             if parse_vp8_keyframe_dimensions(f_payload)? != (frame_w, frame_h) {
                                 return None;
                             }
-                        }
-                        b"VP8L" => {
-                            if parse_vp8l_header_dimensions(f_payload)? != (frame_w, frame_h) {
-                                return None;
+                            frame_expect_vp8 = false;
+                        } else {
+                            match &[fc0, fc1, fc2, fc3] {
+                                b"ALPH" => {
+                                    frame_expect_vp8 = true;
+                                }
+                                b"VP8 " => {
+                                    if parse_vp8_keyframe_dimensions(f_payload)?
+                                        != (frame_w, frame_h)
+                                    {
+                                        return None;
+                                    }
+                                }
+                                b"VP8L" => {
+                                    if parse_vp8l_header_dimensions(f_payload)?
+                                        != (frame_w, frame_h)
+                                    {
+                                        return None;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        _ => {}
+                        f_off = if f_end == frame_chunks.len() {
+                            frame_chunks.len()
+                        } else {
+                            let next = f_end.checked_add(f_size & 1)?;
+                            if next > frame_chunks.len() {
+                                return None;
+                            }
+                            next
+                        };
                     }
-                    f_off = if f_end == frame_chunks.len() {
-                        frame_chunks.len()
-                    } else {
-                        let next = f_end.checked_add(f_size & 1)?;
-                        if next > frame_chunks.len() {
-                            return None;
-                        }
-                        next
-                    };
+                    if frame_expect_vp8 {
+                        return None;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
         offset = if sub_end == riff_end {
             riff_end
@@ -1041,6 +1091,9 @@ fn verify_webp_inner_frame_dimensions(
             }
             next
         };
+    }
+    if expect_vp8_after_alph {
+        return None;
     }
     Some(())
 }
@@ -2239,6 +2292,80 @@ mod tests {
         assert!(preflight_encoded_image(truncated_apng).is_some());
         assert_eq!(decode_image_rgba(truncated_apng), None);
         assert_eq!(validate_encoded_image(truncated_apng), None);
+
+        // 11. PNG with wrong zlib Adler-32 checksum (valid IDAT chunk CRC) must be
+        //     rejected by strict admission.
+        let mut bad_adler_png = one_row_png;
+        let one_idat_type = bad_adler_png
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .expect("1-row IDAT");
+        let one_idat_len = u32::from_be_bytes(
+            bad_adler_png[one_idat_type - 4..one_idat_type]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let one_idat_crc = one_idat_type + 4 + one_idat_len;
+        bad_adler_png[one_idat_crc - 1] ^= 0x01; // flip last Adler-32 byte
+        let fixed_crc = test_png_crc32(&bad_adler_png[one_idat_type..one_idat_crc]);
+        bad_adler_png[one_idat_crc..one_idat_crc + 4].copy_from_slice(&fixed_crc.to_be_bytes());
+        assert_eq!(validate_encoded_image(&bad_adler_png), None);
+
+        // 12. Animated WebP `ANMF` whose `ALPH` chunk is followed by a non-`VP8 ` chunk
+        //     wrapping an oversized VP8 payload must be rejected before decoding.
+        let mut anmf_payload = vec![0u8; 16];
+        anmf_payload[6..9].copy_from_slice(&[1, 0, 0]); // frame_w = 2
+        anmf_payload[9..12].copy_from_slice(&[1, 0, 0]); // frame_h = 2
+        anmf_payload.extend_from_slice(b"ALPH");
+        anmf_payload.extend_from_slice(&2u32.to_le_bytes());
+        anmf_payload.extend_from_slice(&[0, 0]);
+        anmf_payload.extend_from_slice(b"FAKE"); // unrecognized tag following ALPH
+        anmf_payload.extend_from_slice(&(bad_vp8_payload.len() as u32).to_le_bytes());
+        anmf_payload.extend_from_slice(&bad_vp8_payload);
+        let mut bad_anim_webp = Vec::new();
+        let anim_riff_len = u32::try_from(4 + 18 + 8 + anmf_payload.len()).unwrap();
+        bad_anim_webp.extend_from_slice(b"RIFF");
+        bad_anim_webp.extend_from_slice(&anim_riff_len.to_le_bytes());
+        bad_anim_webp.extend_from_slice(b"WEBPVP8X");
+        bad_anim_webp.extend_from_slice(&10u32.to_le_bytes());
+        bad_anim_webp.extend_from_slice(&[0x12, 0, 0, 0, 1, 0, 0, 1, 0, 0]); // alpha + anim, 2x2
+        bad_anim_webp.extend_from_slice(b"ANMF");
+        bad_anim_webp.extend_from_slice(&(anmf_payload.len() as u32).to_le_bytes());
+        bad_anim_webp.extend_from_slice(&anmf_payload);
+        assert_eq!(preflight_encoded_image(&bad_anim_webp), None);
+        assert_eq!(decode_image_rgba(&bad_anim_webp), None);
+        assert_eq!(validate_encoded_image(&bad_anim_webp), None);
+
+        // 13. JPEG with a non-marker padding byte (`0x00`) before a DQT segment
+        //     remains consistent between strict admission and runtime decode.
+        let stream = include_str!(
+            "../../../fixtures/renderer/streams/riv/clipping_and_draw_order.rive-stream"
+        );
+        let mut padded_jpeg = stream
+            .lines()
+            .find_map(|line| line.strip_prefix("decodeImage "))
+            .and_then(|line| line.split_once("data="))
+            .map(|(_, hex)| {
+                hex.as_bytes()
+                    .chunks_exact(2)
+                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .expect("fixture JPEG");
+        let dqt_pos = padded_jpeg
+            .windows(2)
+            .position(|pair| pair == [0xff, 0xdb])
+            .expect("DQT marker");
+        padded_jpeg.insert(dqt_pos, 0x00);
+        assert_eq!(
+            validate_encoded_image(&padded_jpeg),
+            Some(DecodedImageDimensions {
+                width: 278,
+                height: 278,
+            })
+        );
+        let decoded_padded = decode_image_rgba(&padded_jpeg).expect("padded JPEG decodes");
+        assert_eq!((decoded_padded.width, decoded_padded.height), (278, 278));
     }
 
     fn test_png_crc32(bytes: &[u8]) -> u32 {
