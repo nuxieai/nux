@@ -1918,21 +1918,14 @@ impl Scene {
         expected: DriverPropertyKind,
     ) -> Option<bool> {
         let type_key = self.object_schema_type_key(reference)?;
-        let Some((_, prop)) = nux_schema::property_by_key_in_hierarchy(type_key, property_key)
-        else {
-            return Some(false);
+        let sample = match expected {
+            DriverPropertyKind::Number => BorrowedValue::Number(0.0),
+            DriverPropertyKind::Unsigned => BorrowedValue::Unsigned(0),
+            DriverPropertyKind::Bool => BorrowedValue::Bool(false),
+            DriverPropertyKind::Color => BorrowedValue::Color(0),
+            DriverPropertyKind::Text => BorrowedValue::Text(""),
         };
-        let matches = match expected {
-            DriverPropertyKind::Number => prop.runtime_type == nux_schema::FieldKind::Double,
-            DriverPropertyKind::Unsigned => matches!(
-                prop.runtime_type,
-                nux_schema::FieldKind::Uint | nux_schema::FieldKind::Int
-            ),
-            DriverPropertyKind::Bool => prop.runtime_type == nux_schema::FieldKind::Bool,
-            DriverPropertyKind::Color => prop.runtime_type == nux_schema::FieldKind::Color,
-            DriverPropertyKind::Text => prop.runtime_type == nux_schema::FieldKind::String,
-        };
-        Some(matches)
+        Some(validate_property_value(type_key, property_key, &sample).is_ok())
     }
 
     /// Host driver write (`SceneWriter::set_text`).
@@ -24597,6 +24590,64 @@ mod tests {
             .set_number(ObjectRef::Id(1), PROP_TRANSITION_DRAG_TRAVEL, 200.0);
         let bytes = b.finish();
         scene.apply_command_buffer(&bytes).unwrap();
+        // Verify C-ABI driver setter validation (`nux_scene_writer_set_number` / `set_unsigned`)
+        // accepts fork-band presentation properties on `LayoutComponent` roots and CSS/flight keys
+        // on `LayoutCssStyle`, while rejecting mismatched kinds.
+        assert_eq!(
+            scene.object_supports_driver_property(
+                ObjectRef::Id(1),
+                PROP_PRESENTATION_PROGRESS,
+                DriverPropertyKind::Number
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scene.object_supports_driver_property(
+                ObjectRef::Id(1),
+                PROP_PRESENTATION_PROGRESS,
+                DriverPropertyKind::Unsigned
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            scene.object_supports_driver_property(
+                ObjectRef::Id(1),
+                PROP_TRANSITION_DRAG_MODE,
+                DriverPropertyKind::Unsigned
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scene.object_supports_driver_property(
+                ObjectRef::Id(1),
+                PROP_TRANSITION_DRAG_TRAVEL,
+                DriverPropertyKind::Number
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scene.object_supports_driver_property(
+                ObjectRef::Id(2),
+                css_keys::FLIGHT_KEY,
+                DriverPropertyKind::Unsigned
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scene.object_supports_driver_property(
+                ObjectRef::Id(2),
+                css_keys::FLIGHT_KEY,
+                DriverPropertyKind::Number
+            ),
+            Some(false)
+        );
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.5));
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.25));
+        assert!(scene.set_driver_unsigned(ObjectRef::Id(1), PROP_TRANSITION_DRAG_MODE, 2));
+        assert!(scene.set_driver_unsigned(ObjectRef::Id(1), PROP_TRANSITION_DRAG_MODE, 1));
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_TRANSITION_DRAG_TRAVEL, 300.0));
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_TRANSITION_DRAG_TRAVEL, 200.0));
+        assert!(scene.set_driver_unsigned(ObjectRef::Id(2), css_keys::FLIGHT_KEY, 42));
         scene.advance(0.016);
         let child = scene.resolve_ref(ObjectRef::Id(3)).unwrap();
         assert!((scene.transforms.opacity[child.as_usize()] - 0.5).abs() < 0.05);
