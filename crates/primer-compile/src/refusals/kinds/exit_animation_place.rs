@@ -8,8 +8,8 @@ pub(crate) const ORDER: u32 = 440;
 pub const EXIT_ANIMATION_PLACE: Kind = Kind {
     id: "exit-animation.place",
     unit: Unit::Place,
-    rule: "`-primer-exit-animation=` plays when an element leaves the view, so it goes on an element inside an `if`, `match` or `for`, or at the root of a used component.",
-    fix: "Put `-primer-exit-animation=` on an element inside an `if`, `match` or `for`, or at the root of a used component, or remove it.",
+    rule: "`-primer-exit-animation=` plays when an element leaves the view, so it goes on an element inside an `if`, `match` or `for`, or at the root of a used non-route component. For route enter/exit choreography, use `animation-timeline=\"-primer-presentation\"`.",
+    fix: "Put `-primer-exit-animation=` on an element inside an `if`, `match` or `for`, or at the root of a used component; for route enter/exit choreography, drive `animation=` with `animation-timeline=\"-primer-presentation\"`.",
     wrong: wrong(main!("\
 routes nav
   home \"/\"

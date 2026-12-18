@@ -210,6 +210,9 @@ struct Part {
     /// The use-site targets of its bindings, each by the binding's position
     /// among the component's bindings, laid out by `finish`.
     site_targets: Vec<(u32, SiteTarget)>,
+    /// Shared-element declarations of this component, with optional local
+    /// binding index resolved to global `BindingId` during `finish`.
+    shared_elements: Vec<(Option<u32>, crate::scene::SharedElementRow)>,
     /// Action props made by [`Builder::handler`], each filled by every route
     /// of the component with the root action it named.
     filled: Vec<(u16, ActionId)>,
@@ -336,6 +339,7 @@ impl Builder {
                 hearings: Vec::new(),
                 assets: Vec::new(),
                 transitions: Vec::new(),
+                shared_elements: Vec::new(),
                 strings: Vec::new(),
                 code: Vec::new(),
                 data: Vec::new(),
@@ -1401,6 +1405,32 @@ impl Builder {
         true
     }
 
+    /// Registers a static `shared-element=` row on `row.component`.
+    pub fn shared_element_static(&mut self, row: crate::scene::SharedElementRow) -> bool {
+        let Some(part) = self.part(row.component) else { return false };
+        part.shared_elements.push((None, row));
+        true
+    }
+
+    /// Registers a dynamically bound `shared-element=` row on `component`,
+    /// linking it to the already-emitted binding `(object, key_name)` whose
+    /// local index is resolved to a global [`BindingId`] during [`Self::finish`].
+    pub fn shared_element_bound(
+        &mut self,
+        component: ComponentId,
+        object: ObjectId,
+        key_name: &str,
+        row: crate::scene::SharedElementRow,
+    ) -> bool {
+        let key_str = self.string(key_name);
+        let Some(part) = self.part(component) else { return false };
+        let Some(binding) = part.bindings.iter().position(|b| b.object == object && b.key == key_str) else {
+            return false;
+        };
+        part.shared_elements.push((Some(number_of(binding)), row));
+        true
+    }
+
     /// Add a face table (`faces` and `face_slots`) for a command-route
     /// `ValueKind::Face` target and return its index in `faces`.
     pub fn face(&mut self, slots: &[FaceSlot]) -> u32 {
@@ -1618,7 +1648,8 @@ impl Builder {
             props: Rows::empty(),
             parent: None,
             fills: Vec::new(),
-            moveend: None,
+            presentationend: None,
+            timing: None,
             surface: RouteSurface::Default,
         });
         self.stack_parts.push((params.iter().map(|p| (*p).to_owned()).collect(), Vec::new()));
@@ -1633,10 +1664,18 @@ impl Builder {
         self
     }
 
-    /// The action run when a `move` transition presenting `route` lands.
-    pub fn stack_route_moveend(&mut self, route: StackRouteId, action: ActionId) -> &mut Builder {
+    /// The action run when a `custom` or `fade` presentation entering `route` lands.
+    pub fn stack_route_presentationend(&mut self, route: StackRouteId, action: ActionId) -> &mut Builder {
         if let Some(row) = self.t.stack_routes.get_mut(route.index()) {
-            row.moveend = Some(action);
+            row.presentationend = Some(action);
+        }
+        self
+    }
+
+    /// Explicit enter/exit timing for a `custom` or `fade` presentation on `route`.
+    pub fn stack_route_timing(&mut self, route: StackRouteId, timing: crate::scene::PresentationTiming) -> &mut Builder {
+        if let Some(row) = self.t.stack_routes.get_mut(route.index()) {
+            row.timing = Some(timing);
         }
         self
     }
@@ -1671,10 +1710,22 @@ impl Builder {
         self
     }
 
-    /// The swipe of `route` presses the control with this id.
+    /// The swipe of `route` presses the control with this id (defaulting to
+    /// `SwipeMode::ContentLeft`).
     pub fn swipe_control(&mut self, route: StackRouteId, control: &str) -> &mut Builder {
+        self.swipe_control_with_mode(route, control, crate::flow::SwipeMode::ContentLeft)
+    }
+
+    /// The swipe of `route` presses the control with this id using the given
+    /// gesture mode.
+    pub fn swipe_control_with_mode(
+        &mut self,
+        route: StackRouteId,
+        control: &str,
+        mode: crate::flow::SwipeMode,
+    ) -> &mut Builder {
         let control = self.string(control);
-        self.swipe(route, Swipe::Control(control))
+        self.swipe(route, Swipe::Control { id: control, mode })
     }
 
     /// A control a swipe presses on `component`'s pages: its element of
@@ -2200,15 +2251,19 @@ impl Builder {
         self
     }
 
-    /// Sets per-component transition metadata (`fade` and `move` steps),
-    /// sorting transitions by component id and each component's steps by
-    /// `beneath` component id.
+    /// Sets per-component transition metadata (`fade` and `custom` timing),
+    /// sorting transitions by component id.
     pub fn set_transitions(&mut self, mut transitions: Vec<crate::scene::ComponentTransition>) -> &mut Builder {
-        for one in &mut transitions {
-            one.steps.sort_by_key(|step| step.beneath);
-        }
         transitions.sort_by_key(|one| one.component);
         self.t.transitions = transitions;
+        self
+    }
+
+    /// Sets dynamic `shared-element=` declarations across components, sorted
+    /// stably by component id.
+    pub fn set_shared_elements(&mut self, mut shared_elements: Vec<crate::scene::SharedElementRow>) -> &mut Builder {
+        shared_elements.sort_by_key(|one| one.component);
+        self.t.shared_elements = shared_elements;
         self
     }
 
@@ -2343,6 +2398,13 @@ impl Builder {
                 kind: target.kind,
             }));
             self.t.bindings.extend(part.bindings.iter().cloned());
+            for (local_binding, row) in &part.shared_elements {
+                let mut resolved = row.clone();
+                if let Some(local) = local_binding {
+                    resolved.key = crate::scene::SharedElementKey::Binding(BindingId(bindings.start.saturating_add(*local)));
+                }
+                self.t.shared_elements.push(resolved);
+            }
             if let Some(row) = self.t.components.get_mut(c) {
                 row.props = props;
                 row.slots = slots;

@@ -60,7 +60,7 @@ pub use flow::{
     OwnSlotRow, PlanGoal,
     Detent, DetentRow, PathParamRow, Presentation, PropRow, PropType, RegionKind, RegionRow, RoutePropRow, RouteRow, RouteSurface, Router,
     IslandRow, ObjectArmRow, Shows, SlotFill, StackPropRow,
-    ArmRoute, BindingTargetRow, ConstantRow, ElementAt, ElementObjectRow, ElementRow, EngineValue, ExitAnimationRow, ExitObjectRow, ExitTargetRow, Seat, SiteConstantRow, SiteTargetRow, StackRouteRow, Swipe, SwipeControlRow, SwipeDisabled, SwipeSideRow, When, DISABLED_KEY, TAP_EVENT, FollowPartRow, FollowRef, FollowRow, FollowTargetRow, MotionInputRow, MotionPartRow, MotionRow, MotionTarget, MotionTargetRow, MotionTriggerRow,
+    ArmRoute, BindingTargetRow, ConstantRow, ElementAt, ElementObjectRow, ElementRow, EngineValue, ExitAnimationRow, ExitObjectRow, ExitTargetRow, Seat, SiteConstantRow, SiteTargetRow, StackRouteRow, Swipe, SwipeControlRow, SwipeDisabled, SwipeMode, SwipeSideRow, When, DISABLED_KEY, TAP_EVENT, FollowPartRow, FollowRef, FollowRow, FollowTargetRow, MotionInputRow, MotionPartRow, MotionRow, MotionTarget, MotionTargetRow, MotionTriggerRow,
 };
 pub use ids::{
     ActionId, ArgumentId, ArmId, ArmPropId, BindingId, ComponentActionId, ComponentId, DataId, DeriveId, EngineEventId,
@@ -74,7 +74,10 @@ pub use known::{FactCall, FactRef, FactRow, ResourceRow, Schedule, TaskRow};
 pub use limits::PlanLimits;
 pub use load::{LoadError, MACHINE_LEVEL, Malformed, Needs, Plan, Problem, Provides, Read, SlotCarrierKind, Table};
 pub use load_view::{ArmAt, check_animated};
-pub use scene::{CarriedPair, ComponentTransition, FadeHalves, Hearing, MovePair, MoveSizeMode, MoveStep, SceneAsset};
+pub use scene::{
+    ComponentTransition, DEFAULT_PRESENTATION_CURVE, DEFAULT_PRESENTATION_DURATION_MS, FlightSizeMode, Hearing,
+    PresentationTiming, SceneAsset, SharedElementKey, SharedElementRow, SharedElementTarget, TimingCurve, TimingHalf,
+};
 pub use tables::{
     ActionRow, AnswerParts, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FAILURE_CODES, FeatureRow, FieldRow, Format, Goal, Header, Home, Mode,
     MutationRow, Place, PlanKind, PreparedRow, RESOURCE_STATES, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Start, Tables, TypeKind, WriteRow,

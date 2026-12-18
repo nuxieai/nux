@@ -91,6 +91,9 @@ pub struct UseDecl {
     /// `id="annual"`: the instance's name, in the same name space as every
     /// element's `id` of the view that holds it.
     pub id: Option<Text>,
+    /// `shared-element="hero"` or ``shared-element=`card-${item.id}` ``:
+    /// static or dynamic shared-element flight key.
+    pub shared_element: Option<Shown>,
     /// One per prop of its component, in the props' order. A value reads
     /// the props, state and derives of the component whose view holds it;
     /// an action is that component's own action ([`Fill::Action`]) or its
@@ -160,6 +163,9 @@ pub struct ElementDecl {
     pub tag: Name,
     /// `id="title"`: the element's name for tests, once in its component.
     pub id: Option<Text>,
+    /// `shared-element="hero"` or ``shared-element=`card-${item.id}` ``:
+    /// static or dynamic shared-element flight key.
+    pub shared_element: Option<Shown>,
     /// `text headline`, or `text=headline`: what it shows, a `string`.
     pub content: Option<Content>,
     /// Every attribute but `id`, `press`, `class`, `disabled` and

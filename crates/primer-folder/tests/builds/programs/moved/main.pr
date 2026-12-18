@@ -24,7 +24,7 @@ component App
       if e.name == "plans"
         Plans(choose=show)  presentation="cover"
       if e.name == "checkout"
-        Checkout(close=back_out)  presentation="move"
+        Checkout(close=back_out)  presentation="custom"
       if e.name == "home"
         Home(close=back_out)
       if e.name == "quick"
@@ -36,11 +36,11 @@ component Plans
   state price = "$39"
   view
     column
-      box id="swatch" width=40 height=40 background-color=#1d3a5c
-      button id="plan" press=choose background-color=#1d3a5c
-        text "Yearly" id="name"
-      text price id="price"
-      text "Choose a plan" id="title"
+      box id="swatch" shared-element="swatch" width=40 height=40 background-color=#1d3a5c
+      button id="plan" shared-element="plan" press=choose background-color=#1d3a5c
+        text "Yearly" id="name" shared-element="name"
+      text price id="price" shared-element="price"
+      text "Choose a plan" id="title" shared-element="title"
       Badge
 
 component Checkout
@@ -49,11 +49,11 @@ component Checkout
   state price = "$39"
   view
     column
-      box id="swatch" width=64 height=64 background-color=#1d3a5c
-      column id="plan" background-color=#1d3a5c
-        text "Yearly" id="name"
-      text price id="price"
-      text "Checkout" id="title"
+      box id="swatch" shared-element="swatch" width=64 height=64 background-color=#1d3a5c
+      column id="plan" shared-element="plan" background-color=#1d3a5c
+        text "Yearly" id="name" shared-element="name"
+      text price id="price" shared-element="price"
+      text "Checkout" id="title" shared-element="title"
       button press=close
         text "Back"
 

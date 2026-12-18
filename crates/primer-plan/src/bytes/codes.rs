@@ -14,7 +14,7 @@
 //! table.
 
 use super::{BytesError, TagTable};
-use crate::flow::{ArmRoute, EntrySurface, Presentation, RegionKind, RouteSurface, When};
+use crate::flow::{ArmRoute, EntrySurface, Presentation, RegionKind, RouteSurface, SwipeMode, When};
 use crate::property::{FilterPart, Keywords, ShadowPart};
 use crate::tables::{Format, Home, Mode, PlanKind, Place};
 
@@ -289,7 +289,7 @@ pub(super) fn presentation(presentation: Presentation) -> u8 {
         Presentation::Cover => 3,
         Presentation::Fade => 4,
         Presentation::None => 5,
-        Presentation::Move => 6,
+        Presentation::Custom => 6,
     }
 }
 
@@ -300,8 +300,26 @@ pub(super) fn presentation_of(number: u8) -> Result<Presentation, BytesError> {
         3 => Ok(Presentation::Cover),
         4 => Ok(Presentation::Fade),
         5 => Ok(Presentation::None),
-        6 => Ok(Presentation::Move),
+        6 => Ok(Presentation::Custom),
         found => Err(unknown(TagTable::Presentation, found)),
+    }
+}
+
+/// Interactive gesture mode for a `swipe=` control.
+pub(super) fn swipe_mode(mode: SwipeMode) -> u8 {
+    match mode {
+        SwipeMode::ContentLeft => 1,
+        SwipeMode::EdgeLeft => 2,
+        SwipeMode::Down => 3,
+    }
+}
+
+pub(super) fn swipe_mode_of(number: u8) -> Result<SwipeMode, BytesError> {
+    match number {
+        1 => Ok(SwipeMode::ContentLeft),
+        2 => Ok(SwipeMode::EdgeLeft),
+        3 => Ok(SwipeMode::Down),
+        found => Err(unknown(TagTable::SwipeMode, found)),
     }
 }
 
@@ -440,6 +458,7 @@ pub(super) mod value_kind {
     pub(in super::super) const VIDEO_ASSET: u8 = 32;
     pub(in super::super) const PLAYBACK_RATE: u8 = 33;
     pub(in super::super) const FILTER: u8 = 34;
+    pub(in super::super) const FLIGHT_KEY: u8 = 35;
 }
 
 /// The numbers of what an arm gives a prop (`flow.rs`).
@@ -520,6 +539,7 @@ pub(super) mod fact_ref {
 pub(super) mod follow_ref {
     pub(in super::super) const FILE: u8 = 1;
     pub(in super::super) const MADE: u8 = 2;
+    pub(in super::super) const PRESENTATION: u8 = 3;
 }
 
 /// The numbers of what a command-route motion target slot names (`flow.rs`).
@@ -557,6 +577,7 @@ mod tests {
             region_kind_of,
         );
         both_ways(&Presentation::ALL, presentation, presentation_of);
+        both_ways(&SwipeMode::ALL, swipe_mode, swipe_mode_of);
         both_ways(&RouteSurface::ALL, route_surface, route_surface_of);
         both_ways(&EntrySurface::ALL, entry_surface, entry_surface_of);
         both_ways(&[ArmRoute::File, ArmRoute::Created], arm_route, arm_route_of);

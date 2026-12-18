@@ -62,22 +62,21 @@ use nux_client_host::{BeforeStart, Device, DiskError, LetGo, OnDisk, Track};
 use nux_conversation::bytes::{self as conversation, BytesError as ConversationError};
 use nux_conversation::{Asked, CallArrival, CopyGiven, CopyHeld, ItemNumber, Said};
 use nux_machine::{
-    CARRY_EASE_CURVE, CallId, Counts, Declined, Effect, Ending, Environment, Event, EventKind, Failure, FailureCode, FaultCode, Gesture, Heard,
+    CallId, Counts, Declined, Effect, Ending, Environment, Event, EventKind, Failure, FailureCode, FaultCode, Gesture, Heard,
     Instance, InstanceView, Key, Known, KnownFact, KnownItem, Marks, Moment, Nested, OnStack, Place, Record, RecordId, Reply, ResourceState, Side, Step, SwipeDoes, Trigger,
     View, WebReturnMode, begin_on_platform, carried_taken, holders_items, load_plan_with_limits, moment_text, noted, page, settle, step, step_local_restore, unstarted,
 };
 use primer_plan::limits::{MAX_KNOWN_SIZE, PlanLimits};
-use primer_plan::step_inputs::FADE_STEP;
 use primer_plan::{
-    BytesError, CarriedPair, ComponentId, ComponentTransition, Detent, EntryId, FadeHalves, LoadError, MovePair, MoveSizeMode, Number, On, Plain, Plan, Provides, ReadId, RegionId, RegionKind, ResourceId, RowId, SceneAsset, Shows, Swipe, TAP_EVENT, Tables, TypeId, TypeKind, Value, decode_plan, field as plan_field,
+    BytesError, ComponentId, ComponentTransition, Detent, EntryId, FlightSizeMode, LoadError, Number, On, Plain, Plan, PresentationTiming, Provides, ReadId, RegionId, RegionKind, ResourceId, RowId, SceneAsset, Shows, Swipe, TAP_EVENT, Tables, TimingCurve, TimingHalf, TypeId, TypeKind, Value, decode_plan, field as plan_field,
     property::{look as plan_look, words},
 };
 use nux_scene_driver::{
-    DrawnField, Fields, Half, IslandState, LocatedIsland, Operation, Phase, PressReport, PressTarget, Report, SceneTarget, Segment, SelectDisplayKey, Stacked, SurfaceFlightCopy, SwipeDirection, SwipeReport, SwipeTarget, Uncarried,
-    find_handler, live_control_state, platform_control_at, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays,
-    surface_begin_flights_operations, surface_carried_region_root, surface_drop_flight_records_operations, surface_drop_operations_excluding_views, surface_end_flights_operations, surface_field_heard,
-    surface_flight_boxes_with_paint, surface_opacity_operations, surface_opacity_operations_excluding_views, surface_operations, surface_press_heard, surface_report_heard, surface_row_operations_with_roots, surface_row_root, surface_row_root_box_and_style_ids,
-    surface_row_root_opacities, surface_script_event_heard, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_video_events_armed, surface_video_heard,
+    DrawnField, Fields, Half, IslandState, LocatedIsland, Operation, Phase, PressReport, PressTarget, Report, ResolvedCarryPair, ResolvedFlightPair, ResolvedSharedPairs, SceneTarget, Segment, SelectDisplayKey, Stacked, SurfaceFlightCopy, SwipeDirection, SwipeReport, SwipeTarget, Uncarried,
+    find_handler, live_control_state, platform_control_at, resolve_surface_shared_pairs, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays,
+    surface_begin_flights_operations, surface_carried_path_root, surface_drop_flight_records_operations, surface_drop_operations_excluding_views, surface_end_flights_operations, surface_field_heard,
+    surface_opacity_operations, surface_opacity_operations_excluding_views, surface_operations, surface_presentation_progress_operations, surface_press_heard, surface_report_heard, surface_row_operations_with_roots, surface_row_root, surface_row_root_box_and_style_ids,
+    surface_row_root_opacities, surface_script_event_heard, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_video_events_armed, surface_video_heard,
     VIDEO_TYPE_KEY, VideoEvent,
 };
 
@@ -525,6 +524,10 @@ pub struct Session {
     /// entering `row_begun` never overwrites the lower row with an untouched
     /// placeholder.
     surface_carried_in: BTreeSet<u64>,
+    /// Per-instance `(other_row_id, lower_path, upper_path)` transfers that
+    /// actually carried into an entering row, so reverse exit only carries an
+    /// instance back to its original lower identity even if dynamic keys change.
+    surface_carried_paths: BTreeMap<u64, Vec<(u64, Vec<nux_machine::Step>, Vec<nux_machine::Step>)>>,
     /// Active timed empty-surface `fade` / `move` transitions keyed by the
     /// transitioning row's instance id. Driven directly from `Session::now`
     /// in [`Session::apply_page`].
@@ -611,15 +614,15 @@ struct InterruptedSurfaceFlight {
 }
 
 /// Active native `InPlaceFlight` move metadata attached to an empty-surface
-/// `presentation="move"` [`SurfaceFade`].
+/// `presentation="custom"` [`SurfaceFade`].
 struct SurfaceMoveSpec {
     other_id: u64,
     other_comp: ComponentId,
-    pairs: Vec<MovePair>,
+    pairs: Vec<ResolvedFlightPair>,
     /// Carried `transferable` component pairs that actually transferred when
     /// `Delivery::row_begun` ran for this step.
-    carried: Vec<CarriedPair>,
-    /// True while a `presentation="move"` step with `step.carried` is still
+    carried: Vec<ResolvedCarryPair>,
+    /// True while a `presentation="custom"` step with carried pairs is still
     /// waiting for `Delivery::row_begun` to deliver `EventKind::Carried`.
     /// Mount rounds keep the arriving row hidden without launching flights;
     /// `begun()` clears this flag and starts the flight clock so the next
@@ -660,9 +663,12 @@ struct SurfaceFade {
     page: u64,
     component: ComponentId,
     half: Half,
-    /// True when the transitioning row uses `presentation="move"`, even if
+    /// True when the transitioning row uses `presentation="custom"`, even if
     /// Reduce Motion plays a plain fade without flight copies.
     is_move: bool,
+    /// Captured `environment.reduce_motion` at transition start so mid-flight
+    /// toggles leave the running transition undisturbed.
+    reduce_motion: bool,
     /// Underlying row kept awake while an entering row fades in so it remains
     /// visible beneath the fading row until `Phase::Idle`.
     under: Option<(u64, ComponentId)>,
@@ -672,10 +678,106 @@ struct SurfaceFade {
     last_factor: f32,
     last_eased: f32,
     base_duration_ms: u32,
+    timing: TimingHalf,
     clock: FadeClock,
     dirty: bool,
     last_now: Option<Moment>,
     completed: bool,
+}
+
+const SPRING_REST_TOLERANCE: f64 = 1e-3;
+const SPRING_CRITICAL_REST: f64 = 9.233_413_476_451_586;
+const SPRING_CRITICAL_EPS: f64 = 1e-4;
+
+fn oscillator_remaining(w: f64, z: f64, t: f64) -> f64 {
+    if !t.is_finite() || t <= 0.0 || !w.is_finite() || w <= 0.0 {
+        return 1.0;
+    }
+    let z = if z.is_finite() && z >= 0.0 { z } else { 1.0 };
+    if z < 1.0 - SPRING_CRITICAL_EPS {
+        let wd = w * (1.0 - z * z).sqrt();
+        let decay = (-z * w * t).exp();
+        let (sin_wt, cos_wt) = (wd * t).sin_cos();
+        decay * (cos_wt + (z * w / wd) * sin_wt)
+    } else if z > 1.0 + SPRING_CRITICAL_EPS {
+        let s = (z * z - 1.0).sqrt();
+        let r1 = w / (z + s);
+        let gap = 2.0 * w * s;
+        let e1 = (-r1 * t).exp();
+        let em = (-gap * t).exp_m1();
+        let k = r1 / gap;
+        e1 * (1.0 - k * em)
+    } else {
+        (-w * t).exp() * (1.0 + w * t)
+    }
+}
+
+fn oscillator_rest(w: f64, z: f64) -> f64 {
+    if !(w > 0.0 && z > 0.0) || !w.is_finite() || !z.is_finite() {
+        return f64::INFINITY;
+    }
+    let below = 1.0 - z * z;
+    if z < 1.0 && below > 0.0 {
+        let reach = 1.0 / below.sqrt();
+        SPRING_CRITICAL_REST.min((reach / SPRING_REST_TOLERANCE).ln()) / (z * w)
+    } else if z > 1.0 && -below > 0.0 {
+        let s = (-below).sqrt();
+        let a = w / (z + s);
+        let gap = 2.0 * w * s;
+        let reach = (a + gap) / gap;
+        let mut t = SPRING_CRITICAL_REST.min((reach / SPRING_REST_TOLERANCE).ln()) / a;
+        for _ in 0..64 {
+            let slope = a * (a + gap) / gap * (-a * t).exp() * (-gap * t).exp_m1();
+            if !(slope < 0.0) {
+                break;
+            }
+            let step = (oscillator_remaining(w, z, t) - SPRING_REST_TOLERANCE) / slope;
+            t -= step;
+            if step.abs() <= t * 1e-15 {
+                break;
+            }
+        }
+        t
+    } else {
+        SPRING_CRITICAL_REST / w
+    }
+}
+
+/// Evaluate a [`TimingHalf`] curve at `elapsed_ms` (unclamped on springs so
+/// underdamped curves overshoot naturally past `1.0`), matching
+/// `nux-engine/src/motion.rs::spring_evaluate` and
+/// `nux-machine/src/view.rs::timing_progress` bit-for-bit.
+fn eval_timing_half(elapsed_ms: u64, duration_ms: u32, curve: TimingCurve) -> f32 {
+    if duration_ms == 0 || elapsed_ms >= u64::from(duration_ms) {
+        return 1.0;
+    }
+    if elapsed_ms == 0 {
+        return 0.0;
+    }
+    let factor = (elapsed_ms as f64) / (duration_ms as f64);
+    match curve {
+        TimingCurve::CubicBezier(c) => cubic_bezier_ease(c, (factor as f32).clamp(0.0, 1.0)),
+        TimingCurve::SpringBounce { bounce, .. } => {
+            let b = f64::from(bounce).clamp(-0.999, 0.999);
+            let z = if b >= 0.0 { (1.0 - b).clamp(1e-3, 1e3) } else { (1.0 / (1.0 + b)).clamp(1e-3, 1e3) };
+            let rest = oscillator_rest(1.0, z);
+            let end_val = 1.0 - oscillator_remaining(1.0, z, rest);
+            let val = 1.0 - oscillator_remaining(1.0, z, factor * rest);
+            if end_val.abs() > 1e-12 { (val / end_val) as f32 } else { factor as f32 }
+        }
+        TimingCurve::SpringPhysics { stiffness, damping, mass } => {
+            let k = f64::from(stiffness).max(1e-6);
+            let m = f64::from(mass).max(1e-6);
+            let c = f64::from(damping).max(0.0);
+            let w = (k / m).sqrt();
+            let z = c / (2.0 * (k * m).sqrt());
+            let t = (elapsed_ms as f64) / 1000.0;
+            if t >= oscillator_rest(w, z) {
+                return 1.0;
+            }
+            (1.0 - oscillator_remaining(w, z, t)) as f32
+        }
+    }
 }
 
 impl SurfaceFade {
@@ -683,23 +785,13 @@ impl SurfaceFade {
         match self.clock {
             FadeClock::Timed { started_at, duration_ms } => {
                 let elapsed_ms = now.0.saturating_sub(started_at.0).max(0) as u64;
-                let raw_t = if duration_ms == 0 {
-                    1.0
-                } else {
-                    (elapsed_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
-                };
-                cubic_bezier_ease(CARRY_EASE_CURVE, raw_t)
+                eval_timing_half(elapsed_ms, duration_ms, self.timing.curve)
             }
             FadeClock::Interactive { progress } => progress.clamp(0.0, 1.0),
             FadeClock::Settling { from_progress, to_progress, started_at, duration_ms, .. } => {
                 let elapsed_ms = now.0.saturating_sub(started_at.0).max(0) as u64;
-                let raw_t = if duration_ms == 0 {
-                    1.0
-                } else {
-                    (elapsed_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
-                };
-                let eased_t = cubic_bezier_ease(CARRY_EASE_CURVE, raw_t);
-                (from_progress + (to_progress - from_progress) * eased_t).clamp(0.0, 1.0)
+                let eased_t = eval_timing_half(elapsed_ms, duration_ms, self.timing.curve);
+                from_progress + (to_progress - from_progress) * eased_t
             }
         }
     }
@@ -751,7 +843,20 @@ fn cubic_bezier_ease(curve: [f32; 4], t: f32) -> f32 {
             hi = mid;
         }
     }
-    eval(y1, y2, 0.5 * (lo + hi)).clamp(0.0, 1.0)
+    eval(y1, y2, 0.5 * (lo + hi))
+}
+
+/// Locate the index of the nested component node matching `path` (from route
+/// root down to leaf step) inside `nested`.
+fn find_nested_by_path(nested: &[Nested], path: &[nux_machine::Step]) -> Option<usize> {
+    let mut parent: Option<u32> = None;
+    let mut current: Option<usize> = None;
+    for step in path {
+        let idx = nested.iter().position(|n| n.parent == parent && &n.step == step)?;
+        parent = Some(u32::try_from(idx).ok()?);
+        current = Some(idx);
+    }
+    current
 }
 
 /// Summary of engine ID allocations (`Create.id`, `Play.motion`,
@@ -824,22 +929,26 @@ enum Played {
     Carry { other: Instance, beneath: ComponentId, back: bool },
 }
 
+/// Entering and exiting durations (in milliseconds) for a presentation row step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentationDurations {
+    pub entering_ms: u32,
+    pub exiting_ms: u32,
+}
+
 /// The step a row of a native page plays, as a host reads it to play it
 /// ([`Session::row_step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowStep<'a> {
+pub enum RowStep {
     /// Nothing: its calls are one batch with no wait.
     Cut,
-    /// The plain fade, played on a row step named by its row, each half as
-    /// long as it says.
-    Fade(FadeHalves),
-    /// A named step between this row and the row `other`, played by its
-    /// `name` for `length_ms`.
-    Move { other: u64, name: &'a str, length_ms: u32 },
-    /// With Reduce Motion on, the plain fade of a step that carries a
-    /// living instance between this row and the row `other`: the step
-    /// named `name` is begun and ended at once, then the fade plays.
-    FadeCarrying { halves: FadeHalves, other: u64, name: &'a str },
+    /// The plain fade, each half lasting as long as its `PresentationTiming` says.
+    Fade(PresentationDurations),
+    /// A custom shared-element transition between this row and `other`.
+    Move { other: u64, length_ms: u32 },
+    /// With Reduce Motion on, a plain fade of a step that still carries a
+    /// living `transferable` instance between this row and `other`.
+    FadeCarrying { halves: PresentationDurations, other: u64 },
 }
 
 /// A row drawn inside a native page that has left the stack while the
@@ -864,7 +973,9 @@ struct Leaving {
     /// How its route presented it, read from the stack as it left: a
     /// `none` row holds no phase ([`Session::write_phase`]).
     presented: primer_plan::Presentation,
-    /// How it left: what a `move` row plays as it goes.
+    /// Per-route `presentation-timing=` captured when this row left, if any.
+    timing: Option<PresentationTiming>,
+    /// How it left: what a `custom` row plays as it goes.
     exit: Exit,
     /// What is held for it and not yet applied: what was held when it
     /// left, then its phase and size writes.
@@ -898,6 +1009,7 @@ struct RowAt {
     page: Instance,
     left: Option<ComponentId>,
     presented: primer_plan::Presentation,
+    timing: Option<PresentationTiming>,
 }
 
 /// One presentation, by its identity: one instance, presented by one
@@ -1027,6 +1139,13 @@ fn route_of(t: &Tables, shown: nux_machine::Shown) -> Option<(&str, primer_plan:
     match shown {
         nux_machine::Shown::Route(route) => t.routes.get(route.index()).and_then(|row| Some((t.string(row.name)?, row.presentation))),
         nux_machine::Shown::Entry(route) => t.stack_routes.get(route.index()).and_then(|row| Some((t.string(row.name)?, row.presentation))),
+    }
+}
+
+fn route_timing(t: &Tables, shown: nux_machine::Shown) -> Option<PresentationTiming> {
+    match shown {
+        nux_machine::Shown::Route(_) => None,
+        nux_machine::Shown::Entry(route) => t.stack_routes.get(route.index()).and_then(|row| row.timing),
     }
 }
 
@@ -1562,6 +1681,7 @@ impl Session {
             surface_seq: 0,
             surface_held_seq: BTreeMap::new(),
             surface_carried_in: BTreeSet::new(),
+            surface_carried_paths: BTreeMap::new(),
             surface_fades: BTreeMap::new(),
             pending_move_ends: Vec::new(),
             surface_flight_next_ids: BTreeMap::new(),
@@ -2310,6 +2430,7 @@ impl Session {
         self.surface_held_refs.clear();
         self.surface_held_seq.clear();
         self.surface_carried_in.clear();
+        self.surface_carried_paths.clear();
         self.surface_fades.clear();
         self.pending_move_ends.clear();
         self.surface_flight_next_ids.clear();
@@ -2746,6 +2867,7 @@ impl Session {
         self.surface_pre_slept.retain(|instance| presented.iter().any(|p| p.instance.0 == *instance));
         self.surface_held_refs.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
         self.surface_carried_in.retain(|instance| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
+        self.surface_carried_paths.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.surface_fades.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.created_video_ids.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.video_timeupdate_at.retain(|(instance, _, _), _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
@@ -2838,6 +2960,7 @@ impl Session {
         let (Some(component), Some((_, presented_as))) = (Stacked::component(entry, t), route_of(t, entry.shown)) else {
             return;
         };
+        let timing = route_timing(t, entry.shown);
         let held = self.held.remove(&instance.0).unwrap_or_default();
         let held_seq = self.surface_held_seq.remove(&instance.0).unwrap_or_default();
         let held_refs = self.surface_held_refs.remove(&instance.0).unwrap_or_default();
@@ -2936,7 +3059,7 @@ impl Session {
         };
         self.leaving.insert(
             instance.0,
-            Leaving { page: bottom.0, beneath, component, presented: presented_as, exit, held, held_seq, held_refs, last_view, interrupted_factor, left: false },
+            Leaving { page: bottom.0, beneath, component, presented: presented_as, timing, exit, held, held_seq, held_refs, last_view, interrupted_factor, left: false },
         );
     }
 
@@ -2969,6 +3092,7 @@ impl Session {
         self.surface_held_refs.clear();
         self.surface_held_seq.clear();
         self.surface_carried_in.clear();
+        self.surface_carried_paths.clear();
         self.surface_fades.clear();
         self.pending_move_ends.clear();
         self.surface_flight_next_ids.clear();
@@ -3210,14 +3334,16 @@ impl Session {
             return Err(Status::UnknownInstance);
         }
         if let Some(one) = self.leaving.get(&presentation.instance) {
-            return Ok(RowAt { page: Instance(one.page), left: Some(one.component), presented: one.presented });
+            return Ok(RowAt { page: Instance(one.page), left: Some(one.component), presented: one.presented, timing: one.timing });
         }
         let stack = self.stack();
         let t = self.plan.tables();
         let instance = Instance(presentation.instance);
         let page = native_page(t, &stack, instance).ok_or(Status::UnknownInstance)?;
-        let (_, presented) = stack.iter().find(|one| one.instance == instance).and_then(|one| route_of(t, one.shown)).ok_or(Status::UnknownInstance)?;
-        Ok(RowAt { page, left: None, presented })
+        let entry = stack.iter().find(|one| one.instance == instance).ok_or(Status::UnknownInstance)?;
+        let (_, presented) = route_of(t, entry.shown).ok_or(Status::UnknownInstance)?;
+        let timing = route_timing(t, entry.shown);
+        Ok(RowAt { page, left: None, presented, timing })
     }
 
     /// The component's transition metadata for `presentation` at `at`.
@@ -3227,6 +3353,44 @@ impl Session {
             None => self.component_of(Instance(presentation.instance))?,
         };
         self.plan.transition(comp)
+    }
+
+    /// Effective presentation timing for `presentation` at `at`: prefers the
+    /// route's own `StackRouteRow.timing`, falling back to `ComponentTransition`.
+    fn presentation_timing(&self, presentation: Presentation, at: &RowAt) -> Option<PresentationTiming> {
+        if !matches!(at.presented, primer_plan::Presentation::Fade | primer_plan::Presentation::Custom) {
+            return None;
+        }
+        at.timing.or_else(|| self.component_transition(presentation, at).map(|t| t.timing))
+    }
+
+    /// Resolve dynamic `shared-element=` flight and carry pairs live between
+    /// `lower_id` (`lower_comp`) and `upper_id` (`upper_comp`).
+    fn resolve_shared_between(
+        &self,
+        lower_id: Instance,
+        lower_comp: ComponentId,
+        upper_id: Instance,
+        upper_comp: ComponentId,
+    ) -> ResolvedSharedPairs {
+        let lower_iv = self
+            .device
+            .alive
+            .view
+            .of(lower_id)
+            .or_else(|| self.leaving.get(&lower_id.0).and_then(|one| one.last_view.as_ref()));
+        let upper_iv = self
+            .device
+            .alive
+            .view
+            .of(upper_id)
+            .or_else(|| self.leaving.get(&upper_id.0).and_then(|one| one.last_view.as_ref()));
+        let (Some(lower_iv), Some(upper_iv)) = (lower_iv, upper_iv) else {
+            return ResolvedSharedPairs::default();
+        };
+        let lower_els = surface_shared_elements(&self.plan, lower_comp, lower_iv);
+        let upper_els = surface_shared_elements(&self.plan, upper_comp, upper_iv);
+        resolve_surface_shared_pairs(&lower_els, &upper_els)
     }
 
     /// The native page the row `presentation` is drawn in, by the
@@ -3287,39 +3451,34 @@ impl Session {
             let had_fade = self.finish_surface_fade(presentation.instance, restore_opacity, keep_flights, true);
             return Ok(had_fade);
         }
-        let own = self.component_transition(presentation, &at);
-        let (halves, move_pairs, move_carried) = match played {
-            Played::Fade => (own.and_then(|own| own.fade()), Vec::new(), Vec::new()),
-            Played::Move { beneath, .. } => {
-                let step = own.and_then(|own| own.step_over(beneath));
-                let halves = step
-                    .map(|step| FadeHalves { entering_ms: step.length_ms, exiting_ms: step.length_ms })
-                    .or_else(|| own.and_then(|own| own.fade()));
-                let pairs = step.map(|step| step.pairs.clone()).unwrap_or_default();
-                let carried = step.map(|step| step.carried.clone()).unwrap_or_default();
-                (halves, pairs, carried)
-            }
-            Played::Carry { beneath, .. } => {
-                let halves = own.and_then(|own| {
-                    own.fade().or_else(|| {
-                        own.step_over(beneath)
-                            .map(|step| FadeHalves { entering_ms: step.length_ms, exiting_ms: step.length_ms })
-                    })
-                });
-                (halves, Vec::new(), Vec::new())
-            }
-            Played::Cut => (None, Vec::new(), Vec::new()),
-        };
-        let duration_ms = halves.map_or(0, |h| if phase == Phase::Entering { h.entering_ms } else { h.exiting_ms });
-        if duration_ms == 0 {
-            self.finish_surface_fade(presentation.instance, at.left.is_none(), false, true);
-            self.end_interrupted_surface_flights(at.page.0);
-            return Ok(false);
-        }
         let Some(component) = at.left.or_else(|| self.component_of(Instance(presentation.instance))) else {
             self.finish_surface_fade(presentation.instance, at.left.is_none(), false, true);
             self.end_interrupted_surface_flights(at.page.0);
             return Ok(false);
+        };
+        let timing = self.presentation_timing(presentation, &at);
+        let active_half = timing.map(|t| if phase == Phase::Entering { t.enter } else { t.exit });
+        let Some(active_half) = active_half.filter(|h| h.duration_ms > 0) else {
+            self.finish_surface_fade(presentation.instance, at.left.is_none(), false, true);
+            self.end_interrupted_surface_flights(at.page.0);
+            return Ok(false);
+        };
+        let duration_ms = active_half.duration_ms;
+        let (move_pairs, move_carried) = match played {
+            Played::Move { other, beneath, back } => {
+                let mut resolved = self.resolve_shared_between(other, beneath, Instance(presentation.instance), component);
+                if back {
+                    resolved.carried.retain(|pair| {
+                        self.surface_carried_paths.get(&presentation.instance).is_some_and(|entries| {
+                            entries.iter().any(|(orig_other, orig_lower, orig_upper)| {
+                                *orig_other == other.0 && *orig_lower == pair.lower_path && *orig_upper == pair.upper_path
+                            })
+                        })
+                    });
+                }
+                (resolved.flights, resolved.carried)
+            }
+            Played::Fade | Played::Carry { .. } | Played::Cut => (Vec::new(), Vec::new()),
         };
         let half = if phase == Phase::Entering { Half::Entered } else { Half::Exited };
         let (from_factor, to_factor) = if phase == Phase::Entering {
@@ -3375,7 +3534,8 @@ impl Session {
                 page: at.page.0,
                 component,
                 half,
-                is_move: at.presented == primer_plan::Presentation::Move,
+                is_move: at.presented == primer_plan::Presentation::Custom,
+                reduce_motion: self.device.alive.view.environment.reduce_motion,
                 under,
                 move_spec,
                 from_factor,
@@ -3383,6 +3543,7 @@ impl Session {
                 last_factor: from_factor,
                 last_eased: 0.0,
                 base_duration_ms: duration_ms,
+                timing: active_half,
                 clock: FadeClock::Timed { started_at: self.now, duration_ms },
                 dirty: true,
                 last_now: None,
@@ -3428,12 +3589,16 @@ impl Session {
         if at.left.is_none() && at.page == instance {
             return Played::Cut;
         }
-        let Some(own) = self.component_transition(presentation, at) else {
+        let Some(timing) = self.presentation_timing(presentation, at) else {
             return Played::Cut;
         };
         let reduce_motion = self.device.alive.view.environment.reduce_motion;
-        let fade = if own.fade().is_some() { Played::Fade } else { Played::Cut };
-        if !matches!(at.presented, primer_plan::Presentation::Fade | primer_plan::Presentation::Move) {
+        let fade = if timing.enter.duration_ms > 0 || timing.exit.duration_ms > 0 {
+            Played::Fade
+        } else {
+            Played::Cut
+        };
+        if !matches!(at.presented, primer_plan::Presentation::Fade | primer_plan::Presentation::Custom) {
             return Played::Cut;
         }
         // Where the row stands in its step comes before its style: a row
@@ -3456,23 +3621,30 @@ impl Session {
         let Some(other) = other.filter(|other| self.of_page(at.page.0, *other)) else {
             return fade;
         };
-        match self.component_of(other).and_then(|beneath| own.step_over(beneath)) {
-            Some(step) => {
-                if back && !step.carried.is_empty() && !self.surface_carried_in.contains(&instance.0) {
-                    fade
-                } else if step.number != FADE_STEP && reduce_motion {
-                    if step.carried.is_empty() || fade == Played::Cut {
-                        fade
-                    } else {
-                        Played::Carry { other, beneath: step.beneath, back }
-                    }
-                } else if step.number != FADE_STEP {
-                    Played::Move { other, beneath: step.beneath, back }
-                } else {
-                    fade
-                }
+        let (Some(upper_comp), Some(beneath_comp)) = (at.left.or_else(|| self.component_of(instance)), self.component_of(other)) else {
+            return fade;
+        };
+        let mut resolved = self.resolve_shared_between(other, beneath_comp, instance, upper_comp);
+        if back {
+            resolved.carried.retain(|pair| {
+                self.surface_carried_paths.get(&instance.0).is_some_and(|entries| {
+                    entries.iter().any(|(orig_other, orig_lower, orig_upper)| {
+                        *orig_other == other.0 && *orig_lower == pair.lower_path && *orig_upper == pair.upper_path
+                    })
+                })
+            });
+        }
+        if resolved.flights.is_empty() && resolved.carried.is_empty() {
+            return fade;
+        }
+        if reduce_motion {
+            if resolved.carried.is_empty() || fade == Played::Cut {
+                fade
+            } else {
+                Played::Carry { other, beneath: beneath_comp, back }
             }
-            None => fade,
+        } else {
+            Played::Move { other, beneath: beneath_comp, back }
         }
     }
 
@@ -3507,28 +3679,26 @@ impl Session {
     /// other row, the step's name for the engine and how long it lasts.
     /// Read after the write that starts the step, it is the step that
     /// write chose; before, the one it would choose now.
-    pub fn row_step(&self, presentation: Presentation) -> Result<RowStep<'_>, Status> {
+    pub fn row_step(&self, presentation: Presentation) -> Result<RowStep, Status> {
         let at = self.row_at(presentation)?;
         let played = self.played(presentation, &at);
         if played == Played::Cut {
             return Ok(RowStep::Cut);
         }
-        let own = self.component_transition(presentation, &at);
+        let Some(timing) = self.presentation_timing(presentation, &at) else {
+            return Ok(RowStep::Cut);
+        };
+        let halves = PresentationDurations {
+            entering_ms: timing.enter.duration_ms,
+            exiting_ms: timing.exit.duration_ms,
+        };
         Ok(match played {
             Played::Cut => RowStep::Cut,
-            Played::Fade => own.and_then(|own| own.fade()).map_or(RowStep::Cut, RowStep::Fade),
-            Played::Carry { other, beneath, back } => match (own.and_then(|own| own.fade()), own.and_then(|own| own.step_over(beneath))) {
-                (Some(halves), Some(step)) => RowStep::FadeCarrying {
-                    halves,
-                    other: other.0,
-                    name: if back { &step.back } else { &step.forward },
-                },
-                (Some(halves), None) => RowStep::Fade(halves),
-                (None, _) => RowStep::Cut,
-            },
-            Played::Move { other, beneath, back } => match own.and_then(|own| own.step_over(beneath)) {
-                Some(step) => RowStep::Move { other: other.0, name: if back { &step.back } else { &step.forward }, length_ms: step.length_ms },
-                None => RowStep::Cut,
+            Played::Fade => RowStep::Fade(halves),
+            Played::Carry { other, .. } => RowStep::FadeCarrying { halves, other: other.0 },
+            Played::Move { other, back, .. } => RowStep::Move {
+                other: other.0,
+                length_ms: if back { timing.exit.duration_ms } else { timing.enter.duration_ms },
             },
         })
     }
@@ -3703,17 +3873,18 @@ impl Session {
         if !active_record_ids.is_empty() {
             if keep_flights {
                 self.surface_interrupted_flight_records.entry(prev.page).or_default().extend(active_record_ids);
-                let p = prev.last_eased.clamp(0.0, 1.0);
+                let p_clamped = prev.last_eased.clamp(0.0, 1.0);
+                let p_raw = prev.last_eased;
                 let states = self.surface_interrupted_flight_states.entry(prev.page).or_default();
                 for copy in &active_copies {
-                    let live_fade = copy.fade.0 + (copy.fade.1 - copy.fade.0) * p;
-                    let live_root_opacity = copy.root_opacity.0 + (copy.root_opacity.1 - copy.root_opacity.0) * p;
+                    let live_fade = copy.fade.0 + (copy.fade.1 - copy.fade.0) * p_clamped;
+                    let live_root_opacity = copy.root_opacity.0 + (copy.root_opacity.1 - copy.root_opacity.0) * p_clamped;
                     let live_corners = copy.corners.map(|[a, b]| {
                         [
-                            a[0] + (b[0] - a[0]) * p,
-                            a[1] + (b[1] - a[1]) * p,
-                            a[2] + (b[2] - a[2]) * p,
-                            a[3] + (b[3] - a[3]) * p,
+                            (a[0] + (b[0] - a[0]) * p_raw).max(0.0),
+                            (a[1] + (b[1] - a[1]) * p_raw).max(0.0),
+                            (a[2] + (b[2] - a[2]) * p_raw).max(0.0),
+                            (a[3] + (b[3] - a[3]) * p_raw).max(0.0),
                         ]
                     });
                     states.insert(
@@ -3738,9 +3909,14 @@ impl Session {
         }
         if restore_opacity
             && let Some(iv) = self.device.alive.view.of(Instance(instance))
-            && let Ok(restored) = surface_opacity_operations(&self.plan, prev.component, iv, 1.0)
         {
-            ops.extend(self.translate_ops_for_page(prev.page, restored));
+            if let Ok(restored) = surface_opacity_operations(&self.plan, prev.component, iv, 1.0) {
+                ops.extend(self.translate_ops_for_page(prev.page, restored));
+            }
+            let settled_progress = surface_presentation_progress_operations(&self.plan, prev.component, iv, 1.0);
+            if !settled_progress.is_empty() {
+                ops.extend(self.translate_ops_for_page(prev.page, settled_progress));
+            }
         }
         if sleep_under
             && let Some((under_id, under_comp)) = prev.under
@@ -3786,10 +3962,21 @@ impl Session {
         if !self.steps.contains_key(&presentation.instance) || !self.begun.insert(presentation.instance) {
             return Ok(());
         }
-        let pairs = match self.component_transition(presentation, &at).and_then(|own| own.step_over(beneath)) {
-            Some(step) => step.carried.clone(),
-            None => return Ok(()),
+        let Some(upper_comp) = at.left.or_else(|| self.component_of(Instance(presentation.instance))) else {
+            return Ok(());
         };
+        let mut pairs = self
+            .resolve_shared_between(other, beneath, Instance(presentation.instance), upper_comp)
+            .carried;
+        if back {
+            pairs.retain(|pair| {
+                self.surface_carried_paths.get(&presentation.instance).is_some_and(|entries| {
+                    entries.iter().any(|(orig_other, orig_lower, orig_upper)| {
+                        *orig_other == other.0 && *orig_lower == pair.lower_path && *orig_upper == pair.upper_path
+                    })
+                })
+            });
+        }
         self.now = now;
         let row = Instance(presentation.instance);
         let mut taken_carried = Vec::new();
@@ -3797,37 +3984,41 @@ impl Session {
             if !self.record_open() {
                 break;
             }
-            let upper = vec![Step { region: pair.upper, key: Key::Arm(0) }];
-            let under = vec![Step { region: pair.beneath, key: Key::Arm(0) }];
-            let ((from, from_path), (into, into_path)) = if back { ((row, upper), (other, under)) } else { ((other, under), (row, upper)) };
+            let ((from, from_path), (into, into_path)) = if back {
+                ((row, pair.upper_path.clone()), (other, pair.lower_path.clone()))
+            } else {
+                ((other, pair.lower_path.clone()), (row, pair.upper_path.clone()))
+            };
             if !self.carry_taken((from, &from_path), (into, &into_path)) {
                 continue;
             }
             self.fields.carried((from, &from_path), (into, &into_path));
             // Capture `from`'s pre-delivery actually-emitted carried subtree
             // BEFORE `self.deliver` runs so:
-            // - Stripping `surface_pre_flushed[from]` removes the carried
-            //   subtree even if `into`'s props swapped a conditional arm
-            //   (`Y -> X`) during the carry.
-            // - Restoring `surface_pre_flushed[into]` records the actual
-            //   emitted subtree (`X`) currently live on the artboard rather
-            //   than any un-flushed arm (`Y`) queued in `self.held[into]`.
+            // - Stripping `surface_pre_flushed[from]` removes only the carried
+            //   subtree (preserving any enclosing component and siblings) even
+            //   if `into`'s props swapped a conditional arm (`Y -> X`).
+            // - Restoring `surface_pre_flushed[into]` splices the actual
+            //   emitted subtree (`X`) at the exact full `into_path`.
             let pre_delivery_sub: Vec<Nested> = if (self.surface_pre_flushed.contains_key(&from.0) || self.surface_pre_flushed.contains_key(&into.0))
-                && let (Some(from_root_step), Some(into_root_step)) = (from_path.first(), into_path.first())
+                && let Some(into_leaf_step) = into_path.last()
                 && let Some(from_emitted) = self
                     .surface_pre_flushed
                     .get(&from.0)
                     .or_else(|| self.leaving.get(&from.0).and_then(|l| l.last_view.as_ref()))
                     .or_else(|| self.device.alive.view.of(from))
                     .or_else(|| self.device.alive.view.left.iter().find(|o| o.view.instance == from).map(|o| &o.view))
+                && let Some(from_root_idx) = find_nested_by_path(&from_emitted.nested, &from_path)
             {
                 let mut src_to_sub: Vec<Option<u32>> = vec![None; from_emitted.nested.len()];
                 let mut sub: Vec<Nested> = Vec::new();
                 for (idx, node) in from_emitted.nested.iter().enumerate() {
-                    let (new_parent, step) = match node.parent {
-                        None if &node.step == from_root_step => (Some(None), into_root_step.clone()),
-                        Some(p) => (src_to_sub.get(p as usize).copied().flatten().map(Some), node.step.clone()),
-                        None => (None, node.step.clone()),
+                    let (new_parent, step) = if idx == from_root_idx {
+                        (Some(None), into_leaf_step.clone())
+                    } else if let Some(p) = node.parent {
+                        (src_to_sub.get(p as usize).copied().flatten().map(Some), node.step.clone())
+                    } else {
+                        (None, node.step.clone())
                     };
                     if let Some(parent) = new_parent
                         && let Ok(sub_idx) = u32::try_from(sub.len())
@@ -3841,12 +4032,27 @@ impl Session {
                 Vec::new()
             };
             self.deliver(Self::carried_event((from, &from_path), (into, &into_path)), now)?;
-            taken_carried.push(pair);
             if back {
-                self.surface_carried_in.remove(&row.0);
+                if let Some(entries) = self.surface_carried_paths.get_mut(&row.0) {
+                    entries.retain(|(orig_other, orig_lower, orig_upper)| {
+                        !(*orig_other == other.0 && *orig_lower == pair.lower_path && *orig_upper == pair.upper_path)
+                    });
+                    if entries.is_empty() {
+                        self.surface_carried_paths.remove(&row.0);
+                        self.surface_carried_in.remove(&row.0);
+                    }
+                } else {
+                    self.surface_carried_in.remove(&row.0);
+                }
             } else {
                 self.surface_carried_in.insert(row.0);
+                let entries = self.surface_carried_paths.entry(row.0).or_default();
+                let entry = (other.0, pair.lower_path.clone(), pair.upper_path.clone());
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
             }
+            taken_carried.push(pair);
             // Refresh the leaving row's empty-surface view snapshot after a
             // back-carry moved its transferable subtree into `into`.
             if let Some(leaving) = self.leaving.get_mut(&from.0)
@@ -3930,17 +4136,24 @@ impl Session {
             // emitted roots/motions rather than any un-flushed replacement arm
             // queued in `self.held[into]`.
             if !pre_delivery_sub.is_empty()
-                && let Some(root_step) = into_path.first()
+                && !into_path.is_empty()
                 && let Some(snapshot) = self.surface_pre_flushed.get_mut(&into.0)
             {
+                let into_parent_idx = if into_path.len() > 1 {
+                    match find_nested_by_path(&snapshot.nested, &into_path[..into_path.len() - 1]) {
+                        Some(idx) => Some(idx),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+                let into_target_idx = find_nested_by_path(&snapshot.nested, &into_path);
                 let mut drop_mask: Vec<bool> = vec![false; snapshot.nested.len()];
                 let mut old_to_kept: Vec<Option<u32>> = vec![None; snapshot.nested.len()];
                 let mut kept: Vec<Nested> = Vec::with_capacity(snapshot.nested.len().saturating_add(pre_delivery_sub.len()));
                 for (idx, node) in mem::take(&mut snapshot.nested).into_iter().enumerate() {
-                    let is_dropped = match node.parent {
-                        None => &node.step == root_step,
-                        Some(p) => drop_mask.get(p as usize).copied().unwrap_or(false),
-                    };
+                    let is_dropped = Some(idx) == into_target_idx
+                        || node.parent.is_some_and(|p| drop_mask.get(p as usize).copied().unwrap_or(false));
                     drop_mask[idx] = is_dropped;
                     if !is_dropped {
                         let parent = node.parent.and_then(|p| old_to_kept.get(p as usize).copied().flatten());
@@ -3950,9 +4163,13 @@ impl Session {
                         }
                     }
                 }
+                let root_parent = into_parent_idx.and_then(|p| old_to_kept.get(p).copied().flatten());
                 if let Ok(base) = u32::try_from(kept.len()) {
                     for mut node in pre_delivery_sub {
-                        node.parent = node.parent.and_then(|p| base.checked_add(p));
+                        node.parent = match node.parent {
+                            None => root_parent,
+                            Some(p) => base.checked_add(p),
+                        };
                         kept.push(node);
                     }
                 }
@@ -4040,7 +4257,7 @@ impl Session {
             nux_machine::Shown::Entry(route) => match t.stack_routes.get(route.index())?.swipe {
                 Swipe::Unsaid => Some(SwipeDown::Unsaid),
                 Swipe::None => Some(SwipeDown::None),
-                Swipe::Control(control) => t.string(control).map(SwipeDown::Control),
+                Swipe::Control { id: control, .. } => t.string(control).map(SwipeDown::Control),
             },
         }
     }
@@ -4137,24 +4354,24 @@ impl Session {
         Ok(())
     }
 
-    /// Deliver `EventKind::MoveEnd` for any entering `move` transition that
-    /// landed during this round, when its route is still live and declares
-    /// `moveend=`.
+    /// Deliver `EventKind::PresentationEnd` for any entering `custom` or `fade`
+    /// presentation that landed during this round, when its route is still live
+    /// and declares `presentationend=`.
     fn deliver_pending_move_ends(&mut self) -> Result<(), Status> {
         let pending = mem::take(&mut self.pending_move_ends);
         for instance in pending {
             if self.ended.is_some() || !self.record_open() {
                 break;
             }
-            let has_moveend = {
+            let has_presentationend = {
                 let stack = on_stack(self.device.alive.copy.as_ref());
                 stack.iter().find(|on| on.instance == instance).is_some_and(|on| match on.shown {
-                    nux_machine::Shown::Entry(route) => self.plan.tables().stack_routes.get(route.index()).is_some_and(|r| r.moveend.is_some()),
+                    nux_machine::Shown::Entry(route) => self.plan.tables().stack_routes.get(route.index()).is_some_and(|r| r.presentationend.is_some()),
                     nux_machine::Shown::Route(_) => false,
                 })
             };
-            if has_moveend {
-                self.scene_report(EventKind::MoveEnd { instance }, None, self.now)?;
+            if has_presentationend {
+                self.scene_report(EventKind::PresentationEnd { instance }, None, self.now)?;
             }
         }
         Ok(())
@@ -4506,7 +4723,7 @@ impl Session {
                 .collect();
             let mut row_root_opacities_cache: BTreeMap<u64, BTreeMap<u64, f32>> = BTreeMap::new();
             for row_id in fade_rows {
-                let (first_paint, factor, eased, done, committed, is_move, component, half, under, move_info) = {
+                let (first_paint, factor, eased, pres_progress, done, committed, component, half, under, move_info) = {
                     let Some(fade) = self.surface_fades.get_mut(&row_id) else {
                         continue;
                     };
@@ -4517,8 +4734,12 @@ impl Session {
                     } else {
                         (fade.eased_at(self.now), fade.factor_at(self.now), fade.is_done(self.now))
                     };
+                    let pres_progress = if fade.reduce_motion {
+                        fade.to_factor
+                    } else {
+                        fade.from_factor + (fade.to_factor - fade.from_factor) * eased
+                    };
                     let committed = fade.is_committed();
-                    let is_move = fade.is_move;
                     fade.last_now = Some(self.now);
                     fade.dirty = false;
                     fade.last_factor = factor;
@@ -4536,7 +4757,7 @@ impl Session {
                         };
                         (spec.other_id, spec.other_comp, pairs, carried, waiting_for_carry, active_copies, spec.from_root_opacity_pinned)
                     });
-                    (first_paint, factor, eased, done, committed, is_move, fade.component, fade.half, fade.under, move_info)
+                    (first_paint, factor, eased, pres_progress, done, committed, fade.component, fade.half, fade.under, move_info)
                 };
                 if first_paint
                     && half == Half::Entered
@@ -4564,31 +4785,30 @@ impl Session {
                         }
                     }
                 }
-                let opacity_ops = match half {
-                    Half::Entered => self
-                        .device
-                        .alive
-                        .view
-                        .of(Instance(row_id))
-                        .and_then(|iv| surface_opacity_operations(&self.plan, component, iv, factor).ok()),
+                let row_iv_for_ops = match half {
+                    Half::Entered => self.device.alive.view.of(Instance(row_id)),
                     Half::Exited => self
                         .leaving
                         .get(&row_id)
                         .and_then(|one| one.last_view.as_ref())
-                        .or_else(|| self.device.alive.view.of(Instance(row_id)))
-                        .and_then(|iv| {
-                            let page_live = page_entries(self.plan.tables(), &stack, Instance(bottom));
-                            let surviving = page_live
-                                .iter()
-                                .filter_map(|&row| self.device.alive.view.of(row))
-                                .chain(
-                                    self.leaving
-                                        .iter()
-                                        .filter(|(other_id, other)| **other_id != row_id && other.page == bottom)
-                                        .filter_map(|(_, other)| other.last_view.as_ref()),
-                                );
-                            surface_opacity_operations_excluding_views(&self.plan, component, iv, surviving, factor).ok()
-                        }),
+                        .or_else(|| self.device.alive.view.of(Instance(row_id))),
+                };
+                let opacity_ops = match half {
+                    Half::Entered => row_iv_for_ops
+                        .and_then(|iv| surface_opacity_operations(&self.plan, component, iv, factor).ok()),
+                    Half::Exited => row_iv_for_ops.and_then(|iv| {
+                        let page_live = page_entries(self.plan.tables(), &stack, Instance(bottom));
+                        let surviving = page_live
+                            .iter()
+                            .filter_map(|&row| self.device.alive.view.of(row))
+                            .chain(
+                                self.leaving
+                                    .iter()
+                                    .filter(|(other_id, other)| **other_id != row_id && other.page == bottom)
+                                    .filter_map(|(_, other)| other.last_view.as_ref()),
+                            );
+                        surface_opacity_operations_excluding_views(&self.plan, component, iv, surviving, factor).ok()
+                    }),
                 };
                 if let Some(ops) = opacity_ops {
                     for operation in &self.translate_ops_for_page(bottom, ops) {
@@ -4598,48 +4818,48 @@ impl Session {
                         }
                     }
                 }
+                if let Some(iv) = row_iv_for_ops {
+                    let progress_ops = surface_presentation_progress_operations(&self.plan, component, iv, pres_progress);
+                    if !progress_ops.is_empty() {
+                        for operation in &self.translate_ops_for_page(bottom, progress_ops) {
+                            if !apply(operation) {
+                                self.fail(FaultCode::EngineFailed);
+                                return Err(Status::Faulted);
+                            }
+                        }
+                    }
+                }
                 if let Some((other_id, other_comp, pairs, carried, waiting_for_carry, mut existing_copies, from_root_opacity_pinned)) = move_info {
                     if waiting_for_carry {
                         // Mount round before `row_begun` delivers `EventKind::Carried`:
                         // keep interrupted flight records intact and defer `BeginFlights`.
                     } else if first_paint {
                         let interrupted_states = self.surface_interrupted_flight_states.remove(&bottom);
-                        let row_iv = match half {
-                            Half::Entered => self.device.alive.view.of(Instance(row_id)),
-                            Half::Exited => self
-                                .leaving
-                                .get(&row_id)
-                                .and_then(|one| one.last_view.as_ref())
-                                .or_else(|| self.device.alive.view.of(Instance(row_id))),
-                        };
+                        let row_iv = row_iv_for_ops;
                         let other_iv = self
                             .device
                             .alive
                             .view
                             .of(Instance(other_id))
                             .or_else(|| self.leaving.get(&other_id).and_then(|one| one.last_view.as_ref()));
-                        let row_boxes_and_root = row_iv.map(|iv| {
-                            (
-                                surface_flight_boxes_with_paint(&self.plan, component, iv),
-                                surface_row_root(&self.plan, component, iv),
-                            )
-                        });
-                        let other_boxes_and_root = other_iv.map(|iv| {
-                            (
-                                surface_flight_boxes_with_paint(&self.plan, other_comp, iv),
-                                surface_row_root(&self.plan, other_comp, iv),
-                            )
-                        });
+                        let row_root = row_iv.and_then(|iv| surface_row_root(&self.plan, component, iv));
+                        let other_root = other_iv.and_then(|iv| surface_row_root(&self.plan, other_comp, iv));
+                        // Re-resolve non-carried flight pairs against the CURRENT live
+                        // views immediately before takeoff so a conditional element
+                        // dropped between `write_phase` and a deferred carry-ready round
+                        // is never passed to `BeginFlights`.
+                        let live_pairs = self
+                            .resolve_shared_between(Instance(other_id), other_comp, Instance(row_id), component)
+                            .flights;
+                        let pairs = if pairs.is_empty() { pairs } else { live_pairs };
                         let carried_resolved: Vec<(Option<u64>, Option<u64>)> = carried
                             .iter()
                             .map(|pair| {
-                                let beneath_el = other_iv.and_then(|iv| surface_carried_region_root(&self.plan, other_comp, iv, pair.beneath));
-                                let upper_el = row_iv.and_then(|iv| surface_carried_region_root(&self.plan, component, iv, pair.upper));
+                                let beneath_el = other_iv.and_then(|iv| surface_carried_path_root(&self.plan, other_comp, iv, &pair.lower_path));
+                                let upper_el = row_iv.and_then(|iv| surface_carried_path_root(&self.plan, component, iv, &pair.upper_path));
                                 (beneath_el, upper_el)
                             })
                             .collect();
-                        let row_root = row_boxes_and_root.as_ref().and_then(|(_, root)| *root);
-                        let other_root = other_boxes_and_root.as_ref().and_then(|(_, root)| *root);
                         let mut copies = Vec::new();
                         let mut seeded_from_interrupted = false;
                         let mut key_counter: u32 = 0;
@@ -4660,134 +4880,129 @@ impl Session {
                                 (default_fade, default_root_opacity, default_corners)
                             }
                         };
-                        if let (Some((row_boxes, _)), Some((other_boxes, _))) = (row_boxes_and_root, other_boxes_and_root) {
-                            for pair in &pairs {
-                                let Some(&(_, beneath_el, _)) = other_boxes.iter().find(|(id, _, _)| id == &pair.id) else {
-                                    continue;
-                                };
-                                let Some(&(_, upper_el, upper_paints_opaque)) = row_boxes.iter().find(|(id, _, _)| id == &pair.id) else {
-                                    continue;
-                                };
-                                if beneath_el == upper_el {
-                                    continue;
+                        for pair in &pairs {
+                            let beneath_el = pair.lower_box_id;
+                            let upper_el = pair.upper_box_id;
+                            let upper_paints_opaque = pair.upper_paints_opaque;
+                            if beneath_el == upper_el {
+                                continue;
+                            }
+                            let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
+                                self.fail(FaultCode::EngineFailed);
+                                return Err(Status::Faulted);
+                            };
+                            let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
+                                self.fail(FaultCode::EngineFailed);
+                                return Err(Status::Faulted);
+                            };
+                            key_counter = key_counter.saturating_add(1);
+                            let lower_key = key_counter;
+                            key_counter = key_counter.saturating_add(1);
+                            let upper_key = key_counter;
+                            // Lower/beneath copy FIRST, upper copy SECOND so
+                            // `sort_flights_by_record_order` paints the upper
+                            // row's copy on top in both directions.
+                            match half {
+                                Half::Entered => {
+                                    let from_root = other_root.filter(|&(r, _)| r != beneath_el);
+                                    let to_root = row_root.filter(|&(r, _)| r != upper_el);
+                                    let default_root_opacity = (
+                                        from_root.map_or(1.0, |(_, a)| a),
+                                        to_root.map_or(1.0, |(_, a)| a),
+                                    );
+                                    let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
+                                        beneath_el,
+                                        if pair.holds { (1.0, 1.0) } else { (1.0, 0.0) },
+                                        default_root_opacity,
+                                        pair.outline,
+                                    );
+                                    let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
+                                        upper_el,
+                                        (0.0, 1.0),
+                                        default_root_opacity,
+                                        pair.outline,
+                                    );
+                                    copies.push(SurfaceFlightCopy {
+                                        record_id: lower_rec_id,
+                                        key: lower_key,
+                                        size_mode: pair.lower_size_mode,
+                                        element_id: beneath_el,
+                                        from_id: beneath_el,
+                                        to_id: upper_el,
+                                        anchor_id: upper_el,
+                                        from_row_root: from_root.map(|(r, _)| r),
+                                        to_row_root: to_root.map(|(r, _)| r),
+                                        fade: lower_fade,
+                                        root_opacity: lower_root_opacity,
+                                        held_under_upper_fade: (pair.holds && upper_paints_opaque).then_some(upper_fade),
+                                        corners: lower_corners,
+                                    });
+                                    copies.push(SurfaceFlightCopy {
+                                        record_id: upper_rec_id,
+                                        key: upper_key,
+                                        size_mode: pair.upper_size_mode,
+                                        element_id: upper_el,
+                                        from_id: beneath_el,
+                                        to_id: upper_el,
+                                        anchor_id: upper_el,
+                                        from_row_root: from_root.map(|(r, _)| r),
+                                        to_row_root: to_root.map(|(r, _)| r),
+                                        fade: upper_fade,
+                                        root_opacity: upper_root_opacity,
+                                        held_under_upper_fade: None,
+                                        corners: upper_corners,
+                                    });
                                 }
-                                let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                    self.fail(FaultCode::EngineFailed);
-                                    return Err(Status::Faulted);
-                                };
-                                let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                    self.fail(FaultCode::EngineFailed);
-                                    return Err(Status::Faulted);
-                                };
-                                key_counter = key_counter.saturating_add(1);
-                                let lower_key = key_counter;
-                                key_counter = key_counter.saturating_add(1);
-                                let upper_key = key_counter;
-                                // Lower/beneath copy FIRST, upper copy SECOND so
-                                // `sort_flights_by_record_order` paints the upper
-                                // row's copy on top in both directions.
-                                match half {
-                                    Half::Entered => {
-                                        let from_root = other_root.filter(|&(r, _)| r != beneath_el);
-                                        let to_root = row_root.filter(|&(r, _)| r != upper_el);
-                                        let default_root_opacity = (
-                                            from_root.map_or(1.0, |(_, a)| a),
-                                            to_root.map_or(1.0, |(_, a)| a),
-                                        );
-                                        let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
-                                            beneath_el,
-                                            if pair.holds { (1.0, 1.0) } else { (1.0, 0.0) },
-                                            default_root_opacity,
-                                            pair.outline,
-                                        );
-                                        let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
-                                            upper_el,
-                                            (0.0, 1.0),
-                                            default_root_opacity,
-                                            pair.outline,
-                                        );
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: lower_rec_id,
-                                            key: lower_key,
-                                            size_mode: pair.lower,
-                                            element_id: beneath_el,
-                                            from_id: beneath_el,
-                                            to_id: upper_el,
-                                            anchor_id: upper_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: lower_fade,
-                                            root_opacity: lower_root_opacity,
-                                            held_under_upper_fade: (pair.holds && upper_paints_opaque).then_some(upper_fade),
-                                            corners: lower_corners,
-                                        });
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: upper_rec_id,
-                                            key: upper_key,
-                                            size_mode: pair.upper,
-                                            element_id: upper_el,
-                                            from_id: beneath_el,
-                                            to_id: upper_el,
-                                            anchor_id: upper_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: upper_fade,
-                                            root_opacity: upper_root_opacity,
-                                            held_under_upper_fade: None,
-                                            corners: upper_corners,
-                                        });
-                                    }
-                                    Half::Exited => {
-                                        let from_root = row_root.filter(|&(r, _)| r != upper_el);
-                                        let to_root = other_root.filter(|&(r, _)| r != beneath_el);
-                                        let default_root_opacity = (
-                                            from_root.map_or(1.0, |(_, a)| a),
-                                            to_root.map_or(1.0, |(_, a)| a),
-                                        );
-                                        let back_outline = pair.outline.map(|[beneath_r, upper_r]| [upper_r, beneath_r]);
-                                        let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
-                                            beneath_el,
-                                            if pair.holds { (1.0, 1.0) } else { (0.0, 1.0) },
-                                            default_root_opacity,
-                                            back_outline,
-                                        );
-                                        let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
-                                            upper_el,
-                                            (1.0, 0.0),
-                                            default_root_opacity,
-                                            back_outline,
-                                        );
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: lower_rec_id,
-                                            key: lower_key,
-                                            size_mode: pair.lower,
-                                            element_id: beneath_el,
-                                            from_id: upper_el,
-                                            to_id: beneath_el,
-                                            anchor_id: upper_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: lower_fade,
-                                            root_opacity: lower_root_opacity,
-                                            held_under_upper_fade: (pair.holds && upper_paints_opaque).then_some(upper_fade),
-                                            corners: lower_corners,
-                                        });
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: upper_rec_id,
-                                            key: upper_key,
-                                            size_mode: pair.upper,
-                                            element_id: upper_el,
-                                            from_id: upper_el,
-                                            to_id: beneath_el,
-                                            anchor_id: upper_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: upper_fade,
-                                            root_opacity: upper_root_opacity,
-                                            held_under_upper_fade: None,
-                                            corners: upper_corners,
-                                        });
-                                    }
+                                Half::Exited => {
+                                    let from_root = row_root.filter(|&(r, _)| r != upper_el);
+                                    let to_root = other_root.filter(|&(r, _)| r != beneath_el);
+                                    let default_root_opacity = (
+                                        from_root.map_or(1.0, |(_, a)| a),
+                                        to_root.map_or(1.0, |(_, a)| a),
+                                    );
+                                    let back_outline = pair.outline.map(|[beneath_r, upper_r]| [upper_r, beneath_r]);
+                                    let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
+                                        beneath_el,
+                                        if pair.holds { (1.0, 1.0) } else { (0.0, 1.0) },
+                                        default_root_opacity,
+                                        back_outline,
+                                    );
+                                    let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
+                                        upper_el,
+                                        (1.0, 0.0),
+                                        default_root_opacity,
+                                        back_outline,
+                                    );
+                                    copies.push(SurfaceFlightCopy {
+                                        record_id: lower_rec_id,
+                                        key: lower_key,
+                                        size_mode: pair.lower_size_mode,
+                                        element_id: beneath_el,
+                                        from_id: upper_el,
+                                        to_id: beneath_el,
+                                        anchor_id: upper_el,
+                                        from_row_root: from_root.map(|(r, _)| r),
+                                        to_row_root: to_root.map(|(r, _)| r),
+                                        fade: lower_fade,
+                                        root_opacity: lower_root_opacity,
+                                        held_under_upper_fade: (pair.holds && upper_paints_opaque).then_some(upper_fade),
+                                        corners: lower_corners,
+                                    });
+                                    copies.push(SurfaceFlightCopy {
+                                        record_id: upper_rec_id,
+                                        key: upper_key,
+                                        size_mode: pair.upper_size_mode,
+                                        element_id: upper_el,
+                                        from_id: upper_el,
+                                        to_id: beneath_el,
+                                        anchor_id: upper_el,
+                                        from_row_root: from_root.map(|(r, _)| r),
+                                        to_row_root: to_root.map(|(r, _)| r),
+                                        fade: upper_fade,
+                                        root_opacity: upper_root_opacity,
+                                        held_under_upper_fade: None,
+                                        corners: upper_corners,
+                                    });
                                 }
                             }
                         }
@@ -4824,7 +5039,7 @@ impl Session {
                                         copies.push(SurfaceFlightCopy {
                                             record_id: lower_rec_id,
                                             key: lower_key,
-                                            size_mode: MoveSizeMode::Scale,
+                                            size_mode: FlightSizeMode::Scale,
                                             element_id: beneath_el,
                                             from_id: beneath_el,
                                             to_id: upper_el,
@@ -4839,7 +5054,7 @@ impl Session {
                                         copies.push(SurfaceFlightCopy {
                                             record_id: upper_rec_id,
                                             key: upper_key,
-                                            size_mode: MoveSizeMode::Layout,
+                                            size_mode: FlightSizeMode::Layout,
                                             element_id: upper_el,
                                             from_id: beneath_el,
                                             to_id: upper_el,
@@ -4874,7 +5089,7 @@ impl Session {
                                         copies.push(SurfaceFlightCopy {
                                             record_id: upper_rec_id,
                                             key: upper_key,
-                                            size_mode: MoveSizeMode::Layout,
+                                            size_mode: FlightSizeMode::Layout,
                                             element_id: upper_el,
                                             from_id: upper_el,
                                             to_id: upper_el,
@@ -4918,7 +5133,7 @@ impl Session {
                                         copies.push(SurfaceFlightCopy {
                                             record_id: lower_rec_id,
                                             key: lower_key,
-                                            size_mode: MoveSizeMode::Layout,
+                                            size_mode: FlightSizeMode::Layout,
                                             element_id: beneath_el,
                                             from_id: upper_el,
                                             to_id: beneath_el,
@@ -4933,7 +5148,7 @@ impl Session {
                                         copies.push(SurfaceFlightCopy {
                                             record_id: upper_rec_id,
                                             key: upper_key,
-                                            size_mode: MoveSizeMode::Scale,
+                                            size_mode: FlightSizeMode::Scale,
                                             element_id: upper_el,
                                             from_id: upper_el,
                                             to_id: beneath_el,
@@ -4971,7 +5186,7 @@ impl Session {
                                         copies.push(SurfaceFlightCopy {
                                             record_id: lower_rec_id,
                                             key: lower_key,
-                                            size_mode: MoveSizeMode::Layout,
+                                            size_mode: FlightSizeMode::Layout,
                                             element_id: beneath_el,
                                             from_id: beneath_el,
                                             to_id: beneath_el,
@@ -5109,7 +5324,7 @@ impl Session {
                 if done {
                     if committed {
                         self.halves.insert(row_id, half);
-                        if is_move && half == Half::Entered {
+                        if half == Half::Entered {
                             self.pending_move_ends.push(Instance(row_id));
                         }
                     } else {
@@ -5151,6 +5366,7 @@ impl Session {
                 self.video_timeupdate_at.retain(|(inst, _, _), _| *inst != instance);
                 self.begun.remove(&instance);
                 self.surface_carried_in.remove(&instance);
+                self.surface_carried_paths.remove(&instance);
                 self.fields.retain(|one| one.0 != instance);
                 if let Some(view) = last_view.as_ref() {
                     // Scope exclusions strictly to live rows of THIS native
@@ -9970,7 +10186,7 @@ component Detail
         // on empty surfaces when Reduce Motion is off, releasing Detail's held commands.
         assert_eq!(session.write_phase(detail, Phase::Entering), Ok(true));
         assert!(
-            matches!(session.row_step(detail), Ok(RowStep::Fade(FadeHalves { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
+            matches!(session.row_step(detail), Ok(RowStep::Fade(PresentationDurations { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
             "empty-surface fade must report non-zero FadeHalves: {:?}",
             session.row_step(detail)
         );
@@ -10420,7 +10636,7 @@ component App
       if e.name == "plans"
         Plans(next=next) presentation="cover"
       if e.name == "checkout"
-        Checkout(back=go_back) presentation="move"
+        Checkout(back=go_back) presentation="custom"
 
 component Progress transferable
   state taps = 0
@@ -10435,7 +10651,7 @@ component Plans
     next: action
   view
     column width=390 height=844
-      Progress id="progress" width=140
+      Progress id="progress" shared-element="progress" width=140
       button id="next_btn" press=next width=200 height=48
         text "Next"
 
@@ -10444,7 +10660,7 @@ component Checkout
     back: action
   view
     column width=390 height=844
-      Progress id="progress" width=240
+      Progress id="progress" shared-element="progress" width=240
       button id="back_btn" press=back width=200 height=48
         text "Back"
 "##,
@@ -10457,9 +10673,9 @@ component Checkout
         .unwrap_or_else(|refused| panic!("{refused:#?}"));
         assert!(scene.file.is_empty(), "Stage 8b-1 emits zero .riv bytes for presentation=\"move\"");
         assert!(
-            plan.transitions().iter().any(|c| c.steps().iter().any(|s| !s.carried.is_empty())),
-            "compiled scene must carry MoveStep::carried pairs: {:?}",
-            plan.transitions()
+            plan.tables().shared_elements.iter().any(|r| r.transferable.is_some()),
+            "compiled scene must record transferable shared elements: {:?}",
+            plan.tables().shared_elements
         );
         let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("plan encodes");
         let (mut session, _) = Session::open(&plan_bytes).expect("session opens");
@@ -11738,7 +11954,7 @@ component Main
       if e.name == "d1"
         Detail1() presentation="none"
       if e.name == "d2"
-        Detail2() presentation="move"
+        Detail2() presentation="custom"
 
 component Hero transferable
   view
@@ -11758,11 +11974,11 @@ component Home
 
 component Detail1
   view
-    Hero id="hero"
+    Hero id="hero" shared-element="hero"
 
 component Detail2
   view
-    Hero id="hero"
+    Hero id="hero" shared-element="hero"
 "##,
         )];
         let (plan, names, scene) = primer_compile::compile_with_scene(
@@ -11914,7 +12130,7 @@ component Main
       if e.name == "d1"
         Detail1() presentation="none"
       if e.name == "d2"
-        Detail2() presentation="move"
+        Detail2() presentation="custom"
       if e.name == "d3"
         Detail3(go_back=do_pop) presentation="none"
 
@@ -11936,11 +12152,11 @@ component Home
 
 component Detail1
   view
-    Hero id="hero"
+    Hero id="hero" shared-element="hero"
 
 component Detail2
   view
-    Hero id="hero"
+    Hero id="hero" shared-element="hero"
 
 component Detail3
   props
@@ -12233,7 +12449,7 @@ component Main
       if e.name == "d1"
         Detail1() presentation="none"
       if e.name == "d2"
-        Detail2() presentation="move"
+        Detail2() presentation="custom"
 
 component Hero transferable
   view
@@ -12253,11 +12469,11 @@ component Home
 
 component Detail1
   view
-    Hero id="hero"
+    Hero id="hero" shared-element="hero"
 
 component Detail2
   view
-    Hero id="hero"
+    Hero id="hero" shared-element="hero"
 "##,
         )];
         let (plan, names, scene) = primer_compile::compile_with_scene(
@@ -12430,7 +12646,7 @@ component Main
       if e.name == "d1"
         Detail1() presentation="none"
       if e.name == "d2"
-        Detail2() presentation="move"
+        Detail2() presentation="custom"
 
 component Hero transferable
   props
@@ -12455,11 +12671,11 @@ component Home
 
 component Detail1
   view
-    Hero(show_x=false) id="hero"
+    Hero(show_x=false) id="hero" shared-element="hero"
 
 component Detail2
   view
-    Hero(show_x=true) id="hero"
+    Hero(show_x=true) id="hero" shared-element="hero"
 "##,
         )];
         let (plan, names, scene) = primer_compile::compile_with_scene(
@@ -12621,7 +12837,7 @@ component Main
       if e.name == "plans"
         Plans(next=go_checkout) presentation="cover"
       if e.name == "checkout"
-        Checkout(back=do_pop) presentation="move"
+        Checkout(back=do_pop) presentation="custom"
 
 component Progress transferable
   state taps = 0
@@ -12636,7 +12852,7 @@ component Plans
     next: action
   view
     column width=390 height=844 padding=16 gap=12 background-color="#FFFFFF"
-      Progress id="shared_progress"
+      Progress id="shared_progress" shared-element="shared_progress"
       button id="next_btn" press=next width=160 height=48 background-color="#111111"
         text "Next" color="#FFFFFF" font-size=16
 
@@ -12645,7 +12861,7 @@ component Checkout
     back: action
   view
     column width=390 height=844 padding=16 gap=12 background-color="#F8FAFC"
-      Progress id="shared_progress"
+      Progress id="shared_progress" shared-element="shared_progress"
       button id="back_btn" press=back width=160 height=48 background-color="#DC2626"
         text "Back" color="#FFFFFF" font-size=16
 "##,
@@ -12725,7 +12941,7 @@ component Checkout
         assert_eq!(session.presented_count(), 1);
         assert_eq!(session.write_phase(checkout1, Phase::Exiting), Ok(true));
         assert!(
-            matches!(session.row_step(checkout1), Ok(RowStep::Fade(FadeHalves { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
+            matches!(session.row_step(checkout1), Ok(RowStep::Fade(PresentationDurations { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
             "popping Checkout before entering row_begun must Fade instead of back-carrying untouched placeholder: {:?}",
             session.row_step(checkout1)
         );
@@ -12983,9 +13199,9 @@ component App
       if e.name == "faded"
         Faded(go_back=pop_top) presentation="fade"
       if e.name == "moved_plain"
-        PlainMove(go_back=pop_top) presentation="move"
+        PlainMove(go_back=pop_top) presentation="custom"
       if e.name == "moved_carry"
-        CarryMove(go_back=pop_top) presentation="move"
+        CarryMove(go_back=pop_top) presentation="custom"
 
 component Badge transferable
   state hits = 0
@@ -13002,7 +13218,7 @@ component Plans
     go_carry: action
   view
     column
-      Badge id="shared_badge"
+      Badge id="shared_badge" shared-element="shared_badge"
       button id="fade_btn" press=go_fade
         text "Fade"
       button id="plain_btn" press=go_plain
@@ -13031,7 +13247,7 @@ component CarryMove
     go_back: action
   view
     column
-      Badge id="shared_badge"
+      Badge id="shared_badge" shared-element="shared_badge"
       button id="back_btn" press=go_back
         text "Back"
 "#;
@@ -13123,7 +13339,7 @@ component CarryMove
         let faded_root = s.device().alive.view.of(Instance(faded.instance)).unwrap().state.as_ref().unwrap().made_with.unwrap();
         assert_eq!(s.write_phase(faded, Phase::Entering), Ok(true));
         let entering_ms = match s.row_step(faded) {
-            Ok(RowStep::Fade(FadeHalves { entering_ms, exiting_ms })) => {
+            Ok(RowStep::Fade(PresentationDurations { entering_ms, exiting_ms })) => {
                 assert!(entering_ms > 0 && exiting_ms > 0);
                 entering_ms
             }
@@ -13188,7 +13404,7 @@ component CarryMove
         let plain_move = s.presented(1).unwrap().presentation;
         assert_eq!(s.write_phase(plain_move, Phase::Entering), Ok(true));
         assert!(
-            matches!(s.row_step(plain_move), Ok(RowStep::Fade(FadeHalves { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
+            matches!(s.row_step(plain_move), Ok(RowStep::Fade(PresentationDurations { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
             "non-carried empty-surface move must animate with non-zero FadeHalves: {:?}",
             s.row_step(plain_move)
         );
@@ -13225,7 +13441,7 @@ component CarryMove
         let rm_faded = rm.presented(1).unwrap().presentation;
         assert_eq!(rm.write_phase(rm_faded, Phase::Entering), Ok(true));
         assert!(
-            matches!(rm.row_step(rm_faded), Ok(RowStep::Fade(FadeHalves { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
+            matches!(rm.row_step(rm_faded), Ok(RowStep::Fade(PresentationDurations { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
             "Reduce Motion fade stays a timed fade: {:?}",
             rm.row_step(rm_faded)
         );
@@ -13239,7 +13455,7 @@ component CarryMove
         rm.delivery().unwrap().scene_press(rm_plans, PressTarget::Created(rm_back), &[], 2_000).unwrap();
         assert_eq!(rm.write_phase(rm_faded, Phase::Exiting), Ok(true));
         assert!(
-            matches!(rm.row_step(rm_faded), Ok(RowStep::Fade(FadeHalves { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
+            matches!(rm.row_step(rm_faded), Ok(RowStep::Fade(PresentationDurations { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
             "Reduce Motion fade exit stays a timed fade: {:?}",
             rm.row_step(rm_faded)
         );
@@ -13255,7 +13471,7 @@ component CarryMove
         let rm_plain = rm.presented(1).unwrap().presentation;
         assert_eq!(rm.write_phase(rm_plain, Phase::Entering), Ok(true));
         assert!(
-            matches!(rm.row_step(rm_plain), Ok(RowStep::Fade(FadeHalves { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
+            matches!(rm.row_step(rm_plain), Ok(RowStep::Fade(PresentationDurations { entering_ms, exiting_ms })) if entering_ms > 0 && exiting_ms > 0),
             "Reduce Motion non-carried move degrades to timed fade: {:?}",
             rm.row_step(rm_plain)
         );
@@ -13276,7 +13492,7 @@ component CarryMove
         let rm_carry = rm.presented(1).unwrap().presentation;
         assert_eq!(rm.write_phase(rm_carry, Phase::Entering), Ok(true));
         assert!(
-            matches!(rm.row_step(rm_carry), Ok(RowStep::FadeCarrying { halves: FadeHalves { entering_ms, exiting_ms }, .. }) if entering_ms > 0 && exiting_ms > 0),
+            matches!(rm.row_step(rm_carry), Ok(RowStep::FadeCarrying { halves: PresentationDurations { entering_ms, exiting_ms }, .. }) if entering_ms > 0 && exiting_ms > 0),
             "Reduce Motion carried move plays timed FadeCarrying: {:?}",
             rm.row_step(rm_carry)
         );
@@ -13325,7 +13541,7 @@ component App
       if e.name == "home"
         Home(go_hero=go_hero, go_dyn=go_dyn, go_sheet=go_sheet) presentation="cover"
       if e.name == "hero_move"
-        HeroMove(go_back=go_back) presentation="move"
+        HeroMove(go_back=go_back) presentation="custom"
       if e.name == "dyn_fade"
         DynFade(go_back=go_back) presentation="fade"
       if e.name == "sheet_page"
@@ -13340,7 +13556,7 @@ component Home
     go_sheet: action
   view
     column width=390 height=844
-      box id="hero" width=64 height=64 background-color="#ff6600"
+      box id="hero" shared-element="hero" width=64 height=64 background-color="#ff6600"
       button id="hero_btn" press=go_hero
         text "Hero"
       button id="dyn_btn" press=go_dyn
@@ -13353,7 +13569,7 @@ component HeroMove
     go_back: action
   view
     column width=390 height=844
-      box id="hero" width=320 height=320 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66"
       button id="back_btn" press=go_back
         text "Back"
 
@@ -13640,14 +13856,14 @@ component App
       if e.name == "home"
         Home(go_detail=go_detail) presentation="cover"
       if e.name == "detail"
-        Detail(go_back=go_back) presentation="move"
+        Detail(go_back=go_back) presentation="custom"
 
 component Home
   props
     go_detail: action
   view
     column width=390 height=844 opacity=0.5
-      box id="hero" width=64 height=64 border-radius=8 background-color="#ff6600"
+      box id="hero" shared-element="hero" width=64 height=64 border-radius=8 background-color="#ff6600"
       button id="go_btn" press=go_detail
         text "Go"
 
@@ -13656,7 +13872,7 @@ component Detail
     go_back: action
   view
     column width=390 height=844 opacity=0.5
-      box id="hero" width=320 height=320 border-radius=24 background-color="#00cc6680"
+      box id="hero" shared-element="hero" width=320 height=320 border-radius=24 background-color="#00cc6680"
       button id="back_btn" press=go_back
         text "Back"
 "##;
@@ -13892,9 +14108,9 @@ component App
       if e.name == "home"
         Home(go_held=go_held, go_dyn=go_dyn) presentation="cover"
       if e.name == "held"
-        HeldDetail(go_back=go_back) presentation="move"
+        HeldDetail(go_back=go_back) presentation="custom"
       if e.name == "dyn_dest"
-        DynDetail(go_back=go_back) presentation="move"
+        DynDetail(go_back=go_back) presentation="custom"
 
 component Home
   props
@@ -13902,7 +14118,7 @@ component Home
     go_dyn: action
   view
     column width=390 height=844 opacity=0.5
-      box id="hero" width=64 height=64 background-color="#ff6600"
+      box id="hero" shared-element="hero" width=64 height=64 background-color="#ff6600"
       button id="held_btn" press=go_held
         text "Held"
       button id="dyn_btn" press=go_dyn
@@ -13913,7 +14129,7 @@ component HeldDetail
     go_back: action
   view
     column width=390 height=844 opacity=0.5
-      box id="hero" width=320 height=320 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66"
       button id="back_btn" press=go_back
         text "Back"
 
@@ -13925,7 +14141,7 @@ component DynDetail
     dest_alpha = 1.0
   view
     column width=390 height=844 opacity=dest_alpha
-      box id="hero" width=320 height=320 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66"
       button id="reveal_btn" press=reveal
         text "Reveal"
       button id="back_btn" press=go_back
@@ -14168,13 +14384,13 @@ component App
       if e.name == "home_opaque"
         OpaqueHome(go_detail=go_opaque_detail, go_dim=open_dim) presentation="cover"
       if e.name == "opaque_detail"
-        OpaqueDetail(go_back=go_back) presentation="move"
+        OpaqueDetail(go_back=go_back) presentation="custom"
       if e.name == "home_dim"
         DimHome(go_hidden=go_hidden_upper, go_multi=go_multi_root) presentation="cover"
       if e.name == "hidden_upper"
-        HiddenUpperDetail(go_back=go_back) presentation="move"
+        HiddenUpperDetail(go_back=go_back) presentation="custom"
       if e.name == "multi_root"
-        MultiRootDetail(go_back=go_back) presentation="move"
+        MultiRootDetail(go_back=go_back) presentation="custom"
 
 component OpaqueHome
   props
@@ -14182,7 +14398,7 @@ component OpaqueHome
     go_dim: action
   view
     column width=390 height=844
-      box id="hero" width=64 height=64 background-color="#ff6600"
+      box id="hero" shared-element="hero" width=64 height=64 background-color="#ff6600"
       button id="opaque_btn" press=go_detail
         text "Opaque"
       button id="dim_btn" press=go_dim
@@ -14193,7 +14409,7 @@ component OpaqueDetail
     go_back: action
   view
     column width=390 height=844
-      box id="hero" width=320 height=320 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66"
       button id="back_btn" press=go_back
         text "Back"
 
@@ -14203,8 +14419,8 @@ component DimHome
     go_multi: action
   view
     column width=390 height=844 opacity=0.5
-      box id="hero" width=64 height=64 background-color="#ff6600"
-      box id="badge" width=32 height=32 background-color="#3399ff"
+      box id="hero" shared-element="hero" width=64 height=64 background-color="#ff6600"
+      box id="badge" shared-element="badge" width=32 height=32 background-color="#3399ff"
       button id="hidden_btn" press=go_hidden
         text "Hidden"
       button id="multi_btn" press=go_multi
@@ -14215,7 +14431,7 @@ component HiddenUpperDetail
     go_back: action
   view
     column width=390 height=844 opacity=0.5
-      box id="hero" width=320 height=320 background-color="#00cc66" visibility="hidden"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66" visibility="hidden"
       button id="back_btn" press=go_back
         text "Back"
 
@@ -14231,8 +14447,8 @@ component MultiRootDetail
     dest_alpha = 0.2
   view
     column width=390 height=844 opacity=dest_alpha
-      box id="hero" width=320 height=320 background-color="#00cc66"
-      box id="badge" width=96 height=96 background-color="#9933ff"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66"
+      box id="badge" shared-element="badge" width=96 height=96 background-color="#9933ff"
       button id="brighten_btn" press=brighten
         text "Brighten"
       button id="reset_btn" press=mount_and_reset
@@ -14858,9 +15074,9 @@ component App
       if e.name == "faded"
         Faded(go_back=pop_top) presentation="fade"
       if e.name == "hero_move"
-        HeroMove(go_back=pop_top) presentation="move"
+        HeroMove(go_back=pop_top) presentation="custom"
       if e.name == "carry_move"
-        CarryMove(go_back=pop_top) presentation="move"
+        CarryMove(go_back=pop_top) presentation="custom"
 
 component Badge transferable
   state hits = 0
@@ -14877,8 +15093,8 @@ component Plans
     go_carry: action
   view
     column width=390 height=844
-      box id="hero" width=64 height=64 background-color="#ff6600"
-      Badge id="shared_badge"
+      box id="hero" shared-element="hero" width=64 height=64 background-color="#ff6600"
+      Badge id="shared_badge" shared-element="shared_badge"
       button id="fade_btn" press=go_fade
         text "Fade"
       button id="hero_btn" press=go_hero
@@ -14899,7 +15115,7 @@ component HeroMove
     go_back: action
   view
     column width=390 height=844
-      box id="hero" width=320 height=320 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66"
       button id="back_btn" press=go_back
         text "Back"
 
@@ -14908,7 +15124,7 @@ component CarryMove
     go_back: action
   view
     column width=390 height=844
-      Badge id="shared_badge"
+      Badge id="shared_badge" shared-element="shared_badge"
       button id="back_btn" press=go_back
         text "Back"
 "##;
@@ -14999,7 +15215,7 @@ component CarryMove
 
         assert_eq!(s.write_phase(faded, Phase::Entering), Ok(true), "fade must be held under Reduce Motion");
         let (entering_ms, exiting_ms) = match s.row_step(faded) {
-            Ok(RowStep::Fade(FadeHalves { entering_ms, exiting_ms })) => {
+            Ok(RowStep::Fade(PresentationDurations { entering_ms, exiting_ms })) => {
                 assert!(entering_ms > 0 && exiting_ms > 0);
                 (entering_ms, exiting_ms)
             }
@@ -15041,7 +15257,7 @@ component CarryMove
         let back_btn = univ_8368_created_id(&s, &names, faded, faded_comp, "back_btn");
         s.delivery().unwrap().scene_press(plans, PressTarget::Created(back_btn), &[], 2_000).unwrap();
         assert_eq!(s.write_phase(faded, Phase::Exiting), Ok(true));
-        assert!(matches!(s.row_step(faded), Ok(RowStep::Fade(FadeHalves { exiting_ms: ms, .. })) if ms == exiting_ms));
+        assert!(matches!(s.row_step(faded), Ok(RowStep::Fade(PresentationDurations { exiting_ms: ms, .. })) if ms == exiting_ms));
         s.round(plans, true, &[], &mut |_| true).unwrap();
         s.set_now(2_000 + i64::from(exiting_ms / 2));
         let mut exit_mid_ops = Vec::new();
@@ -15083,7 +15299,7 @@ component CarryMove
 
         assert_eq!(s.write_phase(hero, Phase::Entering), Ok(true), "non-carried move must hold entering fade under Reduce Motion");
         let (entering_ms, exiting_ms) = match s.row_step(hero) {
-            Ok(RowStep::Fade(FadeHalves { entering_ms, exiting_ms })) => {
+            Ok(RowStep::Fade(PresentationDurations { entering_ms, exiting_ms })) => {
                 assert!(entering_ms > 0 && exiting_ms > 0);
                 (entering_ms, exiting_ms)
             }
@@ -15121,7 +15337,7 @@ component CarryMove
         s.delivery().unwrap().scene_press(plans, PressTarget::Created(back_btn), &[], 2_000).unwrap();
         assert_eq!(s.write_phase(hero, Phase::Exiting), Ok(true));
         assert!(
-            matches!(s.row_step(hero), Ok(RowStep::Fade(FadeHalves { exiting_ms: ms, .. })) if ms == exiting_ms),
+            matches!(s.row_step(hero), Ok(RowStep::Fade(PresentationDurations { exiting_ms: ms, .. })) if ms == exiting_ms),
             "reverse non-carried move under Reduce Motion must report RowStep::Fade, got {:?}",
             s.row_step(hero)
         );
@@ -15197,7 +15413,7 @@ component CarryMove
         let carry_root = s.device().alive.view.of(Instance(carry.instance)).unwrap().state.as_ref().unwrap().made_with.unwrap();
         assert_eq!(s.write_phase(carry, Phase::Entering), Ok(true), "carried move under Reduce Motion must hold entering fade");
         let (entering_ms, exiting_ms) = match s.row_step(carry) {
-            Ok(RowStep::FadeCarrying { halves: FadeHalves { entering_ms, exiting_ms }, other, .. }) => {
+            Ok(RowStep::FadeCarrying { halves: PresentationDurations { entering_ms, exiting_ms }, other, .. }) => {
                 assert_eq!(other, plans.instance);
                 assert!(entering_ms > 0 && exiting_ms > 0, "FadeCarrying halves must be non-zero");
                 (entering_ms, exiting_ms)
@@ -15270,7 +15486,7 @@ component CarryMove
         s.delivery().unwrap().scene_press(plans, PressTarget::Created(back_btn), &[], 2_000).unwrap();
         assert_eq!(s.write_phase(carry, Phase::Exiting), Ok(true));
         assert!(
-            matches!(s.row_step(carry), Ok(RowStep::FadeCarrying { halves: FadeHalves { exiting_ms: ms, .. }, other, .. }) if ms == exiting_ms && other == plans.instance),
+            matches!(s.row_step(carry), Ok(RowStep::FadeCarrying { halves: PresentationDurations { exiting_ms: ms, .. }, other, .. }) if ms == exiting_ms && other == plans.instance),
             "back carried move under Reduce Motion must report timed RowStep::FadeCarrying, got {:?}",
             s.row_step(carry)
         );
@@ -15325,7 +15541,7 @@ component CarryMove
             assert_eq!(s.write_phase(hero, Phase::Entering), Ok(true), "reduced_first={reduced_first}");
             let expected_ms = if reduced_first {
                 match s.row_step(hero) {
-                    Ok(RowStep::Fade(FadeHalves { entering_ms, .. })) if entering_ms > 0 => entering_ms,
+                    Ok(RowStep::Fade(PresentationDurations { entering_ms, .. })) if entering_ms > 0 => entering_ms,
                     other => panic!("reduced_first=true must start as RowStep::Fade, got {other:?}"),
                 }
             } else {
@@ -15347,7 +15563,7 @@ component CarryMove
             s.delivery().unwrap().environment(toggled, 1_000 + i64::from(expected_ms / 2)).unwrap();
             if reduced_first {
                 assert!(
-                    matches!(s.row_step(hero), Ok(RowStep::Fade(FadeHalves { entering_ms, .. })) if entering_ms == expected_ms),
+                    matches!(s.row_step(hero), Ok(RowStep::Fade(PresentationDurations { entering_ms, .. })) if entering_ms == expected_ms),
                     "toggling reduce_motion OFF mid-fade must keep RowStep::Fade"
                 );
             } else {
@@ -15384,7 +15600,7 @@ component CarryMove
             } else {
                 // Now reduce_motion is ON -> way back plays Fade!
                 match s.row_step(hero) {
-                    Ok(RowStep::Fade(FadeHalves { exiting_ms, .. })) if exiting_ms > 0 => exiting_ms,
+                    Ok(RowStep::Fade(PresentationDurations { exiting_ms, .. })) if exiting_ms > 0 => exiting_ms,
                     other => panic!("after toggling ON, way back must be RowStep::Fade, got {other:?}"),
                 }
             };
@@ -15520,23 +15736,23 @@ component App
       if e.name == \"first\"
         First(go=go_second) presentation=\"cover\"
       if e.name == \"second\"
-        Second() presentation=\"move\" moveend=on_landed
+        Second() presentation=\"custom\" presentationend=on_landed
 
 component First
   props
     go: action
   view
     column
-      box id=\"hero\" width=80 height=80 background-color=#2255dd
-      box id=\"badge\" width=24 height=24 background-color=#dd5522
+      box id=\"hero\" shared-element=\"hero\" width=80 height=80 background-color=#2255dd
+      box id=\"badge\" shared-element=\"badge\" width=24 height=24 background-color=#dd5522
       button id=\"go\" press=go
         text \"Go\"
 
 component Second
   view
     column
-      box id=\"hero\" width=160 height=160 background-color=#2255dd
-      box id=\"badge\" width=48 height=48 background-color=#dd5522
+      box id=\"hero\" shared-element=\"hero\" width=160 height=160 background-color=#2255dd
+      box id=\"badge\" shared-element=\"badge\" width=48 height=48 background-color=#dd5522
       text \"Second\" id=\"title\"
 ";
         let files = [("main.pr", SRC)];
@@ -17315,9 +17531,9 @@ component Home
             .clone();
         assert_eq!(fwd_copies.len(), 2, "forward carried flight must emit hidden placeholder + living copy: {fwd_copies:?}");
         assert_eq!(fwd_copies[0].fade, (0.0, 0.0), "departing placeholder must stay hidden");
-        assert_eq!(fwd_copies[0].size_mode, MoveSizeMode::Scale);
+        assert_eq!(fwd_copies[0].size_mode, FlightSizeMode::Scale);
         assert_eq!(fwd_copies[1].fade, (1.0, 1.0), "living carried instance must fly at full opacity");
-        assert_eq!(fwd_copies[1].size_mode, MoveSizeMode::Layout);
+        assert_eq!(fwd_copies[1].size_mode, FlightSizeMode::Layout);
         assert_eq!(fwd_copies[1].from_id, fwd_copies[0].element_id);
         assert_eq!(fwd_copies[1].to_id, fwd_copies[1].element_id);
         let carried_el = fwd_copies[1].element_id;
@@ -17350,7 +17566,7 @@ component Home
         assert_eq!(back_copies[0].element_id, carried_el);
         assert_eq!(back_copies[0].from_id, carried_el);
         assert_eq!(back_copies[0].to_id, carried_el);
-        assert_eq!(back_copies[0].size_mode, MoveSizeMode::Layout);
+        assert_eq!(back_copies[0].size_mode, FlightSizeMode::Layout);
         assert_eq!(back_copies[0].fade, (1.0, 1.0));
 
         // Finish backward flight -> Half::Exited + left().
@@ -17432,5 +17648,181 @@ component Home
         let (session, _) = Session::open_standalone_app(&bytes)
             .expect("Session::open_standalone_app must admit deep app plan");
         assert!(session.is_standalone());
+    }
+
+    #[test]
+    fn phase1_dynamic_shared_element_in_for_custom_spring_overshoot_and_fade_presentationend() {
+        const SRC: &str = r##"routes nav
+  list "/"
+  detail "/detail"
+  faded "/faded"
+
+event client started()
+
+shape Card
+  id: string
+  label: string
+
+keyframes slide_in
+  0% translate="0 40"
+  100% translate="0 0"
+
+component App
+  state picked = "b"
+  state custom_landed = 0
+  state fade_landed = 0
+
+  on started
+    open_list
+
+  action open_list
+    nav = push(nav, path("list"))
+
+  action open_detail
+    nav = push(nav, path("detail"))
+
+  action open_faded
+    nav = push(nav, path("faded"))
+
+  action go_back
+    nav = back(nav)
+
+  action on_custom_end
+    custom_landed = custom_landed + 1
+
+  action on_fade_end
+    fade_landed = fade_landed + 1
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "list"
+        List(go_detail=open_detail, go_fade=open_faded) presentation="cover"
+      if e.name == "detail"
+        Detail(item_id=picked, go_back=go_back) presentation="custom" presentation-timing="300ms -primer-spring(0.55) / 180ms linear" presentationend=on_custom_end
+      if e.name == "faded"
+        Faded(go_back=go_back) presentation="fade" presentation-timing="150ms linear" presentationend=on_fade_end
+
+component List
+  props
+    go_detail: action
+    go_fade: action
+  state cards: Card[] = [Card(id="a", label="A"), Card(id="b", label="B"), Card(id="c", label="C")]
+  view
+    column width=390 height=844
+      for card in cards key=card.id
+        box shared-element=`card-${card.id}` width=100 height=60 background-color="#2255dd"
+          text card.label
+      button id="go_detail" press=go_detail
+        text "Detail"
+      button id="go_fade" press=go_fade
+        text "Fade"
+
+component Detail
+  props
+    item_id: string
+    go_back: action
+  view
+    column width=390 height=844
+      box shared-element=`card-${item_id}` width=300 height=180 background-color="#2255dd"
+      box width=120 height=40 animation="slide_in" animation-timeline="-primer-presentation"
+      button id="back" press=go_back
+        text "Back"
+
+component Faded
+  props
+    go_back: action
+  view
+    column width=390 height=844
+      text "Faded"
+      button id="back" press=go_back
+        text "Back"
+"##;
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "phase1-rt", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("started", 100).unwrap();
+        let list = s.presented(0).unwrap().presentation;
+        s.round(list, true, &[], &mut |_| true).unwrap();
+
+        let list_comp = s.plan.tables().stack_routes[0].component;
+        let detail_comp = s.plan.tables().stack_routes[1].component;
+        let go_detail = univ_8368_created_id(&s, &names, list, list_comp, "go_detail");
+
+        // 1. Push Detail: dynamic `card-b` pairs from `for` loop, reports 300ms enter / 180ms exit,
+        //    drives unclamped spring overshoot (> 1.0) on PROP_PRESENTATION_PROGRESS (62050) and flight progress,
+        //    and fires `presentationend=on_custom_end` on landing.
+        s.delivery().unwrap().scene_press(list, PressTarget::Created(go_detail), &[], 1_000).unwrap();
+        let detail = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail, Phase::Entering), Ok(true));
+        assert!(
+            matches!(s.row_step(detail), Ok(RowStep::Move { length_ms: 300, .. })),
+            "expected 300ms dynamic for-loop Move, got {:?}",
+            s.row_step(detail)
+        );
+        let mut saw_pres_overshoot = false;
+        let mut saw_flight_overshoot = false;
+        for dt in [0i64, 60, 120, 160, 200, 240, 300] {
+            s.set_now(1_000 + dt);
+            let mut ops = Vec::new();
+            s.round(list, true, &[], &mut |op| {
+                ops.push(op.clone());
+                true
+            })
+            .unwrap();
+            for op in &ops {
+                if let Operation::SetCreated { property, value: primer_plan::property::Written::Number(v), .. } = op {
+                    if *property == nux_scene_driver::PROP_PRESENTATION_PROGRESS && *v > 1.0 {
+                        saw_pres_overshoot = true;
+                    }
+                    if *property == 62033 && *v > 1.0 {
+                        saw_flight_overshoot = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_pres_overshoot, "spring presentation-timing must emit > 1.0 overshoot on PROP_PRESENTATION_PROGRESS");
+        assert!(saw_flight_overshoot, "spring presentation-timing must emit > 1.0 overshoot on LiveFlight progress");
+        assert_eq!(s.half(detail), Ok(Some(Half::Entered)));
+        assert_eq!(s.write_phase(detail, Phase::Idle), Ok(true));
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        assert_eq!(s.slot("custom_landed"), Ok(SlotValue::Number(1.0)), "custom presentationend fires once");
+
+        // Exit uses asymmetric 180ms timing!
+        let back_btn = univ_8368_created_id(&s, &names, detail, detail_comp, "back");
+        s.delivery().unwrap().scene_press(list, PressTarget::Created(back_btn), &[], 2_000).unwrap();
+        assert_eq!(s.write_phase(detail, Phase::Exiting), Ok(true));
+        assert!(
+            matches!(s.row_step(detail), Ok(RowStep::Move { length_ms: 180, .. })),
+            "expected asymmetric 180ms exit Move, got {:?}",
+            s.row_step(detail)
+        );
+        s.set_now(2_180);
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        assert_eq!(s.half(detail), Ok(Some(Half::Exited)));
+        s.left(detail).unwrap();
+        s.round(list, true, &[], &mut |_| true).unwrap();
+
+        // 2. Push Faded: `presentation="fade"` with `presentation-timing="150ms linear"` and `presentationend=on_fade_end`.
+        let go_fade = univ_8368_created_id(&s, &names, list, list_comp, "go_fade");
+        s.delivery().unwrap().scene_press(list, PressTarget::Created(go_fade), &[], 3_000).unwrap();
+        let faded = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(faded, Phase::Entering), Ok(true));
+        assert_eq!(
+            s.row_step(faded),
+            Ok(RowStep::Fade(PresentationDurations { entering_ms: 150, exiting_ms: 150 }))
+        );
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        s.set_now(3_150);
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        assert_eq!(s.half(faded), Ok(Some(Half::Entered)));
+        assert_eq!(s.write_phase(faded, Phase::Idle), Ok(true));
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        assert_eq!(s.slot("fade_landed"), Ok(SlotValue::Number(1.0)), "fade presentationend fires once on landing");
     }
 }

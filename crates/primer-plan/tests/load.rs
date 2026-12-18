@@ -2929,14 +2929,14 @@ mod router {
         expect(&m, Table::Router, 0, "slot", None, Problem::WrongKind);
     }
 
-    /// A row presented as `move` loads, and keeps its presentation.
+    /// A row presented as `custom` loads, and keeps its presentation.
     #[test]
-    fn a_row_presented_as_move_loads() {
+    fn a_row_presented_as_custom_loads() {
         let Built { mut b, .. } = built();
         let other = b.component("Other");
-        let route = b.stack_route("other", "/other", &[], other, Presentation::Move);
+        let route = b.stack_route("other", "/other", &[], other, Presentation::Custom);
         let tables = b.finish();
-        assert_eq!(tables.stack_routes[route.0 as usize].presentation, Presentation::Move);
+        assert_eq!(tables.stack_routes[route.0 as usize].presentation, Presentation::Custom);
         Plan::load(tables, &Provides::nothing()).unwrap();
     }
 

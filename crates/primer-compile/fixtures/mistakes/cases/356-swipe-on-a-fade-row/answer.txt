@@ -1,12 +1,3 @@
 == 356 swipe-on-a-fade-row (main.pr)
 
-main.pr:149:49 swipe.place
-  149 |         Done(close=finish)  presentation="fade" swipe="close"
-      |                                                 ^^^^^
-  `swipe=` is read on a sheet's row or a push's: a sheet is swiped down and a pushed page from the edge. A cover has no swipe. A `"fade"`, `"none"` or `"move"` row is inside the page beneath it, and that page's row says its swipe.
-  fix: Remove it; or, for a sheet, write `presentation="sheet"` on this row.
-
-swipe.place: `swipe=` is read on a sheet's row or a push's: a sheet is swiped down and a pushed page from the edge. A cover has no swipe. A `"fade"`, `"none"` or `"move"` row is inside the page beneath it, and that page's row says its swipe.
-
-1 refusal. Read and checked; the plan is written once this is fixed.
-`nux explain swipe.place` shows a program refused with that id and the same program corrected.
+compiles

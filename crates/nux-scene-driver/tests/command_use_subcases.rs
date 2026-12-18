@@ -1048,7 +1048,7 @@ component App
       if e.name == "home"
         Home(go=go_detail)
       if e.name == "detail"
-        Detail presentation="move"
+        Detail presentation="custom"
 "##;
     let leaf = r##"component Leaf
   props
@@ -1079,7 +1079,7 @@ component Home
 
   view
     column gap=8 padding=8
-      TransferWrap id="carry_hero" width=120
+      TransferWrap id="carry_hero" shared-element="carry_hero" width=120
       button press=go height=24 id="go_btn"
         text "Go" font-size=12
 "##;
@@ -1088,7 +1088,7 @@ component Home
 component Detail
   view
     column gap=8 padding=8
-      TransferWrap id="carry_hero" width=240
+      TransferWrap id="carry_hero" shared-element="carry_hero" width=240
 "##;
     let files = [
         ("main.pr", main),
@@ -1112,18 +1112,22 @@ component Detail
     let detail_comp = find_comp("Detail");
     let wrap_comp = find_comp("TransferWrap");
     let leaf_comp = find_comp("Leaf");
-    let carried_pair = scene
-        .addresses
-        .component(detail_comp)
-        .expect("Detail addr")
-        .steps()
+    let beneath_region = t
+        .shared_elements_of(home_comp)
         .iter()
-        .find(|s| s.beneath == home_comp)
-        .expect("Home -> Detail move step")
-        .carried
-        .first()
-        .copied()
-        .expect("TransferWrap CarriedPair on Home -> Detail");
+        .find_map(|row| match row.target {
+            primer_plan::SharedElementTarget::Use(arm) => t.arms.get(arm.index()).map(|a| a.region),
+            _ => None,
+        })
+        .expect("TransferWrap SharedElementTarget::Use on Home");
+    let upper_region = t
+        .shared_elements_of(detail_comp)
+        .iter()
+        .find_map(|row| match row.target {
+            primer_plan::SharedElementTarget::Use(arm) => t.arms.get(arm.index()).map(|a| a.region),
+            _ => None,
+        })
+        .expect("TransferWrap SharedElementTarget::Use on Detail");
 
     let wrap_leaf_region = primer_plan::RegionId(t.components[wrap_comp.index()].regions.start);
     let inc_obj = names.object(leaf_comp, "inc_btn").expect("inc_btn object");
@@ -1153,7 +1157,7 @@ component Detail
         played.state.borrow_mut().deliver(EventKind::Scene {
             instance: home_inst,
             path: vec![
-                nux_machine::Step { region: carried_pair.beneath, key: nux_machine::Key::Arm(0) },
+                nux_machine::Step { region: beneath_region, key: nux_machine::Key::Arm(0) },
                 nux_machine::Step { region: wrap_leaf_region, key: nux_machine::Key::Arm(0) },
             ],
             heard: nux_machine::Heard::Handler(inc_handler),
@@ -1174,9 +1178,9 @@ component Detail
     assert_ne!(detail_inst, home_inst);
     played.state.borrow_mut().deliver(EventKind::Carried {
         into: detail_inst,
-        into_path: vec![nux_machine::Step { region: carried_pair.upper, key: nux_machine::Key::Arm(0) }],
+        into_path: vec![nux_machine::Step { region: upper_region, key: nux_machine::Key::Arm(0) }],
         from: home_inst,
-        from_path: vec![nux_machine::Step { region: carried_pair.beneath, key: nux_machine::Key::Arm(0) }],
+        from_path: vec![nux_machine::Step { region: beneath_region, key: nux_machine::Key::Arm(0) }],
     });
     played.step_by(0.0);
 

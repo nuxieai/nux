@@ -46,8 +46,17 @@ pub const ANIMATIONEND: &str = "animationend";
 /// finishes settling.
 pub const TRANSITIONEND: &str = primer_plan::property::words::TRANSITIONEND;
 
-/// `moveend=landed`: the action run when a `move` presentation finishes landing.
-pub const MOVEEND: &str = primer_plan::property::words::MOVEEND;
+/// `presentationend=landed`: the action run when a `custom` or `fade` presentation finishes landing.
+pub const PRESENTATIONEND: &str = primer_plan::property::words::PRESENTATIONEND;
+
+/// `presentation-timing="380ms -primer-spring(0.2)"`: enter/exit timing on `custom` or `fade` routes.
+pub const PRESENTATION_TIMING: &str = primer_plan::property::words::PRESENTATION_TIMING;
+
+/// `shared-element="hero"` or ``shared-element=`card-${item.id}` ``: dynamic shared-element flight key.
+pub const SHARED_ELEMENT: &str = primer_plan::property::words::SHARED_ELEMENT;
+
+/// `animation-timeline="-primer-presentation"`: built-in scrubbable route presentation progress timeline.
+pub const PRESENTATION_TIMELINE: &str = "-primer-presentation";
 
 /// In a frame: `cue="in_jar"` names that time of the block, which the
 /// element that plays it hears by [`ANIMATIONCUE`]. A block holds one.

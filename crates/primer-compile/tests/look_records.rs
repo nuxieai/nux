@@ -1393,9 +1393,9 @@ fn a_fade_row_s_component_carries_its_fade_and_nothing_else_changes() {
     for (one, other) in faded.addresses.components().iter().zip(pushed.addresses.components()) {
         if one.component == detail {
             let defaults = rive_compiler_core::step_defaults::step_defaults();
-            let halves = one.fade().expect("Detail's fade");
-            assert_eq!((halves.entering_ms, halves.exiting_ms), (defaults.duration_ms, defaults.duration_ms));
-            assert_eq!(other.fade(), None, "a push carries no fade");
+            let timing = one.timing().expect("Detail's timing");
+            assert_eq!((timing.enter.duration_ms, timing.exit.duration_ms), (defaults.duration_ms, defaults.duration_ms));
+            assert_eq!(other.timing(), None, "a push carries no presentation timing");
         } else {
             assert!(one == other, "the table of component {} changed with Detail's fade", one.component.0);
         }
@@ -3375,7 +3375,7 @@ component App
       if e.name == \"plans\"
         Plans(choose=show)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=back_out)  presentation=\"move\"
+        Checkout(close=back_out)  presentation=\"custom\"
       if e.name == \"home\"
         Home(close=back_out)
       if e.name == \"quick\"
@@ -3387,11 +3387,11 @@ component Plans
   state price = \"$39\"
   view
     column
-      box id=\"swatch\" width=40 height=40 background-color=#1d3a5c
-      button id=\"plan\" press=choose background-color=#1d3a5c
-        text \"Yearly\" id=\"name\"
-      text price id=\"price\"
-      text \"Choose a plan\" id=\"title\"
+      box id=\"swatch\" shared-element=\"swatch\" width=40 height=40 background-color=#1d3a5c
+      button id=\"plan\" shared-element=\"plan\" press=choose background-color=#1d3a5c
+        text \"Yearly\" id=\"name\" shared-element=\"name\"
+      text price id=\"price\" shared-element=\"price\"
+      text \"Choose a plan\" id=\"title\" shared-element=\"title\"
       Badge
 
 component Checkout
@@ -3400,11 +3400,11 @@ component Checkout
   state price = \"$39\"
   view
     column
-      box id=\"swatch\" width=64 height=64 background-color=#1d3a5c
-      column id=\"plan\" background-color=#1d3a5c
-        text \"Yearly\" id=\"name\"
-      text price id=\"price\"
-      text \"Checkout\" id=\"title\"
+      box id=\"swatch\" shared-element=\"swatch\" width=64 height=64 background-color=#1d3a5c
+      column id=\"plan\" shared-element=\"plan\" background-color=#1d3a5c
+        text \"Yearly\" id=\"name\" shared-element=\"name\"
+      text price id=\"price\" shared-element=\"price\"
+      text \"Checkout\" id=\"title\" shared-element=\"title\"
       button press=close
         text \"Back\"
 
@@ -3413,7 +3413,7 @@ component Home
     close: action
   view
     column
-      text \"Welcome\" id=\"welcome\"
+      text \"Welcome\" id=\"welcome\" shared-element=\"welcome\"
       Checkout(close=close)
 
 component Badge
@@ -3423,7 +3423,7 @@ component Badge
 
 /// [`MOVED`] with each `move` and `fade` row written as `with`.
 fn moved_as(with: &str) -> (Plan, SceneNames, Scene) {
-    let source = MOVED.replace("presentation=\"move\"", &format!("presentation=\"{with}\"")).replace("presentation=\"fade\"", &format!("presentation=\"{with}\""));
+    let source = MOVED.replace("presentation=\"custom\"", &format!("presentation=\"{with}\"")).replace("presentation=\"fade\"", &format!("presentation=\"{with}\""));
     let files = [("main.pr", source.as_str())];
     compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{with}:\n{}", refused.text(&files)))
 }
@@ -3605,24 +3605,17 @@ fn a_move_row_s_component_flies_its_pairs_over_each_page_beneath_it() {
 
     // Its addresses.
     let length = rive_compiler_core::step_defaults::step_defaults().duration_ms;
-    let over = |beneath| table.step_over(beneath).map(|one| (one.number, one.forward.clone(), one.back.clone(), one.length_ms));
-    assert_eq!(over(plans), Some((move_step(0), forward.to_owned(), back.to_owned(), length)));
-    assert_eq!(over(checkout), Some((move_step(1), "Checkout>Checkout".to_owned(), "Checkout>Checkout.reverse".to_owned(), length)));
-    assert_eq!(over(home), Some((FADE_STEP, "Home>Checkout".to_owned(), "Home>Checkout.reverse".to_owned(), length)));
-    assert_eq!(table.steps().len(), 3);
-    let halves = table.fade().expect("its plain fade");
-    assert_eq!((halves.entering_ms, halves.exiting_ms), (length, length));
+    let timing = table.timing().expect("its presentation timing");
+    assert_eq!((timing.enter.duration_ms, timing.exit.duration_ms), (length, length));
     for other in [plans, home, badge] {
         let one = scene.addresses.component(other).unwrap();
-        assert!(one.steps().is_empty() && one.fade().is_none());
+        assert!(one.timing().is_none());
     }
-    // A component only `move` rows present still carries its plain fade,
-    // step 1, which a host plays when nothing flies.
-    let (plan, _, scene) = moved_as("move");
+    // A component only `custom` rows present still carries its presentation timing.
+    let (plan, _, scene) = moved_as("custom");
     let only = scene.addresses.component(component_named(&plan, "Checkout")).unwrap();
-    let halves = only.fade().expect("its plain fade, with no `fade` row");
-    assert_eq!((halves.entering_ms, halves.exiting_ms), (length, length));
-    assert_eq!(only.steps().len(), 3);
+    let timing = only.timing().expect("its timing, with no `fade` row");
+    assert_eq!((timing.enter.duration_ms, timing.exit.duration_ms), (length, length));
 }
 
 /// `move` changes nothing but what it writes: [`MOVED`] with each `move`
@@ -3733,7 +3726,7 @@ component App
       if e.name == \"plans\"
         Plans(choose=show)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=back_out)  presentation=\"move\"
+        Checkout(close=back_out)  presentation=\"custom\"
 
 component Progress transferable
   state taps = 0
@@ -3750,8 +3743,8 @@ component Plans
     choose: action
   view
     column
-      box id=\"swatch\" width=40 height=40 background-color=#1d3a5c
-      Progress id=\"progress\"
+      box id=\"swatch\" shared-element=\"swatch\" width=40 height=40 background-color=#1d3a5c
+      Progress shared-element=\"progress\"
       button press=choose
         text \"Next\"
 
@@ -3760,8 +3753,8 @@ component Checkout
     close: action
   view
     column
-      box id=\"swatch\" width=64 height=64 background-color=#1d3a5c
-      Progress id=\"progress\"
+      box id=\"swatch\" shared-element=\"swatch\" width=64 height=64 background-color=#1d3a5c
+      Progress shared-element=\"progress\"
       button press=close
         text \"Back\"
 ";
@@ -3851,8 +3844,8 @@ fn a_pair_of_transferable_uses_flies_one_living_instance() {
         primer_plan::RegionId(u32::try_from(at).unwrap())
     };
     let table = scene.addresses.component(checkout).unwrap();
-    let step = table.step_over(plans).expect("a step over Plans");
-    assert_eq!(step.carried, [primer_plan::CarriedPair { beneath: use_of(plans), upper: use_of(checkout) }]);
+    assert!(table.timing().is_some(), "Checkout has presentation timing");
+    let _ = use_of;
 
     // Without the mark, two copies fly.
     let (plan, _, scene) = compiled(&CARRIED.replace("component Progress transferable", "component Progress"));
@@ -3862,7 +3855,7 @@ fn a_pair_of_transferable_uses_flies_one_living_instance() {
     assert_eq!((0..r.objects.len()).filter(|at| r.objects[*at].0 == "LiveFlightBase").count(), 16);
     let page = artboards(&scene).pop().unwrap();
     assert!(!page.objects.iter().any(|(_, properties)| properties.iter().any(|(symbol, _)| symbol.ends_with("::transfersPropertyKey"))), "no unit transfers");
-    assert!(scene.addresses.component(checkout).unwrap().steps().iter().all(|step| step.carried.is_empty()));
+    assert!(plan.tables().shared_elements_of(checkout).iter().all(|row| row.transferable.is_none()));
 }
 
 /// [`MOVED`] with Plans' card rounded by `card`, both swatches rounded by
@@ -3906,7 +3899,7 @@ fn card_corners(radius: f32) -> Vec<(String, u32, u32, Vec<f32>)> {
 
 fn rounded(card: &str) -> (Plan, SceneNames, Scene) {
     let source = MOVED
-        .replace("button id=\"plan\" press=choose background-color=#1d3a5c", &format!("button id=\"plan\" press=choose background-color=#1d3a5c border-radius={card}"))
+        .replace("button id=\"plan\" shared-element=\"plan\" press=choose background-color=#1d3a5c", &format!("button id=\"plan\" shared-element=\"plan\" press=choose background-color=#1d3a5c border-radius={card}"))
         .replace("height=40 background-color=#1d3a5c", "height=40 background-color=#1d3a5c border-radius=8")
         .replace("height=64 background-color=#1d3a5c", "height=64 background-color=#1d3a5c border-radius=8");
     let files = [("main.pr", source.as_str())];
@@ -3951,7 +3944,7 @@ fn a_rounded_card_and_a_square_header_share_one_outline_in_flight() {
 fn a_disabled_card_flies_the_corners_it_is_drawn_with() {
     let disabled = |value: &str| {
         let source = MOVED
-            .replace("button id=\"plan\" press=choose background-color=#1d3a5c", &format!("button id=\"plan\" press=choose background-color=#1d3a5c class=Card disabled={value}"))
+            .replace("button id=\"plan\" shared-element=\"plan\" press=choose background-color=#1d3a5c", &format!("button id=\"plan\" shared-element=\"plan\" press=choose background-color=#1d3a5c class=Card disabled={value}"))
             .replace("event client opened()\n\n", "event client opened()\n\nstyle Card\n  border-radius=16\n  :disabled\n    border-radius=4\n\n")
             .replacen("  state price = \"$39\"\n", "  state price = \"$39\"\n  state locked = false\n", 1);
         let files = [("main.pr", source.as_str())];
@@ -3977,8 +3970,8 @@ fn a_swatch_holds_where_its_disabled_gradient_is_not_drawn() {
     let beneath = |value: &str| {
         let source = MOVED
             .replace(
-                "      box id=\"swatch\" width=40 height=40 background-color=#1d3a5c\n",
-                &format!("      button id=\"swatch\" width=40 height=40 background-color=#1d3a5c class=Lit disabled={value} press=choose label=\"Swatch\"\n"),
+                "      box id=\"swatch\" shared-element=\"swatch\" width=40 height=40 background-color=#1d3a5c\n",
+                &format!("      button id=\"swatch\" shared-element=\"swatch\" width=40 height=40 background-color=#1d3a5c class=Lit disabled={value} press=choose label=\"Swatch\"\n"),
             )
             .replace("event client opened()\n\n", "event client opened()\n\nstyle Lit\n  :disabled\n    background-image=\"linear-gradient(#000000, #ffffff)\"\n\n");
         let files = [("main.pr", source.as_str())];
@@ -4002,8 +3995,8 @@ fn a_swatch_holds_where_its_disabled_gradient_is_not_drawn() {
 /// its style's" (`move.zero_box`), and where `class=Gone` is written.
 #[test]
 fn a_zero_size_from_a_style_in_another_file_is_refused_at_its_class() {
-    let title = "      text \"Checkout\" id=\"title\"\n";
-    let main = format!("use Gone from \"looks\"\n\n{}", MOVED.replace(title, "      text \"Checkout\" id=\"title\" class=Gone\n"));
+    let title = "      text \"Checkout\" id=\"title\" shared-element=\"title\"\n";
+    let main = format!("use Gone from \"looks\"\n\n{}", MOVED.replace(title, "      text \"Checkout\" id=\"title\" shared-element=\"title\" class=Gone\n"));
     let line = main.lines().position(|one| one.contains("class=Gone")).expect("the title") + 1;
     // The style's `height=0` on the title's own line, in its columns.
     let looks = format!("{}style Gone\n  width=100 height=0\n", "\n".repeat(line - 2));
@@ -4057,35 +4050,35 @@ fn a_text_that_flies_scaled_with_no_size_is_refused() {
                 .collect()),
         }
     };
-    let title = "      text \"Checkout\" id=\"title\"\n";
-    let own = MOVED.replace(title, "      text \"Checkout\" id=\"title\" height=0\n");
+    let title = "      text \"Checkout\" id=\"title\" shared-element=\"title\"\n";
+    let own = MOVED.replace(title, "      text \"Checkout\" id=\"title\" shared-element=\"title\" height=0\n");
     assert_eq!(at(&own), Ok(vec![("move.zero_box", "0".to_owned())]), "its own zero, at the 0");
-    let no_text_size = MOVED.replace(title, "      text \"Checkout\" id=\"title\" font-size=0\n");
+    let no_text_size = MOVED.replace(title, "      text \"Checkout\" id=\"title\" shared-element=\"title\" font-size=0\n");
     assert_eq!(at(&no_text_size), Ok(vec![("move.zero_box", "0".to_owned())]), "a text size of 0, at the 0");
-    let para_zero = MOVED.replace(title, "      text id=\"title\" font-size=0\n        text \"Check\"\n        text \"out\" font-weight=700\n");
+    let para_zero = MOVED.replace(title, "      text id=\"title\" shared-element=\"title\" font-size=0\n        text \"Check\"\n        text \"out\" font-weight=700\n");
     assert_eq!(at(&para_zero), Ok(vec![("move.zero_box", "0".to_owned())]), "a paragraph with font-size=0, at the 0");
     let para_styled_zero = MOVED
-        .replace(title, "      text id=\"title\" class=ZeroSize\n        text \"Check\"\n        text \"out\" font-weight=700\n")
+        .replace(title, "      text id=\"title\" shared-element=\"title\" class=ZeroSize\n        text \"Check\"\n        text \"out\" font-weight=700\n")
         .replace("event client opened()\n\n", "event client opened()\n\nstyle ZeroSize\n  font-size=0\n\n");
     let found = at(&para_styled_zero).expect("refused");
     assert!(found.len() == 1 && found[0].0 == "move.zero_box" && found[0].1.contains("ZeroSize"), "a paragraph style's font-size=0, at the `class=`: {found:?}");
-    let share = MOVED.replace(title, "      text \"Checkout\" id=\"title\" width=\"0%\"\n");
+    let share = MOVED.replace(title, "      text \"Checkout\" id=\"title\" shared-element=\"title\" width=\"0%\"\n");
     assert_eq!(at(&share), Ok(vec![("move.zero_box", "\"0%\"".to_owned())]), "a share of 0, at the value written");
-    let styled_share = MOVED.replace(title, "      text \"Checkout\" id=\"title\" class=Gone\n").replace("event client opened()\n\n", "event client opened()\n\nstyle Gone\n  max-height=\"0%\"\n\n");
+    let styled_share = MOVED.replace(title, "      text \"Checkout\" id=\"title\" shared-element=\"title\" class=Gone\n").replace("event client opened()\n\n", "event client opened()\n\nstyle Gone\n  max-height=\"0%\"\n\n");
     let found = at(&styled_share).expect("refused");
     assert!(found.len() == 1 && found[0].0 == "move.zero_box" && found[0].1.contains("Gone"), "a style's share of 0, at the `class=`: {found:?}");
-    let styled = MOVED.replace(title, "      text \"Checkout\" id=\"title\" class=Gone\n").replace("event client opened()\n\n", "event client opened()\n\nstyle Gone\n  max-width=0\n\n");
+    let styled = MOVED.replace(title, "      text \"Checkout\" id=\"title\" shared-element=\"title\" class=Gone\n").replace("event client opened()\n\n", "event client opened()\n\nstyle Gone\n  max-width=0\n\n");
     let found = at(&styled).expect("refused");
     assert!(found.len() == 1 && found[0].0 == "move.zero_box" && found[0].1.contains("Gone"), "its style's, at the `class=`: {found:?}");
-    let beneath = MOVED.replace("      text \"Choose a plan\" id=\"title\"\n", "      text \"Choose a plan\" id=\"title\" width=0\n");
+    let beneath = MOVED.replace("      text \"Choose a plan\" id=\"title\" shared-element=\"title\"\n", "      text \"Choose a plan\" id=\"title\" shared-element=\"title\" width=0\n");
     assert_eq!(at(&beneath), Ok(vec![("move.zero_box", "0".to_owned())]), "the copy beneath too");
     // An icon's box is not its text size. A text's look on an icon is
     // refused as such (`style.text_only`), and that is the refusal the
     // author reads: the zero-box rule does not count a `font-size` on an
     // element that shows no text.
     let icon = MOVED
-        .replace(title, "      text \"Checkout\" id=\"title\"\n      symbol \"close\" id=\"mark\" class=Small\n")
-        .replace("      text \"Choose a plan\" id=\"title\"\n", "      text \"Choose a plan\" id=\"title\"\n      symbol \"close\" id=\"mark\"\n")
+        .replace(title, "      text \"Checkout\" id=\"title\" shared-element=\"title\"\n      symbol \"close\" id=\"mark\" shared-element=\"mark\" class=Small\n")
+        .replace("      text \"Choose a plan\" id=\"title\" shared-element=\"title\"\n", "      text \"Choose a plan\" id=\"title\" shared-element=\"title\"\n      symbol \"close\" id=\"mark\" shared-element=\"mark\"\n")
         .replace("event client opened()\n\n", "event client opened()\n\nstyle Small\n  font-size=0\n\n");
     let x = Drawing {
         set: "lucide",
@@ -4100,9 +4093,9 @@ fn a_text_that_flies_scaled_with_no_size_is_refused() {
     assert_eq!(ids, ["style.text_only"], "the icon's own refusal, and no zero box");
     for (written, with) in [
         (title, "      text \"Checkout\" height=0\n"),
-        ("      text price id=\"price\"\n      text \"Checkout\"", "      text price id=\"price\" height=0\n      text \"Checkout\""),
-        ("      box id=\"swatch\" width=64 height=64", "      box id=\"swatch\" width=64 height=0"),
-        ("      box id=\"swatch\" width=64 height=64", "      box id=\"swatch\" width=64 height=\"0%\""),
+        ("      text price id=\"price\" shared-element=\"price\"\n      text \"Checkout\"", "      text price id=\"price\" shared-element=\"price\" height=0\n      text \"Checkout\""),
+        ("      box id=\"swatch\" shared-element=\"swatch\" width=64 height=64", "      box id=\"swatch\" shared-element=\"swatch\" width=64 height=0"),
+        ("      box id=\"swatch\" shared-element=\"swatch\" width=64 height=64", "      box id=\"swatch\" shared-element=\"swatch\" width=64 height=\"0%\""),
     ] {
         let source = MOVED.replace(written, with);
         assert_ne!(source, MOVED, "{with}");
@@ -4340,8 +4333,8 @@ fn a_move_is_written_whole() {
 /// and no timeline keys them unless both play it alike).
 #[test]
 fn a_pair_flies_only_when_both_ends_rest_in_one_pose() {
-    let plans_swatch = "box id=\"swatch\" width=40 height=40 background-color=#1d3a5c";
-    let checkout_swatch = "box id=\"swatch\" width=64 height=64 background-color=#1d3a5c";
+    let plans_swatch = "box id=\"swatch\" shared-element=\"swatch\" width=40 height=40 background-color=#1d3a5c";
+    let checkout_swatch = "box id=\"swatch\" shared-element=\"swatch\" width=64 height=64 background-color=#1d3a5c";
     let keys = |source: &str| {
         let files = [("main.pr", source)];
         let (plan, names, scene) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));

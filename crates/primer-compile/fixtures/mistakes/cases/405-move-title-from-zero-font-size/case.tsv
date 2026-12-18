@@ -1,1 +1,1 @@
-405	move-title-from-zero-font-size	main+done	CSS	The welcome page moves into place over the paywall with its title growing in from `font-size=0`, as a CSS keyframe grows a heading from nothing.	refused	move.zero_box	7:62	7:63
+405	move-title-from-zero-font-size	main+done	CSS	The welcome page moves into place over the paywall with its title growing in from `font-size=0`, as a CSS keyframe grows a heading from nothing.	refused	move.zero_box	7:85	7:86

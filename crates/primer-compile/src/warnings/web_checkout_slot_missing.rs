@@ -710,7 +710,7 @@ pub(super) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Wa
             Fill::Value(_) | Fill::Prop { .. } | Fill::Request { .. } => false,
         });
         let via_moveend = route
-            .moveend
+            .presentationend
             .is_some_and(|action| action_reaches_purchase(program, root, action, meter));
         if via_fill || via_moveend {
             warn_route(route_idx, "triggers `purchase(...)`");

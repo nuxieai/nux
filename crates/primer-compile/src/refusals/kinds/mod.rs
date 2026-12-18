@@ -269,6 +269,8 @@ mod placeholder_property;
 mod placeholder_unused;
 mod plan_no_instruction;
 mod presentation_place;
+mod presentation_timing_place;
+mod presentation_timing_value;
 mod preview_action;
 mod preview_attribute;
 mod preview_body;
@@ -786,6 +788,8 @@ pub mod public {
     pub use super::placeholder_unused::PLACEHOLDER_UNUSED;
     pub use super::plan_no_instruction::PLAN_NO_INSTRUCTION;
     pub use super::presentation_place::PRESENTATION_PLACE;
+    pub use super::presentation_timing_place::PRESENTATION_TIMING_PLACE;
+    pub use super::presentation_timing_value::PRESENTATION_TIMING_VALUE;
     pub use super::preview_action::PREVIEW_ACTION;
     pub use super::preview_attribute::PREVIEW_ATTRIBUTE;
     pub use super::preview_body::PREVIEW_BODY;
@@ -1304,6 +1308,8 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(placeholder_unused::ORDER), placeholder_unused::PLACEHOLDER_UNUSED),
     (Some(plan_no_instruction::ORDER), plan_no_instruction::PLAN_NO_INSTRUCTION),
     (Some(presentation_place::ORDER), presentation_place::PRESENTATION_PLACE),
+    (Some(presentation_timing_place::ORDER), presentation_timing_place::PRESENTATION_TIMING_PLACE),
+    (Some(presentation_timing_value::ORDER), presentation_timing_value::PRESENTATION_TIMING_VALUE),
     (None, preview_action::PREVIEW_ACTION),
     (None, preview_attribute::PREVIEW_ATTRIBUTE),
     (None, preview_body::PREVIEW_BODY),
@@ -1907,6 +1913,8 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/placeholder_unused.rs", placeholder_unused::PLACEHOLDER_UNUSED),
     ("src/refusals/kinds/plan_no_instruction.rs", plan_no_instruction::PLAN_NO_INSTRUCTION),
     ("src/refusals/kinds/presentation_place.rs", presentation_place::PRESENTATION_PLACE),
+    ("src/refusals/kinds/presentation_timing_place.rs", presentation_timing_place::PRESENTATION_TIMING_PLACE),
+    ("src/refusals/kinds/presentation_timing_value.rs", presentation_timing_value::PRESENTATION_TIMING_VALUE),
     ("src/refusals/kinds/preview_action.rs", preview_action::PREVIEW_ACTION),
     ("src/refusals/kinds/preview_attribute.rs", preview_attribute::PREVIEW_ATTRIBUTE),
     ("src/refusals/kinds/preview_body.rs", preview_body::PREVIEW_BODY),
@@ -2915,6 +2923,8 @@ const _: () = {
     let _: u32 = plan_no_instruction::ORDER;
     let _: u32 = presentation_place::ORDER;
     let _: &[&str] = presentation_place::WRITTEN;
+    let _: u32 = presentation_timing_place::ORDER;
+    let _: u32 = presentation_timing_value::ORDER;
     let _: &[&str] = preview_attribute::WRITTEN;
     let _: &[&str] = preview_other_file::WRITTEN;
     let _: bool = preview_place::READER;

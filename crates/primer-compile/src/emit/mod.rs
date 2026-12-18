@@ -3344,15 +3344,18 @@ impl<'p> Emit<'p> {
                 crate::checked::SwipeDecl::None => {
                     self.b.swipe(id, primer_plan::Swipe::None);
                 }
-                crate::checked::SwipeDecl::Control(control) => {
+                crate::checked::SwipeDecl::Control { id: control, mode } => {
                     self.names(&[control.as_str()]);
-                    self.b.swipe_control(id, control);
+                    self.b.swipe_control_with_mode(id, control, *mode);
                 }
             }
-            if let Some(moveend) = route.moveend
-                && let Ok(action) = self.root_action(moveend)
+            if let Some(presentationend) = route.presentationend
+                && let Ok(action) = self.root_action(presentationend)
             {
-                self.b.stack_route_moveend(id, action);
+                self.b.stack_route_presentationend(id, action);
+            }
+            if let Some(timing) = route.timing {
+                self.b.stack_route_timing(id, timing);
             }
             if Some(id) != self.stack_route_of(self.stack_routes.len()) {
                 let _ = self.fault("a route of the router written out of its place");
@@ -3403,7 +3406,7 @@ impl<'p> Emit<'p> {
         let mut shown = vec![false; program.components.len()]; // unmetered: one for each component declared
         let mut components = Vec::new();
         for route in self.m().each(&router.routes) {
-            if let crate::checked::SwipeDecl::Control(id) = &route.swipe {
+            if let crate::checked::SwipeDecl::Control { id, .. } = &route.swipe {
                 self.meter.charge(code::find(ids.len(), id.len()));
                 if ids.insert(id.as_str(), ()).is_none() {
                     named.push(id.as_str());
@@ -4420,6 +4423,7 @@ fn table_words(table: Table) -> &'static str {
         Table::Hearings => "its heard events",
         Table::Assets => "its drawn assets",
         Table::Transitions => "its component transitions",
+        Table::SharedElements => "its shared elements",
     }
 }
 
@@ -4490,7 +4494,7 @@ fn covered(program: &Checked) {
             recording: _, // omitted from the shipped plan; emitted beside it (`recording::emit_recordings`)
         } = component;
         if let Some(crate::checked::RouterDecl { span: _, name: _, state: _, routes, notfound: _ }) = router { // `root_values`, the router's slot; `stack_rows`, the `notfound` row
-            for crate::checked::StackRouteDecl { span: _, name: _, path: _, params: _, component: _, presentation: _, presentation_at: _, detents: _, swipe: _, moveend: _, fills: _, surface: _, parent: _, parent_fills: _ } in routes {} // unmetered: as above; `stack_rows`, `fills`, the parent and its fills in `stack_rows`
+            for crate::checked::StackRouteDecl { span: _, name: _, path: _, params: _, component: _, presentation: _, presentation_at: _, detents: _, swipe: _, presentationend: _, timing: _, fills: _, surface: _, parent: _, parent_fills: _ } in routes {} // unmetered: as above; `stack_rows`, `fills`, the parent and its fills in `stack_rows`
         }
         for FieldDecl { span: _, name: _, ty: _, label: _, rules: _ } in props {} // unmetered: as above; `other_components`, and a prop carries no rule
         for StateDecl { span: _, name: _, ty: _, value: _, persist: _ } in states {} // unmetered: as above; slots and own slots, a root slot marked saved
@@ -4576,6 +4580,7 @@ fn covered_node(node: &ViewNode) {
             name: _,       // where a refusal of it is written
             component: _,  // the arm's component (`view::filled`) and the host's artboard (`scene::drawn_use`)
             id: _,         // the host's name (`scene::drawn_use`), and the object's when it has one (`view::used`)
+            shared_element: _, // dynamic or static shared-element flight key (`view::used`, `scene::drawn_use`)
             fills: _,      // the arm's fills (`view::filled`)
             attributes: _, // the host's item record (`scene::drawn_use`), or a binding of the use's object (`view::placement_binding`)
             scheme: _,     // inherited `color-scheme` passed to the child (`view::inherited_dark_fill`)
@@ -4619,6 +4624,7 @@ fn covered_element(element: &ElementDecl) {
         span: _,
         tag: _, // the Rive file's: the plan names no tag
         id: _,  // the object's name
+        shared_element: _, // dynamic or static shared-element flight key
         content,
         attributes,
         class: _,    // where a refusal of what the style gives points (`view::row_flex`, `view::scroll_refusals`)

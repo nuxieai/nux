@@ -91,6 +91,7 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
         hearings,
         assets,
         transitions,
+        shared_elements,
         strings,
         code,
         data,
@@ -171,6 +172,7 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
     w.list("hearings", hearings, MOST_ROWS, scene::write_hearing)?;
     w.list("assets", assets, MOST_ROWS, scene::write_asset)?;
     w.list("transitions", transitions, MOST_ROWS, scene::write_transition)?;
+    w.list("shared_elements", shared_elements, MOST_ROWS, scene::write_shared_element)?;
     w.list("strings", strings, MOST_ROWS, |w, text| w.text("string", text, MAX_VALUE_SIZE))?;
     w.list("code", code, MOST_ROWS, |w, each| {
         instr::write_instr(w, each);
@@ -252,6 +254,7 @@ pub(super) fn read_plan(r: &mut R<'_>) -> Result<Tables, BytesError> {
     let hearings = r.list("hearings", MOST_ROWS, scene::HEARING_BYTES, scene::read_hearing)?;
     let assets = r.list("assets", MOST_ROWS, scene::ASSET_BYTES, scene::read_asset)?;
     let transitions = r.list("transitions", MOST_ROWS, scene::TRANSITION_BYTES, scene::read_transition)?;
+    let shared_elements = r.list("shared_elements", MOST_ROWS, scene::SHARED_ELEMENT_BYTES, scene::read_shared_element)?;
     let strings = r.list("strings", MOST_ROWS, TEXT_BYTES, |r| r.text("string", MAX_VALUE_SIZE))?;
     let code = r.list("code", MOST_ROWS, instr::INSTR_BYTES, instr::read_instr)?;
     let data = r.list("data", MOST_ROWS, value::VALUE_BYTES, value::read)?;
@@ -329,6 +332,7 @@ pub(super) fn read_plan(r: &mut R<'_>) -> Result<Tables, BytesError> {
         hearings,
         assets,
         transitions,
+        shared_elements,
         strings,
         code,
         data,

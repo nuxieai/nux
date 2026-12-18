@@ -4,6 +4,6 @@ component Done
 
   view
     column
-      text "Welcome to Stillwater Pro." id="title" font-size=0
+      text "Welcome to Stillwater Pro." id="title" shared-element="title" font-size=0
       button id="close" press=close
         text "Start listening"

@@ -44,7 +44,7 @@ component Shop
     "      if e.name == \"plans\"
         Plans(choose=show_checkout)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=step_back)  presentation=\"move\"
+        Checkout(close=step_back)  presentation=\"custom\"
 
 component Plans
   props
@@ -124,24 +124,27 @@ component Checkout
 
 pub(crate) const KIND: Kind = Kind {
     id: "move.nothing_flies",
-    rule: "A `move` row flies each element its component and the page beneath both name with the same `id`. A component none of whose elements can fly fades in, as a `fade` row shows it.",
-    fix: "Write `\"fade\"`, or give an element of the component and one of the page beneath the same `id`.",
-    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "\"move\"", nth: 0 }, assets: &[] },
+    rule: "A `custom` row flies elements sharing `shared-element=` or runs `animation-timeline=\"-primer-presentation\"` choreography. A `custom` component with neither fades in, as a `fade` row shows it.",
+    fix: "Write `\"fade\"`, or add `shared-element=` or `animation-timeline=\"-primer-presentation\"`.",
+    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "\"custom\"", nth: 0 }, assets: &[] },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 
-/// Each component a `move` row presents whose steps all fly nothing,
-/// warned at the first row that presents it with `move`.
+/// Each component a `custom` row presents that declares neither any
+/// `shared-element=` (static or dynamic) nor any `-primer-presentation`
+/// timeline, warned at the first row that presents it with `custom`.
 pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Warned> {
     let Some(root) = program.components.get(program.root.0) else { return Vec::new() };
     let Some(router) = &root.router else { return Vec::new() };
     let found = moves::of(program, meter);
     let mut warned = Vec::new();
     for upper in meter.each(&found.upper) {
-        if meter.each(&upper.steps).any(|over| !over.pairs.is_empty()) {
+        if meter.each(&upper.steps).any(|over| !over.pairs.is_empty())
+            || moves::has_custom_motion(program, upper.component, meter)
+        {
             continue;
         }
-        let row = meter.each(&router.routes).find(|route| route.component == upper.component && route.presentation == Presentation::Move);
+        let row = meter.each(&router.routes).find(|route| route.component == upper.component && route.presentation == Presentation::Custom);
         let Some(at) = row.and_then(|route| route.presentation_at) else { continue };
         let Some(name) = program.components.get(upper.component.0).map(|decl| decl.name.text.as_str()) else { continue };
         // The ids it could share: each the components beneath it name.
@@ -162,14 +165,14 @@ pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Wa
             Cow::Borrowed(KIND.fix)
         } else {
             let named: Vec<String> = meter.each(&ids).map(|id| format!("`{id}`")).collect();
-            // unmetered: charged above, one for each id
-            Cow::Owned(format!("Write `\"fade\"`, or give an element of `{name}` the `id` of one of the page beneath: {}.", named.join(", ")))
+            // unmetered: charged above, one for each key
+            Cow::Owned(format!("Write `\"fade\"`, or give an element of `{name}` the `shared-element=` of one of the page beneath: {}.", named.join(", ")))
         };
         warned.push(Warned {
             file: root.file.0,
             at,
             kind: KIND,
-            message: format!("`{name}` arrives with `move`, but none of its elements has an `id` that can fly, so nothing flies and it fades in."),
+            message: format!("`{name}` arrives with `custom`, but none of its elements has a `shared-element=` that can fly, so nothing flies and it fades in."),
             fix,
             write: Some(Edit { at, text: "\"fade\"".to_string() }),
             also: Vec::new(),

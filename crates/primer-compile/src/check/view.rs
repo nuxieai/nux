@@ -153,6 +153,7 @@ impl<'a> Checker<'a> {
         self.uses_itself();
         self.check_canvas_component_motions();
         self.check_exit_placements();
+        self.check_presentation_timelines();
         self.check_slot_uses();
         self.check_host_element_ids();
         self.check_recordings();
@@ -448,13 +449,121 @@ impl<'a> Checker<'a> {
         }
         for (file, at, tag) in self.meter.each(bad) {
             let message = format!(
-                "`{}=` is on a `{tag}` that cannot leave: put it on an element inside an `{}`, `{}` or `{}`, or at the root of a used component",
+                "`{}=` is on a `{tag}` that cannot leave: put it on an element inside an `{}`, `{}` or `{}`, or at the root of a used non-route component; for route enter/exit choreography use `{}=\"{}\"`",
                 words::EXIT_ANIMATION,
                 words::IF,
                 words::MATCH,
                 words::FOR,
+                words::ANIMATION_TIMELINE,
+                words::PRESENTATION_TIMELINE,
             );
             self.refuse(file, at, ids::EXIT_ANIMATION_PLACE, message, ids::EXIT_ANIMATION_PLACE.remedy());
+        }
+    }
+
+    /// Refuses `animation-timeline="-primer-presentation"` on elements inside
+    /// components not reachable from any route presented as `"custom"` or `"fade"`.
+    fn check_presentation_timelines(&mut self) {
+        self.meter.charge(self.components.len());
+        let mut reachable = vec![false; self.components.len()]; // unmetered: charged above
+        let mut worklist: Vec<usize> = Vec::new();
+        if let Some(table) = self.table.as_ref() {
+            for row in self.meter.each(table.rows.iter().flatten()) {
+                if matches!(row.presentation, crate::checked::Presentation::Custom | crate::checked::Presentation::Fade)
+                    && let Some(slot) = reachable.get_mut(row.component)
+                    && !*slot
+                {
+                    *slot = true;
+                    worklist.push(row.component);
+                }
+            }
+        }
+        while let Some(comp) = worklist.pop() {
+            self.meter.charge(1);
+            for &(holder, ref edge) in self.meter.each(&self.uses) {
+                if holder == comp
+                    && let Some(slot) = reachable.get_mut(edge.to)
+                    && !*slot
+                {
+                    *slot = true;
+                    worklist.push(edge.to);
+                }
+            }
+        }
+        let mut bad: Vec<(usize, Span)> = Vec::new();
+        for (index, info) in self.meter.each(self.components.iter().enumerate()) {
+            if reachable.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            self.collect_presentation_timelines_in(info.file, &info.view, &mut bad);
+        }
+        for (file, at) in self.meter.each(bad) {
+            let message = format!(
+                "`{}=\"{}\"` can only be used inside a route presented with `{}=\"{}\"` or `\"{}\"` (or a component used by one)",
+                words::ANIMATION_TIMELINE,
+                words::PRESENTATION_TIMELINE,
+                words::PRESENTATION,
+                words::CUSTOM,
+                words::FADE,
+            );
+            self.refuse(file, at, ids::ANIMATION_TIMELINE_UNKNOWN, message, ids::ANIMATION_TIMELINE_UNKNOWN.remedy());
+        }
+    }
+
+    fn collect_presentation_timelines_in(&self, file: usize, nodes: &[ViewNode], bad: &mut Vec<(usize, Span)>) {
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Element(el) => {
+                    if let Some(anim) = &el.animation
+                        && let Some(follow) = &anim.follow
+                        && follow.axis == crate::checked::FollowAxis::Presentation
+                    {
+                        bad.push((file, follow.span));
+                    }
+                    if let Some(svg) = &el.svg {
+                        self.collect_presentation_timelines_in_parts(file, &svg.parts, bad);
+                    }
+                    self.collect_presentation_timelines_in(file, &el.children, bad);
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.collect_presentation_timelines_in(file, core::slice::from_ref(then.as_ref()), bad);
+                    if let Some(other) = otherwise {
+                        self.collect_presentation_timelines_in(file, core::slice::from_ref(other.as_ref()), bad);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.collect_presentation_timelines_in(file, core::slice::from_ref(&case.shows), bad);
+                    }
+                }
+                ViewNode::Use(used) => {
+                    if !used.children.is_empty() {
+                        self.collect_presentation_timelines_in(file, &used.children, bad);
+                    }
+                }
+                ViewNode::For(rows) => {
+                    if rows.inline {
+                        self.collect_presentation_timelines_in(file, &rows.body, bad);
+                    } else if !rows.row.children.is_empty() {
+                        self.collect_presentation_timelines_in(file, &rows.row.children, bad);
+                    }
+                }
+                ViewNode::Children { .. } => {}
+            }
+        }
+    }
+
+    fn collect_presentation_timelines_in_parts(&self, file: usize, parts: &[crate::checked::ElementDecl], bad: &mut Vec<(usize, Span)>) {
+        for part in self.meter.each(parts) {
+            if let Some(anim) = &part.animation
+                && let Some(follow) = &anim.follow
+                && follow.axis == crate::checked::FollowAxis::Presentation
+            {
+                bad.push((file, follow.span));
+            }
+            if let Some(drawn) = &part.part {
+                self.collect_presentation_timelines_in_parts(file, &drawn.parts, bad);
+            }
         }
     }
 
@@ -1878,6 +1987,7 @@ impl<'a> Checker<'a> {
             None => None,
         };
         let mut id = None;
+        let mut shared_element = None;
         let mut press = None;
         let mut swiperight = None;
         let mut swipeleft = None;
@@ -1948,6 +2058,8 @@ impl<'a> Checker<'a> {
             }
             if name == words::ID {
                 id = self.element_id(file, &attribute.value, named);
+            } else if name == words::SHARED_ELEMENT {
+                shared_element = Some(self.label(component, &attribute.value));
             } else if svg && (name == words::VIEW_BOX || name == words::PRESERVE_ASPECT_RATIO || name == "x" || name == "y" || name == "transform" || (name != words::COLOR_PROPERTY && words::SVG_PAINT.contains(&name))) { // unmetered: a fixed list of words
                 drawn_attributes.push(attribute);
             } else if name == words::PRESS && (input || toggle || slider || select || option || progress) {
@@ -3061,6 +3173,7 @@ impl<'a> Checker<'a> {
             span: element.span,
             tag: element.tag.clone(),
             id,
+            shared_element,
             content,
             attributes,
             class: class_at,
@@ -6204,6 +6317,7 @@ impl<'a> Checker<'a> {
         let mut props = Vec::new();
         let mut given: HashMap<&'a str, ()> = HashMap::new();
         let mut id = None;
+        let mut shared_element = None;
         let mut scheme = None;
         let mut attributes = Vec::new();
         for (written_name, value, span) in self.meter.each(written) {
@@ -6212,6 +6326,7 @@ impl<'a> Checker<'a> {
                 let prop = matches!(self.components.get(used).and_then(|info| info.members.get(text)), Some(Member::Prop(_)));
                 !prop
                     && (text == words::ID
+                        || text == words::SHARED_ELEMENT
                         || words::USE_PLACEMENT.contains(&text)
                         || words::attribute_word(text)
                         || (self.table.is_some() && super::router::ROW_WORDS.contains(&text))) // unmetered: fixed lists of words
@@ -6223,14 +6338,15 @@ impl<'a> Checker<'a> {
             if given.insert(text, ()).is_some() {
                 let message = format!("`{text}` is given twice on this use of `{}`", name.text);
                 self.refuse(file, attribute.span, ids::ATTRIBUTE_TWICE, message, ids::ATTRIBUTE_TWICE.remedy());
-            } else if self.table.is_some() && super::router::ROW_WORDS.contains(&text) { // unmetered: three words
+            } else if self.table.is_some() && super::router::ROW_WORDS.contains(&text) { // unmetered: five words
                 match self.row_words.as_mut() {
                     Some(row) => {
                         let written = Some((attribute, value, span));
                         match text {
                             words::PRESENTATION => row.presentation = written,
                             words::DETENT => row.detent = written,
-                            words::MOVEEND => row.moveend = written,
+                            words::PRESENTATION_TIMING => row.presentation_timing = written,
+                            words::PRESENTATIONEND => row.presentationend = written,
                             _ => row.swipe = written,
                         }
                     }
@@ -6241,6 +6357,14 @@ impl<'a> Checker<'a> {
                     self.use_needs_one_root(file, attribute.span, &name.text, text);
                 } else {
                     id = self.element_id(file, value, named);
+                }
+            } else if text == words::SHARED_ELEMENT {
+                if self.row_words.is_some() {
+                    self.use_attribute(file, used, attribute);
+                } else if !incomplete && !one_root {
+                    self.use_needs_one_root(file, attribute.span, &name.text, text);
+                } else {
+                    shared_element = Some(self.label(parent, value));
                 }
             } else if text == words::COLOR_SCHEME {
                 scheme = self.color_scheme_in(Site::Component(parent), file, value);
@@ -6280,6 +6404,7 @@ impl<'a> Checker<'a> {
             name: name.clone(),
             component: ComponentId(used),
             id,
+            shared_element,
             fills,
             attributes,
             scheme,
@@ -6417,7 +6542,9 @@ impl<'a> Checker<'a> {
         let ((list, item_ty), key) = (checked?, key??);
         // The names, copied once.
         self.meter.charge(item.text.len().saturating_add(index.map_or(0, |index| index.text.len())));
-        if body.len() == 1 && checked_body.len() == 1 && matches!(checked_body.first(), Some(ViewNode::Use(_)))
+        if body.len() == 1
+            && checked_body.len() == 1
+            && matches!(checked_body.first(), Some(ViewNode::Use(u)) if u.shared_element.is_none())
             && let Some(ViewNode::Use(used)) = checked_body.pop()
         {
             return Some(ForDecl { span, name: item.clone(), index: index.cloned(), list, item: item_ty, key, row: used, body: Vec::new(), inline: false });
@@ -6427,6 +6554,7 @@ impl<'a> Checker<'a> {
             name: item.clone(),
             component: ComponentId(component),
             id: None,
+            shared_element: None,
             fills: Vec::new(),
             attributes: Vec::new(),
             scheme: None,

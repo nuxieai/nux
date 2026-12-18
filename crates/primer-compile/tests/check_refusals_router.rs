@@ -141,22 +141,21 @@ fn a_fade_or_none_row_is_drawn_inside_the_page_beneath_it() {
     let clean_cases = [
         swipe_rows(goal, "        Terms(close=close)  presentation=\"fade\"", ""),
         swipe_rows(goal, "        Terms(close=close)  presentation=\"none\"", ""),
-        swipe_rows(goal, "        Terms(close=close)  presentation=\"move\"", ""),
+        swipe_rows(goal, "        Terms(close=close)  presentation=\"custom\"", ""),
+        swipe_rows(goal, "        Terms(close=close)  presentation=\"fade\" swipe=\"done\"", ""),
+        swipe_rows(goal, "        Terms(close=close)  presentation=\"custom\" swipe=\"done\"", ""),
+        swipe_rows(goal, "        Terms(close=close)  presentation=\"custom\" swipe=\"done down\"", ""),
         swipe_rows("        Page(title=\"Goal\", next=offer)  presentation=\"fade\"", "        Terms(close=close)", ""),
         swipe_rows("        Page(title=\"Goal\", next=offer)  presentation=\"none\"", "        Terms(close=close)", ""),
     ];
     for source in &clean_cases {
         assert!(check(&[("main.pr", source)], "main").is_ok(), "{source}\n{:#?}", refusals_of(&[("main.pr", source)]));
     }
-    let swiped = swipe_rows(goal, "        Terms(close=close)  presentation=\"fade\" swipe=\"done\"", "");
-    refused(&swiped, "swipe.place", "swipe=\"done\"");
     let swiped_none = swipe_rows(goal, "        Terms(close=close)  presentation=\"none\" swipe=none", "");
     refused(&swiped_none, "swipe.place", "swipe=none");
     let rested = swipe_rows(goal, "        Terms(close=close)  presentation=\"none\" detent=\"medium\"", "");
     refused(&rested, "detent.place", "detent=\"medium\"");
-    let moved = swipe_rows(goal, "        Terms(close=close)  presentation=\"move\" swipe=\"done\"", "");
-    refused(&moved, "swipe.place", "swipe=\"done\"");
-    let moved_rested = swipe_rows(goal, "        Terms(close=close)  presentation=\"move\" detent=\"medium\"", "");
+    let moved_rested = swipe_rows(goal, "        Terms(close=close)  presentation=\"custom\" detent=\"medium\"", "");
     refused(&moved_rested, "detent.place", "detent=\"medium\"");
 }
 
@@ -204,7 +203,7 @@ fn a_row_takes_its_words_in_quotes() {
     let named = with("presentation=sheet swipe=\"close\"").replacen("  action close\n", "  state sheet = true\n\n  action close\n", 1);
     let found = refusals_of(&[("main.pr", &named)]);
     assert_eq!(found.iter().map(|refusal| (refusal.id, refusal.write.is_some())).collect::<Vec<_>>(), [("type.mismatch", false)], "{found:#?}");
-    let says = "`presentation` takes one of \"push\", \"sheet\", \"cover\", \"fade\", \"none\" and \"move\", and `sheet` is the state `sheet`, a `boolean`";
+    let says = "`presentation` takes one of \"push\", \"sheet\", \"cover\", \"fade\", \"none\" and \"custom\", and `sheet` is the state `sheet`, a `boolean`";
     assert_eq!((found[0].message.as_str(), found[0].fix.as_str()), (says, "To give the word, quote it: `presentation=\"sheet\"`."), "{found:#?}");
 }
 

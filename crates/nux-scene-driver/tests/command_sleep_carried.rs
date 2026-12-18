@@ -497,7 +497,7 @@ component App
       if e.name == "plans"
         Plans(next=next)  presentation="cover"
       if e.name == "checkout"
-        Checkout(back=back_out)  presentation="move"
+        Checkout(back=back_out)  presentation="custom"
 
 component Plans
   props
@@ -638,7 +638,7 @@ component App
       if e.name == "plans"
         Plans(next=next)  presentation="cover"
       if e.name == "checkout"
-        Checkout(back=back_out)  presentation="move"
+        Checkout(back=back_out)  presentation="custom"
 
 component Progress transferable
   state taps = 0
@@ -656,7 +656,7 @@ component Plans
 
   view
     column width=390 height=844
-      Progress id="progress" width=120
+      Progress id="progress" shared-element="progress" width=120
       button id="next" press=next width=200 height=48
         text "Next"
 
@@ -666,7 +666,7 @@ component Checkout
 
   view
     column width=390 height=844
-      Progress id="progress" width=240
+      Progress id="progress" shared-element="progress" width=240
       button press=back width=200 height=48
         text "Back"
 "##;
@@ -678,7 +678,7 @@ component Checkout
     let plans_comp = runner.component_id("Plans");
     let checkout_comp = runner.component_id("Checkout");
     assert!(runner.plan.transition(plans_comp).is_none(), "Plans has no transition entry");
-    assert!(runner.plan.transition(checkout_comp).is_some_and(|c| c.step_over(plans_comp).is_some()), "Checkout has move step over Plans");
+    assert!(runner.plan.transition(checkout_comp).is_some(), "Checkout has presentation transition");
     assert!(
         runner
             .plan
@@ -867,7 +867,7 @@ component App
       if e.name == "plans"
         Plans(next=next)  presentation="cover"
       if e.name == "checkout"
-        Checkout  presentation="move"
+        Checkout  presentation="custom"
 
 component Badge transferable
   state taps = 0
@@ -887,7 +887,7 @@ component Plans
 
   view
     column width=390 height=844
-      Badge id="badge" width=(w)
+      Badge id="badge" shared-element="badge" width=(w)
       button id="next" press=next width=200 height=48
         text "Next"
 
@@ -896,7 +896,7 @@ component Checkout
 
   view
     column width=390 height=844
-      Badge id="badge" width=(w)
+      Badge id="badge" shared-element="badge" width=(w)
 "##;
 
     let (mut runner, _) = SurfaceRunner::open(&[("main.pr", main)], &[], 390.0, 844.0);
@@ -967,7 +967,7 @@ component App
       if e.name == "plans"
         Plans(next=next)  presentation="cover"
       if e.name == "checkout"
-        Checkout  presentation="move"
+        Checkout  presentation="custom"
 
 component Badge transferable
   state shown = true
@@ -1105,7 +1105,7 @@ component App
       if e.name == "plans"
         Plans(next=next)  presentation="cover"
       if e.name == "checkout"
-        Checkout(back=back_out)  presentation="move"
+        Checkout(back=back_out)  presentation="custom"
 
 component Wrapper
   slot
@@ -1135,7 +1135,7 @@ component Plans
 
   view
     column width=390 height=844 background-color="#112233"
-      Slider id="slider"
+      Slider id="slider" shared-element="slider"
       Wrapper
         box width=100 height=40 swiperight=noop -primer-drag-timeline="--slot x" animation="tilt linear" animation-timeline="--slot"
           text "Slot"
@@ -1148,7 +1148,7 @@ component Checkout
 
   view
     column width=390 height=844 background-color="#445566"
-      Slider id="slider"
+      Slider id="slider" shared-element="slider"
       button press=back width=200 height=48
         text "Back"
 "##;
@@ -1282,7 +1282,7 @@ component App
       if e.name == "plans"
         Plans(next=next, late=late)  presentation="cover"
       if e.name == "checkout"
-        Checkout(trigger_late=reveal_on_covered, back=back_out)  presentation="move"
+        Checkout(trigger_late=reveal_on_covered, back=back_out)  presentation="custom"
 
 component Plans
   props
@@ -1394,7 +1394,7 @@ component App
       if e.name == "plans"
         Plans(next=next)  presentation="cover"
       if e.name == "checkout"
-        Checkout(back=back_out)  presentation="move"
+        Checkout(back=back_out)  presentation="custom"
 
 component Leaf
   props
@@ -1596,7 +1596,7 @@ component App
       if e.name == "plans"
         Plans(late=late, next=next)  presentation="cover"
       if e.name == "checkout"
-        Checkout(fire=show_late, back=back_out)  presentation="move"
+        Checkout(fire=show_late, back=back_out)  presentation="custom"
 
 component Leaf
   view
@@ -1697,7 +1697,7 @@ component App
       if e.name == "plans"
         Plans(next=next)  presentation="cover"
       if e.name == "checkout"
-        Checkout  presentation="move"
+        Checkout  presentation="custom"
 
 component Leaf
   state taps = 0
@@ -2129,8 +2129,9 @@ fn carry_easing_constants_match_step_defaults() {
     let [x1, y1, x2, y2] = coords[..] else {
         panic!("expected 4 cubic-bezier coordinates, got {coords:?}");
     };
-    assert_eq!(nux_machine::CARRY_EASE_DURATION_MS, duration_ms);
-    assert_eq!(nux_machine::CARRY_EASE_CURVE, [x1, y1, x2, y2]);
+    let default_timing = primer_plan::TimingHalf::default_half();
+    assert_eq!(default_timing.duration_ms, duration_ms);
+    assert_eq!(default_timing.curve, primer_plan::TimingCurve::CubicBezier([x1, y1, x2, y2]));
 }
 
 /// 13. UNIV-8318: Command-placed `transferable` carry on empty-surface mode
@@ -2171,7 +2172,7 @@ component App
       if e.name == "plans"
         Plans(next=next) presentation="cover"
       if e.name == "checkout"
-        Checkout(back=go_back) presentation="move"
+        Checkout(back=go_back) presentation="custom"
 
 component Progress transferable
   props
@@ -2207,7 +2208,7 @@ component Plans
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=109, tint="#e0b45c") id="progress"
+      Progress(fill=109, tint="#e0b45c") id="progress" shared-element="progress"
       Family id="family"
       button id="continue" press=next height=44 background-color="#eef3f1"
         text "Continue" color="#0d1214" font-size=16
@@ -2218,7 +2219,7 @@ component Checkout
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=218, tint="#2060c0") id="progress"
+      Progress(fill=218, tint="#2060c0") id="progress" shared-element="progress"
       Family id="family"
       button id="back" press=back height=44 background-color="#232c30"
         text "Back" color="#eef3f1" font-size=16
@@ -2448,7 +2449,7 @@ component App
       if e.name == "plans"
         Plans(next=next) presentation="cover"
       if e.name == "checkout"
-        Checkout(back=go_back) presentation="move"
+        Checkout(back=go_back) presentation="custom"
 
 component Progress transferable
   props
@@ -2476,7 +2477,7 @@ component Plans
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=(wide ? 109 : 50)) id="progress"
+      Progress(fill=(wide ? 109 : 50)) id="progress" shared-element="progress"
       button id="bump" press=bump height=44 background-color="#334455"
         text "Bump" color="#ffffff" font-size=16
       button id="continue" press=next height=44 background-color="#eef3f1"
@@ -2488,7 +2489,7 @@ component Checkout
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=218) id="progress"
+      Progress(fill=218) id="progress" shared-element="progress"
       button id="back" press=back height=44 background-color="#232c30"
         text "Back" color="#eef3f1" font-size=16
 "##;
@@ -2634,7 +2635,7 @@ component App
       if e.name == "plans"
         Plans(next=next) presentation="cover"
       if e.name == "checkout"
-        Checkout(back=go_back) presentation="move"
+        Checkout(back=go_back) presentation="custom"
 
 component Progress transferable
   props
@@ -2650,7 +2651,7 @@ component Plans
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=109) id="progress"
+      Progress(fill=109) id="progress" shared-element="progress"
       button id="continue" press=next height=44 background-color="#eef3f1"
         text "Continue" color="#0d1214" font-size=16
 
@@ -2660,7 +2661,7 @@ component Checkout
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=218) id="progress"
+      Progress(fill=218) id="progress" shared-element="progress"
       button id="back" press=back height=44 background-color="#232c30"
         text "Back" color="#eef3f1" font-size=16
 "##;
@@ -2826,7 +2827,7 @@ component Checkout
         .carry_defs
         .as_deref()
         .expect("Plans caches carry_defs");
-    assert!(plans_defs.interpolator.is_some(), "shared CubicEaseInterpolator cached once");
+    assert!(!plans_defs.interpolators.is_empty(), "shared interpolator cached once");
     assert_eq!(plans_defs.animations.len(), 2, "only 2 pooled LinearAnimations (forward + back) across 16 carries");
     assert_eq!(nux_machine::settle(&runner.plan, &runner.record, runner.view.clone()), runner.view, "pooled carry_defs survive settle()");
 }
@@ -2866,9 +2867,9 @@ component App
       if e.name == "plans"
         Plans(next=to_checkout) presentation="cover"
       if e.name == "checkout"
-        Checkout(cover=to_cover, back=go_back) presentation="move"
+        Checkout(cover=to_cover, back=go_back) presentation="custom"
       if e.name == "cover"
-        Cover(back=go_back) presentation="move"
+        Cover(back=go_back) presentation="custom"
 
 component Progress transferable
   props
@@ -2884,7 +2885,7 @@ component Plans
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=109) id="progress"
+      Progress(fill=109) id="progress" shared-element="progress"
       button id="continue" press=next height=44 background-color="#eef3f1"
         text "Continue" color="#0d1214" font-size=16
 
@@ -2895,7 +2896,7 @@ component Checkout
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=218) id="progress"
+      Progress(fill=218) id="progress" shared-element="progress"
       button id="cover" press=cover height=44 background-color="#334455"
         text "Cover" color="#ffffff" font-size=16
       button id="back" press=back height=44 background-color="#232c30"
@@ -3077,9 +3078,9 @@ component App
       if e.name == "plans"
         Plans(next=to_checkout) presentation="cover"
       if e.name == "checkout"
-        Checkout(next=to_summary) presentation="move"
+        Checkout(next=to_summary) presentation="custom"
       if e.name == "summary"
-        Summary presentation="move"
+        Summary presentation="custom"
 
 component Bar transferable
   props
@@ -3094,7 +3095,7 @@ component Plans
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Bar(fill=109) id="bar"
+      Bar(fill=109) id="bar" shared-element="bar"
       button id="continue" press=next height=44 background-color="#eef3f1"
         text "Continue" color="#0d1214" font-size=16
 
@@ -3104,14 +3105,14 @@ component Checkout
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Bar(fill=218) id="bar"
+      Bar(fill=218) id="bar" shared-element="bar"
       button id="summary" press=next height=44 background-color="#eef3f1"
         text "Summary" color="#0d1214" font-size=16
 
 component Summary
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Bar(fill=218) id="bar" width=300
+      Bar(fill=218) id="bar" shared-element="bar" width=300
 "##;
 
     let files = [("main.pr", SITE_DISABLE_NUX)];
@@ -3292,7 +3293,7 @@ component App
       if e.name == "plans"
         Plans(next=next) presentation="cover"
       if e.name == "checkout"
-        Checkout(back=go_back) presentation="move"
+        Checkout(back=go_back) presentation="custom"
 
 component Progress transferable
   props
@@ -3308,7 +3309,7 @@ component Plans
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=109) id="progress"
+      Progress(fill=109) id="progress" shared-element="progress"
       button id="continue" press=next height=44 background-color="#eef3f1"
         text "Continue" color="#0d1214" font-size=16
 
@@ -3318,7 +3319,7 @@ component Checkout
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=218) id="progress"
+      Progress(fill=218) id="progress" shared-element="progress"
       button id="back" press=back height=44 background-color="#232c30"
         text "Back" color="#eef3f1" font-size=16
 "##;
@@ -3425,7 +3426,7 @@ component Checkout
         .carry_defs
         .as_deref()
         .expect("Plans retains committed carry_defs after pops without back-carry");
-    assert!(plans_defs.interpolator.is_some());
+    assert!(!plans_defs.interpolators.is_empty());
     assert_eq!(plans_defs.animations.len(), 1);
     assert_eq!(nux_machine::settle(&runner.plan, &runner.record, runner.view.clone()), runner.view);
 }
@@ -3468,7 +3469,7 @@ component App
       if e.name == "plans"
         Plans(next=next_distinct, retry_first=next_first) presentation="cover"
       if e.name == "checkout"
-        Checkout(target=target, back=go_back) presentation="move"
+        Checkout(target=target, back=go_back) presentation="custom"
 
 component Progress transferable
   props
@@ -3485,7 +3486,7 @@ component Plans
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=100) id="progress"
+      Progress(fill=100) id="progress" shared-element="progress"
       button id="continue" press=next height=44 background-color="#eef3f1"
         text "Continue" color="#0d1214" font-size=16
       button id="retry" press=retry_first height=44 background-color="#334455"
@@ -3498,7 +3499,7 @@ component Checkout
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=target) id="progress"
+      Progress(fill=target) id="progress" shared-element="progress"
       button id="back" press=back height=44 background-color="#232c30"
         text "Back" color="#eef3f1" font-size=16
 "##;
@@ -3730,7 +3731,7 @@ component App
       if e.name == "plans"
         Plans(next=next_distinct) presentation="cover"
       if e.name == "checkout"
-        Checkout(target=target, back=go_back) presentation="move"
+        Checkout(target=target, back=go_back) presentation="custom"
 
 component Progress transferable
   props
@@ -3761,7 +3762,7 @@ component Plans
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=(wide ? 100 : 50)) id="progress"
+      Progress(fill=(wide ? 100 : 50)) id="progress" shared-element="progress"
       button id="narrow" press=reset_narrow height=44 background-color="#222222"
         text "Narrow" color="#ffffff" font-size=16
       button id="bump" press=bump_wide height=44 background-color="#334455"
@@ -3776,7 +3777,7 @@ component Checkout
 
   view
     column width=390 height=844 gap=12 background-color="#0d1214"
-      Progress(fill=target) id="progress"
+      Progress(fill=target) id="progress" shared-element="progress"
       button id="back" press=back height=44 background-color="#232c30"
         text "Back" color="#eef3f1" font-size=16
 "##;

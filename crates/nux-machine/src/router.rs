@@ -490,7 +490,8 @@ pub(crate) fn closes(t: &Tables, route: StackRouteId) -> bool {
     t.stack_routes.get(route.index()).is_some_and(|row| {
         matches!(
             (row.presentation, row.swipe),
-            (Presentation::Sheet, Swipe::Control(_)) | (Presentation::Push, Swipe::Unsaid | Swipe::Control(_))
+            (Presentation::Sheet | Presentation::Custom | Presentation::Fade, Swipe::Control { .. })
+                | (Presentation::Push, Swipe::Unsaid | Swipe::Control { .. })
         )
     })
 }

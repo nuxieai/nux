@@ -64,7 +64,7 @@ component Shop
             "      if e.name == \"plans\"
         Plans(choose=show_checkout)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=step_back)  presentation=\"move\"
+        Checkout(close=step_back)  presentation=\"custom\"
 
 component Plans
   props
@@ -72,7 +72,7 @@ component Plans
 
   view
     column
-      Progress id=\"progress\"
+      Progress shared-element=\"progress\"
       button press=choose
         text \"Yearly\"
 
@@ -82,7 +82,7 @@ component Checkout
 
   view
     column
-      row id=\"progress\"
+      row shared-element=\"progress\"
         text \"Step 2 of 2\"
       button press=close
         text \"Back\"
@@ -127,8 +127,8 @@ component Progress
 
 pub(crate) const KIND: Kind = Kind {
     id: "move.transfer_breaks",
-    rule: "A `transferable` component is carried as one living instance only between two uses of it with the same `id`, each outside every other element that flies. Paired any other way, two copies fly and the arriving one starts fresh.",
-    fix: "Use the component with the same `id` on both pages, outside every other element that flies, or remove `transferable` from it.",
+    rule: "A `transferable` component is carried as one living instance only between two uses of it with the same `shared-element=`, each outside every other element that flies. Paired any other way, two copies fly and the arriving one starts fresh.",
+    fix: "Use the component with the same `shared-element=` on both pages, outside every other element that flies, or remove `transferable` from it.",
     warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "transferable", nth: 0 }, assets: &[] },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
@@ -169,17 +169,17 @@ pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Wa
                 n => format!(", and {n} other pages name something else too"),
             };
             (
-                format!("`{name}` is `transferable`, but it is never carried: in `{}`, the id \"{}\" names {what}{more}, so two copies fly.", page(first), first.id),
-                format!("Use `{name}` with this `id` on both pages, or remove `transferable` from `{name}`."),
+                format!("`{name}` is `transferable`, but it is never carried: in `{}`, the shared-element \"{}\" names {what}{more}, so two copies fly.", page(first), first.id),
+                format!("Use `{name}` with this `shared-element` on both pages, or remove `transferable` from `{name}`."),
             )
         } else if let Some(parent) = meter.each(ends).find_map(|end| match end.carry {
             Carry::Rides(parent) => Some(parent),
             _ => None,
         }) {
             (
-                format!("`{name}` is `transferable`, but it is inside the element with id \"{parent}\", which flies as two copies, so `{name}` is never carried and flies as two copies with it."),
+                format!("`{name}` is `transferable`, but it is inside the element with shared-element \"{parent}\", which flies as two copies, so `{name}` is never carried and flies as two copies with it."),
                 format!(
-                    "Move the use out of the element with id \"{parent}\", or remove that element's `id`, so `{name}` is carried. If two copies are what you want, remove `transferable` from `{name}`."
+                    "Move the use out of the element with shared-element \"{parent}\", or remove that element's `shared-element`, so `{name}` is carried. If two copies are what you want, remove `transferable` from `{name}`."
                 ),
             )
         } else {

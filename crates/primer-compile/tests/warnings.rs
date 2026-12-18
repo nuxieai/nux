@@ -343,9 +343,9 @@ component Shop
       if e.name == \"plans\"
         Plans(go=next)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(go=finish)  presentation=\"move\"
+        Checkout(go=finish)  presentation=\"custom\"
       if e.name == \"done\"
-        Done  presentation=\"move\"
+        Done  presentation=\"custom\"
 
 component Progress transferable
   state taps = 0
@@ -527,17 +527,17 @@ fn a_faded_group_too_large_to_compare_leaves_the_work_for_the_next() {
 /// for a marked use inside a carried one or inside an `if`).
 #[test]
 fn a_transferable_component_some_step_carries_or_no_step_pairs_gets_no_warning() {
-    let used = "      Progress id=\"progress\"\n      button press=go\n        text \"Next\"\n";
-    let row = "      row id=\"progress\"\n        text \"Done\"\n";
+    let used = "      Progress shared-element=\"progress\"\n      button press=go\n        text \"Next\"\n";
+    let row = "      row shared-element=\"progress\"\n        text \"Done\"\n";
     assert_eq!(carry_warnings(used, used, row, ""), Warnings::default(), "carried from Plans to Checkout");
 
-    let swatch = "      box id=\"swatch\" width=40 height=40 background-color=#1d3a5c\n";
-    let inside_if = format!("{swatch}      if shown\n        Progress id=\"progress\"\n      button press=go\n        text \"Next\"\n");
+    let swatch = "      box shared-element=\"swatch\" width=40 height=40 background-color=#1d3a5c\n";
+    let inside_if = format!("{swatch}      if shown\n        Progress shared-element=\"progress\"\n      button press=go\n        text \"Next\"\n");
     let plain = format!("{swatch}      text \"Done\"\n");
     assert_eq!(carry_warnings(&inside_if, &inside_if, &plain, ""), Warnings::default(), "no pair reads a use inside an `if`");
 
     let badge = "\ncomponent Badge transferable\n  view\n    text \"Best value\"\n";
-    let with_badge = CARRY_SHOP.replace("    button press=tap\n      text `${taps} taps`\n", "    column\n      button press=tap\n        text `${taps} taps`\n      Badge id=\"badge\"\n");
+    let with_badge = CARRY_SHOP.replace("    button press=tap\n      text `${taps} taps`\n", "    column\n      button press=tap\n        text `${taps} taps`\n      Badge shared-element=\"badge\"\n");
     assert_ne!(with_badge, CARRY_SHOP);
     let source = format!(
         "{with_badge}\ncomponent Plans\n  props\n    go: action\n\n  view\n    column\n{used}\ncomponent Checkout\n  props\n    go: action\n\n  view\n    column\n{used}\ncomponent Done\n  view\n    column\n{plain}{badge}"
@@ -561,35 +561,35 @@ fn a_transferable_component_some_step_carries_or_no_step_pairs_gets_no_warning()
 /// coordinator's ruled wording of the "rides" fix.
 #[test]
 fn a_transferable_component_no_step_carries_is_warned_once_with_why() {
-    let card = "      column id=\"card\"\n        Progress id=\"progress\"\n      button press=go\n        text \"Next\"\n";
-    let done = "      column id=\"card\"\n        Progress id=\"progress\"\n";
+    let card = "      column shared-element=\"card\"\n        Progress shared-element=\"progress\"\n      button press=go\n        text \"Next\"\n";
+    let done = "      column shared-element=\"card\"\n        Progress shared-element=\"progress\"\n";
     let warnings = carry_warnings(card, card, done, "");
     let [one] = &warnings.warnings[..] else { panic!("{warnings:?}") };
     assert_eq!(one.id, "move.transfer_breaks");
     assert_eq!(
         one.message,
-        "`Progress` is `transferable`, but it is inside the element with id \"card\", which flies as two copies, so `Progress` is never carried and flies as two copies with it."
+        "`Progress` is `transferable`, but it is inside the element with shared-element \"card\", which flies as two copies, so `Progress` is never carried and flies as two copies with it."
     );
     assert_eq!(
         one.fix,
-        "Move the use out of the element with id \"card\", or remove that element's `id`, so `Progress` is carried. If two copies are what you want, remove `transferable` from `Progress`."
+        "Move the use out of the element with shared-element \"card\", or remove that element's `shared-element`, so `Progress` is carried. If two copies are what you want, remove `transferable` from `Progress`."
     );
     assert_eq!(one.at, span(30, 20, 30, 32), "at the mark");
     assert_eq!(one.write.as_ref().map(|edit| (edit.at, edit.text.as_str())), Some((span(30, 19, 30, 32), "")), "the mark removed");
-    let unnamed = |view: &str| view.replace("      column id=\"card\"\n", "      column\n");
+    let unnamed = |view: &str| view.replace("      column shared-element=\"card\"\n", "      column\n");
     assert_ne!(unnamed(card), card);
-    assert_eq!(carry_warnings(&unnamed(card), &unnamed(card), &unnamed(done), ""), Warnings::default(), "the element's `id` removed: carried");
+    assert_eq!(carry_warnings(&unnamed(card), &unnamed(card), &unnamed(done), ""), Warnings::default(), "the element's `shared-element` removed: carried");
 
-    let used = "      Progress id=\"progress\"\n      button press=go\n        text \"Next\"\n";
-    let row = "      row id=\"progress\"\n        text \"Step\"\n";
+    let used = "      Progress shared-element=\"progress\"\n      button press=go\n        text \"Next\"\n";
+    let row = "      row shared-element=\"progress\"\n        text \"Step\"\n";
     let warnings = carry_warnings(used, row, row, "");
     let [one] = &warnings.warnings[..] else { panic!("{warnings:?}") };
     assert_eq!(
         one.message,
-        "`Progress` is `transferable`, but it is never carried: in `Checkout`, the id \"progress\" names a `row`, and 1 other page names something else too, so two copies fly.",
+        "`Progress` is `transferable`, but it is never carried: in `Checkout`, the shared-element \"progress\" names a `row`, and 1 other page names something else too, so two copies fly.",
         "Done names a `row` too"
     );
-    assert_eq!(one.fix, "Use `Progress` with this `id` on both pages, or remove `transferable` from `Progress`.");
+    assert_eq!(one.fix, "Use `Progress` with this `shared-element` on both pages, or remove `transferable` from `Progress`.");
 }
 
 /// A program with optional styles, component state declarations, and view lines

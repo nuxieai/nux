@@ -525,6 +525,7 @@ fn halfways(curve: Curve) -> Vec<f32> {
         Curve::Linear => vec![0.5],
         // `step-end` holds its value to the next key.
         Curve::Hold => vec![1.0],
+        Curve::SpringBounce(_) => vec![0.5],
         Curve::Cubic { x1, y1, x2, y2 } => {
             let along = |p1: f64, p2: f64, u: f64| 3.0 * (1.0 - u) * (1.0 - u) * u * p1 + 3.0 * (1.0 - u) * u * u * p2 + u * u * u;
             let (x1, y1, x2, y2) = (f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2));
@@ -572,6 +573,7 @@ fn interpolation(curve: Curve) -> KeyFrameInterpolation {
         Curve::Linear => KeyFrameInterpolation::Linear,
         Curve::Hold => KeyFrameInterpolation::Hold,
         Curve::Cubic { x1, y1, x2, y2 } => KeyFrameInterpolation::Cubic { x1, y1, x2, y2 },
+        Curve::SpringBounce(bounce) => KeyFrameInterpolation::Spring { strength: bounce },
     }
 }
 
@@ -2537,6 +2539,9 @@ impl<'p> Emit<'p> {
                 continue;
             }
             let Some(follow) = motion.follow.as_mut() else { continue };
+            if follow.axis == FollowAxis::Presentation {
+                continue;
+            }
             let Some(source) = board.follow_sources.get(&follow.source).copied() else {
                 if board.made_follow_sources.contains_key(&follow.source) || self.stopped() {
                     continue;
@@ -2689,6 +2694,20 @@ impl<'p> Emit<'p> {
         let parent_key = keys.get("ComponentBase::parentIdPropertyKey");
         let animation_key = keys.get("LinearAnimationBase");
         let interpolator_key = keys.get("InterpolatingKeyFrameBase::interpolatorIdPropertyKey");
+        let spring_type = keys.get("SpringInterpolatorBase");
+        let spring_bounce_key = keys.get("SpringInterpolatorBase::bouncePropertyKey");
+        let mut spring_bounces: HashMap<&str, f32> = HashMap::new();
+        for anim in &snapshot.linear_animations { // unmetered: single animation
+            for ko in &anim.keyed_objects {
+                for kp in &ko.keyed_properties {
+                    for kf in &kp.key_frames {
+                        if let Some(KeyFrameInterpolation::Spring { strength }) = kf.interpolation {
+                            spring_bounces.insert(kf.id.as_str(), strength);
+                        }
+                    }
+                }
+            }
+        }
         let mut interpolators: HashMap<String, usize> = HashMap::new();
         let mut animation: Option<u32> = None;
         for (pos, object) in self.m().each(ordered.iter().enumerate()) {
@@ -2707,11 +2726,18 @@ impl<'p> Emit<'p> {
             let named_interp = object.dependencies.iter().find_map(|dependency| interpolators.get(&dependency.target_key).copied()); // unmetered: a key's few dependencies
             let mut constants = Vec::with_capacity(object.record.properties.len());
             let mut wrote_interp = false;
+            let bounce_override = (object.record.type_key == spring_type)
+                .then(|| object.object_key.rsplit_once("/interpolator/").and_then(|(_, fid)| spring_bounces.get(fid).copied()))
+                .flatten();
             for one in &object.record.properties { // unmetered: charged as ordered
                 if one.key == parent_key {
                     continue;
                 }
-                if one.key == interpolator_key
+                if one.key == spring_bounce_key
+                    && let Some(bounce) = bounce_override
+                {
+                    constants.push((one.key, element::Held::Value(V::Double(bounce))));
+                } else if one.key == interpolator_key
                     && let Some(interp_pos) = named_interp
                 {
                     constants.push((one.key, element::Held::Object(interp_pos)));
@@ -2843,6 +2869,20 @@ impl<'p> Emit<'p> {
         let transition_interp_key = keys.get("StateTransitionBase::interpolatorIdPropertyKey");
         let anim_state_id_key = keys.get("AnimationStateBase::animationIdPropertyKey");
         let fire_event_id_key = keys.get("StateMachineFireEventBase::eventIdPropertyKey");
+        let spring_type = keys.get("SpringInterpolatorBase");
+        let spring_bounce_key = keys.get("SpringInterpolatorBase::bouncePropertyKey");
+        let mut spring_bounces: HashMap<&str, f32> = HashMap::new();
+        for anim in &snapshot.linear_animations { // unmetered: charged via snapshot
+            for ko in &anim.keyed_objects {
+                for kp in &ko.keyed_properties {
+                    for kf in &kp.key_frames {
+                        if let Some(KeyFrameInterpolation::Spring { strength }) = kf.interpolation {
+                            spring_bounces.insert(kf.id.as_str(), strength);
+                        }
+                    }
+                }
+            }
+        }
 
         let mut interpolators: HashMap<String, usize> = HashMap::new();
         let mut linear_anim_positions: Vec<usize> = Vec::new();
@@ -2886,11 +2926,18 @@ impl<'p> Emit<'p> {
             let named_interp = object.dependencies.iter().find_map(|dependency| interpolators.get(&dependency.target_key).copied()); // unmetered: a record's few dependencies
             let mut constants = Vec::with_capacity(object.record.properties.len());
             let mut wrote_interp = false;
+            let bounce_override = (object.record.type_key == spring_type)
+                .then(|| object.object_key.rsplit_once("/interpolator/").and_then(|(_, fid)| spring_bounces.get(fid).copied()))
+                .flatten();
             for one in &object.record.properties { // unmetered: charged as ordered
                 if one.key == parent_key {
                     continue;
                 }
-                if (one.key == keyframe_interp_key || one.key == transition_interp_key)
+                if one.key == spring_bounce_key
+                    && let Some(bounce) = bounce_override
+                {
+                    constants.push((one.key, element::Held::Value(V::Double(bounce))));
+                } else if (one.key == keyframe_interp_key || one.key == transition_interp_key)
                     && let Some(interp_pos) = named_interp
                 {
                     constants.push((one.key, element::Held::Object(interp_pos)));
@@ -3584,7 +3631,9 @@ impl<'p> Emit<'p> {
             if let Some(follow) = &motion.follow
                 && follow.record.is_none()
             {
-                let source = if let Some(&(made, position)) = board.made_follow_sources.get(&follow.source) {
+                let source = if follow.axis == FollowAxis::Presentation {
+                    PendingFollowRef::Presentation
+                } else if let Some(&(made, position)) = board.made_follow_sources.get(&follow.source) {
                     PendingFollowRef::Made { made, position }
                 } else if let Some(&local_id) = board.follow_sources.get(&follow.source) {
                     PendingFollowRef::File(self.file_object_for(board, component, local_id))
@@ -4632,17 +4681,44 @@ impl<'p> Emit<'p> {
             return Ok(());
         }
 
-        // 1. Collect unique cubic interpolators first (positions `0..interps.len()`).
-        //    `false` = `CubicEaseInterpolatorBase`, `true` = `CubicValueInterpolatorBase`.
-        let mut interps: Vec<(bool, [u32; 4])> = Vec::new();
+        // 1. Collect unique interpolators first (positions `0..interps.len()`):
+        //    cubic ease, cubic value, spring bounce, and elastic.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ExitInterp {
+            CubicEase([u32; 4]),
+            CubicValue([u32; 4]),
+            SpringBounce(u32),
+            Elastic { easing: u32, amplitude: u32, period: u32 },
+        }
+        let interp_of = |interp: &KeyFrameInterpolation| -> Option<ExitInterp> {
+            match *interp {
+                KeyFrameInterpolation::Cubic { x1, y1, x2, y2 } => Some(ExitInterp::CubicEase([x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()])),
+                KeyFrameInterpolation::CubicValue { x1, y1, x2, y2 } => Some(ExitInterp::CubicValue([x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()])),
+                KeyFrameInterpolation::Spring { strength } => Some(ExitInterp::SpringBounce(strength.to_bits())),
+                KeyFrameInterpolation::Bouncy { strength } => {
+                    let p = if strength.is_nan() { 0.5 } else { strength.clamp(0.0, 1.0) };
+                    let bounce = 0.37 + 0.40 * p - 0.13 * p * p;
+                    Some(ExitInterp::SpringBounce(bounce.to_bits()))
+                }
+                KeyFrameInterpolation::Elastic { easing, amplitude, period } => {
+                    let easing_code = match easing {
+                        rive_compiler_core::KeyFrameElasticEasing::In => 0u32,
+                        rive_compiler_core::KeyFrameElasticEasing::Out => 1u32,
+                        rive_compiler_core::KeyFrameElasticEasing::InOut => 2u32,
+                    };
+                    Some(ExitInterp::Elastic {
+                        easing: easing_code,
+                        amplitude: amplitude.to_bits(),
+                        period: period.to_bits(),
+                    })
+                }
+                KeyFrameInterpolation::Hold | KeyFrameInterpolation::Linear => None,
+            }
+        };
+        let mut interps: Vec<ExitInterp> = Vec::new();
         for track in self.m().each(&resolved) {
             for (_, _, interp) in self.m().each(&track.frames) {
-                let entry = match *interp {
-                    KeyFrameInterpolation::Cubic { x1, y1, x2, y2 } => Some((false, [x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()])),
-                    KeyFrameInterpolation::CubicValue { x1, y1, x2, y2 } => Some((true, [x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()])),
-                    _ => None,
-                };
-                if let Some(entry) = entry {
+                if let Some(entry) = interp_of(interp) {
                     self.meter.charge(interps.len().saturating_add(1));
                     if !interps.contains(&entry) { // unmetered: charged above
                         interps.push(entry);
@@ -4682,16 +4758,47 @@ impl<'p> Emit<'p> {
             keys.get("CubicInterpolatorBase::x2PropertyKey"),
             keys.get("CubicInterpolatorBase::y2PropertyKey"),
         );
-        for &(is_value, bits) in self.m().each(&interps) {
-            objects_constants.push((
-                if is_value { cubic_value_type } else { cubic_ease_type },
-                vec![
-                    (x1_k, E::Number(f32::from_bits(bits[0]))),
-                    (y1_k, E::Number(f32::from_bits(bits[1]))),
-                    (x2_k, E::Number(f32::from_bits(bits[2]))),
-                    (y2_k, E::Number(f32::from_bits(bits[3]))),
-                ],
-            ));
+        let spring_type = keys.get("SpringInterpolatorBase");
+        let spring_bounce_k = keys.get("SpringInterpolatorBase::bouncePropertyKey");
+        let elastic_type = keys.get("ElasticInterpolatorBase");
+        let (elastic_easing_k, elastic_amp_k, elastic_period_k) = (
+            keys.get("ElasticInterpolatorBase::easingValuePropertyKey"),
+            keys.get("ElasticInterpolatorBase::amplitudePropertyKey"),
+            keys.get("ElasticInterpolatorBase::periodPropertyKey"),
+        );
+        for &entry in self.m().each(&interps) {
+            match entry {
+                ExitInterp::CubicEase(bits) => objects_constants.push((
+                    cubic_ease_type,
+                    vec![
+                        (x1_k, E::Number(f32::from_bits(bits[0]))),
+                        (y1_k, E::Number(f32::from_bits(bits[1]))),
+                        (x2_k, E::Number(f32::from_bits(bits[2]))),
+                        (y2_k, E::Number(f32::from_bits(bits[3]))),
+                    ],
+                )),
+                ExitInterp::CubicValue(bits) => objects_constants.push((
+                    cubic_value_type,
+                    vec![
+                        (x1_k, E::Number(f32::from_bits(bits[0]))),
+                        (y1_k, E::Number(f32::from_bits(bits[1]))),
+                        (x2_k, E::Number(f32::from_bits(bits[2]))),
+                        (y2_k, E::Number(f32::from_bits(bits[3]))),
+                    ],
+                )),
+                ExitInterp::SpringBounce(bounce_bits) => objects_constants.push((
+                    spring_type,
+                    vec![(spring_bounce_k, E::Number(f32::from_bits(bounce_bits)))],
+                )),
+                ExitInterp::Elastic { easing, amplitude, period } => objects_constants.push((
+                    elastic_type,
+                    vec![
+                        (elastic_easing_k, E::Unsigned(easing)),
+                        (elastic_amp_k, E::Number(f32::from_bits(amplitude))),
+                        (elastic_period_k, E::Number(f32::from_bits(period))),
+                    ],
+                )),
+            }
         }
 
         let definition = u32::try_from(objects_constants.len()).unwrap_or(u32::MAX);
@@ -4725,7 +4832,7 @@ impl<'p> Emit<'p> {
         let kf_uint_type = keys.get("KeyFrameUintBase");
         let kf_uint_val_k = keys.get("KeyFrameUintBase::valuePropertyKey");
 
-        let push_kf = |out: &mut Vec<(u16, Vec<(u16, E)>)>, frame: u32, value: &V, interp: &KeyFrameInterpolation, interps: &[(bool, [u32; 4])]| -> Result<(), Stop> {
+        let push_kf = |out: &mut Vec<(u16, Vec<(u16, E)>)>, frame: u32, value: &V, interp: &KeyFrameInterpolation, interps: &[ExitInterp]| -> Result<(), Stop> {
             let (kind, val_key, val, discrete) = match value {
                 V::Double(n) => (kf_double_type, kf_double_val_k, E::Number(*n), false),
                 V::Color(c) => (kf_color_type, kf_color_val_k, E::Color(*c), false),
@@ -4739,20 +4846,14 @@ impl<'p> Emit<'p> {
                 match *interp {
                     KeyFrameInterpolation::Hold => consts.push((kf_interp_type_k, E::Unsigned(0))),
                     KeyFrameInterpolation::Linear => consts.push((kf_interp_type_k, E::Unsigned(1))),
-                    KeyFrameInterpolation::Cubic { x1, y1, x2, y2 } => {
-                        let entry = (false, [x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()]);
-                        let pos = interps.iter().position(|e| *e == entry).and_then(|p| u32::try_from(p).ok()).unwrap_or(0); // unmetered: small curve list
-                        consts.push((kf_interp_type_k, E::Unsigned(2)));
-                        consts.push((kf_interp_id_k, E::Object(pos)));
-                    }
-                    KeyFrameInterpolation::CubicValue { x1, y1, x2, y2 } => {
-                        let entry = (true, [x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()]);
-                        let pos = interps.iter().position(|e| *e == entry).and_then(|p| u32::try_from(p).ok()).unwrap_or(0); // unmetered: small curve list
-                        consts.push((kf_interp_type_k, E::Unsigned(2)));
-                        consts.push((kf_interp_id_k, E::Object(pos)));
-                    }
-                    KeyFrameInterpolation::Spring { .. } | KeyFrameInterpolation::Elastic { .. } | KeyFrameInterpolation::Bouncy { .. } => {
-                        consts.push((kf_interp_type_k, E::Unsigned(1)));
+                    _ => {
+                        if let Some(entry) = interp_of(interp) {
+                            let pos = interps.iter().position(|e| *e == entry).and_then(|p| u32::try_from(p).ok()).unwrap_or(0); // unmetered: small curve list
+                            consts.push((kf_interp_type_k, E::Unsigned(2)));
+                            consts.push((kf_interp_id_k, E::Object(pos)));
+                        } else {
+                            consts.push((kf_interp_type_k, E::Unsigned(1)));
+                        }
                     }
                 }
             }

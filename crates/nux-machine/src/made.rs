@@ -33,14 +33,14 @@
 
 use primer_plan::{
     ArmId, ArmRow, ComponentId, ElementAt, ElementId, ElementObjectId, EngineValue, ExitAnimationId, FollowId, FollowPartId, FollowRef, MotionId, MotionPartId, MotionTarget, ObjectId, Plan, RegionId,
-    RegionKind, RegionRow, RowId, Seat, Tables, Value,
+    RegionKind, RegionRow, RowId, Seat, Tables, TimingCurve, TimingHalf, Value,
 };
 
 use crate::effect::{CommandValue, DropExit, ObjectRef, Write};
 use crate::eval::{Budget, Trip, TripKind, trip};
 use crate::event::{Key, Moment, Step};
 use crate::fault::{Body, Fault};
-use crate::view::{CarryDefKey, CarryDefs, CarryTrack, CarryTrackKey, CarryValue, ComponentView, LiveMotion, MAX_CARRY_DEFS, Tree};
+use crate::view::{CarryCurveKey, CarryDefKey, CarryDefs, CarryTrack, CarryTrackKey, CarryValue, ComponentView, LiveMotion, MAX_CARRY_DEFS, Nested, Tree};
 
 /// `EventBase::TYPE_KEY` in the Rive schema.
 const EVENT_BASE_TYPE_KEY: u16 = 128;
@@ -51,20 +51,20 @@ pub(crate) const PROPERTY_TRANSITION_TYPE_KEY: u16 = 60005;
 /// `PropertyTransitionBase::propertyKeyPropertyKey` in `nux-runtime`.
 pub(crate) const PROPERTY_TRANSITION_PROPERTY_KEY: u16 = 60033;
 
-/// Default step flight length in milliseconds, matching
-/// `packages/models/src/schemas/journey-step-defaults.json`.
-pub const CARRY_EASE_DURATION_MS: u32 = 400;
-/// Default step flight cubic-bezier curve `(x1, y1, x2, y2)`, matching
-/// `packages/models/src/schemas/journey-step-defaults.json`.
-pub const CARRY_EASE_CURVE: [f32; 4] = [0.4, 0.0, 0.2, 1.0];
-
-// Upstream Rive schema type and property keys for command-built carry easing
+// Upstream Rive + fork schema type and property keys for command-built carry easing
 // `LinearAnimation` definitions (`artboard_motions.rs`).
 const CUBIC_EASE_INTERPOLATOR_TYPE_KEY: u16 = 28;
 const CUBIC_X1_PROPERTY_KEY: u16 = 63;
 const CUBIC_Y1_PROPERTY_KEY: u16 = 64;
 const CUBIC_X2_PROPERTY_KEY: u16 = 65;
 const CUBIC_Y2_PROPERTY_KEY: u16 = 66;
+const SPRING_INTERPOLATOR_TYPE_KEY: u16 = 60004;
+const SPRING_BOUNCE_PROPERTY_KEY: u16 = 60029;
+const SPRING_STIFFNESS_PROPERTY_KEY: u16 = 60030;
+const SPRING_DAMPING_PROPERTY_KEY: u16 = 60031;
+const SPRING_MASS_PROPERTY_KEY: u16 = 60032;
+/// Engine type key for `LayoutComponentBase`.
+const LAYOUT_COMPONENT_TYPE_KEY: u16 = 409;
 const LINEAR_ANIMATION_TYPE_KEY: u16 = 31;
 const LINEAR_ANIMATION_FPS_PROPERTY_KEY: u16 = 56;
 const LINEAR_ANIMATION_DURATION_PROPERTY_KEY: u16 = 57;
@@ -1227,12 +1227,11 @@ pub(crate) fn end_motions(state: &ComponentView, at: &[Step]) -> Vec<Write> {
     writes
 }
 
-/// Ensure the parentless `CubicEaseInterpolator` + `LinearAnimation` definition
-/// parts for easing carried numeric/color bindings (`tracks`) over
-/// `duration_ms` along [`CARRY_EASE_CURVE`]. Reuses the artboard owner's cached
-/// interpolator and pooled `LinearAnimation` definitions (`ComponentView::carry_defs`)
-/// so repeated carries with matching property deltas allocate zero new
-/// parentless definitions.
+/// Ensure the parentless interpolator + `LinearAnimation` definition parts for
+/// easing carried numeric/color bindings (`tracks`) along `timing`. Reuses the
+/// artboard owner's cached interpolators and pooled `LinearAnimation`
+/// definitions (`ComponentView::carry_defs`) so repeated carries with matching
+/// property deltas and timing allocate zero new parentless definitions.
 ///
 /// Enforces [`MAX_CARRY_DEFS`] as a hard cap on runtime `Motions::definitions`
 /// allocations: when the cache is already at [`MAX_CARRY_DEFS`] entries and
@@ -1243,7 +1242,7 @@ pub(crate) fn emit_carry_easing_def(
     tree: &mut Tree,
     owner: Option<u32>,
     tracks: &[CarryTrack],
-    duration_ms: u32,
+    timing: TimingHalf,
     budget: &mut Budget,
 ) -> Result<Option<(u64, Vec<Option<ObjectRef>>, Vec<Write>)>, Fault> {
     let t = plan.tables();
@@ -1253,6 +1252,8 @@ pub(crate) fn emit_carry_easing_def(
         let (path, cost) = tree.engine_path(owner);
         (path.to_vec(), cost)
     };
+    let duration_ms = timing.duration_ms.max(1);
+    let curve_key = CarryCurveKey::from_curve(timing.curve);
     // Group tracks by target object id, preserving first-seen target order,
     // and sort each target's tracks by property so the cache key is canonical.
     let mut target_ids: Vec<u64> = Vec::new();
@@ -1283,6 +1284,7 @@ pub(crate) fn emit_carry_easing_def(
     }
     let def_key = CarryDefKey {
         duration_ms,
+        curve: curve_key,
         tracks: key_tracks,
     };
     let targets: Vec<Option<ObjectRef>> = target_ids.into_iter().map(|id| Some(ObjectRef::Id(id))).collect();
@@ -1295,12 +1297,17 @@ pub(crate) fn emit_carry_easing_def(
             let log = u32::BITS.saturating_sub(n.leading_zeros()).saturating_add(1);
             let k = u32::try_from(def_key.tracks.len()).unwrap_or(u32::MAX).saturating_add(1);
             budget.spend(log.saturating_mul(k), 0).map_err(view_fault)?;
+            let interp = cd
+                .interpolators
+                .binary_search_by_key(&curve_key, |(k, _)| *k)
+                .ok()
+                .and_then(|idx| cd.interpolators.get(idx).map(|(_, id)| *id));
             let found = cd
                 .animations
                 .binary_search_by(|(existing, _)| existing.cmp(&def_key))
                 .ok()
                 .and_then(|idx| cd.animations.get(idx).map(|(_, id)| *id));
-            (cd.interpolator, found, cd.animations.len() >= MAX_CARRY_DEFS)
+            (interp, found, cd.animations.len() >= MAX_CARRY_DEFS)
         } else {
             (None, None, false)
         }
@@ -1333,32 +1340,72 @@ pub(crate) fn emit_carry_easing_def(
     let mut sets: Vec<Write> = Vec::new();
     let set_cost = path_cost.saturating_add(1);
 
-    // 1. Shared CubicEaseInterpolator (`cubic-bezier(0.4, 0, 0.2, 1)`), created
-    //    at most once per artboard/page.
+    // 1. Shared interpolator (`CubicEaseInterpolator` or `SpringInterpolator`),
+    //    created at most once per unique curve per artboard/page.
     let interp_id = match cached_interp {
         Some(id) => id,
         None => {
             let id = alloc()?;
             budget.spend(set_cost.saturating_mul(5), 0).map_err(view_fault)?;
-            creates.push(Write::Create {
-                at: at.clone(),
-                id,
-                kind: CUBIC_EASE_INTERPOLATOR_TYPE_KEY,
-                parent: None,
-                after: None,
-            });
-            for (prop, val) in [
-                (CUBIC_X1_PROPERTY_KEY, CARRY_EASE_CURVE[0]),
-                (CUBIC_Y1_PROPERTY_KEY, CARRY_EASE_CURVE[1]),
-                (CUBIC_X2_PROPERTY_KEY, CARRY_EASE_CURVE[2]),
-                (CUBIC_Y2_PROPERTY_KEY, CARRY_EASE_CURVE[3]),
-            ] {
-                sets.push(Write::SetId {
-                    at: at.clone(),
-                    id,
-                    property: prop,
-                    value: CommandValue::Number(val),
-                });
+            match timing.curve {
+                TimingCurve::CubicBezier([x1, y1, x2, y2]) => {
+                    creates.push(Write::Create {
+                        at: at.clone(),
+                        id,
+                        kind: CUBIC_EASE_INTERPOLATOR_TYPE_KEY,
+                        parent: None,
+                        after: None,
+                    });
+                    for (prop, val) in [
+                        (CUBIC_X1_PROPERTY_KEY, x1),
+                        (CUBIC_Y1_PROPERTY_KEY, y1),
+                        (CUBIC_X2_PROPERTY_KEY, x2),
+                        (CUBIC_Y2_PROPERTY_KEY, y2),
+                    ] {
+                        sets.push(Write::SetId {
+                            at: at.clone(),
+                            id,
+                            property: prop,
+                            value: CommandValue::Number(val),
+                        });
+                    }
+                }
+                TimingCurve::SpringBounce { bounce, .. } => {
+                    creates.push(Write::Create {
+                        at: at.clone(),
+                        id,
+                        kind: SPRING_INTERPOLATOR_TYPE_KEY,
+                        parent: None,
+                        after: None,
+                    });
+                    sets.push(Write::SetId {
+                        at: at.clone(),
+                        id,
+                        property: SPRING_BOUNCE_PROPERTY_KEY,
+                        value: CommandValue::Number(bounce),
+                    });
+                }
+                TimingCurve::SpringPhysics { stiffness, damping, mass } => {
+                    creates.push(Write::Create {
+                        at: at.clone(),
+                        id,
+                        kind: SPRING_INTERPOLATOR_TYPE_KEY,
+                        parent: None,
+                        after: None,
+                    });
+                    for (prop, val) in [
+                        (SPRING_STIFFNESS_PROPERTY_KEY, stiffness),
+                        (SPRING_DAMPING_PROPERTY_KEY, damping),
+                        (SPRING_MASS_PROPERTY_KEY, mass),
+                    ] {
+                        sets.push(Write::SetId {
+                            at: at.clone(),
+                            id,
+                            property: prop,
+                            value: CommandValue::Number(val),
+                        });
+                    }
+                }
             }
             id
         }
@@ -1502,8 +1549,13 @@ pub(crate) fn emit_carry_easing_def(
     // animation definition on the artboard owner for reuse on future carries.
     let ab_state = tree.state_mut(ab_owner).ok_or_else(Fault::mismatch)?;
     let cd = ab_state.carry_defs.get_or_insert_with(|| Box::new(CarryDefs::default()));
-    if cd.interpolator.is_none() {
-        cd.interpolator = Some(interp_id);
+    if let Err(insert_at) = cd.interpolators.binary_search_by_key(&curve_key, |(k, _)| *k)
+        && cd.interpolators.len() < MAX_CARRY_DEFS
+    {
+        budget
+            .spend(u32::try_from(cd.interpolators.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
+            .map_err(view_fault)?;
+        cd.interpolators.insert(insert_at, (curve_key, interp_id));
     }
     if cd.animations.len() < MAX_CARRY_DEFS {
         budget
@@ -1935,15 +1987,111 @@ pub(crate) fn reconcile_motions(
     Ok(writes)
 }
 
+/// Return the machine-space command ID of the presented route's primary root
+/// `LayoutComponent` box, which hosts `PROP_PRESENTATION_PROGRESS` (62050) for
+/// `FollowRef::Presentation` (`animation-timeline="-primer-presentation"`).
+pub fn presentation_source_id(
+    plan: &Plan,
+    root_component: ComponentId,
+    root_state: &ComponentView,
+    nested: &[Nested],
+) -> Option<u64> {
+    presentation_source_in(plan, root_component, root_state, nested, None, 0)
+}
+
+fn presentation_source_in(
+    plan: &Plan,
+    component: ComponentId,
+    state: &ComponentView,
+    nested: &[Nested],
+    parent: Option<u32>,
+    depth: u32,
+) -> Option<u64> {
+    if depth > 16 {
+        return None;
+    }
+    let t = plan.tables();
+    if let Some(base) = state.made_with {
+        for &element in plan.instance_content(component) {
+            if matches!(t.elements.get(element.index()).map(|row| row.at), Some(ElementAt::Instance { holder, .. }) if holder == ObjectId(0))
+                && t.element_objects_of(element).and_then(|objs| objs.first()).is_some_and(|o| o.kind == LAYOUT_COMPONENT_TYPE_KEY)
+                && let Some(id) = plan.instance_place(element).and_then(|before| base.checked_add(before))
+            {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(regions) = t.regions_of(component) {
+        for ((region, made_id), showing) in regions.iter().zip(&state.made).zip(&state.showing) {
+            if region.object != ObjectId(0) {
+                continue;
+            }
+            if let Some(&arm_base) = made_id.as_ref()
+                && let Some(arm_id) = showing.and_then(|arm| region.arms.nth(arm))
+            {
+                for &element in plan.arm_content(arm_id) {
+                    if matches!(t.elements.get(element.index()).map(|row| row.at), Some(ElementAt::Arm(_)))
+                        && t.element_objects_of(element).and_then(|objs| objs.first()).is_some_and(|o| o.kind == LAYOUT_COMPONENT_TYPE_KEY)
+                        && let Some((_, before)) = plan.element_place(element)
+                        && let Some(id) = arm_base.checked_add(before)
+                    {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        // Fallback: route whose top-level root is a placed `use` component.
+        for (idx, node) in nested.iter().enumerate() {
+            if node.parent != parent {
+                continue;
+            }
+            let Some(region_row) = t.regions.get(node.step.region.index()) else {
+                continue;
+            };
+            if region_row.object != ObjectId(0) {
+                continue;
+            }
+            let arm_pos = match node.step.key {
+                Key::Arm(a) => a,
+                Key::Row(_) => 0,
+            };
+            let Some(arm_id) = t.arm_at(node.step.region, arm_pos) else {
+                continue;
+            };
+            if !placed(t, arm_id) {
+                continue;
+            }
+            let Some(child_comp) = t.arms.get(arm_id.index()).and_then(|a| match a.shows {
+                primer_plan::Shows::Component { component: c, .. } => Some(c),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if let Ok(idx_u32) = u32::try_from(idx)
+                && let Some(id) = presentation_source_in(plan, child_comp, &node.state, nested, Some(idx_u32), depth.saturating_add(1))
+            {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 /// Resolve one [`FollowRef`] of `state` to an [`ObjectRef`] if its object is
 /// currently live (`None` when it sits in a created arm that is not showing).
-pub(crate) fn resolve_follow_ref(plan: &Plan, state: &ComponentView, reference: FollowRef) -> Option<ObjectRef> {
+pub(crate) fn resolve_follow_ref(
+    plan: &Plan,
+    state: &ComponentView,
+    presentation_source: Option<u64>,
+    reference: FollowRef,
+) -> Option<ObjectRef> {
     match reference {
         FollowRef::File(object) => Some(ObjectRef::File(object)),
         FollowRef::Made { element, position } => {
             let base = element_id(plan, state, element)?;
             Some(ObjectRef::Id(base.checked_add(u64::from(position))?))
         }
+        FollowRef::Presentation => presentation_source.map(ObjectRef::Id),
     }
 }
 
@@ -2078,6 +2226,10 @@ pub(crate) fn reconcile_follows(
         let (path, cost) = tree.engine_path(owner);
         (path.to_vec(), cost)
     };
+    let presentation_source = tree
+        .component(None)
+        .zip(tree.state(None))
+        .and_then(|(root_comp, root_state)| presentation_source_id(plan, root_comp, root_state, &tree.nested));
     let mut writes = Vec::new();
     for (idx, follow) in follows.iter().enumerate() {
         budget.spend(1, 0).map_err(view_fault)?;
@@ -2088,7 +2240,7 @@ pub(crate) fn reconcile_follows(
                 None => true,
                 Some(arm) => arm_made_showing(plan, state, arm),
             };
-            let current_source = resolve_follow_ref(plan, state, follow.source);
+            let current_source = resolve_follow_ref(plan, state, presentation_source, follow.source);
             let was_motion = state.follow_motions.get(idx).copied().flatten();
             (active, current_source, was_motion)
         };
@@ -2123,7 +2275,7 @@ pub(crate) fn reconcile_follows(
                     let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
                     let mut out = Vec::with_capacity(target_rows.len());
                     for row in target_rows {
-                        let resolved = resolve_follow_ref(plan, state, row.target).ok_or_else(Fault::mismatch)?;
+                        let resolved = resolve_follow_ref(plan, state, presentation_source, row.target).ok_or_else(Fault::mismatch)?;
                         out.push(resolved);
                     }
                     out

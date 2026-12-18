@@ -149,4 +149,4 @@ component Stillwater
       if e.name == "thanks"
         Thanks(close=finish)  presentation="sheet" swipe="close"
       if e.name == "done"
-        Done(close=finish)  presentation="move" swipe="close"
+        Done(close=finish)  presentation="custom" swipe="close"

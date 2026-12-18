@@ -305,7 +305,7 @@ fn run(plan: &Plan, record: Record, view: View, event: Event, restoring_local: b
         EventKind::Start { fields, .. } => (fields, Vec::new(), None, Vec::new()),
         EventKind::Scene { values, .. } => (values, Vec::new(), None, Vec::new()),
         EventKind::Closed { .. }
-        | EventKind::MoveEnd { .. }
+        | EventKind::PresentationEnd { .. }
         | EventKind::WebSurfaceResume { .. }
         | EventKind::WebSurfaceCancel
         | EventKind::Wake
@@ -557,8 +557,8 @@ enum Found {
     /// value it brings is of its read's answer type, as for a reply to an
     /// ask (`Found::Asked`).
     Refreshed { fits: Vec<bool> },
-    /// A `move` transition presenting a stack route landed (`moveend=`).
-    MoveEnd { action: ActionId },
+    /// A `custom` or `fade` presentation presenting a stack route landed (`presentationend=`).
+    PresentationEnd { action: ActionId },
     /// A hosted `surface="web"` session completed and returned updated
     /// persisted state and a target native stack route.
     WebSurfaceResume {
@@ -671,10 +671,10 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
                 Shown::Entry(route) => router::closes(t, route).then_some(Found::Cut { instance: *instance }),
             }
         }
-        EventKind::MoveEnd { instance } => {
+        EventKind::PresentationEnd { instance } => {
             let at = position(*instance).filter(|_| client)?;
             match stack.get(at)?.shown {
-                Shown::Entry(route) => t.stack_routes.get(route.index())?.moveend.map(|action| Found::MoveEnd { action }),
+                Shown::Entry(route) => t.stack_routes.get(route.index())?.presentationend.map(|action| Found::PresentationEnd { action }),
                 Shown::Route(_) => None,
             }
         }
@@ -2279,7 +2279,7 @@ impl<'p> Stepping<'p> {
             // action with the location, as a press runs a handler's: it
             // skips run or owe.
             Found::Navigate { action, location } => self.run(action, Args::Values(vec![location]), budget),
-            Found::MoveEnd { action } => self.run(action, Args::Values(Vec::new()), budget),
+            Found::PresentationEnd { action } => self.run(action, Args::Values(Vec::new()), budget),
             Found::WebSurfaceResume {
                 new_router,
                 router_measure,

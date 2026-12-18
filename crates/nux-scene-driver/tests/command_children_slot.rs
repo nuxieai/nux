@@ -937,7 +937,7 @@ component App
       if e.name == "first"
         First(on_next=go_second)
       if e.name == "second"
-        Second presentation="move"
+        Second presentation="custom"
 
 component SharedCard transferable
   slot
@@ -965,7 +965,7 @@ component First
     on_next: action
   view
     column width=400 height=800 gap=8
-      SharedCard(tint="#ff0000") id="hero"
+      SharedCard(tint="#ff0000") id="hero" shared-element="hero"
         box width=40 height=20 background-color="#cccccc"
       button height=36 press=on_next
         text "GoSecond"
@@ -974,7 +974,7 @@ component Second
   state title = "RouteBTitle"
   view
     column width=400 height=800 gap=8
-      SharedCard(tint="#ff0000") id="hero"
+      SharedCard(tint="#ff0000") id="hero" shared-element="hero"
         text title
 "##;
     let files = [("main.pr", main_src)];
@@ -1116,7 +1116,7 @@ component App
       if e.name == "first"
         First(on_next=go_second)
       if e.name == "second"
-        Second presentation="move"
+        Second presentation="custom"
 
 component Shell transferable
   slot
@@ -1132,19 +1132,19 @@ component Shell transferable
 component OuterA
   slot
   view
-    Shell id="hero"
+    Shell id="hero" shared-element="hero"
       children
 
 component OuterB
   slot
   view
-    Shell id="hero"
+    Shell id="hero" shared-element="hero"
       children
 
 component SharedOuter
   slot
   view
-    Shell id="shared_hero"
+    Shell id="shared_hero" shared-element="shared_hero"
       children
 
 component First

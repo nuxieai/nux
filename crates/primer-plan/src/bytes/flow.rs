@@ -552,6 +552,9 @@ fn write_follow_ref(w: &mut W, target: FollowRef) {
             write_id(w, element);
             w.u32(position);
         }
+        FollowRef::Presentation => {
+            w.u8(codes::follow_ref::PRESENTATION);
+        }
     }
 }
 
@@ -563,6 +566,7 @@ fn read_follow_ref(r: &mut R<'_>) -> Result<FollowRef, BytesError> {
             let position = r.u32()?;
             Ok(FollowRef::Made { element, position })
         }
+        codes::follow_ref::PRESENTATION => Ok(FollowRef::Presentation),
         found => Err(codes::unknown(TagTable::FollowRef, found)),
     }
 }
@@ -833,6 +837,7 @@ fn write_value_kind(w: &mut W, kind: ValueKind) {
         ValueKind::ImageAsset => w.u8(k::IMAGE_ASSET),
         ValueKind::VideoAsset => w.u8(k::VIDEO_ASSET),
         ValueKind::PlaybackRate => w.u8(k::PLAYBACK_RATE),
+        ValueKind::FlightKey => w.u8(k::FLIGHT_KEY),
     }
 }
 
@@ -873,6 +878,7 @@ fn read_value_kind(r: &mut R<'_>) -> Result<ValueKind, BytesError> {
         k::IMAGE_ASSET => ValueKind::ImageAsset,
         k::VIDEO_ASSET => ValueKind::VideoAsset,
         k::PLAYBACK_RATE => ValueKind::PlaybackRate,
+        k::FLIGHT_KEY => ValueKind::FlightKey,
         found => return Err(codes::unknown(TagTable::ValueKind, found)),
     })
 }
@@ -1106,7 +1112,8 @@ pub(super) fn write_stack_route(w: &mut W, row: &StackRouteRow) -> Result<(), By
         props,
         parent,
         fills,
-        moveend,
+        presentationend,
+        timing,
         surface,
     } = row;
     write_id(w, *name);
@@ -1119,9 +1126,10 @@ pub(super) fn write_stack_route(w: &mut W, row: &StackRouteRow) -> Result<(), By
     match swipe {
         Swipe::Unsaid => w.u8(codes::swipe::UNSAID),
         Swipe::None => w.u8(codes::swipe::NONE),
-        Swipe::Control(id) => {
+        Swipe::Control { id, mode } => {
             w.u8(codes::swipe::CONTROL);
             write_id(w, *id);
+            w.u8(codes::swipe_mode(*mode));
         }
     }
     write_rows(w, *props);
@@ -1132,8 +1140,11 @@ pub(super) fn write_stack_route(w: &mut W, row: &StackRouteRow) -> Result<(), By
         w.u8(*position);
         Ok(())
     })?;
-    if let Some(moveend) = w.mark(*moveend) {
-        write_id(w, moveend);
+    if let Some(presentationend) = w.mark(*presentationend) {
+        write_id(w, presentationend);
+    }
+    if let Some(timing) = w.mark(*timing) {
+        super::scene::write_presentation_timing(w, timing);
     }
     w.u8(codes::route_surface(*surface));
     Ok(())
@@ -1149,13 +1160,18 @@ pub(super) fn read_stack_route(r: &mut R<'_>) -> Result<StackRouteRow, BytesErro
     let swipe = match r.u8()? {
         codes::swipe::UNSAID => Swipe::Unsaid,
         codes::swipe::NONE => Swipe::None,
-        codes::swipe::CONTROL => Swipe::Control(read_id(r)?),
+        codes::swipe::CONTROL => {
+            let id = read_id(r)?;
+            let mode = codes::swipe_mode_of(r.u8()?)?;
+            Swipe::Control { id, mode }
+        }
         found => return Err(codes::unknown(TagTable::Swipe, found)),
     };
     let props = read_rows(r)?;
     let parent = r.optional(read_id)?;
     let fills = r.list("fills", MAX_ROUTE_PARAMS, 1, |r| r.u8())?;
-    let moveend = r.optional(read_id)?;
+    let presentationend = r.optional(read_id)?;
+    let timing = r.optional(super::scene::read_presentation_timing)?;
     let surface = codes::route_surface_of(r.u8()?)?;
     Ok(StackRouteRow {
         name,
@@ -1168,7 +1184,8 @@ pub(super) fn read_stack_route(r: &mut R<'_>) -> Result<StackRouteRow, BytesErro
         props,
         parent,
         fills,
-        moveend,
+        presentationend,
+        timing,
         surface,
     })
 }

@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 use primer_plan::property::look::{self, Weighed, nearest};
 use primer_plan::property::words;
 use primer_plan::property::{ValueKind, Written};
-use primer_plan::{ComponentId, FadeHalves, HandlerId, MoveStep, ObjectId, RegionId, StrId, Value};
+use primer_plan::{ComponentId, HandlerId, ObjectId, PresentationTiming, RegionId, StrId, Value};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Addresses {
@@ -99,8 +99,7 @@ pub struct ComponentAddresses {
     pub(crate) inside: Vec<(u32, u32)>,
     pub(crate) fields: Vec<FieldAddress>,
     pub(crate) faces: Vec<FaceTable>,
-    pub(crate) fade: Option<FadeHalves>,
-    pub(crate) steps: Vec<MoveStep>,
+    pub(crate) timing: Option<PresentationTiming>,
     pub(crate) inputs: Vec<MachineInput>,
     pub(crate) nested: Vec<NestedInput>,
 }
@@ -173,8 +172,7 @@ impl ComponentAddresses {
             inside: Vec::new(),
             fields: Vec::new(),
             faces: Vec::new(),
-            fade: None,
-            steps: Vec::new(),
+            timing: None,
             inputs: Vec::new(),
             nested: Vec::new(),
         })
@@ -216,25 +214,12 @@ impl ComponentAddresses {
         self.faces = faces;
     }
 
-    pub fn with_fade(self, fade: Option<FadeHalves>) -> ComponentAddresses {
-        ComponentAddresses { fade, ..self }
+    pub fn with_timing(self, timing: Option<PresentationTiming>) -> ComponentAddresses {
+        ComponentAddresses { timing, ..self }
     }
 
-    pub fn fade(&self) -> Option<FadeHalves> {
-        self.fade
-    }
-
-    pub fn with_steps(self, mut steps: Vec<MoveStep>) -> Option<ComponentAddresses> {
-        keyed(&mut steps, |a, b| a.beneath.cmp(&b.beneath))?;
-        Some(ComponentAddresses { steps, ..self })
-    }
-
-    pub fn steps(&self) -> &[MoveStep] {
-        &self.steps
-    }
-
-    pub fn step_over(&self, beneath: ComponentId) -> Option<&MoveStep> {
-        found(&self.steps, &beneath, |step| step.beneath)
+    pub fn timing(&self) -> Option<PresentationTiming> {
+        self.timing
     }
 
     pub fn with_lent(self, mut lent: Vec<Lent>) -> Option<ComponentAddresses> {

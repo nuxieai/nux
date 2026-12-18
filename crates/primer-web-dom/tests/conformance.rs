@@ -1172,7 +1172,7 @@ component App
       if e.name == "first"
         First() presentation="cover"
       if e.name == "second"
-        Second() presentation="move" moveend=on_landed
+        Second() presentation="custom" presentationend=on_landed
 
 component First
   view

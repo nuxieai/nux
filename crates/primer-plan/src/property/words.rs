@@ -25,8 +25,12 @@ pub const SWIPEUP: &str = "swipeup";
 pub const SWIPEDOWN: &str = "swipedown";
 /// `transitionend=settled`: the action an element runs when its `transition=` settles.
 pub const TRANSITIONEND: &str = "transitionend";
-/// `moveend=arrived`: the action run when a `move` presentation lands.
-pub const MOVEEND: &str = "moveend";
+/// `presentationend=arrived`: the action run when a `custom` or `fade` presentation lands.
+pub const PRESENTATIONEND: &str = "presentationend";
+/// `presentation-timing="380ms -primer-spring(0.2)"`: enter/exit timing on `custom` or `fade` routes.
+pub const PRESENTATION_TIMING: &str = "presentation-timing";
+/// `shared-element="hero"`: dynamic shared-element flight key.
+pub const SHARED_ELEMENT: &str = "shared-element";
 /// `ended=done`: the action a `video` runs when playback reaches the end.
 pub const VIDEO_ENDED: &str = "ended";
 /// `pause=on_pause`: the action a `video` runs when playback pauses.

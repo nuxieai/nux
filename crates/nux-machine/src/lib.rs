@@ -78,9 +78,9 @@ pub use record::{
 pub use state::{Held, HeldAnswer, MutationRecord, Out, ReadRecord, ReadStatus, State, Waiting, constant_arguments, held_verdict, true_at_start, value_at_start};
 pub use swipe::{Gesture, SwipeDoes, swipe_would};
 pub use step::{DeadlineIs, Reach, Situation, Source, StepResult, Verdict, accepts, carried_taken, could_be_given, scene_reach, step, step_local_restore, verdict, view_trips};
-pub use made::{CARRY_EASE_CURVE, CARRY_EASE_DURATION_MS};
+pub use made::presentation_source_id;
 pub use view::{
-    CarryDefKey, CarryDefs, CarryEasing, CarryTrack, CarryTrackKey, CarryValue, ComponentView, Environment, InstanceView, Left, LiveMotion, Nested, Place,
+    CarryCurveKey, CarryDefKey, CarryDefs, CarryEasing, CarryTrack, CarryTrackKey, CarryValue, ComponentView, Environment, InstanceView, Left, LiveMotion, Nested, Place,
     RowItem, SilencedTransition, View, component_view, initial_view, initial_writes, settle, settle_work,
 };
 pub use tally::{COUNT, Folded, FoldedAt, Item, PERSON, TRACK, Tally, Told, Track, count_of, plan_counts, raw_tracked_name, tracked_name};

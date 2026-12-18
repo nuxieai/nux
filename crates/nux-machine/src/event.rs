@@ -169,9 +169,9 @@ pub enum EventKind {
     /// every answer, so nothing reads some new answers beside old ones. It
     /// runs no action.
     Refreshed { answers: Vec<ReadAnswer> },
-    /// The host says a `move` transition presenting `instance` has landed.
-    /// Dispatches the route's `moveend=` action if declared.
-    MoveEnd { instance: Instance },
+    /// The host says a `custom` or `fade` presentation presenting `instance`
+    /// has landed. Dispatches the route's `presentationend=` action if declared.
+    PresentationEnd { instance: Instance },
     /// A hosted `surface="web"` session completed and returned to the native
     /// client carrying updated `persist` slots and a target default-surface
     /// route to push, replace, or navigate to on the router stack.
@@ -223,7 +223,7 @@ impl EventKind {
             EventKind::Opened => "opened",
             EventKind::Navigate { .. } => "navigate",
             EventKind::Refreshed { .. } => "refreshed",
-            EventKind::MoveEnd { .. } => "moveend",
+            EventKind::PresentationEnd { .. } => "presentationend",
             EventKind::WebSurfaceResume { .. } => "web_surface_resume",
             EventKind::WebSurfaceCancel => "web_surface_cancel",
         }

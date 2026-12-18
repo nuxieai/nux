@@ -67,53 +67,29 @@ pub fn swipe_would(t: &Tables, stack: &[OnStack], view: &View, index: usize, ges
 }
 
 fn down(t: &Tables, stack: &[OnStack], view: &View, index: usize, at: OnStack) -> SwipeDoes {
-    let Some((Presentation::Sheet, row)) = presented(t, at.shown) else {
-        return SwipeDoes::Stays;
-    };
     let closes = SwipeDoes::Closes { instance: at.instance };
-    let Some(row) = row else {
-        // A plan with `routes`: the sheet names no control.
-        return closes;
-    };
-    let Swipe::Control(id) = row.swipe else {
-        return SwipeDoes::Stays;
-    };
-    // The top entry of the sheet's part: the top of the sheet's page, then
-    // the top of each pushed page over it, up to the first cover or sheet.
-    let Some(mut top) = page::top(t, stack, index) else {
-        return closes;
-    };
-    loop {
-        let next = top.saturating_add(1);
-        let pushed = stack.get(next).and_then(|over| presented(t, over.shown)).is_some_and(|(how, _)| how == Presentation::Push);
-        match page::top(t, stack, next) {
-            Some(over) if pushed => top = over,
-            _ => break,
+    match presented(t, at.shown) {
+        Some((Presentation::Sheet, None)) => {
+            // A plan with `routes`: the sheet names no control.
+            closes
         }
-    }
-    let Some(on) = stack.get(top).copied() else {
-        return closes;
-    };
-    let Some(component) = component_of(t, on.shown) else {
-        return closes;
-    };
-    pressed(t, view, on.instance, component, id).unwrap_or(closes)
-}
-
-fn back(t: &Tables, stack: &[OnStack], view: &View, index: usize, at: OnStack) -> SwipeDoes {
-    let Some((Presentation::Push, Some(row))) = presented(t, at.shown) else {
-        // Not a push, or a push of a plan with `routes`.
-        return SwipeDoes::Stays;
-    };
-    // The push's page must be the top one, with an entry beneath it.
-    let Some(top) = page::top(t, stack, index).filter(|top| index > 0 && top.saturating_add(1) == stack.len()) else {
-        return SwipeDoes::Stays;
-    };
-    let closes = SwipeDoes::Closes { instance: at.instance };
-    match row.swipe {
-        Swipe::None => SwipeDoes::Stays,
-        Swipe::Unsaid => closes,
-        Swipe::Control(id) => {
+        Some((Presentation::Sheet, Some(row))) => {
+            let Swipe::Control { id, .. } = row.swipe else {
+                return SwipeDoes::Stays;
+            };
+            // The top entry of the sheet's part: the top of the sheet's page, then
+            // the top of each pushed page over it, up to the first cover or sheet.
+            let Some(mut top) = page::top(t, stack, index) else {
+                return closes;
+            };
+            loop {
+                let next = top.saturating_add(1);
+                let pushed = stack.get(next).and_then(|over| presented(t, over.shown)).is_some_and(|(how, _)| how == Presentation::Push);
+                match page::top(t, stack, next) {
+                    Some(over) if pushed => top = over,
+                    _ => break,
+                }
+            }
             let Some(on) = stack.get(top).copied() else {
                 return closes;
             };
@@ -122,6 +98,57 @@ fn back(t: &Tables, stack: &[OnStack], view: &View, index: usize, at: OnStack) -
             };
             pressed(t, view, on.instance, component, id).unwrap_or(closes)
         }
+        Some((Presentation::Custom | Presentation::Fade, Some(row))) => {
+            let Swipe::Control { id, mode: primer_plan::SwipeMode::Down } = row.swipe else {
+                return SwipeDoes::Stays;
+            };
+            if index == 0 || index.saturating_add(1) != stack.len() {
+                return SwipeDoes::Stays;
+            }
+            let Some(component) = component_of(t, at.shown) else {
+                return closes;
+            };
+            pressed(t, view, at.instance, component, id).unwrap_or(closes)
+        }
+        _ => SwipeDoes::Stays,
+    }
+}
+
+fn back(t: &Tables, stack: &[OnStack], view: &View, index: usize, at: OnStack) -> SwipeDoes {
+    let closes = SwipeDoes::Closes { instance: at.instance };
+    match presented(t, at.shown) {
+        Some((Presentation::Push, Some(row))) => {
+            // The push's page must be the top one, with an entry beneath it.
+            let Some(top) = page::top(t, stack, index).filter(|top| index > 0 && top.saturating_add(1) == stack.len()) else {
+                return SwipeDoes::Stays;
+            };
+            match row.swipe {
+                Swipe::None => SwipeDoes::Stays,
+                Swipe::Unsaid => closes,
+                Swipe::Control { id, .. } => {
+                    let Some(on) = stack.get(top).copied() else {
+                        return closes;
+                    };
+                    let Some(component) = component_of(t, on.shown) else {
+                        return closes;
+                    };
+                    pressed(t, view, on.instance, component, id).unwrap_or(closes)
+                }
+            }
+        }
+        Some((Presentation::Custom | Presentation::Fade, Some(row))) => {
+            let Swipe::Control { id, mode: primer_plan::SwipeMode::ContentLeft | primer_plan::SwipeMode::EdgeLeft } = row.swipe else {
+                return SwipeDoes::Stays;
+            };
+            if index == 0 || index.saturating_add(1) != stack.len() {
+                return SwipeDoes::Stays;
+            }
+            let Some(component) = component_of(t, at.shown) else {
+                return closes;
+            };
+            pressed(t, view, at.instance, component, id).unwrap_or(closes)
+        }
+        _ => SwipeDoes::Stays,
     }
 }
 
@@ -317,8 +344,8 @@ mod tests {
         let fade_other = b.stack_route("fade_other", "/fade_other", &[], other, Presentation::Fade);
         let cut_step = b.stack_route("cut_step", "/cut_step", &[], step, Presentation::None);
         let cut_other = b.stack_route("cut_other", "/cut_other", &[], other, Presentation::None);
-        let move_step = b.stack_route("move_step", "/move_step", &[], step, Presentation::Move);
-        let move_other = b.stack_route("move_other", "/move_other", &[], other, Presentation::Move);
+        let move_step = b.stack_route("move_step", "/move_step", &[], step, Presentation::Custom);
+        let move_other = b.stack_route("move_other", "/move_other", &[], other, Presentation::Custom);
         Fixture {
             t: b.finish(),
             home,

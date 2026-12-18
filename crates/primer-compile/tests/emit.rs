@@ -2869,10 +2869,10 @@ component App
       if e.name == \"host_screen\"
         HostChild
       if e.name == \"fly_peer\"
-        FlyPeer presentation=\"move\"
+        FlyPeer presentation=\"custom\"
 ";
-    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" width=80 height=40\n";
-    let host_stub = "component HostChild\n  view\n    box id=\"fly_stub\" width=40 height=20\n      text \"Host\" font-size=16\n";
+    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=80 height=40\n";
+    let host_stub = "component HostChild\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=40 height=20\n      text \"Host\" font-size=16\n";
     let nested_blocked = "\
 use HostChild from \"host\"
 component Tile
@@ -3100,7 +3100,7 @@ component App
       if e.name == \"badge\"
         Badge
       if e.name == \"peer\"
-        Peer presentation=\"move\"
+        Peer presentation=\"custom\"
 ";
     let home = "\
 use Badge from \"badge\"
@@ -3112,8 +3112,8 @@ component Home
         Badge
       text \"Done\" font-size=16
 ";
-    let badge = "component Badge\n  view\n    box id=\"hero\" width=40 height=20\n      text \"B\" font-size=14\n";
-    let peer = "component Peer\n  view\n    box id=\"hero\" width=80 height=40\n";
+    let badge = "component Badge\n  view\n    box id=\"hero\" shared-element=\"hero\" width=40 height=20\n      text \"B\" font-size=14\n";
+    let peer = "component Peer\n  view\n    box id=\"hero\" shared-element=\"hero\" width=80 height=40\n";
     let files = [("main.pr", main), ("home.pr", home), ("badge.pr", badge), ("peer.pr", peer)];
     let (plan, _, scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
     let t = plan.tables();
@@ -3331,7 +3331,7 @@ component App
     assert_eq!(fade_addr.artboard, 0, "fade component needs no scene-file artboard");
     assert_eq!(fade_addr.global, 0, "fade component needs no scene-file global id");
     assert!(fade_addr.objects().is_empty() && fade_addr.hosts().is_empty() && fade_addr.handlers().is_empty() && fade_addr.arms().is_empty());
-    assert!(fade_addr.fade().is_some(), "fade component preserves entering/exiting durations on empty surfaces");
+    assert!(fade_addr.timing().is_some(), "fade component preserves entering/exiting durations on empty surfaces");
 
     // Plans round-trip cleanly with embedded scene metadata.
     for p in [&plan, &fade_plan] {
@@ -3415,11 +3415,11 @@ component App
       if e.name == \"child_screen\"
         Child
       if e.name == \"fly_peer\"
-        FlyPeer presentation=\"move\"
+        FlyPeer presentation=\"custom\"
 ";
     let host_page = "use Child from \"child\"\ncomponent Page\n  view\n    column\n      Child\n";
-    let child = "component Child\n  view\n    column\n      box id=\"fly_stub\" width=40 height=20\n        text \"Child\" font-size=16\n";
-    let fly_peer = "component FlyPeer\n  view\n    box id=\"fly_stub\" width=80 height=40\n";
+    let child = "component Child\n  view\n    column\n      box id=\"fly_stub\" shared-element=\"fly_stub\" width=40 height=20\n        text \"Child\" font-size=16\n";
+    let fly_peer = "component FlyPeer\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=80 height=40\n";
     let move_used_files = [("main.pr", main_host_child), ("page.pr", host_page), ("child.pr", child), ("fly_peer.pr", fly_peer)];
     let (mu_plan, _, mu_scene) = compile_with_scene_in(&move_used_files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&move_used_files)));
     let mut_t = mu_plan.tables();
@@ -3682,10 +3682,10 @@ component App
       if e.name == \"first\"
         First
       if e.name == \"second\"
-        Second presentation=\"move\"
+        Second presentation=\"custom\"
 ";
-    let first_move = "component First\n  view\n    column\n      box id=\"hero\" width=40 height=40 background-color=#336699\n";
-    let second_move = "component Second\n  view\n    column\n      box id=\"hero\" width=80 height=80 background-color=#336699\n";
+    let first_move = "component First\n  view\n    column\n      box id=\"hero\" shared-element=\"hero\" width=40 height=40 background-color=#336699\n";
+    let second_move = "component Second\n  view\n    column\n      box id=\"hero\" shared-element=\"hero\" width=80 height=80 background-color=#336699\n";
     let mv_files = [("main.pr", main_move), ("first.pr", first_move), ("second.pr", second_move)];
     let (mv_plan, _, _) =
         compile_with_scene_in(&mv_files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("flown in move made: {}", refused.text(&mv_files)));
@@ -4067,10 +4067,10 @@ component App
       if e.name == \"host_screen\"
         HostChild
       if e.name == \"fly_peer\"
-        FlyPeer presentation=\"move\"
+        FlyPeer presentation=\"custom\"
 ";
-    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" width=80 height=40\n";
-    let host_stub = "component HostChild\n  view\n    box id=\"fly_stub\" width=40 height=20\n      text \"Host\" font-size=16\n";
+    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=80 height=40\n";
+    let host_stub = "component HostChild\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=40 height=20\n      text \"Host\" font-size=16\n";
     let after_file_region = "\
 use Child from \"child\"
 use HostChild from \"host\"
@@ -4095,8 +4095,8 @@ component Page
     assert!(st.arms.iter().all(|arm| arm.route == ArmRoute::Created), "every arm takes ArmRoute::Created");
     let _ = assert_host_kept;
 
-    // 5. Flown in a `move` row (`id=` matched by move route): `FlownInMove` is
-    // lifted, so `First`'s `Child id="hero"` is now placed with no host and
+    // 5. Flown in a `custom` row (`shared-element=` matched across routes):
+    // `First`'s `Child shared-element="hero"` is placed with no host and
     // carries `LayoutCssStyleBase::flightKeyPropertyKey` in `site_constants`.
     let main_move = "\
 use First from \"first\"
@@ -4118,10 +4118,10 @@ component App
       if e.name == \"first\"
         First
       if e.name == \"second\"
-        Second presentation=\"move\"
+        Second presentation=\"custom\"
 ";
-    let first_flown = "use Child from \"child\"\ncomponent First\n  view\n    column\n      Child id=\"hero\" width=40\n";
-    let second_flown = "component Second\n  view\n    column\n      box id=\"hero\" width=80 height=40 background-color=#336699\n";
+    let first_flown = "use Child from \"child\"\ncomponent First\n  view\n    column\n      Child id=\"hero\" shared-element=\"hero\" width=40\n";
+    let second_flown = "component Second\n  view\n    column\n      box id=\"hero\" shared-element=\"hero\" width=80 height=40 background-color=#336699\n";
     let flown_files = [("main.pr", main_move), ("first.pr", first_flown), ("second.pr", second_flown), ("child.pr", child)];
     let (fl_plan, _, fl_scene) = compile_with_scene_in(&flown_files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("flown_in_move: {}", r.text(&flown_files)));
     let flt = fl_plan.tables();
@@ -4139,15 +4139,16 @@ component App
         .find(|e| e.symbol == "LayoutCssStyleBase::flightKeyPropertyKey")
         .expect("flightKeyPropertyKey")
         .key;
-    assert!(fl_scene.file.is_empty(), "Stage 8b-1 emits zero .riv bytes for presentation=\"move\"");
+    let hero_hash = primer_plan::property::flight_key_hash("hero");
+    assert!(fl_scene.file.is_empty(), "Stage 8b-1 emits zero .riv bytes for presentation=\"custom\"");
     assert!(fl_scene.addresses.component(fl_first).is_none(), "flown Child is placed with no host");
     assert!(
         flt.arms.iter().any(|arm| matches!(arm.shows, primer_plan::Shows::Component { component, .. } if component == fl_child) && arm.route == ArmRoute::Created && arm.is_placed()),
         "arm showing flown Child takes ArmRoute::Created (placed)"
     );
     assert!(
-        flt.site_constants.iter().any(|sc| sc.property == flight_key_prop && sc.value == primer_plan::EngineValue::Unsigned(1)),
-        "placed flown Child emits flightKey=1 in site_constants: {:?}",
+        flt.site_constants.iter().any(|sc| sc.property == flight_key_prop && sc.value == primer_plan::EngineValue::Unsigned(hero_hash)),
+        "placed flown Child emits hashed flightKey in site_constants: {:?}",
         flt.site_constants
     );
     assert!(
@@ -4159,20 +4160,20 @@ component App
         "Second is wholly made on the command route"
     );
     assert!(
-        flt.constants.iter().any(|c| c.property == flight_key_prop && c.value == primer_plan::EngineValue::Unsigned(1)),
-        "Second's flown box emits flightKey=1 in element constants"
+        flt.constants.iter().any(|c| c.property == flight_key_prop && c.value == primer_plan::EngineValue::Unsigned(hero_hash)),
+        "Second's flown box emits hashed flightKey in element constants"
     );
 
-    // 6. Carried use (`transferable` component carried across a `move` step by
-    // matching `id=`): `CarriedUse` is lifted, so both ends take `ArmRoute::Created`
-    // with no `NestedArtboard` host and preserve `MoveStep::carried`.
+    // 6. Carried use (`transferable` component carried across a `custom` step by
+    // matching `shared-element=`): both ends take `ArmRoute::Created`
+    // with no `NestedArtboard` host and record transferable shared_elements.
     let child_transferable = "\
 component Child transferable
   view
     column
       text \"Child\" font-size=16
 ";
-    let second_carried = "use Child from \"child\"\ncomponent Second\n  view\n    column\n      Child id=\"hero\" width=80\n";
+    let second_carried = "use Child from \"child\"\ncomponent Second\n  view\n    column\n      Child id=\"hero\" shared-element=\"hero\" width=80\n";
     let carried_files = [("main.pr", main_move), ("first.pr", first_flown), ("second.pr", second_carried), ("child.pr", child_transferable)];
     let (carried_plan, _, carried_scene) = compile_with_scene_in(&carried_files, &[], &[], "main", &HEADER)
         .unwrap_or_else(|r| panic!("carried_use_placed: {}", r.text(&carried_files)));
@@ -4194,8 +4195,9 @@ component Child transferable
         ct.arms.iter().filter(|arm| matches!(arm.shows, primer_plan::Shows::Component { component, .. } if component == c_child)).all(|arm| arm.route == ArmRoute::Created),
         "both carried uses of Child take ArmRoute::Created"
     );
-    let step = carried_scene.addresses.component(c_second).expect("Second addr").step_over(c_first).expect("move step Second over First");
-    assert_eq!(step.carried.len(), 1, "carried pair is preserved in MoveStep::carried");
+    assert!(carried_scene.addresses.component(c_second).expect("Second addr").timing().is_some(), "Second preserves presentation timing");
+    assert!(ct.shared_elements_of(c_first).iter().any(|r| r.transferable == Some(c_child)), "First records transferable shared element");
+    assert!(ct.shared_elements_of(c_second).iter().any(|r| r.transferable == Some(c_child)), "Second records transferable shared element");
 }
 
 /// Every key in `USE_PLACEMENT`, `id=`, and both static and dynamic
@@ -6248,10 +6250,10 @@ component App
       if e.name == "host_screen"
         HostChild
       if e.name == "fly_peer"
-        FlyPeer presentation="move"
+        FlyPeer presentation="custom"
 "##;
-    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" width=80 height=40\n";
-    let host_stub = "component HostChild\n  view\n    box id=\"fly_stub\" width=40 height=20\n      text \"Host\" font-size=14\n";
+    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=80 height=40\n";
+    let host_stub = "component HostChild\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=40 height=20\n      text \"Host\" font-size=14\n";
     let mixed_page = r##"use Badge from "badge"
 use HostChild from "host"
 
@@ -6695,10 +6697,10 @@ component App
       if e.name == \"host_screen\"
         HostChild
       if e.name == \"fly_peer\"
-        FlyPeer presentation=\"move\"
+        FlyPeer presentation=\"custom\"
 ";
-    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" width=80 height=40\n";
-    let host_stub = "component HostChild\n  view\n    box id=\"fly_stub\" width=40 height=20\n      text \"Host\" font-size=16\n";
+    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=80 height=40\n";
+    let host_stub = "component HostChild\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=40 height=20\n      text \"Host\" font-size=16\n";
     let file_arm_before = "\
 use HostChild from \"host\"
 component Page
@@ -7031,7 +7033,7 @@ component App
       if e.name == \"slow_screen\"
         Slow
       if e.name == \"fly_peer\"
-        FlyPeer presentation=\"move\"
+        FlyPeer presentation=\"custom\"
 ";
     let good = "\
 component Good
@@ -7039,11 +7041,11 @@ component Good
     box padding=6 background-color=\"#ddeeff\"
       text \"Good\" font-size=14
 ";
-    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" width=80 height=40\n";
+    let fly_peer_stub = "component FlyPeer\n  view\n    box id=\"fly_stub\" shared-element=\"fly_stub\" width=80 height=40\n";
     let slow = "\
 component Slow
   view
-    box id=\"fly_stub\" width=40 height=20
+    box id=\"fly_stub\" shared-element=\"fly_stub\" width=40 height=20
       text \"Slow\" font-size=14
 ";
     // Both `first.pr` and `second.pr` have `column` on line 4 and the use
@@ -7530,7 +7532,7 @@ component App
       if e.name == "plans"
         Plans(go=next) presentation="cover"
       if e.name == "checkout"
-        Checkout(close=back_out) presentation="move"
+        Checkout(close=back_out) presentation="custom"
 
 component Progress
   view
@@ -7541,10 +7543,10 @@ component Plans
     go: action
   view
     column width="100%" height="100%" padding=24 gap=12
-      Progress id="bar"
-      box id="card" height=80 background-color="#ff0000"
+      Progress id="bar" shared-element="bar"
+      box id="card" shared-element="card" height=80 background-color="#ff0000"
         text "Nested" id="nested"
-      text "Choose" id="title"
+      text "Choose" id="title" shared-element="title"
       button id="go" press=go
         text "Go"
 
@@ -7553,11 +7555,11 @@ component Checkout
     close: action
   view
     column width="100%" height="100%" padding=24 gap=12
-      Progress id="bar"
-      box id="card" height=200 background-color="#00ff00"
+      Progress id="bar" shared-element="bar"
+      box id="card" shared-element="card" height=200 background-color="#00ff00"
         text "Nested" id="nested"
-      text "Checkout" id="title"
-      button id="back" press=close
+      text "Checkout" id="title" shared-element="title"
+      button id="back" shared-element="back" press=close
         text "Back"
 "##;
     let files = [("main.pr", source)];
@@ -7579,24 +7581,23 @@ component Checkout
             "{label} is wholly made on the command route"
         );
     }
-    assert!(scene.file.is_empty(), "Stage 8b-1 emits zero .riv bytes for move screens");
+    assert!(scene.file.is_empty(), "Stage 8b-1 emits zero .riv bytes for custom screens");
     assert!(scene.addresses.page().is_none());
     assert!(scene.addresses.component(plans).is_none(), "Progress is placed in Plans");
-    assert!(scene.addresses.component(checkout).expect("Checkout step-only addr").hosts().is_empty(), "Progress is placed in Checkout");
+    assert!(scene.addresses.component(checkout).expect("Checkout timing-only addr").hosts().is_empty(), "Progress is placed in Checkout");
     assert!(
         t.arms.iter().filter(|a| matches!(a.shows, primer_plan::Shows::Component { component, .. } if component == progress)).all(|a| a.route == ArmRoute::Created && a.is_placed()),
         "both Progress uses are placed"
     );
 
-    // Order in view: bar (1, placed use), card (2), title (3); nested rides card (None);
-    // Plans.go does not fly (None), while Checkout.back pairs with itself on Checkout>Checkout (4).
+    let hash = primer_plan::property::flight_key_hash;
     for (label, comp) in [("Plans", plans), ("Checkout", checkout)] {
-        assert_eq!(made_flight_key(&plan, &names, comp, "card"), Some(2), "{label}.card flightKey=2");
-        assert_eq!(made_flight_key(&plan, &names, comp, "title"), Some(3), "{label}.title flightKey=3");
-        assert_eq!(made_flight_key(&plan, &names, comp, "nested"), None, "{label}.nested rides card");
+        assert_eq!(made_flight_key(&plan, &names, comp, "card"), Some(hash("card")), "{label}.card flightKey");
+        assert_eq!(made_flight_key(&plan, &names, comp, "title"), Some(hash("title")), "{label}.title flightKey");
+        assert_eq!(made_flight_key(&plan, &names, comp, "nested"), None, "{label}.nested has no shared-element");
     }
     assert_eq!(made_flight_key(&plan, &names, plans, "go"), None, "non-flying button has no flightKey");
-    assert_eq!(made_flight_key(&plan, &names, checkout, "back"), Some(4), "Checkout.back pairs with itself on Checkout>Checkout");
+    assert_eq!(made_flight_key(&plan, &names, checkout, "back"), Some(hash("back")), "Checkout.back emits hashed flightKey");
 
     let bar_site_keys: Vec<u32> = t
         .site_constants
@@ -7606,12 +7607,12 @@ component Checkout
             _ => None,
         })
         .collect();
-    assert_eq!(bar_site_keys, vec![1, 1], "both placed Progress uses emit flightKey=1 in site_constants");
+    assert_eq!(bar_site_keys, vec![hash("bar"), hash("bar")], "both placed Progress uses emit hashed flightKey in site_constants");
 
-    // Checkout's artboard still holds LiveFlightBase records and step metadata, and has no view element for `card`.
+    // Checkout's addr carries presentation timing and has no file view element for `card`.
     let checkout_addr = scene.addresses.component(checkout).expect("Checkout addr");
     assert!(checkout_addr.object(names.object(checkout, "card").expect("card")).is_none(), "card is command-made");
-    assert!(checkout_addr.step_over(plans).is_some(), "Checkout keeps step over Plans");
+    assert!(checkout_addr.timing().is_some(), "Checkout keeps presentation timing");
 
     // Plan round-trips cleanly.
     let encoded = primer_plan::encode_plan(plan.tables()).expect("plan encodes");
@@ -7619,9 +7620,7 @@ component Checkout
     assert_eq!(decoded.assets, plan.assets());
     assert_eq!(decoded.transitions, plan.transitions());
 
-    // 2. A component carrying its own screen-level flight keys stays on the host route
-    //    when used inside another component (`SceneFileGate::Use`) so its keys do not
-    //    collide with the caller's artboard.
+    // 2. A component carrying its own screen-level flight keys clears them when embedded.
     let embedded = r##"event client opened()
 
 routes nav
@@ -7639,26 +7638,26 @@ component App
       if e.name == "home"
         Home presentation="cover"
       if e.name == "detail"
-        Detail presentation="move"
+        Detail presentation="custom"
       if e.name == "card"
-        Card presentation="move"
+        Card presentation="custom"
 
 component Card
   view
     box width="100%" height="100%" background-color="#0000ff"
-      box id="badge" width=40 height=40 background-color="#ff00ff"
+      box id="badge" shared-element="badge" width=40 height=40 background-color="#ff00ff"
 
 component Home
   view
     column width="100%" height="100%"
-      box id="hero" height=80 background-color="#ff0000"
+      box id="hero" shared-element="hero" height=80 background-color="#ff0000"
       Card id="placed" width=200 height=120
-      box id="badge" width=40 height=40 background-color="#ffff00"
+      box id="badge" shared-element="badge" width=40 height=40 background-color="#ffff00"
 
 component Detail
   view
     column width="100%" height="100%"
-      box id="hero" height=200 background-color="#00ff00"
+      box id="hero" shared-element="hero" height=200 background-color="#00ff00"
 "##;
     let emb_files = [("main.pr", embedded)];
     let (emb_plan, _, emb_scene) = compile_with_scene_in(&emb_files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&emb_files)));
@@ -7679,8 +7678,8 @@ component Detail
         "Card with its own screen-level flightKey is now placed inside Home with zero hosts"
     );
     assert!(
-        !emb_scene.addresses.component(e_detail).expect("Detail step-only addr").steps().is_empty(),
-        "Detail keeps its step-only MoveStep metadata"
+        emb_scene.addresses.component(e_detail).expect("Detail timing-only addr").timing().is_some(),
+        "Detail keeps its presentation timing metadata"
     );
     assert!(
         et.elements.iter().any(|row| row.component == e_card && matches!(row.at, ElementAt::Instance { holder: ObjectId(0), .. })),
@@ -7781,15 +7780,15 @@ component App
       if e.name == \"host_screen\"
         Badge
       if e.name == \"fly_peer\"
-        FlyPeer presentation=\"move\"
+        FlyPeer presentation=\"custom\"
 
 component FlyPeer
   view
-    box id=\"fly_stub\" width=80 height=40
+    box id=\"fly_stub\" shared-element=\"fly_stub\" width=80 height=40
 
 component Badge
   view
-    box id=\"fly_stub\" width=40 height=20
+    box id=\"fly_stub\" shared-element=\"fly_stub\" width=40 height=20
       text \"B\"
 
 component Card
@@ -8413,7 +8412,7 @@ component App
       if e.name == "first"
         First(on_next=next)
       if e.name == "second"
-        Second presentation="move"
+        Second presentation="custom"
 
 component SharedCard transferable
   slot
@@ -8433,7 +8432,7 @@ component First
     on_next: action
   view
     column
-      SharedCard(tint="#ff0000") id="shared"
+      SharedCard(tint="#ff0000") id="shared" shared-element="shared"
         text "First body"
       button press=on_next
         text "Next"
@@ -8441,7 +8440,7 @@ component First
 component Second
   view
     column
-      SharedCard(tint="#00aa22") id="shared"
+      SharedCard(tint="#00aa22") id="shared" shared-element="shared"
         text "Second body"
 "##;
     let xfer_files = [("main.pr", xfer_src)];
@@ -8463,13 +8462,15 @@ component Second
         .filter(|c| xt.string(xt.components[c.index()].name) == Some("SharedCard"))
         .collect();
     assert_eq!(shared_ids.len(), 1, "exactly one SharedCard ComponentId for move carry identity");
-    let step = xfer_scene
-        .addresses
-        .component(find_xt("Second"))
-        .expect("Second addr")
-        .step_over(find_xt("First"))
-        .expect("move step Second over First");
-    assert_eq!(step.carried.len(), 1, "transferable slotted SharedCard must be preserved in MoveStep::carried");
+    assert!(
+        xfer_scene.addresses.component(find_xt("Second")).expect("Second addr").timing().is_some(),
+        "Second keeps presentation timing"
+    );
+    assert!(
+        xt.shared_elements_of(find_xt("First")).iter().any(|r| r.transferable == Some(shared_ids[0]))
+            && xt.shared_elements_of(find_xt("Second")).iter().any(|r| r.transferable == Some(shared_ids[0])),
+        "transferable slotted SharedCard must be recorded in shared_elements"
+    );
     let first_slot = xt
         .components
         .iter()
@@ -8511,7 +8512,7 @@ component App
       if e.name == "home"
         Home
       if e.name == "detail"
-        Detail presentation="move"
+        Detail presentation="custom"
       if e.name == "embedded"
         Embedded
 
@@ -8542,9 +8543,9 @@ component Home
 
   view
     column gap=8 padding=8
-      Outer width=120 margin-top=16 id="hero"
+      Outer width=120 margin-top=16 id="hero" shared-element="hero"
       Outer width=(wide ? 200 : 120) transition="width 200ms linear" id="eased"
-      TransferWrap id="carry_hero" width=120
+      TransferWrap id="carry_hero" shared-element="carry_hero" width=120
       stack
         Outer top=10 left=20 width=40 height=20
         box width=100 height=50
@@ -8554,8 +8555,8 @@ component Home
 component Detail
   view
     column
-      Outer id="hero" width=240
-      TransferWrap id="carry_hero" width=240
+      Outer id="hero" shared-element="hero" width=240
+      TransferWrap id="carry_hero" shared-element="carry_hero" width=240
 
 component Embedded
   view
@@ -8644,8 +8645,11 @@ component Embedded
         .find(|&c| t.string(t.components[c.index()].name) == Some("Detail"))
         .expect("Detail component");
     let detail_addr = scene.addresses.component(detail_cid).expect("Detail addr");
-    let carried_count: usize = detail_addr.steps().iter().map(|s| s.carried.len()).sum();
-    assert!(carried_count >= 1, "TransferWrap id=\"carry_hero\" preserves MoveStep::carried across Home -> Detail");
+    assert!(detail_addr.timing().is_some(), "Detail preserves presentation timing");
+    assert!(
+        t.shared_elements_of(detail_cid).iter().any(|r| r.transferable.is_some()),
+        "TransferWrap preserves transferable shared_element on Detail"
+    );
 
     let home_map = host.map.components.iter().find(|c| c.name == "Home").expect("Home in editor map");
     let hero_use = home_map.uses.iter().find(|u| u.id.as_deref() == Some("hero")).expect("hero MapUse");
@@ -8950,7 +8954,7 @@ component App
       if e.name == "first"
         First(on_next=next)
       if e.name == "second"
-        Second presentation="move"
+        Second presentation="custom"
 
 component DualTransfer transferable
   slot
@@ -8973,7 +8977,7 @@ component First
     on_next: action
   view
     column
-      DualTransfer(tint="#ff0000") id="hero"
+      DualTransfer(tint="#ff0000") id="hero" shared-element="hero"
         box width=40 height=20
       button press=on_next
         text "Next"
@@ -8982,7 +8986,7 @@ component Second
   state title = "RouteB"
   view
     column
-      DualTransfer(tint="#ff0000") id="hero"
+      DualTransfer(tint="#ff0000") id="hero" shared-element="hero"
         text title id="b_title"
 "##;
     let dual_test = r##"test "transferable carrier children resolve in tests"
@@ -9009,13 +9013,15 @@ component Second
         .filter(|c| t.string(c.name).is_some_and(|n| n.starts_with("DualTransfer$slot_ctx_")))
         .count();
     assert_eq!(ctx_count, 2, "expected 2 per-placement carrier components for DualTransfer's two `children`");
-    let step = scene
-        .addresses
-        .component(find_comp("Second"))
-        .expect("Second addr")
-        .step_over(find_comp("First"))
-        .expect("move step Second over First");
-    assert_eq!(step.carried.len(), 1, "DualTransfer must remain carried in MoveStep::carried");
+    assert!(
+        scene.addresses.component(find_comp("Second")).expect("Second addr").timing().is_some(),
+        "Second preserves presentation timing"
+    );
+    assert!(
+        t.shared_elements_of(find_comp("First")).iter().any(|r| r.transferable.is_some())
+            && t.shared_elements_of(find_comp("Second")).iter().any(|r| r.transferable.is_some()),
+        "DualTransfer must remain transferable in shared_elements"
+    );
 }
 
 /// UNIV-8310 (Codex R3 P2 #6): `map.rs::Maker::fills` descends into passed

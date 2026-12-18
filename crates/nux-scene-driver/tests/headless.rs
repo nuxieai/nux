@@ -339,7 +339,9 @@ fn fade_ease(t: f32) -> f32 {
     if t >= 1.0 {
         return 1.0;
     }
-    let [x1, y1, x2, y2] = nux_machine::CARRY_EASE_CURVE;
+    let primer_plan::TimingCurve::CubicBezier([x1, y1, x2, y2]) = primer_plan::TimingHalf::default_half().curve else {
+        unreachable!();
+    };
     let eval = |p1: f32, p2: f32, u: f32| -> f32 {
         let inv = 1.0 - u;
         3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
@@ -470,8 +472,7 @@ impl Machine {
                         let duration_ms = self
                             .plan
                             .transition(comp)
-                            .and_then(|c| c.fade())
-                            .map_or(nux_machine::CARRY_EASE_DURATION_MS, |f| f.entering_ms);
+                            .map_or(primer_plan::TimingHalf::default_half().duration_ms, |c| c.timing.enter.duration_ms);
                         started_surface_fades.push((*instance, comp, duration_ms as f32 / 1000.0));
                     }
                 }
@@ -8290,7 +8291,7 @@ fn a_component_a_fade_row_presents_draws_as_before_where_another_view_uses_it() 
             let files = [("main.pr", source.as_str())];
             let compiled = compiled_from(&files);
             let goal = component_named(&compiled.0, "Goal");
-            let fades = compiled.0.transition(goal).and_then(|c| c.fade()).is_some();
+            let fades = compiled.0.transition(goal).is_some();
             assert_eq!(fades, shown == "fade", "{shown}: Goal carries a fade only when a `fade` row shows it");
             let mut played = Played::loaded(compiled, Host::font(FONT), "opened", false, &[], Environment::default(), Place::default());
             let settled: Vec<bool> = (0..30).map(|_| played.step(FRAME, vec![]).settled).collect();
@@ -8519,9 +8520,9 @@ component Start
       if e.name == "plans"
         Plans(next=to_checkout, elsewhere=to_home)  presentation="cover"
       if e.name == "checkout"
-        Checkout(back=back_out)  presentation="move"
+        Checkout(back=back_out)  presentation="custom"
       if e.name == "home"
-        Home(back=back_out)  presentation="move"
+        Home(back=back_out)  presentation="custom"
 
 component Progress
   view
@@ -8534,8 +8535,8 @@ component Plans
 
   view
     column width="100%" height="100%" padding=24 gap=12 background-color="#f4efe6"
-      Progress id="progress"
-      box id="card" height=80 margin-top=400 border-radius=16 background-color="#ff0000"
+      Progress id="progress" shared-element="progress"
+      box id="card" shared-element="card" height=80 margin-top=400 border-radius=16 background-color="#ff0000"
       button id="continue" press=next
         text "Continue"
       button id="elsewhere" press=elsewhere
@@ -8547,8 +8548,8 @@ component Checkout
 
   view
     column width="100%" height="100%" padding=24 gap=12 background-color="#0000ff"
-      Progress id="progress"
-      box id="card" height=200 background-color="#00ff00"
+      Progress id="progress" shared-element="progress"
+      box id="card" shared-element="card" height=200 background-color="#00ff00"
       button id="back" press=back
         text "Back"
 

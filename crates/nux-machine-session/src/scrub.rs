@@ -1328,6 +1328,13 @@ fn collect_matched_timelines(
                             engine_id: None,
                         });
                     }
+                    FollowRef::Presentation => {
+                        resolved_slots.push(ResolvedTargetSlot {
+                            element: None,
+                            file_object: None,
+                            engine_id: None,
+                        });
+                    }
                 }
             }
 
@@ -2680,6 +2687,10 @@ pub(crate) fn release_keyframes_hold(
                                     all_resolved = false;
                                     break;
                                 }
+                            }
+                            FollowRef::Presentation => {
+                                all_resolved = false;
+                                break;
                             }
                         }
                     }

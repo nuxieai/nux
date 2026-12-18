@@ -3,7 +3,7 @@
 main.pr:146:195 enum.not_member
   146 |         Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation="modal" swipe="close"
       |                                                                                                                                                                                                   ^^^^^^^
-  `presentation` is one of "push", "sheet", "cover", "fade", "none" and "move", and `"modal"` is not one of them
+  `presentation` is one of "push", "sheet", "cover", "fade", "none" and "custom", and `"modal"` is not one of them
   fix: Write one of them, such as `presentation="push"`.
 
 main.test.pr:10:15 test.unknown_id
