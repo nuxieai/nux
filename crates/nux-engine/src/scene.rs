@@ -1563,11 +1563,15 @@ impl Scene {
         glb_bytes: &[u8],
         revision: u64,
     ) -> Result<std::sync::Arc<nux_model3d::Model>, String> {
-        let prev_rev = self.models.registered_asset(asset_id).map(|a| a.revision);
+        let name = name.into();
+        let prev = self
+            .models
+            .registered_asset(asset_id)
+            .map(|a| (a.revision, a.name.clone()));
         let model = self
             .models
-            .register_glb_asset_revision(asset_id, name, glb_bytes, revision)?;
-        if revision == 0 || prev_rev != Some(revision) {
+            .register_glb_asset_revision(asset_id, name.clone(), glb_bytes, revision)?;
+        if revision == 0 || prev.as_ref().is_none_or(|(r, n)| *r != revision || n != &name) {
             if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
                 self.scene3d.sync_model_asset(reg);
             }
@@ -1601,10 +1605,10 @@ impl Scene {
     }
 
     /// Bulk-sync variant of [`Self::register_baked_model3d_asset_revision`] that
-    /// defers per-node `<model3d>` binding scans until the caller invokes
-    /// `self.models.rebind_live_models_after_bulk_sync` once at the end, and
-    /// optionally updates only the Scene3D registry when no Scene3D worlds are
-    /// active yet (keeping initial bulk mount O(M + N)).
+    /// defers per-node `<model3d>` binding scans and draw-order invalidation
+    /// until the caller invokes [`Self::finish_bulk_model3d_sync`] once at the
+    /// end, and optionally updates only the Scene3D registry when no Scene3D
+    /// worlds are active yet (keeping initial bulk mount O(M + N)).
     pub(crate) fn register_baked_model3d_asset_revision_deferred(
         &mut self,
         asset_id: u32,
@@ -1616,18 +1620,30 @@ impl Scene {
         let (_, changed) = self
             .models
             .register_baked_asset_revision_deferred(asset_id, name, baked, revision);
-        if changed {
-            if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
-                if update_scene3d_entries {
-                    self.scene3d.sync_model_asset(reg);
-                } else {
-                    self.scene3d.sync_model_asset_registry_only(reg);
-                }
+        if changed && let Some(reg) = self.models.registered_asset(asset_id).cloned() {
+            if update_scene3d_entries {
+                self.scene3d.sync_model_asset(reg);
+            } else {
+                self.scene3d.sync_model_asset_registry_only(reg);
             }
+        }
+        changed
+    }
+
+    /// Finish a bulk `register_baked_model3d_asset_revision_deferred` pass by
+    /// rebinding live `<model3d>` entries once and invalidating draw order /
+    /// bumping the scene revision once when any asset or binding changed.
+    pub(crate) fn finish_bulk_model3d_sync(
+        &mut self,
+        changed_ids: &std::collections::HashSet<u32>,
+    ) {
+        let rebound_any = self
+            .models
+            .rebind_live_models_after_bulk_sync(changed_ids);
+        if !changed_ids.is_empty() || rebound_any {
             self.draw_order.mark_all_dirty();
             self.revision = self.revision.saturating_add(1);
         }
-        changed
     }
 
     /// Evaluate a `ScriptedTransitionCondition` node's `evaluate(self) -> bool`.

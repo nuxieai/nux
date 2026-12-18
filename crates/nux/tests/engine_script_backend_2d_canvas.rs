@@ -454,6 +454,196 @@ end
 }
 
 #[test]
+fn engine_script_backend_nested_component_instantiated_during_draw_does_not_reborrow_factory() {
+    let child_bytes = compile_luau_envelope(
+        br#"
+return function(ctx)
+    return {
+        init = function(self, context)
+            return true
+        end,
+        draw = function(self, renderer)
+            local p = Path.new()
+            p:moveTo(Vector.xy(0, 0))
+            p:lineTo(Vector.xy(10, 10))
+            renderer:drawPath(p, Paint.with({ style = "stroke", thickness = 1, color = Color.rgb(255, 255, 255) }))
+        end,
+    }
+end
+"#,
+    );
+    let outer_bytes = compile_luau_envelope(
+        br#"
+return function()
+    local inst_plain = nil
+    local inst_scripted = nil
+    return {
+        plain_card = late(),
+        scripted_card = late(),
+        draw = function(self, renderer)
+            if inst_plain == nil and self.plain_card ~= nil then
+                inst_plain = self.plain_card:instance()
+            end
+            if inst_scripted == nil and self.scripted_card ~= nil then
+                inst_scripted = self.scripted_card:instance()
+            end
+            if inst_plain ~= nil then
+                inst_plain:draw(renderer)
+            end
+            if inst_scripted ~= nil then
+                inst_scripted:draw(renderer)
+            end
+        end,
+    }
+end
+"#,
+    );
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("child_draw.luau", &child_bytes, f.as_mut())
+            .expect("register child");
+        host.borrow_mut()
+            .register_script("outer_draw.luau", &outer_bytes, f.as_mut())
+            .expect("register outer");
+    }
+
+    let mut file = EngineFile::new_empty(200.0, 100.0).expect("file");
+    file.register_script("child_draw.luau", child_bytes);
+    file.register_script("outer_draw.luau", outer_bytes);
+
+    let plain_idx = file
+        .add_empty_artboard("PlainCard", 80.0, 40.0)
+        .expect("add plain card");
+    let mut plain_b = NxcbBuilder::new();
+    plain_b.create(
+        1,
+        TYPE_LAYOUT_COMPONENT,
+        Some(nux::engine::ObjectRef::Loaded(0)),
+        None,
+    );
+    assert!(file.commit_artboard_batches(plain_idx, vec![plain_b.finish()]));
+
+    let scripted_idx = file
+        .add_empty_artboard("ScriptedCard", 80.0, 40.0)
+        .expect("add scripted card");
+    let mut scripted_b = NxcbBuilder::new();
+    scripted_b.create(
+        1,
+        TYPE_LAYOUT_COMPONENT,
+        Some(nux::engine::ObjectRef::Loaded(0)),
+        None,
+    );
+    scripted_b.create(
+        2,
+        LAYOUT_CSS_STYLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    scripted_b.set_unsigned(nux::engine::ObjectRef::Id(2), WIDTH_KIND, 1);
+    scripted_b.set_number(nux::engine::ObjectRef::Id(2), WIDTH_KIND + 1, 80.0);
+    scripted_b.set_unsigned(nux::engine::ObjectRef::Id(2), HEIGHT_KIND, 1);
+    scripted_b.set_number(nux::engine::ObjectRef::Id(2), HEIGHT_KIND + 1, 40.0);
+    scripted_b.create(
+        3,
+        TYPE_SCRIPTED_DRAWABLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    scripted_b.set_asset(
+        nux::engine::ObjectRef::Id(3),
+        PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+        "child_draw.luau",
+    );
+    assert!(file.commit_artboard_batches(scripted_idx, vec![scripted_b.finish()]));
+
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+
+    let mut b = NxcbBuilder::new();
+    b.create(
+        1,
+        TYPE_LAYOUT_COMPONENT,
+        Some(nux::engine::ObjectRef::Loaded(0)),
+        None,
+    );
+    b.create(
+        2,
+        LAYOUT_CSS_STYLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    b.set_unsigned(nux::engine::ObjectRef::Id(2), WIDTH_KIND, 1);
+    b.set_number(nux::engine::ObjectRef::Id(2), WIDTH_KIND + 1, 200.0);
+    b.set_unsigned(nux::engine::ObjectRef::Id(2), HEIGHT_KIND, 1);
+    b.set_number(nux::engine::ObjectRef::Id(2), HEIGHT_KIND + 1, 100.0);
+    b.create(
+        3,
+        TYPE_SCRIPTED_DRAWABLE,
+        Some(nux::engine::ObjectRef::Id(1)),
+        None,
+    );
+    b.set_asset(
+        nux::engine::ObjectRef::Id(3),
+        PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+        "outer_draw.luau",
+    );
+    b.create(
+        4,
+        nux::engine::script::TYPE_SCRIPT_INPUT_ARTBOARD,
+        Some(nux::engine::ObjectRef::Id(3)),
+        None,
+    );
+    b.set_text(nux::engine::ObjectRef::Id(4), PROP_COMPONENT_NAME, "plain_card");
+    b.set_asset(
+        nux::engine::ObjectRef::Id(4),
+        nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
+        "PlainCard",
+    );
+    b.create(
+        5,
+        nux::engine::script::TYPE_SCRIPT_INPUT_ARTBOARD,
+        Some(nux::engine::ObjectRef::Id(3)),
+        None,
+    );
+    b.set_text(nux::engine::ObjectRef::Id(5), PROP_COMPONENT_NAME, "scripted_card");
+    b.set_asset(
+        nux::engine::ObjectRef::Id(5),
+        nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
+        "ScriptedCard",
+    );
+    player
+        .apply_command_buffer(&b.finish())
+        .expect("mount outer");
+    player.step(&EngineStepInput::default()).expect("step");
+
+    // Hold a mutable borrow of `factory` across `player.draw`, matching
+    // `EngineOccurrence::draw_with_renderer`, while `outer.draw` calls
+    // `self.plain_card:instance()` and `self.scripted_card:instance()`.
+    let mut recorder = RecordingFactory::new();
+    let mut renderer = recorder.make_renderer();
+    {
+        let mut f = factory.borrow_mut();
+        player.draw(&mut renderer, f.as_mut());
+    }
+    assert!(
+        recorder.stream().contains("drawPath"),
+        "nested scripted card instantiated during draw must render without factory RefCell panic: {}",
+        recorder.stream()
+    );
+}
+
+#[test]
 fn settlement_input_change_schedules_advance_without_replaying_same_frame() {
     let script_bytes = compile_luau_envelope(
         br#"

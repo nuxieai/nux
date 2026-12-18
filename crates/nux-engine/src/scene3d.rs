@@ -3705,10 +3705,14 @@ impl Scene3dTable {
         if !superseded {
             return false;
         }
-        reg.models_by_id.remove(&asset_id);
+        if let Some(removed) = reg.models_by_id.remove(&asset_id)
+            && !removed.name.is_empty()
+            && reg.model_names.get(&removed.name) == Some(&asset_id)
+        {
+            reg.model_names.remove(&removed.name);
+        }
         reg.model_prim_bounds.remove(&asset_id);
         reg.model_prim_morph_bounds.remove(&asset_id);
-        reg.model_names.retain(|_, &mut id| id != asset_id);
         drop(reg);
         self.gpu.invalidate_model_asset(asset_id);
         true
@@ -3818,8 +3822,15 @@ impl Scene3dTable {
             .collect();
         if !update_entries {
             self.gpu.invalidate_model_asset(aid);
-            let mut reg = self.registry.borrow_mut();
-            reg.model_names.retain(|_, &mut id| id != aid);
+            let mut reg_guard = self.registry.borrow_mut();
+            let reg = &mut *reg_guard;
+            if let Some(prev) = reg.models_by_id.get(&aid)
+                && !prev.name.is_empty()
+                && prev.name != name
+                && reg.model_names.get(&prev.name) == Some(&aid)
+            {
+                reg.model_names.remove(&prev.name);
+            }
             if !name.is_empty() {
                 reg.model_names.insert(name, aid);
             }
@@ -18367,5 +18378,161 @@ mod tests {
             scene12.revision() > rev_before_replay,
             "replaying cached GLB alias change must bump scene.revision()"
         );
+
+        // 13. Calling `Scene::register_baked_model3d_asset_revision` twice with the same
+        //     ID, baked Arc, and revision but a new name ("a" -> "b") must update
+        //     `RegisteredModel3dAsset.name` and propagate `"b"` (removing `"a"`) to
+        //     `Scene3dTable` so `scene:model("b")` initializes cleanly.
+        let baked13 = Model3dTable::bake_glb(&glb_a).expect("bake13");
+        let mut scene13 = Scene::new();
+        scene13.register_baked_model3d_asset_revision(17, "a", std::sync::Arc::clone(&baked13), 1);
+        assert_eq!(
+            scene13
+                .scene3d
+                .registry
+                .borrow()
+                .model_names
+                .get("a")
+                .copied(),
+            Some(17)
+        );
+        let rev13_before = scene13.revision();
+        scene13.register_baked_model3d_asset_revision(17, "b", std::sync::Arc::clone(&baked13), 1);
+        assert!(scene13.revision() > rev13_before);
+        assert_eq!(
+            scene13.models.registered_asset(17).map(|a| a.name.as_str()),
+            Some("b")
+        );
+        {
+            let reg = scene13.scene3d.registry.borrow();
+            assert_eq!(reg.model_names.get("a"), None);
+            assert_eq!(reg.model_names.get("b").copied(), Some(17));
+        }
+        let mut s3d_bc = vec![0u8];
+        s3d_bc.extend_from_slice(&compile_luau(
+            r#"
+return function(scene)
+    return {
+        init = function(self)
+            local m = scene:model("b")
+            scene:spawn(m)
+        end,
+    }
+end
+"#,
+        ));
+        scene13.register_script_bytecode(401, "s3d_rename_b.luau", s3d_bc);
+        scene13
+            .apply_command_buffer(&build_scene3d_box_batch(401, false))
+            .expect("mount scene3d b");
+        scene13.advance(0.016);
+        let s3d_node13 = scene13
+            .resolve_ref(ObjectRef::Id(2))
+            .expect("scene3d node13");
+        let s3d_id13 = Scene3dId(scene13.tree.payload(s3d_node13));
+        assert!(
+            scene13
+                .scene3d
+                .entry(s3d_id13)
+                .and_then(|e| e.last_error.as_ref())
+                .is_none(),
+            "scene:model(\"b\") must initialize after same-revision cached rename: {:?}",
+            scene13
+                .scene3d
+                .entry(s3d_id13)
+                .and_then(|e| e.last_error.as_ref())
+        );
+
+        // 14. Renaming an explicit ID (17: "old" -> "new") after retiring the last
+        //     `<model3d>` must leave a remounted `<model3d>` bound to "old" identically
+        //     unresolved whether `sync_assets()` ran before remounting or not.
+        for sync_before_remount in [false, true] {
+            let mut file14 = EngineFile::new_empty(400.0, 400.0).expect("file14");
+            file14
+                .register_model3d_validated_with_id(17, "old", &glb_a)
+                .expect("register 17 old");
+            let mut player14 = file14.instantiate(0).expect("player14");
+            let mut b1 = NxcbBuilder::new();
+            b1.create(9, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+            b1.create(10, TYPE_MODEL3D, Some(ObjectRef::Id(9)), None);
+            b1.set_asset(ObjectRef::Id(10), PROP_MODEL3D_ASSET_ID, "old");
+            player14
+                .apply_command_buffer(&b1.finish())
+                .expect("mount old");
+            assert_eq!(
+                player14
+                    .scene
+                    .models
+                    .registered_asset(17)
+                    .map(|a| a.name.as_str()),
+                Some("old")
+            );
+            let old_handle = player14
+                .scene
+                .resolve_ref(ObjectRef::Id(10))
+                .expect("old model node");
+            let old_mid = crate::id::Model3dId(player14.scene.tree.payload(old_handle));
+            assert_eq!(
+                player14.scene.models.model(old_mid).and_then(|e| e.asset_id),
+                Some(17)
+            );
+
+            // Retire the last `<model3d>` node, then rename ID 17 from "old" to "new".
+            let mut b_del = NxcbBuilder::new();
+            b_del.drop_element(ObjectRef::Id(9));
+            player14
+                .apply_command_buffer(&b_del.finish())
+                .expect("delete old");
+            assert!(!player14.scene.has_live_3d_nodes());
+
+            file14
+                .register_model3d_validated_with_id(17, "new", &glb_b)
+                .expect("rename 17 old->new");
+            if sync_before_remount {
+                player14.sync_assets();
+            }
+
+            // Remount a `<model3d>` bound to obsolete alias "old" and one bound to "new".
+            let mut b2 = NxcbBuilder::new();
+            b2.create(19, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+            b2.create(20, TYPE_MODEL3D, Some(ObjectRef::Id(19)), None);
+            b2.set_asset(ObjectRef::Id(20), PROP_MODEL3D_ASSET_ID, "old");
+            b2.create(21, TYPE_MODEL3D, Some(ObjectRef::Id(19)), None);
+            b2.set_asset(ObjectRef::Id(21), PROP_MODEL3D_ASSET_ID, "new");
+            player14
+                .apply_command_buffer(&b2.finish())
+                .expect("remount old and new");
+
+            let remount_old_node = player14
+                .scene
+                .resolve_ref(ObjectRef::Id(20))
+                .expect("remount old node");
+            let remount_old_mid =
+                crate::id::Model3dId(player14.scene.tree.payload(remount_old_node));
+            assert_eq!(
+                player14
+                    .scene
+                    .models
+                    .model(remount_old_mid)
+                    .and_then(|e| e.asset_id),
+                None,
+                "obsolete alias \"old\" must remain unresolved regardless of sync_before_remount={sync_before_remount}"
+            );
+            let remount_new_node = player14
+                .scene
+                .resolve_ref(ObjectRef::Id(21))
+                .expect("remount new node");
+            let remount_new_mid =
+                crate::id::Model3dId(player14.scene.tree.payload(remount_new_node));
+            assert_eq!(
+                player14
+                    .scene
+                    .models
+                    .model(remount_new_mid)
+                    .and_then(|e| e.asset_id),
+                Some(17),
+                "new alias \"new\" must resolve to ID 17 (sync_before_remount={sync_before_remount})"
+            );
+        }
     }
 }
