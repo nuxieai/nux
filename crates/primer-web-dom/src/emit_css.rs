@@ -241,90 +241,28 @@ impl CssEmitter {
     }
 }
 
-const BASE_STYLESHEET: &str = r#":root {
-  color-scheme: light dark;
-  --pr-bg: light-dark(#ffffff, #0e1111);
-  --pr-fg: light-dark(#16211d, #eef3f1);
-  --pr-muted: light-dark(#5b6863, #9aa8a3);
-  --pr-accent: light-dark(#0a7f5a, #34d399);
-}
-.pr-root {
-  box-sizing: border-box;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  font-size: 1rem;
-  color: var(--pr-fg);
-  padding-top: env(safe-area-inset-top, 0px);
-  padding-right: env(safe-area-inset-right, 0px);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
-  padding-left: env(safe-area-inset-left, 0px);
-}
-.pr-root *, .pr-root *::before, .pr-root *::after {
-  box-sizing: border-box;
-}
-.pr-col { display: flex; flex-direction: column; }
-.pr-row { display: flex; flex-direction: row; }
-.pr-box { display: flex; flex-direction: column; }
-.pr-stack { position: relative; display: flex; flex-direction: column; }
-.pr-scroll { overflow-y: auto; -webkit-overflow-scrolling: touch; }
-.pr-spacer { flex: 1 1 0%; }
-.pr-btn {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  font: inherit;
-  color: inherit;
-  transition: transform 120ms ease, opacity 120ms ease;
-}
-.pr-btn:active { transform: scale(0.98); }
-.pr-btn:disabled, .pr-input:disabled, .pr-toggle:disabled, .pr-slider:disabled, .pr-select:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-.pr-input::placeholder {
-  color: color-mix(in srgb, currentcolor 33%, transparent);
-}
-.pr-toggle:checked {
-  accent-color: var(--pr-accent);
-}
-.pr-progress {
-  position: relative;
-  overflow: hidden;
-  height: 8px;
-  border-radius: 9999px;
-  background-color: color-mix(in srgb, currentcolor 16%, transparent);
-}
-.pr-progress-fill {
-  height: 100%;
-  border-radius: inherit;
-  background-color: var(--pr-accent);
-}
-.pr-island {
-  position: relative;
-  overflow: hidden;
-}
-.pr-route-stack {
-  position: relative;
-  width: 100%;
-  min-height: 100%;
-}
-.pr-route-layer {
-  position: relative;
-  width: 100%;
-}
-.pr-pres-sheet {
-  border-top-left-radius: 16px;
-  border-top-right-radius: 16px;
-}
-.pr-root [hidden] { display: none !important; }
-@media (prefers-reduced-motion: reduce) {
-  .pr-root *, .pr-root *::before, .pr-root *::after {
-    transition-duration: 0ms !important;
-    animation-duration: 0ms !important;
-  }
-}
-"#;
+const BASE_STYLESHEET: &str = "\
+:root{color-scheme:light dark;--pr-bg:light-dark(#ffffff,#0e1111);--pr-fg:light-dark(#16211d,#eef3f1);--pr-muted:light-dark(#5b6863,#9aa8a3);--pr-accent:light-dark(#0a7f5a,#34d399)}\n\
+.pr-root{box-sizing:border-box;font-family:system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;font-size:1rem;color:var(--pr-fg);padding-top:env(safe-area-inset-top,0px);padding-right:env(safe-area-inset-right,0px);padding-bottom:env(safe-area-inset-bottom,0px);padding-left:env(safe-area-inset-left,0px)}\n\
+.pr-root *,.pr-root *::before,.pr-root *::after{box-sizing:border-box}\n\
+.pr-col,.pr-box{display:flex;flex-direction:column}\n\
+.pr-row{display:flex;flex-direction:row}\n\
+.pr-stack{position:relative;display:flex;flex-direction:column}\n\
+.pr-scroll{overflow-y:auto;-webkit-overflow-scrolling:touch}\n\
+.pr-spacer{flex:1 1 0%}\n\
+.pr-btn{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;font:inherit;color:inherit;transition:transform 120ms ease,opacity 120ms ease}\n\
+.pr-btn:active{transform:scale(0.98)}\n\
+.pr-btn:disabled,.pr-input:disabled,.pr-toggle:disabled,.pr-slider:disabled,.pr-select:disabled{opacity:0.45;cursor:not-allowed}\n\
+.pr-input::placeholder{color:color-mix(in srgb,currentcolor 33%,transparent)}\n\
+.pr-toggle:checked{accent-color:var(--pr-accent)}\n\
+.pr-progress {position:relative;overflow:hidden;height:8px;border-radius:9999px;background-color:color-mix(in srgb,currentcolor 16%,transparent)}\n\
+.pr-progress-fill {height:100%;border-radius:inherit;background-color:var(--pr-accent)}\n\
+.pr-island{position:relative;overflow:hidden}\n\
+.pr-route-stack{position:relative;width:100%;min-height:100%}\n\
+.pr-route-layer{position:relative;width:100%}\n\
+.pr-pres-sheet{border-top-left-radius:16px;border-top-right-radius:16px}\n\
+.pr-root [hidden]{display:none !important}\n\
+@media (prefers-reduced-motion:reduce){.pr-root *,.pr-root *::before,.pr-root *::after{transition-duration:0ms !important;animation-duration:0ms !important}}\n";
 
 fn element_objects<'a>(tables: &'a Tables, element: &ElementRow) -> &'a [ElementObjectRow] {
     let start = element.objects.start as usize;
@@ -651,13 +589,103 @@ fn extract_element_css(
     let has_backdrop_filter = reactive_backdrop_filter || base.iter().any(|d| d.contains("backdrop-filter:"));
 
     (
-        base.join(" "),
-        hover.join(" "),
-        active.join(" "),
-        focus_visible.join(" "),
+        join_dedup_decls(&base),
+        join_dedup_decls(&hover),
+        join_dedup_decls(&active),
+        join_dedup_decls(&focus_visible),
         has_packaged_font,
         has_backdrop_filter,
     )
+}
+
+/// Splits a declaration entry on unquoted `;` boundaries.
+fn split_css_decls(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    for (idx, b) in input.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+        } else if b == b';' {
+            if let Some(chunk) = input.get(start..idx) {
+                let trimmed = chunk.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed);
+                }
+            }
+            start = idx.saturating_add(1);
+        }
+    }
+    if let Some(tail) = input.get(start..) {
+        let trimmed = tail.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    parts
+}
+
+/// Joins CSS declarations while dropping earlier declarations for the same
+/// property name that are superseded by a later declaration (respecting
+/// `!important` precedence and preserving exact cascade order).
+fn join_dedup_decls(decls: &[String]) -> String {
+    let mut items: Vec<(&str, Option<&str>, bool)> = Vec::new();
+    for entry in decls {
+        for decl in split_css_decls(entry) {
+            let (prop, is_important) = match decl.split_once(':') {
+                Some((p, val)) => (
+                    Some(p.trim()),
+                    val.trim_end().ends_with("!important"),
+                ),
+                None => (None, false),
+            };
+            items.push((decl, prop, is_important));
+        }
+    }
+    let mut keep = vec![true; items.len()];
+    let mut seen_normal: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut seen_important: BTreeMap<&str, bool> = BTreeMap::new();
+    for (idx, &(_, prop, is_important)) in items.iter().enumerate().rev() {
+        let Some(prop_name) = prop else {
+            continue;
+        };
+        if seen_important.contains_key(prop_name) {
+            if let Some(slot) = keep.get_mut(idx) {
+                *slot = false;
+            }
+        } else if is_important {
+            seen_important.insert(prop_name, true);
+        } else if seen_normal.contains_key(prop_name) {
+            if let Some(slot) = keep.get_mut(idx) {
+                *slot = false;
+            }
+        } else {
+            seen_normal.insert(prop_name, true);
+        }
+    }
+    let mut out = String::new();
+    for (idx, &(decl, _, _)) in items.iter().enumerate() {
+        if !keep.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(decl);
+        out.push(';');
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
